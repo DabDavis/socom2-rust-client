@@ -19,7 +19,6 @@
 /// FLT_MAX's bits.
 pub const FMAX: u32 = 0x7F7F_FFFF;
 const SIGN: u32 = 0x8000_0000;
-const MIN_NORMAL: f64 = 1.1754943508222875e-38; // 2^-126
 
 /// `F()`: an exponent-255 operand as +-FLT_MAX, otherwise the bits as they are.
 #[inline]
@@ -44,47 +43,51 @@ fn operand(u: u32) -> f64 {
     }
 }
 
+/// The magnitude bits of 2^-126 and of FLT_MAX, as f64s: for non-negative f64s the bits order as
+/// the values do.
+const MIN_NORMAL_BITS: u64 = 0x3810_0000_0000_0000;
+const FMAX_BITS: u64 = 0x47EF_FFFF_E000_0000;
+
 /// Rounds `x` (the f64 result) toward zero to a single. `below`: whether the true value's magnitude
-/// is less than `x`'s -- consulted only when `x` is exactly a single.
-#[inline]
-fn rtz(x: f64, below: bool) -> u32 {
+/// is less than `x`'s -- evaluated only when `x` is exactly a single (its low 29 mantissa bits
+/// zero), so an operation's exactness test costs nothing on the common path.
+///
+/// On the bits: a normal-range f64 `E << 52 | m` truncates to `(E - 896) << 23 | m >> 29`, which is
+/// `(a >> 29) - (896 << 23)` modulo 2^32 (the exponent's top bits fall off, the difference fits).
+#[inline(always)]
+fn rtz(x: f64, below: impl FnOnce() -> bool) -> u32 {
     let b = x.to_bits();
     let sign = ((b >> 32) as u32) & SIGN;
-    let m = x.abs();
-    if m == 0.0 {
-        return sign;
+    let a = b & !(1u64 << 63);
+    if a < MIN_NORMAL_BITS {
+        return sign; // zero, or tiny: flushed
     }
-    if m > f32::MAX as f64 {
+    if a > FMAX_BITS {
         return sign | FMAX;
     }
-    if m < MIN_NORMAL {
-        return sign;
-    }
-    let e = ((b >> 52) & 0x7FF) as i32 - 1023 + 127;
-    let mant = b & ((1u64 << 52) - 1);
-    let mut r = ((e as u32) << 23) | (mant >> 29) as u32;
-    if mant & ((1u64 << 29) - 1) == 0 && below {
-        r -= 1;
-        if r < 0x0080_0000 {
-            return sign;
-        }
+    let r = ((a >> 29) as u32).wrapping_sub(896 << 23);
+    if a & ((1u64 << 29) - 1) == 0 && below() {
+        // r is at least 0x0080_0000 here; one below it is a denormal, flushed
+        return if r == 0x0080_0000 { sign } else { sign | (r - 1) };
     }
     sign | r
 }
 
 #[inline]
 pub fn mul(a: u32, b: u32) -> u32 {
-    rtz(operand(a) * operand(b), false)
+    rtz(operand(a) * operand(b), || false)
 }
 
 #[inline]
 pub fn add(a: u32, b: u32) -> u32 {
     let (x, y) = (operand(a), operand(b));
     let s = x + y;
-    // TwoSum: the exact error of s
-    let bb = s - x;
-    let e = (x - (s - bb)) + (y - bb);
-    rtz(s, e != 0.0 && ((e < 0.0) != (s < 0.0)))
+    rtz(s, || {
+        // TwoSum: the exact error of s
+        let bb = s - x;
+        let e = (x - (s - bb)) + (y - bb);
+        e != 0.0 && ((e < 0.0) != (s < 0.0))
+    })
 }
 
 #[inline]
@@ -102,7 +105,7 @@ pub fn div(a: u32, b: u32) -> u32 {
     }
     let (x, y) = (operand(a), operand(b));
     let q = x / y;
-    rtz(q, q.abs() * y.abs() > x.abs())
+    rtz(q, || q.abs() * y.abs() > x.abs())
 }
 
 /// `f_sqrt`: the root of the magnitude; a zero (or denormal) operand gives +0.
@@ -112,7 +115,7 @@ pub fn sqrt(a: u32) -> u32 {
     }
     let x = operand(a).abs();
     let s = x.sqrt();
-    rtz(s, s * s > x)
+    rtz(s, || s * s > x)
 }
 
 #[inline]
