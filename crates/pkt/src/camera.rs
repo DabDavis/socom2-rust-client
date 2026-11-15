@@ -109,7 +109,12 @@ impl Camera {
     /// colours the view's row 2 faces, weighted by its |x| and |z| over their sum. (`update`
     /// leaves the colour alone: no packet reads it; RenderWorld's FOGCOL and clear do.)
     pub fn fog_color(&self) -> [f32; 4] {
-        let mut c = [self.p[p::FOG_COLOR], self.p[p::FOG_COLOR + 1], self.p[p::FOG_COLOR + 2], self.p[p::FOG_COLOR + 3]];
+        let mut c = [
+            self.p[p::FOG_COLOR],
+            self.p[p::FOG_COLOR + 1],
+            self.p[p::FOG_COLOR + 2],
+            self.p[p::FOG_COLOR + 3],
+        ];
         if !flag(&self.p, DIRECTIONAL_FOG) {
             return c;
         }

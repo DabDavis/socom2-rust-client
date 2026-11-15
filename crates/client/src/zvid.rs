@@ -67,7 +67,11 @@ fn set_u16(code: &mut [[u32; 4]], base: u32, at: u32, v: u16) {
     let off = (at - base) as usize;
     let (q, w, half) = (off / 16, (off % 16) / 4, (off % 4) / 2);
     let x = &mut code[q][w];
-    *x = if half == 0 { (*x & 0xFFFF_0000) | v as u32 } else { (*x & 0xFFFF) | (v as u32) << 16 };
+    *x = if half == 0 {
+        (*x & 0xFFFF_0000) | v as u32
+    } else {
+        (*x & 0xFFFF) | (v as u32) << 16
+    };
 }
 
 impl ZVid {

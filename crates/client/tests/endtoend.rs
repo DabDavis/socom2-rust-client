@@ -196,7 +196,11 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
             n.frames += 1;
             let theirs = their_groups(&t);
             if pa.group_marks.len() != theirs.len() {
-                fails.push(format!("{db} camera {ci}: {} groups vs the port's {}", pa.group_marks.len(), theirs.len()));
+                fails.push(format!(
+                    "{db} camera {ci}: {} groups vs the port's {}",
+                    pa.group_marks.len(),
+                    theirs.len()
+                ));
                 continue;
             }
             'g: for (g, o) in theirs.iter().enumerate() {
@@ -208,12 +212,20 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
                 let end = pa.group_marks.get(g + 1).map(|m| m.0).unwrap_or(pa.kicks.len());
                 let (mine_a, mine_b) = (&pa.kicks[start..end], &pb.kicks[start..end]);
                 if mine_a.len() != o.gif.len() {
-                    fails.push(format!("{db} camera {ci} group {g}: {} XGKICKs vs the port's {}", mine_a.len(), o.gif.len()));
+                    fails.push(format!(
+                        "{db} camera {ci} group {g}: {} XGKICKs vs the port's {}",
+                        mine_a.len(),
+                        o.gif.len()
+                    ));
                     break;
                 }
                 for (k, (((qa, a), (_, b)), (q2, d2))) in mine_a.iter().zip(mine_b).zip(&o.gif).enumerate() {
                     if qa != q2 || a.len() * 16 != d2.len() || a.len() != b.len() {
-                        fails.push(format!("{db} camera {ci} group {g} kick {k}: at {qa} ({} qw) vs the port's {q2} ({} qw)", a.len(), d2.len() / 16));
+                        fails.push(format!(
+                            "{db} camera {ci} group {g} kick {k}: at {qa} ({} qw) vs the port's {q2} ({} qw)",
+                            a.len(),
+                            d2.len() / 16
+                        ));
                         break 'g;
                     }
                     let role = roles(a);
@@ -255,10 +267,11 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
             for (g, o) in mine.iter().zip(their_groups(t)) {
                 pc.kicks.clear();
                 pc.feed_group(&w, &e.assets, g, &mut st);
-                let differs = pc.kicks.len() != o.gif.len()
-                    || pc.kicks.iter().zip(&o.gif).any(|((q, a), (q2, d))| {
-                        q != q2 || a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() != *d
-                    });
+                let differs =
+                    pc.kicks.len() != o.gif.len()
+                        || pc.kicks.iter().zip(&o.gif).any(|((q, a), (q2, d))| {
+                            q != q2 || a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() != *d
+                        });
                 if differs {
                     control_failed += 1;
                     break;
@@ -274,7 +287,10 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
         n.frames, n.groups, n.packets, n.qw, n.stopped
     );
     eprintln!("words that move with the pointer bases: {} -- {:?}", n.pointer_words, n.where_ptr);
-    eprintln!("negative control (VU1's memory unfilled): {control_failed} of {} maps differ", maps.len());
+    eprintln!(
+        "negative control (VU1's memory unfilled): {control_failed} of {} maps differ",
+        maps.len()
+    );
     for x in fails.iter().take(20) {
         eprintln!("FAIL {x}");
     }

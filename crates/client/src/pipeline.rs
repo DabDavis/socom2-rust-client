@@ -20,9 +20,9 @@ use crate::zvid::{self, ZVid};
 use gamez::world::{Assets, World};
 use gs::Gs;
 use overlay::Overlays;
+use pkt::frame::Selects;
 use pkt::frame::{Frame, Rec};
 use pkt::spr::{Ptr, Q, Word};
-use pkt::frame::Selects;
 use std::collections::HashMap;
 use std::rc::Rc;
 use vu::{RunResult, Vif1, VifHost, Vu1, VuError};
@@ -64,7 +64,18 @@ pub enum TexCmd {
 /// The VIF1 words of FIFO_Load's / FIFO_Signal's packet (`FifoPacket`): the cnt tag's upper half
 /// (FLUSH, DIRECT 1), an empty GIF tag (NLOOP 0, EOP, PRE with PRIM 0 -- it writes PRIM), then
 /// FLUSHA, two NOPs and a NOP with the interrupt bit, where the interrupt handler runs the command.
-pub const FIFO_PACKET: [u32; 10] = [0x1100_0000, 0x5000_0001, 0x0000_8000, 0x0000_4000, 0, 0, 0x1300_0000, 0, 0, 0x8000_0000];
+pub const FIFO_PACKET: [u32; 10] = [
+    0x1100_0000,
+    0x5000_0001,
+    0x0000_8000,
+    0x0000_4000,
+    0,
+    0,
+    0x1300_0000,
+    0,
+    0,
+    0x8000_0000,
+];
 
 /// Host pointers made concrete. The packets carry the port's (and the console's) addresses of
 /// things this side holds as values: an archive's data, a texture's select block, the texture
@@ -101,6 +112,7 @@ impl Reloc {
             Ptr::TexThis(t) => ((2, t), 0),
             Ptr::Blend { mdl, pos } => ((3, (mdl as u32) << 24 | pos), 0),
             Ptr::Saved(off) => ((4, 0), off),
+            Ptr::Image(a) => ((5, 0), a),
         }
     }
 
@@ -117,6 +129,7 @@ impl Reloc {
                 self.unknown += 1;
                 0
             }
+            Word::P(Ptr::Image(a)) => a,
             Word::P(p) => {
                 let (k, off) = Reloc::key(&p);
                 let start = if self.start == 0 { 0x0200_0000 } else { self.start };
@@ -351,7 +364,9 @@ impl Pipeline {
         let before = self.reloc.unknown;
         let ng = gr.len();
         for (i, g) in gr.into_iter().enumerate() {
-            if i == 1 && let Some(b) = p0 {
+            if i == 1
+                && let Some(b) = p0
+            {
                 t_gs += self.fifo(TexCmd::Signal(b), assets, &mut st, false);
             }
             if i == alpha_at {

@@ -28,6 +28,14 @@ use gamez::node::{Details, Node, Visual};
 use gamez::vis::Mdl;
 use gamez::world::{Assets, World};
 
+mod walk;
+pub use walk::{TexCmd, WorldFrame};
+
+/// OVL1's `zon_writeon_dmaref` and `zon_writeoff_dmaref` point at these two-quadword packets
+/// (r0001 image addresses; the client reads their quadwords out of the image).
+pub const ZON_WRITEON: u32 = 0x003E_1180;
+pub const ZON_WRITEOFF: u32 = 0x003E_1140;
+
 const F_ACTIVE: u32 = 1;
 const F_DYN_MOTION: u32 = 1 << 1;
 const F_DYN_LIGHT: u32 = 1 << 2;
@@ -301,6 +309,9 @@ struct Kept {
     fog: bool,
     vid: i32,
     bbox: [f32; 6],
+    /// `CAlpha::Add`'s range (`m_40`): the centroid's scaled range, or 1e8 for an always-last
+    /// visual (flag 0x40000).
+    range: f32,
 }
 
 /// The frame: the world, its camera, the scratchpad, the statics.
@@ -325,6 +336,19 @@ pub struct Frame<'a> {
     cur_bbox: [f32; 6],
     /// The selects as the texture manager left them (None: as Read left them, op 15's).
     pub selects: Option<&'a Selects>,
+    /// RenderWorld's whole frame (op 17, [`Frame::render_world`]): every kick kept in order,
+    /// the zVid_ZTestOnWriteSet packets too, the walk traced.
+    world_mode: bool,
+    all: Vec<Vec<Q>>,
+    trace: Vec<(u8, usize, Option<Vec<u8>>)>,
+    /// The next RenderNode's own opacity (a clutter prop's fade, `m_Opacity` lowered for its
+    /// draw); the atom's (`m_node->m_Opacity`, 0x3B6B20's scale).
+    node_opacity: Option<f32>,
+    atom_opacity: f32,
+    /// The alpha pass's draw list (`CAlpha::Insert`'s order): indices into `alpha`.
+    draw_list: Vec<usize>,
+    last_insert: usize,
+    first_alpha_add: bool,
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
@@ -427,6 +451,14 @@ impl<'a> Frame<'a> {
             grid: None,
             cur_bbox: [0.0; 6],
             selects: None,
+            world_mode: false,
+            all: vec![],
+            trace: vec![],
+            node_opacity: None,
+            atom_opacity: 1.0,
+            draw_list: vec![],
+            last_insert: 0,
+            first_alpha_add: true,
         })
     }
 
@@ -1077,7 +1109,24 @@ fn draw_lod(band: &[u8; 0x20], d: f32, opacity: &mut f32) -> bool {
 
 impl<'a> Frame<'a> {
     fn take(&mut self) -> Vec<Vec<Q>> {
-        self.spr.take()
+        let k = self.spr.take();
+        if self.world_mode {
+            self.all.extend(k.iter().cloned());
+        }
+        k
+    }
+
+    /// The kicks so far (op 17's trace positions).
+    fn kick_at(&self) -> usize {
+        self.all.len() + self.spr.kicks.len()
+    }
+
+    /// A trace entry (op 17's hooks), in world mode.
+    fn tr(&mut self, kind: u8, name: Option<&[u8]>) {
+        if self.world_mode {
+            let at = self.kick_at();
+            self.trace.push((kind, at, name.map(|n| n.to_vec())));
+        }
     }
 
     fn top(&self) -> M44 {
@@ -1087,10 +1136,28 @@ impl<'a> Frame<'a> {
     /// `zVid_ZTestOnWriteSet(on)` (`AlphaEnable`'s): one DMA reference in a packet of its
     /// own, kicked (not captured by op 15; its packet moves the ring on).
     fn ztest(&mut self) {
+        self.ztest_set(true);
+    }
+
+    /// `zVid_ZTestOnWriteSet(on)`: `zon_writeon_dmaref` or `zon_writeoff_dmaref` (OVL1's, a `ref`
+    /// to two quadwords of the image with FLUSH, DIRECT 2) copied into a packet and kicked. Op 15
+    /// captures none of them (the op-15 walk drops the kick); op 17 does.
+    fn ztest_set(&mut self, on: bool) {
         let p = self.spr.get_packet(false);
-        self.spr.set(p, q([0x3000_0000, 0, 0, 0]));
+        let at = if on { ZON_WRITEON } else { ZON_WRITEOFF };
+        self.spr.set(
+            p,
+            [
+                Word::V(0x3000_0002),
+                Word::P(Ptr::Image(at)),
+                Word::V(0x1100_0000),
+                Word::V(0x5000_0002),
+            ],
+        );
         self.spr.fifo_kick(p, 1);
-        self.spr.kicks.pop();
+        if !self.world_mode {
+            self.spr.kicks.pop();
+        }
     }
 
     /// `CVisual::LandmarkEnable(on)`.
@@ -1186,6 +1253,8 @@ impl<'a> Frame<'a> {
 
     /// `RenderNode(node, fov)` as op 15 walks it.
     fn node(&mut self, atom: &Node, node: &Node, parent_box: Option<[f32; 6]>, mut fov: u32, depth: i32) -> R<()> {
+        self.tr(2, Some(&node.name));
+        let own_opacity = self.node_opacity.take().unwrap_or(1.0);
         let f = node.flags();
         let rec = |status: i32, fov: i32, clip: u32, matrix: M44, opacity: f32| Rec::Node {
             atom: 0,
@@ -1263,6 +1332,12 @@ impl<'a> Frame<'a> {
             return Ok(());
         }
         self.st.vids.push(node.vid as i32);
+        // PushNodeOpacity
+        let pushed = own_opacity < 0.992_187_5;
+        if pushed {
+            let top = *self.opacity.last().unwrap();
+            self.opacity.push(own_opacity * top);
+        }
         let op = *self.opacity.last().unwrap();
         push(self, rec(0, fov as i32, self.st.clip_word, m, op));
         if !node.visuals.is_empty() {
@@ -1270,7 +1345,10 @@ impl<'a> Frame<'a> {
             self.visuals(atom, node, fov)?;
         }
         for c in &node.children {
-            if c.flags() & F_HAS_MESH != 0 {
+            if c.flags() & F_HAS_MESH != 0 && self.world_mode {
+                self.tr(4, Some(&c.name));
+                return Err("RenderMesh (a mesh child): not written".into());
+            } else if c.flags() & F_HAS_MESH != 0 {
                 self.recs.push(Rec::Node {
                     atom: ai,
                     depth: depth + 1,
@@ -1287,6 +1365,9 @@ impl<'a> Frame<'a> {
         }
         if !identity {
             self.stack.pop();
+        }
+        if pushed {
+            self.opacity.pop();
         }
         self.st.vids.pop();
         Ok(())
@@ -1358,7 +1439,15 @@ impl<'a> Frame<'a> {
                     fog: self.st.fog_enable,
                     vid: *self.st.vids.last().unwrap(),
                     bbox: self.cur_bbox,
+                    range: if h.flags & 0x40000 != 0 {
+                        100_000_000.0
+                    } else {
+                        self.cam.scaled_range_sq(&vu0::transform3(&m, &h.centroid))
+                    },
                 });
+                if self.world_mode {
+                    self.alpha_insert(self.alpha.len() - 1);
+                }
                 continue;
             }
             let mut setup = None;
@@ -1369,7 +1458,8 @@ impl<'a> Frame<'a> {
                     let b = self.cur_bbox;
                     self.local_lights(node, &b)?;
                 }
-                self.lights_packet(node, fov, 1.0)?;
+                let scale = self.atom_opacity;
+                self.lights_packet(node, fov, scale)?;
                 setup = Some(Setup {
                     w2m: self.st.w2m,
                     lighting: self.st.lighting,
@@ -1379,6 +1469,8 @@ impl<'a> Frame<'a> {
                 });
             }
             let (fog, detail) = (self.st.fog_enable, self.st.apply_detail);
+            self.tr(6, None);
+            self.tr(7, None);
             self.vu_update(&v)?;
             let kicks = self.take();
             self.recs.push(Rec::Visual {
