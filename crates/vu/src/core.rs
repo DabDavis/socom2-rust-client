@@ -1887,6 +1887,29 @@ const M_MFIR: u8 = 37; // a is, b t, e dest
 const M_MTIR: u8 = 38; // a s, b it, c fsf
 const M_XGKICK: u8 = 39; // a is
 const M_DIV: u8 = 40; // a s, b t, c fsf, d ftf
+// I bit: imm the lower word (into I, before the upper op reads it)
+const M_LOI: u8 = 41;
+// upper CVT (ABS/FTOI/ITOF): a fs, b op, c param, e dest, f where, g reg
+const M_UCVT: u8 = 42;
+// a deferred upper op's result written (its lower op wrote a VF it reads): e dest, f where, g
+// reg, cyc
+const M_UWRITE: u8 = 43;
+// the MAC flag read (at the pair's cycle): a is, b it
+const M_FMAND: u8 = 44;
+const M_FMOR: u8 = 45;
+const M_FMEQ: u8 = 46;
+// the clip flag read: a is, b it, imm the lower word
+const M_FCGET: u8 = 47;
+const M_FCAND: u8 = 48;
+const M_FCEQ: u8 = 49;
+const M_FCOR: u8 = 50;
+// branches: imm the target (pc + 1 + imm11), cyc pc + 2 (the link), a is, b it
+const M_B: u8 = 51;
+const M_BAL: u8 = 52;
+const M_JR: u8 = 53;
+const M_JALR: u8 = 54;
+// a conditional branch: a is, b it, c the name, d two VIs read (LK_IB2), imm target, stall
+const M_IB: u8 = 55;
 
 /// The pair at `pc` (decoded `o`, planned `pp`) as Mops, appended to `out`.
 fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
@@ -1916,6 +1939,7 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     // the upper op on its own: the arithmetic ones
     let um = match o.uh {
         UH_NOP => Some(None),
+        UH_CVT => Some(Some(M_UCVT)),
         UH_ADD => Some(Some(M_UADD)),
         UH_SUB => Some(Some(M_USUB)),
         UH_MUL => Some(Some(M_UMUL)),
@@ -1976,31 +2000,97 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
             }),
             0,
         )),
+        L_FMAND => Some((Some(lo(M_FMAND, is_, it, 0, 0)), 0)),
+        L_FMOR => Some((Some(lo(M_FMOR, is_, it, 0, 0)), 0)),
+        L_FMEQ => Some((Some(lo(M_FMEQ, is_, it, 0, 0)), 0)),
+        L_FCGET => Some((Some(lo(M_FCGET, is_, it, 0, o.low as i32)), 0)),
+        L_FCAND => Some((Some(lo(M_FCAND, is_, it, 0, o.low as i32)), 0)),
+        L_FCEQ => Some((Some(lo(M_FCEQ, is_, it, 0, o.low as i32)), 0)),
+        L_FCOR => Some((Some(lo(M_FCOR, is_, it, 0, o.low as i32)), 0)),
+        L_B | L_BAL | L_JR | L_JALR => {
+            let kind = match o.lname {
+                L_B => M_B,
+                L_BAL => M_BAL,
+                L_JR => M_JR,
+                _ => M_JALR,
+            };
+            Some((
+                Some(Mop {
+                    cyc: pc as i32 + 2,
+                    ..lo(kind, is_, it, 0, pc as i32 + 1 + o.imm11)
+                }),
+                0,
+            ))
+        }
+        L_IBEQ | L_IBNE | L_IBLTZ | L_IBGTZ | L_IBLEZ | L_IBGEZ => Some((
+            Some(Mop {
+                d: (o.lkind == LK_IB2) as u8,
+                stall: pp.stall,
+                ..lo(M_IB, is_, it, o.lname, pc as i32 + 1 + o.imm11)
+            }),
+            0,
+        )),
+        _ if o.ibit => Some((None, 0)),
         _ => None,
     };
     let (Some(um), Some((lm, lvf))) = (um, lm) else {
         return whole(out);
     };
-    // the lower op goes first: it must not write a VF the upper op reads
-    if o.ibit || (um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft)) {
-        return whole(out);
-    }
-    if let Some(m) = lm {
-        out.push(m);
-    }
-    if let Some(kind) = um {
+    if o.ibit {
+        // the immediate into I first (the upper op may read it); the lower word is no op
         out.push(Mop {
-            kind,
-            a: o.ufs,
-            b: o.uft,
-            c: o.ubs,
-            d: o.ubc,
-            e: o.ud,
-            f: o.uwhere,
-            g: o.ureg,
-            cyc: pp.cyc,
+            kind: M_LOI,
+            imm: o.low as i32,
             ..Default::default()
         });
+    }
+    // the lower op goes first, unless it writes a VF the upper op reads: then the upper op's
+    // result is made first and written after the lower op's (`M_UWRITE`)
+    let defer = um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft);
+    let upper = um.map(|kind| {
+        if kind == M_UCVT {
+            Mop {
+                kind,
+                a: o.ufs,
+                b: o.uop,
+                c: o.uparam as u8,
+                e: o.ud,
+                f: o.uwhere,
+                g: o.ureg,
+                cyc: pp.cyc,
+                imm: defer as i32,
+                ..Default::default()
+            }
+        } else {
+            Mop {
+                kind,
+                a: o.ufs,
+                b: o.uft,
+                c: o.ubs,
+                d: o.ubc,
+                e: o.ud,
+                f: o.uwhere,
+                g: o.ureg,
+                cyc: pp.cyc,
+                imm: defer as i32,
+                ..Default::default()
+            }
+        }
+    });
+    if defer {
+        let u = upper.unwrap();
+        out.push(u);
+        if let Some(m) = lm {
+            out.push(m);
+        }
+        out.push(Mop { kind: M_UWRITE, ..u });
+    } else {
+        if let Some(m) = lm {
+            out.push(m);
+        }
+        if let Some(u) = upper {
+            out.push(u);
+        }
     }
     if pp.ev & EV_HIST != 0 {
         out.push(Mop {
@@ -2032,6 +2122,8 @@ fn run_mops(
     let mut before = 0u16;
     let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
     let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
+    // a deferred upper op's result, and whether it makes MAC flags
+    let mut pend = ([0u32; 4], false);
     for m in mops {
         let (a, b, c) = (m.a as usize, m.b as usize, m.c as usize);
         macro_rules! viw {
@@ -2050,18 +2142,11 @@ fn run_mops(
                 st.vf[t] = sel4(&LANES[m.e as usize & 15], v, st.vf[t]);
             }};
         }
-        macro_rules! upper {
-            ($f:expr, $mac:expr) => {{
-                let x = st.vf[a & 31];
-                let y = match m.c {
-                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
-                    BS_Q => [st.q; 4],
-                    BS_I => [st.i; 4],
-                    _ => st.vf[b & 31],
-                };
-                let acc = st.acc;
+        // an upper op's result: its MAC flags, its write
+        macro_rules! uwrite {
+            ($out:expr, $mac:expr) => {{
+                let out: [u32; 4] = $out;
                 let d = m.e as u32;
-                let out: [u32; 4] = $f(acc, x, y);
                 if $mac {
                     st.mac = mac_of(&out, d);
                     let n = r.nmac;
@@ -2077,6 +2162,24 @@ fn run_mops(
                 } else if m.f == UW_VF {
                     let k = m.g as usize & 31;
                     st.vf[k] = sel4(l, out, st.vf[k]);
+                }
+            }};
+        }
+        macro_rules! upper {
+            ($f:expr, $mac:expr) => {{
+                let x = st.vf[a & 31];
+                let y = match m.c {
+                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
+                    BS_Q => [st.q; 4],
+                    BS_I => [st.i; 4],
+                    _ => st.vf[b & 31],
+                };
+                let acc = st.acc;
+                let out: [u32; 4] = $f(acc, x, y);
+                if m.imm != 0 {
+                    pend = (out, $mac);
+                } else {
+                    uwrite!(out, $mac);
                 }
             }};
         }
@@ -2138,9 +2241,85 @@ fn run_mops(
             M_MFIR => vfw!(b, [sx16(st.vi[a & 15]) as u32; 4]),
             M_MTIR => viw!(b, st.vf[a & 31][c & 3] & 0xFFFF),
             M_XGKICK => kick(mem, st.vi[a & 15] & (MEMQ as u32 - 1), kicks),
+            M_DIV => r.q_next = fl::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]),
+            M_LOI => st.i = m.imm as u32,
+            M_UCVT => {
+                let x = st.vf[a & 31];
+                let out: [u32; 4] = std::array::from_fn(|k| match m.b {
+                    U_ABS => x[k] & 0x7FFF_FFFF,
+                    U_FTOI => fl::ftoi(x[k], m.c as u32),
+                    _ => fl::itof(x[k], m.c as u32),
+                });
+                if m.imm != 0 {
+                    pend = (out, false);
+                } else {
+                    uwrite!(out, false);
+                }
+            }
+            M_UWRITE => uwrite!(pend.0, pend.1),
+            M_FMAND | M_FMOR | M_FMEQ => {
+                r.cycle = c0 + m.cyc;
+                let mm = r.flag_get(true);
+                let s = st.vi[a & 15];
+                viw!(
+                    b,
+                    match m.kind {
+                        M_FMAND => mm & s,
+                        M_FMOR => mm | s,
+                        _ => (mm == (s & 0xFFFF)) as u32,
+                    }
+                );
+            }
+            M_FCGET | M_FCAND | M_FCEQ | M_FCOR => {
+                r.cycle = c0 + m.cyc;
+                let cl = r.flag_get(false);
+                let w = m.imm as u32;
+                match m.kind {
+                    M_FCGET => viw!(b, cl & 0xFFF),
+                    M_FCAND => viw!(1, (cl & w & 0xFF_FFFF) != 0),
+                    M_FCEQ => viw!(1, cl == w & 0xFF_FFFF),
+                    _ => viw!(1, ((cl | w) & 0xFF_FFFF) == 0xFF_FFFF),
+                }
+            }
+            M_B => target = m.imm,
+            M_BAL => {
+                target = m.imm;
+                viw!(b, m.cyc);
+            }
+            M_JR => target = st.vi[a & 15] as i32,
+            M_JALR => {
+                target = st.vi[a & 15] as i32;
+                viw!(b, m.cyc);
+            }
             _ => {
-                // M_DIV
-                r.q_next = fl::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]);
+                // M_IB: IBEQ IBNE IBLTZ IBGTZ IBLEZ IBGEZ
+                let mut br = Branch {
+                    target: -1,
+                    name: m.c,
+                    it: b & 15,
+                    is_: a & 15,
+                    tgt: m.imm,
+                    isbranch: 1,
+                    ..Default::default()
+                };
+                if m.d != 0 {
+                    if br.it != 0 {
+                        br.regs[br.nregs] = br.it;
+                        br.nregs += 1;
+                    }
+                    if br.is_ != 0 {
+                        br.regs[br.nregs] = br.is_;
+                        br.nregs += 1;
+                    }
+                } else if br.is_ != 0 {
+                    br.regs[br.nregs] = br.is_;
+                    br.nregs += 1;
+                }
+                br.target = if cond_eval(&br, &st.vi) { br.tgt } else { -1 };
+                let t = r.branch_vi_delay(&br, m.stall, false, &st.vi);
+                if t >= 0 {
+                    target = t;
+                }
             }
         }
     }
