@@ -4,8 +4,9 @@
 //! registers, memory, packets), so a fast wrong interpreter cannot report a speed.
 //!
 //! `cargo run --release -p vu --example bench [-- FILE.vu1rec ... ] [--limit N] [--passes N]`
-//! (default: `$SOCOM_VU_RECORD` or `$HOME/.cache/socom-vu/*.vu1rec`). A mission field is ~1,500
-//! launches; fields/s is launches/s over that.
+//! (default: `$SOCOM_VU_RECORD` or `$HOME/.cache/socom-vu/*.vu1rec`). Fields/s: launches/s over
+//! the recording's own launches per field (the mean over its whole fields: the first and last
+//! are cut by the recording's range).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -23,6 +24,20 @@ struct Prepared {
     after: VuState,
     mem_after: Vec<u32>,
     kicks: Vec<(u32, Vec<u32>)>,
+}
+
+/// Launches per field in the recording: the mean over its fields but the first and the last.
+fn per_field(path: &PathBuf) -> f64 {
+    let bytes = std::fs::read(path).expect("read recording");
+    let mut per = std::collections::BTreeMap::<u32, u64>::new();
+    for r in Reader::new(&bytes).expect("header") {
+        if let Ok(Record::Launch(l)) = r {
+            *per.entry(l.field).or_default() += 1;
+        }
+    }
+    let v: Vec<u64> = per.values().copied().collect();
+    let inner = if v.len() > 2 { &v[1..v.len() - 1] } else { &v[..] };
+    inner.iter().sum::<u64>() as f64 / inner.len().max(1) as f64
 }
 
 fn prepare(path: &PathBuf, limit: Option<usize>) -> (Vec<Vec<u32>>, Vec<Prepared>) {
@@ -138,8 +153,9 @@ fn main() {
             best = best.min(secs);
         }
         let n = launches.len() as f64;
+        let pf = per_field(f);
         println!(
-            "{}: {} launches, {} pairs, {} wrong: {:.3} s, {:.0} launches/s, {:.1} M pairs/s, {:.1} fields/s",
+            "{}: {} launches, {} pairs, {} wrong: {:.3} s, {:.0} launches/s, {:.1} M pairs/s, {:.1} fields/s ({:.0} launches/field)",
             f.file_name().unwrap().to_string_lossy(),
             launches.len(),
             steps,
@@ -147,7 +163,8 @@ fn main() {
             best,
             n / best,
             steps as f64 / best / 1e6,
-            n / best / 1500.0
+            n / best / pf,
+            pf
         );
     }
 }
