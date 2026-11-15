@@ -17,6 +17,9 @@ overlay = { path = "crates/overlay" }
 sha2 = "0.10"
 
 pkt = { path = "crates/pkt" }
+vu = { path = "crates/vu" }
+render = { path = "crates/render" }
+client = { path = "crates/client" }
 
 # overlay interprets ~10^9 EE instructions a run: optimized in debug and test builds too.
 [profile.dev.package.overlay]

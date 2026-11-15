@@ -1,0 +1,19 @@
+[package]
+name = "client"
+description = "The frame pipeline as a library: VU1's start-up from the disc's own microcode chains, a world's frame through pkt -> vu -> gs -> render, and the GS environment zVid sets each frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso.workspace = true
+gamez.workspace = true
+overlay.workspace = true
+pkt.workspace = true
+vu = { path = "../vu" }
+gs.workspace = true
+render = { path = "../render" }
+
+[dev-dependencies]
+oracle.workspace = true
