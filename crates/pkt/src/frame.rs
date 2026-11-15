@@ -40,6 +40,7 @@ const F_APPLY_CLIP: u32 = 1 << 31;
 /// The VIF codes, tags and constants the builders write.
 const STCYCL: u32 = 0x0100_0101;
 const FLUSHA: u32 = 0x1500_0000;
+const DEFAULT_BLEND: u64 = 0x4000_0000_0000_0000;
 /// `NoAltFogBottomV`, `NoAltFogVectorV`.
 const NO_ALT_FOG: [[f32; 4]; 2] = [[0.0, -100_000_000.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]];
 
@@ -442,6 +443,69 @@ impl<'a> Frame<'a> {
         Ok(self.spr.copy(to, sel))
     }
 
+    /// `SaveTextureSelect(select, tex, blend)`: a DMA reference to the select's fourth
+    /// quadword at the saved cursor, and unless the blend is the default or already the
+    /// select's, the blend register's write after it.
+    fn save_select(&mut self, select: u32, tex: u32, blend: u64) -> R<()> {
+        let n = select.wrapping_sub(self.spr.packet).wrapping_sub(1);
+        let t = self.world.texture(self.assets, tex).ok_or("a texture not loaded")?;
+        let alpha = t.select.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let need = if blend != DEFAULT_BLEND && alpha != Some(blend) { 3 } else { 1 };
+        if self.st.saved_n + need > 32 {
+            return Err("the saved texture selects' 32 quadwords overrun".into());
+        }
+        let i = self.st.saved_n;
+        self.st.saved[i] = [
+            Word::V(0x3000_0001),
+            Word::P(Ptr::TexBlock { tex, off: 16 + 48 }),
+            Word::V(STCYCL),
+            Word::V(n.wrapping_add(3) | 0x6C01_8000),
+        ];
+        self.st.saved_n += 1;
+        if need == 3 {
+            self.st.saved[i + 1] = q([0x1000_0001, 0, STCYCL, n.wrapping_add(1) | 0x6C01_8000]);
+            self.st.saved[i + 2] = q([blend as u32, (blend >> 32) as u32, 0x42, 0]);
+            self.st.saved_n += 2;
+        }
+        Ok(())
+    }
+
+    /// `VuSpecularMap(&p, tag)`: a command, the band's texture select (or the default
+    /// specular texture's) saved with the default blend, then `VuSpecularSetup` -- whose
+    /// frame (`func_00307700`) crosses the band's direction with an `up` vector two of
+    /// whose lanes are the stack's leftovers (the original's, as the decomp has it): the
+    /// frame's sixteen words are [`Word::Unknown`] but for the camera's position written
+    /// over their w lanes.
+    fn specular_map(&mut self, cursor: &mut u32, tag: u32, band: &gamez::world::Material) -> R<bool> {
+        let p = *cursor;
+        if !(p + 12 < self.st.room_end) {
+            return Ok(false);
+        }
+        let ctx = self.st.ctx;
+        self.command(p, tag, ctx, 1);
+        let tex = band
+            .tex
+            .or(self.world.spec_map_texture)
+            .ok_or("a specular map with no texture (null)")?;
+        let qp = p + 1;
+        self.copy_select(qp, tex)?;
+        self.save_select(qp, tex, DEFAULT_BLEND)?;
+        for i in 6..10 {
+            self.spr.set(qp + i, [Word::Unknown; 4]);
+        }
+        self.spr.set_word(qp + 10, 0, Word::V(band.f(0x10).to_bits()));
+        self.spr.set_word(qp + 10, 1, Word::V(band.f(0x30).to_bits()));
+        self.spr.set_word(qp + 10, 3, Word::V(band.f(0x34).to_bits()));
+        let c = &self.cam.matrix;
+        let pos = vu0::apply(&self.st.w2m, &[c[12], c[13], c[14], 1.0]);
+        self.spr.set_word(qp + 6, 3, Word::V(pos[0].to_bits()));
+        self.spr.set_word(qp + 7, 3, Word::V(pos[1].to_bits()));
+        self.spr.set_word(qp + 8, 3, Word::V(pos[2].to_bits()));
+        self.spr.set(qp + 9, qf([band.f(0), band.f(4), band.f(8), band.f(0xC)]));
+        *cursor = qp + 11;
+        Ok(true)
+    }
+
     /// `VuExecuteState0(p)`: a flush when no select was saved, the head tagged with the
     /// packet's length, the saved selects' references after it and a flush.
     fn execute_state0(&mut self, mut p: u32) -> u32 {
@@ -614,23 +678,28 @@ impl<'a> Frame<'a> {
         Ok(true)
     }
 
-    /// `VuMapPasses(p, detail)` with no multipass map on (op 15's lists are empty).
-    fn map_passes(&mut self, mut p: u32, detail: Option<&Layer>) -> R<u32> {
-        let tag = if self.st.flavour != 0 { 48 } else { 50 };
+    /// `VuMapPasses(p, detail)`: the detail layer's pass, then the specular map's (op 15's
+    /// light, shadow and projected lists are empty) -- the first out of room ends them.
+    fn map_passes(&mut self, mut p: u32, detail: Option<&Layer>, band: Option<&gamez::world::Material>) -> R<u32> {
+        let (dt, st) = if self.st.flavour != 0 { (48, 52) } else { (50, 54) };
         let ok = match detail {
-            Some(l) => self.detail_map(&mut p, tag, l)?,
+            Some(l) => self.detail_map(&mut p, dt, l)?,
             None => true,
         };
         if ok {
             let ctx = self.st.ctx;
             p = self.command(p, 114, ctx, 1);
+            if let Some(b) = band {
+                self.specular_map(&mut p, st, b)?;
+            }
         }
         let ctx = self.st.ctx;
         Ok(self.command(p, 116, ctx, 1))
     }
 
     /// `VuBatchProgram(p, multipass, detail)`.
-    fn batch_program(&mut self, mut p: u32, h: &Head, multipass: bool, detail: Option<&Layer>) -> R<u32> {
+    fn batch_program(&mut self, mut p: u32, h: &Head, band: Option<&gamez::world::Material>, detail: Option<&Layer>) -> R<u32> {
+        let multipass = band.is_some();
         let start = p;
         let extra = detail.is_some() && self.st.details_draw || multipass;
         let lit = self.st.lighting && h.flags & (1 << 4) != 0;
@@ -673,7 +742,7 @@ impl<'a> Frame<'a> {
                 }
                 p = self.command(p, 40, c, 1);
                 if multipass || detail.is_some() {
-                    p = self.map_passes(p, detail)?;
+                    p = self.map_passes(p, detail, band)?;
                 }
             } else {
                 p = self.command(p, 2, 0, 1);
@@ -698,7 +767,7 @@ impl<'a> Frame<'a> {
                 }
                 p = self.command(p, 42, c, 1);
                 if multipass || detail.is_some() {
-                    p = self.map_passes(p, detail)?;
+                    p = self.map_passes(p, detail, band)?;
                 }
                 let c = self.st.ctx;
                 p = self.command(p, 76, c, 1);
@@ -807,10 +876,23 @@ impl<'a> Frame<'a> {
         } else {
             false
         };
+        // the multipass maps: op 15's light, shadow and projected lists are empty, so only the
+        // specular map's switch -- a resolved material band (type 2) -- can be on
+        let mut band = None;
         if self.st.apply_multipass && h.flags & 0x4000 != 0 && h.material != 0 {
-            return Err("a multipass visual's material band (the world's material table)".into());
+            let b = self
+                .world
+                .materials
+                .get(h.material as usize - 1)
+                .ok_or("a material index past the table (null)")?;
+            if b.ty() == 2 {
+                if b.unresolved {
+                    return Err("a specular band whose texture word the data never resolved".into());
+                }
+                band = Some(b);
+            }
         }
-        let multipass = false;
+        let multipass = band;
         let p = self.begin();
         let p = self.object_setup(p, &h);
         let p = self.execute_state0(p);

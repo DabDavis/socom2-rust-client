@@ -162,6 +162,8 @@ struct Counts {
     vif: u64,
     gif: u64,
     gif_qw: u64,
+    vu_stopped: u64,
+    unknown: u64,
     refused: HashMap<String, u64>,
 }
 
@@ -372,7 +374,7 @@ impl vu::VifHost for Gif {
 /// groups: (packets, quadwords) that agree, or the first difference.
 /// `perturb` (a negative control): the camera block's world-to-screen matrix's first element
 /// a thousandth larger in the stream fed.
-fn vu_frame(fr: &Frame, t: &oracle::OracleRender, frame: &[Vec<Q>], rel: &Reloc, perturb: bool) -> Result<(u64, u64), String> {
+fn vu_frame(fr: &Frame, t: &oracle::OracleRender, frame: &[Vec<Q>], rel: &Reloc, perturb: bool) -> Result<(u64, u64, bool), String> {
     let s = t.vu.as_ref().ok_or("no VU snapshot")?;
     let mut vif = vu::Vif1::from_state_words(&s.vif).ok_or("a short VIF1 state")?;
     let mut v = vu::Vu1::new();
@@ -410,6 +412,11 @@ fn vu_frame(fr: &Frame, t: &oracle::OracleRender, frame: &[Vec<Q>], rel: &Reloc,
     let (mut np, mut nq) = (0u64, 0u64);
     for (g, (m, o)) in mine.iter().zip(theirs).enumerate() {
         let stream = pkt::vif::stream(fr.world, fr.assets, m).map_err(|e| format!("group {g}: the VIF walk {e}"))?;
+        if stream.contains(&Word::Unknown) {
+            // a word this side cannot know (the specular frame's stack leftovers): VU1 from
+            // here on is not this side's to follow
+            return Ok((np, nq, true));
+        }
         let words: Option<Vec<u32>> = stream.iter().map(|w| rel.concrete(*w)).collect();
         let mut words = words.ok_or_else(|| format!("group {g}: a pointer no comparison placed"))?;
         if perturb && g == 0 {
@@ -435,7 +442,7 @@ fn vu_frame(fr: &Frame, t: &oracle::OracleRender, frame: &[Vec<Q>], rel: &Reloc,
             nq += data.len() as u64;
         }
     }
-    Ok((np, nq))
+    Ok((np, nq, false))
 }
 
 /// The cameras a map is drawn from, with the regions each may see: over the world's
@@ -529,9 +536,10 @@ fn every_frame() {
             if t.vu.is_some() {
                 vu_control += vu_frame(&fr, &t, &frame, &rel, true).is_err() as u32;
                 match vu_frame(&fr, &t, &frame, &rel, false) {
-                    Ok((p, q)) => {
+                    Ok((p, q, stopped)) => {
                         n.gif += p;
                         n.gif_qw += q;
+                        n.vu_stopped += stopped as u64;
                     }
                     Err(why) => fails.push(format!("{db} camera {ci} through VU1: {why}")),
                 }
@@ -552,6 +560,7 @@ fn every_frame() {
                 }
             }
         }
+        n.unknown += rel.unknown;
         eprintln!(
             "{db}: {} visuals, {} translucent, {} kicks",
             n.visuals - before.0,
@@ -566,9 +575,10 @@ fn every_frame() {
         n.frames, n.atoms, n.nodes, n.visuals, n.alpha, n.kicks, n.qw, n.vif
     );
     eprintln!(
-        "through VU1 (the game's microcode, this side's VIF1 + VU1 against the port's): {} XGKICKs, {} quadwords; negative control (the camera block's matrix 0.1% off) differs on {} frames",
-        n.gif, n.gif_qw, vu_control
+        "through VU1 (the game's microcode, this side's VIF1 + VU1 against the port's): {} XGKICKs, {} quadwords ({} frames followed only to a word this side cannot know); negative control (the camera block's matrix 0.1% off) differs on {} frames",
+        n.gif, n.gif_qw, n.vu_stopped, vu_control
     );
+    eprintln!("words not compared (the specular frame's stack leftovers): {}", n.unknown);
     let mut r: Vec<_> = n.refused.iter().collect();
     r.sort();
     for (why, k) in r {

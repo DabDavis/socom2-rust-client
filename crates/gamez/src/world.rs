@@ -494,6 +494,44 @@ pub struct World {
     /// `LOD_Object`: the bands (`CLOD_band`, 0x20 bytes each) `m_LOD_Object.Read` reads
     /// whole; `None` where the key's size is no multiple of a band (the read overruns).
     pub lod: Option<Vec<[u8; 0x20]>>,
+    /// `Material_Palette`: `m_Material_Object.Read`'s bands, in order.
+    pub materials: Vec<Material>,
+    /// `CVisual::m_specMapTexture`: LoadWorld's last texture of an autoloaded library (not
+    /// the font's) whose name holds "map" and "specular_map".
+    pub spec_map_texture: Option<u32>,
+}
+
+/// A material band (`CMaterial_band`, 0x3C bytes): its `dat` over the constructor's,
+/// its `tex_name` resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    /// The band's bytes as Read leaves them (type 2 and the name's ownership cleared once
+    /// resolved; the name's word is the console's pointer, not kept).
+    pub dat: [u8; 0x3C],
+    /// Its texture, when resolved (`m_tex`; none: the default specular texture at draw).
+    pub tex: Option<u32>,
+    /// The name's word holds what the data did not resolve (a `dat` pointer with no
+    /// `tex_name` key): the game reads through it.
+    pub unresolved: bool,
+}
+
+impl Material {
+    pub fn f(&self, at: usize) -> f32 {
+        f32::from_le_bytes(self.dat[at..at + 4].try_into().unwrap())
+    }
+    pub fn ty(&self) -> i32 {
+        i32::from_le_bytes(self.dat[0x14..0x18].try_into().unwrap())
+    }
+}
+
+/// `CMaterial_band()`: rgb, opacity, intensity, type 0; colour (0, 1, 0, 0); falloff 0.8
+/// and its inverse.
+fn default_band() -> [u8; 0x3C] {
+    let mut b = [0u8; 0x3C];
+    b[0x24..0x28].copy_from_slice(&1f32.to_le_bytes());
+    b[0x30..0x34].copy_from_slice(&0.8f32.to_le_bytes());
+    b[0x34..0x38].copy_from_slice(&(1.0f32 / 0.8f32).to_le_bytes());
+    b
 }
 
 impl World {
@@ -664,6 +702,44 @@ impl Engine {
                 a.lib_ref(files, k.name.as_deref().unwrap_or_default())?;
             }
         }
+        // CMaterial_Object::Read (after the libraries: its names resolve against their
+        // textures; the default specular texture is the last world's, cleared at unload)
+        let mut materials = vec![];
+        if let Some(mp) = z.root.find(b"Material_Palette") {
+            for sub in &mp.children {
+                let mut dat = default_band();
+                if let Some(k) = sub.find(b"dat")
+                    && let Fetched::Read(b) = z.fetch_size(k, 0x3C)
+                {
+                    dat.copy_from_slice(b);
+                }
+                let mut name: Option<Vec<u8>> = None;
+                if let Some(k) = sub.find(b"tex_name")
+                    && k.size > 0
+                    && let Fetched::Read(b) = z.fetch_size(k, k.size as usize)
+                {
+                    name = Some(b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec());
+                }
+                let word = u32::from_le_bytes(dat[0x38..0x3C].try_into().unwrap());
+                let mut m = Material {
+                    dat,
+                    tex: None,
+                    unresolved: false,
+                };
+                if m.dat[0x1C] & 1 != 0 {
+                    match &name {
+                        Some(n) => m.tex = a.find_texture(n),
+                        None if word != 0 => m.unresolved = true,
+                        None => {}
+                    }
+                    m.dat[0x14..0x18].copy_from_slice(&2i32.to_le_bytes());
+                    m.dat[0x1C] &= !1;
+                } else if m.ty() == 2 {
+                    m.unresolved = word != 0; // m_tex the disc's word
+                }
+                materials.push(m);
+            }
+        }
         // the lights, then the world's tree
         for list in [&b"light_list"[..], b"world_tree"] {
             if let Some(l) = z.root.find(list) {
@@ -790,6 +866,20 @@ impl Engine {
         if refused {
             return None;
         }
+        // LoadWorld's map textures: the specular one
+        let mut spec_map_texture = None;
+        for (l, lib) in a.libs.iter().enumerate() {
+            let font = lib.name.windows(4).any(|w| w == b"font");
+            if font || !lib.autoload {
+                continue;
+            }
+            for (t, name) in lib.textures.iter().enumerate() {
+                let has = |s: &[u8]| name.windows(s.len()).any(|w| w == s);
+                if has(b"map") && has(b"specular_map") {
+                    spec_map_texture = Some((l as u32) << 16 | t as u32);
+                }
+            }
+        }
         Some(Some(World {
             loaded,
             tree: world,
@@ -798,6 +888,8 @@ impl Engine {
             camera,
             global_light,
             lod,
+            materials,
+            spec_map_texture,
         }))
     }
 }
