@@ -508,6 +508,10 @@ pub struct World {
     /// `grid_params`' cell size and counts (x, z): the grid's origin is the world's box's
     /// minimum when it is made, 0.
     pub grid: (f32, i32, i32),
+    /// The grid itself: each cell's atoms and clutter ([`crate::grid`]).
+    pub cells: crate::grid::Grid,
+    /// `m_numNoFarClipNodes` (GenerateLandmarkList's count).
+    pub no_far_clip: u32,
 }
 
 /// A material band (`CMaterial_band`, 0x3C bytes): its `dat` over the constructor's,
@@ -689,6 +693,8 @@ impl Engine {
         if cx.max(0) as i64 * cy.max(0) as i64 >= 8192 {
             return None;
         }
+        let wb = crate::grid::bbox_of(&world.params);
+        let mut cells = crate::grid::Grid::new([wb[0], wb[1], wb[2]], dim, cx, cy);
         for zi in 0..cy {
             for xi in 0..cx {
                 let idx = xi.clamp(0, cx - 1) + zi.clamp(0, cy - 1) * cx;
@@ -780,6 +786,26 @@ impl Engine {
                         .walk_mut(&mut |n| n.set_flags(n.flags() | F_CLUTTER | F_DYNAMIC_LIGHT));
                 }
             }
+            // the props, each handed to the cells its box covers
+            let libs = &mut a.libs;
+            let find = |name: &[u8]| {
+                libs.iter().enumerate().find_map(|(l, lib)| {
+                    lib.models
+                        .iter()
+                        .position(|m| m.node.name.eq_ignore_ascii_case(name))
+                        .map(|m| (l, m))
+                })
+            };
+            let mut found = vec![];
+            for k in &root.children {
+                found.push(find(k.name.as_deref().unwrap_or_default()));
+            }
+            let mut i = 0;
+            cells.read_clutter(&cz, root, |_| {
+                let r = found[i].map(|(l, m)| ((l, m), &mut libs[l].models[m].node as *mut Node));
+                i += 1;
+                r
+            })?;
         }
 
         // LoadWorld: the hookups, library by library
@@ -828,24 +854,73 @@ impl Engine {
         }
 
         // DismemberWorldModel: its children the world's, the model deleted
+        let mut dismembered = world.children.len();
         if let Some((l, m)) = a.find_model(b"worldmodel") {
             let wm = a.libs[l].models.remove(m);
             world.children.extend(wm.node.children);
         }
+        // m_numNoFarClipNodes: the tree's nodes with visuals, neither landmarks nor clipped
+        let mut no_far = 0u32;
+        world.walk(&mut |n: &Node| {
+            if n.flags() & F_HAS_VISUALS != 0 && n.flags() & F_LANDMARK == 0 && n.flags() & (1 << 31) == 0 {
+                no_far += 1;
+            }
+        });
 
         // GenerateLandmarkList
         let mut found: Vec<Vec<usize>> = vec![];
         let identity: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
         landmarks_search(&mut world, &identity, &mut vec![], &mut found, 0)?;
+        // a landmark that stays (bump-mapped) still had SetMatrix: a world child is moved in the
+        // grid (UpdateGrid), to the front of its cells, in the search's order
+        let mut moved: Vec<usize> = found
+            .iter()
+            .filter(|p| p.len() == 1)
+            .map(|p| p[0])
+            .filter(|&i| world.children[i].flags() & F_BUMPMAP != 0)
+            .collect();
+        let mut removed_direct: Vec<usize> = vec![];
         let mut landmarks = vec![];
         for path in found.iter().rev() {
             let n = at_path(&mut world, path);
             if n.flags() & F_LANDMARK != 0 && n.flags() & F_BUMPMAP == 0 {
                 let (last, up) = path.split_last().unwrap();
+                if up.is_empty() {
+                    removed_direct.push(*last);
+                    if *last < dismembered {
+                        dismembered -= 1;
+                    }
+                }
                 landmarks.push(at_path(&mut world, up).children.remove(*last));
             }
         }
         landmarks.reverse();
+
+        // the grid's atoms: each remaining child as AddChild / DismemberWorldModel inserted it
+        let world_box = crate::grid::bbox_of(&world.params);
+        for (i, c) in world.children.iter().enumerate() {
+            if c.ty() == 10 {
+                continue;
+            }
+            let bbox = if c.flags() & (1 << 30) != 0 {
+                if i < dismembered {
+                    return None; // inserted before its parent is the world
+                }
+                world_box
+            } else {
+                c.bbox()
+            };
+            cells.insert(i, &c.matrix(), &bbox);
+        }
+        for m in moved.iter_mut() {
+            *m -= removed_direct.iter().filter(|&&r| r < *m).count();
+        }
+        for &i in &moved {
+            let c = &world.children[i];
+            let bbox = if c.flags() & (1 << 30) != 0 { world_box } else { c.bbox() };
+            cells.remove(i);
+            cells.insert(i, &c.matrix(), &bbox);
+        }
 
         // InheritRegionMasks(0, 0)
         inherit_region_masks(&mut world, 0, 0);
@@ -900,6 +975,8 @@ impl Engine {
             materials,
             spec_map_texture,
             grid: (dim, cx, cy),
+            cells,
+            no_far_clip: no_far,
         }))
     }
 }

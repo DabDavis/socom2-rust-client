@@ -465,6 +465,114 @@ impl Oracle {
         })
     }
 
+    /// Op 17: `CPipe::RenderWorld` itself for a camera (op 15's request less the atom range, plus
+    /// zVid's frame number, nonzero in its low 14 bits).
+    pub fn render_world(&mut self, camera: &[f32; 16], hfov: f32, flags: u32, regions: u32, frame: u32) -> Option<OracleWorldFrame> {
+        let mut v = flags.to_le_bytes().to_vec();
+        for f in camera {
+            v.extend(f.to_le_bytes());
+        }
+        v.extend(hfov.to_le_bytes());
+        v.extend(regions.to_le_bytes());
+        v.extend(frame.to_le_bytes());
+        let (st, mut r) = self.call(17, &v);
+        if st == 0 {
+            return None;
+        }
+        r.vu = flags & 4 != 0;
+        let zvid = (r.u(), r.u(), r.fs(4));
+        let camera = r.camera();
+        let lists = [r.u(), r.u(), r.u()];
+        let (cells, clutter, landmarks, lod_filter) = (r.u(), r.u(), r.u(), r.u());
+        let vu = r.vu.then(|| r.vustate());
+        let frame_time = r.f();
+        let (result, cells_drawn, delayed, clutter_drawn, polys) = (r.i(), r.u(), r.u(), r.u(), r.u());
+        let cmds: Vec<(bool, i32, i32)> = (0..r.u()).map(|_| (r.i() != 0, r.i(), r.i())).collect();
+        let mut chains = vec![];
+        for c in &cmds {
+            if c.1 == -1 {
+                continue;
+            }
+            chains.push((r.i() != 0).then(|| r.chain()));
+        }
+        let light_scale = r.f();
+        let add_color = r.fs(3);
+        let statics = r.take(4 * 4 + 16 * 4 + 2 + 4 + 4 + 4).to_vec();
+        let mut trace = vec![];
+        for _ in 0..r.u() {
+            let kind = r.take(1)[0];
+            let at = r.u();
+            let name = if kind <= 5 { r.bytes() } else { None };
+            trace.push((kind, at, name));
+        }
+        let kicks = r.kicks();
+        Some(OracleWorldFrame {
+            vu,
+            zvid,
+            camera,
+            lists,
+            cells,
+            clutter,
+            landmarks,
+            lod_filter,
+            frame_time,
+            result,
+            cells_drawn,
+            delayed,
+            clutter_drawn,
+            polys,
+            cmds,
+            chains,
+            light_scale,
+            add_color,
+            statics,
+            trace,
+            kicks,
+        })
+    }
+
+    /// Op 18: the world's grid as LoadWorld left it.
+    pub fn grid(&mut self) -> Option<OracleGrid> {
+        let (st, mut r) = self.call(18, &[]);
+        if st == 0 {
+            return None;
+        }
+        let origin = [r.f(), r.f(), r.f()];
+        let (dim, cx, cy, cell_tol, clutter_tol, no_far) = (r.f(), r.i(), r.i(), r.f(), r.f(), r.u());
+        let mut cells = vec![];
+        for _ in 0..r.u() {
+            let name = r.bytes();
+            let atoms = (0..r.u()).map(|_| (r.i(), r.bytes().unwrap_or_default())).collect();
+            let mut c = OracleCell {
+                name,
+                atoms,
+                ..Default::default()
+            };
+            if r.take(1)[0] != 0 {
+                c.visuals = r.i();
+                c.reflective = r.take(1)[0] != 0;
+                for l in 0..2 {
+                    let (repel, max_far, front) = (r.take(1)[0] != 0, r.f(), r.i());
+                    let ids = (0..r.u()).map(|_| r.u()).collect();
+                    c.lists[l] = (repel, max_far, front, ids);
+                }
+            }
+            cells.push(c);
+        }
+        let clutter = (0..r.u()).map(|_| (r.take(0x64).to_vec(), r.bytes(), r.i())).collect();
+        Some(OracleGrid {
+            origin,
+            dim,
+            cx,
+            cy,
+            cell_tol,
+            clutter_tol,
+            no_far,
+            cells,
+            clutter,
+        })
+    }
+
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
     }
@@ -487,28 +595,7 @@ impl Oracle {
             let (cmd, buf, ok) = (r.u(), r.i(), r.i() != 0);
             let mut chain = None;
             if ok && cmd == 1 && r.i() != 0 {
-                let status = r.i();
-                let nq = r.u() as usize;
-                let raw: Vec<[u32; 4]> = (0..nq).map(|_| [r.u(), r.u(), r.u(), r.u()]).collect();
-                let refs = (0..r.u())
-                    .map(|_| OracleRef {
-                        at: r.u(),
-                        qwc: r.u(),
-                        kind: r.i(),
-                        item: (r.i(), r.i()),
-                        offset: r.u(),
-                    })
-                    .collect();
-                let n = r.u() as usize;
-                let gif = r
-                    .take(n)
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|w| u32::from_le_bytes(*w))
-                    .collect::<Vec<_>>();
-                let gif = gif.as_chunks::<4>().0.to_vec();
-                chain = Some(OracleChain { status, raw, refs, gif });
+                chain = Some(r.chain());
             }
             out.cmds.push((cmd, buf, ok, chain));
         }
@@ -553,6 +640,72 @@ impl Oracle {
     }
 }
 
+/// Op 17's answer: RenderWorld's frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleWorldFrame {
+    pub vu: Option<OracleVu>,
+    pub zvid: (u32, u32, Vec<f32>),
+    pub camera: OracleCamera,
+    /// The world's light maps, shadow casters, shadow maps.
+    pub lists: [u32; 3],
+    /// The world's cells, clutter entries (both lists of every cell), landmarks; `m_LODFilter`.
+    pub cells: u32,
+    pub clutter: u32,
+    pub landmarks: u32,
+    pub lod_filter: u32,
+    /// `data_004A449C`, the frame time UpdateLightTints steps by.
+    pub frame_time: f32,
+    /// RenderWorld's result (the buffer set), the cells its walks pushed, the delayed nodes, the
+    /// clutter entries stamped with the frame, `m_polys`.
+    pub result: i32,
+    pub cells_drawn: u32,
+    pub delayed: u32,
+    pub clutter_drawn: u32,
+    pub polys: u32,
+    /// The texture commands queued: (flush, the buffer loaded, the buffer signalled), -1 none.
+    pub cmds: Vec<(bool, i32, i32)>,
+    /// Each load's buffer's chain after the frame, in command order.
+    pub chains: Vec<Option<OracleChain>>,
+    pub light_scale: f32,
+    pub add_color: Vec<f32>,
+    /// After the frame: m_lensScale (4 f32), m_lightTint (16), the tint switch and fade (u8 each),
+    /// the ambient (f32), m_customGlobalLightIdx, 0x4B4EB8 (i32), as sent.
+    pub statics: Vec<u8>,
+    /// The walk: (kind, the kick it starts at, the node's name): 1 RenderAtom, 2 RenderNode, 3
+    /// RenderCell, 4 RenderMesh, 5 CClutter::Render, 6 CVisual::Render, 7 VuUpdate, 8
+    /// CAlpha::Render, 9 RenderDelayedNodes.
+    pub trace: Vec<(u8, u32, Option<Vec<u8>>)>,
+    /// Every kick of the frame, in order.
+    pub kicks: Kicks,
+}
+
+/// Op 18's grid.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OracleGrid {
+    pub origin: [f32; 3],
+    pub dim: f32,
+    pub cx: i32,
+    pub cy: i32,
+    pub cell_tol: f32,
+    pub clutter_tol: f32,
+    pub no_far: u32,
+    pub cells: Vec<OracleCell>,
+    /// Each prop: its 0x64 bytes (matrix, fades, the flag word with its frame stamp masked, the fade
+    /// in, the colour, the inverse scale), its node's name, its holder count.
+    pub clutter: Vec<(Vec<u8>, Option<Vec<u8>>, i32)>,
+}
+
+/// A cell of op 18's grid: its atoms after its own (the world child's index, -1 none, and name),
+/// its visuals, the reflective bit, both clutter lists (repel, farthest fade, the front count, ids).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OracleCell {
+    pub name: Option<Vec<u8>>,
+    pub atoms: Vec<(i32, Vec<u8>)>,
+    pub visuals: i32,
+    pub reflective: bool,
+    pub lists: [(bool, f32, i32, Vec<u32>); 2],
+}
+
 /// op 16: a library's textures' states and its palettes' (gsaddr, id).
 pub type OracleTexLib = (Vec<OracleTexState>, Vec<(u32, u32)>);
 /// op 16: a handle no library holds -- its texture's name, [width, height, format, m_size], pixels, state.
@@ -574,7 +727,7 @@ pub struct OracleTexMgr {
     pub extra: Vec<Option<OracleExtra>>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OracleChain {
     pub status: i32,
     /// the chain's quadwords; a ref tag's word 1 is the host pointer
@@ -942,6 +1095,60 @@ impl Reader {
             vec![]
         };
         Kicks { kicks, vif, status, gif }
+    }
+    /// A chain as op 16's `put_chain` sends it.
+    pub fn chain(&mut self) -> OracleChain {
+        let status = self.i();
+        let nq = self.u() as usize;
+        let raw: Vec<[u32; 4]> = (0..nq).map(|_| [self.u(), self.u(), self.u(), self.u()]).collect();
+        let refs = (0..self.u())
+            .map(|_| OracleRef {
+                at: self.u(),
+                qwc: self.u(),
+                kind: self.i(),
+                item: (self.i(), self.i()),
+                offset: self.u(),
+            })
+            .collect();
+        let n = self.u() as usize;
+        let gif = self
+            .take(n)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect::<Vec<_>>();
+        let gif = gif.as_chunks::<4>().0.to_vec();
+        OracleChain { status, raw, refs, gif }
+    }
+    /// The camera block ops 15 and 17 send.
+    pub fn camera(&mut self) -> OracleCamera {
+        OracleCamera {
+            params: self.take(0x90).to_vec(),
+            trig: self.fs(8),
+            scrz: self.f(),
+            landmark_far: self.f(),
+            zoom_scale: self.f(),
+            guard_band: self.fs(8),
+            mtxset: self.fs(64),
+            clipset: self.fs(28),
+            screen: self.fs(6),
+            clip_volume: self.fs(4),
+            fog_alt: self.fs(16),
+            vu_fog_alt: self.fs(16),
+            fov_mask: self.u(),
+            region_test: self.take(1)[0] != 0,
+            see_regions: self.u(),
+        }
+    }
+    /// VIF1's and VU1's state (flag 4).
+    pub fn vustate(&mut self) -> OracleVu {
+        let n = self.u() as usize;
+        let vif = (0..n).map(|_| self.u()).collect();
+        let regs = (0..157).map(|_| self.u()).collect();
+        let mem = (0..4096).map(|_| self.u()).collect();
+        let micro = (0..4096).map(|_| self.u()).collect();
+        OracleVu { vif, regs, mem, micro }
     }
     /// op 16's texture state.
     pub fn texstate(&mut self) -> OracleTexState {
