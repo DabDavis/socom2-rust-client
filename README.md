@@ -18,8 +18,18 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
    the string table's walk, the flags set on load, the visual-key fallback
    (`N<i>_I<k>_V<j>[_L]`, failing it `N<i>_<j>`), instances resolving only against models already
    loaded, the landmark bit tests.
-3. **The renderer** (wgpu), held to the port's frame dumps (`PLAT_FRAMES`: the game's own VU1
-   microcode through a software GS), the front end and a mission.
+3. **The renderer**, the game's own path: the engine builds each visual's DMA/VIF packets
+   (`vis_vu.cpp`, `CVisual::VuUpdate`: the object header, the VU program, the buffers the hookup
+   set), VU1 runs **the game's microcode** on them and XGKICKs GIF packets, the GS draws. Here:
+   - `vu`: a VIF1 + VU1 micro-mode interpreter (the port's `vu_core.inc` model: EQOA's vusim,
+     bit-exact with PCSX2), held bit for bit to VU1 launches recorded from the port's own runs;
+   - `gs` + `render`: the GIF stream into the GS's state, local memory, CLUTs and primitives,
+     drawn with wgpu, held to the port's software GS on recorded fields (memory exactly, frames
+     by image);
+   - the packet builders (`VuObjectSetup`, `VuBatchProgram`, ...) held to a new oracle op;
+   - the microcode at run time: the overlays decrypted off the player's disc by the disc's own
+     DNAS code (as eqoa-rust-client-vanilla's `dnas` crate does EQOA's), none of it in this
+     repository.
 4. Then input, the front end, the simulation, sound, LAN play.
 
 ## Crates
