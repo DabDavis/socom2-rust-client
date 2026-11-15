@@ -130,6 +130,7 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
     let mut f = gamez::files::Files::new(oracle::disc().unwrap());
     let mut n = N::default();
     let mut fails = vec![];
+    let mut controls = 0;
     for game in &maps {
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
         let mut o = oracle::Oracle::open_env(&[("PLAT_VU1", "1")]).unwrap();
@@ -148,8 +149,12 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
         pb.reloc = Reloc::with_base(0x0A00_0000);
         pa.keep_kicks = true;
         pb.keep_kicks = true;
+        let mut first = None;
         for (ci, (cam, regions)) in cameras(&w).iter().enumerate() {
             let t = o.render_world(cam, 0.0, 4, *regions, 1).expect("op 17 refused");
+            if ci == 0 {
+                first = Some(t.kicks.gif.clone());
+            }
             let sa = pa.world_frame(&w, &e.assets, cam, 0.0, *regions);
             pb.world_frame(&w, &e.assets, cam, 0.0, *regions);
             n.frames += 1;
@@ -192,6 +197,21 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
                 n.qw += a.len() as u64;
             }
         }
+        // the negative control: the first camera a hundredth of a unit along x, from a fresh
+        // start-up -- its XGKICKs must differ from the port's
+        let (cam, regions) = cameras(&w)[0];
+        let mut m = cam;
+        m[12] += 0.01;
+        let mut pc = Pipeline::new(&ovl).unwrap();
+        pc.keep_kicks = true;
+        pc.world_frame(&w, &e.assets, &m, 0.0, regions);
+        if let Some(theirs) = &first {
+            let same = pc.kicks.len() == theirs.len()
+                && pc.kicks.iter().zip(theirs).all(|((q, a), (q2, d))| {
+                    q == q2 && a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() == *d
+                });
+            controls += !same as u32;
+        }
         eprintln!("{db}: {} frames, {} XGKICKs so far", n.frames, n.packets);
         o.package("");
     }
@@ -202,5 +222,7 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
     for x in fails.iter().take(20) {
         eprintln!("FAIL {x}");
     }
+    eprintln!("negative control: the camera moved 0.01 changed the XGKICKs on {controls} of {} maps", maps.len());
     assert!(fails.is_empty(), "{} frames differ", fails.len());
+    assert!(n.frames == 0 || controls > 0, "the negative control never differed");
 }
