@@ -1376,10 +1376,12 @@ impl<'a> Frame<'a> {
     /// `RenderVisual(node, fov)`.
     fn visuals(&mut self, atom: &Node, node: &Node, fov: u32) -> R<()> {
         let m = self.top();
-        let opacity = *self.opacity.last().unwrap();
+        let mut opacity = *self.opacity.last().unwrap();
         for (vi, vr) in node.visuals.iter().enumerate() {
             let v = vr.borrow();
             let h = head_of(&v);
+            // RenderVisual's one `opacity` for all the node's visuals: DrawLOD fades it for the
+            // visuals after (op 15's walk takes a copy per visual; op 17 runs the decomp's)
             let mut op = opacity;
             if h.lod != 0 {
                 let d = self.cam.scaled_range_sq(&[m[12], m[13], m[14]]);
@@ -1387,6 +1389,9 @@ impl<'a> Frame<'a> {
                 if let Some(band) = lod.get(h.lod as usize - 1)
                     && !draw_lod(band, d, &mut op)
                 {
+                    if self.world_mode {
+                        opacity = op;
+                    }
                     self.recs.push(Rec::Visual {
                         index: vi as i32,
                         state: 0,
@@ -1398,6 +1403,9 @@ impl<'a> Frame<'a> {
                     });
                     continue;
                 }
+            }
+            if self.world_mode {
+                opacity = op;
             }
             self.st.fog_enable = self.do_fog && h.flags & 2 != 0;
             let mut range = 0.0;
