@@ -49,3 +49,21 @@ that cannot fail will lie).
     child's params over it; `m_list` gets the nested ones before the outer.
   - `CFileIO::Open` upper-cases and re-joins the path with `\\` (`MakeFileName`) before the
     package lookup, and falls back to the disc when the package has no such file.
+- `overlay` runs the disc's own boot to decrypt the engine (never a decryptor of our own, never
+  socom-unzipped's code: it is GPL-3.0, this repository MIT -- read it, write from the MIPS). Its
+  traps:
+  - Run the loader, not its four DNAS calls: `0x1C59C0` does the file reads, DNAS.BIN's init,
+    the calls and the inflate, and gets the arguments right by construction. DNAS.BIN's 131
+    self-encrypting blocks need no static pass here: each decrypts itself on entry and
+    re-encrypts on exit, and `Mem` decodes a rewritten word again (the Python harness decrypts
+    them ahead and disables the decryptors; that is its choice, not the disc's need).
+  - Take each image at `0x181D80(image, len)`, the step after the inflate, and do NOT run it:
+    it zeroes the `.bss` and calls each pointer in the header's `[+0x18, +0x1C)` (`0x182840`: the
+    overlay's static constructors, engine code that changes the image's data). The reference images are the inflate's output exactly.
+  - Stub only `_InitSys`'s kernel patch search (`0x1AC9D8`), not `_InitSys`: it also creates
+    the libc lock semaphores (`0x1AC8C0`), without which `malloc` waits on semaphore 0 forever.
+  - The console identity S-commands (0x22/0x24/0x26) and the clock (0x01) are made up: the
+    disc's package is not personalized, and the digests prove the output does not depend on
+    them. A memory card's package would be (it was encrypted for the console that saved it).
+  - An unknown syscall or RPC is an error naming itself, never a silent 0: that is how each
+    stand-in was found, one at a time.

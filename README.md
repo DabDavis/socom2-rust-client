@@ -26,7 +26,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
    - the packet builders (`VuObjectSetup`, `VuBatchProgram`, ...) held to a new oracle op;
    - the microcode at run time: the overlays decrypted off the player's disc by the disc's own
      DNAS code (as eqoa-rust-client-vanilla's `dnas` crate does EQOA's), none of it in this
-     repository.
+     repository -- **done** (`overlay`: ~1.02 billion instructions interpreted, ~11 s release,
+     then instant from the cache).
 4. Then input, the front end, the simulation, sound, LAN play.
 
 ## Crates
@@ -35,6 +36,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 |---|---|---|
 | `iso` | ISO 9660 reader (eqoa-rust-client-vanilla's) | the disc |
 | `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch/FetchLIP, `package` CPackage, `files` CFileIO::Open's lookup, `tex` CTexture::Read and CTexPalette::Read, `node` CModel::Create's scene graph, `vis` hookupVisuals / hookupMesh / SetBuffer, `world` LoadWorld | oracle ops 1-14 |
+| `overlay` | the engine's two overlays (OVL1 `ftscore` at 0x1E7000, OVL2 `zsealetc` at 0x4C5380: all the engine's code, its VU1 microcode among it) decrypted off the player's disc by running the disc's own boot -- MAIN's crt0, `sceCdInit`, the loader's disc path (`0x1C59C0`), DNAS.BIN self-decrypting as it runs, MAIN's own inflate -- in an EE interpreter (eqoa-rust-client-vanilla's `dnas` CPU); syscalls, SIF RPC and the IOP's file server answered in HLE. `overlay::overlays(&mut iso)`; kept in the platform cache dir (`$SOCOM_CACHE`) | the decomp's `extracted/overlays/` (`decrypt_overlays.py`), byte for byte, and the r0001 digests |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
 
 ## Status
@@ -59,7 +61,13 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 ```bash
 cargo test                       # unit tests; the oracle tests SKIP without the oracle or the disc
 cargo test --release -p gamez --test oracle -- --nocapture    # ~50 s, disc-wide
+cargo test -p overlay -- --nocapture                           # ~14 s: both overlays from the disc, byte for byte
 ```
+
+The overlay tests need the disc and the reference images (`$SOCOM_OVERLAYS`, the port's env.sh's,
+else `../extracted/overlays`: what the decomp's `tools/decrypt_overlays.py` writes); without them
+they SKIP. `cargo run --release -p overlay --example decrypt` runs the boot and lists every
+stand-in it reached (`--trace`, `$OVERLAY_PROFILE`).
 
 The oracle tests need socom2-native-port built beside this repository (`../socom-port`,
 `make oracle` there; or `$SOCOM_PORT` / `$SOCOM_ORACLE`) with its run files
