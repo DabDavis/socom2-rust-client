@@ -1370,12 +1370,7 @@ fn sel4(lanes: &[u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 /// MAC from four results, the dest's lanes: zero (bits 3..0, x first) and sign (bits 7..4).
 #[inline(always)]
 fn mac_of(v: &[u32; 4], d: u32) -> u32 {
-    let mut mm = 0;
-    for (c, &x) in v.iter().enumerate() {
-        mm |= ((x & 0x7FFF_FFFF == 0) as u32) << (3 - c);
-        mm |= (x >> 31) << (7 - c);
-    }
-    mm & (d | d << 4)
+    fl::mac4(*v) & (d | d << 4)
 }
 
 /// Q became visible (`st.q = q_next`) in a pair's ticks.
@@ -1784,6 +1779,48 @@ fn exec<const NEAR: bool>(
     (target, ViHist::new(written, before, stall, o.rflags))
 }
 
+/// A planned block's pairs, each doing only its work: the plan's visibility events and cycles in
+/// place of the timing. `COV`: count each pair in `coverage`. The branch target, or -1.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_block<const NEAR: bool, const COV: bool>(
+    pairs: &[PairPlan],
+    start: usize,
+    dec: &[Op; MICROP],
+    st: &mut VuState,
+    mem: &mut [u32; MEMQ * 4],
+    r: &mut Timing,
+    model: &Model,
+    kicks: &mut Vec<GifPacket>,
+    coverage: &mut [u64],
+) -> i32 {
+    let c0 = r.cycle;
+    let mut target = -1;
+    for (k, pp) in pairs.iter().enumerate() {
+        let q = (start + k) & (MICROP - 1);
+        if pp.ev & (EV_Q | EV_P) != 0 {
+            if pp.ev & EV_Q != 0 {
+                st.q = r.q_next;
+            }
+            if pp.ev & EV_P != 0 {
+                st.p = r.p_next;
+            }
+        }
+        r.cycle = c0 + pp.cyc;
+        if COV {
+            coverage[q] += 1;
+        }
+        let (t, h) = exec::<NEAR>(&dec[q], st, mem, r, model, q as i32, kicks, pp.stall);
+        if pp.ev & EV_HIST != 0 {
+            r.push_hist(h);
+        }
+        if t >= 0 {
+            target = t;
+        }
+    }
+    target
+}
+
 /// The most ready times ahead a block's start may carry and still be planned.
 const SIG_MAX: usize = 40;
 /// The longest block planned (pairs, its delay slot among them).
@@ -1872,6 +1909,9 @@ struct PairPlan {
 struct Plan {
     start: u16,
     len: u16,
+    /// The run its words were last checked against the decode in (micro memory does not change
+    /// during a run).
+    checked: u32,
     off: u32,
     sig: Sig,
     exit: Sig,
@@ -1886,6 +1926,8 @@ struct Plan {
 /// The plans, kept across launches: dropped when the code changes (`load_micro`,
 /// `code_changed`, a pair's words found changed) or the model's VF latency does.
 struct Plans {
+    /// Runs begun (plans' `checked`).
+    run: u32,
     lat: i32,
     fault: bool,
     plans: Vec<Plan>,
@@ -1901,6 +1943,7 @@ struct Plans {
 impl Plans {
     fn new() -> Self {
         Plans {
+            run: 0,
             lat: 4,
             fault: false,
             plans: Vec::new(),
@@ -1914,6 +1957,7 @@ impl Plans {
     /// Ready for a run with VF latency `lat` (and the planted fault or not): cleared if dropped or
     /// planned for another.
     fn ready_for(&mut self, lat: i32, fault: bool) {
+        self.run = self.run.wrapping_add(1).max(1);
         if self.stale || self.lat != lat || self.fault != fault {
             self.clear();
             self.stale = false;
@@ -2026,6 +2070,7 @@ impl Plans {
             start: start as u16,
             len: len as u16,
             off,
+            checked: 0,
             sig: *sig,
             exit,
             dt: r.t - (1 << 20),
@@ -2145,41 +2190,27 @@ impl Vu1 {
                     }
                 };
                 if let Some(id) = id {
-                    let plan = &plans.plans[id as usize];
+                    let Plans { plans: all, pool, run, .. } = &mut *plans;
+                    let plan = &mut all[id as usize];
                     let (start, len) = (plan.start as usize, plan.len as usize);
-                    let fresh = (0..len).all(|k| {
-                        let q = (start + k) & (MICROP - 1);
-                        let o = &dec[q];
-                        o.valid && o.low == micro[q * 2] && o.up == micro[q * 2 + 1]
-                    });
+                    let fresh = plan.checked == *run
+                        || (0..len).all(|k| {
+                            let q = (start + k) & (MICROP - 1);
+                            let o = &dec[q];
+                            o.valid && o.low == micro[q * 2] && o.up == micro[q * 2 + 1]
+                        });
                     if !fresh {
                         // the code changed under the plans: drop them, step this block
                         plans.clear();
                     } else if steps as usize + len <= MAX_STEPS as usize {
+                        plan.checked = *run;
                         steps += len as u32;
                         let (c0, t0) = (r.cycle, r.t);
-                        let pairs = &plans.pool[plan.off as usize..plan.off as usize + len];
-                        let mut target = -1;
-                        for (k, pp) in pairs.iter().enumerate() {
-                            let q = (start + k) & (MICROP - 1);
-                            if pp.ev & EV_Q != 0 {
-                                state.q = r.q_next;
-                            }
-                            if pp.ev & EV_P != 0 {
-                                state.p = r.p_next;
-                            }
-                            r.cycle = c0 + pp.cyc;
-                            if let Some(c) = coverage {
-                                c[q] += 1;
-                            }
-                            let (t, h) = exec::<NEAR>(&dec[q], state, mem, r, &model, q as i32, &mut kicks, pp.stall);
-                            if pp.ev & EV_HIST != 0 {
-                                r.push_hist(h);
-                            }
-                            if t >= 0 {
-                                target = t;
-                            }
-                        }
+                        let pairs = &pool[plan.off as usize..plan.off as usize + len];
+                        let target = match coverage {
+                            None => run_block::<NEAR, false>(pairs, start, dec, state, mem, r, &model, &mut kicks, &mut []),
+                            Some(c) => run_block::<NEAR, true>(pairs, start, dec, state, mem, r, &model, &mut kicks, c),
+                        };
                         r.t = t0 + plan.dt;
                         r.cycle = c0 + plan.dcycle;
                         r.qp = plan.exit.qp as i32;

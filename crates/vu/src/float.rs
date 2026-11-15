@@ -194,6 +194,12 @@ pub fn msub4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     x4::madd(acc, a, b, true)
 }
 
+/// MAC's bits from four results: zero (bits 3..0, x first), sign (bits 7..4).
+#[inline]
+pub fn mac4(v: [u32; 4]) -> u32 {
+    x4::mac(v)
+}
+
 /// The four-lane forms in SSE2 (x86-64's baseline), under the host's default rounding (to
 /// nearest, no FTZ/DAZ: what Rust assumes), the toward-zero result made exactly:
 ///
@@ -301,6 +307,20 @@ mod x4 {
         unsafe { st(_mm_castps_si128(product(operand(a, false), operand(b, false)))) }
     }
 
+    /// A four-lane mask (lane c at bit c) with lane c at bit 3 - c.
+    const REV: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
+    #[inline(always)]
+    pub fn mac(v: [u32; 4]) -> u32 {
+        unsafe {
+            let x = ld(v);
+            let zero = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFF_FFFF)), _mm_setzero_si128());
+            let z = _mm_movemask_ps(_mm_castsi128_ps(zero)) as usize;
+            let s = _mm_movemask_ps(_mm_castsi128_ps(x)) as usize;
+            REV[z & 15] as u32 | (REV[s & 15] as u32) << 4
+        }
+    }
+
     #[inline(always)]
     pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
         sum(operand(a, false), operand(b, false))
@@ -323,6 +343,15 @@ mod x4 {
     #[inline(always)]
     pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
         std::array::from_fn(|c| super::add(a[c], b[c]))
+    }
+    #[inline(always)]
+    pub fn mac(v: [u32; 4]) -> u32 {
+        let mut mm = 0;
+        for (c, &x) in v.iter().enumerate() {
+            mm |= ((x & 0x7FFF_FFFF == 0) as u32) << (3 - c);
+            mm |= (x >> 31) << (7 - c);
+        }
+        mm
     }
     #[inline(always)]
     pub fn madd(acc: [u32; 4], a: [u32; 4], b: [u32; 4], negate: bool) -> [u32; 4] {
