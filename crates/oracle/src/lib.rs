@@ -88,6 +88,11 @@ impl Drop for Oracle {
 
 impl Oracle {
     pub fn open() -> Option<Oracle> {
+        Oracle::open_env(&[])
+    }
+
+    /// The oracle with variables of its own besides the port's (`PLAT_VU1=1` runs VU1).
+    pub fn open_env(extra: &[(&str, &str)]) -> Option<Oracle> {
         let path = std::env::var("SOCOM_ORACLE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| port().join("build/oracle"));
@@ -97,6 +102,7 @@ impl Oracle {
         }
         let mut child = Command::new(&path)
             .envs(port_env())
+            .envs(extra.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -120,7 +126,11 @@ impl Oracle {
             .unwrap_or_else(|e| panic!("op {op}: the oracle died ({e})"));
         let mut body = vec![0u8; u32::from_le_bytes(n) as usize];
         self.stdout.read_exact(&mut body).unwrap();
-        let mut r = Reader { buf: body, at: 0 };
+        let mut r = Reader {
+            buf: body,
+            at: 0,
+            vu: false,
+        };
         let st = r.i();
         assert!(st >= 0, "op {op}: status {st}");
         (st, r)
@@ -313,6 +323,148 @@ impl Oracle {
     }
 
     /// op 9: `CWorld::GetVersion()`.
+    /// Op 15 on the world op 14 loaded: the camera's matrix (rows), its horizontal field of
+    /// view in degrees (0: the map's), flags (1 cull as RenderNode does, 2 the landmarks too),
+    /// the atoms `first..first + count` (-1 all), the regions the camera may see (0: the
+    /// outdoors alone). `None` when refused (no world).
+    pub fn render(&mut self, camera: &[f32; 16], hfov: f32, flags: u32, first: i32, count: i32, regions: u32) -> Option<OracleRender> {
+        let mut v = flags.to_le_bytes().to_vec();
+        for f in camera {
+            v.extend(f.to_le_bytes());
+        }
+        v.extend(hfov.to_le_bytes());
+        v.extend(first.to_le_bytes());
+        v.extend(count.to_le_bytes());
+        v.extend(regions.to_le_bytes());
+        let (st, mut r) = self.call(15, &v);
+        if st == 0 {
+            return None;
+        }
+        r.vu = flags & 4 != 0;
+        let zvid = (r.u(), r.u(), r.fs(4));
+        let camera = OracleCamera {
+            params: r.take(0x90).to_vec(),
+            trig: r.fs(8),
+            scrz: r.f(),
+            landmark_far: r.f(),
+            zoom_scale: r.f(),
+            guard_band: r.fs(8),
+            mtxset: r.fs(64),
+            clipset: r.fs(28),
+            screen: r.fs(6),
+            clip_volume: r.fs(4),
+            fog_alt: r.fs(16),
+            vu_fog_alt: r.fs(16),
+            fov_mask: r.u(),
+            region_test: r.take(1)[0] != 0,
+            see_regions: r.u(),
+        };
+        let lists = [r.u(), r.u(), r.u()];
+        let vu = r.vu.then(|| {
+            let n = r.u() as usize;
+            let vif = (0..n).map(|_| r.u()).collect();
+            let regs = (0..157).map(|_| r.u()).collect();
+            let mem = (0..4096).map(|_| r.u()).collect();
+            let micro = (0..4096).map(|_| r.u()).collect();
+            OracleVu { vif, regs, mem, micro }
+        });
+        let frame = r.kicks();
+        let statics = r.take(4 * 4 + 16 * 4 + 2 + 4 * 4 + 12).to_vec();
+        let (atoms, world_atoms) = (r.u(), r.u());
+        let mut records = vec![];
+        loop {
+            let k = r.take(1)[0];
+            let rec = match k {
+                0 => break,
+                4 => {
+                    let (atom, fog) = (r.i(), r.i());
+                    let (fov_mask, status) = if fog >= 0 { (r.u(), r.i()) } else { (0, -1) };
+                    Record::Atom {
+                        atom,
+                        fog,
+                        fov_mask,
+                        status,
+                    }
+                }
+                1 => {
+                    let (atom, depth, name, status) = (r.i(), r.i(), r.bytes().unwrap_or_default(), r.i());
+                    let (fov, clip) = if status == 0 || status == 3 { (r.i(), r.u()) } else { (-1, 0) };
+                    let (matrix, opacity) = if status == 0 { (r.fs(16), r.f()) } else { (vec![], 0.0) };
+                    Record::Node {
+                        atom,
+                        depth,
+                        name,
+                        status,
+                        fov,
+                        clip,
+                        matrix,
+                        opacity,
+                    }
+                }
+                3 => {
+                    let (index, state) = (r.i(), r.u());
+                    let mut v = OracleDraw {
+                        index,
+                        state,
+                        ..Default::default()
+                    };
+                    if state == 1 {
+                        v.fog = r.i() != 0;
+                        v.range = r.f();
+                        v.detail = r.i() != 0;
+                        if r.i() != 0 {
+                            v.setup = Some(OracleSetup {
+                                w2m: r.fs(16),
+                                lighting: r.i() != 0,
+                                light_scale: r.f(),
+                                local_lights: r.i() != 0,
+                                nlocal: r.i(),
+                                kicks: r.kicks(),
+                            });
+                        }
+                        v.kicks = r.kicks();
+                    }
+                    Record::Visual(v)
+                }
+                6 => {
+                    let (atom, node, index) = (r.i(), r.bytes().unwrap_or_default(), r.i());
+                    let (fog, lighting, vid) = (r.i() != 0, r.i() != 0, r.i());
+                    let (matrix, w2m) = (r.fs(16), r.fs(16));
+                    let (local_lights, nlocal) = (r.i() != 0, r.i());
+                    let setup = r.kicks();
+                    let kicks = r.kicks();
+                    Record::Alpha {
+                        atom,
+                        node,
+                        index,
+                        fog,
+                        lighting,
+                        vid,
+                        matrix,
+                        w2m,
+                        local_lights,
+                        nlocal,
+                        setup,
+                        kicks,
+                    }
+                }
+                _ => panic!("op 15: record kind {k}"),
+            };
+            records.push(rec);
+        }
+        Some(OracleRender {
+            vu,
+            zvid,
+            camera,
+            lists,
+            frame,
+            statics,
+            atoms,
+            world_atoms,
+            records,
+        })
+    }
+
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
     }
@@ -451,9 +603,137 @@ pub fn zarargs(path: &str, dir: i32, mode: u32) -> Vec<u8> {
     v
 }
 
+/// Op 15's kicks: each kick's quadwords, the VIF1 stream they make, the walk's status.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kicks {
+    pub kicks: Vec<Vec<u8>>,
+    pub vif: Vec<u8>,
+    pub status: i32,
+    /// With flag 4: the XGKICKs the port's VU1 made of the stream (start quadword, quadwords).
+    pub gif: Vec<(u32, Vec<u8>)>,
+}
+
+/// Op 15's camera, as CCamera::Update left it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleCamera {
+    /// tag_CAMERA_PARAMS' 0x90 bytes.
+    pub params: Vec<u8>,
+    /// m_sin, m_cos, m_tan, m_cot (two each).
+    pub trig: Vec<f32>,
+    pub scrz: f32,
+    pub landmark_far: f32,
+    pub zoom_scale: f32,
+    /// m_guardBand_min, m_guardBand_max.
+    pub guard_band: Vec<f32>,
+    /// m_mtxSet: world-to-view, world-to-clip (the FOV's), view-to-clip, view-to-screen.
+    pub mtxset: Vec<f32>,
+    pub clipset: Vec<f32>,
+    /// m_screenAspect, m_screenCenter, m_screenOffset.
+    pub screen: Vec<f32>,
+    pub clip_volume: Vec<f32>,
+    /// m_fog_alt, m_landmark_fog_alt.
+    pub fog_alt: Vec<f32>,
+    /// m_vuFogAlt, m_vuLandmarkFogAlt.
+    pub vu_fog_alt: Vec<f32>,
+    pub fov_mask: u32,
+    /// `CCamera::m_do_region_test`, `m_SeeRegions`.
+    pub region_test: bool,
+    pub see_regions: u32,
+}
+
+/// A node's set-up before its first drawn visual (NodeSetup, the lights' packet).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OracleSetup {
+    pub w2m: Vec<f32>,
+    pub lighting: bool,
+    pub light_scale: f32,
+    pub local_lights: bool,
+    pub nlocal: i32,
+    pub kicks: Kicks,
+}
+
+/// A visual of the node before it in the walk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OracleDraw {
+    pub index: i32,
+    /// 0 its LOD band rejects it, 1 drawn, 2 kept for the alpha pass, 3 too faint.
+    pub state: u32,
+    pub fog: bool,
+    pub range: f32,
+    pub detail: bool,
+    pub setup: Option<OracleSetup>,
+    pub kicks: Kicks,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record {
+    Atom {
+        atom: i32,
+        fog: i32,
+        fov_mask: u32,
+        status: i32,
+    },
+    Node {
+        atom: i32,
+        depth: i32,
+        name: Vec<u8>,
+        status: i32,
+        fov: i32,
+        clip: u32,
+        matrix: Vec<f32>,
+        opacity: f32,
+    },
+    Visual(OracleDraw),
+    Alpha {
+        atom: i32,
+        node: Vec<u8>,
+        index: i32,
+        fog: bool,
+        lighting: bool,
+        vid: i32,
+        matrix: Vec<f32>,
+        w2m: Vec<f32>,
+        local_lights: bool,
+        nlocal: i32,
+        setup: Kicks,
+        kicks: Kicks,
+    },
+}
+
+/// Op 15's flag 4: VIF1's and VU1's state before the frame's first kick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleVu {
+    /// `vif1_state`'s words.
+    pub vif: Vec<u32>,
+    /// `struct vu_state`'s 157 words.
+    pub regs: Vec<u32>,
+    pub mem: Vec<u32>,
+    pub micro: Vec<u32>,
+}
+
+/// Op 15's answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleRender {
+    pub vu: Option<OracleVu>,
+    /// renderWidth, renderHeight, aspect[2], minZ, maxZ.
+    pub zvid: (u32, u32, Vec<f32>),
+    pub camera: OracleCamera,
+    /// The world's light maps, shadow casters, shadow maps.
+    pub lists: [u32; 3],
+    /// The camera block's kick.
+    pub frame: Kicks,
+    /// The statics after the prelude, as sent.
+    pub statics: Vec<u8>,
+    pub atoms: u32,
+    pub world_atoms: u32,
+    pub records: Vec<Record>,
+}
+
 pub struct Reader {
     buf: Vec<u8>,
     at: usize,
+    /// Op 15's flag 4: its kicks carry the XGKICKs too.
+    pub vu: bool,
 }
 
 impl Reader {
@@ -490,6 +770,25 @@ impl Reader {
             _ => Data::Word(self.u()),
         };
         Value { ty, flags, length, data }
+    }
+    pub fn f(&mut self) -> f32 {
+        f32::from_bits(self.u())
+    }
+    pub fn fs(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| self.f()).collect()
+    }
+    /// Op 15's kicks.
+    pub fn kicks(&mut self) -> Kicks {
+        let n = self.u();
+        let kicks = (0..n).map(|_| self.sized().unwrap_or_default()).collect();
+        let vif = self.sized().unwrap_or_default();
+        let status = self.i();
+        let gif = if self.vu {
+            (0..self.u()).map(|_| (self.u(), self.sized().unwrap_or_default())).collect()
+        } else {
+            vec![]
+        };
+        Kicks { kicks, vif, status, gif }
     }
     /// `put_bytes`: i32 n then n bytes, or -1 for a null pointer.
     pub fn sized(&mut self) -> Option<Vec<u8>> {

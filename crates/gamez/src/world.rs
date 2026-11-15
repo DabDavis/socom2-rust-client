@@ -82,6 +82,8 @@ pub struct Lib {
     /// `m_palettes`: how many.
     pub palettes: usize,
     pub models: Vec<Model>,
+    /// The textures themselves, as `CTexture::Read` left them (`textures`' order).
+    pub texdata: Vec<crate::tex::Texture>,
 }
 
 impl Lib {
@@ -244,6 +246,7 @@ impl Assets {
             textures: vec![],
             palettes: 0,
             models: vec![],
+            texdata: vec![],
         });
         let i = self.libs.len() - 1;
         self.load_lib(files, i)?;
@@ -276,8 +279,9 @@ impl Assets {
                     }
                     // (Read failing deletes the texture: every disc texture reads, and where this
                     // side cannot follow Read it refuses)
-                    crate::tex::read_texture(&z, k)?;
+                    let t = crate::tex::read_texture(&z, k)?;
                     self.libs[i].textures.push(tname);
+                    self.libs[i].texdata.push(t);
                 }
             }
         }
@@ -391,6 +395,7 @@ fn copy(a: &Assets, src: &Node, regs: &mut Vec<(usize, usize, u32)>) -> Result<N
         to.kind = Kind::Node; // a model's copy is a plain node until CreateInstance types it
     }
     copy_params(src, &mut to);
+    to.light = src.light.clone(); // CLight::_Copy: the ranges and the colour
     let mut f = to.flags();
     for v in &src.visuals {
         let b = v.borrow();
@@ -480,6 +485,82 @@ pub struct World {
     pub landmarks: Vec<Node>,
     /// Each hookup's archive, as the hookups left it ([`crate::node::Visual::mdl`] indexes it).
     pub mdls: Vec<Mdl>,
+    /// `cameras`/`camera`: the 0x90 bytes of tag_CAMERA_PARAMS `CSaveLoad::Load` reads
+    /// over the camera's defaults (`None`: no such key; `Some(Err)`: a key shorter than
+    /// the read).
+    pub camera: Option<Result<[u8; 0x90], ()>>,
+    /// `GlobalLighting`'s 0x70 bytes over the world's defaults (`m_gLight`: three
+    /// directions, three colours, the ambient), or the defaults.
+    pub global_light: [f32; 28],
+    /// `LOD_Object`: the bands (`CLOD_band`, 0x20 bytes each) `m_LOD_Object.Read` reads
+    /// whole; `None` where the key's size is no multiple of a band (the read overruns).
+    pub lod: Option<Vec<[u8; 0x20]>>,
+    /// `Material_Palette`: `m_Material_Object.Read`'s bands, in order.
+    pub materials: Vec<Material>,
+    /// `CVisual::m_specMapTexture`: LoadWorld's last texture of an autoloaded library (not
+    /// the font's) whose name holds "map" and "specular_map".
+    pub spec_map_texture: Option<u32>,
+    /// `grid_params`' cell size and counts (x, z): the grid's origin is the world's box's
+    /// minimum when it is made, 0.
+    pub grid: (f32, i32, i32),
+}
+
+/// A material band (`CMaterial_band`, 0x3C bytes): its `dat` over the constructor's,
+/// its `tex_name` resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    /// The band's bytes as Read leaves them (type 2 and the name's ownership cleared once
+    /// resolved; the name's word is the console's pointer, not kept).
+    pub dat: [u8; 0x3C],
+    /// Its texture, when resolved (`m_tex`; none: the default specular texture at draw).
+    pub tex: Option<u32>,
+    /// The name's word holds what the data did not resolve (a `dat` pointer with no
+    /// `tex_name` key): the game reads through it.
+    pub unresolved: bool,
+}
+
+impl Material {
+    pub fn f(&self, at: usize) -> f32 {
+        f32::from_le_bytes(self.dat[at..at + 4].try_into().unwrap())
+    }
+    pub fn ty(&self) -> i32 {
+        i32::from_le_bytes(self.dat[0x14..0x18].try_into().unwrap())
+    }
+}
+
+/// `CMaterial_band()`: rgb, opacity, intensity, type 0; colour (0, 1, 0, 0); falloff 0.8
+/// and its inverse.
+fn default_band() -> [u8; 0x3C] {
+    let mut b = [0u8; 0x3C];
+    b[0x24..0x28].copy_from_slice(&1f32.to_le_bytes());
+    b[0x30..0x34].copy_from_slice(&0.8f32.to_le_bytes());
+    b[0x34..0x38].copy_from_slice(&(1.0f32 / 0.8f32).to_le_bytes());
+    b
+}
+
+impl World {
+    /// `CWorld::GetTexHandle(id)`'s texture: an id [`Assets::find_texture`] gave.
+    pub fn texture<'a>(&self, assets: &'a Assets, id: u32) -> Option<&'a crate::tex::Texture> {
+        assets.libs.get((id >> 16) as usize)?.texdata.get((id & 0xFFFF) as usize)
+    }
+}
+
+/// `CWorld::CWorld`'s global lights: the first direction (0.5, -0.8, 0.5, 1)
+/// normalised by `sceVu0Normalize` (w 0), the other two 0; colours 0.8 grey and 0, w
+/// 1; the ambient 0.2 grey, w 1.
+pub fn default_global_light() -> [f32; 28] {
+    let (x, y, z) = (0.5f32, -0.8f32, 0.5f32);
+    let mut l = x * x;
+    l += y * y;
+    l += z * z;
+    let q = 1.0f32 / (0.0f32 + l.sqrt());
+    let mut g = [0f32; 28];
+    g[0..4].copy_from_slice(&[x * q, y * q, z * q, 0.0]);
+    g[12..16].copy_from_slice(&[0.8, 0.8, 0.8, 1.0]);
+    g[19] = 1.0;
+    g[23] = 1.0;
+    g[24..28].copy_from_slice(&[0.2, 0.2, 0.2, 1.0]);
+    g
 }
 
 /// The engine as `main` starts it, and the asset list that outlives a world.
@@ -559,6 +640,32 @@ impl Engine {
         self.loaded = true;
         let a = &mut self.assets;
         let mut world = world_node(d);
+        // the world's own keys the renderer reads: the global lights, the camera, the LOD bands
+        let mut global_light = default_global_light();
+        if let Some(k) = z.root.find(b"GlobalLighting")
+            && let Fetched::Read(b) = z.fetch_size(k, 0x70)
+        {
+            for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
+                global_light[i] = f32::from_le_bytes(*c);
+            }
+        }
+        let camera = z
+            .root
+            .find(b"cameras")
+            .and_then(|c| c.find(b"camera"))
+            .and_then(|k| match z.fetch_size(k, 0x90) {
+                Fetched::Read(b) => Some(Ok(b.try_into().unwrap())),
+                Fetched::Unread => Some(Err(())),
+                Fetched::Failed => None,
+            });
+        let lod = match z.root.find(b"LOD_Object") {
+            None => Some(vec![]),
+            Some(k) if k.size % 0x20 != 0 || k.size < 0 => None,
+            Some(k) => match z.fetch_size(k, k.size as usize) {
+                Fetched::Read(b) => Some(b.as_chunks::<0x20>().0.to_vec()),
+                _ => Some(vec![[0; 0x20]; k.size as usize / 0x20]),
+            },
+        };
 
         // the grid's cells
         let mut gp: [u8; 0x14] = [0; 0x14];
@@ -597,6 +704,44 @@ impl Engine {
         if let Some(libs) = z.root.find(b"assetlibs") {
             for k in &libs.children {
                 a.lib_ref(files, k.name.as_deref().unwrap_or_default())?;
+            }
+        }
+        // CMaterial_Object::Read (after the libraries: its names resolve against their
+        // textures; the default specular texture is the last world's, cleared at unload)
+        let mut materials = vec![];
+        if let Some(mp) = z.root.find(b"Material_Palette") {
+            for sub in &mp.children {
+                let mut dat = default_band();
+                if let Some(k) = sub.find(b"dat")
+                    && let Fetched::Read(b) = z.fetch_size(k, 0x3C)
+                {
+                    dat.copy_from_slice(b);
+                }
+                let mut name: Option<Vec<u8>> = None;
+                if let Some(k) = sub.find(b"tex_name")
+                    && k.size > 0
+                    && let Fetched::Read(b) = z.fetch_size(k, k.size as usize)
+                {
+                    name = Some(b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec());
+                }
+                let word = u32::from_le_bytes(dat[0x38..0x3C].try_into().unwrap());
+                let mut m = Material {
+                    dat,
+                    tex: None,
+                    unresolved: false,
+                };
+                if m.dat[0x1C] & 1 != 0 {
+                    match &name {
+                        Some(n) => m.tex = a.find_texture(n),
+                        None if word != 0 => m.unresolved = true,
+                        None => {}
+                    }
+                    m.dat[0x14..0x18].copy_from_slice(&2i32.to_le_bytes());
+                    m.dat[0x1C] &= !1;
+                } else if m.ty() == 2 {
+                    m.unresolved = word != 0; // m_tex the disc's word
+                }
+                materials.push(m);
             }
         }
         // the lights, then the world's tree
@@ -725,11 +870,31 @@ impl Engine {
         if refused {
             return None;
         }
+        // LoadWorld's map textures: the specular one
+        let mut spec_map_texture = None;
+        for (l, lib) in a.libs.iter().enumerate() {
+            let font = lib.name.windows(4).any(|w| w == b"font");
+            if font || !lib.autoload {
+                continue;
+            }
+            for (t, name) in lib.textures.iter().enumerate() {
+                let has = |s: &[u8]| name.windows(s.len()).any(|w| w == s);
+                if has(b"map") && has(b"specular_map") {
+                    spec_map_texture = Some((l as u32) << 16 | t as u32);
+                }
+            }
+        }
         Some(Some(World {
             loaded,
             tree: world,
             landmarks,
             mdls,
+            camera,
+            global_light,
+            lod,
+            materials,
+            spec_map_texture,
+            grid: (dim, cx, cy),
         }))
     }
 }

@@ -69,6 +69,27 @@ pub struct Visual {
     /// `m_dynTexList`'s texture handles as the hookup's selects listed them (ids, each
     /// once; the detail layers' are not modelled).
     pub textures: Vec<u32>,
+    /// The detail layers `CVisual::Read` read (`detail_cnt`, `detail_size`, `detail_buff`).
+    pub details: Details,
+    /// Once the first `SetBuffer` resolved the layers' names: each entry's texture, in
+    /// order (none: not even the null texture).
+    pub detail_tex: Vec<Option<u32>>,
+}
+
+/// A visual's detail layers as `CVisual::Read` leaves them: `detail_cnt` layers of 0x10
+/// bytes (`tag_DETAIL_PARAMS`: f32 range squared, u16 entries, u16 resolved, u16 the
+/// chain's quadwords to it, u16 its own, the entries' pointer) and their entries after
+/// them, 12 bytes each (the texture -- a name's offset in the block until the first
+/// `SetBuffer` resolves it --, u16 a select halfword, f32).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Details {
+    /// `detail_cnt` 0 or missing.
+    #[default]
+    None,
+    /// `detail_size` bytes of `detail_buff`.
+    Read { count: u32, block: Vec<u8> },
+    /// The count without its size or its whole block: the game left malloc's memory.
+    Unread,
 }
 
 /// A visual as nodes hold it: shared. `CNode::_Copy` gives a copy the same plain
@@ -135,6 +156,16 @@ pub struct Node {
     /// `InitNodeParams` fills (a cell, the world, a copy -- nothing copies the bit).
     /// Held 0 here; not comparable.
     pub unset: u32,
+    /// A light's `CLight::Read` (and `CLight::_Copy`'s): its colour (none: the `diffuse`
+    /// key missing, the read's stack leftovers), its minimum range, its squared maximum.
+    pub light: Option<LightData>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightData {
+    pub diffuse: Option<[f32; 3]>,
+    pub min_range: f32,
+    pub max_range_sq: f32,
 }
 
 impl Node {
@@ -156,6 +187,7 @@ impl Node {
             character: false,
             caster: false,
             unset: 0,
+            light: None,
         }
     }
     pub fn ty(&self) -> u16 {
@@ -312,6 +344,22 @@ impl<'a> Reader<'a, '_> {
             Some(v) => (v[4] as i8, word(v)),
             None => (ctor_ty, CTOR_FLAGS),
         };
+        // CVisual::Read's detail layers (a mesh's and a sub-mesh's Read is CVisual's)
+        let count = self.fetch_u32(key, b"detail_cnt", 0);
+        let details = if count == 0 {
+            Details::None
+        } else {
+            match self.fetch(key, b"detail_size", 4) {
+                Fetched::Read(b) => match self.fetch(key, b"detail_buff", word(b) as usize) {
+                    Fetched::Read(block) => Details::Read {
+                        count,
+                        block: block.to_vec(),
+                    },
+                    _ => Details::Unread,
+                },
+                _ => Details::Unread,
+            }
+        };
         Some(Visual {
             ty,
             vtype,
@@ -322,6 +370,8 @@ impl<'a> Reader<'a, '_> {
             views: vec![],
             mdl: None,
             textures: vec![],
+            details,
+            detail_tex: vec![],
         })
     }
 
@@ -442,6 +492,15 @@ impl<'a> Reader<'a, '_> {
             if let Fetched::Read(b) = self.fetch(key, b"max_range_sq", 4) {
                 v = f32::from_le_bytes(b.try_into().unwrap());
             }
+            let diffuse = match self.fetch(key, b"diffuse", 12) {
+                Fetched::Read(b) => Some(std::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))),
+                _ => None,
+            };
+            n.light = Some(LightData {
+                diffuse,
+                min_range: min,
+                max_range_sq: v,
+            });
             let max = v.sqrt();
             let r = if max > min { max } else { min };
             for (i, x) in [-r, -r, -r, r, r, r].iter().enumerate() {
