@@ -35,3 +35,17 @@ that cannot fail will lie).
     the head quadword before the select zeroed, an end tag after it; the texture's own pointer
     in the select tag's last word, held as 0 here and masked in the oracle's). `FetchLIP` needs
     the data in a buffer (mode without 0x20): the game's cast is null otherwise.
+  - A node the game MAKES rather than reads (a grid cell, the world, any copy) has flag bit 29
+    (`m_mtx_is_identity`) as the allocator left it: `InitNodeParams` writes every flag but that
+    one. 0 on the oracle's first world, set on some cells of the next -- `Node::unset` marks it
+    and the comparison masks it. Run order matters to the oracle: the start-up's font library
+    (autoload 0) is listed only until the first unload.
+  - Visuals are shared between a model and its copies (`_Copy` hands plain visuals over by
+    pointer): a hookup's views are the copies' too, and `DeleteVisual` recomputes the mesh flag
+    only when no other node holds the visual (`Rc::strong_count`). The disc never exercises the
+    second (no dropped visual in an instanced model).
+  - An instance resolves only against models loaded EARLIER (`AddModel` follows `Create`), and a
+    nested instance in a copy is made anew from ITS model (not copied from the child), the
+    child's params over it; `m_list` gets the nested ones before the outer.
+  - `CFileIO::Open` upper-cases and re-joins the path with `\\` (`MakeFileName`) before the
+    package lookup, and falls back to the disc when the package has no such file.
