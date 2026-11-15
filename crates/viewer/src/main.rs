@@ -102,6 +102,10 @@ impl Scene {
     }
 
     fn hook(&mut self) {
+        // the GS and the GPU back end on a thread of their own while a frame runs (`VIEW_THREADS=0`:
+        // one thread). SAFETY: the hook's GpuGs and timing cell are touched by this thread only
+        // between frames (`world_frame` joins the GS thread before it returns).
+        unsafe { self.pipe.set_threaded(std::env::var("VIEW_THREADS").map_or(true, |v| v != "0")) };
         let g = self.gpu.clone();
         if self.grey {
             // TME off, the context otherwise as drawn (one copy per context the GS resolves)
@@ -308,7 +312,7 @@ fn main() {
     }
     let map = args
         .iter()
-        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.ends_with(".png") && a.parse::<u32>().is_err())
+        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.starts_with('-') && !a.ends_with(".png") && a.parse::<u32>().is_err())
         .cloned()
         .unwrap_or("MP1".into());
     let pos = |k: &str| args.iter().position(|a| a == k);
@@ -404,13 +408,41 @@ fn main() {
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        // `--cam cam.json`: the camera to start from (the map's default otherwise)
+        if let Some(cj) = pos("--cam").and_then(|i| args.get(i + 1)) {
+            let text = std::fs::read_to_string(cj).unwrap_or_else(|e| panic!("{cj}: {e}"));
+            if let Some(e) = json_nums(&text, "eye").filter(|e| e.len() == 3) {
+                cam.eye = [e[0], e[1], e[2]];
+            }
+            if let Some(y) = json_nums(&text, "yaw").and_then(|v| v.first().copied()) {
+                cam.yaw = y;
+            }
+            if let Some(p) = json_nums(&text, "pitch").and_then(|v| v.first().copied()) {
+                cam.pitch = p;
+            }
+        }
         let mut t = Times::default();
         let w0 = std::time::Instant::now();
+        // `--nosync`: the window's path -- no write-back or read-out, the GPU waited for at each
+        // frame's end (its time is "GPU sync")
+        let nosync = args.iter().any(|a| a == "--nosync");
         for _ in 0..n {
             cam.yaw += 360.0 / n as f32;
-            s.frame(&cam, &mut t);
+            if nosync {
+                s.frame_only(&cam, &mut t);
+                let t0 = std::time::Instant::now();
+                let mut g = s.gpu.borrow_mut();
+                g.flush();
+                let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                t.sync += t0.elapsed().as_secs_f64();
+                t.n += 1;
+            } else {
+                s.frame(&cam, &mut t);
+            }
         }
         print_times(&t, w0.elapsed().as_secs_f64());
+        let g = &s.pipe.gs;
+        eprintln!("PATH3 loads skipped {} ({} qw)", g.loads_skipped, g.loads_skipped_qw);
         return;
     }
     window::run(iso_path, map, grey, texmgr);

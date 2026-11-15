@@ -247,21 +247,9 @@ impl LocalMem {
         u32::from_le_bytes([self.bytes[i], self.bytes[i + 1], self.bytes[i + 2], self.bytes[i + 3]])
     }
     #[inline]
-    fn w32(&mut self, wa: u32, v: u32) {
-        let i = wa as usize * 4;
-        self.bytes[i..i + 4].copy_from_slice(&v.to_le_bytes());
-        self.touch(wa >> 6);
-    }
-    #[inline]
     fn r16(&self, ha: u32) -> u32 {
         let i = ha as usize * 2;
         u16::from_le_bytes([self.bytes[i], self.bytes[i + 1]]) as u32
-    }
-    #[inline]
-    fn w16(&mut self, ha: u32, v: u32) {
-        let i = ha as usize * 2;
-        self.bytes[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes());
-        self.touch(ha >> 7);
     }
     #[inline]
     pub fn touch(&mut self, block: u32) {
@@ -287,6 +275,10 @@ impl LocalMem {
     /// Mark a block as held in a GPU buffer: a later write to it moves `fb_epoch`.
     pub fn watch_fb(&mut self, block: u32) {
         self.fb_watched[(block as usize) & (NBLOCKS - 1)] = true;
+    }
+    /// Whether a GPU back end holds the block ([`LocalMem::watch_fb`]).
+    pub fn is_fb_watched(&self, block: u32) -> bool {
+        self.fb_watched[(block as usize) & (NBLOCKS - 1)]
     }
     /// The whole memory replaced (a state loaded): every cache entry is stale.
     pub fn load(&mut self, bytes: &[u8]) {
@@ -323,43 +315,81 @@ impl LocalMem {
     }
     /// A pixel written in its format (gs.c's wr).
     pub fn wr(&mut self, psm: u32, bp: u32, bw: u32, x: i32, y: i32, v: u32) {
+        if let Some(b) = self.put(psm, bp, bw, x, y, v) {
+            self.touch(b);
+        }
+    }
+    /// [`LocalMem::wr`]'s store alone: the block written (for its [`LocalMem::touch`]), None
+    /// for a format that writes nothing.
+    #[inline(always)]
+    pub fn put(&mut self, psm: u32, bp: u32, bw: u32, x: i32, y: i32, v: u32) -> Option<u32> {
         use psm::*;
+        let p32 = |m: &mut Self, a: u32, v: u32| {
+            let i = a as usize * 4;
+            m.bytes[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            Some(a >> 6)
+        };
+        let p16 = |m: &mut Self, a: u32, v: u32| {
+            let i = a as usize * 2;
+            m.bytes[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes());
+            Some(a >> 7)
+        };
         match psm {
-            CT32 | Z32 => self.w32(pa32(x, y, bp, bw, psm == Z32), v),
+            CT32 | Z32 => p32(self, pa32(x, y, bp, bw, psm == Z32), v),
             CT24 | Z24 => {
                 let a = pa32(x, y, bp, bw, psm == Z24);
                 let o = self.r32(a);
-                self.w32(a, (o & 0xFF00_0000) | (v & 0xFF_FFFF));
+                p32(self, a, (o & 0xFF00_0000) | (v & 0xFF_FFFF))
             }
-            CT16 | Z16 => self.w16(pa16(x, y, bp, bw, false, psm == Z16), v),
-            CT16S | Z16S => self.w16(pa16(x, y, bp, bw, true, psm == Z16S), v),
+            CT16 | Z16 => p16(self, pa16(x, y, bp, bw, false, psm == Z16), v),
+            CT16S | Z16S => p16(self, pa16(x, y, bp, bw, true, psm == Z16S), v),
             T8 => {
                 let a = pa8(x, y, bp, bw);
                 self.bytes[a as usize] = v as u8;
-                self.touch(a >> 8);
+                Some(a >> 8)
             }
             T4 => {
                 let a = pa4(x, y, bp, bw);
                 let b = &mut self.bytes[(a >> 1) as usize];
                 *b = (*b & if a & 1 != 0 { 0x0F } else { 0xF0 }) | (((v & 15) << ((a & 1) * 4)) as u8);
-                self.touch(a >> 9);
+                Some(a >> 9)
             }
             T8H => {
                 let a = pa32(x, y, bp, bw, false);
                 let o = self.r32(a);
-                self.w32(a, (o & 0x00FF_FFFF) | (v << 24));
+                p32(self, a, (o & 0x00FF_FFFF) | (v << 24))
             }
             T4HL => {
                 let a = pa32(x, y, bp, bw, false);
                 let o = self.r32(a);
-                self.w32(a, (o & 0xF0FF_FFFF) | ((v & 15) << 24));
+                p32(self, a, (o & 0xF0FF_FFFF) | ((v & 15) << 24))
             }
             T4HH => {
                 let a = pa32(x, y, bp, bw, false);
                 let o = self.r32(a);
-                self.w32(a, (o & 0x0FFF_FFFF) | ((v & 15) << 28));
+                p32(self, a, (o & 0x0FFF_FFFF) | ((v & 15) << 28))
             }
-            _ => {}
+            _ => None,
+        }
+    }
+    /// `n` [`LocalMem::touch`]es of a block at once (the counters as n single ones leave them).
+    pub fn touch_n(&mut self, block: u32, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let b = (block as usize) & (NBLOCKS - 1);
+        self.blkgen[b] = self.blkgen[b].wrapping_add(n);
+        if self.watched[b] {
+            self.watch_epoch = self.watch_epoch.wrapping_add(n);
+        }
+        if self.fb_watched[b] {
+            self.fb_epoch += n as u64;
+        }
+        if self.drawing {
+            self.drawn[b] = true;
+        } else {
+            self.trx_gen[b] = self.trx_gen[b].wrapping_add(n);
+            self.trx_epoch += n as u64;
         }
     }
     /// The 256-byte block a pixel lives in (gs.c's block_of).

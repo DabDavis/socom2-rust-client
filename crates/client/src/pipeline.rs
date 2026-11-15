@@ -178,10 +178,51 @@ pub struct FrameStats {
     pub t_gs: f64,
 }
 
+/// What reaches the GS, in order, when it runs on a thread of its own ([`Pipeline::set_threaded`]).
+enum GsCmd {
+    /// An XGKICK: PATH1's parser set back, the packet on PATH1.
+    Kick(Vec<[u32; 4]>),
+    /// Words on a path (DIRECT on 2, a texture load on 3).
+    Feed(u8, Vec<u32>),
+    /// A texture load's quadwords on a path (`Gs::gif_feed_load`: skipped when they would
+    /// change nothing).
+    FeedQ(u8, Vec<[u32; 4]>),
+}
+
+impl GsCmd {
+    fn apply(self, gs: &mut Gs) {
+        match self {
+            GsCmd::Kick(d) => {
+                gs.path1_kick();
+                gs.gif_feed(1, d.as_flattened());
+            }
+            GsCmd::Feed(p, w) => gs.gif_feed(p as usize, &w),
+            GsCmd::FeedQ(p, q) => {
+                gs.gif_feed_load(p as usize, &q);
+            }
+        }
+    }
+}
+
+/// The GS a frame's VIF1 output goes to: the pipeline's own, or the queue to the thread that
+/// holds it while a threaded frame runs.
+enum Sink<'a> {
+    Gs(&'a mut Gs),
+    Queue(&'a mut Vec<GsCmd>),
+}
+
+/// The GS moved to the frame's GS thread. `Gs` is not `Send` only through its kick hook, which
+/// may hold `Rc`s: [`Pipeline::set_threaded`]'s contract is that nothing the hook shares is
+/// touched by the caller's thread while a frame runs (the thread is joined before `world_frame`
+/// returns).
+struct AssertSend<T>(T);
+// SAFETY: see `Pipeline::set_threaded`.
+unsafe impl<T> Send for AssertSend<T> {}
+
 /// VIF1's outward side: XGKICKs onto PATH1 and DIRECT onto PATH2 of a GS, in the order they
 /// happen; optionally the packets kept too.
 struct ToGs<'a> {
-    gs: &'a mut Gs,
+    gs: Sink<'a>,
     keep: Option<&'a mut Vec<(u32, Vec<[u32; 4]>)>>,
     st: &'a mut FrameStats,
     t_gs: f64,
@@ -202,18 +243,35 @@ impl VifHost for ToGs<'_> {
         for p in &r.kicks {
             self.st.xgkicks += 1;
             self.st.gif_qw += p.data.len() as u64;
-            self.gs.path1_kick();
-            let words: Vec<u32> = p.data.iter().flatten().copied().collect();
-            self.gs.gif_feed(1, &words);
         }
-        self.t_gs += t.elapsed().as_secs_f64();
-        if let Some(k) = self.keep.as_mut() {
-            k.extend(r.kicks.into_iter().map(|p| (p.qw, p.data)));
+        match &mut self.gs {
+            Sink::Gs(gs) => {
+                for p in &r.kicks {
+                    gs.path1_kick();
+                    gs.gif_feed(1, p.data.as_flattened());
+                }
+                self.t_gs += t.elapsed().as_secs_f64();
+                if let Some(k) = self.keep.as_mut() {
+                    k.extend(r.kicks.into_iter().map(|p| (p.qw, p.data)));
+                }
+            }
+            Sink::Queue(q) => match self.keep.as_mut() {
+                Some(k) => {
+                    for p in r.kicks {
+                        q.push(GsCmd::Kick(p.data.clone()));
+                        k.push((p.qw, p.data));
+                    }
+                }
+                None => q.extend(r.kicks.into_iter().map(|p| GsCmd::Kick(p.data))),
+            },
         }
     }
     fn direct(&mut self, words: &[u32]) {
         self.st.direct_words += words.len() as u64;
-        self.gs.gif_feed(2, words);
+        match &mut self.gs {
+            Sink::Gs(gs) => gs.gif_feed(2, words),
+            Sink::Queue(q) => q.push(GsCmd::Feed(2, words.to_vec())),
+        }
     }
 }
 
@@ -280,6 +338,11 @@ pub struct Pipeline {
     image: Rc<overlay::Overlay>,
     /// With `keep_kicks`, RenderWorld frames: each kick's first XGKICK in `kicks`.
     pub kick_marks: Vec<usize>,
+    /// `world_frame` runs the GS on a thread of its own ([`Pipeline::set_threaded`]).
+    threaded: bool,
+    /// While a threaded frame runs: the GS's commands not yet sent, and where they go.
+    queue: Vec<GsCmd>,
+    out: Option<std::sync::mpsc::Sender<Vec<GsCmd>>>,
 }
 
 impl Pipeline {
@@ -306,6 +369,9 @@ impl Pipeline {
             tex_refused: 0,
             image: Rc::new(ovl.ftscore.clone()),
             kick_marks: Vec::new(),
+            threaded: false,
+            queue: Vec::new(),
+            out: None,
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -313,16 +379,57 @@ impl Pipeline {
         Ok(p)
     }
 
+    /// `world_frame` with the GS (and its kick hook: the GPU back end) on a thread of its own,
+    /// fed in order through a queue while this thread builds the packets and runs VIF1/VU1: the
+    /// frame takes the longer of the two rather than their sum. The GS sees exactly the words,
+    /// in exactly the order, the single thread gives it.
+    ///
+    /// # Safety
+    /// `gs.kick_hook` is called from that thread while `world_frame` runs, and `Gs` is moved
+    /// there and back: whatever the hook captures (an `Rc<RefCell<GpuGs>>`, say) must not be
+    /// used by any other thread during `world_frame`. The thread is joined before it returns.
+    pub unsafe fn set_threaded(&mut self, on: bool) {
+        self.threaded = on;
+    }
+
     fn feed(&mut self, words: &[u32], st: &mut FrameStats) -> f64 {
         let keep = if self.keep_kicks { Some(&mut self.kicks) } else { None };
+        let sink = if self.out.is_some() {
+            Sink::Queue(&mut self.queue)
+        } else {
+            Sink::Gs(&mut self.gs)
+        };
         let mut h = ToGs {
-            gs: &mut self.gs,
+            gs: sink,
             keep,
             st,
             t_gs: 0.0,
         };
         self.vif.feed(words, &mut self.vu, &mut h);
-        h.t_gs
+        let t = h.t_gs;
+        self.send();
+        t
+    }
+
+    /// The queued GS commands to the GS thread (a threaded frame).
+    fn send(&mut self) {
+        if let Some(tx) = &self.out
+            && !self.queue.is_empty()
+        {
+            let _ = tx.send(std::mem::take(&mut self.queue));
+        }
+    }
+
+    /// A texture load's quadwords on PATH3 (to the GS thread in a threaded frame), through
+    /// `Gs::gif_feed_load`: the world buffer's chain is sent again every frame, and a load
+    /// whose quadwords, GS registers and destination blocks are as the last time is skipped.
+    fn path3(&mut self, q: Vec<[u32; 4]>) {
+        if self.out.is_some() {
+            self.queue.push(GsCmd::FeedQ(3, q));
+            self.send();
+        } else {
+            self.gs.gif_feed_load(3, &q);
+        }
     }
 
     /// One frame: the camera `matrix` (rows; the node's m_matrix), its horizontal FOV in degrees
@@ -407,6 +514,45 @@ impl Pipeline {
     /// alpha buffer given the frame's list first; a signal's selects); then CCoreState::Tick's load
     /// of the world buffer for the next frame and zVid_Swap(true, true).
     pub fn world_frame(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
+        if !self.threaded {
+            return self.world_frame_on(world, assets, matrix, hfov, regions);
+        }
+        // the GS to its own thread for the frame, a placeholder in its place
+        let gs = AssertSend(std::mem::replace(&mut self.gs, Gs::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<GsCmd>>();
+        self.out = Some(tx);
+        let (mut st, gs) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let mut gs = gs;
+                let mut t_gs = 0.0;
+                for batch in rx {
+                    let t = std::time::Instant::now();
+                    for c in batch {
+                        c.apply(&mut gs.0);
+                    }
+                    t_gs += t.elapsed().as_secs_f64();
+                }
+                (gs, t_gs)
+            });
+            let st = self.world_frame_on(world, assets, matrix, hfov, regions);
+            self.send();
+            self.out = None; // the channel closed: the GS thread ends
+            let tj = std::time::Instant::now();
+            let (gs, t_gs) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            if std::env::var_os("PIPE_DEBUG").is_some() {
+                eprintln!("[pipeline] waited {:.2} ms for the GS thread (its work {:.2} ms)", tj.elapsed().as_secs_f64() * 1e3, t_gs * 1e3);
+            }
+            let mut st = st;
+            // the GS's own time, on its thread; t_vu is this thread's whole frame but the packets
+            st.t_gs = t_gs;
+            (st, gs)
+        });
+        self.gs = gs.0;
+        st.t_vu = st.t_vu.max(0.0);
+        st
+    }
+
+    fn world_frame_on(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
         let mut st = FrameStats::default();
         self.kicks.clear();
         self.group_marks.clear();
@@ -463,8 +609,7 @@ impl Pipeline {
                             }
                             let q = self.textures.load(assets, b);
                             st.tex_qw += q.len() as u64;
-                            let words: Vec<u32> = q.into_iter().flatten().collect();
-                            self.gs.gif_feed(3, &words);
+                            self.path3(q);
                         }
                     }
                     pkt::frame::TexCmd::Signal(p, i) => {
@@ -531,8 +676,7 @@ impl Pipeline {
             TexCmd::Load(b) => {
                 let q = self.textures.load(assets, b);
                 st.tex_qw += q.len() as u64;
-                let words: Vec<u32> = q.into_iter().flatten().collect();
-                self.gs.gif_feed(3, &words);
+                self.path3(q);
             }
             TexCmd::Signal(b) => {
                 if apply {
