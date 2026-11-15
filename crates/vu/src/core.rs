@@ -1828,6 +1828,307 @@ fn run_block<const NEAR: bool, const COV: bool>(
     target
 }
 
+/// A planned block's work as a list of small operations (Mop), each one thing with its fields
+/// resolved: the visibility events, the common lower and upper ops on their own (a pair's NOP
+/// halves gone; its lower op first when it writes no VF the upper op reads), the VI history
+/// entries a branch reads, and every other pair whole ([`exec`]). Run by [`run_mops`], held to
+/// [`run_block`] (the same plan pair by pair) by the replay and the fuzz.
+#[derive(Clone, Copy, Default)]
+struct Mop {
+    kind: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    g: u8,
+    /// An immediate (lower ops), or the pc (`M_PAIR`).
+    imm: i32,
+    /// The pair's cycle after its stall, from the block's start (flag pushes and reads).
+    cyc: i32,
+    /// The pair's stall (`M_PAIR`, `M_HIST`).
+    stall: i32,
+}
+
+// whole pair: imm pc, a: keep its VI history entry
+const M_PAIR: u8 = 0;
+const M_EVQ: u8 = 1;
+const M_EVP: u8 = 2;
+// a VI history entry: a the VI written (0 none), b whether the pair reads flags
+const M_HIST: u8 = 3;
+// upper: a fs, b ft, c operand source (BS_*), d broadcast lane, e dest, f where (UW_*), g reg
+const M_UADD: u8 = 10;
+const M_USUB: u8 = 11;
+const M_UMUL: u8 = 12;
+const M_UMADD: u8 = 13;
+const M_UMSUB: u8 = 14;
+const M_UMAX: u8 = 15;
+const M_UMINI: u8 = 16;
+// lower: fields as noted
+const M_LQ: u8 = 20; // a is, b t, e dest, imm
+const M_SQ: u8 = 21; // a it, b s, e dest, imm
+const M_LQI: u8 = 22; // a is, b t, e dest, f the VF written
+const M_SQI: u8 = 23; // a it, b s, e dest
+const M_ILW: u8 = 24; // a is, b it, c first, imm
+const M_ILWR: u8 = 25; // a is, b it, c first
+const M_ISW: u8 = 26; // a is, b it, e dest, imm
+const M_ISWR: u8 = 27; // a is, b it, e dest
+const M_IADDIU: u8 = 28; // a is, b it, imm
+const M_ISUBIU: u8 = 29; // a is, b it, imm
+const M_IADDI: u8 = 30; // a is, b it, imm
+const M_IADD: u8 = 31; // a is, b it, c id
+const M_ISUB: u8 = 32;
+const M_IAND: u8 = 33;
+const M_IOR: u8 = 34;
+const M_MOVE: u8 = 35; // a s, b t, e dest
+const M_MR32: u8 = 36; // a s, b t, e dest
+const M_MFIR: u8 = 37; // a is, b t, e dest
+const M_MTIR: u8 = 38; // a s, b it, c fsf
+const M_XGKICK: u8 = 39; // a is
+const M_DIV: u8 = 40; // a s, b t, c fsf, d ftf
+
+/// The pair at `pc` (decoded `o`, planned `pp`) as Mops, appended to `out`.
+fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
+    // Q's and P's visibility first, whatever the pair becomes
+    if pp.ev & EV_Q != 0 {
+        out.push(Mop { kind: M_EVQ, ..Default::default() });
+    }
+    if pp.ev & EV_P != 0 {
+        out.push(Mop { kind: M_EVP, ..Default::default() });
+    }
+    let whole = |out: &mut Vec<Mop>| {
+        out.push(Mop {
+            kind: M_PAIR,
+            a: (pp.ev & EV_HIST != 0) as u8,
+            imm: pc as i32,
+            cyc: pp.cyc,
+            stall: pp.stall,
+            ..Default::default()
+        })
+    };
+    // the upper op on its own: the arithmetic ones
+    let um = match o.uh {
+        UH_NOP => Some(None),
+        UH_ADD => Some(Some(M_UADD)),
+        UH_SUB => Some(Some(M_USUB)),
+        UH_MUL => Some(Some(M_UMUL)),
+        UH_MADD => Some(Some(M_UMADD)),
+        UH_MSUB => Some(Some(M_UMSUB)),
+        UH_MAX => Some(Some(M_UMAX)),
+        UH_MINI => Some(Some(M_UMINI)),
+        _ => None,
+    };
+    let (is_, it, id_) = (o.ls & 15, o.lt & 15, o.ldd & 15);
+    let lo = |kind: u8, a: u8, b: u8, c: u8, imm: i32| Mop {
+        kind,
+        a,
+        b,
+        c,
+        e: o.ldest,
+        imm,
+        cyc: pp.cyc,
+        ..Default::default()
+    };
+    // the lower op on its own (Some(None): nothing to do), and the VF it writes (0: none)
+    let lm: Option<(Option<Mop>, u8)> = match o.lname {
+        0 => Some((None, 0)),
+        L_LQ if o.lvf_ok => Some((Some(lo(M_LQ, is_, o.lt, 0, o.imm11)), o.lt)),
+        L_LQ => Some((None, 0)),
+        L_SQ => Some((Some(lo(M_SQ, it, o.ls, 0, o.imm11)), 0)),
+        L_LQI => Some((Some(Mop { f: o.lvf_ok as u8, ..lo(M_LQI, is_, o.lt, 0, 0) }), if o.lvf_ok { o.lt } else { 0 })),
+        L_SQI => Some((Some(lo(M_SQI, it, o.ls, 0, 0)), 0)),
+        L_ILW => Some((Some(lo(M_ILW, is_, it, o.lfirst, o.imm11)), 0)),
+        L_ILWR => Some((Some(lo(M_ILWR, is_, it, o.lfirst, 0)), 0)),
+        L_ISW => Some((Some(lo(M_ISW, is_, it, 0, o.imm11)), 0)),
+        L_ISWR => Some((Some(lo(M_ISWR, is_, it, 0, 0)), 0)),
+        L_IADDIU | L_ISUBIU => {
+            let imm = (((o.low >> 10) & 0x7800) | (o.low & 0x7FF)) as i32;
+            Some((Some(lo(if o.lname == L_IADDIU { M_IADDIU } else { M_ISUBIU }, is_, it, 0, imm)), 0))
+        }
+        L_IADDI => Some((Some(lo(M_IADDI, is_, it, 0, sext(o.ldd as u32, 5))), 0)),
+        L_IADD => Some((Some(lo(M_IADD, is_, it, id_, 0)), 0)),
+        L_ISUB => Some((Some(lo(M_ISUB, is_, it, id_, 0)), 0)),
+        L_IAND => Some((Some(lo(M_IAND, is_, it, id_, 0)), 0)),
+        L_IOR => Some((Some(lo(M_IOR, is_, it, id_, 0)), 0)),
+        L_MOVE | L_MR32 | L_MFIR if !o.lvf_ok => Some((None, 0)),
+        L_MOVE => Some((Some(lo(M_MOVE, o.ls, o.lt, 0, 0)), o.lt)),
+        L_MR32 => Some((Some(lo(M_MR32, o.ls, o.lt, 0, 0)), o.lt)),
+        L_MFIR => Some((Some(lo(M_MFIR, is_, o.lt, 0, 0)), o.lt)),
+        L_MTIR => Some((Some(lo(M_MTIR, o.ls, it, o.lfsf, 0)), 0)),
+        L_XGKICK => Some((Some(lo(M_XGKICK, is_, 0, 0, 0)), 0)),
+        L_DIV => Some((Some(Mop { d: o.lftf, ..lo(M_DIV, o.ls, o.lt, o.lfsf, 0) }), 0)),
+        _ => None,
+    };
+    let (Some(um), Some((lm, lvf))) = (um, lm) else {
+        return whole(out);
+    };
+    // the lower op goes first: it must not write a VF the upper op reads
+    if o.ibit || (um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft)) {
+        return whole(out);
+    }
+    if let Some(m) = lm {
+        out.push(m);
+    }
+    if let Some(kind) = um {
+        out.push(Mop {
+            kind,
+            a: o.ufs,
+            b: o.uft,
+            c: o.ubs,
+            d: o.ubc,
+            e: o.ud,
+            f: o.uwhere,
+            g: o.ureg,
+            cyc: pp.cyc,
+            ..Default::default()
+        });
+    }
+    if pp.ev & EV_HIST != 0 {
+        out.push(Mop {
+            kind: M_HIST,
+            a: o.wvi,
+            b: o.rflags as u8,
+            stall: pp.stall,
+            ..Default::default()
+        });
+    }
+}
+
+/// A planned block's Mops (round toward zero: the planted rounding change runs [`run_block`]).
+/// The branch target, or -1.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_mops(
+    mops: &[Mop],
+    dec: &[Op; MICROP],
+    st: &mut VuState,
+    mem: &mut [u32; MEMQ * 4],
+    r: &mut Timing,
+    model: &Model,
+    kicks: &mut Vec<GifPacket>,
+) -> i32 {
+    let c0 = r.cycle;
+    let mut target = -1;
+    // the last VI write's value before it (the history entry's), the VI it wrote
+    let mut before = 0u16;
+    let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
+    let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
+    for m in mops {
+        let (a, b, c) = (m.a as usize, m.b as usize, m.c as usize);
+        macro_rules! viw {
+            ($k:expr, $v:expr) => {{
+                let v = $v as u32;
+                let k = $k & 15;
+                if k != 0 {
+                    before = st.vi[k] as u16;
+                    st.vi[k] = v & 0xFFFF;
+                }
+            }};
+        }
+        macro_rules! vfw {
+            ($t:expr, $v:expr) => {{
+                let (t, v) = ($t & 31, $v);
+                st.vf[t] = sel4(&LANES[m.e as usize & 15], v, st.vf[t]);
+            }};
+        }
+        macro_rules! upper {
+            ($f:expr, $mac:expr) => {{
+                let x = st.vf[a & 31];
+                let y = match m.c {
+                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
+                    BS_Q => [st.q; 4],
+                    BS_I => [st.i; 4],
+                    _ => st.vf[b & 31],
+                };
+                let acc = st.acc;
+                let d = m.e as u32;
+                let out: [u32; 4] = $f(acc, x, y);
+                if $mac {
+                    st.mac = mac_of(&out, d);
+                    let n = r.nmac;
+                    r.mac[n & (NFLAG - 1)] = FlagInst {
+                        vis: c0 + m.cyc + model.flag_delay,
+                        v: st.mac,
+                    };
+                    r.nmac += 1;
+                }
+                let l = &LANES[d as usize & 15];
+                if m.f == UW_ACC {
+                    st.acc = sel4(l, out, st.acc);
+                } else if m.f == UW_VF {
+                    let k = m.g as usize & 31;
+                    st.vf[k] = sel4(l, out, st.vf[k]);
+                }
+            }};
+        }
+        match m.kind {
+            M_PAIR => {
+                let q = m.imm as usize & (MICROP - 1);
+                r.cycle = c0 + m.cyc;
+                let (t, h) = exec::<false>(&dec[q], st, mem, r, model, q as i32, kicks, m.stall);
+                if m.a != 0 {
+                    r.push_hist(h);
+                }
+                if t >= 0 {
+                    target = t;
+                }
+            }
+            M_EVQ => st.q = r.q_next,
+            M_EVP => st.p = r.p_next,
+            M_HIST => {
+                let k = m.a as u32;
+                r.push_hist(ViHist::new(k, if k != 0 { before } else { 0 }, m.stall, m.b != 0));
+            }
+            M_UADD => upper!(|_, x, y| fl::add4(x, y), true),
+            M_USUB => upper!(|_, x, y| fl::sub4(x, y), true),
+            M_UMUL => upper!(|_, x, y| fl::mul4(x, y), true),
+            M_UMADD => upper!(fl::madd4, true),
+            M_UMSUB => upper!(fl::msub4, true),
+            M_UMAX => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::max(x[k], y[k])), false),
+            M_UMINI => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::min(x[k], y[k])), false),
+            M_LQ => vfw!(b, m4(mem, qa(sx16(st.vi[a & 15]) + m.imm))),
+            M_SQ => memw(mem, qa(sx16(st.vi[a & 15]) + m.imm), m.e as u32, &st.vf[b & 31]),
+            M_LQI => {
+                let base = st.vi[a & 15];
+                if m.f != 0 {
+                    vfw!(b, m4(mem, qa(base as i32)));
+                }
+                viw!(a, base.wrapping_add(1));
+            }
+            M_SQI => {
+                let base = st.vi[a & 15];
+                memw(mem, qa(base as i32), m.e as u32, &st.vf[b & 31]);
+                viw!(a, base.wrapping_add(1));
+            }
+            M_ILW => viw!(b, mem[qa(sx16(st.vi[a & 15]) + m.imm) + (c & 3)] & 0xFFFF),
+            M_ILWR => viw!(b, mem[qa(st.vi[a & 15] as i32) + (c & 3)] & 0xFFFF),
+            M_ISW => memw(mem, qa(sx16(st.vi[a & 15]) + m.imm), m.e as u32, &[st.vi[b & 15] & 0xFFFF; 4]),
+            M_ISWR => memw(mem, qa(st.vi[a & 15] as i32), m.e as u32, &[st.vi[b & 15] & 0xFFFF; 4]),
+            M_IADDIU => viw!(b, st.vi[a & 15].wrapping_add(m.imm as u32)),
+            M_ISUBIU => viw!(b, st.vi[a & 15].wrapping_sub(m.imm as u32)),
+            M_IADDI => viw!(b, st.vi[a & 15].wrapping_add(m.imm as u32)),
+            M_IADD => viw!(c, st.vi[a & 15].wrapping_add(st.vi[b & 15])),
+            M_ISUB => viw!(c, st.vi[a & 15].wrapping_sub(st.vi[b & 15])),
+            M_IAND => viw!(c, st.vi[a & 15] & st.vi[b & 15]),
+            M_IOR => viw!(c, st.vi[a & 15] | st.vi[b & 15]),
+            M_MOVE => vfw!(b, st.vf[a & 31]),
+            M_MR32 => {
+                let s = st.vf[a & 31];
+                vfw!(b, [s[1], s[2], s[3], s[0]]);
+            }
+            M_MFIR => vfw!(b, [sx16(st.vi[a & 15]) as u32; 4]),
+            M_MTIR => viw!(b, st.vf[a & 31][c & 3] & 0xFFFF),
+            M_XGKICK => kick(mem, st.vi[a & 15] & (MEMQ as u32 - 1), kicks),
+            _ => {
+                // M_DIV
+                r.q_next = fl::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]);
+            }
+        }
+    }
+    target
+}
+
 /// The most ready times ahead a block's start may carry and still be planned.
 const SIG_MAX: usize = 40;
 /// The longest block planned (pairs, its delay slot among them).
@@ -1920,6 +2221,9 @@ struct Plan {
     /// during a run).
     checked: u32,
     off: u32,
+    /// Its Mops: `mops[moff..moff + mlen]` in [`Plans`].
+    moff: u32,
+    mlen: u32,
     sig: Sig,
     exit: Sig,
     dt: i32,
@@ -1939,6 +2243,7 @@ struct Plans {
     fault: bool,
     plans: Vec<Plan>,
     pool: Vec<PairPlan>,
+    mops: Vec<Mop>,
     by_pc: Vec<Vec<u32>>,
     /// Dropped, to be cleared at the next run (`load_micro` comes a word at a time).
     stale: bool,
@@ -1955,6 +2260,7 @@ impl Plans {
             fault: false,
             plans: Vec::new(),
             pool: Vec::new(),
+            mops: Vec::new(),
             by_pc: vec![Vec::new(); MICROP],
             stale: false,
             unplannable: vec![false; MICROP],
@@ -1977,6 +2283,7 @@ impl Plans {
         if !self.plans.is_empty() {
             self.plans.clear();
             self.pool.clear();
+            self.mops.clear();
             for v in &mut self.by_pc {
                 v.clear();
             }
@@ -2072,11 +2379,19 @@ impl Plans {
             exit.e.copy_within(far + 1..exit.n as usize, far);
             exit.n -= 1;
         }
+        let moff = self.mops.len() as u32;
+        for k in 0..len {
+            let q = (start + k) & (MICROP - 1);
+            compile_pair(&dec[q], &self.pool[off as usize + k], q, &mut self.mops);
+        }
+        let mlen = self.mops.len() as u32 - moff;
         let id = self.plans.len() as u32;
         self.plans.push(Plan {
             start: start as u16,
             len: len as u16,
             off,
+            moff,
+            mlen,
             checked: 0,
             sig: *sig,
             exit,
@@ -2202,7 +2517,9 @@ impl Vu1 {
                     }
                 };
                 if let Some(id) = id {
-                    let Plans { plans: all, pool, run, .. } = &mut *plans;
+                    let Plans {
+                        plans: all, pool, mops: allm, run, ..
+                    } = &mut *plans;
                     let plan = &mut all[id as usize];
                     let (start, len) = (plan.start as usize, plan.len as usize);
                     let fresh = plan.checked == *run
@@ -2224,6 +2541,10 @@ impl Vu1 {
                         let (c0, t0) = (r.cycle, r.t);
                         let pairs = &pool[plan.off as usize..plan.off as usize + len];
                         let target = match coverage {
+                            None if !NEAR => {
+                                let mops = &allm[plan.moff as usize..(plan.moff + plan.mlen) as usize];
+                                run_mops(mops, dec, state, mem, r, &model, &mut kicks)
+                            }
                             None => run_block::<NEAR, false>(pairs, start, dec, state, mem, r, &model, &mut kicks, &mut []),
                             Some(c) => run_block::<NEAR, true>(pairs, start, dec, state, mem, r, &model, &mut kicks, c),
                         };

@@ -42,6 +42,11 @@ impl Rng {
 const UNOP: u32 = 0x0000_02FF;
 const LNOP: u32 = VU_LOWER_NOP;
 const E: u32 = 1 << 30;
+/// Lower ops the timing turns on.
+const TIMING: [u8; 18] = [
+    L_DIV, L_SQRT, L_RSQRT, L_WAITQ, L_ELENG, L_ERLENG, L_WAITP, L_MFP, L_FMAND, L_FMEQ, L_FCAND, L_FCGET, L_ILW, L_IBEQ, L_IBNE,
+    L_IBLTZ, L_IBGEZ, L_IBGTZ,
+];
 /// The lower ops the interpreter refuses (as the port's does).
 const UNIMPLEMENTED: [u8; 20] = [
     L_FCSET, L_FSEQ, L_FSSET, L_FSAND, L_FSOR, L_RNEXT, L_RGET, L_RINIT, L_RXOR, L_ESADD, L_EATANXY, L_ESQRT, L_ESIN, L_ERSADD, L_EATANXZ,
@@ -72,6 +77,42 @@ fn lower_entry(w: u32) -> LEnt {
     }
 }
 
+/// Every lower op's encoding as (fixed bits, free bits): one per table entry, so that an op in
+/// the third table (op 0x40, sub 0x3C-0x3F, bits 6-10 -- DIV, SQRT, MOVE, LQI, XGKICK...) is as
+/// likely as one in the first (a random word lands there once in 262,144).
+fn lower_encodings() -> Vec<(u32, u32, u8)> {
+    let mut v = Vec::new();
+    for (i, e) in VU_LOWER_MAIN.iter().enumerate() {
+        if e.name != 0 && i != 0x40 {
+            v.push(((i as u32) << 25, 0x01FF_FFFF, e.name));
+        }
+    }
+    for (i, e) in VU_LOWER_OP.iter().enumerate().take(0x3C) {
+        if e.name != 0 {
+            v.push((0x8000_0000 | i as u32, 0x01FF_FFC0, e.name));
+        }
+    }
+    for (i, e) in VU_LOWER_T3.iter().enumerate() {
+        if e.name != 0 {
+            let i = i as u32;
+            v.push((0x8000_0000 | ((i % 32) << 6) | (0x3C | (i / 32)), 0x01FF_F800, e.name));
+        }
+    }
+    v
+}
+
+/// A lower word whose op passes `keep`.
+fn lower_word(rng: &mut Rng, enc: &[(u32, u32, u8)], keep: impl Fn(u8) -> bool) -> u32 {
+    loop {
+        let (fixed, free, name) = enc[rng.below(enc.len() as u32) as usize];
+        if keep(name) {
+            let w = fixed | (rng.next() & free);
+            debug_assert_eq!(lower_entry(w).name, name);
+            return w;
+        }
+    }
+}
+
 /// A float word: specials (zeros, denormals, exponent 255, FLT_MAX's neighbours) or anything.
 fn fword(rng: &mut Rng) -> u32 {
     match rng.below(8) {
@@ -83,12 +124,27 @@ fn fword(rng: &mut Rng) -> u32 {
     }
 }
 
-/// A program of `n` pairs at 0, its branches' targets inside it.
-fn program(rng: &mut Rng, n: u32) -> Vec<u32> {
+/// A program of `n` pairs at 0, its branches' targets inside it. A clean one (most) has no
+/// undecodable or unimplemented op and E bits only where it must end (its last pair, a loop's
+/// target): its blocks are planned, the interpreter's fast path; the others go wherever the
+/// words lead (errors, E bits anywhere: blocks the plans refuse).
+fn program(rng: &mut Rng, n: u32, enc: &[(u32, u32, u8)]) -> Vec<u32> {
+    let clean = rng.chance(70);
+    // at most one XGKICK, at a chosen pair; such a program's loops and jumps always end (a
+    // runaway kicking every pass held ~2 M packets of up to 16 KB each: the box's whole memory)
+    let kick_at = if rng.chance(50) { Some(rng.below(n)) } else { None };
     let mut words = Vec::with_capacity(4096);
     for pc in 0..n {
         let mut up = if rng.chance(40) {
             UNOP | (rng.next() & 0x01FF_F800) // a NOP's other bits
+        } else if rng.chance(15) {
+            // an op on Q: MULq, ADDq, MADDq... (op 0x1C-0x25 range of the main table, any)
+            loop {
+                let w = (rng.next() & 0x3FFF_FFC0) | (0x1C + rng.below(10));
+                if upper_ok(w) {
+                    break w;
+                }
+            }
         } else {
             loop {
                 let w = rng.next() & 0x3FFF_FFFF;
@@ -97,25 +153,26 @@ fn program(rng: &mut Rng, n: u32) -> Vec<u32> {
                 }
             }
         };
-        if rng.chance(8) || pc + 1 == n {
+        if (!clean && rng.chance(8)) || pc + 1 == n {
             up |= E;
         }
-        let mut low = if rng.chance(25) {
+        let mut low = if kick_at == Some(pc) {
+            lower_word(rng, enc, |n| n == L_XGKICK)
+        } else if rng.chance(25) {
             LNOP
-        } else if rng.chance(3) {
+        } else if rng.chance(20) {
+            // the timing's own ops, often: Q and P (their latencies, waits, visibility), the
+            // flag reads, the conditional branches (the VI history)
+            lower_word(rng, enc, |n| TIMING.contains(&n))
+        } else if !clean && rng.chance(3) {
             rng.next() // anything, decodable or not
         } else {
-            loop {
-                let w = rng.next();
-                let name = lower_entry(w).name;
-                // the ops the interpreter refuses, now and then (each ends the program)
-                if name != 0 && (!UNIMPLEMENTED.contains(&name) || rng.chance(4)) {
-                    break w;
-                }
-            }
+            // the ops the interpreter refuses, now and then (each ends the program)
+            let refuse = !clean && rng.chance(4);
+            lower_word(rng, enc, |n| n != L_XGKICK && (refuse || !UNIMPLEMENTED.contains(&n)))
         };
         let e = lower_entry(low);
-        if low != LNOP && matches!(e.kind, LK_B | LK_BAL | LK_IB1 | LK_IB2) && !rng.chance(3) {
+        if low != LNOP && matches!(e.kind, LK_B | LK_BAL | LK_IB1 | LK_IB2) && (kick_at.is_some() || !rng.chance(3)) {
             // a target inside the program, forward mostly
             let target = if rng.chance(90) {
                 pc + 1 + rng.below(n - pc)
@@ -123,7 +180,7 @@ fn program(rng: &mut Rng, n: u32) -> Vec<u32> {
                 rng.below(pc + 1)
             };
             low = (low & !0x7FF) | (target.wrapping_sub(pc + 1) & 0x7FF);
-            if target <= pc && rng.chance(97) {
+            if target <= pc && (kick_at.is_some() || rng.chance(97)) {
                 // a loop, ended on its next pass (almost always: a runaway costs 2 M pairs)
                 if target == pc {
                     up |= E;
@@ -132,7 +189,7 @@ fn program(rng: &mut Rng, n: u32) -> Vec<u32> {
                 }
             }
         }
-        if low != LNOP && matches!(e.kind, LK_JR | LK_JALR) && rng.chance(90) {
+        if low != LNOP && matches!(e.kind, LK_JR | LK_JALR) && (kick_at.is_some() || rng.chance(90)) {
             up |= E; // a jump's target is a VI: anywhere, a loop as likely as not
         }
         if rng.chance(5) {
@@ -190,18 +247,38 @@ struct Outcome {
     mem: Vec<u32>,
 }
 
+/// The kicks as their count, quadwords and a hash of every packet's address and data: compared
+/// whole, but never held as text (a run's packets formatted cost ~3x their bytes).
+fn kicks_sig<'a>(kicks: impl Iterator<Item = (u32, &'a [[u32; 4]])>) -> String {
+    let (mut n, mut qws, mut h) = (0usize, 0usize, 0xCBF2_9CE4_8422_2325u64);
+    let mut mix = |w: u32| {
+        h ^= w as u64;
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    };
+    for (qw, data) in kicks {
+        n += 1;
+        qws += data.len();
+        mix(qw);
+        mix(data.len() as u32);
+        for q in data {
+            q.iter().for_each(|&w| mix(w));
+        }
+    }
+    format!("{n} packets, {qws} qw, hash {h:016x}")
+}
+
 fn outcome_new(vu: &mut Vu1, pc: u32) -> Outcome {
     let r = vu.run(pc);
     Outcome {
         result: match r {
             Ok(r) => format!(
-                "end {} cycle {} t {} steps {} runaway {} kicks {:?}",
+                "end {} cycle {} t {} steps {} runaway {} kicks {}",
                 r.end_pc,
                 r.cycle,
                 r.t,
                 r.steps,
                 r.runaway,
-                r.kicks.iter().map(|k| (k.qw, k.data.clone())).collect::<Vec<_>>()
+                kicks_sig(r.kicks.iter().map(|k| (k.qw, &k.data[..])))
             ),
             Err(e) => format!("error {e:?}"),
         },
@@ -215,13 +292,13 @@ fn outcome_old(vu: &mut core_v0::Vu1, pc: u32) -> Outcome {
     Outcome {
         result: match r {
             Ok(r) => format!(
-                "end {} cycle {} t {} steps {} runaway {} kicks {:?}",
+                "end {} cycle {} t {} steps {} runaway {} kicks {}",
                 r.end_pc,
                 r.cycle,
                 r.t,
                 r.steps,
                 r.runaway,
-                r.kicks.iter().map(|k| (k.qw, k.data.clone())).collect::<Vec<_>>()
+                kicks_sig(r.kicks.iter().map(|k| (k.qw, &k.data[..])))
             ),
             Err(e) => format!("error {e:?}"),
         },
@@ -233,11 +310,12 @@ fn outcome_old(vu: &mut core_v0::Vu1, pc: u32) -> Outcome {
 /// Runs `count` random programs through both; returns (programs that differ, the first few).
 fn compare(count: u64, seed: u64, plant: Option<Model>) -> (u64, Vec<String>, [u64; 3]) {
     let mut rng = Rng(seed);
+    let enc = lower_encodings();
     let (mut differ, mut first) = (0u64, Vec::new());
     let mut seen = [0u64; 3]; // runs that ended, errors, runaways
     for k in 0..count {
         let n = 8 + rng.below(56);
-        let micro = program(&mut rng, n);
+        let micro = program(&mut rng, n, &enc);
         let st = state(&mut rng, n);
         let mem = memory(&mut rng);
         let model = match rng.below(6) {
