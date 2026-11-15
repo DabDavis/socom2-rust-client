@@ -32,6 +32,10 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
      DNAS code (as eqoa-rust-client-vanilla's `dnas` crate does EQOA's), none of it in this
      repository -- **done** (`overlay`: ~1.02 billion instructions interpreted, ~11 s release,
      then instant from the cache).
+   - **the first standalone frame** (`client`): VU1 started from the disc's own microcode chains
+     (zRndrInit), the frame's packets through this side's VIF1/VU1 into `gs` and `render`, zVid's
+     GS environment and RenderWorld's texture commands (`texmgr`) around them -- no oracle at run
+     time; and a map viewer (`viewer`).
 4. Then input, the front end, the simulation, sound, LAN play.
 
 ## Crates
@@ -46,7 +50,9 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats in software, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT | the port's recorded launches (`PLAT_VU1_RECORD`) |
 | `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
 | `texmgr` | the texture manager (`ztex_manager.cpp`): the GS texture buffers a world's load sets up (`doSetupBuffers`, the default and shadow buffers, LoadWorld's walk of the libraries by render phase with each Hookup, the light/specular maps, `CPipe::Flush`), `Load(false)` (MakeChain / RelocateAll), `UpdateTextureSelects`, `Hookup`, the load chains as DMA tags with symbolic refs and as the GIF quadwords PATH3 gets (`TexManager::gif`, ready for `gs::Gs::gif_feed(3, ..)`), a texture's select with its relocated TEX0/MIPTBP (`TexManager::select`) | oracle op 16 |
-| `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending | the port's frames and gs.c's memory |
+| `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending; `drawn_color` for a presenter that shows the displayed buffer in place | the port's frames and gs.c's memory |
+| `client` | the frame pipeline as a library: `vu1init` (zRndrInit: VU1's 0xCD fill, `vu1_DataSegment1` 0x3DBFE0 and `vu1_CodeSegment1` 0x3D8270 walked as DMA source chains out of the OVL1 image into VIF1), `zvid` (initcode, the frame restore and its clear sprite, FOGCOL and the clear colour from the camera's fog, zVid_Swap's DISPFB/DISPLAY2/PMODE -- the packets read out of the image and patched where zvid_init.cpp patches them), `pipeline` (a world's frame: pkt -> the VIF1 stream with its pointers made concrete -> VU1 -> XGKICKs -> `gs::Gs`; RenderWorld's FIFO texture commands at their places; `TextureSource` the seam), `textures` (`texmgr` behind it), `camera` | op 15 flag 4's VU1/VIF1 snapshot and XGKICKs |
+| `viewer` | a map viewer: winit + wgpu presenting the displayed buffer, free-fly camera, map picker; `--shot cam.json out.png`, `--bench N` headless | (eyes: screenshots) |
 
 ## Status
 
@@ -66,6 +72,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 14 world | LoadWorld after the engine's start-up: the libraries (root, autoload, render phase, textures, palettes), every model's tree with its instances (CNode::_Copy / CreateInstance) and their views, each model's `m_list` (name, view, parent), the world's tree (cells, lights, world_tree, the world model's children), the landmarks | **agrees**: 34 maps, 456 libraries, 5,530 models (7,194 instances listed, 64,799 views' heads), 35,216 world nodes (6,421 instances), 115 landmarks |
 | 15 render | a frame of a loaded world from a camera: the camera's Update and block, each atom through the pipe's walk (FOV verdict and clip word, fog, LOD, detail range, alpha), the lights' packet (with the grid's local lights) and every VuUpdate's kicks, the alpha pass; the VIF1 stream they make; with flag 4 the port's XGKICKs of it | **agrees**: 34 maps x 3 cameras, each frame whole and atom by atom -- 27,213 frames, 75,240 visuals and 8,826 translucent, 251,075 kicks (3.8 M quadwords), 381 MB of VIF1 stream, nothing refused; through VU1 1.32 M XGKICKs (11.9 M quadwords). Not compared: the specular frame's 16 words a visual (`func_00307700` crosses with stack leftovers: 37,192 words), VU1 past the first of them (72 frames). Negative controls (the camera moved 0.01, the scratchpad's history forgotten, the clip register's history, the camera block 0.1% off through VU1) each make frames differ |
 | 16 texmgr | the texture manager after LoadWorld: every buffer (name, overflow test, start/next/end, library, chain, storage, its palettes and handles with each handle's `m_gsAddr`), every texture's address, gsWords, TEX0/MIPTBP1/MIPTBP2, palette link and mip parents, every palette's address; then two command scripts (each buffer Load+Signal in order; then in reverse Hookup, Load -- the relocation path --, Signal, RelocateAll), each Load's chain quadword for quadword with its refs and GIF stream | **agrees**: 34 maps, 646 buffers, 984 chains (789,704 quadwords, 98,344 refs), 78,104 handle addresses, nothing refused. Through `gs`: each buffer's chain fed to PATH3 and 25,800 textures (183.5 M texels) decoded by `gs::tex` at their relocated TEX0/CBP equal a decode of their own pixels and CLUT; not compared: 191 indexed textures with an odd TBW over two page rows (the page is two TBW units wide: the GS folds them onto themselves) and 27648 texels of 27 textures a LATER load in the same buffer overwrote (the buffers pack by gsWords, not by the swizzle's footprint). Negative controls: a TEX0 one block off fails in 458 buffers; a chain with one BITBLTBUF a block off differs from the oracle's |
+| 15 flag 4, VU1 start-up | `client::vu1init` (the disc's chains) against the snapshot before a fresh oracle's first frame (MP1, M51) | **agrees**: VIF1's 1,050 state words, VU1's 157 registers, 16 KB data, 16 KB micro -- but VIF1's last code (the port's a NOP: the start-up's FIFO kicks end in zSysFifoKick's pad; with `need` 0 never read). Negative control: no 0xCD fill, 4,064 words differ |
+| 15 flag 4, end to end | `client::pipeline` from the start-up on, frame after frame, against the port's XGKICKs, each map from a fresh oracle | **agrees**: 34 maps x 3 cameras, 42,611 groups, 1,316,668 XGKICKs (11.87 M quadwords); 72 frames followed to the specular frame's unknown words. Pointer words (two bases) land only in GIF tag word 3 of tags with NREG <= 8 (69,756 words: unread). Negative control: VU1's memory unfilled differs on 34 of 34 maps |
 | -- vu | VU1 launches from their recorded state, and the VIF1 stream fed whole | **agrees**: 140,000 launches (front end, mission load, M51 in play), 129.6 M instruction pairs, 570,110 XGKICK packets (5.3 M quadwords) -- end pc, both clocks, every register, data memory, every packet; the VIF replay of 41.6 M stream words reaches every launch's before-state exactly |
 | GS | what | state |
 |---|---|---|
@@ -84,6 +92,24 @@ The packets (`cargo test --release -p pkt --test oracle -- --nocapture`): `PKT_M
 "mp1,m51", the default), `PKT_PER_ATOM=0` for whole frames only, `PKT_VU=0` without the VU1 check
 (which runs the oracle with `PLAT_VU1=1`: the game's microcode, out of the oracle's snapshot at
 run time). All maps ~1 min.
+
+The frame pipeline: `cargo test --release -p client -- --nocapture` (`tests/vu1init.rs`, the
+start-up against the snapshot; `tests/endtoend.rs`, `E2E_MAPS=all` ~3 min, "mp1,m51" by default).
+`cargo run --release -p client --example frame -- MP2 3` times a map's frames on the CPU GS.
+
+The viewer (the disc from `$SOCOM_ISO` or `run/socom.iso`):
+
+```bash
+cargo run --release -p viewer -- MP1          # a window; --list names the maps
+cargo run --release -p viewer -- M51 --shot cam.json out.png   # headless, two frames, a PNG
+cargo run --release -p viewer -- MP2 --bench 60                 # headless, timed
+```
+
+Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
+turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
+`~/.cache/socom-view/`, Esc quits. `--untextured` draws with TME off; `--no-texmgr` runs without
+the texture manager; `VIEW_NO_CULL=1` walks without RenderNode's FOV cull. Screenshots are
+game-derived: never in a repository.
 
 The texture manager (`cargo test --release -p texmgr --test oracle -- --nocapture`, ~4 min for all
 34 maps; `TEXMGR_MAPS=mp1,m51` for some).
