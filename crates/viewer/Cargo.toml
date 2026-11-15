@@ -1,0 +1,20 @@
+[package]
+name = "viewer"
+description = "A map viewer: a world's frames through the client's pipeline (pkt, VU1 running the game's microcode, the GS on wgpu), presented in a window; a free-fly camera; a headless --shot mode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso.workspace = true
+gamez.workspace = true
+overlay.workspace = true
+pkt.workspace = true
+gs.workspace = true
+render.workspace = true
+client.workspace = true
+wgpu = "30.0.1"
+winit = "0.30.13"
+pollster = "1.0.1"
+png = "0.18.1"

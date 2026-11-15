@@ -323,16 +323,19 @@ pub struct Frame<'a> {
     grid: Option<LightGrid>,
     /// The node being drawn's box (`GetBBox`: its parent's when it borrows it).
     cur_bbox: [f32; 6],
+    /// The selects as the texture manager left them (None: as Read left them, op 15's).
+    pub selects: Option<&'a Selects>,
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
 /// 3 the texture), the end tag.
-fn tex_block(assets: &Assets, world: &World, tex: u32) -> Option<Vec<Q>> {
+fn tex_block(assets: &Assets, world: &World, tex: u32, selects: Option<&Selects>) -> Option<Vec<Q>> {
     let t = world.texture(assets, tex)?;
     let n = t.select_qwc as usize;
+    let select = selects.and_then(|m| m.get(&tex)).unwrap_or(&t.select);
     let mut v = vec![q([0, 0, 0, 2])];
     for i in 0..n {
-        let b = t.select.get(16 * i..16 * i + 16)?;
+        let b = select.get(16 * i..16 * i + 16)?;
         let mut w: Q = std::array::from_fn(|k| Word::V(u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())));
         if i == 0 {
             w[3] = Word::P(Ptr::TexThis(tex));
@@ -343,9 +346,15 @@ fn tex_block(assets: &Assets, world: &World, tex: u32) -> Option<Vec<Q>> {
     Some(v)
 }
 
+/// Texture selects as the texture manager rewrote them (`CTexture::UpdateTextureSelect`: TEX0's
+/// TBP0/CBP and the MIPTBP registers at the texture's place this frame), by texture id
+/// (`lib << 16 | index`); a texture not in it sends the select as Read left it (what op 15 sends:
+/// no FIFO signal runs in its prelude).
+pub type Selects = std::collections::HashMap<u32, Vec<u8>>;
+
 /// [`tex_block`] for the VIF walk.
-pub fn tex_block_pub(assets: &Assets, world: &World, tex: u32) -> Option<Vec<Q>> {
-    tex_block(assets, world, tex)
+pub fn tex_block_pub(assets: &Assets, world: &World, tex: u32, selects: Option<&Selects>) -> Option<Vec<Q>> {
+    tex_block(assets, world, tex, selects)
 }
 
 /// A quadword of an archive's data as the port's memory holds it: a select resolved to a
@@ -417,6 +426,7 @@ impl<'a> Frame<'a> {
             alpha: vec![],
             grid: None,
             cur_bbox: [0.0; 6],
+            selects: None,
         })
     }
 
@@ -450,7 +460,7 @@ impl<'a> Frame<'a> {
 
     /// `CTexture::CopyTextureSelect(to)`: its `m_dmaRef`'s quadwords (the selects).
     fn copy_select(&mut self, to: u32, tex: u32) -> R<u32> {
-        let b = tex_block(self.assets, self.world, tex).ok_or("a texture the hookup named is not loaded")?;
+        let b = tex_block(self.assets, self.world, tex, self.selects).ok_or("a texture the hookup named is not loaded")?;
         let sel = &b[1..b.len() - 1];
         Ok(self.spr.copy(to, sel))
     }

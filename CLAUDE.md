@@ -84,6 +84,31 @@ that cannot fail will lie).
   - The GS check must model the game's layout: odd-TBW indexed textures fold onto themselves, and
     items packed by gsWords overlap in swizzled blocks (a 32x64 PSMT8 writes blocks 0-3 and 8-11), so a
     later load overwrites part of an earlier one -- skipped by block, counted.
+- `client` / `viewer` (the standalone frame). Its traps:
+  - VU1's start-up is zRndrInit's EE fill (0xCD, not through VIF1) plus two DMA chains walked with
+    TTE on (each tag's upper half = two VIF codes). Against op 15's snapshot only VIF1's `code`
+    differs: the port's start-up FIFO kicks end with zSysFifoKick's pad (a cnt of 0 whose upper half
+    is two NOPs). Harmless with `need` 0 -- explained, not masked.
+  - A negative control that leaves VU1's memory unfilled makes the microcode RUN AWAY (2 M pairs a
+    launch, packets piling up: a 5 GB test). Feed it group by group and stop at the first difference.
+  - Host pointers in the VIF1 stream reach the GIF only as word 3 of a GIF tag with NREG <= 8 (the
+    select's `this`): unread, so any consistent bases do. Measured by running every frame from two
+    bases, not assumed.
+  - The FIFO texture commands' packets (FIFO_Load/FIFO_Signal) are not texture-only: the empty GIF
+    tag they DIRECT carries PRE with PRIM 0 -- it writes PRIM. They go through VIF1 at their places.
+  - The selects a frame's packets carry are the texture manager's AFTER RenderWorld's signal of
+    TexPhase[0][0] (`pkt::frame::Selects`, read by tex_block for refs and CopyTextureSelect); op 15
+    has no signal, so its selects are Read's. The EE builds ahead of the GS reaching a signal: at
+    steady state (the same placement each frame) old and new agree; a first frame could differ.
+  - Textures absent (no manager): a TEX0 pointing into a frame buffer makes `render` write the
+    buffer back per draw (~2 s a frame). `render`'s texture-overlap search ran per kick over every
+    dirty buffer's drawn blocks (213 ms a frame on MP2): now cached per drawn version.
+  - The world buffer's chain is sent again every frame (CCoreState::Tick's FIFO_Load), bumping every
+    texture block's generation: `gs::Gs::texture` keeps a hash of the source blocks' bytes so the
+    same bytes are not decoded again.
+  - The window shows the GPU's colour buffer in place (`GpuGs::drawn_color`, rounded as a
+    write-back); `--shot` syncs and reads memory out as frames.c does. MP1 is a night map in heavy
+    fog (FOGCOL ~0x20/0x23/0x28): a dark frame there is the map, not a bug -- check M51/MP2/M62.
 - `overlay` runs the disc's own boot to decrypt the engine (never a decryptor of our own, never
   socom-unzipped's code: it is GPL-3.0, this repository MIT -- read it, write from the MIPS). Its
   traps:

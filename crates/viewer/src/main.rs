@@ -1,0 +1,790 @@
+//! A map viewer on the client's frame pipeline: the world loaded off the disc (`gamez`), each
+//! frame's packets built (`pkt`), run through VU1 on the game's own microcode (`vu`, started from
+//! the disc by `client::vu1init`), the XGKICKs into the GS (`gs`) drawn on the GPU (`render`),
+//! and the displayed buffer -- DISPFB2/DISPLAY2 as zVid_Swap leaves them -- shown in a window.
+//!
+//! ```text
+//! cargo run --release -p viewer -- MP1                  # a window
+//! cargo run --release -p viewer -- --list               # the maps on the disc
+//! cargo run --release -p viewer -- M51 --shot cam.json out.png   # headless: one frame to a PNG
+//! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
+//! ```
+//!
+//! The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_NO_CULL=1`: the walk without RenderNode's
+//! FOV cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
+//! Space/C up/down (Shift: 4x faster), the mouse with the left button held (or the arrow keys)
+//! turns, `[` / `]` the previous / next map, P prints the camera as `--shot` JSON, F12 saves a
+//! PNG to `~/.cache/socom-view/`, Esc quits.
+//!
+//! `cam.json`: `{"eye": [x, y, z], "yaw": degrees, "pitch": degrees, "regions": n}` (yaw 0
+//! looks along +z, pitch up; regions the bit mask the camera may see, default all; any key may
+//! be left out: the map's default camera then supplies it).
+//!
+//! Textures: the texture manager (`texmgr`, CTexManager) behind the pipeline's seam
+//! (`client::textures::TexMgr`): the world's buffer loaded on PATH3 and its selects rewritten
+//! as RenderWorld's FIFO commands do. `--untextured` draws every primitive with TME off (its
+//! vertex colour, Gouraud, fog and blend as the GS has them); `--no-texmgr` runs without the
+//! manager (a draw samples GS memory as it stands where Read's TEX0 points: mostly nothing).
+
+use client::camera::Fly;
+use client::pipeline::{FrameStats, Pipeline};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+thread_local! {
+    /// Seconds spent in the GPU back end's kick (the rest of the GS stage is the CPU GS).
+    static HOOK_S: Rc<std::cell::Cell<f64>> = Rc::new(std::cell::Cell::new(0.0));
+}
+
+struct Scene {
+    files: gamez::files::Files,
+    ovl: overlay::Overlays,
+    maps: Vec<String>,
+    map: usize,
+    engine: gamez::world::Engine,
+    world: Option<gamez::world::World>,
+    pipe: Pipeline,
+    gpu: Rc<RefCell<render::GpuGs>>,
+    grey: bool,
+    texmgr: bool,
+    regions: u32,
+}
+
+/// Seconds spent in each stage of a frame.
+#[derive(Default, Clone, Copy)]
+struct Times {
+    pkt: f64,
+    vu: f64,
+    gs: f64,
+    sync: f64,
+    readout: f64,
+    present: f64,
+    n: u32,
+}
+
+fn map_name(p: &str) -> String {
+    p.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_ascii_uppercase()
+}
+
+
+impl Scene {
+    fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool, texmgr: bool) -> Result<Scene, String> {
+        let mut disc = iso::Iso::open(iso_path).map_err(|e| format!("the disc at {}: {e}", iso_path.display()))?;
+        let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
+        let mut maps: Vec<String> = disc
+            .entries()
+            .iter()
+            .map(|e| e.path.to_ascii_lowercase())
+            .filter(|p| p.ends_with(".zdb") && !p.ends_with("apache00.zdb"))
+            .collect();
+        maps.sort();
+        let files = gamez::files::Files::new(disc);
+        let pipe = Pipeline::new(&ovl)?;
+        let mut s = Scene {
+            files,
+            ovl,
+            maps,
+            map: 0,
+            engine: gamez::world::Engine::new(),
+            world: None,
+            pipe,
+            gpu: Rc::new(RefCell::new(gpu)),
+            grey,
+            texmgr,
+            regions: u32::MAX,
+        };
+        s.hook();
+        Ok(s)
+    }
+
+    fn hook(&mut self) {
+        let g = self.gpu.clone();
+        if self.grey {
+            // TME off, the context otherwise as drawn (one copy per context the GS resolves)
+            let mut last: Option<(Arc<gs::DrawCtx>, Arc<gs::DrawCtx>)> = None;
+            self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+                if !ctx.tme {
+                    return g.borrow_mut().kick(mem, clut, kind, ctx, v);
+                }
+                let off = match &last {
+                    Some((a, b)) if Arc::ptr_eq(a, ctx) => b.clone(),
+                    _ => {
+                        let mut c = (**ctx).clone();
+                        c.tme = false;
+                        c.texture = None;
+                        let b = Arc::new(c);
+                        last = Some((ctx.clone(), b.clone()));
+                        b
+                    }
+                };
+                g.borrow_mut().kick(mem, clut, kind, &off, v)
+            }));
+        } else {
+            let hk = HOOK_S.with(|c| c.clone());
+            self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+                let t = std::time::Instant::now();
+                g.borrow_mut().kick(mem, clut, kind, ctx, v);
+                hk.set(hk.get() + t.elapsed().as_secs_f64());
+            }));
+        }
+    }
+
+    /// The map by name ("mp1"); its default camera.
+    fn load(&mut self, name: &str) -> Result<Fly, String> {
+        let i = self
+            .maps
+            .iter()
+            .position(|p| map_name(p).eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("no map {name} on the disc (--list)"))?;
+        self.map = i;
+        let game = self.maps[i].clone();
+        let db = map_name(&game).to_ascii_lowercase();
+        self.files.mount(Some(&game)).ok_or("the package did not mount")?;
+        self.engine = gamez::world::Engine::new();
+        let w = self.engine.load_world(&mut self.files, &db).flatten().ok_or("LoadWorld refused")?;
+        self.world = Some(w);
+        // the renderer as the engine leaves it at a world's first frame
+        self.pipe = Pipeline::new(&self.ovl)?;
+        if std::env::var_os("VIEW_NO_CULL").is_some() {
+            self.pipe.walk_flags = 2;
+        }
+        if self.texmgr {
+            match client::textures::TexMgr::new(&self.engine.assets) {
+                Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
+                Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
+            }
+        }
+        self.gpu.borrow_mut().reset();
+        self.hook();
+        Ok(self.default_camera())
+    }
+
+    /// Over the world's atoms' centre from the south-west, above (pkt's tests' first camera).
+    fn default_camera(&self) -> Fly {
+        let pts: Vec<[f32; 3]> = self
+            .world
+            .as_ref()
+            .unwrap()
+            .tree
+            .children
+            .iter()
+            .filter(|n| n.ty() != 10)
+            .map(|n| {
+                let m = n.matrix();
+                [m[12], m[13], m[14]]
+            })
+            .collect();
+        let k = pts.len().max(1) as f32;
+        let c = pts
+            .iter()
+            .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
+        Fly::looking([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c)
+    }
+
+    /// One frame, the picture left where it was drawn (the GPU's buffer).
+    fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
+        let st = self.pipe.frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        t.pkt += st.t_pkt;
+        t.vu += st.t_vu;
+        t.gs += st.t_gs;
+        st
+    }
+
+    /// One frame; the displayed picture as RGBA (frames.c's read-out of GS memory).
+    fn frame(&mut self, cam: &Fly, t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
+        let st = self.pipe.frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        t.pkt += st.t_pkt;
+        t.vu += st.t_vu;
+        t.gs += st.t_gs;
+        let t0 = std::time::Instant::now();
+        self.gpu.borrow_mut().sync(&mut self.pipe.gs.mem);
+        t.sync += t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
+        let Some(r) = self.pipe.display() else {
+            return (st, 0, 0, vec![]);
+        };
+        let rgb = gs::display::read_rgb(&self.pipe.gs.mem, &r);
+        let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        t.readout += t1.elapsed().as_secs_f64();
+        t.n += 1;
+        (st, r.w, r.h, rgba)
+    }
+}
+
+fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    let mut wr = e.write_header().map_err(|e| e.to_string())?;
+    wr.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+/// The numbers after `"key":` in a small JSON object (enough for cam.json).
+fn json_nums(s: &str, key: &str) -> Option<Vec<f32>> {
+    let at = s.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = s[at..].trim_start().strip_prefix(':')?.trim_start();
+    let body = if let Some(r) = rest.strip_prefix('[') { &r[..r.find(']')?] } else { &rest[..rest.find([',', '}']).unwrap_or(rest.len())] };
+    body.split(',').map(|x| x.trim().parse::<f32>().ok()).collect()
+}
+
+fn cam_json(c: &Fly, regions: u32) -> String {
+    format!(
+        "{{\"eye\": [{:.3}, {:.3}, {:.3}], \"yaw\": {:.3}, \"pitch\": {:.3}, \"regions\": {}}}",
+        c.eye[0], c.eye[1], c.eye[2], c.yaw, c.pitch, regions
+    )
+}
+
+fn shots_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-view")
+}
+
+fn print_times(t: &Times, wall: f64) {
+    let n = t.n.max(1) as f64;
+    let hook = HOOK_S.with(|c| c.replace(0.0));
+    eprintln!(
+        "{} frames, {:.1} frames/s over {:.2} s; per frame: packets {:.2} ms, VIF1+VU1 {:.2} ms, GS {:.2} ms (of it the GPU back end's kicks {:.2} ms), GPU sync {:.2} ms, read-out {:.2} ms, present {:.2} ms",
+        t.n,
+        n / wall,
+        wall,
+        t.pkt * 1e3 / n,
+        t.vu * 1e3 / n,
+        t.gs * 1e3 / n,
+        hook * 1e3 / n,
+        t.sync * 1e3 / n,
+        t.readout * 1e3 / n,
+        t.present * 1e3 / n
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let iso_path = std::env::var_os("SOCOM_ISO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("run/socom.iso"));
+    let grey = args.iter().any(|a| a == "--untextured");
+    let texmgr = !args.iter().any(|a| a == "--no-texmgr");
+    if args.iter().any(|a| a == "--list") {
+        let disc = iso::Iso::open(&iso_path).unwrap_or_else(|e| panic!("the disc at {}: {e}", iso_path.display()));
+        let mut v: Vec<String> = disc
+            .entries()
+            .iter()
+            .map(|e| e.path.to_ascii_lowercase())
+            .filter(|p| p.ends_with(".zdb") && !p.ends_with("apache00.zdb"))
+            .map(|p| map_name(&p))
+            .collect();
+        v.sort();
+        println!("{}", v.join(" "));
+        return;
+    }
+    let map = args.iter().find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.ends_with(".png") && a.parse::<u32>().is_err()).cloned().unwrap_or("MP1".into());
+    let pos = |k: &str| args.iter().position(|a| a == k);
+    if let Some(i) = pos("--shot") {
+        let (cj, out) = (args.get(i + 1).expect("--shot cam.json out.png"), args.get(i + 2).expect("--shot cam.json out.png"));
+        let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
+        let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+        let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        let text = std::fs::read_to_string(cj).unwrap_or_else(|e| panic!("{cj}: {e}"));
+        if let Some(e) = json_nums(&text, "eye").filter(|e| e.len() == 3) {
+            cam.eye = [e[0], e[1], e[2]];
+        }
+        if let Some(y) = json_nums(&text, "yaw").and_then(|v| v.first().copied()) {
+            cam.yaw = y;
+        }
+        if let Some(p) = json_nums(&text, "pitch").and_then(|v| v.first().copied()) {
+            cam.pitch = p;
+        }
+        if let Some(r) = json_nums(&text, "regions").and_then(|v| v.first().copied()) {
+            s.regions = r as u32;
+        }
+        // two frames: the first is drawn on the start-up's black clear, the second on the
+        // clear in the fog colour RenderWorld set during the first (zVid_Swap's restore)
+        let mut t = Times::default();
+        let w0 = std::time::Instant::now();
+        let _ = s.frame(&cam, &mut t);
+        let (st, w, h, rgba) = s.frame(&cam, &mut t);
+        print_times(&t, w0.elapsed().as_secs_f64());
+        eprintln!(
+            "{map}: {} visuals, {} translucent, {} XGKICKs ({} qw), {} VU1 pairs, unknown words {}, refused {:?}; camera {}",
+            st.visuals,
+            st.alpha,
+            st.xgkicks,
+            st.gif_qw,
+            st.vu_pairs,
+            st.unknown_words,
+            st.refused,
+            cam_json(&cam, s.regions)
+        );
+        {
+            let g = s.gpu.borrow();
+            let gs = &s.pipe.gs.stats;
+            eprintln!("GPU: {:?}; GS: {} kicks, {} texture decodes; PATH3 texture loads {} qw", g.stats, gs.kicks, gs.decodes, st.tex_qw);
+        }
+        save_png(std::path::Path::new(out), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("wrote {out} ({w}x{h})");
+        return;
+    }
+    if let Some(i) = pos("--bench") {
+        let n: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
+        let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
+        let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+        let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        let mut t = Times::default();
+        let w0 = std::time::Instant::now();
+        for _ in 0..n {
+            cam.yaw += 360.0 / n as f32;
+            s.frame(&cam, &mut t);
+        }
+        print_times(&t, w0.elapsed().as_secs_f64());
+        return;
+    }
+    window::run(iso_path, map, grey, texmgr);
+}
+
+mod window {
+    use super::*;
+    use winit::application::ApplicationHandler;
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    use winit::window::{Window, WindowId};
+
+    /// The displayed rectangle of a colour buffer as the GPU back end holds it (Rgba32Float,
+    /// colour 0-255): each window pixel takes the GS pixel under it (nearest), rounded as a
+    /// write-back rounds it (floor(+1e-3), clamped) -- the picture `sync` + read-out would give.
+    const BLIT: &str = r#"
+@group(0) @binding(0) var img: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> rect: vec4<u32>;
+struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    var o: V;
+    o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    o.uv = vec2<f32>(x, y);
+    return o;
+}
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let p = vec2<u32>(min(v.uv * vec2<f32>(rect.zw), vec2<f32>(rect.zw) - 1.0)) + rect.xy;
+    let c = textureLoad(img, vec2<i32>(p), 0);
+    return vec4<f32>(clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, 1.0);
+}
+"#;
+
+    struct Gfx {
+        window: Arc<Window>,
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        pipe: wgpu::RenderPipeline,
+        layout: wgpu::BindGroupLayout,
+        rect: wgpu::Buffer,
+        /// the read-out's texture, when memory (not the GPU) holds the displayed picture
+        fallback: Option<(u32, u32, wgpu::Texture)>,
+    }
+
+    struct App {
+        iso: PathBuf,
+        map: String,
+        grey: bool,
+        texmgr: bool,
+        gfx: Option<Gfx>,
+        scene: Option<Scene>,
+        cam: Fly,
+        held: std::collections::HashSet<KeyCode>,
+        drag: bool,
+        last_mouse: Option<(f64, f64)>,
+        last: std::time::Instant,
+        times: Times,
+        since: std::time::Instant,
+        frames: u32,
+    }
+
+    impl App {
+        fn title(&self) -> String {
+            let s = self.scene.as_ref().unwrap();
+            format!(
+                "SOCOM II {} -- {}{}",
+                map_name(&s.maps[s.map]),
+                if self.grey { "untextured (TME off)" } else if self.texmgr { "textured (texmgr)" } else { "no texture manager: GS memory as it stands" },
+                ""
+            )
+        }
+
+        fn switch(&mut self, d: i32) {
+            let s = self.scene.as_mut().unwrap();
+            let n = s.maps.len() as i32;
+            let i = ((s.map as i32 + d) % n + n) % n;
+            let name = map_name(&s.maps[i as usize]);
+            match s.load(&name) {
+                Ok(c) => {
+                    self.cam = c;
+                    eprintln!("{name}");
+                }
+                Err(e) => eprintln!("{name}: {e}"),
+            }
+            let t = self.title();
+            self.gfx.as_ref().unwrap().window.set_title(&t);
+        }
+
+        fn step(&mut self, dt: f32) {
+            let fast = if self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight) { 4.0 } else { 1.0 };
+            let v = 60.0 * fast * dt;
+            let f = self.cam.forward();
+            let h = (f[0] * f[0] + f[2] * f[2]).sqrt().max(1e-6);
+            let right = [f[2] / h, 0.0, -f[0] / h];
+            let mut m = |k: KeyCode, d: [f32; 3], s: f32| {
+                if self.held.contains(&k) {
+                    for i in 0..3 {
+                        self.cam.eye[i] += d[i] * s * v;
+                    }
+                }
+            };
+            m(KeyCode::KeyW, f, 1.0);
+            m(KeyCode::KeyS, f, -1.0);
+            m(KeyCode::KeyD, right, -1.0);
+            m(KeyCode::KeyA, right, 1.0);
+            m(KeyCode::Space, [0.0, 1.0, 0.0], 1.0);
+            m(KeyCode::KeyC, [0.0, 1.0, 0.0], -1.0);
+            let turn = 90.0 * dt;
+            if self.held.contains(&KeyCode::ArrowLeft) {
+                self.cam.yaw += turn;
+            }
+            if self.held.contains(&KeyCode::ArrowRight) {
+                self.cam.yaw -= turn;
+            }
+            if self.held.contains(&KeyCode::ArrowUp) {
+                self.cam.pitch = (self.cam.pitch + turn).min(89.0);
+            }
+            if self.held.contains(&KeyCode::ArrowDown) {
+                self.cam.pitch = (self.cam.pitch - turn).max(-89.0);
+            }
+        }
+
+        fn redraw(&mut self) {
+            let now = std::time::Instant::now();
+            let dt = (now - self.last).as_secs_f32().min(0.25);
+            self.last = now;
+            self.step(dt);
+            let scene = self.scene.as_mut().unwrap();
+            scene.frame_only(&self.cam, &mut self.times);
+            let Some(r) = scene.pipe.display() else { return };
+            let t0 = std::time::Instant::now();
+            let gfx = self.gfx.as_mut().unwrap();
+            let mut gpu = scene.gpu.borrow_mut();
+            // the GPU's buffer when it holds the picture, else memory's read-out (the same values)
+            let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
+            let view = match direct {
+                Some(v) => {
+                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
+                    v
+                }
+                None => {
+                    let rgb = gs::display::read_rgb(&scene.pipe.gs.mem, &r);
+                    let f: Vec<f32> = rgb.chunks(3).flat_map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]).collect();
+                    if gfx.fallback.as_ref().is_none_or(|t| (t.0, t.1) != (r.w, r.h)) {
+                        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("display"),
+                            size: wgpu::Extent3d {
+                                width: r.w,
+                                height: r.h,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba32Float,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        gfx.fallback = Some((r.w, r.h, tex));
+                    }
+                    let tex = &gfx.fallback.as_ref().unwrap().2;
+                    gpu.queue.write_texture(
+                        tex.as_image_copy(),
+                        bytemuck_f32(&f),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(r.w * 16),
+                            rows_per_image: Some(r.h),
+                        },
+                        wgpu::Extent3d {
+                            width: r.w,
+                            height: r.h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
+                    tex.create_view(&Default::default())
+                }
+            };
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gfx.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gfx.rect.as_entire_binding(),
+                    },
+                ],
+            });
+            let frame = match gfx.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+                _ => {
+                    gfx.surface.configure(&gpu.device, &gfx.config);
+                    return;
+                }
+            };
+            let out = frame.texture.create_view(&Default::default());
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&gfx.pipe);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            gpu.queue.submit([enc.finish()]);
+            gpu.queue.present(frame);
+            self.times.present += t0.elapsed().as_secs_f64();
+            self.times.n += 1;
+            self.frames += 1;
+            let el = self.since.elapsed().as_secs_f64();
+            if el > 5.0 {
+                print_times(&self.times, el);
+                self.times = Times::default();
+                self.since = std::time::Instant::now();
+            }
+            drop(gpu);
+            gfx.window.request_redraw();
+        }
+    }
+
+    fn bytemuck_u32(v: &[u32]) -> &[u8] {
+        // SAFETY: u32 has no padding and any byte pattern is a valid u8
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    }
+    fn bytemuck_f32(v: &[f32]) -> &[u8] {
+        // SAFETY: as above
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    }
+
+    impl ApplicationHandler for App {
+        fn resumed(&mut self, el: &ActiveEventLoop) {
+            if self.gfx.is_some() {
+                return;
+            }
+            eprintln!("[viewer] resumed: opening a window");
+            let window = Arc::new(
+                el.create_window(Window::default_attributes().with_title("SOCOM II").with_inner_size(winit::dpi::LogicalSize::new(1280, 896)))
+                    .expect("a window"),
+            );
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(el.owned_display_handle())));
+            let surface = instance.create_surface(window.clone()).expect("a surface");
+            let gpu = render::GpuGs::with_instance(&instance, Some(&surface)).unwrap_or_else(|e| panic!("no GPU: {e}"));
+            let size = window.inner_size();
+            let caps = surface.get_capabilities(&gpu.adapter);
+            let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: size.width.max(1),
+                height: size.height.max(1),
+                present_mode: wgpu::PresentMode::AutoNoVsync,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                color_space: Default::default(),
+            };
+            surface.configure(&gpu.device, &config);
+            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("blit"),
+                source: wgpu::ShaderSource::Wgsl(BLIT.into()),
+            });
+            let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipe = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("blit"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            let rect = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rect"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut scene = Scene::new(&self.iso, gpu, self.grey, self.texmgr).unwrap_or_else(|e| panic!("{e}"));
+            self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
+            eprintln!("{} on {}", self.map, scene.gpu.borrow().adapter_name);
+            self.scene = Some(scene);
+            self.gfx = Some(Gfx {
+                window,
+                surface,
+                config,
+                pipe,
+                layout,
+                rect,
+                fallback: None,
+            });
+            let t = self.title();
+            self.gfx.as_ref().unwrap().window.set_title(&t);
+            self.gfx.as_ref().unwrap().window.request_redraw();
+        }
+
+        fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+            match ev {
+                WindowEvent::CloseRequested => el.exit(),
+                WindowEvent::Resized(sz) => {
+                    if let (Some(g), Some(s)) = (self.gfx.as_mut(), self.scene.as_ref()) {
+                        g.config.width = sz.width.max(1);
+                        g.config.height = sz.height.max(1);
+                        g.surface.configure(&s.gpu.borrow().device, &g.config);
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let PhysicalKey::Code(k) = event.physical_key else { return };
+                    if event.state == ElementState::Pressed {
+                        if !event.repeat {
+                            match k {
+                                KeyCode::Escape => el.exit(),
+                                KeyCode::BracketLeft => self.switch(-1),
+                                KeyCode::BracketRight => self.switch(1),
+                                KeyCode::KeyP => println!("{}", cam_json(&self.cam, self.scene.as_ref().unwrap().regions)),
+                                KeyCode::F12 => {
+                                    let s = self.scene.as_mut().unwrap();
+                                    s.gpu.borrow_mut().sync(&mut s.pipe.gs.mem);
+                                    if let Some(r) = s.pipe.display() {
+                                        let rgba: Vec<u8> = gs::display::read_rgb(&s.pipe.gs.mem, &r).chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+                                        let (w, h, rgba) = (&r.w, &r.h, &rgba);
+                                        let p = shots_dir().join(format!(
+                                            "{}_{}.png",
+                                            map_name(&s.maps[s.map]),
+                                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+                                        ));
+                                        match save_png(&p, *w, *h, rgba) {
+                                            Ok(()) => eprintln!("wrote {} ({})", p.display(), cam_json(&self.cam, s.regions)),
+                                            Err(e) => eprintln!("{e}"),
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.held.insert(k);
+                    } else {
+                        self.held.remove(&k);
+                    }
+                }
+                WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                    self.drag = state == ElementState::Pressed;
+                    self.last_mouse = None;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if self.drag {
+                        if let Some((x, y)) = self.last_mouse {
+                            self.cam.yaw -= (position.x - x) as f32 * 0.2;
+                            self.cam.pitch = (self.cam.pitch - (position.y - y) as f32 * 0.2).clamp(-89.0, 89.0);
+                        }
+                        self.last_mouse = Some((position.x, position.y));
+                    }
+                }
+                WindowEvent::RedrawRequested => self.redraw(),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool) {
+        eprintln!("[viewer] connecting to the display");
+        let el = EventLoop::new().expect("an event loop");
+        el.set_control_flow(ControlFlow::Poll);
+        let mut app = App {
+            iso,
+            map,
+            grey,
+            texmgr,
+            gfx: None,
+            scene: None,
+            cam: Fly {
+                eye: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+            },
+            held: Default::default(),
+            drag: false,
+            last_mouse: None,
+            last: std::time::Instant::now(),
+            times: Times::default(),
+            since: std::time::Instant::now(),
+            frames: 0,
+        };
+        el.run_app(&mut app).expect("the event loop");
+    }
+}

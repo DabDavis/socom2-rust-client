@@ -145,6 +145,7 @@ pub struct GpuGs {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
+    pub adapter: wgpu::Adapter,
     ctx_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     zinit_layout: wgpu::BindGroupLayout,
@@ -160,6 +161,7 @@ pub struct GpuGs {
     batches: Vec<Batch>,
     last_ctx: Option<(u64, u64, usize, usize, u32)>,
     tex_blocks: HashMap<(u32, u32, u32, u32, u32), Vec<u32>>,
+    tex_hit: HashMap<((u32, u32, u32, u32, u32), usize), (u64, bool)>,
     overlap: HashMap<(usize, usize), (u64, bool)>,
     area_version: u64,
     own_serial: u64,
@@ -172,6 +174,12 @@ impl GpuGs {
     /// high-performance one. Needs dual-source blending and blendable 32-bit float targets.
     pub fn new() -> Result<GpuGs, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        GpuGs::with_instance(&instance, None)
+    }
+
+    /// [`GpuGs::new`] on a given instance, the adapter able to present to `surface` if given (a
+    /// window's: the viewer presents the displayed frame on this device).
+    pub fn with_instance(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<GpuGs, String> {
         let want = std::env::var("SOCOM_WGPU_ADAPTER").ok();
         let adapter = match &want {
             Some(w) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
@@ -180,6 +188,7 @@ impl GpuGs {
                 .ok_or(format!("no adapter named like {w}"))?,
             None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
                 ..Default::default()
             }))
             .map_err(|e| format!("no adapter: {e}"))?,
@@ -273,6 +282,7 @@ impl GpuGs {
         });
         let mut me = GpuGs {
             adapter_name: format!("{} ({:?})", info.name, info.backend),
+            adapter: adapter.clone(),
             dummy_tex: {
                 let t = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("dummy"),
@@ -313,6 +323,7 @@ impl GpuGs {
             batches: Vec::new(),
             last_ctx: None,
             tex_blocks: HashMap::new(),
+            tex_hit: HashMap::new(),
             overlap: HashMap::new(),
             area_version: 0,
             own_serial: 1 << 48,
@@ -424,7 +435,8 @@ impl GpuGs {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            // TEXTURE_BINDING: a presenter samples the displayed colour buffer in place (`drawn_color`)
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
@@ -740,6 +752,20 @@ impl GpuGs {
         self.seen_fb_epoch = mem.fb_epoch;
     }
 
+    /// The colour buffer at `bp` (blocks), `bw`, `psm` when the GPU holds draws memory does not
+    /// have yet: its texture (Rgba32Float, `b.w` wide; colour channels in 0-255 as drawn, alpha
+    /// 1.0 for 0x80) -- what a presenter shows without a write-back (the display's pixels then go
+    /// through the same rounding `sync` would give them: floor(+1e-3), clamped). None: memory is
+    /// current, read it there.
+    pub fn drawn_color(&mut self, bp: u32, bw: u32, psm: u32) -> Option<(&wgpu::Texture, u32)> {
+        self.flush();
+        let b = self
+            .bufs
+            .iter()
+            .find(|b| b.kind == BufKind::Color && b.bp == bp && b.bw == bw && b.psm == psm && b.dirty)?;
+        Some((&b.tex, b.w))
+    }
+
     /// Everything drawn into memory: what the display, or anything on the CPU, reads next.
     pub fn sync(&mut self, mem: &mut LocalMem) {
         self.flush();
@@ -811,7 +837,20 @@ impl GpuGs {
         let blocks = self.tex_blocks.entry(key).or_insert_with(|| gs::tex::blocks(t)).clone();
         let mut hit = Vec::new();
         for (j, b) in self.bufs.iter().enumerate() {
-            if b.dirty && b.drawn.iter().any(|&k| blocks.binary_search(&k).is_ok()) {
+            if !b.dirty {
+                continue;
+            }
+            // whether the buffer's drawn blocks meet the texture's, kept per drawn version (the
+            // search is the drawn list against the texture's blocks: thousands a kick otherwise)
+            let h = match self.tex_hit.get(&(key, j)) {
+                Some(&(ver, h)) if ver == b.version => h,
+                _ => {
+                    let h = b.drawn.iter().any(|&k| blocks.binary_search(&k).is_ok());
+                    self.tex_hit.insert((key, j), (b.version, h));
+                    h
+                }
+            };
+            if h {
                 hit.push(j);
             }
         }
@@ -1168,6 +1207,7 @@ impl GpuGs {
         self.bufs.clear();
         self.textures.clear();
         self.tex_blocks.clear();
+        self.tex_hit.clear();
         self.overlap.clear();
         self.seen_fb_epoch = u64::MAX;
     }

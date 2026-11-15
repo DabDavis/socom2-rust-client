@@ -1,0 +1,76 @@
+//! The texture manager behind the pipeline's seam: `texmgr::TexManager` (CTexManager as a world's
+//! LoadWorld leaves it, held to oracle op 16) driven by RenderWorld's FIFO commands -- a buffer's
+//! `Load(false)` (its chain's GIF quadwords for PATH3) and `UpdateTextureSelects` (the selects
+//! rewritten: TEX0's TBP0/CBP and MIPTBP at the textures' new places), each select then read by
+//! `TexManager::select` for the packets (`pkt::frame::Selects`, by `lib << 16 | index`).
+//!
+//! TexBufParams: `TexManager::new(.., None)`, the constructor's (0.2, 0.6, 0.4, 0.8), as op 16
+//! holds it. The game's own load reads dyntex.rdr's `boundaries` from the map's READERM.ZAR
+//! (MP1 0.25), a path texmgr has not yet held to the oracle: not taken here.
+
+use crate::pipeline::TextureSource;
+use gamez::world::Assets;
+use pkt::frame::Selects;
+use std::rc::Rc;
+use texmgr::{Refused, TexManager};
+
+pub struct TexMgr {
+    pub m: TexManager,
+    selects: Rc<Selects>,
+    /// What the manager refused, in order (a load or signal that could not be followed).
+    pub refused: Vec<(&'static str, usize, Refused)>,
+    /// A load whose chain reads past its data (`TexManager::gif` None).
+    pub bad_chains: u64,
+}
+
+impl TexMgr {
+    pub fn new(assets: &Assets) -> Result<TexMgr, Refused> {
+        Ok(TexMgr {
+            m: TexManager::new(assets, None)?,
+            selects: Rc::new(Selects::new()),
+            refused: vec![],
+            bad_chains: 0,
+        })
+    }
+
+    fn refresh(&mut self, assets: &Assets, buf: usize) {
+        let mut s = (*self.selects).clone();
+        for &t in &self.m.buffers[buf].texs {
+            if let Some((l, i)) = self.m.tex[t].lib
+                && let Some(sel) = self.m.select(assets, t)
+            {
+                s.insert((l as u32) << 16 | i as u32, sel);
+            }
+        }
+        self.selects = Rc::new(s);
+    }
+}
+
+impl TextureSource for TexMgr {
+    fn phase_buf(&self, phase: usize, i: usize) -> Option<usize> {
+        let b = self.m.phase_buf(phase, i);
+        (b < self.m.buffers.len()).then_some(b)
+    }
+
+    fn load(&mut self, assets: &Assets, buf: usize) -> Vec<[u32; 4]> {
+        let Some(c) = self.m.load(buf).cloned() else { return vec![] };
+        match self.m.gif(&c, assets) {
+            Some(q) => q,
+            None => {
+                self.bad_chains += 1;
+                vec![]
+            }
+        }
+    }
+
+    fn signal(&mut self, assets: &Assets, buf: usize) {
+        match self.m.update_selects(buf) {
+            Ok(()) => self.refresh(assets, buf),
+            Err(r) => self.refused.push(("signal", buf, r)),
+        }
+    }
+
+    fn selects(&self) -> Option<Rc<Selects>> {
+        Some(self.selects.clone())
+    }
+}
