@@ -14,8 +14,23 @@ pub fn stream(world: &World, assets: &Assets, kicks: &[Vec<Q>]) -> Result<Vec<Wo
     stream_sel(world, assets, kicks, None)
 }
 
+/// The engine's image, a quadword at an address (the z-write packets a `ref` names).
+pub type Image<'a> = &'a dyn Fn(u32) -> Option<[u32; 4]>;
+
 /// [`stream`] with the texture manager's rewritten selects read for a select block.
 pub fn stream_sel(world: &World, assets: &Assets, kicks: &[Vec<Q>], selects: Option<&crate::frame::Selects>) -> Result<Vec<Word>, i32> {
+    stream_full(world, assets, kicks, selects, None)
+}
+
+/// [`stream_sel`] with the image read for an image address (op 17's frames: `zVid_ZTestOnWriteSet`'s
+/// packets); without one such a `ref` is refused (-1).
+pub fn stream_full(
+    world: &World,
+    assets: &Assets,
+    kicks: &[Vec<Q>],
+    selects: Option<&crate::frame::Selects>,
+    image: Option<Image>,
+) -> Result<Vec<Word>, i32> {
     let all: Vec<Q> = kicks.iter().flatten().copied().collect();
     let mut out = vec![];
     let mut i = 0;
@@ -39,7 +54,11 @@ pub fn stream_sel(world: &World, assets: &Assets, kicks: &[Vec<Q>], selects: Opt
             }
             0 | 3 | 4 => {
                 if qwc != 0 {
-                    out.extend(read(world, assets, t[1], qwc, selects).ok_or(-1)?.iter().flatten());
+                    let d = match (t[1], image) {
+                        (Word::P(Ptr::Image(a)), Some(img)) => (0..qwc as u32).map(|k| img(a + 16 * k).map(q)).collect::<Option<Vec<Q>>>(),
+                        _ => read(world, assets, t[1], qwc, selects),
+                    };
+                    out.extend(d.ok_or(-1)?.iter().flatten());
                 }
                 if id == 0 {
                     break;

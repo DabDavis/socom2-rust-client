@@ -10,8 +10,11 @@
 //! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
 //! ```
 //!
-//! The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_NO_CULL=1`: the walk without RenderNode's
-//! FOV cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
+//! The frame is RenderWorld's whole (`Pipeline::world_frame`, held to op 17: the grid's cells and
+//! clutter, the entities in ring order from the camera, the landmarks, the alpha pass in depth order
+//! with its own texture list). The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_OP15=1`: op 15's
+//! walk instead (every atom, no cells or clutter); with it `VIEW_NO_CULL=1` drops RenderNode's FOV
+//! cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
 //! Space/C up/down (Shift: 4x faster), the mouse with the left button held (or the arrow keys)
 //! turns, `[` / `]` the previous / next map, P prints the camera as `--shot` JSON, F12 saves a
 //! PNG to `~/.cache/socom-view/`, Esc quits.
@@ -67,7 +70,6 @@ struct Times {
 fn map_name(p: &str) -> String {
     p.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_ascii_uppercase()
 }
-
 
 impl Scene {
     fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool, texmgr: bool) -> Result<Scene, String> {
@@ -185,7 +187,16 @@ impl Scene {
 
     /// One frame, the picture left where it was drawn (the GPU's buffer).
     fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
-        let st = self.pipe.frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        let st = if std::env::var_os("VIEW_OP15").is_some() {
+            self.pipe
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        } else {
+            self.pipe
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        };
+        if let Some(why) = &st.refused {
+            eprintln!("the frame stopped: {why}");
+        }
         t.pkt += st.t_pkt;
         t.vu += st.t_vu;
         t.gs += st.t_gs;
@@ -194,7 +205,16 @@ impl Scene {
 
     /// One frame; the displayed picture as RGBA (frames.c's read-out of GS memory).
     fn frame(&mut self, cam: &Fly, t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
-        let st = self.pipe.frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        let st = if std::env::var_os("VIEW_OP15").is_some() {
+            self.pipe
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        } else {
+            self.pipe
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        };
+        if let Some(why) = &st.refused {
+            eprintln!("the frame stopped: {why}");
+        }
         t.pkt += st.t_pkt;
         t.vu += st.t_vu;
         t.gs += st.t_gs;
@@ -229,7 +249,11 @@ fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), S
 fn json_nums(s: &str, key: &str) -> Option<Vec<f32>> {
     let at = s.find(&format!("\"{key}\""))? + key.len() + 2;
     let rest = s[at..].trim_start().strip_prefix(':')?.trim_start();
-    let body = if let Some(r) = rest.strip_prefix('[') { &r[..r.find(']')?] } else { &rest[..rest.find([',', '}']).unwrap_or(rest.len())] };
+    let body = if let Some(r) = rest.strip_prefix('[') {
+        &r[..r.find(']')?]
+    } else {
+        &rest[..rest.find([',', '}']).unwrap_or(rest.len())]
+    };
     body.split(',').map(|x| x.trim().parse::<f32>().ok()).collect()
 }
 
@@ -282,10 +306,17 @@ fn main() {
         println!("{}", v.join(" "));
         return;
     }
-    let map = args.iter().find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.ends_with(".png") && a.parse::<u32>().is_err()).cloned().unwrap_or("MP1".into());
+    let map = args
+        .iter()
+        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.ends_with(".png") && a.parse::<u32>().is_err())
+        .cloned()
+        .unwrap_or("MP1".into());
     let pos = |k: &str| args.iter().position(|a| a == k);
     if let Some(i) = pos("--shot") {
-        let (cj, out) = (args.get(i + 1).expect("--shot cam.json out.png"), args.get(i + 2).expect("--shot cam.json out.png"));
+        let (cj, out) = (
+            args.get(i + 1).expect("--shot cam.json out.png"),
+            args.get(i + 2).expect("--shot cam.json out.png"),
+        );
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
@@ -323,7 +354,10 @@ fn main() {
         {
             let g = s.gpu.borrow();
             let gs = &s.pipe.gs.stats;
-            eprintln!("GPU: {:?}; GS: {} kicks, {} texture decodes; PATH3 texture loads {} qw", g.stats, gs.kicks, gs.decodes, st.tex_qw);
+            eprintln!(
+                "GPU: {:?}; GS: {} kicks, {} texture decodes; PATH3 texture loads {} qw",
+                g.stats, gs.kicks, gs.decodes, st.tex_qw
+            );
         }
         save_png(std::path::Path::new(out), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
         eprintln!("wrote {out} ({w}x{h})");
@@ -410,7 +444,13 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             format!(
                 "SOCOM II {} -- {}{}",
                 map_name(&s.maps[s.map]),
-                if self.grey { "untextured (TME off)" } else if self.texmgr { "textured (texmgr)" } else { "no texture manager: GS memory as it stands" },
+                if self.grey {
+                    "untextured (TME off)"
+                } else if self.texmgr {
+                    "textured (texmgr)"
+                } else {
+                    "no texture manager: GS memory as it stands"
+                },
                 ""
             )
         }
@@ -432,7 +472,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
 
         fn step(&mut self, dt: f32) {
-            let fast = if self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight) { 4.0 } else { 1.0 };
+            let fast = if self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight) {
+                4.0
+            } else {
+                1.0
+            };
             let v = 60.0 * fast * dt;
             let f = self.cam.forward();
             let h = (f[0] * f[0] + f[2] * f[2]).sqrt().max(1e-6);
@@ -477,7 +521,9 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             let gfx = self.gfx.as_mut().unwrap();
             let mut gpu = scene.gpu.borrow_mut();
             // the GPU's buffer when it holds the picture, else memory's read-out (the same values)
-            let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
+            let direct = gpu
+                .drawn_color(r.fbp, r.fbw, r.psm)
+                .map(|(t, _)| t.create_view(&Default::default()));
             let view = match direct {
                 Some(v) => {
                     gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
@@ -598,10 +644,16 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             }
             eprintln!("[viewer] resumed: opening a window");
             let window = Arc::new(
-                el.create_window(Window::default_attributes().with_title("SOCOM II").with_inner_size(winit::dpi::LogicalSize::new(1280, 896)))
-                    .expect("a window"),
+                el.create_window(
+                    Window::default_attributes()
+                        .with_title("SOCOM II")
+                        .with_inner_size(winit::dpi::LogicalSize::new(1280, 896)),
+                )
+                .expect("a window"),
             );
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(el.owned_display_handle())));
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+                el.owned_display_handle(),
+            )));
             let surface = instance.create_surface(window.clone()).expect("a surface");
             let gpu = render::GpuGs::with_instance(&instance, Some(&surface)).unwrap_or_else(|e| panic!("no GPU: {e}"));
             let size = window.inner_size();
@@ -721,12 +773,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                                     let s = self.scene.as_mut().unwrap();
                                     s.gpu.borrow_mut().sync(&mut s.pipe.gs.mem);
                                     if let Some(r) = s.pipe.display() {
-                                        let rgba: Vec<u8> = gs::display::read_rgb(&s.pipe.gs.mem, &r).chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+                                        let rgba: Vec<u8> = gs::display::read_rgb(&s.pipe.gs.mem, &r)
+                                            .chunks(3)
+                                            .flat_map(|c| [c[0], c[1], c[2], 255])
+                                            .collect();
                                         let (w, h, rgba) = (&r.w, &r.h, &rgba);
                                         let p = shots_dir().join(format!(
                                             "{}_{}.png",
                                             map_name(&s.maps[s.map]),
-                                            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap()
+                                                .as_secs()
                                         ));
                                         match save_png(&p, *w, *h, rgba) {
                                             Ok(()) => eprintln!("wrote {} ({})", p.display(), cam_json(&self.cam, s.regions)),
@@ -742,7 +800,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         self.held.remove(&k);
                     }
                 }
-                WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Left,
+                    ..
+                } => {
                     self.drag = state == ElementState::Pressed;
                     self.last_mouse = None;
                 }

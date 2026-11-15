@@ -109,6 +109,38 @@ that cannot fail will lie).
   - The window shows the GPU's colour buffer in place (`GpuGs::drawn_color`, rounded as a
     write-back); `--shot` syncs and reads memory out as frames.c does. MP1 is a night map in heavy
     fog (FOGCOL ~0x20/0x23/0x28): a dark frame there is the map, not a bug -- check M51/MP2/M62.
+- `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
+  - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
+    across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies
+    it per visual -- world mode follows the decomp: MP9 and M82 differed), and RenderNode's facade
+    passes `(CMatrix *)m_camera`, the vtable pointer on the host (decomp `world` 4470cfd7 fixed it
+    under Z_PORT; op 15 had passed `&cam->m_matrix` itself). M51's clutter grass differed until then.
+  - The grid's ordered walk reads the entry PAST its count when a ring adds none
+    (`buildOrderedCellAtomList`: `a->ring == ring` on the last frame's stale entry): op 17 makes every
+    entry's ring -1 first; `Frame` starts from the same. A cell's atom list is the newest first, and a
+    bump-mapped landmark that stays a world child was MOVED to the front of its cells by
+    LandmarkList_Search's SetMatrix (UpdateGrid) -- M53's sky.
+  - A clutter list's `m_ContainsRepelClutter` / `m_max_farFadeSq` are the heap's until the first Add
+    (empty lists: not compared). A prop is drawn once a frame (`m_bits18`, the frame stamp); its list's
+    alternation (0x18) draws the front (non-reflective) part in the first cell pass and the rest in
+    the second. Op 17 counts list ENTRIES whose prop was stamped, not props.
+  - The alpha buffer's frame list (`SetDynTexList(&m_alpha.m_dyntexlist)`) holds each translucent
+    visual's `m_dynTexList` -- its views' textures, the detail layers', and for a transparent visual of
+    the world's tree the mip levels `GenerateLightList`'s `AddMipLevels(.., 19)` appended at load
+    (`FindMipLevel`: the first texture whose mip parents list it) -- its material's texture, then the
+    light map, the overlay (CCoreState::Init's noise; none on the oracle), the world's decal textures
+    and the particles' list. The last two are runtime state (weapons, particle sources): op 17 sends
+    them; the viewer has neither. The particles' list RenderWorld reads is `func_00324A60`'s, a draft
+    returning the IMAGE's 0x45C460 -- not zparticle.cpp's host object.
+  - `CVisual::Init` sizes the light lists with null entries (`func_0028B0E0` is a resize); the game's
+    earlier frames empty them. A fresh oracle's first RenderWorld read the projected list's null
+    entry (VuProjectedMap) until op 17 cleared them.
+  - Op 17 flag 4: the stream's FIFO markers interrupt (the port's VIF runs InterruptFromVIF1 at once);
+    op 17 empties the queued commands first so a request leaves the texture manager as it found it.
+  - **MP1 is dark by its data**: fog colour (0.125, 0.137, 0.157) as FOGCOL ~0x20/0x23/0x28, fog A/B
+    255.36/-0.365 (fully fogged ~700 units out), the altitude fog on (bottom 10, top 50). The default
+    camera (the atoms' centre) sits by a hillside 440 units from anything lit; from inside the map
+    (`--shot` at eye (1880, 110, 1130)) the snow, trees and a lit outhouse show.
 - `overlay` runs the disc's own boot to decrypt the engine (never a decryptor of our own, never
   socom-unzipped's code: it is GPL-3.0, this repository MIT -- read it, write from the MIPS). Its
   traps:
@@ -173,8 +205,8 @@ The traps met so far:
     `(CMatrix *)m_camera` for a facade reads the vtable pointer on the host: op 15 passes
     `&cam->m_matrix`, the PS2's meaning.
   - `func_00307700` (VuSpecularSetup's frame) crosses the band's direction with an `up` two of
-    whose lanes are the stack's leftovers: those 16 words are `Word::Unknown`, not compared, and VU1
-    is followed only to the first of them.
+    whose lanes are the stack's leftovers in the original; the port zeroes them under Z_PORT (decomp
+    e0e9b4c7), so the frame is computed (`specular_frame`) and compared: no word is unknown now.
   - `CCamera::m_do_region_test` is on in the image and `m_SeeRegions` the constructor's 1: an
     `m_apply_clip` node in any region but the outdoors is not drawn until the camera's regions are
     set (op 15's request carries them).

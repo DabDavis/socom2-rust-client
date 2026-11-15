@@ -13,10 +13,12 @@
 //! | [`node`] | `znode/node_io.cpp` CModel::Create, CNode::Read; `vis_main.cpp` CVisual::Create; `int_main.cpp` CDI::Create | 12 |
 //! | [`vis`] | `znode/vis_load.cpp` hookupVisuals, hookupMesh; `vis_main.cpp` CVisual::SetBuffer | 13 |
 //! | [`world`] | `Apps/FTS/database.cpp` LoadWorld; `znode/node_saveload.cpp` CSaveLoad::Load and the library loaders; `node_assetlib.cpp`; `node_world.cpp`; the copies of `node_main.cpp` / `node_model.cpp` | 14 |
+//! | [`grid`] | `znode/grid_main.cpp` gridAddNodeToGrids, ReadClutter, AddClutter; `grid_cell.cpp`; `grid_clutter.cpp` CClutterList::Add | 18 |
 //! | [`files`] | CFileIO::Open's lookup: the mounted package's files, or the disc's | (8) |
 
 pub mod crc;
 pub mod files;
+pub mod grid;
 pub mod node;
 pub mod package;
 pub mod rdr;

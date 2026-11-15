@@ -946,3 +946,109 @@ fn every_world() {
     );
     assert!(nmap > 0);
 }
+
+/// Op 18: the grid LoadWorld left -- each cell's atoms (world children, in list order), its two
+/// clutter lists (flags, the front count, the props in order), each prop's bytes and holders.
+#[test]
+fn every_grid() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let mut e = gamez::world::Engine::new();
+    let (mut nmap, mut natoms, mut nprops, mut nentries) = (0, 0, 0, 0);
+    for zdb in disc_names(&f, ".ZDB") {
+        if zdb.to_ascii_uppercase().ends_with("APACHE00.ZDB") {
+            continue;
+        }
+        let game = zdb.to_ascii_lowercase();
+        let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
+        f.mount(Some(&game)).unwrap();
+        o.package(&game);
+        let theirs = o.world(&db).unwrap();
+        if !theirs.0 {
+            o.package("");
+            f.mount(None);
+            continue;
+        }
+        let t = o.grid().expect("op 18");
+        let w = e.load_world(&mut f, &db).unwrap().unwrap_or_else(|| panic!("{db}: refused"));
+        let g = &w.cells;
+        assert_eq!(
+            (g.origin, g.dim.to_bits(), g.cx, g.cy),
+            (t.origin, t.dim.to_bits(), t.cx, t.cy),
+            "{db}: the grid's parameters"
+        );
+        assert_eq!(
+            (g.cell_tol.to_bits(), g.clutter_tol.to_bits()),
+            (t.cell_tol.to_bits(), t.clutter_tol.to_bits()),
+            "{db}: tolerances"
+        );
+        assert_eq!(w.no_far_clip, t.no_far, "{db}: m_numNoFarClipNodes");
+        assert_eq!(g.cells.len(), t.cells.len(), "{db}: cells");
+        // the props by the oracle's numbering (first sight, cell by cell, list by list)
+        let mut map: std::collections::HashMap<usize, u32> = Default::default();
+        for (i, (c, tc)) in g.cells.iter().zip(&t.cells).enumerate() {
+            let mine: Vec<i32> = c.atoms.iter().map(|&a| a as i32).collect();
+            let theirs: Vec<i32> = tc.atoms.iter().map(|a| a.0).collect();
+            assert_eq!(
+                mine,
+                theirs,
+                "{db}: cell {i}'s atoms ({:?})",
+                tc.atoms
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(&a.1).into_owned())
+                    .collect::<Vec<_>>()
+            );
+            natoms += mine.len();
+            assert_eq!(tc.visuals, 0, "{db}: a cell with visuals");
+            for l in 0..2 {
+                let (ml, tl) = (&c.lists[l], &tc.lists[l]);
+                // (an empty list's repel flag and farthest fade are the heap's: the constructor
+                // leaves them, the first Add sets them, and Render returns before reading them)
+                if tl.3.is_empty() {
+                    assert_eq!((ml.items.len(), ml.front), (0, tl.2), "{db}: cell {i} list {l}");
+                    continue;
+                }
+                assert_eq!(
+                    (ml.repel, ml.max_far.to_bits(), ml.front),
+                    (tl.0, tl.1.to_bits(), tl.2),
+                    "{db}: cell {i} list {l}'s flags (lengths {} {} vs {} {})",
+                    c.lists[0].items.len(),
+                    c.lists[1].items.len(),
+                    tc.lists[0].3.len(),
+                    tc.lists[1].3.len()
+                );
+                assert_eq!(ml.items.len(), tl.3.len(), "{db}: cell {i} list {l}'s length");
+                for (&m, &tid) in ml.items.iter().zip(&tl.3) {
+                    let n = map.len() as u32;
+                    let id = *map.entry(m).or_insert(n);
+                    assert_eq!(id, tid, "{db}: cell {i} list {l}: a prop out of order");
+                    nentries += 1;
+                }
+            }
+        }
+        assert_eq!(map.len(), t.clutter.len(), "{db}: props");
+        let mut by: Vec<(u32, usize)> = map.iter().map(|(&m, &id)| (id, m)).collect();
+        by.sort();
+        for (id, m) in by {
+            let (raw, name, count) = &t.clutter[id as usize];
+            let c = &g.clutter[m];
+            let mut mine = c.raw;
+            let w = (u32::from_le_bytes(mine[0x4C..0x50].try_into().unwrap()) & !(0x3FFF << 18)) | (c.count & 0xF) << 14;
+            mine[0x4C..0x50].copy_from_slice(&w.to_le_bytes());
+            assert_eq!(&mine[..], &raw[..], "{db}: prop {id}'s bytes");
+            let (l, mm) = c.model.unwrap();
+            assert_eq!(
+                Some(&e.assets.libs[l].models[mm].node.name),
+                name.as_ref(),
+                "{db}: prop {id}'s model"
+            );
+            assert_eq!(c.count as i32, *count, "{db}: prop {id}'s holders");
+            nprops += 1;
+        }
+        nmap += 1;
+        o.world("");
+        f.mount(None);
+        o.package("");
+    }
+    eprintln!("op 18: {nmap} maps' grids agree: {natoms} atoms, {nprops} clutter props in {nentries} list entries");
+    assert!(nmap > 0);
+}

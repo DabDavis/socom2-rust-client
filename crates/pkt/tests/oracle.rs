@@ -80,6 +80,7 @@ impl Reloc {
             Ptr::TexThis(t) => ((2, t), 0),
             Ptr::Blend { mdl, pos } => ((3, (mdl as u32) << 24 | pos), 0),
             Ptr::Saved(off) => ((4, 0), off),
+            Ptr::Image(a) => ((5, 0), a),
         }
     }
     fn word(&mut self, mine: Word, theirs: u32) -> Result<(), String> {

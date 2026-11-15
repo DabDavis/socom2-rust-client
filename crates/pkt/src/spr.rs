@@ -23,6 +23,9 @@ pub enum Ptr {
     Blend { mdl: u16, pos: u32 },
     /// A byte of the saved texture selects' static (`data_004B4610`, 32 quadwords).
     Saved(u32),
+    /// An address in the engine's image (static data: the z-write packets): the port maps the
+    /// image at the console's addresses, so the value is the address itself.
+    Image(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

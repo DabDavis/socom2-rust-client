@@ -20,9 +20,9 @@ use crate::zvid::{self, ZVid};
 use gamez::world::{Assets, World};
 use gs::Gs;
 use overlay::Overlays;
+use pkt::frame::Selects;
 use pkt::frame::{Frame, Rec};
 use pkt::spr::{Ptr, Q, Word};
-use pkt::frame::Selects;
 use std::collections::HashMap;
 use std::rc::Rc;
 use vu::{RunResult, Vif1, VifHost, Vu1, VuError};
@@ -36,6 +36,10 @@ pub trait TextureSource {
     fn load(&mut self, assets: &Assets, buf: usize) -> Vec<[u32; 4]>;
     fn signal(&mut self, assets: &Assets, buf: usize);
     fn selects(&self) -> Option<Rc<Selects>>;
+    /// RenderWorld's alpha buffer for the frame (`SetDynTexList` with the alpha pass's list, the
+    /// light map, the decal and particle lists -- this side's worlds have neither of the last two),
+    /// before its load.
+    fn frame_alpha(&mut self, _assets: &Assets, _buf: usize, _list: &[pkt::frame::AlphaTex]) {}
 }
 
 /// No texture manager: no FIFO commands are sent, the selects are Read's (op 15's), and a textured
@@ -64,7 +68,18 @@ pub enum TexCmd {
 /// The VIF1 words of FIFO_Load's / FIFO_Signal's packet (`FifoPacket`): the cnt tag's upper half
 /// (FLUSH, DIRECT 1), an empty GIF tag (NLOOP 0, EOP, PRE with PRIM 0 -- it writes PRIM), then
 /// FLUSHA, two NOPs and a NOP with the interrupt bit, where the interrupt handler runs the command.
-pub const FIFO_PACKET: [u32; 10] = [0x1100_0000, 0x5000_0001, 0x0000_8000, 0x0000_4000, 0, 0, 0x1300_0000, 0, 0, 0x8000_0000];
+pub const FIFO_PACKET: [u32; 10] = [
+    0x1100_0000,
+    0x5000_0001,
+    0x0000_8000,
+    0x0000_4000,
+    0,
+    0,
+    0x1300_0000,
+    0,
+    0,
+    0x8000_0000,
+];
 
 /// Host pointers made concrete. The packets carry the port's (and the console's) addresses of
 /// things this side holds as values: an archive's data, a texture's select block, the texture
@@ -101,6 +116,7 @@ impl Reloc {
             Ptr::TexThis(t) => ((2, t), 0),
             Ptr::Blend { mdl, pos } => ((3, (mdl as u32) << 24 | pos), 0),
             Ptr::Saved(off) => ((4, 0), off),
+            Ptr::Image(a) => ((5, 0), a),
         }
     }
 
@@ -117,6 +133,7 @@ impl Reloc {
                 self.unknown += 1;
                 0
             }
+            Word::P(Ptr::Image(a)) => a,
             Word::P(p) => {
                 let (k, off) = Reloc::key(&p);
                 let start = if self.start == 0 { 0x0200_0000 } else { self.start };
@@ -259,6 +276,10 @@ pub struct Pipeline {
     selects: Option<Rc<Selects>>,
     /// Refusals and errors of the texture manager, counted.
     pub tex_refused: u64,
+    /// The OVL1 image (the z-write packets a frame's `ref`s read).
+    image: Rc<overlay::Overlay>,
+    /// With `keep_kicks`, RenderWorld frames: each kick's first XGKICK in `kicks`.
+    pub kick_marks: Vec<usize>,
 }
 
 impl Pipeline {
@@ -283,6 +304,8 @@ impl Pipeline {
             group_marks: Vec::new(),
             selects: None,
             tex_refused: 0,
+            image: Rc::new(ovl.ftscore.clone()),
+            kick_marks: Vec::new(),
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -351,7 +374,9 @@ impl Pipeline {
         let before = self.reloc.unknown;
         let ng = gr.len();
         for (i, g) in gr.into_iter().enumerate() {
-            if i == 1 && let Some(b) = p0 {
+            if i == 1
+                && let Some(b) = p0
+            {
                 t_gs += self.fifo(TexCmd::Signal(b), assets, &mut st, false);
             }
             if i == alpha_at {
@@ -372,6 +397,108 @@ impl Pipeline {
         st.t_vu = t2.elapsed().as_secs_f64() - t_gs;
         st.t_gs += t_gs;
         st
+    }
+
+    /// One frame as RenderWorld draws it whole (`pkt::frame::Frame::render_world`, op 17): the
+    /// camera `matrix`, its horizontal FOV (<= 0 the map's), the regions it may see. The world
+    /// buffer's selects taken before the build (the EE builds ahead of the GS reaching the frame's
+    /// first signal: at steady state its placement is the last frame's); the frame's kicks fed in
+    /// order, each FIFO texture command acted on where its marker is (a load's chain on PATH3, the
+    /// alpha buffer given the frame's list first; a signal's selects); then CCoreState::Tick's load
+    /// of the world buffer for the next frame and zVid_Swap(true, true).
+    pub fn world_frame(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
+        let mut st = FrameStats::default();
+        self.kicks.clear();
+        self.group_marks.clear();
+        self.kick_marks.clear();
+        let t0 = std::time::Instant::now();
+        let p0 = self.textures.phase_buf(0, 0);
+        if let Some(b) = p0 {
+            self.textures.signal(assets, b);
+        }
+        self.selects = self.textures.selects();
+        let sel = self.selects.clone();
+        let mut fr = match Frame::new(world, assets, matrix, hfov, regions) {
+            Ok(f) => f,
+            Err(why) => {
+                st.refused = Some(why);
+                return st;
+            }
+        };
+        fr.selects = sel.as_deref();
+        let wf = fr.render_world();
+        st.t_pkt = t0.elapsed().as_secs_f64();
+        st.refused = wf.refused.clone();
+        st.visuals = wf.trace.iter().filter(|e| e.0 == 6).count() as u32;
+        st.alpha = wf.trace.iter().filter(|e| e.0 == 7).count() as u32 - st.visuals;
+        // the next restore's clear colour: RenderWorld's fog colour
+        let rgb = zvid::fog_rgb(fr.cam.fog_color(), fr.st.lens);
+        self.zvid.clear_color(rgb);
+        let t2 = std::time::Instant::now();
+        let mut t_gs = 0.0;
+        let mut at = 0;
+        let img = self.image.clone();
+        let read = |a: u32| {
+            img.at(a, 16)
+                .map(|b| std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))
+        };
+        let mut cmds = wf.cmds.iter().peekable();
+        while at < wf.kicks.len() {
+            let end = cmds.peek().map(|c| c.1 + 1).unwrap_or(wf.kicks.len());
+            for k in at..end {
+                if self.keep_kicks {
+                    self.kick_marks.push(self.kicks.len());
+                }
+                t_gs += self.feed_kicks(world, assets, &wf.kicks[k..k + 1], &read, &mut st);
+            }
+            at = end;
+            if let Some(&&(c, _)) = cmds.peek() {
+                cmds.next();
+                let t = std::time::Instant::now();
+                match c {
+                    pkt::frame::TexCmd::Load(p, i) => {
+                        if let Some(b) = self.textures.phase_buf(p, i) {
+                            if (p, i) == (11, 1) {
+                                self.textures.frame_alpha(assets, b, &wf.alpha_textures);
+                            }
+                            let q = self.textures.load(assets, b);
+                            st.tex_qw += q.len() as u64;
+                            let words: Vec<u32> = q.into_iter().flatten().collect();
+                            self.gs.gif_feed(3, &words);
+                        }
+                    }
+                    pkt::frame::TexCmd::Signal(p, i) => {
+                        if (p, i) != (0, 0)
+                            && let Some(b) = self.textures.phase_buf(p, i)
+                        {
+                            self.textures.signal(assets, b);
+                            self.selects = self.textures.selects();
+                        }
+                    }
+                }
+                t_gs += t.elapsed().as_secs_f64();
+            }
+        }
+        if let Some(b) = p0 {
+            t_gs += self.fifo(TexCmd::Load(b), assets, &mut st, true);
+        }
+        let w = self.zvid.swap(true, true);
+        t_gs += self.feed(&w, &mut st);
+        st.t_vu = t2.elapsed().as_secs_f64() - t_gs;
+        st.t_gs += t_gs;
+        st
+    }
+
+    /// Kicks walked into their VIF1 stream (the image read for its own addresses), pointers made
+    /// concrete, fed.
+    fn feed_kicks(&mut self, world: &World, assets: &Assets, k: &[Vec<Q>], img: pkt::vif::Image, st: &mut FrameStats) -> f64 {
+        st.groups += 1;
+        let Ok(stream) = pkt::vif::stream_full(world, assets, k, self.selects.as_deref(), Some(img)) else {
+            return 0.0;
+        };
+        let words: Vec<u32> = stream.iter().map(|w| self.reloc.concrete(*w)).collect();
+        st.vif_words += words.len() as u64;
+        self.feed(&words, st)
     }
 
     /// RenderWorld between the world and the alpha pass, with no character sets (the frame has

@@ -18,8 +18,8 @@
 //! or specular map with no texture (null), the saved selects' 32 quadwords overrun, a mesh
 //! visual on a plain node. None of these occurs on the disc.
 //!
-//! **Not known** ([`Word::Unknown`], not compared): VuSpecularSetup's frame, crossed with
-//! the stack's leftovers in `func_00307700`.
+//! **Not known** ([`Word::Unknown`]): none since the port zeroes `func_00307700`'s unset `up`
+//! lanes (decomp e0e9b4c7); VuSpecularSetup's frame is computed.
 
 use crate::camera::Camera;
 use crate::spr::{Ptr, Q, Spr, Word, q, qf};
@@ -27,6 +27,14 @@ use crate::vu0::{self, Clip, M44};
 use gamez::node::{Details, Node, Visual};
 use gamez::vis::Mdl;
 use gamez::world::{Assets, World};
+
+mod walk;
+pub use walk::{AlphaTex, TexCmd, WorldFrame};
+
+/// OVL1's `zon_writeon_dmaref` and `zon_writeoff_dmaref` point at these two-quadword packets
+/// (r0001 image addresses; the client reads their quadwords out of the image).
+pub const ZON_WRITEON: u32 = 0x003E_1180;
+pub const ZON_WRITEOFF: u32 = 0x003E_1140;
 
 const F_ACTIVE: u32 = 1;
 const F_DYN_MOTION: u32 = 1 << 1;
@@ -301,6 +309,9 @@ struct Kept {
     fog: bool,
     vid: i32,
     bbox: [f32; 6],
+    /// `CAlpha::Add`'s range (`m_40`): the centroid's scaled range, or 1e8 for an always-last
+    /// visual (flag 0x40000).
+    range: f32,
 }
 
 /// The frame: the world, its camera, the scratchpad, the statics.
@@ -325,6 +336,19 @@ pub struct Frame<'a> {
     cur_bbox: [f32; 6],
     /// The selects as the texture manager left them (None: as Read left them, op 15's).
     pub selects: Option<&'a Selects>,
+    /// RenderWorld's whole frame (op 17, [`Frame::render_world`]): every kick kept in order,
+    /// the zVid_ZTestOnWriteSet packets too, the walk traced.
+    world_mode: bool,
+    all: Vec<Vec<Q>>,
+    trace: Vec<(u8, usize, Option<Vec<u8>>)>,
+    /// The next RenderNode's own opacity (a clutter prop's fade, `m_Opacity` lowered for its
+    /// draw); the atom's (`m_node->m_Opacity`, 0x3B6B20's scale).
+    node_opacity: Option<f32>,
+    atom_opacity: f32,
+    /// The alpha pass's draw list (`CAlpha::Insert`'s order): indices into `alpha`.
+    draw_list: Vec<usize>,
+    last_insert: usize,
+    first_alpha_add: bool,
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
@@ -427,6 +451,14 @@ impl<'a> Frame<'a> {
             grid: None,
             cur_bbox: [0.0; 6],
             selects: None,
+            world_mode: false,
+            all: vec![],
+            trace: vec![],
+            node_opacity: None,
+            atom_opacity: 1.0,
+            draw_list: vec![],
+            last_insert: 0,
+            first_alpha_add: true,
         })
     }
 
@@ -512,8 +544,13 @@ impl<'a> Frame<'a> {
         let qp = p + 1;
         self.copy_select(qp, tex)?;
         self.save_select(qp, tex, DEFAULT_BLEND)?;
-        for i in 6..10 {
-            self.spr.set(qp + i, [Word::Unknown; 4]);
+        // VuSpecularSetup: func_00307700(dir, unit_w) -- the up vector's unset lanes 0 (the port's
+        // Z_PORT, the axis the original means) -- times the model-to-world matrix
+        let look = specular_frame(&[band.f(0x20), band.f(0x24), band.f(0x28), band.f(0x2C)]);
+        let m = vu0::mul(&look, &self.st.m2w);
+        for i in 0..4u32 {
+            let r = i as usize * 4;
+            self.spr.set(qp + 6 + i, qf([m[r], m[r + 1], m[r + 2], m[r + 3]]));
         }
         self.spr.set_word(qp + 10, 0, Word::V(band.f(0x10).to_bits()));
         self.spr.set_word(qp + 10, 1, Word::V(band.f(0x30).to_bits()));
@@ -1020,6 +1057,46 @@ fn facade(kind: u32, view: &M44, out: &mut M44) {
     out[..12].copy_from_slice(&m[..12]);
 }
 
+/// `func_00307700(zd, (0, 0, 0, 1), out)` (zmath_main.cpp) on the port's libvu0: an up axis
+/// across the direction (x unless the direction leans more along z than x, then z; its other lanes
+/// 0 under the port's Z_PORT), `yd` their cross product normalised and turned up, then
+/// `sceVu0CameraMatrix(out, p, zd, yd)`: x = yd x zd and zd normalised, y = z x x, the rigid inverse.
+fn specular_frame(zd: &[f32; 4]) -> M44 {
+    let outer = |a: &[f32; 4], b: &[f32; 4]| {
+        [
+            a[1] * b[2] - b[1] * a[2],
+            a[2] * b[0] - b[2] * a[0],
+            a[0] * b[1] - b[0] * a[1],
+            0.0f32,
+        ]
+    };
+    let mut up = [0f32; 4];
+    if zd[0].abs() < zd[2].abs() {
+        up[0] = 1.0;
+    } else {
+        up[2] = 1.0;
+    }
+    up[3] = 1.0;
+    let mut yd = vu0::normalize(&outer(zd, &up));
+    if yd[1] < 0.0 {
+        yd[0] = -yd[0];
+        yd[1] = -yd[1];
+        yd[2] = -yd[2];
+    }
+    let mut m0 = vu0::IDENTITY;
+    let x = vu0::normalize(&outer(&yd, zd));
+    let z = vu0::normalize(zd);
+    let y = outer(&z, &x);
+    m0[0..4].copy_from_slice(&x);
+    m0[4..8].copy_from_slice(&y);
+    m0[8..12].copy_from_slice(&z);
+    // sceVu0TransMatrix by p = (0, 0, 0, 1): each lane plus 0
+    m0[12] += 0.0;
+    m0[13] += 0.0;
+    m0[14] += 0.0;
+    vu0::invers(&m0)
+}
+
 /// `CNode::GetRadius`: the root of the larger corner's squared length (its own box).
 fn radius(n: &Node) -> f32 {
     let b = n.bbox();
@@ -1077,7 +1154,24 @@ fn draw_lod(band: &[u8; 0x20], d: f32, opacity: &mut f32) -> bool {
 
 impl<'a> Frame<'a> {
     fn take(&mut self) -> Vec<Vec<Q>> {
-        self.spr.take()
+        let k = self.spr.take();
+        if self.world_mode {
+            self.all.extend(k.iter().cloned());
+        }
+        k
+    }
+
+    /// The kicks so far (op 17's trace positions).
+    fn kick_at(&self) -> usize {
+        self.all.len() + self.spr.kicks.len()
+    }
+
+    /// A trace entry (op 17's hooks), in world mode.
+    fn tr(&mut self, kind: u8, name: Option<&[u8]>) {
+        if self.world_mode {
+            let at = self.kick_at();
+            self.trace.push((kind, at, name.map(|n| n.to_vec())));
+        }
     }
 
     fn top(&self) -> M44 {
@@ -1087,10 +1181,28 @@ impl<'a> Frame<'a> {
     /// `zVid_ZTestOnWriteSet(on)` (`AlphaEnable`'s): one DMA reference in a packet of its
     /// own, kicked (not captured by op 15; its packet moves the ring on).
     fn ztest(&mut self) {
+        self.ztest_set(true);
+    }
+
+    /// `zVid_ZTestOnWriteSet(on)`: `zon_writeon_dmaref` or `zon_writeoff_dmaref` (OVL1's, a `ref`
+    /// to two quadwords of the image with FLUSH, DIRECT 2) copied into a packet and kicked. Op 15
+    /// captures none of them (the op-15 walk drops the kick); op 17 does.
+    fn ztest_set(&mut self, on: bool) {
         let p = self.spr.get_packet(false);
-        self.spr.set(p, q([0x3000_0000, 0, 0, 0]));
+        let at = if on { ZON_WRITEON } else { ZON_WRITEOFF };
+        self.spr.set(
+            p,
+            [
+                Word::V(0x3000_0002),
+                Word::P(Ptr::Image(at)),
+                Word::V(0x1100_0000),
+                Word::V(0x5000_0002),
+            ],
+        );
         self.spr.fifo_kick(p, 1);
-        self.spr.kicks.pop();
+        if !self.world_mode {
+            self.spr.kicks.pop();
+        }
     }
 
     /// `CVisual::LandmarkEnable(on)`.
@@ -1186,6 +1298,8 @@ impl<'a> Frame<'a> {
 
     /// `RenderNode(node, fov)` as op 15 walks it.
     fn node(&mut self, atom: &Node, node: &Node, parent_box: Option<[f32; 6]>, mut fov: u32, depth: i32) -> R<()> {
+        self.tr(2, Some(&node.name));
+        let own_opacity = self.node_opacity.take().unwrap_or(1.0);
         let f = node.flags();
         let rec = |status: i32, fov: i32, clip: u32, matrix: M44, opacity: f32| Rec::Node {
             atom: 0,
@@ -1263,6 +1377,12 @@ impl<'a> Frame<'a> {
             return Ok(());
         }
         self.st.vids.push(node.vid as i32);
+        // PushNodeOpacity
+        let pushed = own_opacity < 0.992_187_5;
+        if pushed {
+            let top = *self.opacity.last().unwrap();
+            self.opacity.push(own_opacity * top);
+        }
         let op = *self.opacity.last().unwrap();
         push(self, rec(0, fov as i32, self.st.clip_word, m, op));
         if !node.visuals.is_empty() {
@@ -1270,7 +1390,10 @@ impl<'a> Frame<'a> {
             self.visuals(atom, node, fov)?;
         }
         for c in &node.children {
-            if c.flags() & F_HAS_MESH != 0 {
+            if c.flags() & F_HAS_MESH != 0 && self.world_mode {
+                self.tr(4, Some(&c.name));
+                return Err("RenderMesh (a mesh child): not written".into());
+            } else if c.flags() & F_HAS_MESH != 0 {
                 self.recs.push(Rec::Node {
                     atom: ai,
                     depth: depth + 1,
@@ -1288,6 +1411,9 @@ impl<'a> Frame<'a> {
         if !identity {
             self.stack.pop();
         }
+        if pushed {
+            self.opacity.pop();
+        }
         self.st.vids.pop();
         Ok(())
     }
@@ -1295,10 +1421,12 @@ impl<'a> Frame<'a> {
     /// `RenderVisual(node, fov)`.
     fn visuals(&mut self, atom: &Node, node: &Node, fov: u32) -> R<()> {
         let m = self.top();
-        let opacity = *self.opacity.last().unwrap();
+        let mut opacity = *self.opacity.last().unwrap();
         for (vi, vr) in node.visuals.iter().enumerate() {
             let v = vr.borrow();
             let h = head_of(&v);
+            // RenderVisual's one `opacity` for all the node's visuals: DrawLOD fades it for the
+            // visuals after (op 15's walk takes a copy per visual; op 17 runs the decomp's)
             let mut op = opacity;
             if h.lod != 0 {
                 let d = self.cam.scaled_range_sq(&[m[12], m[13], m[14]]);
@@ -1306,6 +1434,9 @@ impl<'a> Frame<'a> {
                 if let Some(band) = lod.get(h.lod as usize - 1)
                     && !draw_lod(band, d, &mut op)
                 {
+                    if self.world_mode {
+                        opacity = op;
+                    }
                     self.recs.push(Rec::Visual {
                         index: vi as i32,
                         state: 0,
@@ -1317,6 +1448,9 @@ impl<'a> Frame<'a> {
                     });
                     continue;
                 }
+            }
+            if self.world_mode {
+                opacity = op;
             }
             self.st.fog_enable = self.do_fog && h.flags & 2 != 0;
             let mut range = 0.0;
@@ -1358,7 +1492,15 @@ impl<'a> Frame<'a> {
                     fog: self.st.fog_enable,
                     vid: *self.st.vids.last().unwrap(),
                     bbox: self.cur_bbox,
+                    range: if h.flags & 0x40000 != 0 {
+                        100_000_000.0
+                    } else {
+                        self.cam.scaled_range_sq(&vu0::transform3(&m, &h.centroid))
+                    },
                 });
+                if self.world_mode {
+                    self.alpha_insert(self.alpha.len() - 1);
+                }
                 continue;
             }
             let mut setup = None;
@@ -1369,7 +1511,8 @@ impl<'a> Frame<'a> {
                     let b = self.cur_bbox;
                     self.local_lights(node, &b)?;
                 }
-                self.lights_packet(node, fov, 1.0)?;
+                let scale = self.atom_opacity;
+                self.lights_packet(node, fov, scale)?;
                 setup = Some(Setup {
                     w2m: self.st.w2m,
                     lighting: self.st.lighting,
@@ -1379,6 +1522,8 @@ impl<'a> Frame<'a> {
                 });
             }
             let (fog, detail) = (self.st.fog_enable, self.st.apply_detail);
+            self.tr(6, None);
+            self.tr(7, None);
             self.vu_update(&v)?;
             let kicks = self.take();
             self.recs.push(Rec::Visual {
