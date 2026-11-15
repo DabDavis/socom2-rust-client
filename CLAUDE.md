@@ -75,8 +75,10 @@ that cannot fail will lie).
     phase-11 libraries' Add and Hookup leave only their side effects.
   - The shadow texture (`ShadowX_0`, CWorld's constructor, LoadGS with no pixels) has gsWords 0 (LoadGS
     returns the count, nothing stores it) and an unset `m_size`; its TEX0 is SetupSpecialTextures'.
-  - dyntex.rdr is in each map's readerm.zar, which op 14's environment never registers: TexBufParams
-    stay the constructor's (0.2, 0.6, 0.4, 0.8); `TexManager::new(.., Some(x))` takes the boundary.
+  - dyntex.rdr is in each map's READERM.ZAR (MP1 `boundaries` 0.25, M51 0.24), which op 14's
+    environment never registers: there TexBufParams stay the constructor's (0.2, 0.6, 0.4, 0.8). The
+    game's own load has the archive: `TexManager::new(.., Some(x))` takes the boundary -- that path is
+    NOT yet held to the oracle.
   - The oracle names a ref's data by the item whose buffer CONTAINS the pointer first: a second piece's
     `data + 0x80000` equals another texture's start in the same archive buffer.
   - The GS check must model the game's layout: odd-TBW indexed textures fold onto themselves, and
