@@ -468,6 +468,154 @@ impl Oracle {
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
     }
+
+    /// op 16: the texture manager of the world op 14 loaded, after `cmds` ((cmd, buffer): 1
+    /// Load(false), 2 UpdateTextureSelects, 3 Hookup(m_assetLib), 4 RelocateAll) ran in order.
+    /// None when no world is loaded.
+    pub fn texmgr(&mut self, cmds: &[(u32, i32)]) -> Option<OracleTexMgr> {
+        let mut p = (cmds.len() as u32).to_le_bytes().to_vec();
+        for (c, b) in cmds {
+            p.extend(c.to_le_bytes());
+            p.extend(b.to_le_bytes());
+        }
+        let (st, mut r) = self.call(16, &p);
+        if st == 0 {
+            return None;
+        }
+        let mut out = OracleTexMgr::default();
+        for _ in 0..r.u() {
+            let (cmd, buf, ok) = (r.u(), r.i(), r.i() != 0);
+            let mut chain = None;
+            if ok && cmd == 1 && r.i() != 0 {
+                let status = r.i();
+                let nq = r.u() as usize;
+                let raw: Vec<[u32; 4]> = (0..nq).map(|_| [r.u(), r.u(), r.u(), r.u()]).collect();
+                let refs = (0..r.u())
+                    .map(|_| OracleRef {
+                        at: r.u(),
+                        qwc: r.u(),
+                        kind: r.i(),
+                        item: (r.i(), r.i()),
+                        offset: r.u(),
+                    })
+                    .collect();
+                let n = r.u() as usize;
+                let gif = r
+                    .take(n)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| u32::from_le_bytes(*w))
+                    .collect::<Vec<_>>();
+                let gif = gif.as_chunks::<4>().0.to_vec();
+                chain = Some(OracleChain { status, raw, refs, gif });
+            }
+            out.cmds.push((cmd, buf, ok, chain));
+        }
+        out.base = r.u();
+        out.end = r.u();
+        out.params = [r.f(), r.f(), r.f(), r.f()];
+        for i in 0..19 {
+            for j in 0..3 {
+                out.phase[i][j] = r.i();
+            }
+        }
+        for _ in 0..r.u() {
+            let mut b = OracleBuffer {
+                name: r.bytes().unwrap_or_default(),
+                check_overflow: r.take(1)[0] != 0,
+                start: r.u(),
+                next: r.u(),
+                end: r.u(),
+                lib: r.i(),
+                chain: r.take(1)[0] != 0,
+                storage: r.take(1)[0] != 0,
+                ..Default::default()
+            };
+            b.pals = (0..r.u()).map(|_| (r.i(), r.i())).collect();
+            b.texs = (0..r.u()).map(|_| ((r.i(), r.i()), r.u())).collect();
+            out.buffers.push(b);
+        }
+        for _ in 0..r.u() {
+            let texs = (0..r.u()).map(|_| r.texstate()).collect();
+            let pals = (0..r.u()).map(|_| (r.u(), r.u())).collect();
+            out.libs.push((texs, pals));
+        }
+        for _ in 0..r.u() {
+            let Some(name) = r.bytes() else {
+                out.extra.push(None);
+                continue;
+            };
+            let (w, h, f, size, px) = (r.u(), r.u(), r.u(), r.u(), r.take(1)[0] != 0);
+            out.extra.push(Some((name, [w, h, f, size], px, r.texstate())));
+        }
+        Some(out)
+    }
+}
+
+/// op 16's response.
+#[derive(Debug, Default, PartialEq)]
+pub struct OracleTexMgr {
+    /// (cmd, buffer, the buffer exists, a Load's chain when it gave one)
+    pub cmds: Vec<(u32, i32, bool, Option<OracleChain>)>,
+    pub base: u32,
+    pub end: u32,
+    pub params: [f32; 4],
+    pub phase: [[i32; 3]; 19],
+    pub buffers: Vec<OracleBuffer>,
+    /// per library: each texture's state, each palette's (gsaddr, id)
+    pub libs: Vec<(Vec<OracleTexState>, Vec<(u32, u32)>)>,
+    /// the handles no library holds: name, [width, height, format, m_size], has pixels, state
+    pub extra: Vec<Option<(Vec<u8>, [u32; 4], bool, OracleTexState)>>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct OracleChain {
+    pub status: i32,
+    /// the chain's quadwords; a ref tag's word 1 is the host pointer
+    pub raw: Vec<[u32; 4]>,
+    pub refs: Vec<OracleRef>,
+    pub gif: Vec<[u32; 4]>,
+}
+
+/// A ref tag: its quadword, qwc, kind (1 texture, 2 palette, 0 unknown), (library, index) -- (-1, k)
+/// the k-th extra handle -- and the byte offset into the item's data.
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub struct OracleRef {
+    pub at: u32,
+    pub qwc: u32,
+    pub kind: i32,
+    pub item: (i32, i32),
+    pub offset: u32,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct OracleBuffer {
+    pub name: Vec<u8>,
+    pub check_overflow: bool,
+    pub start: u32,
+    pub next: u32,
+    pub end: u32,
+    /// m_assetLib's index; -2 none
+    pub lib: i32,
+    pub chain: bool,
+    pub storage: bool,
+    pub pals: Vec<(i32, i32)>,
+    /// each handle and its m_gsAddr (garbage before anything wrote it)
+    pub texs: Vec<((i32, i32), u32)>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct OracleTexState {
+    pub gsaddr: u32,
+    pub gs_words: u32,
+    pub has_tex0: bool,
+    pub tex0: u64,
+    /// 0 where the select has no such register
+    pub mip1: u64,
+    pub mip2: u64,
+    pub palette: (i32, i32),
+    pub parents: Vec<(i32, i32)>,
 }
 
 /// op 11's palette: (ok, PALETTE_PARAMS, the id, the CLUT -- `None` when not ok).
@@ -789,6 +937,24 @@ impl Reader {
             vec![]
         };
         Kicks { kicks, vif, status, gif }
+    }
+    /// op 16's texture state.
+    pub fn texstate(&mut self) -> OracleTexState {
+        let (gsaddr, gs_words, has_tex0) = (self.u(), self.u(), self.take(1)[0] != 0);
+        let mut w = || u64::from_le_bytes(self.take(8).try_into().unwrap());
+        let (tex0, mip1, mip2) = (w(), w(), w());
+        let palette = (self.i(), self.i());
+        let parents = (0..self.u()).map(|_| (self.i(), self.i())).collect();
+        OracleTexState {
+            gsaddr,
+            gs_words,
+            has_tex0,
+            tex0,
+            mip1,
+            mip2,
+            palette,
+            parents,
+        }
     }
     /// `put_bytes`: i32 n then n bytes, or -1 for a null pointer.
     pub fn sized(&mut self) -> Option<Vec<u8>> {

@@ -960,6 +960,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "texmgr"
+version = "0.1.0"
+dependencies = [
+ "gamez",
+ "gs",
+ "iso",
+ "oracle",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
