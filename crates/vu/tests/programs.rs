@@ -76,6 +76,35 @@ fn a_dependent_read_stalls() {
     assert_eq!(slow.run(0).unwrap().cycle, 7);
 }
 
+/// Micro memory written directly, without `code_changed`: the interpreter keeps decoded pairs and
+/// planned blocks across launches, and must notice the words changed under them (the next run
+/// checks them) -- the same results as a fresh interpreter's, in both directions.
+#[test]
+fn micro_written_directly_is_noticed() {
+    let first = [(LNOP, add(3, 1, 2)), (LNOP, add(4, 3, 3) | E), (LNOP, UNOP)];
+    let second = [(LNOP, add(3, 1, 1)), (LNOP, add(4, 1, 1) | E), (LNOP, UNOP)];
+    let mut vu = program(&first);
+    vu.state.vf[1] = [1f32.to_bits(); 4];
+    vu.state.vf[2] = [2f32.to_bits(); 4];
+    let start = vu.state;
+    for (k, prog) in [&second, &first, &second].into_iter().enumerate() {
+        vu.run(0).unwrap();
+        // the words rewritten in place, no code_changed
+        for (i, &(l, u)) in prog.iter().enumerate() {
+            vu.micro[i * 2] = l;
+            vu.micro[i * 2 + 1] = u;
+        }
+        vu.state = start;
+        let got = vu.run(0).unwrap();
+        let mut fresh = program(prog);
+        fresh.state = start;
+        let want = fresh.run(0).unwrap();
+        assert_eq!((got.cycle, got.t, got.end_pc), (want.cycle, want.t, want.end_pc), "rewrite {k}");
+        assert_eq!(vu.state, fresh.state, "rewrite {k}");
+        vu.state = start;
+    }
+}
+
 #[test]
 fn bad_ops_are_refused() {
     let mut vu = program(&[(0xFFFF_FFFF, UNOP | E), (LNOP, UNOP)]);

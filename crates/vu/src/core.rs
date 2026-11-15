@@ -1364,7 +1364,14 @@ fn step<const NEAR: bool>(
 /// `a` where the lanes are set, else `b`.
 #[inline(always)]
 fn sel4(lanes: &[u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    std::array::from_fn(|c| (a[c] & lanes[c]) | (b[c] & !lanes[c]))
+    // written out: array::from_fn is not always inlined here
+    let l = lanes;
+    [
+        (a[0] & l[0]) | (b[0] & !l[0]),
+        (a[1] & l[1]) | (b[1] & !l[1]),
+        (a[2] & l[2]) | (b[2] & !l[2]),
+        (a[3] & l[3]) | (b[3] & !l[3]),
+    ]
 }
 
 /// MAC from four results, the dest's lanes: zero (bits 3..0, x first) and sign (bits 7..4).
@@ -1635,7 +1642,7 @@ fn exec<const NEAR: bool>(
                 let v = $src;
                 if o.lvf_ok {
                     let t = t!();
-                    st.vf[t] = sel4(&LANES[ld as usize], v, st.vf[t]);
+                    st.vf[t] = sel4(&LANES[ld as usize & 15], v, st.vf[t]);
                 }
             }};
         }
@@ -1755,7 +1762,7 @@ fn exec<const NEAR: bool>(
 
     // ---- the upper's writes ----
     if o.uwhere != UW_NONE {
-        let l = &LANES[d as usize];
+        let l = &LANES[d as usize & 15];
         if o.uwhere == UW_ACC {
             st.acc = sel4(l, uout, st.acc);
         } else {
@@ -2163,12 +2170,13 @@ impl Vu1 {
         let mut pc = (pc as usize & (MICROP - 1)) as i32;
         let mut steps = 0u32;
         let mut runaway = false;
-        // the timing as a Sig (None: in the ready array), and the plan that made it
+        // the timing: the exit of the plan just run (`prev`), or a Sig of its own (`sig`), or
+        // neither (in the ready array)
         let mut sig = Some(Sig::NONE);
         let mut prev: Option<u32> = None;
         'run: loop {
             // ---- a block start: by plan ----
-            if let Some(s) = sig {
+            if prev.is_some() || sig.is_some() {
                 let p = pc as usize;
                 let cached = prev.and_then(|id| {
                     plans.plans[id as usize]
@@ -2180,6 +2188,10 @@ impl Vu1 {
                 let id = match cached {
                     Some(id) => Some(id),
                     None => {
+                        let s = match prev {
+                            Some(from) => plans.plans[from as usize].exit,
+                            None => sig.unwrap(),
+                        };
                         let id = plans.get(p, &s, dec, micro);
                         if let (Some(from), Some(id)) = (prev, id) {
                             let succ = &mut plans.plans[from as usize].succ;
@@ -2200,7 +2212,11 @@ impl Vu1 {
                             o.valid && o.low == micro[q * 2] && o.up == micro[q * 2 + 1]
                         });
                     if !fresh {
-                        // the code changed under the plans: drop them, step this block
+                        // the code changed under the plans: drop them (the timing taken out of
+                        // the plan that made it first), step this block
+                        if let Some(from) = prev.take() {
+                            sig = Some(plans.plans[from as usize].exit);
+                        }
                         plans.clear();
                     } else if steps as usize + len <= MAX_STEPS as usize {
                         plan.checked = *run;
@@ -2222,13 +2238,16 @@ impl Vu1 {
                             break 'run;
                         }
                         pc = if target >= 0 { target } else { last + 1 } & (MICROP as i32 - 1);
-                        sig = Some(plan.exit);
+                        sig = None;
                         prev = Some(id);
                         continue 'run;
                     }
                 }
                 // by pairs from here: the timing back into the ready array
-                s.put(r);
+                match prev {
+                    Some(from) => plans.plans[from as usize].exit.put(r),
+                    None => sig.unwrap().put(r),
+                }
                 prev = None;
             }
 
