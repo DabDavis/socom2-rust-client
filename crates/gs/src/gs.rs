@@ -290,8 +290,8 @@ struct TexEntry {
 
 /// Textures to sample instead of the model's own decode, from a kick on (a recording's TEXUSE
 /// events with gs.c's decodes): replaying with gs.c's sampler inputs isolates gs.c's texture
-/// cache -- which sees transfers only, so a texture the game drew into is sampled stale there --
-/// from everything else.
+/// cache from everything else (before the port's fix of 2026-11-15 it saw transfers only, so a
+/// texture the game drew into was sampled stale in recordings made then).
 #[derive(Default)]
 pub struct SamplerScript {
     pub uses: Vec<(u32, Arc<Texture>)>,

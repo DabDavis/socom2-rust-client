@@ -83,11 +83,14 @@ Held to socom2-native-port's gs.c on fields recorded from the port (its gs-recor
 deterministically). **Recordings are game-derived: `~/.cache/socom-gs/`, never in a repository.**
 The traps met so far:
 
-- **gs.c's texture cache sees transfers, not drawing.** A texture the game draws into (M51's post
-  effect samples the frame buffer and the Z buffer as CT32) is sampled stale there. The model decodes
-  from memory as it stands, which is the GS's answer; `tests/recorded.rs` therefore replays twice --
-  its own decode (differences must be drawn-into textures) and gs.c's decodes (`SamplerScript`, the
-  recording's TEXUSE), where everything must agree exactly.
+- **gs.c's texture cache saw transfers, not drawing** (fixed in the port 2026-11-15: `wr()` bumps a
+  block's generation when it draws into one a cached texture was read from). A texture the game
+  draws into (M51's post effect samples the frame buffer and the Z buffer as CT32) was sampled stale
+  in recordings made before the fix; the model decodes from memory as it stands, the GS's answer.
+  `tests/recorded.rs` replays twice -- its own decode and gs.c's decodes (`SamplerScript`, the
+  recording's TEXUSE) -- and on a recording made after the fix both agree exactly, stale 0 (M51
+  4300-4307: 91,227 textures, 4 MiB and the frame equal); older recordings still show their
+  drawn-into textures as "stale in gs.c".
 - **The port's gs.c ran PATH1 under VU1's MXCSR** (round toward zero, denormals flushed: an XGKICK
   comes mid-run). A live field and gsreplay of it then differed by a few hundred bytes. Fixed in the
   port (vu1.c); a recording made before the fix will not replay exactly.
