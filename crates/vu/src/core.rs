@@ -313,7 +313,53 @@ struct Op {
     /// The first component in the lower dest (0 if none): ILW/ILWR's word.
     lfirst: u8,
     imm11: i32,
+    // ---- for the fast step ([`step_fast`]) ----
+    /// Run by the generic [`step`] instead: an error, or an arithmetic upper op the interpreter
+    /// lacks with no component to compute (it writes MAC and names a register, nothing else).
+    slow: bool,
+    /// The upper op's handler (`UH_*`).
+    uh: u8,
+    /// Where the upper result goes: `UW_*`, and the register for `UW_VF` (never 0).
+    uwhere: u8,
+    ureg: u8,
+    /// The lower op's VF result is written: its register is not VF0 and not the upper op's.
+    lvf_ok: bool,
 }
+
+/// The fast step's upper handlers.
+const UH_NOP: u8 = 0;
+const UH_ADD: u8 = 1;
+const UH_SUB: u8 = 2;
+const UH_MUL: u8 = 3;
+const UH_MADD: u8 = 4;
+const UH_MSUB: u8 = 5;
+const UH_MAX: u8 = 6;
+const UH_MINI: u8 = 7;
+const UH_CVT: u8 = 8;
+const UH_CLIP: u8 = 9;
+const UH_OUTER: u8 = 10;
+
+/// Where an upper result is written.
+const UW_NONE: u8 = 0;
+const UW_ACC: u8 = 1;
+const UW_VF: u8 = 2;
+
+/// The lanes of a dest mask (x = 8 ... w = 1), as all-ones words.
+const LANES: [[u32; 4]; 16] = {
+    let mut t = [[0u32; 4]; 16];
+    let mut m = 0;
+    while m < 16 {
+        let mut c = 0;
+        while c < 4 {
+            if m & (8 >> c) != 0 {
+                t[m][c] = !0;
+            }
+            c += 1;
+        }
+        m += 1;
+    }
+    t
+};
 
 #[inline]
 fn destm(w: u32) -> u32 {
@@ -621,6 +667,46 @@ impl Op {
         for &v in &vireg[..nvi] {
             d.reads[d.nreads as usize] = (RDY_VI as u8) + v;
             d.nreads += 1;
+        }
+        // the fast step's view: the upper handler, where each result goes
+        d.uh = match d.uclass {
+            UC_NOP => UH_NOP,
+            UC_CVT => UH_CVT,
+            UC_CLIP => UH_CLIP,
+            UC_OUTER => UH_OUTER,
+            _ => match d.uop {
+                U_ADD => UH_ADD,
+                U_SUB => UH_SUB,
+                U_MUL => UH_MUL,
+                U_MADD => UH_MADD,
+                U_MSUB => UH_MSUB,
+                U_MAX => UH_MAX,
+                U_MINI => UH_MINI,
+                _ => {
+                    d.slow = true; // BAD_UPPER, or no lanes (above)
+                    UH_NOP
+                }
+            },
+        };
+        // the register the upper op names (the step's uw_reg: -1 none, 0 CLIP's)
+        let uw_reg: i32 = match d.uclass {
+            UC_NOP => -1,
+            UC_CVT => d.uft as i32,
+            UC_CLIP => 0,
+            _ if d.uacc => -1,
+            _ => d.ufd as i32,
+        };
+        let uacc = d.uclass != UC_NOP && d.uclass != UC_CVT && d.uclass != UC_CLIP && d.uacc;
+        (d.uwhere, d.ureg) = if uacc {
+            (UW_ACC, 0)
+        } else if uw_reg > 0 {
+            (UW_VF, uw_reg as u8)
+        } else {
+            (UW_NONE, 0)
+        };
+        d.lvf_ok = d.lt != 0 && !(uw_reg == d.lt as i32 && !uacc);
+        if d.bad != BAD_NONE {
+            d.slow = true;
         }
         d.valid = true;
         d
@@ -1223,6 +1309,343 @@ fn step<const NEAR: bool>(
     Ok(if br.isbranch != 0 { br.target } else { -1 })
 }
 
+/// `a` where the lanes are set, else `b`.
+#[inline(always)]
+fn sel4(lanes: &[u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    std::array::from_fn(|c| (a[c] & lanes[c]) | (b[c] & !lanes[c]))
+}
+
+/// MAC from four results, the dest's lanes: zero (bits 3..0, x first) and sign (bits 7..4).
+#[inline(always)]
+fn mac_of(v: &[u32; 4], d: u32) -> u32 {
+    let mut mm = 0;
+    for (c, &x) in v.iter().enumerate() {
+        mm |= ((x & 0x7FFF_FFFF == 0) as u32) << (3 - c);
+        mm |= (x >> 31) << (7 - c);
+    }
+    mm & (d | d << 4)
+}
+
+/// One pair, as [`step`] runs it, for every pair the decode did not mark `slow` (an error, the
+/// odd upper op): the same state changes in the same order, with what the decode settled
+/// (handlers, where results go, which writes happen) taken from `o` instead of tested again.
+/// Results are written as each lower op makes them: the VI write, the lower VF write (unless the
+/// upper op names the same register: `lvf_ok`), then the upper's -- the lower op reads only VFs
+/// and VIs at issue, and no later part of the pair reads what it wrote (a conditional branch
+/// writes no VI).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step_fast<const NEAR: bool>(
+    o: &Op,
+    st: &mut VuState,
+    mem: &mut [u32; MEMQ * 4],
+    r: &mut Timing,
+    model: &Model,
+    pc: i32,
+    kicks: &mut Vec<GifPacket>,
+) -> i32 {
+    r.inc(st, 1);
+    let mut stall = 0;
+    for &k in o.reads.iter().take(o.nreads as usize) {
+        stall = stall.max(r.ready[k as usize] - r.t);
+    }
+    let newp = o.efu != 0;
+    if o.qp_rules {
+        if (o.qlat != 0 || o.waitq) && r.qp > stall {
+            stall = r.qp;
+        }
+        if newp && r.pp != 0 && r.pp - 1 > stall {
+            stall = r.pp - 1;
+        }
+        if o.waitp && r.pp > stall {
+            stall = r.pp;
+        }
+    }
+    if stall > 0 {
+        r.inc(st, stall);
+        r.cycle += stall;
+    }
+    if newp && r.pp != 0 {
+        st.p = r.p_next;
+    }
+    if o.ibit {
+        st.i = o.low;
+    }
+
+    // ---- upper: computed, written after the lower op ----
+    let d = o.ud as u32;
+    let mut uout = [0u32; 4];
+    let mut uflag = 0u8;
+    if o.uh != UH_NOP {
+        let (ft, fs) = (o.uft as usize & 31, o.ufs as usize & 31);
+        let a = st.vf[fs];
+        let b = || -> [u32; 4] {
+            match o.ubs {
+                BS_BC => [st.vf[ft][o.ubc as usize & 3]; 4],
+                BS_Q => [st.q; 4],
+                BS_I => [st.i; 4],
+                _ => st.vf[ft],
+            }
+        };
+        macro_rules! lanes {
+            ($b:expr, |$x:ident, $y:ident, $c:ident| $e:expr) => {{
+                let bb = $b;
+                for $c in 0..4 {
+                    if has(d, $c) {
+                        let ($x, $y) = (a[$c], bb[$c]);
+                        uout[$c] = $e;
+                    }
+                }
+            }};
+        }
+        let acc = st.acc;
+        match o.uh {
+            UH_ADD if !NEAR => uout = fl::add4(a, b()),
+            UH_SUB if !NEAR => uout = fl::sub4(a, b()),
+            UH_MUL if !NEAR => uout = fl::mul4(a, b()),
+            UH_MADD if !NEAR => uout = fl::madd4(acc, a, b()),
+            UH_MSUB if !NEAR => uout = fl::msub4(acc, a, b()),
+            UH_ADD => lanes!(b(), |x, y, c| fadd::<NEAR>(x, y)),
+            UH_SUB => lanes!(b(), |x, y, c| fsub::<NEAR>(x, y)),
+            UH_MUL => lanes!(b(), |x, y, c| fmul::<NEAR>(x, y)),
+            UH_MADD => lanes!(b(), |x, y, c| fadd::<NEAR>(acc[c], fmul::<NEAR>(x, y))),
+            UH_MSUB => lanes!(b(), |x, y, c| fsub::<NEAR>(acc[c], fmul::<NEAR>(x, y))),
+            UH_MAX => lanes!(b(), |x, y, c| fl::max(x, y)),
+            UH_MINI => lanes!(b(), |x, y, c| fl::min(x, y)),
+            UH_CVT => {
+                for c in 0..4 {
+                    if has(d, c) {
+                        uout[c] = match o.uop {
+                            U_ABS => a[c] & 0x7FFF_FFFF,
+                            U_FTOI => fl::ftoi(a[c], o.uparam as u32),
+                            _ => fl::itof(a[c], o.uparam as u32),
+                        };
+                    }
+                }
+            }
+            UH_CLIP => {
+                let w = fl::cmp_value(st.vf[ft][3] & 0x7FFF_FFFF);
+                let mut bits = 0u32;
+                for (c, &ac) in a.iter().take(3).enumerate() {
+                    let x = fl::cmp_value(ac);
+                    if x > w {
+                        bits |= 1 << (2 * c);
+                    }
+                    if x < -w {
+                        bits |= 1 << (2 * c + 1);
+                    }
+                }
+                st.clip = ((st.clip << 6) | bits) & 0xFF_FFFF;
+                uflag = 2;
+            }
+            _ => {
+                // UH_OUTER: OPMULA, OPMSUB
+                const IDX: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+                let bb = st.vf[ft];
+                for c in 0..3 {
+                    if has(d, c) {
+                        let p = fmul::<NEAR>(a[IDX[c][0]], bb[IDX[c][1]]);
+                        uout[c] = if o.uop == U_OPMULA { p } else { fsub::<NEAR>(acc[c], p) };
+                    }
+                }
+            }
+        }
+        if o.umac && o.uh != UH_CVT && o.uh != UH_CLIP {
+            st.mac = mac_of(&uout, d);
+            uflag = 1;
+        }
+    }
+
+    // ---- lower: computed and written ----
+    let mut target = -1i32;
+    let mut isbranch = 0u8;
+    let (mut written, mut before) = (0u32, 0u16);
+    if o.lname != 0 {
+        let w = o.low;
+        let (t, sr) = (o.lt as usize & 31, o.ls as usize & 31);
+        let (it, is_, id_) = (t & 15, sr & 15, o.ldd as usize & 15);
+        let ld = o.ldest as u32;
+        let (fsf, ftf) = (o.lfsf as usize & 3, o.lftf as usize & 3);
+        let imm11 = o.imm11;
+        let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
+        let first = o.lfirst as usize & 3;
+        let lat = model.vf_latency;
+        macro_rules! viw {
+            ($r:expr, $v:expr) => {{
+                let v = $v as u32;
+                let k = $r as usize & 15;
+                if k != 0 {
+                    before = st.vi[k] as u16;
+                    st.vi[k] = v & 0xFFFF;
+                    written = k as u32;
+                    r.ready[RDY_VI + k] = r.t + o.vilat;
+                }
+            }};
+        }
+        macro_rules! lvf {
+            ($src:expr) => {{
+                let v = $src;
+                if o.lvf_ok {
+                    let l = &LANES[ld as usize];
+                    st.vf[t] = sel4(l, v, st.vf[t]);
+                    let rt = (r.t + lat) as u32;
+                    let rd: &mut [i32; 4] = (&mut r.ready[t * 4..t * 4 + 4]).try_into().unwrap();
+                    *rd = sel4(l, [rt; 4], rd.map(|x| x as u32)).map(|x| x as i32);
+                }
+            }};
+        }
+        let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
+        let vi = st.vi;
+        match o.lname {
+            L_LQ => lvf!(m4(mem, qa(sx16(vi[is_]) + imm11))),
+            L_SQ => memw(mem, qa(sx16(vi[it]) + imm11), ld, &st.vf[sr]),
+            L_LQI => {
+                lvf!(m4(mem, qa(vi[is_] as i32)));
+                viw!(is_, vi[is_].wrapping_add(1));
+            }
+            L_LQD => {
+                let n = vi[is_].wrapping_sub(1) & 0xFFFF;
+                lvf!(m4(mem, qa(n as i32)));
+                viw!(is_, n);
+            }
+            L_SQI => {
+                memw(mem, qa(vi[it] as i32), ld, &st.vf[sr]);
+                viw!(it, vi[it].wrapping_add(1));
+            }
+            L_SQD => {
+                let n = vi[it].wrapping_sub(1) & 0xFFFF;
+                memw(mem, qa(n as i32), ld, &st.vf[sr]);
+                viw!(it, n);
+            }
+            L_ILW => viw!(it, mem[qa(sx16(vi[is_]) + imm11) + first] & 0xFFFF),
+            L_ILWR => viw!(it, mem[qa(vi[is_] as i32) + first] & 0xFFFF),
+            L_ISW => memw(mem, qa(sx16(vi[is_]) + imm11), ld, &[vi[it] & 0xFFFF; 4]),
+            L_ISWR => memw(mem, qa(vi[is_] as i32), ld, &[vi[it] & 0xFFFF; 4]),
+            L_IADDIU => viw!(it, vi[is_].wrapping_add(((w >> 10) & 0x7800) | (w & 0x7FF))),
+            L_ISUBIU => viw!(it, vi[is_].wrapping_sub(((w >> 10) & 0x7800) | (w & 0x7FF))),
+            L_IADDI => viw!(it, vi[is_].wrapping_add(sext(o.ldd as u32, 5) as u32)),
+            L_IADD => viw!(id_, vi[is_].wrapping_add(vi[it])),
+            L_ISUB => viw!(id_, vi[is_].wrapping_sub(vi[it])),
+            L_IAND => viw!(id_, vi[is_] & vi[it]),
+            L_IOR => viw!(id_, vi[is_] | vi[it]),
+            L_MOVE => lvf!(st.vf[sr]),
+            L_MR32 => {
+                let s = st.vf[sr];
+                lvf!([s[1], s[2], s[3], s[0]]);
+            }
+            L_MFIR => lvf!([sx16(vi[is_]) as u32; 4]),
+            L_MTIR => viw!(it, st.vf[sr][fsf] & 0xFFFF),
+            L_MFP => lvf!([st.p; 4]),
+            L_XTOP => viw!(it, st.top),
+            L_XITOP => viw!(it, st.itop),
+            L_XGKICK => kick(mem, vi[is_] & (MEMQ as u32 - 1), kicks),
+            L_DIV => r.q_next = fl::div(st.vf[sr][fsf], st.vf[t][ftf]),
+            L_RSQRT => r.q_next = fl::div(st.vf[sr][fsf], fl::sqrt(st.vf[t][ftf])),
+            L_SQRT => r.q_next = fl::sqrt(st.vf[t][ftf]),
+            L_WAITQ | L_WAITP => {}
+            L_ELENG | L_ERLENG => {
+                let v = st.vf[sr];
+                let (s0, s1, s2) = (fmul::<NEAR>(v[0], v[0]), fmul::<NEAR>(v[1], v[1]), fmul::<NEAR>(v[2], v[2]));
+                let tot = fadd::<NEAR>(fadd::<NEAR>(s1, s0), s2);
+                r.p_next = if o.lname == L_ELENG {
+                    fl::sqrt(tot)
+                } else {
+                    fl::div(0x3F80_0000, fl::sqrt(tot))
+                };
+            }
+            L_FMAND => viw!(it, r.flag_get(true) & vi[is_]),
+            L_FMOR => viw!(it, r.flag_get(true) | vi[is_]),
+            L_FMEQ => viw!(it, r.flag_get(true) == (vi[is_] & 0xFFFF)),
+            L_FCGET => viw!(it, r.flag_get(false) & 0xFFF),
+            L_FCAND => viw!(1, (r.flag_get(false) & w & 0xFF_FFFF) != 0),
+            L_FCEQ => viw!(1, r.flag_get(false) == w & 0xFF_FFFF),
+            L_FCOR => viw!(1, ((r.flag_get(false) | w) & 0xFF_FFFF) == 0xFF_FFFF),
+            L_B => {
+                isbranch = 1;
+                target = pc + 1 + imm11;
+            }
+            L_BAL => {
+                isbranch = 1;
+                target = pc + 1 + imm11;
+                viw!(it, pc + 2);
+            }
+            L_JR => {
+                isbranch = 2;
+                target = vi[is_] as i32;
+            }
+            L_JALR => {
+                isbranch = 2;
+                target = vi[is_] as i32;
+                viw!(it, pc + 2);
+            }
+            _ => {
+                // IBEQ IBNE IBLTZ IBGTZ IBLEZ IBGEZ (every other name is slow)
+                let mut br = Branch {
+                    target: -1,
+                    name: o.lname,
+                    it,
+                    is_,
+                    tgt: pc + 1 + imm11,
+                    isbranch: 1,
+                    ..Default::default()
+                };
+                if o.lkind == LK_IB2 {
+                    if it != 0 {
+                        br.regs[br.nregs] = it;
+                        br.nregs += 1;
+                    }
+                    if is_ != 0 {
+                        br.regs[br.nregs] = is_;
+                        br.nregs += 1;
+                    }
+                } else if is_ != 0 {
+                    br.regs[br.nregs] = is_;
+                    br.nregs += 1;
+                }
+                br.target = if cond_eval(&br, &vi) { br.tgt } else { -1 };
+                isbranch = 1;
+                target = r.branch_vi_delay(&br, stall, false, &vi);
+            }
+        }
+    }
+
+    // ---- the upper's writes ----
+    if o.uwhere != UW_NONE {
+        let l = &LANES[d as usize];
+        if o.uwhere == UW_ACC {
+            st.acc = sel4(l, uout, st.acc);
+        } else {
+            let k = o.ureg as usize & 31;
+            st.vf[k] = sel4(l, uout, st.vf[k]);
+            let rt = (r.t + model.vf_latency) as u32;
+            let rd: &mut [i32; 4] = (&mut r.ready[k * 4..k * 4 + 4]).try_into().unwrap();
+            *rd = sel4(l, [rt; 4], rd.map(|x| x as u32)).map(|x| x as i32);
+        }
+    }
+    if uflag != 0 {
+        let vis = r.cycle + model.flag_delay;
+        if uflag == 1 {
+            let n = r.nmac;
+            r.mac[n & (NFLAG - 1)] = FlagInst { vis, v: st.mac };
+            r.nmac += 1;
+        } else {
+            let n = r.nclip;
+            r.clip[n & (NFLAG - 1)] = FlagInst { vis, v: st.clip };
+            r.nclip += 1;
+        }
+    }
+    if o.qlat != 0 {
+        r.qp = o.qlat;
+    }
+    if newp {
+        r.pp = o.efu;
+    }
+    r.was_branch = isbranch != 0;
+    r.push_hist(ViHist::new(written, before, stall, o.rflags));
+    r.cycle += 1;
+    target
+}
+
 impl Vu1 {
     pub fn new() -> Self {
         Vu1 {
@@ -1317,7 +1740,11 @@ impl Vu1 {
             if !o.valid || o.low != low || o.up != up {
                 *o = Op::build(low, up);
             }
-            let nb = step::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)?;
+            let nb = if o.slow {
+                step::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)?
+            } else {
+                step_fast::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)
+            };
             if in_delay {
                 r.hbase = r.hhead; // a microVU block starts after every delay slot
             }
