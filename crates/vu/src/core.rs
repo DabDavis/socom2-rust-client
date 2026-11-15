@@ -165,21 +165,43 @@ struct FlagInst {
     v: u32,
 }
 
+/// A VI history entry (`struct vi_hist`), packed: bits 0-4 the VI written (0: none; VI0 is never
+/// written), bit 5 whether the pair read flags, bits 8-15 its stall (clamped to 255: the reader
+/// stops once the cycles reach 4), bits 16-31 the written VI's value before.
 #[derive(Clone, Copy, Default)]
-struct ViHist {
-    written: i32,
-    before: u16,
-    stall: i32,
-    reads_flags: bool,
+struct ViHist(u32);
+
+impl ViHist {
+    #[inline(always)]
+    fn new(written: u32, before: u16, stall: i32, reads_flags: bool) -> Self {
+        ViHist(written | (reads_flags as u32) << 5 | (stall.min(255) as u32) << 8 | (before as u32) << 16)
+    }
+    fn written(self) -> i32 {
+        (self.0 & 31) as i32
+    }
+    fn reads_flags(self) -> bool {
+        self.0 & 32 != 0
+    }
+    fn stall(self) -> i32 {
+        ((self.0 >> 8) & 255) as i32
+    }
+    fn before(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
 }
 
+/// Where a register's ready time lives in `Timing::ready`: VF r's component c at r * 4 + c, VI r
+/// at 128 + r; 256 entries so a u8 index needs no bounds check. VF0's and VI0's are never written
+/// (results to register 0 are dropped), so they read as ready.
+const RDY_VI: usize = 128;
+
 /// The timing state (`R`), afresh at each launch.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Timing {
     cycle: i32,
     t: i32,
-    vfr: [[i32; 4]; 32],
-    vir: [i32; 16],
+    /// The VF components' and VIs' ready times (`vfr`, `vir`), see [`RDY_VI`].
+    ready: [i32; 256],
     qp: i32,
     pp: i32,
     q_next: u32,
@@ -191,31 +213,106 @@ struct Timing {
     mac0: u32,
     clip0: u32,
     hist: [ViHist; 8],
-    nhist: usize,
-    hhead: usize,
+    /// Entries pushed, and the count when the history was last emptied (`nhist`: their
+    /// difference, at most 8).
+    hhead: u32,
+    hbase: u32,
     was_branch: bool,
 }
 
-/// A pair decoded once (`struct dec`): rebuilt when its words change.
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            cycle: 0,
+            t: 0,
+            ready: [0; 256],
+            qp: 0,
+            pp: 0,
+            q_next: 0,
+            p_next: 0,
+            mac: Default::default(),
+            clip: Default::default(),
+            nmac: 0,
+            nclip: 0,
+            mac0: 0,
+            clip0: 0,
+            hist: Default::default(),
+            hhead: 0,
+            hbase: 0,
+            was_branch: false,
+        }
+    }
+}
+
+/// The error a pair raises, decided at decode; raised where the port raises it in the step.
+const BAD_NONE: u8 = 0;
+/// No upper entry, or no lower entry without the I bit ("bad op"): after the first cycle's tick.
+const BAD_OP: u8 = 1;
+/// An arithmetic upper op the interpreter lacks, with a component to compute: after the stall.
+const BAD_UPPER: u8 = 2;
+/// A lower op the interpreter lacks: after the upper op has run (MAC/clip already set).
+const BAD_LOWER: u8 = 3;
+
+/// The upper op's class.
+const UC_NOP: u8 = 0;
+const UC_ARITH: u8 = 1;
+const UC_OUTER: u8 = 2; // OPMULA, OPMSUB
+const UC_CVT: u8 = 3;
+const UC_CLIP: u8 = 4;
+
+/// An arithmetic upper op's second operand.
+const BS_VF: u8 = 0;
+const BS_BC: u8 = 1;
+const BS_Q: u8 = 2;
+const BS_I: u8 = 3;
+
+/// A pair decoded once (`struct dec`, and every field the step extracts from the words): rebuilt
+/// when its words change.
 #[derive(Clone, Copy, Default)]
-struct Dec {
+struct Op {
     low: u32,
     up: u32,
-    ue: Option<UEnt>,
-    le: Option<LEnt>,
-    ibit: bool,
-    lname: i32,
     valid: bool,
-    nr: usize,
-    rreg: [u8; 4],
-    rmask: [u8; 4],
-    nvi: usize,
-    vireg: [u8; 2],
+    bad: u8,
+    ibit: bool,
+    /// The hazards: the ready-time slots this pair waits for (every VF component and VI it
+    /// reads, see [`RDY_VI`]), `nreads` of them.
+    reads: [u8; 18],
+    nreads: u8,
+    /// Any of qlat, waitq, efu, waitp: the Q/P stall rules apply.
+    qp_rules: bool,
     qlat: i32,
     efu: i32,
     waitq: bool,
     waitp: bool,
     rflags: bool,
+    /// The VI result latency: 4 after ILW/ILWR, else 1.
+    vilat: i32,
+    // the upper op
+    uclass: u8,
+    uop: u8,
+    ubs: u8,
+    uacc: bool,
+    /// MAC written (all but MAX/MINI).
+    umac: bool,
+    ud: u8,
+    ufs: u8,
+    uft: u8,
+    ufd: u8,
+    ubc: u8,
+    uparam: u8,
+    // the lower op: its name if executed (0: none, or a kind with nothing to do)
+    lname: u8,
+    lkind: u8,
+    lt: u8,
+    ls: u8,
+    ldd: u8,
+    ldest: u8,
+    lfsf: u8,
+    lftf: u8,
+    /// The first component in the lower dest (0 if none): ILW/ILWR's word.
+    lfirst: u8,
+    imm11: i32,
 }
 
 #[inline]
@@ -295,60 +392,142 @@ fn q_lat(name: i32) -> i32 {
     }
 }
 
-impl Dec {
-    fn add_read(&mut self, r: u32, mask: u32) {
-        if r != 0 && mask != 0 && self.nr < 4 {
-            self.rreg[self.nr] = r as u8;
-            self.rmask[self.nr] = mask as u8;
-            self.nr += 1;
-        }
-    }
+/// The lower ops the step implements.
+fn lower_implemented(name: u8) -> bool {
+    matches!(
+        name,
+        L_LQ | L_SQ
+            | L_LQI
+            | L_LQD
+            | L_SQI
+            | L_SQD
+            | L_ILW
+            | L_ILWR
+            | L_ISW
+            | L_ISWR
+            | L_IADDIU
+            | L_ISUBIU
+            | L_IADDI
+            | L_IADD
+            | L_ISUB
+            | L_IAND
+            | L_IOR
+            | L_MOVE
+            | L_MR32
+            | L_MFIR
+            | L_MTIR
+            | L_MFP
+            | L_XTOP
+            | L_XITOP
+            | L_XGKICK
+            | L_DIV
+            | L_RSQRT
+            | L_SQRT
+            | L_WAITQ
+            | L_WAITP
+            | L_ELENG
+            | L_ERLENG
+            | L_FMAND
+            | L_FMOR
+            | L_FMEQ
+            | L_FCGET
+            | L_FCAND
+            | L_FCEQ
+            | L_FCOR
+            | L_B
+            | L_BAL
+            | L_JR
+            | L_JALR
+            | L_IBEQ
+            | L_IBNE
+            | L_IBLTZ
+            | L_IBGTZ
+            | L_IBLEZ
+            | L_IBGEZ
+    )
+}
 
-    fn build(low: u32, up: u32) -> Dec {
+impl Op {
+    fn build(low: u32, up: u32) -> Op {
         let uw = up & 0x7FFF_FFFF;
-        let mut d = Dec {
+        let mut d = Op {
             low,
             up,
             ibit: up >> 31 & 1 != 0,
             ..Default::default()
         };
-        d.ue = upper_entry(uw);
-        d.le = if d.ibit { None } else { lower_entry(low) };
-        d.lname = d.le.map_or(-1, |e| e.name as i32);
-        if let Some(ue) = d.ue {
+        let ue = upper_entry(uw);
+        let le = if d.ibit { None } else { lower_entry(low) };
+        let lname = le.map_or(-1, |e| e.name as i32);
+        // the VF reads (at most four), the VI reads (at most two)
+        let (mut rreg, mut rmask, mut vireg) = ([0u8; 4], [0u8; 4], [0u8; 2]);
+        let (mut nr, mut nvi) = (0usize, 0usize);
+        let mut add_read = |_: &mut Op, r: u32, mask: u32| {
+            if r != 0 && mask != 0 && nr < 4 {
+                rreg[nr] = r as u8;
+                rmask[nr] = mask as u8;
+                nr += 1;
+            }
+        };
+        if let Some(ue) = ue {
             let (dm, ft, fs, bc) = (destm(uw), (uw >> 16) & 31, (uw >> 11) & 31, uw & 3);
             match ue.kind {
                 UK_BC | UK_ACCBC => {
-                    d.add_read(fs, dm);
-                    d.add_read(ft, cm(bc));
+                    add_read(&mut d, fs, dm);
+                    add_read(&mut d, ft, cm(bc));
                 }
-                UK_Q | UK_I | UK_ACCQ | UK_ACCI | UK_CVT => d.add_read(fs, dm),
+                UK_Q | UK_I | UK_ACCQ | UK_ACCI | UK_CVT => add_read(&mut d, fs, dm),
                 UK_FULL | UK_ACCFULL => {
                     if ue.op == U_OPMULA || ue.op == U_OPMSUB {
-                        d.add_read(fs, 0xE);
-                        d.add_read(ft, 0xE);
+                        add_read(&mut d, fs, 0xE);
+                        add_read(&mut d, ft, 0xE);
                     } else {
-                        d.add_read(fs, dm);
-                        d.add_read(ft, dm);
+                        add_read(&mut d, fs, dm);
+                        add_read(&mut d, ft, dm);
                     }
                 }
                 UK_CLIP => {
-                    d.add_read(fs, 0xE);
-                    d.add_read(ft, cm(3));
+                    add_read(&mut d, fs, 0xE);
+                    add_read(&mut d, ft, cm(3));
                 }
                 _ => {}
             }
+            d.ud = dm as u8;
+            d.uft = ft as u8;
+            d.ufs = fs as u8;
+            d.ufd = ((uw >> 6) & 31) as u8;
+            d.ubc = bc as u8;
+            d.uop = ue.op;
+            d.uparam = ue.param;
+            d.uclass = match ue.kind {
+                UK_NOP => UC_NOP,
+                UK_CVT => UC_CVT,
+                UK_CLIP => UC_CLIP,
+                _ if ue.op == U_OPMULA || ue.op == U_OPMSUB => UC_OUTER,
+                _ => UC_ARITH,
+            };
+            d.ubs = match ue.kind {
+                UK_BC | UK_ACCBC => BS_BC,
+                UK_Q | UK_ACCQ => BS_Q,
+                UK_I | UK_ACCI => BS_I,
+                _ => BS_VF,
+            };
+            d.uacc = matches!(ue.kind, UK_ACCBC | UK_ACCQ | UK_ACCI | UK_ACCFULL);
+            d.umac = ue.op != U_MAX && ue.op != U_MINI;
+            if d.uclass == UC_ARITH && dm != 0 && !matches!(ue.op, U_ADD | U_SUB | U_MUL | U_MADD | U_MSUB | U_MAX | U_MINI) {
+                d.bad = BAD_UPPER;
+            }
         }
-        if let Some(le) = d.le
+        if let Some(le) = le
             && le.kind != LK_NONE
         {
             let (t, sr, dm) = ((low >> 16) & 31, (low >> 11) & 31, destm(low));
             let (fsf, ftf) = ((low >> 21) & 3, (low >> 23) & 3);
             match le.kind {
-                LK_SQ | LK_SQI | LK_SQD => d.add_read(sr, dm),
+                LK_SQ | LK_SQI | LK_SQD => add_read(&mut d, sr, dm),
                 LK_MV => {
                     if le.name == L_MOVE {
-                        d.add_read(sr, dm);
+                        add_read(&mut d, sr, dm);
                     } else {
                         let mut m = 0;
                         for c in 0..4 {
@@ -356,16 +535,16 @@ impl Dec {
                                 m |= cm(((c + 1) & 3) as u32);
                             }
                         }
-                        d.add_read(sr, m);
+                        add_read(&mut d, sr, m);
                     }
                 }
                 LK_DIV => {
-                    d.add_read(sr, cm(fsf));
-                    d.add_read(t, cm(ftf));
+                    add_read(&mut d, sr, cm(fsf));
+                    add_read(&mut d, t, cm(ftf));
                 }
-                LK_SQRT => d.add_read(t, cm(ftf)),
-                LK_MTIR | LK_R1 | LK_EPF => d.add_read(sr, cm(fsf)),
-                LK_EP => d.add_read(sr, dm),
+                LK_SQRT => add_read(&mut d, t, cm(ftf)),
+                LK_MTIR | LK_R1 | LK_EPF => add_read(&mut d, sr, cm(fsf)),
+                LK_EP => add_read(&mut d, sr, dm),
                 _ => {}
             }
             // vi_reads
@@ -397,23 +576,52 @@ impl Dec {
                 n = 2;
             }
             if n >= 1 && a != 0 {
-                d.vireg[d.nvi] = a as u8;
-                d.nvi += 1;
+                vireg[nvi] = a as u8;
+                nvi += 1;
             }
             if n >= 2 && b != 0 {
-                d.vireg[d.nvi] = b as u8;
-                d.nvi += 1;
+                vireg[nvi] = b as u8;
+                nvi += 1;
+            }
+            d.lname = le.name;
+            d.lkind = le.kind;
+            d.lt = t as u8;
+            d.ls = sr as u8;
+            d.ldd = ((low >> 6) & 31) as u8;
+            d.ldest = dm as u8;
+            d.lfsf = fsf as u8;
+            d.lftf = ftf as u8;
+            d.lfirst = (0..4).find(|&c| has(dm, c)).unwrap_or(0) as u8;
+            d.imm11 = sext(low & 0x7FF, 11);
+            if !lower_implemented(le.name) && d.bad == BAD_NONE {
+                d.bad = BAD_LOWER;
             }
         }
-        d.qlat = q_lat(d.lname);
-        d.efu = if d.lname < 0 { 0 } else { efu_lat(d.lname) };
-        let ln = d.lname;
-        let is = |n: u8| ln == n as i32;
+        if ue.is_none() || !(d.ibit || le.is_some()) {
+            d.bad = BAD_OP;
+        }
+        d.qlat = q_lat(lname);
+        d.efu = if lname < 0 { 0 } else { efu_lat(lname) };
+        let is = |n: u8| lname == n as i32;
         d.waitq = is(L_WAITQ);
         d.waitp = is(L_WAITP);
         d.rflags = [L_FMAND, L_FMEQ, L_FMOR, L_FCGET, L_FCAND, L_FCEQ, L_FCOR, L_FSAND, L_FSEQ, L_FSOR]
             .iter()
             .any(|&n| is(n));
+        d.vilat = if is(L_ILW) || is(L_ILWR) { 4 } else { 1 };
+        d.qp_rules = d.qlat != 0 || d.waitq || d.efu != 0 || d.waitp;
+        for k in 0..nr {
+            for c in 0..4 {
+                if rmask[k] & (8 >> c) != 0 {
+                    d.reads[d.nreads as usize] = rreg[k] * 4 + c;
+                    d.nreads += 1;
+                }
+            }
+        }
+        for &v in &vireg[..nvi] {
+            d.reads[d.nreads as usize] = (RDY_VI as u8) + v;
+            d.nreads += 1;
+        }
         d.valid = true;
         d
     }
@@ -432,8 +640,10 @@ struct Branch {
     isbranch: u8,
 }
 
-fn cond_eval(b: &Branch, vi: &[u16; 16]) -> bool {
-    let v = |r: usize| vi[r] as i16 as i32;
+/// The condition on VI values (each read as its low 16 bits, signed).
+#[inline]
+fn cond_eval(b: &Branch, vi: &[u32; 16]) -> bool {
+    let v = |r: usize| vi[r] as u16 as i16 as i32;
     match b.name {
         L_IBEQ => v(b.it) == v(b.is_),
         L_IBNE => v(b.it) != v(b.is_),
@@ -470,22 +680,541 @@ impl Default for Model {
 /// VU1: its registers, data and micro memory, and the interpreter's caches.
 pub struct Vu1 {
     pub state: VuState,
-    /// Data memory, 1024 quadwords as words.
+    /// Data memory, 1024 quadwords as words (exactly 4096: `run` panics otherwise).
     pub mem: Vec<u32>,
-    /// Micro memory, 2048 pairs as words (lower, upper).
+    /// Micro memory, 2048 pairs as words (lower, upper; exactly 4096: `run` panics otherwise).
     pub micro: Vec<u32>,
     /// The model's constants (the port's by default).
     pub model: Model,
     /// If set, each instruction pair's executions are counted here (2048 entries): coverage.
     pub coverage: Option<Vec<u64>>,
     r: Timing,
-    dec: Vec<Dec>,
+    dec: Vec<Op>,
 }
 
 impl Default for Vu1 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl Timing {
+    #[inline(always)]
+    fn inc(&mut self, st: &mut VuState, x: i32) {
+        if x <= 0 {
+            return;
+        }
+        self.t += x;
+        if self.qp != 0 {
+            self.qp = if self.qp > x { self.qp - x } else { 0 };
+            if self.qp == 0 {
+                st.q = self.q_next;
+            }
+        }
+        if self.pp != 0 {
+            self.pp = if self.pp > x { self.pp - x } else { 0 };
+            if self.pp == 0 {
+                st.p = self.p_next;
+            }
+        }
+    }
+
+    fn flag_get(&self, mac: bool) -> u32 {
+        let (f, n, initial) = if mac {
+            (&self.mac, self.nmac, self.mac0)
+        } else {
+            (&self.clip, self.nclip, self.clip0)
+        };
+        let mut best = -1;
+        let mut val = initial;
+        for k in n.saturating_sub(NFLAG)..n {
+            let e = f[k & (NFLAG - 1)];
+            if e.vis <= self.cycle && e.vis >= best {
+                best = e.vis;
+                val = e.v;
+            }
+        }
+        val
+    }
+
+    #[inline]
+    fn hist(&self, i: usize) -> ViHist {
+        self.hist[(self.hhead.wrapping_sub(1 + i as u32)) as usize & 7]
+    }
+
+    /// `analyzeBranchVI`: a conditional branch reading a VI written in the last few pairs sees its
+    /// older value. `vi`: the VI registers at issue (a conditional branch writes none).
+    fn branch_vi_delay(&self, b: &Branch, stall: i32, jr: bool, vi: &[u32; 16]) -> i32 {
+        if b.nregs == 0 || stall != 0 || jr || b.name == L_B || b.name == L_BAL {
+            return b.target;
+        }
+        let mut vals = *vi;
+        let mut delayed = false;
+        let nhist = (self.hhead.wrapping_sub(self.hbase) as usize).min(8);
+        for &reg in &b.regs[..b.nregs] {
+            let (mut j, mut i, mut cyc) = (-1i32, 0usize, 0i32);
+            while i < 4 && cyc < 4 && i < nhist {
+                let h = self.hist(i);
+                if h.written() == reg as i32 {
+                    if h.reads_flags() {
+                        break;
+                    }
+                    j = i as i32;
+                } else if i == 0 {
+                    break;
+                }
+                cyc += h.stall() + 1;
+                i += 1;
+            }
+            if j >= 0 {
+                vals[reg] = self.hist(j as usize).before() as u32;
+                delayed = true;
+            }
+        }
+        if !delayed {
+            return b.target;
+        }
+        if cond_eval(b, &vals) { b.tgt } else { -1 }
+    }
+
+    #[inline(always)]
+    fn push_hist(&mut self, h: ViHist) {
+        self.hist[self.hhead as usize & 7] = h;
+        self.hhead = self.hhead.wrapping_add(1);
+    }
+}
+
+#[inline(always)]
+fn fmul<const NEAR: bool>(a: u32, b: u32) -> u32 {
+    if NEAR {
+        near(fl::clamp(a), fl::clamp(b), |x, y| x * y)
+    } else {
+        fl::mul(a, b)
+    }
+}
+#[inline(always)]
+fn fadd<const NEAR: bool>(a: u32, b: u32) -> u32 {
+    if NEAR {
+        near(fl::clamp(a), fl::clamp(b), |x, y| x + y)
+    } else {
+        fl::add(a, b)
+    }
+}
+#[inline(always)]
+fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
+    if NEAR {
+        near(fl::clamp(a), fl::clamp(b), |x, y| x - y)
+    } else {
+        fl::sub(a, b)
+    }
+}
+
+fn kick(mem: &[u32; MEMQ * 4], q: u32, kicks: &mut Vec<GifPacket>) {
+    let n = kick_length(mem, q);
+    let data = (0..n)
+        .map(|k| {
+            let a = ((q + k) as usize & (MEMQ - 1)) * 4;
+            [mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]
+        })
+        .collect();
+    kicks.push(GifPacket { qw: q, data });
+}
+
+#[inline(always)]
+fn memw(mem: &mut [u32; MEMQ * 4], a: usize, d: u32, v: &[u32; 4]) {
+    for c in 0..4 {
+        if has(d, c) {
+            mem[a + c] = v[c];
+        }
+    }
+}
+
+/// One pair (`step`): a branch target, or -1. `o` is the pair's decode; the order of every state
+/// change, and of each error, is the port's.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step<const NEAR: bool>(
+    o: &Op,
+    st: &mut VuState,
+    mem: &mut [u32; MEMQ * 4],
+    r: &mut Timing,
+    model: &Model,
+    pc: i32,
+    kicks: &mut Vec<GifPacket>,
+) -> Result<i32, VuError> {
+    r.inc(st, 1);
+    if o.bad == BAD_OP {
+        return Err(VuError::BadOp {
+            pc: pc as u32,
+            low: o.low,
+            up: o.up,
+        });
+    }
+    // the stall: every VF/VI read waits for its register's result
+    let mut stall = 0;
+    for &k in o.reads.iter().take(o.nreads as usize) {
+        stall = stall.max(r.ready[k as usize] - r.t);
+    }
+    let newp = o.efu != 0;
+    if o.qp_rules {
+        if (o.qlat != 0 || o.waitq) && r.qp > stall {
+            stall = r.qp;
+        }
+        if newp && r.pp != 0 && r.pp - 1 > stall {
+            stall = r.pp - 1;
+        }
+        if o.waitp && r.pp > stall {
+            stall = r.pp;
+        }
+    }
+    if stall > 0 {
+        r.inc(st, stall);
+        r.cycle += stall;
+    }
+    if newp && r.pp != 0 {
+        st.p = r.p_next;
+    }
+
+    let q_now = st.q;
+    let p_now = st.p;
+    if o.ibit {
+        st.i = o.low;
+    }
+    if o.bad == BAD_UPPER {
+        return Err(VuError::Upper { pc: pc as u32, op: o.uop });
+    }
+
+    // ---- upper ----
+    let (mut uw_reg, mut uw_acc, mut ud, mut uflag) = (-1i32, false, 0u32, 0u8);
+    let mut uout = [0u32; 4];
+    let mut uflagv = 0u32;
+    if o.uclass != UC_NOP {
+        let d = o.ud as u32;
+        let (ft, fs) = (o.uft as usize & 31, o.ufs as usize & 31);
+        let a = st.vf[fs];
+        ud = d;
+        match o.uclass {
+            UC_CVT => {
+                for c in 0..4 {
+                    if has(d, c) {
+                        uout[c] = match o.uop {
+                            U_ABS => a[c] & 0x7FFF_FFFF,
+                            U_FTOI => fl::ftoi(a[c], o.uparam as u32),
+                            _ => fl::itof(a[c], o.uparam as u32),
+                        };
+                    }
+                }
+                uw_reg = ft as i32;
+            }
+            UC_CLIP => {
+                let w = fl::cmp_value(st.vf[ft][3] & 0x7FFF_FFFF);
+                let mut bits = 0u32;
+                for (c, &ac) in a.iter().take(3).enumerate() {
+                    let x = fl::cmp_value(ac);
+                    if x > w {
+                        bits |= 1 << (2 * c);
+                    }
+                    if x < -w {
+                        bits |= 1 << (2 * c + 1);
+                    }
+                }
+                st.clip = ((st.clip << 6) | bits) & 0xFF_FFFF;
+                uflag = 2;
+                uflagv = st.clip;
+                uw_reg = 0;
+                ud = 0;
+            }
+            _ => {
+                let acc = st.acc;
+                if o.uclass == UC_OUTER {
+                    const IDX: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+                    let bb = st.vf[ft];
+                    for c in 0..3 {
+                        if has(d, c) {
+                            let p = fmul::<NEAR>(a[IDX[c][0]], bb[IDX[c][1]]);
+                            uout[c] = if o.uop == U_OPMULA { p } else { fsub::<NEAR>(acc[c], p) };
+                        }
+                    }
+                } else {
+                    let b: [u32; 4] = match o.ubs {
+                        BS_BC => [st.vf[ft][o.ubc as usize & 3]; 4],
+                        BS_Q => [q_now; 4],
+                        BS_I => [st.i; 4],
+                        _ => st.vf[ft],
+                    };
+                    macro_rules! lanes {
+                        (|$x:ident, $y:ident, $c:ident| $e:expr) => {
+                            for $c in 0..4 {
+                                if has(d, $c) {
+                                    let ($x, $y) = (a[$c], b[$c]);
+                                    uout[$c] = $e;
+                                }
+                            }
+                        };
+                    }
+                    match o.uop {
+                        U_ADD => lanes!(|x, y, c| fadd::<NEAR>(x, y)),
+                        U_SUB => lanes!(|x, y, c| fsub::<NEAR>(x, y)),
+                        U_MUL => lanes!(|x, y, c| fmul::<NEAR>(x, y)),
+                        U_MADD => lanes!(|x, y, c| fadd::<NEAR>(acc[c], fmul::<NEAR>(x, y))),
+                        U_MSUB => lanes!(|x, y, c| fsub::<NEAR>(acc[c], fmul::<NEAR>(x, y))),
+                        U_MAX => lanes!(|x, y, c| fl::max(x, y)),
+                        _ => lanes!(|x, y, c| fl::min(x, y)), // MINI (any other op is BAD_UPPER, or has no lanes)
+                    }
+                }
+                if o.umac {
+                    let mut mm = 0u32;
+                    for (c, &v) in uout.iter().enumerate() {
+                        if has(d, c) {
+                            let bit = 3 - c;
+                            mm |= ((v & 0x7FFF_FFFF == 0) as u32) << bit;
+                            mm |= (v >> 31) << (bit + 4);
+                        }
+                    }
+                    st.mac = mm;
+                    uflag = 1;
+                    uflagv = mm;
+                }
+                if o.uacc {
+                    uw_acc = true;
+                } else {
+                    uw_reg = o.ufd as i32;
+                }
+            }
+        }
+    }
+
+    // ---- lower ----
+    if o.bad == BAD_LOWER {
+        return Err(VuError::Lower {
+            pc: pc as u32,
+            name: LOWER_NAMES[o.lname as usize],
+        });
+    }
+    let mut br = Branch {
+        target: -1,
+        ..Default::default()
+    };
+    let (mut lvf, mut ld, mut viw) = (-1i32, 0u32, -1i32);
+    let mut lvals = [0u32; 4];
+    let mut viv = 0u32;
+    if o.lname != 0 {
+        let w = o.low;
+        let (t, sr) = (o.lt as usize & 31, o.ls as usize & 31);
+        let (it, is_, id_) = (t & 15, sr & 15, (o.ldd & 15) as i32);
+        let d = o.ldest as u32;
+        let (fsf, ftf) = (o.lfsf as usize & 3, o.lftf as usize & 3);
+        let imm11 = o.imm11;
+        let vi = &st.vi;
+        let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
+        let first = o.lfirst as usize & 3;
+        macro_rules! viw {
+            ($r:expr, $v:expr) => {{
+                viw = $r as i32;
+                viv = $v as u32;
+            }};
+        }
+        macro_rules! lvf {
+            ($r:expr, $src:expr) => {{
+                lvf = $r as i32;
+                ld = d;
+                lvals = $src;
+            }};
+        }
+        let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
+        match o.lname {
+            L_LQ => lvf!(t, m4(mem, qa(sx16(vi[is_]) + imm11))),
+            L_SQ => memw(mem, qa(sx16(vi[it]) + imm11), d, &st.vf[sr]),
+            L_LQI => {
+                lvf!(t, m4(mem, qa(vi[is_] as i32)));
+                viw!(is_, vi[is_].wrapping_add(1));
+            }
+            L_LQD => {
+                let n = vi[is_].wrapping_sub(1) & 0xFFFF;
+                lvf!(t, m4(mem, qa(n as i32)));
+                viw!(is_, n);
+            }
+            L_SQI => {
+                memw(mem, qa(vi[it] as i32), d, &st.vf[sr]);
+                viw!(it, vi[it].wrapping_add(1));
+            }
+            L_SQD => {
+                let n = vi[it].wrapping_sub(1) & 0xFFFF;
+                memw(mem, qa(n as i32), d, &st.vf[sr]);
+                viw!(it, n);
+            }
+            L_ILW => viw!(it, mem[qa(sx16(vi[is_]) + imm11) + first] & 0xFFFF),
+            L_ILWR => viw!(it, mem[qa(vi[is_] as i32) + first] & 0xFFFF),
+            L_ISW | L_ISWR => {
+                let a = if o.lname == L_ISW {
+                    qa(sx16(vi[is_]) + imm11)
+                } else {
+                    qa(vi[is_] as i32)
+                };
+                memw(mem, a, d, &[vi[it] & 0xFFFF; 4]);
+            }
+            L_IADDIU | L_ISUBIU => {
+                let imm = ((w >> 10) & 0x7800) | (w & 0x7FF);
+                viw!(
+                    it,
+                    if o.lname == L_IADDIU {
+                        vi[is_].wrapping_add(imm)
+                    } else {
+                        vi[is_].wrapping_sub(imm)
+                    }
+                );
+            }
+            L_IADDI => viw!(it, vi[is_].wrapping_add(sext(o.ldd as u32, 5) as u32)),
+            L_IADD => viw!(id_, vi[is_].wrapping_add(vi[it])),
+            L_ISUB => viw!(id_, vi[is_].wrapping_sub(vi[it])),
+            L_IAND => viw!(id_, vi[is_] & vi[it]),
+            L_IOR => viw!(id_, vi[is_] | vi[it]),
+            L_MOVE => lvf!(t, st.vf[sr]),
+            L_MR32 => {
+                let s = st.vf[sr];
+                lvf!(t, [s[1], s[2], s[3], s[0]]);
+            }
+            L_MFIR => lvf!(t, [sx16(vi[is_]) as u32; 4]),
+            L_MTIR => viw!(it, st.vf[sr][fsf] & 0xFFFF),
+            L_MFP => lvf!(t, [p_now; 4]),
+            L_XTOP => viw!(it, st.top),
+            L_XITOP => viw!(it, st.itop),
+            L_XGKICK => kick(mem, vi[is_] & (MEMQ as u32 - 1), kicks),
+            L_DIV => r.q_next = fl::div(st.vf[sr][fsf], st.vf[t][ftf]),
+            L_RSQRT => r.q_next = fl::div(st.vf[sr][fsf], fl::sqrt(st.vf[t][ftf])),
+            L_SQRT => r.q_next = fl::sqrt(st.vf[t][ftf]),
+            L_WAITQ | L_WAITP => {}
+            L_ELENG | L_ERLENG => {
+                let v = st.vf[sr];
+                let (s0, s1, s2) = (fmul::<NEAR>(v[0], v[0]), fmul::<NEAR>(v[1], v[1]), fmul::<NEAR>(v[2], v[2]));
+                let tot = fadd::<NEAR>(fadd::<NEAR>(s1, s0), s2);
+                r.p_next = if o.lname == L_ELENG {
+                    fl::sqrt(tot)
+                } else {
+                    fl::div(0x3F80_0000, fl::sqrt(tot))
+                };
+            }
+            L_FMAND | L_FMOR | L_FMEQ => {
+                let mm = r.flag_get(true);
+                viw!(
+                    it,
+                    match o.lname {
+                        L_FMAND => mm & vi[is_],
+                        L_FMOR => mm | vi[is_],
+                        _ => (mm == (vi[is_] & 0xFFFF)) as u32,
+                    }
+                );
+            }
+            L_FCGET | L_FCAND | L_FCEQ | L_FCOR => {
+                let cl = r.flag_get(false);
+                let imm = w & 0xFF_FFFF;
+                match o.lname {
+                    L_FCGET => viw!(it, cl & 0xFFF),
+                    L_FCAND => viw!(1, (cl & imm) != 0),
+                    L_FCEQ => viw!(1, cl == imm),
+                    _ => viw!(1, ((cl | imm) & 0xFF_FFFF) == 0xFF_FFFF),
+                }
+            }
+            L_B | L_BAL => {
+                br.isbranch = 1;
+                br.target = pc + 1 + imm11;
+                br.name = o.lname;
+                if o.lname == L_BAL {
+                    viw!(it, pc + 2);
+                }
+            }
+            L_JR | L_JALR => {
+                br.isbranch = 2;
+                br.target = vi[is_] as i32;
+                br.name = o.lname;
+                if o.lname == L_JALR {
+                    viw!(it, pc + 2);
+                }
+            }
+            _ => {
+                // IBEQ IBNE IBLTZ IBGTZ IBLEZ IBGEZ (every other name is BAD_LOWER)
+                br.isbranch = 1;
+                br.name = o.lname;
+                br.it = it;
+                br.is_ = is_;
+                br.tgt = pc + 1 + imm11;
+                if o.lkind == LK_IB2 {
+                    if it != 0 {
+                        br.regs[br.nregs] = it;
+                        br.nregs += 1;
+                    }
+                    if is_ != 0 {
+                        br.regs[br.nregs] = is_;
+                        br.nregs += 1;
+                    }
+                } else if is_ != 0 {
+                    br.regs[br.nregs] = is_;
+                    br.nregs += 1;
+                }
+                br.target = if cond_eval(&br, vi) { br.tgt } else { -1 };
+            }
+        }
+    }
+
+    // ---- writes: VI, the lower VF (unless the upper writes the same register), the upper ----
+    let lat = model.vf_latency;
+    let (mut written, mut before) = (0u32, 0u16);
+    if viw > 0 {
+        let k = viw as usize & 15;
+        before = st.vi[k] as u16;
+        st.vi[k] = viv & 0xFFFF;
+        written = k as u32;
+        r.ready[RDY_VI + k] = r.t + o.vilat;
+    }
+    if lvf > 0 && !(uw_reg == lvf && !uw_acc) {
+        let k = lvf as usize & 31;
+        for (c, &v) in lvals.iter().enumerate() {
+            if has(ld, c) {
+                st.vf[k][c] = v;
+                r.ready[k * 4 + c] = r.t + lat;
+            }
+        }
+    }
+    if uw_acc {
+        for (c, &v) in uout.iter().enumerate() {
+            if has(ud, c) {
+                st.acc[c] = v;
+            }
+        }
+    } else if uw_reg > 0 {
+        let k = uw_reg as usize & 31;
+        for (c, &v) in uout.iter().enumerate() {
+            if has(ud, c) {
+                st.vf[k][c] = v;
+                r.ready[k * 4 + c] = r.t + lat;
+            }
+        }
+    }
+    if uflag != 0 {
+        let vis = r.cycle + model.flag_delay;
+        if uflag == 1 {
+            let n = r.nmac;
+            r.mac[n & (NFLAG - 1)] = FlagInst { vis, v: uflagv };
+            r.nmac += 1;
+        } else {
+            let n = r.nclip;
+            r.clip[n & (NFLAG - 1)] = FlagInst { vis, v: uflagv };
+            r.nclip += 1;
+        }
+    }
+    if o.qlat != 0 {
+        r.qp = o.qlat;
+    }
+    if newp {
+        r.pp = o.efu;
+    }
+    r.was_branch = br.isbranch != 0;
+    if br.isbranch != 0 {
+        br.target = r.branch_vi_delay(&br, stall, br.isbranch == 2, &st.vi);
+    }
+    r.push_hist(ViHist::new(written, before, stall, o.rflags));
+    r.cycle += 1;
+    Ok(if br.isbranch != 0 { br.target } else { -1 })
 }
 
 impl Vu1 {
@@ -497,7 +1226,7 @@ impl Vu1 {
             model: Model::default(),
             coverage: None,
             r: Timing::default(),
-            dec: vec![Dec::default(); MICROP],
+            dec: vec![Op::default(); MICROP],
         }
     }
 
@@ -523,566 +1252,35 @@ impl Vu1 {
         self.mem.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
-    // ---- the timing helpers ----
-
-    #[inline]
-    fn inc(&mut self, x: i32) {
-        if x <= 0 {
-            return;
-        }
-        let r = &mut self.r;
-        r.t += x;
-        if r.qp != 0 {
-            r.qp = if r.qp > x { r.qp - x } else { 0 };
-            if r.qp == 0 {
-                self.state.q = r.q_next;
-            }
-        }
-        if r.pp != 0 {
-            r.pp = if r.pp > x { r.pp - x } else { 0 };
-            if r.pp == 0 {
-                self.state.p = r.p_next;
-            }
-        }
-    }
-    #[inline]
-    fn vf_pending(&self, r: usize, c: usize) -> i32 {
-        (self.r.vfr[r][c] - self.r.t).max(0)
-    }
-    #[inline]
-    fn vi_pending(&self, r: usize) -> i32 {
-        (self.r.vir[r] - self.r.t).max(0)
-    }
-
-    fn flag_get(&self, mac: bool) -> u32 {
-        let (f, n, initial) = if mac {
-            (&self.r.mac, self.r.nmac, self.r.mac0)
-        } else {
-            (&self.r.clip, self.r.nclip, self.r.clip0)
-        };
-        let mut best = -1;
-        let mut val = initial;
-        for k in n.saturating_sub(NFLAG)..n {
-            let e = f[k & (NFLAG - 1)];
-            if e.vis <= self.r.cycle && e.vis >= best {
-                best = e.vis;
-                val = e.v;
-            }
-        }
-        val
-    }
-
-    fn hist(&self, i: usize) -> ViHist {
-        self.r.hist[(self.r.hhead.wrapping_sub(1 + i)) & 7]
-    }
-
-    fn branch_vi_delay(&self, b: &Branch, stall: i32, jr: bool, at_issue: &[u16; 16]) -> i32 {
-        if b.nregs == 0 || stall != 0 || jr || b.name == L_B || b.name == L_BAL {
-            return b.target;
-        }
-        let mut vals = *at_issue;
-        let mut delayed = false;
-        for &reg in &b.regs[..b.nregs] {
-            let (mut j, mut i, mut cyc) = (-1i32, 0usize, 0i32);
-            while i < 4 && cyc < 4 && i < self.r.nhist {
-                let h = self.hist(i);
-                if h.written == reg as i32 {
-                    if h.reads_flags {
-                        break;
-                    }
-                    j = i as i32;
-                } else if i == 0 {
-                    break;
-                }
-                cyc += h.stall + 1;
-                i += 1;
-            }
-            if j >= 0 {
-                vals[reg] = self.hist(j as usize).before;
-                delayed = true;
-            }
-        }
-        if !delayed {
-            return b.target;
-        }
-        if cond_eval(b, &vals) { b.tgt } else { -1 }
-    }
-
-    fn push_hist(&mut self, before: u16, written: i32, stall: i32, rf: bool) {
-        let r = &mut self.r;
-        r.hist[r.hhead & 7] = ViHist {
-            written,
-            before,
-            stall,
-            reads_flags: rf,
-        };
-        r.hhead += 1;
-        if r.nhist < 8 {
-            r.nhist += 1;
-        }
-    }
-
-    #[inline]
-    fn fmul(&self, a: u32, b: u32) -> u32 {
-        if self.model.round_nearest {
-            near(fl::clamp(a), fl::clamp(b), |x, y| x * y)
-        } else {
-            fl::mul(a, b)
-        }
-    }
-    #[inline]
-    fn fadd(&self, a: u32, b: u32) -> u32 {
-        if self.model.round_nearest {
-            near(fl::clamp(a), fl::clamp(b), |x, y| x + y)
-        } else {
-            fl::add(a, b)
-        }
-    }
-    #[inline]
-    fn fsub(&self, a: u32, b: u32) -> u32 {
-        if self.model.round_nearest {
-            near(fl::clamp(a), fl::clamp(b), |x, y| x - y)
-        } else {
-            fl::sub(a, b)
-        }
-    }
-
-    fn kick(&self, q: u32, kicks: &mut Vec<GifPacket>) {
-        let n = kick_length(&self.mem, q);
-        let data = (0..n)
-            .map(|k| {
-                let a = ((q + k) as usize & (MEMQ - 1)) * 4;
-                [self.mem[a], self.mem[a + 1], self.mem[a + 2], self.mem[a + 3]]
-            })
-            .collect();
-        kicks.push(GifPacket { qw: q, data });
-    }
-
-    /// One pair (`step`): a branch target, or -1.
-    fn step(&mut self, pc: i32, low: u32, up: u32, kicks: &mut Vec<GifPacket>) -> Result<i32, VuError> {
-        let slot = pc as usize & (MICROP - 1);
-        let dc = {
-            let d = &self.dec[slot];
-            if !d.valid || d.low != low || d.up != up {
-                self.dec[slot] = Dec::build(low, up);
-            }
-            self.dec[slot]
-        };
-        let uw = up & 0x7FFF_FFFF;
-        let ibit = dc.ibit;
-        let lname = dc.lname;
-        self.inc(1);
-        let ue = match dc.ue {
-            Some(e) if ibit || dc.le.is_some() => e,
-            _ => return Err(VuError::BadOp { pc: pc as u32, low, up }),
-        };
-        let mut stall = 0;
-        for k in 0..dc.nr {
-            for c in 0..4 {
-                if dc.rmask[k] & (8 >> c) != 0 {
-                    stall = stall.max(self.vf_pending(dc.rreg[k] as usize, c));
-                }
-            }
-        }
-        for k in 0..dc.nvi {
-            stall = stall.max(self.vi_pending(dc.vireg[k] as usize));
-        }
-        if (dc.qlat != 0 || dc.waitq) && self.r.qp > stall {
-            stall = self.r.qp;
-        }
-        let newp = dc.efu != 0;
-        if newp && self.r.pp != 0 && self.r.pp - 1 > stall {
-            stall = self.r.pp - 1;
-        }
-        if dc.waitp && self.r.pp > stall {
-            stall = self.r.pp;
-        }
-        self.inc(stall);
-        if newp && self.r.pp != 0 {
-            self.state.p = self.r.p_next;
-        }
-        self.r.cycle += stall;
-
-        let mut vi_before = [0u16; 16];
-        for (k, v) in vi_before.iter_mut().enumerate() {
-            *v = self.state.vi[k] as u16;
-        }
-        let q_now = self.state.q;
-        let p_now = self.state.p;
-        if ibit {
-            self.state.i = low;
-        }
-
-        // ---- upper ----
-        let (mut uw_reg, mut uw_acc, mut ud, mut uflag) = (-1i32, false, 0u32, 0u8);
-        let mut uout = [0u32; 4];
-        let mut uflagv = 0u32;
-        if ue.kind != UK_NOP {
-            let (d, ft, fs, fd, bc) = (
-                destm(uw),
-                ((uw >> 16) & 31) as usize,
-                ((uw >> 11) & 31) as usize,
-                (uw >> 6) & 31,
-                (uw & 3) as usize,
-            );
-            let a = self.state.vf[fs];
-            let (kind, op) = (ue.kind, ue.op);
-            ud = d;
-            let b: [u32; 4] = match kind {
-                UK_BC | UK_ACCBC => [self.state.vf[ft][bc]; 4],
-                UK_Q | UK_ACCQ => [q_now; 4],
-                UK_I | UK_ACCI => [self.state.i; 4],
-                _ => self.state.vf[ft],
-            };
-            if kind == UK_CVT {
-                for c in 0..4 {
-                    if has(d, c) {
-                        uout[c] = match op {
-                            U_ABS => a[c] & 0x7FFF_FFFF,
-                            U_FTOI => fl::ftoi(a[c], ue.param as u32),
-                            _ => fl::itof(a[c], ue.param as u32),
-                        };
-                    }
-                }
-                uw_reg = ft as i32;
-            } else if kind == UK_CLIP {
-                let w = fl::cmp_value(self.state.vf[ft][3] & 0x7FFF_FFFF);
-                let mut bits = 0u32;
-                for (c, &ac) in a.iter().take(3).enumerate() {
-                    let x = fl::cmp_value(ac);
-                    if x > w {
-                        bits |= 1 << (2 * c);
-                    }
-                    if x < -w {
-                        bits |= 1 << (2 * c + 1);
-                    }
-                }
-                self.state.clip = ((self.state.clip << 6) | bits) & 0xFF_FFFF;
-                uflag = 2;
-                uflagv = self.state.clip;
-                uw_reg = 0;
-                ud = 0;
-            } else {
-                let is_acc = matches!(kind, UK_ACCBC | UK_ACCQ | UK_ACCI | UK_ACCFULL);
-                let acc = self.state.acc;
-                if op == U_OPMULA || op == U_OPMSUB {
-                    const IDX: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
-                    let bb = self.state.vf[ft];
-                    for c in 0..3 {
-                        if !has(d, c) {
-                            continue;
-                        }
-                        let p = self.fmul(a[IDX[c][0]], bb[IDX[c][1]]);
-                        uout[c] = if op == U_OPMULA { p } else { self.fsub(acc[c], p) };
-                    }
-                } else {
-                    for c in 0..4 {
-                        if !has(d, c) {
-                            continue;
-                        }
-                        let (x, y) = (a[c], b[c]);
-                        uout[c] = match op {
-                            U_ADD => self.fadd(x, y),
-                            U_SUB => self.fsub(x, y),
-                            U_MUL => self.fmul(x, y),
-                            U_MADD => self.fadd(acc[c], self.fmul(x, y)),
-                            U_MSUB => self.fsub(acc[c], self.fmul(x, y)),
-                            U_MAX => fl::max(x, y),
-                            U_MINI => fl::min(x, y),
-                            _ => return Err(VuError::Upper { pc: pc as u32, op }),
-                        };
-                    }
-                }
-                if op != U_MAX && op != U_MINI {
-                    let mut mm = 0u32;
-                    for (c, &o) in uout.iter().enumerate() {
-                        let bit = 3 - c;
-                        if !has(d, c) {
-                            continue;
-                        }
-                        if o & 0x7FFF_FFFF == 0 {
-                            mm |= 1 << bit;
-                        }
-                        if o >> 31 != 0 {
-                            mm |= 1 << (bit + 4);
-                        }
-                    }
-                    self.state.mac = mm;
-                    uflag = 1;
-                    uflagv = mm;
-                }
-                if is_acc {
-                    uw_acc = true;
-                } else {
-                    uw_reg = fd as i32;
-                }
-            }
-        }
-
-        // ---- lower ----
-        let mut br = Branch {
-            target: -1,
-            ..Default::default()
-        };
-        let (mut lvf, mut ld, mut viw) = (-1i32, 0u32, -1i32);
-        let mut lvals = [0u32; 4];
-        let mut viv = 0u32;
-        let rf = dc.rflags;
-        if let Some(le) = dc.le
-            && le.kind != LK_NONE
-        {
-            let w = low;
-            let (t, sr, dd) = (((w >> 16) & 31) as usize, ((w >> 11) & 31) as usize, (w >> 6) & 31);
-            let (it, is_, id_) = (t & 15, sr & 15, (dd & 15) as i32);
-            let d = destm(w);
-            let (fsf, ftf) = (((w >> 21) & 3) as usize, ((w >> 23) & 3) as usize);
-            let imm11 = sext(w & 0x7FF, 11);
-            let vi = self.state.vi;
-            let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
-            let first = || (0..4).find(|&c| has(d, c)).unwrap_or(0);
-            macro_rules! viw {
-                ($r:expr, $v:expr) => {{
-                    viw = $r as i32;
-                    viv = $v as u32;
-                }};
-            }
-            macro_rules! lvf {
-                ($r:expr, $src:expr) => {{
-                    lvf = $r as i32;
-                    ld = d;
-                    lvals = $src;
-                }};
-            }
-            let m4 = |m: &[u32], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
-            match le.name {
-                L_LQ => lvf!(t, m4(&self.mem, qa(sx16(vi[is_]) + imm11))),
-                L_SQ => {
-                    let a = qa(sx16(vi[it]) + imm11);
-                    self.memw(a, d, sr);
-                }
-                L_LQI => {
-                    lvf!(t, m4(&self.mem, qa(vi[is_] as i32)));
-                    viw!(is_, vi[is_].wrapping_add(1));
-                }
-                L_LQD => {
-                    let n = vi[is_].wrapping_sub(1) & 0xFFFF;
-                    lvf!(t, m4(&self.mem, qa(n as i32)));
-                    viw!(is_, n);
-                }
-                L_SQI => {
-                    let a = qa(vi[it] as i32);
-                    self.memw(a, d, sr);
-                    viw!(it, vi[it].wrapping_add(1));
-                }
-                L_SQD => {
-                    let n = vi[it].wrapping_sub(1) & 0xFFFF;
-                    self.memw(qa(n as i32), d, sr);
-                    viw!(it, n);
-                }
-                L_ILW => {
-                    let a = qa(sx16(vi[is_]) + imm11);
-                    viw!(it, self.mem[a + first()] & 0xFFFF);
-                }
-                L_ILWR => {
-                    let a = qa(vi[is_] as i32);
-                    viw!(it, self.mem[a + first()] & 0xFFFF);
-                }
-                L_ISW | L_ISWR => {
-                    let a = if le.name == L_ISW {
-                        qa(sx16(vi[is_]) + imm11)
-                    } else {
-                        qa(vi[is_] as i32)
-                    };
-                    for c in 0..4 {
-                        if has(d, c) {
-                            self.mem[a + c] = vi[it] & 0xFFFF;
-                        }
-                    }
-                }
-                L_IADDIU | L_ISUBIU => {
-                    let imm = ((w >> 10) & 0x7800) | (w & 0x7FF);
-                    viw!(
-                        it,
-                        if le.name == L_IADDIU {
-                            vi[is_].wrapping_add(imm)
-                        } else {
-                            vi[is_].wrapping_sub(imm)
-                        }
-                    );
-                }
-                L_IADDI => viw!(it, vi[is_].wrapping_add(sext(dd, 5) as u32)),
-                L_IADD => viw!(id_, vi[is_].wrapping_add(vi[it])),
-                L_ISUB => viw!(id_, vi[is_].wrapping_sub(vi[it])),
-                L_IAND => viw!(id_, vi[is_] & vi[it]),
-                L_IOR => viw!(id_, vi[is_] | vi[it]),
-                L_MOVE => lvf!(t, self.state.vf[sr]),
-                L_MR32 => {
-                    let s = self.state.vf[sr];
-                    lvf!(t, [s[1], s[2], s[3], s[0]]);
-                }
-                L_MFIR => lvf!(t, [sx16(vi[is_]) as u32; 4]),
-                L_MTIR => viw!(it, self.state.vf[sr][fsf] & 0xFFFF),
-                L_MFP => lvf!(t, [p_now; 4]),
-                L_XTOP => viw!(it, self.state.top),
-                L_XITOP => viw!(it, self.state.itop),
-                L_XGKICK => self.kick(vi[is_] & (MEMQ as u32 - 1), kicks),
-                L_DIV => self.r.q_next = fl::div(self.state.vf[sr][fsf], self.state.vf[t][ftf]),
-                L_RSQRT => self.r.q_next = fl::div(self.state.vf[sr][fsf], fl::sqrt(self.state.vf[t][ftf])),
-                L_SQRT => self.r.q_next = fl::sqrt(self.state.vf[t][ftf]),
-                L_WAITQ | L_WAITP => {}
-                L_ELENG | L_ERLENG => {
-                    let v = self.state.vf[sr];
-                    let (s0, s1, s2) = (self.fmul(v[0], v[0]), self.fmul(v[1], v[1]), self.fmul(v[2], v[2]));
-                    let tot = self.fadd(self.fadd(s1, s0), s2);
-                    self.r.p_next = if le.name == L_ELENG {
-                        fl::sqrt(tot)
-                    } else {
-                        fl::div(0x3F80_0000, fl::sqrt(tot))
-                    };
-                }
-                L_FMAND | L_FMOR | L_FMEQ => {
-                    let mm = self.flag_get(true);
-                    viw!(
-                        it,
-                        match le.name {
-                            L_FMAND => mm & vi[is_],
-                            L_FMOR => mm | vi[is_],
-                            _ => (mm == (vi[is_] & 0xFFFF)) as u32,
-                        }
-                    );
-                }
-                L_FCGET | L_FCAND | L_FCEQ | L_FCOR => {
-                    let cl = self.flag_get(false);
-                    let imm = w & 0xFF_FFFF;
-                    match le.name {
-                        L_FCGET => viw!(it, cl & 0xFFF),
-                        L_FCAND => viw!(1, (cl & imm) != 0),
-                        L_FCEQ => viw!(1, cl == imm),
-                        _ => viw!(1, ((cl | imm) & 0xFF_FFFF) == 0xFF_FFFF),
-                    }
-                }
-                L_B | L_BAL => {
-                    br.isbranch = 1;
-                    br.target = pc + 1 + imm11;
-                    br.name = le.name;
-                    if le.name == L_BAL {
-                        viw!(it, pc + 2);
-                    }
-                }
-                L_JR | L_JALR => {
-                    br.isbranch = 2;
-                    br.target = vi[is_] as i32;
-                    br.name = le.name;
-                    if le.name == L_JALR {
-                        viw!(it, pc + 2);
-                    }
-                }
-                L_IBEQ | L_IBNE | L_IBLTZ | L_IBGTZ | L_IBLEZ | L_IBGEZ => {
-                    br.isbranch = 1;
-                    br.name = le.name;
-                    br.it = it;
-                    br.is_ = is_;
-                    br.tgt = pc + 1 + imm11;
-                    if le.kind == LK_IB2 {
-                        if it != 0 {
-                            br.regs[br.nregs] = it;
-                            br.nregs += 1;
-                        }
-                        if is_ != 0 {
-                            br.regs[br.nregs] = is_;
-                            br.nregs += 1;
-                        }
-                    } else if is_ != 0 {
-                        br.regs[br.nregs] = is_;
-                        br.nregs += 1;
-                    }
-                    br.target = if cond_eval(&br, &vi_before) { br.tgt } else { -1 };
-                }
-                name => {
-                    return Err(VuError::Lower {
-                        pc: pc as u32,
-                        name: LOWER_NAMES[name as usize],
-                    });
-                }
-            }
-        }
-
-        // ---- writes: VI, the lower VF (unless the upper writes the same register), the upper ----
-        let lat = self.model.vf_latency;
-        let mut written = -1;
-        if viw > 0 {
-            let r = viw as usize;
-            self.state.vi[r] = viv & 0xFFFF;
-            written = viw;
-            self.r.vir[r] = self.r.t + if lname == L_ILW as i32 || lname == L_ILWR as i32 { 4 } else { 1 };
-        }
-        if lvf > 0 && !(uw_reg == lvf && !uw_acc) {
-            let r = lvf as usize;
-            for (c, &v) in lvals.iter().enumerate() {
-                if has(ld, c) {
-                    self.state.vf[r][c] = v;
-                    self.r.vfr[r][c] = self.r.t + lat;
-                }
-            }
-        }
-        if uw_acc {
-            for (c, &v) in uout.iter().enumerate() {
-                if has(ud, c) {
-                    self.state.acc[c] = v;
-                }
-            }
-        } else if uw_reg > 0 {
-            let r = uw_reg as usize;
-            for (c, &v) in uout.iter().enumerate() {
-                if has(ud, c) {
-                    self.state.vf[r][c] = v;
-                    self.r.vfr[r][c] = self.r.t + lat;
-                }
-            }
-        }
-        let vis = self.r.cycle + self.model.flag_delay;
-        if uflag == 1 {
-            let n = self.r.nmac;
-            self.r.mac[n & (NFLAG - 1)] = FlagInst { vis, v: uflagv };
-            self.r.nmac += 1;
-        } else if uflag == 2 {
-            let n = self.r.nclip;
-            self.r.clip[n & (NFLAG - 1)] = FlagInst { vis, v: uflagv };
-            self.r.nclip += 1;
-        }
-        if dc.qlat != 0 {
-            self.r.qp = dc.qlat;
-        }
-        if newp {
-            self.r.pp = dc.efu;
-        }
-        self.r.was_branch = br.isbranch != 0;
-        if br.isbranch != 0 {
-            br.target = self.branch_vi_delay(&br, stall, br.isbranch == 2, &vi_before);
-        }
-        let before = if written > 0 { vi_before[written as usize] } else { 0 };
-        self.push_hist(before, written, stall, rf);
-        self.r.cycle += 1;
-        Ok(if br.isbranch != 0 { br.target } else { -1 })
-    }
-
-    #[inline]
-    fn memw(&mut self, a: usize, d: u32, sr: usize) {
-        for c in 0..4 {
-            if has(d, c) {
-                self.mem[a + c] = self.state.vf[sr][c];
-            }
-        }
-    }
-
     /// A launch from instruction pair `pc` to its E bit's delay slot (`run`): the timing state
     /// afresh, Q/P/MAC/clip carried in from the registers. `tpc` is left at the pc it stopped at.
     pub fn run(&mut self, pc: u32) -> Result<RunResult, VuError> {
-        self.r = Timing {
-            q_next: self.state.q,
-            p_next: self.state.p,
-            mac0: self.state.mac,
-            clip0: self.state.clip,
+        if self.model.round_nearest {
+            self.run_as::<true>(pc)
+        } else {
+            self.run_as::<false>(pc)
+        }
+    }
+
+    fn run_as<const NEAR: bool>(&mut self, pc: u32) -> Result<RunResult, VuError> {
+        let Vu1 {
+            state,
+            mem,
+            micro,
+            model,
+            coverage,
+            r,
+            dec,
+        } = self;
+        let mem: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().expect("data memory is 4096 words");
+        let micro: &[u32; MICROP * 2] = micro.as_slice().try_into().expect("micro memory is 4096 words");
+        let dec: &mut [Op; MICROP] = dec.as_mut_slice().try_into().expect("the decode cache");
+        let model = *model;
+        *r = Timing {
+            q_next: state.q,
+            p_next: state.p,
+            mac0: state.mac,
+            clip0: state.clip,
             ..Default::default()
         };
         let mut kicks = Vec::new();
@@ -1091,8 +1289,9 @@ impl Vu1 {
         let mut steps = 0u32;
         let mut runaway = false;
         loop {
-            let low = self.micro[pc as usize * 2];
-            let up = self.micro[pc as usize * 2 + 1];
+            let p = pc as usize & (MICROP - 1);
+            let low = micro[p * 2];
+            let up = micro[p * 2 + 1];
             let mut nxt = pc + 1;
             let in_delay = in_delay_next;
             steps += 1;
@@ -1101,18 +1300,22 @@ impl Vu1 {
                 break;
             }
             in_delay_next = false;
-            if let Some(c) = &mut self.coverage {
-                c[pc as usize] += 1;
+            if let Some(c) = coverage {
+                c[p] += 1;
             }
             if branch_to >= 0 {
                 nxt = branch_to;
                 branch_to = -1;
             }
-            let nb = self.step(pc, low, up, &mut kicks)?;
-            if in_delay {
-                self.r.nhist = 0; // a microVU block starts after every delay slot
+            let o = &mut dec[p];
+            if !o.valid || o.low != low || o.up != up {
+                *o = Op::build(low, up);
             }
-            if self.r.was_branch {
+            let nb = step::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)?;
+            if in_delay {
+                r.hbase = r.hhead; // a microVU block starts after every delay slot
+            }
+            if r.was_branch {
                 in_delay_next = true;
             }
             if nb >= 0 {
@@ -1126,12 +1329,12 @@ impl Vu1 {
             }
             pc = nxt & (MICROP as i32 - 1);
         }
-        self.state.tpc = pc as u32;
+        state.tpc = pc as u32;
         Ok(RunResult {
             end_pc: pc as u32,
             kicks,
-            cycle: self.r.cycle as u32,
-            t: self.r.t as u32,
+            cycle: r.cycle as u32,
+            t: r.t as u32,
             steps: steps.min(MAX_STEPS),
             runaway,
         })
