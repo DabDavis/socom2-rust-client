@@ -436,7 +436,10 @@ impl GpuGs {
             dimension: wgpu::TextureDimension::D2,
             format,
             // TEXTURE_BINDING: a presenter samples the displayed colour buffer in place (`drawn_color`)
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());

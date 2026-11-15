@@ -438,3 +438,106 @@ fn every_world_texture_manager() {
     assert!(nmap > 0);
     assert!(st.caught > 0, "negative control never caught");
 }
+
+/// Op 17's texture commands: RenderWorld's loads (the common buffer, the alpha buffer with the
+/// frame's list -- the translucent visuals' textures pkt's walk added, the world's decal textures
+/// and the particles' -- and the HUD's first), each chain quadword for quadword, frame after frame
+/// on one manager (the second camera's loads relocate under the first's chains; the alpha buffer's
+/// list drops its chain every frame). The decal and particle lists are runtime state the oracle's
+/// engine start-up made: taken from op 17's answer.
+#[test]
+fn every_frame_texture_commands() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let mut e = gamez::world::Engine::new();
+    let (mut nframe, mut nchain, mut nalpha) = (0, 0, 0);
+    for zdb in maps(&f) {
+        let game = zdb.to_ascii_lowercase();
+        let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
+        f.mount(Some(&game)).unwrap();
+        o.package(&game);
+        o.world(&db).unwrap();
+        let w = e.load_world(&mut f, &db).unwrap().unwrap();
+        let assets = &e.assets;
+        let mut m = TexManager::new(assets, None).unwrap();
+        let pts: Vec<[f32; 3]> = w
+            .tree
+            .children
+            .iter()
+            .filter(|n| n.ty() != 10)
+            .map(|n| [n.matrix()[12], n.matrix()[13], n.matrix()[14]])
+            .collect();
+        let k = pts.len().max(1) as f32;
+        let c = pts
+            .iter()
+            .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
+        let look = |eye: [f32; 3], at: [f32; 3]| {
+            let z = [eye[0] - at[0], eye[1] - at[1], eye[2] - at[2]];
+            let n = (z[0] * z[0] + z[1] * z[1] + z[2] * z[2]).sqrt();
+            let z = [z[0] / n, z[1] / n, z[2] / n];
+            let x = [z[2], 0.0, -z[0]];
+            let n = (x[0] * x[0] + x[2] * x[2]).sqrt();
+            let x = [x[0] / n, 0.0, x[2] / n];
+            let y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+            [
+                x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, eye[0], eye[1], eye[2], 1.0,
+            ]
+        };
+        let cams = [
+            (look([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c), 0u32),
+            (
+                look([c[0] + 40.0, c[1] + 15.0, c[2] + 25.0], [c[0] + 400.0, c[1], c[2] - 300.0]),
+                u32::MAX,
+            ),
+            (look([c[0] + 200.0, c[1] + 400.0, c[2] + 10.0], c), u32::MAX),
+        ];
+        for (ci, (cam, regions)) in cams.iter().enumerate() {
+            let t = o.render_world(cam, 0.0, 0, *regions, 1).unwrap();
+            let mut fr = pkt::frame::Frame::new(&w, assets, cam, 0.0, *regions).unwrap();
+            let wf = fr.render_world();
+            assert!(wf.refused.is_none(), "{db}: the walk refused");
+            let ids = |v: &[(i32, i32)]| -> Vec<TexId> { v.iter().map(|&(l, i)| m.texture(l as usize, i as usize).unwrap()).collect() };
+            let decals = ids(&t.decals);
+            let parts = ids(&t.particle_textures);
+            let tid = |id: u32| m.texture((id >> 16) as usize, (id & 0xFFFF) as usize).unwrap();
+            let mut alpha: Vec<TexId> = vec![];
+            for a in &wf.alpha_textures {
+                let own: Vec<TexId> = a.textures.iter().map(|&i| tid(i)).collect();
+                alpha.extend(if a.searched { m.with_mip_levels(&own) } else { own });
+                alpha.extend(a.material.map(tid));
+            }
+            let mut ch = t.chains.iter();
+            for (cmd, _) in &wf.cmds {
+                if let pkt::frame::TexCmd::Load(p, s) = *cmd {
+                    let b = m.phase_buf(p, s);
+                    if (p, s) == (11, 1) {
+                        let (tl, pl) = m.dyn_list(&alpha);
+                        m.set_dyn_list(b, &tl, &pl);
+                        if let Some(lm) = m.light_map {
+                            m.add_dyn_tex(b, lm);
+                        }
+                        m.add_tex_list(b, &decals, true);
+                        m.add_tex_list(b, &parts, true);
+                        nalpha += 1;
+                    }
+                    let theirs = ch.next().unwrap();
+                    let mine = m.load(b).cloned();
+                    let wh = format!("{db} camera {ci}: load of buffer {b} (phase {p} {s})");
+                    match (mine, theirs) {
+                        (Some(a), Some(th)) => {
+                            compare_chain(&m, &a, th, assets, &wh);
+                            nchain += 1;
+                        }
+                        (None, None) => {}
+                        (a, th) => panic!("{wh}: a chain {} vs the oracle's {}", a.is_some(), th.is_some()),
+                    }
+                }
+            }
+            nframe += 1;
+        }
+        o.package("");
+        f.mount(None);
+    }
+    o.world("");
+    eprintln!("op 17's texture commands: {nframe} frames, {nchain} chains equal (the alpha buffer's frame list {nalpha} times)");
+    assert!(nframe > 0);
+}

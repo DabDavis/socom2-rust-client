@@ -498,6 +498,8 @@ impl Oracle {
         let light_scale = r.f();
         let add_color = r.fs(3);
         let statics = r.take(4 * 4 + 16 * 4 + 2 + 4 + 4 + 4).to_vec();
+        let decals = (0..r.u()).map(|_| (r.i(), r.i())).collect();
+        let particle_textures = (0..r.u()).map(|_| (r.i(), r.i())).collect();
         let mut trace = vec![];
         for _ in 0..r.u() {
             let kind = r.take(1)[0];
@@ -526,6 +528,8 @@ impl Oracle {
             light_scale,
             add_color,
             statics,
+            decals,
+            particle_textures,
             trace,
             kicks,
         })
@@ -671,6 +675,10 @@ pub struct OracleWorldFrame {
     /// After the frame: m_lensScale (4 f32), m_lightTint (16), the tint switch and fade (u8 each),
     /// the ambient (f32), m_customGlobalLightIdx, 0x4B4EB8 (i32), as sent.
     pub statics: Vec<u8>,
+    /// The world's decal textures and the particles' (`Particle::m_dyntexlist`), as (library,
+    /// index): the runtime lists RenderWorld adds to the alpha buffer.
+    pub decals: Vec<(i32, i32)>,
+    pub particle_textures: Vec<(i32, i32)>,
     /// The walk: (kind, the kick it starts at, the node's name): 1 RenderAtom, 2 RenderNode, 3
     /// RenderCell, 4 RenderMesh, 5 CClutter::Render, 6 CVisual::Render, 7 VuUpdate, 8
     /// CAlpha::Render, 9 RenderDelayedNodes.

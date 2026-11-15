@@ -29,7 +29,7 @@ use gamez::vis::Mdl;
 use gamez::world::{Assets, World};
 
 mod walk;
-pub use walk::{TexCmd, WorldFrame};
+pub use walk::{AlphaTex, TexCmd, WorldFrame};
 
 /// OVL1's `zon_writeon_dmaref` and `zon_writeoff_dmaref` point at these two-quadword packets
 /// (r0001 image addresses; the client reads their quadwords out of the image).

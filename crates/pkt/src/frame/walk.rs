@@ -40,12 +40,23 @@ pub struct WorldFrame {
     /// The texture commands and the kick each one's packet is.
     pub cmds: Vec<(TexCmd, usize)>,
     /// The alpha pass's per-frame texture list (`m_alpha.m_dyntexlist`, which RenderWorld hands
-    /// the alpha buffer): each translucent visual's own list and its material's texture, in the
-    /// order added (texture ids).
-    pub alpha_textures: Vec<u32>,
+    /// the alpha buffer), visual by visual in the order RenderVisual added them: see [`AlphaTex`].
+    pub alpha_textures: Vec<AlphaTex>,
     pub cells_drawn: u32,
     pub clutter_drawn: u32,
     pub refused: Option<String>,
+}
+
+/// A translucent visual's part of the alpha pass's list: its `m_dynTexList`'s handles -- its views'
+/// textures, then its detail layers' (texture ids `lib << 16 | index`) -- whether
+/// `GenerateLightList`'s search reached it (a transparent visual of the world's tree: the search
+/// appended its textures' mip levels, `AddMipLevels(.., 19)`, which the texture manager knows), and
+/// its material's texture (`Add(tex, true)` after the list).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AlphaTex {
+    pub textures: Vec<u32>,
+    pub searched: bool,
+    pub material: Option<u32>,
 }
 
 /// One walk entry: a cell (its index) or a world child.
@@ -663,19 +674,40 @@ impl<'a> Frame<'a> {
         self.last_insert = it;
     }
 
-    /// The alpha pass's per-frame texture list, in the order RenderVisual added it.
-    fn alpha_list(&self) -> Vec<u32> {
+    /// The alpha pass's per-frame texture list, visual by visual in the order RenderVisual added it.
+    fn alpha_list(&self) -> Vec<AlphaTex> {
+        // GenerateLightList's search: every visual of the world's tree (cells left out), after the
+        // landmarks were taken out; a transparent one had its mip levels appended
+        let mut searched = HashSet::new();
+        for c in &self.world.tree.children {
+            if c.ty() == 10 {
+                continue;
+            }
+            c.walk(&mut |n: &Node| {
+                for v in &n.visuals {
+                    let f = v.borrow().flags;
+                    if f & 1 != 0 && f & 0x100 == 0 {
+                        searched.insert(std::rc::Rc::as_ptr(v) as usize);
+                    }
+                }
+            });
+        }
         let mut out = vec![];
         for k in &self.alpha {
             let v = k.vis.borrow();
-            out.extend(v.textures.iter().copied());
             let h = head_of(&v);
-            if h.material != 0
-                && let Some(band) = self.world.materials.get(h.material as usize - 1)
-                && let Some(t) = band.tex
-            {
-                out.push(t);
-            }
+            let mut textures = v.textures.clone();
+            textures.extend(v.detail_tex.iter().flatten().copied());
+            let material = if h.material != 0 {
+                self.world.materials.get(h.material as usize - 1).and_then(|b| b.tex)
+            } else {
+                None
+            };
+            out.push(AlphaTex {
+                textures,
+                searched: searched.contains(&(std::rc::Rc::as_ptr(&k.vis) as usize)),
+                material,
+            });
         }
         out
     }

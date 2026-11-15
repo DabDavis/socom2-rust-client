@@ -168,6 +168,9 @@ pub struct TexManager {
     pub pal: Vec<Pal>,
     lib_tex: Vec<usize>,
     lib_pal: Vec<usize>,
+    /// `CVisual::m_lightMapTexture`: LoadWorld's last autoloaded texture named "*light_map*"
+    /// (RenderWorld adds it to the alpha buffer each frame).
+    pub light_map: Option<TexId>,
 }
 
 /// One texture command (what op 16 and the render pipe issue).
@@ -220,6 +223,7 @@ impl TexManager {
             pal: vec![],
             lib_tex: vec![],
             lib_pal: vec![],
+            light_map: None,
         };
         for (l, lib) in assets.libs.iter().enumerate() {
             m.lib_tex.push(m.tex.len());
@@ -361,6 +365,7 @@ impl TexManager {
                 }
             }
         }
+        m.light_map = light;
         if let Some(light) = light {
             let spec = spec.ok_or(Refused("a light map with no specular map: LoadWorld adds the null handle"))?;
             for t in [light, spec] {
@@ -476,6 +481,96 @@ impl TexManager {
             return;
         }
         self.buffers[b].pals.push(p);
+    }
+
+    /// A frame's `CDynTexList` built as the render pipe builds the alpha pass's (`CPipe::RenderVisual`'s
+    /// `Add(&vis->m_dynTexList)` and `Add(material texture, true)`): each texture once, its palette
+    /// (the one a Hookup linked) after it, each palette once.
+    pub fn dyn_list(&self, texs: &[TexId]) -> (Vec<TexId>, Vec<PalId>) {
+        let (mut t, mut p) = (vec![], vec![]);
+        for &x in texs {
+            if t.contains(&x) {
+                continue;
+            }
+            t.push(x);
+            if let Some(q) = self.tex[x].palette
+                && !p.contains(&q)
+            {
+                p.push(q);
+            }
+        }
+        (t, p)
+    }
+
+    /// `CAssetList::FindMipLevel(19, t)`: the first texture of any library whose mip parents list `t`.
+    fn find_mip_level(&self, t: TexId) -> Option<TexId> {
+        (0..self.tex.len()).find(|&x| self.tex[x].lib.is_some() && self.tex[x].reverse.contains(&t))
+    }
+
+    /// A visual's `m_dynTexList` after `CAssetMgr::AddMipLevels(list, 19)` (GenerateLightList's, for
+    /// a transparent visual of the world's tree): for each handle, as the list grows, the chain of its
+    /// mip levels added (each once).
+    pub fn with_mip_levels(&self, texs: &[TexId]) -> Vec<TexId> {
+        let mut l: Vec<TexId> = vec![];
+        for &t in texs {
+            if !l.contains(&t) {
+                l.push(t);
+            }
+        }
+        let mut i = 0;
+        while i < l.len() {
+            let mut h = l[i];
+            loop {
+                if self.tex[h].mip1.is_none() {
+                    break;
+                }
+                match self.find_mip_level(h) {
+                    Some(x) => {
+                        if !l.contains(&x) {
+                            l.push(x);
+                        }
+                        h = x;
+                    }
+                    None => break,
+                }
+            }
+            i += 1;
+        }
+        l
+    }
+
+    /// `CGSTexBuffer::SetDynTexList(list)`: the buffer's list emptied, the other's handles then its
+    /// palettes added (each once, a handle's palette after it), the chain dropped.
+    pub fn set_dyn_list(&mut self, b: usize, texs: &[TexId], pals: &[PalId]) {
+        self.buffers[b].texs.clear();
+        self.buffers[b].pals.clear();
+        for &t in texs {
+            self.dyn_add_tex(b, t, true);
+        }
+        for &q in pals {
+            self.dyn_add_pal(b, q, true);
+        }
+        self.buffers[b].chain = None;
+    }
+
+    /// RenderWorld's `AddDynTex(buffer, tex)`: the handle (and its palette) listed once, the chain
+    /// dropped.
+    pub fn add_dyn_tex(&mut self, b: usize, t: TexId) {
+        self.dyn_add_tex(b, t, true);
+        self.buffers[b].chain = None;
+    }
+
+    /// `CGSTexBuffer::Add(CTexList *, b)` (the world's decal textures, the particles' list): each
+    /// handle and its palette added, the chain dropped after each.
+    pub fn add_tex_list(&mut self, b: usize, texs: &[TexId], dedup: bool) {
+        for &t in texs {
+            self.dyn_add_tex(b, t, dedup);
+            self.buffers[b].chain = None;
+            if let Some(q) = self.tex[t].palette {
+                self.dyn_add_pal(b, q, dedup);
+                self.buffers[b].chain = None;
+            }
+        }
     }
 
     /// `CGSTexBuffer::Add(CAssetLib *, true)`: the library's handles, then (a copy of) its palettes,
