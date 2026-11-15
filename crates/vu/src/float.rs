@@ -170,6 +170,158 @@ pub fn itof(a: u32, shift: u32) -> u32 {
     sign | (e << 23) | (mant as u32 & 0x7F_FFFF)
 }
 
+/// Four lanes at once: `add`, `sub`, `mul`, and the FMAC's two roundings (`acc + a * b`,
+/// `acc - a * b`), each lane exactly the scalar function's (held to the first scalar form lane by
+/// lane in `tests/float_equiv.rs`). Every lane is computed; the caller keeps the dest's.
+#[inline]
+pub fn add4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    x4::add(a, b)
+}
+#[inline]
+pub fn sub4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    x4::add(a, b.map(|v| v ^ SIGN))
+}
+#[inline]
+pub fn mul4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    x4::mul(a, b)
+}
+#[inline]
+pub fn madd4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    x4::add(acc, x4::mul(a, b))
+}
+#[inline]
+pub fn msub4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    x4::add(acc, x4::mul(a, b).map(|v| v ^ SIGN))
+}
+
+/// The four-lane forms in SSE2 (x86-64's baseline): `operand` and `rtz` on two f64 lanes per
+/// register, the same arithmetic as the scalar forms with every branch a lane mask. The f64
+/// arithmetic is the host's default (round to nearest, no FTZ/DAZ), as in the scalar forms.
+#[cfg(target_arch = "x86_64")]
+mod x4 {
+    use super::{FMAX, SIGN};
+    use std::arch::x86_64::*;
+
+    // SSE2 is x86-64's baseline, always present: the `unsafe` blocks below only call its
+    // intrinsics (no pointer is dereferenced). [u32; 4] and __m128i are both 16 plain bytes: the
+    // transmutes only reinterpret.
+    #[inline(always)]
+    fn ld(v: [u32; 4]) -> __m128i {
+        unsafe { std::mem::transmute::<[u32; 4], __m128i>(v) }
+    }
+    #[inline(always)]
+    fn st(v: __m128i) -> [u32; 4] {
+        unsafe { std::mem::transmute::<__m128i, [u32; 4]>(v) }
+    }
+    /// m ? a : b, lane by lane (m all ones or zero).
+    #[inline(always)]
+    fn sel(m: __m128i, a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)) }
+    }
+
+    /// `operand` on four lanes: lanes 0-1 and 2-3 as f64 pairs.
+    #[inline(always)]
+    fn operand(u: [u32; 4]) -> (__m128d, __m128d) {
+        unsafe {
+            let u = ld(u);
+            let expm = _mm_set1_epi32(0x7F80_0000);
+            let e = _mm_and_si128(u, expm);
+            let sign = _mm_and_si128(u, _mm_set1_epi32(SIGN as i32));
+            let v = sel(_mm_cmpeq_epi32(e, expm), _mm_or_si128(sign, _mm_set1_epi32(FMAX as i32)), u);
+            let v = sel(_mm_cmpeq_epi32(e, _mm_setzero_si128()), sign, v);
+            let f = _mm_castsi128_ps(v);
+            (_mm_cvtps_pd(f), _mm_cvtps_pd(_mm_movehl_ps(f, f)))
+        }
+    }
+
+    /// The low (`LO`) or high 32 bits of each 64-bit lane of two registers, as four lanes.
+    #[inline(always)]
+    fn pack_lo(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(_mm_castsi128_ps(a), _mm_castsi128_ps(b))) }
+    }
+    #[inline(always)]
+    fn pack_hi(a: __m128i, b: __m128i) -> __m128i {
+        unsafe { _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(_mm_castsi128_ps(a), _mm_castsi128_ps(b))) }
+    }
+
+    /// `rtz` on four results (two f64 pairs), `below` as 64-bit lane masks.
+    #[inline(always)]
+    fn rtz(lo: __m128d, hi: __m128d, below_lo: __m128d, below_hi: __m128d) -> [u32; 4] {
+        unsafe {
+            let absm = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF));
+            let (alo, ahi) = (_mm_and_pd(lo, absm), _mm_and_pd(hi, absm));
+            let min_normal = _mm_set1_pd(f64::from_bits(super::MIN_NORMAL_BITS));
+            let fmax = _mm_set1_pd(f64::from_bits(super::FMAX_BITS));
+            let tiny = pack_lo(
+                _mm_castpd_si128(_mm_cmplt_pd(alo, min_normal)),
+                _mm_castpd_si128(_mm_cmplt_pd(ahi, min_normal)),
+            );
+            let big = pack_lo(_mm_castpd_si128(_mm_cmpgt_pd(alo, fmax)), _mm_castpd_si128(_mm_cmpgt_pd(ahi, fmax)));
+            let below = pack_lo(_mm_castpd_si128(below_lo), _mm_castpd_si128(below_hi));
+            let (blo, bhi) = (_mm_castpd_si128(alo), _mm_castpd_si128(ahi));
+            // the low 29 mantissa bits are in the low word
+            let low = pack_lo(blo, bhi);
+            let exact = _mm_cmpeq_epi32(_mm_and_si128(low, _mm_set1_epi32((1 << 29) - 1)), _mm_setzero_si128());
+            let r = pack_lo(_mm_srli_epi64::<29>(blo), _mm_srli_epi64::<29>(bhi));
+            let r = _mm_sub_epi32(r, _mm_set1_epi32(896 << 23));
+            let sign = _mm_and_si128(pack_hi(_mm_castpd_si128(lo), _mm_castpd_si128(hi)), _mm_set1_epi32(SIGN as i32));
+            let dec = _mm_and_si128(exact, below);
+            let flush = _mm_and_si128(dec, _mm_cmpeq_epi32(r, _mm_set1_epi32(0x0080_0000)));
+            let r = _mm_add_epi32(r, dec); // dec is all ones: one below
+            let v = sel(big, _mm_set1_epi32(FMAX as i32), r);
+            let v = _mm_andnot_si128(_mm_or_si128(tiny, flush), v);
+            st(_mm_or_si128(v, sign))
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        unsafe {
+            let (xl, xh) = operand(a);
+            let (yl, yh) = operand(b);
+            let z = _mm_setzero_pd();
+            rtz(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), z, z)
+        }
+    }
+
+    /// TwoSum's error's side: e nonzero and of the other sign than s.
+    #[inline(always)]
+    fn below_sum(x: __m128d, y: __m128d, s: __m128d) -> __m128d {
+        unsafe {
+            let bb = _mm_sub_pd(s, x);
+            let e = _mm_add_pd(_mm_sub_pd(x, _mm_sub_pd(s, bb)), _mm_sub_pd(y, bb));
+            let z = _mm_setzero_pd();
+            _mm_or_pd(
+                _mm_and_pd(_mm_cmplt_pd(e, z), _mm_cmpgt_pd(s, z)),
+                _mm_and_pd(_mm_cmpgt_pd(e, z), _mm_cmplt_pd(s, z)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        unsafe {
+            let (xl, xh) = operand(a);
+            let (yl, yh) = operand(b);
+            let (sl, sh) = (_mm_add_pd(xl, yl), _mm_add_pd(xh, yh));
+            rtz(sl, sh, below_sum(xl, yl, sl), below_sum(xh, yh, sh))
+        }
+    }
+}
+
+/// The four-lane forms elsewhere: the scalar ones, lane by lane.
+#[cfg(not(target_arch = "x86_64"))]
+mod x4 {
+    #[inline(always)]
+    pub fn mul(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        std::array::from_fn(|c| super::mul(a[c], b[c]))
+    }
+    #[inline(always)]
+    pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        std::array::from_fn(|c| super::add(a[c], b[c]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

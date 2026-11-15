@@ -953,6 +953,12 @@ fn step<const NEAR: bool>(
                         };
                     }
                     match o.uop {
+                        // four lanes at once (the dest's are kept: the others are never read)
+                        U_ADD if !NEAR => uout = fl::add4(a, b),
+                        U_SUB if !NEAR => uout = fl::sub4(a, b),
+                        U_MUL if !NEAR => uout = fl::mul4(a, b),
+                        U_MADD if !NEAR => uout = fl::madd4(acc, a, b),
+                        U_MSUB if !NEAR => uout = fl::msub4(acc, a, b),
                         U_ADD => lanes!(|x, y, c| fadd::<NEAR>(x, y)),
                         U_SUB => lanes!(|x, y, c| fsub::<NEAR>(x, y)),
                         U_MUL => lanes!(|x, y, c| fmul::<NEAR>(x, y)),

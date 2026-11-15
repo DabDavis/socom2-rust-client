@@ -112,6 +112,36 @@ fn faster_floats_are_the_first_ones() {
             check("cmp", a, 0, float::cmp_value(a).to_bits(), reference::cmp_value(a).to_bits());
         }
     }
+    // the four-lane forms, lane by lane, on the same generators (an accumulator from each)
+    for g in 0..7 {
+        for _ in 0..n / 4 {
+            let (mut a, mut b, mut acc) = ([0u32; 4], [0u32; 4], [0u32; 4]);
+            for c in 0..4 {
+                (a[c], b[c]) = pair(&mut rng, g);
+                acc[c] = pair(&mut rng, g).0;
+            }
+            let forms: [(&str, [u32; 4], [u32; 4]); 5] = [
+                ("add4", float::add4(a, b), std::array::from_fn(|c| reference::add(a[c], b[c]))),
+                ("sub4", float::sub4(a, b), std::array::from_fn(|c| reference::sub(a[c], b[c]))),
+                ("mul4", float::mul4(a, b), std::array::from_fn(|c| reference::mul(a[c], b[c]))),
+                (
+                    "madd4",
+                    float::madd4(acc, a, b),
+                    std::array::from_fn(|c| reference::add(acc[c], reference::mul(a[c], b[c]))),
+                ),
+                (
+                    "msub4",
+                    float::msub4(acc, a, b),
+                    std::array::from_fn(|c| reference::sub(acc[c], reference::mul(a[c], b[c]))),
+                ),
+            ];
+            for (what, new, old) in forms {
+                for c in 0..4 {
+                    check(what, a[c], b[c], new[c], old[c]);
+                }
+            }
+        }
+    }
     println!("{count} operations compared");
     for b in &bad {
         println!("{b}");
