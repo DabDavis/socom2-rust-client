@@ -41,14 +41,14 @@ impl TextureSource for NoTextures {
 
 /// Host pointers made concrete. The packets carry the port's (and the console's) addresses of
 /// things this side holds as values: an archive's data, a texture's select block, the texture
-/// object, a blend list's copy, the saved selects' static. They reach VIF1 only as DMA `ref`
-/// addresses (consumed by the walk) and as data words: `TexThis` is the select tag's last word
-/// (`m_gifSelect->u32[3] = this`), and the relocated words inside an archive's data (the DMA
-/// tags of its nested chains). VU1 copies such a word through to the GIF only inside the high
-/// half of an A+D quadword, which the GS ignores (bits 72-127 of A+D are not read) -- the
-/// end-to-end test runs the frame with two different sets of bases and finds which XGKICK words
-/// move ([`Reloc::with_base`]); so any consistent addresses do. One base per archive, per texture
-/// block and for the saved static; one value per texture and per blend copy.
+/// object, a blend list's copy, the saved selects' static. Most reach VIF1 only as DMA `ref`
+/// addresses, consumed by the walk; the rest are data words VU1 copies into its GIF packets, and
+/// there -- measured disc-wide by tests/endtoend.rs, which runs every frame from two different
+/// bases and finds which XGKICK words move: 69,756 words in 1.32 M packets -- every one lands in
+/// a GIF tag's word 3 (REGS 8-15) of a tag with NREG <= 8, which the GIF never reads (`texture
+/// this` in the select's tag: `m_gifSelect->u32[3] = this`). So any consistent addresses do. One
+/// base per archive, per texture block and for the saved static; one value per texture and per
+/// blend copy.
 #[derive(Clone, Debug, Default)]
 pub struct Reloc {
     pub base: HashMap<(u8, u32), u32>,
@@ -297,21 +297,7 @@ impl Pipeline {
         let t2 = std::time::Instant::now();
         let before = self.reloc.unknown;
         for g in gr {
-            st.groups += 1;
-            let Ok(stream) = pkt::vif::stream(world, assets, g) else {
-                // a tag or address the walk does not take: the port's walk refuses it too (op 15's
-                // status -1/-2) and feeds nothing
-                if self.keep_kicks {
-                    self.group_marks.push((self.kicks.len(), false));
-                }
-                continue;
-            };
-            if self.keep_kicks {
-                self.group_marks.push((self.kicks.len(), stream.contains(&Word::Unknown)));
-            }
-            let words: Vec<u32> = stream.iter().map(|w| self.reloc.concrete(*w)).collect();
-            st.vif_words += words.len() as u64;
-            t_gs += self.feed(&words, &mut st);
+            t_gs += self.feed_group(world, assets, g, &mut st);
         }
         st.unknown_words = self.reloc.unknown - before;
         let w = self.zvid.swap(true, true);
@@ -319,6 +305,26 @@ impl Pipeline {
         st.t_vu = t2.elapsed().as_secs_f64() - t_gs;
         st.t_gs += t_gs;
         st
+    }
+
+    /// One kick group (`groups`' order) walked into its VIF1 stream, its pointers made
+    /// concrete, fed to VIF1/VU1 and the GS. The seconds the GS took.
+    pub fn feed_group(&mut self, world: &World, assets: &Assets, g: &[Vec<Q>], st: &mut FrameStats) -> f64 {
+        st.groups += 1;
+        let Ok(stream) = pkt::vif::stream(world, assets, g) else {
+            // a tag or address the walk does not take: the port's walk refuses it too (op 15's
+            // status -1/-2) and feeds nothing
+            if self.keep_kicks {
+                self.group_marks.push((self.kicks.len(), false));
+            }
+            return 0.0;
+        };
+        if self.keep_kicks {
+            self.group_marks.push((self.kicks.len(), stream.contains(&Word::Unknown)));
+        }
+        let words: Vec<u32> = stream.iter().map(|w| self.reloc.concrete(*w)).collect();
+        st.vif_words += words.len() as u64;
+        self.feed(&words, st)
     }
 
     /// The displayed frame's rectangle (DISPFB2/DISPLAY2 as the swap left them).

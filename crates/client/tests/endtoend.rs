@@ -95,15 +95,19 @@ fn roles(p: &[[u32; 4]]) -> Vec<String> {
     let mut q = 0;
     while q < p.len() {
         let t = p[q];
-        for k in 0..4 {
-            out[q * 4 + k] = format!("tag w{k}");
-        }
         let nloop = t[0] & 0x7FFF;
         let flg = (t[1] >> 26) & 3;
         let nreg = match (t[1] >> 28) & 0xF {
             0 => 16,
             n => n,
         };
+        for k in 0..4 {
+            out[q * 4 + k] = if k == 3 && nreg <= 8 {
+                "GIF tag word 3 (REGS 8-15, unread: NREG <= 8)".into()
+            } else {
+                format!("GIF tag word {k} (NREG {nreg})")
+            };
+        }
         let regs = t[2] as u64 | (t[3] as u64) << 32;
         q += 1;
         let n = match flg {
@@ -180,6 +184,7 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
             p.walk_flags = 2; // op 15's request in pkt's test: no cull, the landmarks
             p.keep_kicks = true;
         }
+        let mut first = None;
         for (ci, (cam, regions)) in cameras(&w).iter().enumerate() {
             let t0 = std::time::Instant::now();
             let t = o.render(cam, 0.0, 6, 0, -1, *regions).expect("op 15 refused");
@@ -230,27 +235,37 @@ fn frames_through_this_sides_vu1_agree_with_the_ports() {
                 }
                 n.groups += 1;
             }
+            if ci == 0 {
+                first = Some(t);
+            }
         }
+        eprintln!("  {db}: compared at {:.1} s", t_start.elapsed().as_secs_f64());
         // the negative control: VU1's data memory not filled (the start-up without zRndrInit's
-        // fill) must make some frame's packets differ from the port's
-        {
-            let mut o2 = oracle::Oracle::open_env(&[("PLAT_VU1", "1")]).unwrap();
-            o2.package(game);
-            o2.world(&db).unwrap();
+        // fill) must make the first frame's packets differ from the port's -- group by group,
+        // to the first that differs (VU1 on unmarked memory may run away)
+        if let Some(t) = &first {
             let (cam, regions) = cameras(&w)[0];
-            let t = o2.render(&cam, 0.0, 6, 0, -1, regions).unwrap();
             let mut pc = Pipeline::new(&ovl).unwrap();
             pc.vu.mem.fill(0);
-            pc.walk_flags = 2;
             pc.keep_kicks = true;
-            pc.frame(&w, &e.assets, &cam, 0.0, regions);
-            let theirs: Vec<&(u32, Vec<u8>)> = their_groups(&t).iter().flat_map(|k| k.gif.iter()).collect();
-            let differs = pc.kicks.len() != theirs.len()
-                || pc.kicks.iter().zip(&theirs).any(|((q, a), (q2, d))| {
-                    q != q2 || a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() != *d
-                });
-            control_failed += differs as u32;
+            let mut fr = pkt::frame::Frame::new(&w, &e.assets, &cam, 0.0, regions).unwrap();
+            let (block, _, _) = fr.render(2, 0, -1);
+            let (mine, _) = client::pipeline::groups(&fr, &block);
+            let mut st = Default::default();
+            for (g, o) in mine.iter().zip(their_groups(t)) {
+                pc.kicks.clear();
+                pc.feed_group(&w, &e.assets, g, &mut st);
+                let differs = pc.kicks.len() != o.gif.len()
+                    || pc.kicks.iter().zip(&o.gif).any(|((q, a), (q2, d))| {
+                        q != q2 || a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() != *d
+                    });
+                if differs {
+                    control_failed += 1;
+                    break;
+                }
+            }
         }
+        eprintln!("  {db}: control at {:.1} s", t_start.elapsed().as_secs_f64());
         eprintln!("{db}: done ({} frames so far, {} packets)", n.frames, n.packets);
         o.package("");
     }
