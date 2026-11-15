@@ -49,3 +49,11 @@ that cannot fail will lie).
     child's params over it; `m_list` gets the nested ones before the outer.
   - `CFileIO::Open` upper-cases and re-joins the path with `\\` (`MakeFileName`) before the
     package lookup, and falls back to the disc when the package has no such file.
+  - `vu`: the port's VU interpreter runs under an MXCSR of round toward zero + FTZ + DAZ; Rust has
+    no rounding-mode control, so `float.rs` rounds by hand in f64 (products exact, sums by TwoSum,
+    quotients/roots settled exactly when they land on a single). `tests/float_hw.rs` holds it to
+    the host's SSE unit with the MXCSR set. A run's end pc is the E bit's DELAY SLOT (the loop
+    breaks before advancing): MSCNT resumes there. The EE writes VU1 data memory itself
+    (zRndrInit's 0xCD fill), so a VIF-only model of VU memory is wrong without the recording's
+    EEMEM records. An UNPACK V3's w reads one element past the code's data (the buffer's stale
+    word): a VIF replay must start from the whole buffer.

@@ -1,0 +1,9 @@
+[package]
+name = "vu"
+description = "VU1 micro mode and VIF1, interpreted: the game's own microcode run as the native port runs it, bit for bit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

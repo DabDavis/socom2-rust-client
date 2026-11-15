@@ -19,7 +19,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
    (`vis_vu.cpp`, `CVisual::VuUpdate`: the object header, the VU program, the buffers the hookup
    set), VU1 runs **the game's microcode** on them and XGKICKs GIF packets, the GS draws. Here:
    - `vu`: a VIF1 + VU1 micro-mode interpreter (the port's `vu_core.inc` model: EQOA's vusim,
-     bit-exact with PCSX2), held bit for bit to VU1 launches recorded from the port's own runs;
+     bit-exact with PCSX2): **agrees** bit for bit with the port's on all 140,000 recorded
+     launches (front end and M51) and on the VIF-level replay of the whole stream;
    - `gs` + `render`: the GIF stream into the GS's state, local memory, CLUTs and primitives,
      drawn with wgpu, held to the port's software GS on recorded fields (memory exactly, frames
      by image);
@@ -36,6 +37,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `iso` | ISO 9660 reader (eqoa-rust-client-vanilla's) | the disc |
 | `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch/FetchLIP, `package` CPackage, `files` CFileIO::Open's lookup, `tex` CTexture::Read and CTexPalette::Read, `node` CModel::Create's scene graph, `vis` hookupVisuals / hookupMesh / SetBuffer, `world` LoadWorld | oracle ops 1-14 |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
+| `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats in software, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT | the port's recorded launches (`PLAT_VU1_RECORD`) |
 
 ## Status
 
@@ -54,12 +56,21 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 13 visuals | hookupVisuals / hookupMesh out of each library's `_MDL.ZED` (and `WORL_MDL.ZED`): node numbering, the key fallback, dropped visuals, every view's head as SetBuffer edits it | **agrees**: 230 GEOs, 5,556 models (560 meshes), 20,578 visuals' buffers, head for head |
 | 14 world | LoadWorld after the engine's start-up: the libraries (root, autoload, render phase, textures, palettes), every model's tree with its instances (CNode::_Copy / CreateInstance) and their views, each model's `m_list` (name, view, parent), the world's tree (cells, lights, world_tree, the world model's children), the landmarks | **agrees**: 34 maps, 456 libraries, 5,530 models (7,194 instances listed, 64,799 views' heads), 35,216 world nodes (6,421 instances), 115 landmarks |
 
+| -- vu | VU1 launches from their recorded state, and the VIF1 stream fed whole | **agrees**: 140,000 launches (front end, mission load, M51 in play), 129.6 M instruction pairs, 570,110 XGKICK packets (5.3 M quadwords) -- end pc, both clocks, every register, data memory, every packet; the VIF replay of 41.6 M stream words reaches every launch's before-state exactly |
+
 ## Testing
 
 ```bash
 cargo test                       # unit tests; the oracle tests SKIP without the oracle or the disc
 cargo test --release -p gamez --test oracle -- --nocapture    # ~50 s, disc-wide
 ```
+
+The `vu` replay (`cargo test --release -p vu --test replay -- --nocapture`, ~20 s) reads
+recordings from `$SOCOM_VU_RECORD` (a file or a directory) or `$HOME/.cache/socom-vu/*.vu1rec`,
+made by the port: `PLAT_VU1=1 PLAT_VU1_RECORD=$HOME/.cache/socom-vu/NAME.vu1rec,MAX,FROM_FIELD`
+(the format is in `crates/vu/src/rec.rs`). They are game-derived: never in a repository. Without
+them it SKIPs; `tests/programs.rs` and `tests/float_hw.rs` (the software rounding against the
+host's SSE unit under the port's MXCSR) need nothing.
 
 The oracle tests need socom2-native-port built beside this repository (`../socom-port`,
 `make oracle` there; or `$SOCOM_PORT` / `$SOCOM_ORACLE`) with its run files
