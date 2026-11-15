@@ -337,6 +337,42 @@ fn main() {
         // clear in the fog colour RenderWorld set during the first (zVid_Swap's restore)
         let mut t = Times::default();
         let w0 = std::time::Instant::now();
+        // `--seq N`: N frames, the camera turned `--spin` degrees and moved `--step` units along
+        // its view each frame; every frame's PNG written (out_K.png) and GS memory's FNV-1a hash
+        // after each read-out (out.txt) -- the identity check across builds. `--nosync`: only
+        // the last frame is synced and read out (the window's path: the GPU keeps the frames).
+        let seq: Option<u32> = pos("--seq").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+        if let Some(n) = seq {
+            let spin: f32 = pos("--spin").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(3.0);
+            let step: f32 = pos("--step").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+            let nosync = args.iter().any(|a| a == "--nosync");
+            let stem = out.trim_end_matches(".png");
+            let mut log = String::new();
+            for k in 0..n {
+                if k > 0 {
+                    cam.yaw += spin;
+                    let f = cam.forward();
+                    for j in 0..3 {
+                        cam.eye[j] += f[j] * step;
+                    }
+                }
+                if nosync && k + 1 < n {
+                    s.frame_only(&cam, &mut t);
+                    continue;
+                }
+                let (_, w, h, rgba) = s.frame(&cam, &mut t);
+                let hash = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                    (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+                });
+                let p = format!("{stem}_{k}.png");
+                save_png(std::path::Path::new(&p), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
+                log += &format!("{k} {hash:016x}\n");
+            }
+            std::fs::write(format!("{stem}.txt"), &log).unwrap_or_else(|e| panic!("{e}"));
+            print_times(&t, w0.elapsed().as_secs_f64());
+            eprint!("{log}");
+            return;
+        }
         let _ = s.frame(&cam, &mut t);
         let (st, w, h, rgba) = s.frame(&cam, &mut t);
         print_times(&t, w0.elapsed().as_secs_f64());
