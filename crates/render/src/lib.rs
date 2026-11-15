@@ -145,6 +145,7 @@ pub struct GpuGs {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
+    pub adapter: wgpu::Adapter,
     ctx_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     zinit_layout: wgpu::BindGroupLayout,
@@ -172,6 +173,12 @@ impl GpuGs {
     /// high-performance one. Needs dual-source blending and blendable 32-bit float targets.
     pub fn new() -> Result<GpuGs, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        GpuGs::with_instance(&instance, None)
+    }
+
+    /// [`GpuGs::new`] on a given instance, the adapter able to present to `surface` if given (a
+    /// window's: the viewer presents the displayed frame on this device).
+    pub fn with_instance(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<GpuGs, String> {
         let want = std::env::var("SOCOM_WGPU_ADAPTER").ok();
         let adapter = match &want {
             Some(w) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
@@ -180,6 +187,7 @@ impl GpuGs {
                 .ok_or(format!("no adapter named like {w}"))?,
             None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
                 ..Default::default()
             }))
             .map_err(|e| format!("no adapter: {e}"))?,
@@ -273,6 +281,7 @@ impl GpuGs {
         });
         let mut me = GpuGs {
             adapter_name: format!("{} ({:?})", info.name, info.backend),
+            adapter: adapter.clone(),
             dummy_tex: {
                 let t = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("dummy"),

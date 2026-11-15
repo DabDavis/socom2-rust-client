@@ -104,6 +104,42 @@ fn set_flag(p: &mut [f32; 36], f: u32, on: bool) {
 }
 
 impl Camera {
+    /// `GetFogColor()` after `Update`: `m_fog_color`, which `UpdateDirectionalFog`
+    /// (zcam_update.cpp) recomputes when the directional fog is on -- the +x/-x and +z/-z
+    /// colours the view's row 2 faces, weighted by its |x| and |z| over their sum. (`update`
+    /// leaves the colour alone: no packet reads it; RenderWorld's FOGCOL and clear do.)
+    pub fn fog_color(&self) -> [f32; 4] {
+        let mut c = [self.p[p::FOG_COLOR], self.p[p::FOG_COLOR + 1], self.p[p::FOG_COLOR + 2], self.p[p::FOG_COLOR + 3]];
+        if !flag(&self.p, DIRECTIONAL_FOG) {
+            return c;
+        }
+        let mut wz = self.matrix[10];
+        let mut wx = self.matrix[8];
+        let (cz, mut delta) = if wz >= 0.0 {
+            (p::PZ_FOG, wz)
+        } else {
+            wz = -wz;
+            (p::NZ_FOG, wz)
+        };
+        let cx = if wx >= 0.0 {
+            delta += wx;
+            p::PX_FOG
+        } else {
+            delta -= wx;
+            wx = -wx;
+            p::NX_FOG
+        };
+        if delta != 0.0 {
+            delta = 1.0 / delta;
+        }
+        wx *= delta;
+        wz *= delta;
+        for k in 0..3 {
+            c[k] = wx * self.p[cx + k] + wz * self.p[cz + k];
+        }
+        c
+    }
+
     /// `CCamera::CCamera()` (its scrZ from the not yet written clip volume is left 0: Load
     /// sets it again; a world with no `cameras` key is refused by the caller).
     pub fn new() -> Camera {
