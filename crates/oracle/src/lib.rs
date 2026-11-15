@@ -81,6 +81,11 @@ impl Drop for Oracle {
 
 impl Oracle {
     pub fn open() -> Option<Oracle> {
+        Oracle::open_env(&[])
+    }
+
+    /// The oracle with variables of its own besides the port's (`PLAT_VU1=1` runs VU1).
+    pub fn open_env(extra: &[(&str, &str)]) -> Option<Oracle> {
         let path = std::env::var("SOCOM_ORACLE")
             .map(PathBuf::from)
             .unwrap_or_else(|_| port().join("build/oracle"));
@@ -90,6 +95,7 @@ impl Oracle {
         }
         let mut child = Command::new(&path)
             .envs(port_env())
+            .envs(extra.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -113,7 +119,11 @@ impl Oracle {
             .unwrap_or_else(|e| panic!("op {op}: the oracle died ({e})"));
         let mut body = vec![0u8; u32::from_le_bytes(n) as usize];
         self.stdout.read_exact(&mut body).unwrap();
-        let mut r = Reader { buf: body, at: 0 };
+        let mut r = Reader {
+            buf: body,
+            at: 0,
+            vu: false,
+        };
         let st = r.i();
         assert!(st >= 0, "op {op}: status {st}");
         (st, r)
@@ -323,6 +333,7 @@ impl Oracle {
         if st == 0 {
             return None;
         }
+        r.vu = flags & 4 != 0;
         let zvid = (r.u(), r.u(), r.fs(4));
         let camera = OracleCamera {
             params: r.take(0x90).to_vec(),
@@ -342,6 +353,14 @@ impl Oracle {
             see_regions: r.u(),
         };
         let lists = [r.u(), r.u(), r.u()];
+        let vu = r.vu.then(|| {
+            let n = r.u() as usize;
+            let vif = (0..n).map(|_| r.u()).collect();
+            let regs = (0..157).map(|_| r.u()).collect();
+            let mem = (0..4096).map(|_| r.u()).collect();
+            let micro = (0..4096).map(|_| r.u()).collect();
+            OracleVu { vif, regs, mem, micro }
+        });
         let frame = r.kicks();
         let statics = r.take(4 * 4 + 16 * 4 + 2 + 4 * 4 + 12).to_vec();
         let (atoms, world_atoms) = (r.u(), r.u());
@@ -427,6 +446,7 @@ impl Oracle {
             records.push(rec);
         }
         Some(OracleRender {
+            vu,
             zvid,
             camera,
             lists,
@@ -582,6 +602,8 @@ pub struct Kicks {
     pub kicks: Vec<Vec<u8>>,
     pub vif: Vec<u8>,
     pub status: i32,
+    /// With flag 4: the XGKICKs the port's VU1 made of the stream (start quadword, quadwords).
+    pub gif: Vec<(u32, Vec<u8>)>,
 }
 
 /// Op 15's camera, as CCamera::Update left it.
@@ -671,9 +693,21 @@ pub enum Record {
     },
 }
 
+/// Op 15's flag 4: VIF1's and VU1's state before the frame's first kick.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleVu {
+    /// `vif1_state`'s words.
+    pub vif: Vec<u32>,
+    /// `struct vu_state`'s 157 words.
+    pub regs: Vec<u32>,
+    pub mem: Vec<u32>,
+    pub micro: Vec<u32>,
+}
+
 /// Op 15's answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OracleRender {
+    pub vu: Option<OracleVu>,
     /// renderWidth, renderHeight, aspect[2], minZ, maxZ.
     pub zvid: (u32, u32, Vec<f32>),
     pub camera: OracleCamera,
@@ -691,6 +725,8 @@ pub struct OracleRender {
 pub struct Reader {
     buf: Vec<u8>,
     at: usize,
+    /// Op 15's flag 4: its kicks carry the XGKICKs too.
+    pub vu: bool,
 }
 
 impl Reader {
@@ -739,11 +775,13 @@ impl Reader {
         let n = self.u();
         let kicks = (0..n).map(|_| self.sized().unwrap_or_default()).collect();
         let vif = self.sized().unwrap_or_default();
-        Kicks {
-            kicks,
-            vif,
-            status: self.i(),
-        }
+        let status = self.i();
+        let gif = if self.vu {
+            (0..self.u()).map(|_| (self.u(), self.sized().unwrap_or_default())).collect()
+        } else {
+            vec![]
+        };
+        Kicks { kicks, vif, status, gif }
     }
     /// `put_bytes`: i32 n then n bytes, or -1 for a null pointer.
     pub fn sized(&mut self) -> Option<Vec<u8>> {

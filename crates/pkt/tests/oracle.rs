@@ -14,8 +14,17 @@ use std::collections::HashMap;
 
 fn setup() -> Option<(Oracle, Files)> {
     let disc = oracle::disc()?;
-    let o = Oracle::open()?;
+    let o = if vu_on() {
+        Oracle::open_env(&[("PLAT_VU1", "1")])?
+    } else {
+        Oracle::open()?
+    };
     Some((o, Files::new(disc)))
+}
+
+/// The end-to-end check through VU1 (`PKT_VU=0` skips it).
+fn vu_on() -> bool {
+    std::env::var("PKT_VU").map(|v| v != "0").unwrap_or(true)
 }
 
 fn maps(f: &Files) -> Vec<String> {
@@ -151,6 +160,8 @@ struct Counts {
     kicks: u64,
     qw: u64,
     vif: u64,
+    gif: u64,
+    gif_qw: u64,
     refused: HashMap<String, u64>,
 }
 
@@ -331,6 +342,102 @@ fn compare(fr: &Frame, theirs: &oracle::OracleRender, mine_frame: &[Vec<Q>], rel
     Ok(())
 }
 
+impl Reloc {
+    /// A word as the port's memory holds it: a pointer by the base its comparison learned.
+    fn concrete(&self, w: Word) -> Option<u32> {
+        match w {
+            Word::V(v) => Some(v),
+            Word::Unknown => None,
+            Word::P(p) => {
+                let (k, off) = Reloc::key(&p);
+                Some(self.base.get(&k)?.wrapping_add(off))
+            }
+        }
+    }
+}
+
+/// The XGKICKs of a VIF1 feed.
+#[derive(Default)]
+struct Gif(Vec<(u32, Vec<[u32; 4]>)>);
+impl vu::VifHost for Gif {
+    fn after_launch(&mut self, _vu: &mut vu::Vu1, r: Result<vu::RunResult, vu::VuError>) {
+        if let Ok(r) = r {
+            self.0.extend(r.kicks.into_iter().map(|p| (p.qw, p.data)));
+        }
+    }
+}
+
+/// The frame's VIF1 stream, group by group, through this side's VIF1 and VU1 from the
+/// oracle's snapshot -- the game's own microcode -- against the port's XGKICKs of the same
+/// groups: (packets, quadwords) that agree, or the first difference.
+/// `perturb` (a negative control): the camera block's world-to-screen matrix's first element
+/// a thousandth larger in the stream fed.
+fn vu_frame(fr: &Frame, t: &oracle::OracleRender, frame: &[Vec<Q>], rel: &Reloc, perturb: bool) -> Result<(u64, u64), String> {
+    let s = t.vu.as_ref().ok_or("no VU snapshot")?;
+    let mut vif = vu::Vif1::from_state_words(&s.vif).ok_or("a short VIF1 state")?;
+    let mut v = vu::Vu1::new();
+    v.state = vu::VuState::from_words(&s.regs[..].try_into().map_err(|_| "VU1's registers")?);
+    v.mem.copy_from_slice(&s.mem);
+    v.micro.copy_from_slice(&s.micro);
+    v.code_changed();
+    let mut mine: Vec<&[Vec<Q>]> = vec![frame];
+    let mut theirs: Vec<&Kicks> = vec![&t.frame];
+    for (m, o) in fr.recs.iter().zip(&t.records) {
+        match (m, o) {
+            (
+                Rec::Visual {
+                    setup, kicks, state: 1, ..
+                },
+                Record::Visual(d),
+            ) => {
+                if let (Some(s), Some(o)) = (setup, &d.setup) {
+                    mine.push(&s.kicks);
+                    theirs.push(&o.kicks);
+                }
+                mine.push(kicks);
+                theirs.push(&d.kicks);
+            }
+            (Rec::Alpha { setup, kicks, .. }, Record::Alpha { setup: s2, kicks: k2, .. }) => {
+                mine.push(setup);
+                theirs.push(s2);
+                mine.push(kicks);
+                theirs.push(k2);
+            }
+            (Rec::Refused(_), _) => break,
+            _ => {}
+        }
+    }
+    let (mut np, mut nq) = (0u64, 0u64);
+    for (g, (m, o)) in mine.iter().zip(theirs).enumerate() {
+        let stream = pkt::vif::stream(fr.world, fr.assets, m).map_err(|e| format!("group {g}: the VIF walk {e}"))?;
+        let words: Option<Vec<u32>> = stream.iter().map(|w| rel.concrete(*w)).collect();
+        let mut words = words.ok_or_else(|| format!("group {g}: a pointer no comparison placed"))?;
+        if perturb && g == 0 {
+            // the block: its tag's upper half, the VIF tag, then the matrices
+            words[6] = (f32::from_bits(words[6]) * 1.001).to_bits();
+        }
+        let mut host = Gif::default();
+        vif.feed(&words, &mut v, &mut host);
+        if host.0.len() != o.gif.len() {
+            return Err(format!("group {g}: {} XGKICKs vs the port's {}", host.0.len(), o.gif.len()));
+        }
+        for (k, ((q, data), (q2, d2))) in host.0.iter().zip(&o.gif).enumerate() {
+            let flat: Vec<u8> = data.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+            if q != q2 || &flat != d2 {
+                let at = flat.iter().zip(d2).position(|(a, b)| a != b).unwrap_or(0);
+                return Err(format!(
+                    "group {g} XGKICK {k}: at quadword {q} ({} qw) vs the port's {q2} ({} qw), first byte apart {at}",
+                    data.len(),
+                    d2.len() / 16
+                ));
+            }
+            np += 1;
+            nq += data.len() as u64;
+        }
+    }
+    Ok((np, nq))
+}
+
 /// The cameras a map is drawn from, with the regions each may see: over the world's
 /// atoms' centre looking at it from above (the outdoors alone), from inside facing out and
 /// from high over it (every region).
@@ -386,6 +493,7 @@ fn every_frame() {
     let mut n = Counts::default();
     let mut fails = vec![];
     let mut controls = [0u32; 3];
+    let mut vu_control = 0u32;
     let per_atom = std::env::var("PKT_PER_ATOM").map(|v| v != "0").unwrap_or(true);
     for game in maps(&f) {
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
@@ -402,7 +510,9 @@ fn every_frame() {
         let mut rel = Reloc::default();
         let before = (n.visuals, n.alpha, n.kicks);
         'cams: for (ci, (cam, regions)) in cameras(&w).iter().enumerate() {
-            let t = o.render(cam, 0.0, 2, 0, -1, *regions).expect("op 15 refused");
+            let t = o
+                .render(cam, 0.0, if vu_on() { 6 } else { 2 }, 0, -1, *regions)
+                .expect("op 15 refused");
             let mut fr = match Frame::new(&w, &e.assets, cam, 0.0, *regions) {
                 Ok(fr) => fr,
                 Err(why) => {
@@ -415,6 +525,16 @@ fn every_frame() {
             if let Err(why) = compare(&fr, &t, &frame, &mut rel, &mut n) {
                 fails.push(format!("{db} camera {ci} (the whole frame): {why}"));
                 continue;
+            }
+            if t.vu.is_some() {
+                vu_control += vu_frame(&fr, &t, &frame, &rel, true).is_err() as u32;
+                match vu_frame(&fr, &t, &frame, &rel, false) {
+                    Ok((p, q)) => {
+                        n.gif += p;
+                        n.gif_qw += q;
+                    }
+                    Err(why) => fails.push(format!("{db} camera {ci} through VU1: {why}")),
+                }
             }
             for (k, c) in controls.iter_mut().enumerate() {
                 *c += control(&w, &e.assets, cam, *regions, &t, k as u32) as u32;
@@ -445,6 +565,10 @@ fn every_frame() {
         "op 15: {} frames, {} atoms, {} nodes drawn, {} visuals, {} translucent; {} kicks ({} quadwords), {} VIF1 bytes",
         n.frames, n.atoms, n.nodes, n.visuals, n.alpha, n.kicks, n.qw, n.vif
     );
+    eprintln!(
+        "through VU1 (the game's microcode, this side's VIF1 + VU1 against the port's): {} XGKICKs, {} quadwords; negative control (the camera block's matrix 0.1% off) differs on {} frames",
+        n.gif, n.gif_qw, vu_control
+    );
     let mut r: Vec<_> = n.refused.iter().collect();
     r.sort();
     for (why, k) in r {
@@ -460,5 +584,6 @@ fn every_frame() {
     assert!(fails.is_empty(), "{} frames differ", fails.len());
     if n.frames > 0 {
         assert!(controls.iter().all(|&c| c > 0), "a negative control never failed: {controls:?}");
+        assert!(!vu_on() || vu_control > 0, "the VU1 negative control never failed");
     }
 }
