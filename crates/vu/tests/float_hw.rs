@@ -102,3 +102,70 @@ fn soft_rounding_is_the_hosts() {
         "round to nearest agreed with toward zero: the MXCSR was not in effect"
     );
 }
+
+/// The four-lane forms (`add4` `sub4` `mul4` `madd4` `msub4`) against the host's packed ops under
+/// the port's MXCSR. The host's results are taken inside the mode switch and the software's
+/// outside it: the four-lane forms compute in the host's default rounding, so they must not run
+/// under round toward zero.
+#[test]
+fn four_lane_forms_are_the_hosts() {
+    let mut rng = Rng(0xD1B54A32D192ED03);
+    let n = 500_000;
+    let mut ops: Vec<[[u32; 4]; 3]> = Vec::with_capacity(n);
+    for k in 0..n {
+        let (mut a4, mut b4, mut c4) = ([0u32; 4], [0u32; 4], [0u32; 4]);
+        for c in 0..4 {
+            let a = rng.next();
+            a4[c] = a;
+            b4[c] = match (k + c) % 3 {
+                0 => rng.next(),
+                1 => (a ^ 0x8000_0000).wrapping_add(rng.next() & 0xFF).wrapping_sub(0x80),
+                // near FLT_MAX
+                _ => (rng.next() & 0x8000_0000) | ((0xFC + rng.next() % 3) << 23) | (rng.next() & 0x7F_FFFF),
+            };
+            c4[c] = if k % 2 == 0 {
+                rng.next()
+            } else {
+                (rng.next() & 0x8000_0000) | (0xFE << 23) | (rng.next() & 0x7F_FFFF)
+            };
+        }
+        let v = [a4, b4, c4];
+        ops.push(v);
+    }
+    let packed = |x: [u32; 4]| unsafe { std::mem::transmute::<[u32; 4], __m128>(x.map(float::clamp)) };
+    let bits = |x: __m128| unsafe { std::mem::transmute::<__m128, [u32; 4]>(x) };
+    let host: Vec<[[u32; 4]; 5]> = with_rtz(|| {
+        ops.iter()
+            .map(|[a, b, acc]| unsafe {
+                let (x, y, z) = (packed(*a), packed(*b), packed(*acc));
+                let p = _mm_mul_ps(x, y);
+                [
+                    bits(_mm_add_ps(x, y)),
+                    bits(_mm_sub_ps(x, y)),
+                    bits(p),
+                    bits(_mm_add_ps(z, p)),
+                    bits(_mm_sub_ps(z, p)),
+                ]
+            })
+            .collect()
+    });
+    let mut bad = Vec::new();
+    for ([a, b, acc], h) in ops.iter().zip(&host) {
+        let soft = [
+            float::add4(*a, *b),
+            float::sub4(*a, *b),
+            float::mul4(*a, *b),
+            float::madd4(*acc, *a, *b),
+            float::msub4(*acc, *a, *b),
+        ];
+        for (k, (s, h)) in soft.iter().zip(h).enumerate() {
+            if s != h && bad.len() < 20 {
+                bad.push(format!("form {k} {a:08x?} {b:08x?} {acc:08x?}: host {h:08x?}, soft {s:08x?}"));
+            }
+        }
+    }
+    for b in &bad {
+        println!("{b}");
+    }
+    assert!(bad.is_empty(), "a four-lane form differs from the host's");
+}

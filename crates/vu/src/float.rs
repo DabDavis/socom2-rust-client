@@ -187,16 +187,29 @@ pub fn mul4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
 }
 #[inline]
 pub fn madd4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    x4::add(acc, x4::mul(a, b))
+    x4::madd(acc, a, b, false)
 }
 #[inline]
 pub fn msub4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    x4::add(acc, x4::mul(a, b).map(|v| v ^ SIGN))
+    x4::madd(acc, a, b, true)
 }
 
-/// The four-lane forms in SSE2 (x86-64's baseline): `operand` and `rtz` on two f64 lanes per
-/// register, the same arithmetic as the scalar forms with every branch a lane mask. The f64
-/// arithmetic is the host's default (round to nearest, no FTZ/DAZ), as in the scalar forms.
+/// The four-lane forms in SSE2 (x86-64's baseline), under the host's default rounding (to
+/// nearest, no FTZ/DAZ: what Rust assumes), the toward-zero result made exactly:
+///
+/// * operands as `operand` reads them, in f32: exponent 255 as +-FLT_MAX, a denormal as a zero of
+///   its sign (both by lane masks);
+/// * a sum: r = x + y rounded to nearest, and its error e by Fast2Sum on the operands ordered by
+///   magnitude, exact (an addition's error is a float, subnormal results included). The true sum is r + e: when e is nonzero and of the other
+///   sign than r, r was rounded away from zero, and the single toward zero from it is its bits
+///   minus one (below a power of two too: the spacing halves there, and r - e lies above the
+///   single below); otherwise r is the true sum truncated. Then +-infinity (the true sum at least
+///   FLT_MAX in magnitude: never a NaN, the operands are finite) is +-FLT_MAX by a min/max, and an
+///   exponent-0 result a zero of its sign (FTZ: the true magnitude is below 2^-126, which also
+///   catches 2^-126 stepped down). A sum that is exactly zero is +0 (or -0 + -0), as in f64;
+/// * a product: exact in f64 (24 + 24 bits), below 2^-126 a zero of its sign, the low 29 mantissa
+///   bits cleared (truncation: then the conversion to f32 is exact), +-infinity (an overflow) as
+///   +-FLT_MAX. A rounded product is normal or a zero, so an FMAC adds it as is.
 #[cfg(target_arch = "x86_64")]
 mod x4 {
     use super::{FMAX, SIGN};
@@ -213,99 +226,90 @@ mod x4 {
     fn st(v: __m128i) -> [u32; 4] {
         unsafe { std::mem::transmute::<__m128i, [u32; 4]>(v) }
     }
-    /// m ? a : b, lane by lane (m all ones or zero).
-    #[inline(always)]
-    fn sel(m: __m128i, a: __m128i, b: __m128i) -> __m128i {
-        unsafe { _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)) }
-    }
 
-    /// `operand` on four lanes: lanes 0-1 and 2-3 as f64 pairs.
+    /// `operand` on four lanes, as f32s (`neg`: negated).
     #[inline(always)]
-    fn operand(u: [u32; 4]) -> (__m128d, __m128d) {
+    fn operand(u: [u32; 4], neg: bool) -> __m128 {
         unsafe {
             let u = ld(u);
-            let expm = _mm_set1_epi32(0x7F80_0000);
-            let e = _mm_and_si128(u, expm);
-            let sign = _mm_and_si128(u, _mm_set1_epi32(SIGN as i32));
-            let v = sel(_mm_cmpeq_epi32(e, expm), _mm_or_si128(sign, _mm_set1_epi32(FMAX as i32)), u);
-            let v = sel(_mm_cmpeq_epi32(e, _mm_setzero_si128()), sign, v);
-            let f = _mm_castsi128_ps(v);
-            (_mm_cvtps_pd(f), _mm_cvtps_pd(_mm_movehl_ps(f, f)))
+            let mag = _mm_and_si128(u, _mm_set1_epi32(0x7FFF_FFFF));
+            let mut sign = _mm_andnot_si128(mag, u);
+            if neg {
+                sign = _mm_xor_si128(sign, _mm_set1_epi32(SIGN as i32));
+            }
+            let big = _mm_cmpgt_epi32(mag, _mm_set1_epi32(FMAX as i32)); // exponent 255
+            let tiny = _mm_cmplt_epi32(mag, _mm_set1_epi32(0x0080_0000)); // exponent 0
+            let mag = _mm_or_si128(
+                _mm_andnot_si128(_mm_or_si128(big, tiny), mag),
+                _mm_and_si128(big, _mm_set1_epi32(FMAX as i32)),
+            );
+            _mm_castsi128_ps(_mm_or_si128(mag, sign))
         }
     }
 
-    /// The low (`LO`) or high 32 bits of each 64-bit lane of two registers, as four lanes.
+    /// +-infinity as +-FLT_MAX, then an exponent-0 value as a zero of its sign.
     #[inline(always)]
-    fn pack_lo(a: __m128i, b: __m128i) -> __m128i {
-        unsafe { _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(_mm_castsi128_ps(a), _mm_castsi128_ps(b))) }
-    }
-    #[inline(always)]
-    fn pack_hi(a: __m128i, b: __m128i) -> __m128i {
-        unsafe { _mm_castps_si128(_mm_shuffle_ps::<0b11_01_11_01>(_mm_castsi128_ps(a), _mm_castsi128_ps(b))) }
+    fn finish(v: __m128) -> [u32; 4] {
+        unsafe {
+            let v = _mm_min_ps(_mm_max_ps(v, _mm_set1_ps(-f32::MAX)), _mm_set1_ps(f32::MAX));
+            let b = _mm_castps_si128(v);
+            let z = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7F80_0000)), _mm_setzero_si128());
+            st(_mm_andnot_si128(_mm_and_si128(z, _mm_set1_epi32(0x7FFF_FFFF)), b))
+        }
     }
 
-    /// `rtz` on four results (two f64 pairs), `below` as 64-bit lane masks.
     #[inline(always)]
-    fn rtz(lo: __m128d, hi: __m128d, below_lo: __m128d, below_hi: __m128d) -> [u32; 4] {
+    fn sum(x: __m128, y: __m128) -> [u32; 4] {
+        unsafe {
+            let r = _mm_add_ps(x, y);
+            // Fast2Sum on the operands ordered by magnitude (a the larger): z = r - a and
+            // e = b - z are exact, and z cannot overflow while r is finite (TwoSum's r - x can:
+            // -FLT_MAX + x rounded away from zero, minus x, is past FLT_MAX)
+            let (xi, yi) = (_mm_castps_si128(x), _mm_castps_si128(y));
+            let absm = _mm_set1_epi32(0x7FFF_FFFF);
+            let swap = _mm_cmpgt_epi32(_mm_and_si128(yi, absm), _mm_and_si128(xi, absm));
+            let d = _mm_and_si128(swap, _mm_xor_si128(xi, yi));
+            let (a, b) = (_mm_castsi128_ps(_mm_xor_si128(xi, d)), _mm_castsi128_ps(_mm_xor_si128(yi, d)));
+            let e = _mm_sub_ps(b, _mm_sub_ps(r, a));
+            // e nonzero (a NaN e, from an infinite r, is settled by finish) and of r's other sign
+            let other = _mm_srai_epi32::<31>(_mm_xor_si128(_mm_castps_si128(e), _mm_castps_si128(r)));
+            let dec = _mm_and_si128(other, _mm_castps_si128(_mm_cmpneq_ps(e, _mm_setzero_ps())));
+            finish(_mm_castsi128_ps(_mm_add_epi32(_mm_castps_si128(r), dec)))
+        }
+    }
+
+    /// The products rounded toward zero, as f32s (+-FLT_MAX for an overflow).
+    #[inline(always)]
+    fn product(x: __m128, y: __m128) -> __m128 {
         unsafe {
             let absm = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF));
-            let (alo, ahi) = (_mm_and_pd(lo, absm), _mm_and_pd(hi, absm));
+            let trunc = _mm_castsi128_pd(_mm_set1_epi64x(!((1i64 << 29) - 1)));
             let min_normal = _mm_set1_pd(f64::from_bits(super::MIN_NORMAL_BITS));
-            let fmax = _mm_set1_pd(f64::from_bits(super::FMAX_BITS));
-            let tiny = pack_lo(
-                _mm_castpd_si128(_mm_cmplt_pd(alo, min_normal)),
-                _mm_castpd_si128(_mm_cmplt_pd(ahi, min_normal)),
-            );
-            let big = pack_lo(_mm_castpd_si128(_mm_cmpgt_pd(alo, fmax)), _mm_castpd_si128(_mm_cmpgt_pd(ahi, fmax)));
-            let below = pack_lo(_mm_castpd_si128(below_lo), _mm_castpd_si128(below_hi));
-            let (blo, bhi) = (_mm_castpd_si128(alo), _mm_castpd_si128(ahi));
-            // the low 29 mantissa bits are in the low word
-            let low = pack_lo(blo, bhi);
-            let exact = _mm_cmpeq_epi32(_mm_and_si128(low, _mm_set1_epi32((1 << 29) - 1)), _mm_setzero_si128());
-            let r = pack_lo(_mm_srli_epi64::<29>(blo), _mm_srli_epi64::<29>(bhi));
-            let r = _mm_sub_epi32(r, _mm_set1_epi32(896 << 23));
-            let sign = _mm_and_si128(pack_hi(_mm_castpd_si128(lo), _mm_castpd_si128(hi)), _mm_set1_epi32(SIGN as i32));
-            let dec = _mm_and_si128(exact, below);
-            let flush = _mm_and_si128(dec, _mm_cmpeq_epi32(r, _mm_set1_epi32(0x0080_0000)));
-            let r = _mm_add_epi32(r, dec); // dec is all ones: one below
-            let v = sel(big, _mm_set1_epi32(FMAX as i32), r);
-            let v = _mm_andnot_si128(_mm_or_si128(tiny, flush), v);
-            st(_mm_or_si128(v, sign))
+            let half = |p: __m128d| {
+                let tiny = _mm_cmplt_pd(_mm_and_pd(p, absm), min_normal);
+                _mm_cvtpd_ps(_mm_and_pd(_mm_andnot_pd(_mm_and_pd(tiny, absm), p), trunc))
+            };
+            let lo = half(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)));
+            let hi = half(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(y, y))));
+            let p = _mm_movelh_ps(lo, hi);
+            _mm_min_ps(_mm_max_ps(p, _mm_set1_ps(-f32::MAX)), _mm_set1_ps(f32::MAX))
         }
     }
 
     #[inline(always)]
     pub fn mul(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-        unsafe {
-            let (xl, xh) = operand(a);
-            let (yl, yh) = operand(b);
-            let z = _mm_setzero_pd();
-            rtz(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), z, z)
-        }
-    }
-
-    /// TwoSum's error's side: e nonzero and of the other sign than s.
-    #[inline(always)]
-    fn below_sum(x: __m128d, y: __m128d, s: __m128d) -> __m128d {
-        unsafe {
-            let bb = _mm_sub_pd(s, x);
-            let e = _mm_add_pd(_mm_sub_pd(x, _mm_sub_pd(s, bb)), _mm_sub_pd(y, bb));
-            let z = _mm_setzero_pd();
-            _mm_or_pd(
-                _mm_and_pd(_mm_cmplt_pd(e, z), _mm_cmpgt_pd(s, z)),
-                _mm_and_pd(_mm_cmpgt_pd(e, z), _mm_cmplt_pd(s, z)),
-            )
-        }
+        unsafe { st(_mm_castps_si128(product(operand(a, false), operand(b, false)))) }
     }
 
     #[inline(always)]
     pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-        unsafe {
-            let (xl, xh) = operand(a);
-            let (yl, yh) = operand(b);
-            let (sl, sh) = (_mm_add_pd(xl, yl), _mm_add_pd(xh, yh));
-            rtz(sl, sh, below_sum(xl, yl, sl), below_sum(xh, yh, sh))
-        }
+        sum(operand(a, false), operand(b, false))
+    }
+
+    /// acc + a * b (or acc - a * b: the product negated, as the scalar form's sub negates it).
+    #[inline(always)]
+    pub fn madd(acc: [u32; 4], a: [u32; 4], b: [u32; 4], negate: bool) -> [u32; 4] {
+        sum(operand(acc, false), product(operand(a, negate), operand(b, false)))
     }
 }
 
@@ -319,6 +323,13 @@ mod x4 {
     #[inline(always)]
     pub fn add(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
         std::array::from_fn(|c| super::add(a[c], b[c]))
+    }
+    #[inline(always)]
+    pub fn madd(acc: [u32; 4], a: [u32; 4], b: [u32; 4], negate: bool) -> [u32; 4] {
+        std::array::from_fn(|c| {
+            let p = super::mul(a[c], b[c]);
+            if negate { super::sub(acc[c], p) } else { super::add(acc[c], p) }
+        })
     }
 }
 

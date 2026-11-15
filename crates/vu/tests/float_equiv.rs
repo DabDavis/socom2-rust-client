@@ -1,7 +1,8 @@
 //! `vu::float` held to its first form (`tests/reference/float_v0.rs`, frozen) on every operation,
 //! bit for bit: the faster forms must be the same function, not a close one. Operands: random bit
 //! patterns, near-cancelling sums, close exponents, the special exponents (0, 1, 0xFE, 0xFF and the
-//! ones whose products and sums land on the flush and FLT_MAX edges), and quotients and roots
+//! ones whose products and sums land on the flush and FLT_MAX edges), sums near FLT_MAX (where an
+//! error-free sum's intermediate can overflow), and quotients and roots
 //! built to be exact (a = q * b, a = s * s with short mantissas, and their neighbours), where the
 //! rounding's exactness test is the answer. No recording needed, any host.
 //!
@@ -68,6 +69,15 @@ fn pair(rng: &mut Rng, g: u32) -> (u32, u32) {
             let eb = (target - ea as i32 + (rng.next() % 5) as i32 - 2).clamp(1, 254) as u32;
             ((a & 0x807F_FFFF) | (ea << 23), (rng.next() & 0x807F_FFFF) | (eb << 23))
         }
+        6 => {
+            // sums near FLT_MAX: exponents 0xFC-0xFE (FLT_MAX itself often), either sign
+            let mut s = || {
+                let r = rng.next();
+                let m = if r & 3 == 0 { 0x7F_FFFF } else { rng.next() & 0x7F_FFFF };
+                (r & 0x8000_0000) | ((0xFC + (r >> 2) % 3) << 23) | m
+            };
+            (s(), s())
+        }
         _ => {
             // exact quotients: a = q * b with 12-bit mantissas (exact in 24 bits), +-1 ulp
             let short = |r: u32, e: u32| (r & 0x8000_0000) | (e << 23) | (r & 0x7F_F000);
@@ -92,7 +102,7 @@ fn faster_floats_are_the_first_ones() {
             bad.push(format!("{what} {a:08x} {b:08x}: now {new:08x}, first {old:08x}"));
         }
     };
-    for g in 0..7 {
+    for g in 0..8 {
         for _ in 0..n {
             let (a, b) = pair(&mut rng, g);
             check("add", a, b, float::add(a, b), reference::add(a, b));
@@ -113,7 +123,7 @@ fn faster_floats_are_the_first_ones() {
         }
     }
     // the four-lane forms, lane by lane, on the same generators (an accumulator from each)
-    for g in 0..7 {
+    for g in 0..8 {
         for _ in 0..n / 4 {
             let (mut a, mut b, mut acc) = ([0u32; 4], [0u32; 4], [0u32; 4]);
             for c in 0..4 {
@@ -156,7 +166,7 @@ fn planted_change_is_caught() {
     let mut rng = Rng(7);
     let differ = (0..100_000)
         .filter(|k| {
-            let (a, b) = pair(&mut rng, k % 7);
+            let (a, b) = pair(&mut rng, k % 8);
             let (x, y) = (f32::from_bits(float::clamp(a)), f32::from_bits(float::clamp(b)));
             let near = (x + y).to_bits();
             !float::fzero(a) && !float::fzero(b) && (near >> 23) & 0xFF != 0xFF && !float::fzero(near) && near != float::add(a, b)
