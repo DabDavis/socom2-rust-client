@@ -181,11 +181,8 @@ fn compare(fr: &Frame, theirs: &oracle::OracleRender, mine_frame: &[Vec<Q>], rel
     {
         return Err("the camera's altitude fog".into());
     }
-    if !c.region_test || c.see_regions != 1 {
-        // CanSeeRegion here answers as the region test off would; the oracle's says otherwise
-        if c.region_test {
-            return Err(format!("the region test on, regions {:#x}: not modelled", c.see_regions));
-        }
+    if c.region_test != pkt::camera::REGION_TEST || c.see_regions != cam.see_regions {
+        return Err(format!("the region test {} regions {:#x}", c.region_test, c.see_regions));
     }
     let mut cn = Counts::default();
     rel.kicks(fr.world, fr.assets, mine_frame, &theirs.frame, &mut cn)
@@ -334,9 +331,10 @@ fn compare(fr: &Frame, theirs: &oracle::OracleRender, mine_frame: &[Vec<Q>], rel
     Ok(())
 }
 
-/// The cameras a map is drawn from: over the world's atoms' centre, looking at it from
-/// above and from the four sides, and one from inside facing out.
-fn cameras(w: &gamez::world::World) -> Vec<[f32; 16]> {
+/// The cameras a map is drawn from, with the regions each may see: over the world's
+/// atoms' centre looking at it from above (the outdoors alone), from inside facing out and
+/// from high over it (every region).
+fn cameras(w: &gamez::world::World) -> Vec<([f32; 16], u32)> {
     let pts: Vec<[f32; 3]> = w
         .tree
         .children
@@ -352,10 +350,33 @@ fn cameras(w: &gamez::world::World) -> Vec<[f32; 16]> {
         .iter()
         .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
     vec![
-        look([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c),
-        look([c[0] + 40.0, c[1] + 15.0, c[2] + 25.0], [c[0] + 400.0, c[1], c[2] - 300.0]),
-        look([c[0] + 200.0, c[1] + 400.0, c[2] + 10.0], [c[0], c[1], c[2]]),
+        (look([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c), 0),
+        (
+            look([c[0] + 40.0, c[1] + 15.0, c[2] + 25.0], [c[0] + 400.0, c[1], c[2] - 300.0]),
+            u32::MAX,
+        ),
+        (look([c[0] + 200.0, c[1] + 400.0, c[2] + 10.0], [c[0], c[1], c[2]]), u32::MAX),
     ]
+}
+
+/// A negative control's frame: this side built otherwise, compared to the oracle's.
+fn control(w: &gamez::world::World, a: &gamez::world::Assets, cam: &[f32; 16], regions: u32, t: &oracle::OracleRender, how: u32) -> bool {
+    let mut m = *cam;
+    if how == 0 {
+        m[12] += 0.01; // the camera a hundredth of a unit along x
+    }
+    let Ok(mut fr) = Frame::new(w, a, &m, 0.0, regions) else {
+        return false;
+    };
+    match how {
+        1 => fr.spr.forget = true,
+        2 => fr.clip = pkt::vu0::Clip(0x15),
+        _ => {}
+    }
+    let (frame, _, _) = fr.render(2, 0, -1);
+    let mut rel = Reloc::default();
+    let mut n = Counts::default();
+    compare(&fr, t, &frame, &mut rel, &mut n).is_err()
 }
 
 #[test]
@@ -364,6 +385,7 @@ fn every_frame() {
     let mut e = gamez::world::Engine::new();
     let mut n = Counts::default();
     let mut fails = vec![];
+    let mut controls = [0u32; 3];
     let per_atom = std::env::var("PKT_PER_ATOM").map(|v| v != "0").unwrap_or(true);
     for game in maps(&f) {
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
@@ -378,9 +400,10 @@ fn every_frame() {
             panic!("{db}: refused")
         };
         let mut rel = Reloc::default();
-        'cams: for (ci, cam) in cameras(&w).iter().enumerate() {
-            let t = o.render(cam, 0.0, 2, 0, -1).expect("op 15 refused");
-            let mut fr = match Frame::new(&w, &e.assets, cam, 0.0) {
+        let before = (n.visuals, n.alpha, n.kicks);
+        'cams: for (ci, (cam, regions)) in cameras(&w).iter().enumerate() {
+            let t = o.render(cam, 0.0, 2, 0, -1, *regions).expect("op 15 refused");
+            let mut fr = match Frame::new(&w, &e.assets, cam, 0.0, *regions) {
                 Ok(fr) => fr,
                 Err(why) => {
                     *n.refused.entry(why).or_default() += 1;
@@ -393,10 +416,13 @@ fn every_frame() {
                 fails.push(format!("{db} camera {ci} (the whole frame): {why}"));
                 continue;
             }
+            for (k, c) in controls.iter_mut().enumerate() {
+                *c += control(&w, &e.assets, cam, *regions, &t, k as u32) as u32;
+            }
             if per_atom {
                 for a in 0..t.atoms as i32 {
-                    let t = o.render(cam, 0.0, 2, a, 1).unwrap();
-                    let mut fr = Frame::new(&w, &e.assets, cam, 0.0).unwrap();
+                    let t = o.render(cam, 0.0, 2, a, 1, *regions).unwrap();
+                    let mut fr = Frame::new(&w, &e.assets, cam, 0.0, *regions).unwrap();
                     let (frame, _, _) = fr.render(2, a, 1);
                     n.frames += 1;
                     if let Err(why) = compare(&fr, &t, &frame, &mut rel, &mut n) {
@@ -406,21 +432,33 @@ fn every_frame() {
                 }
             }
         }
-        eprintln!("{db}: {n:?}");
+        eprintln!(
+            "{db}: {} visuals, {} translucent, {} kicks",
+            n.visuals - before.0,
+            n.alpha - before.1,
+            n.kicks - before.2
+        );
         o.package("");
     }
     o.world("");
     eprintln!(
-        "op 15: {} frames, {} atoms, {} nodes drawn, {} visuals, {} translucent; {} kicks ({} quadwords), {} VIF1 bytes; {} unknown words",
-        n.frames, n.atoms, n.nodes, n.visuals, n.alpha, n.kicks, n.qw, n.vif, 0
+        "op 15: {} frames, {} atoms, {} nodes drawn, {} visuals, {} translucent; {} kicks ({} quadwords), {} VIF1 bytes",
+        n.frames, n.atoms, n.nodes, n.visuals, n.alpha, n.kicks, n.qw, n.vif
     );
     let mut r: Vec<_> = n.refused.iter().collect();
     r.sort();
     for (why, k) in r {
         eprintln!("  refused {k}x: {why}");
     }
+    eprintln!(
+        "negative controls (whole frames that must differ): the camera moved 0.01 {}, the scratchpad's history forgotten {}, the clip register's history 0x15 {}",
+        controls[0], controls[1], controls[2]
+    );
     for x in fails.iter().take(20) {
         eprintln!("FAIL {x}");
     }
     assert!(fails.is_empty(), "{} frames differ", fails.len());
+    if n.frames > 0 {
+        assert!(controls.iter().all(|&c| c > 0), "a negative control never failed: {controls:?}");
+    }
 }

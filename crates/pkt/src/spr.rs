@@ -79,6 +79,9 @@ pub struct Spr {
     pub packet_end: u32,
     /// Every kick since the last [`Spr::take`]: its quadwords as fromSPR moved them.
     pub kicks: Vec<Vec<Q>>,
+    /// A negative control's switch: each packet begun in a zeroed buffer (the buffers'
+    /// history forgotten) -- what a builder that wrote fresh memory would send.
+    pub forget: bool,
 }
 
 impl Default for Spr {
@@ -97,6 +100,7 @@ impl Spr {
             packet: 0,
             packet_end: 0,
             kicks: vec![],
+            forget: false,
         }
     }
 
@@ -123,6 +127,11 @@ impl Spr {
         }
         if set_end {
             self.packet_end = PACKET_END[self.px as usize] - 1;
+        }
+        if self.forget {
+            for i in w..w + PACKET_QW {
+                self.set(i, q([0; 4]));
+            }
         }
         self.px ^= 1;
         w

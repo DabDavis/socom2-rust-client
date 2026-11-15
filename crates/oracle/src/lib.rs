@@ -308,8 +308,9 @@ impl Oracle {
     /// op 9: `CWorld::GetVersion()`.
     /// Op 15 on the world op 14 loaded: the camera's matrix (rows), its horizontal field of
     /// view in degrees (0: the map's), flags (1 cull as RenderNode does, 2 the landmarks too),
-    /// the atoms `first..first + count` (-1 all). `None` when refused (no world).
-    pub fn render(&mut self, camera: &[f32; 16], hfov: f32, flags: u32, first: i32, count: i32) -> Option<OracleRender> {
+    /// the atoms `first..first + count` (-1 all), the regions the camera may see (0: the
+    /// outdoors alone). `None` when refused (no world).
+    pub fn render(&mut self, camera: &[f32; 16], hfov: f32, flags: u32, first: i32, count: i32, regions: u32) -> Option<OracleRender> {
         let mut v = flags.to_le_bytes().to_vec();
         for f in camera {
             v.extend(f.to_le_bytes());
@@ -317,6 +318,7 @@ impl Oracle {
         v.extend(hfov.to_le_bytes());
         v.extend(first.to_le_bytes());
         v.extend(count.to_le_bytes());
+        v.extend(regions.to_le_bytes());
         let (st, mut r) = self.call(15, &v);
         if st == 0 {
             return None;

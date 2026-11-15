@@ -405,6 +405,13 @@ impl Camera {
     /// `CanSeeRegion(region)`: region 0 the outdoors (1); with the region test on (the
     /// image's [`REGION_TEST`]) only the regions `m_SeeRegions` lists -- the constructor's 1,
     /// until the app camera's regions are set (nothing in op 15 sets them).
+    /// `SetCameraCanSeeRegions(regions)` (the player's none: op 15 sets only the camera's).
+    pub fn set_camera_regions(&mut self, regions: u32) {
+        if regions != 0 {
+            self.see_regions = 1 | regions;
+        }
+    }
+
     pub fn can_see_region(&self, region: u32) -> bool {
         let region = if region == 0 { 1 } else { region };
         !REGION_TEST || self.see_regions & region != 0

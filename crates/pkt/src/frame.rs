@@ -374,7 +374,7 @@ pub fn mdl_q(world: &World, assets: &Assets, mdl: &Mdl, pos: usize) -> Option<Q>
 impl<'a> Frame<'a> {
     /// The camera as op 15 places it: the world's parameters loaded over the defaults,
     /// the matrix, the horizontal FOV when given, `Update`.
-    pub fn new(world: &'a World, assets: &'a Assets, matrix: &M44, hfov: f32) -> R<Frame<'a>> {
+    pub fn new(world: &'a World, assets: &'a Assets, matrix: &M44, hfov: f32, regions: u32) -> R<Frame<'a>> {
         let mut cam = Camera::new();
         match &world.camera {
             Some(Ok(p)) => cam.load(p),
@@ -387,6 +387,7 @@ impl<'a> Frame<'a> {
             cam.set_vertical_fov(hfov);
         }
         cam.update();
+        cam.set_camera_regions(regions);
         Ok(Frame {
             world,
             assets,
