@@ -94,6 +94,8 @@ pub const FIFO_PACKET: [u32; 10] = [
 #[derive(Clone, Debug, Default)]
 pub struct Reloc {
     pub base: HashMap<(u8, u32), u32>,
+    /// The last base looked up (a run of pointers into one archive is common).
+    last: Option<((u8, u32), u32)>,
     next: u32,
     start: u32,
     /// `Word::Unknown` words sent (see [`Pipeline::frame`]).
@@ -136,6 +138,11 @@ impl Reloc {
             Word::P(Ptr::Image(a)) => a,
             Word::P(p) => {
                 let (k, off) = Reloc::key(&p);
+                if let Some((lk, lb)) = self.last
+                    && lk == k
+                {
+                    return lb.wrapping_add(off);
+                }
                 let start = if self.start == 0 { 0x0200_0000 } else { self.start };
                 let b = match self.base.get(&k) {
                     Some(&b) => b,
@@ -146,6 +153,7 @@ impl Reloc {
                         b
                     }
                 };
+                self.last = Some((k, b));
                 b.wrapping_add(off)
             }
         }
@@ -184,8 +192,7 @@ enum GsCmd {
     Kick(Vec<[u32; 4]>),
     /// Words on a path (DIRECT on 2, a texture load on 3).
     Feed(u8, Vec<u32>),
-    /// A texture load's quadwords on a path (`Gs::gif_feed_load`: skipped when they would
-    /// change nothing).
+    /// A texture load's quadwords on a path.
     FeedQ(u8, Vec<[u32; 4]>),
 }
 
@@ -197,9 +204,7 @@ impl GsCmd {
                 gs.gif_feed(1, d.as_flattened());
             }
             GsCmd::Feed(p, w) => gs.gif_feed(p as usize, &w),
-            GsCmd::FeedQ(p, q) => {
-                gs.gif_feed_load(p as usize, &q);
-            }
+            GsCmd::FeedQ(p, q) => gs.gif_feed(p as usize, q.as_flattened()),
         }
     }
 }
@@ -343,6 +348,9 @@ pub struct Pipeline {
     /// While a threaded frame runs: the GS's commands not yet sent, and where they go.
     queue: Vec<GsCmd>,
     out: Option<std::sync::mpsc::Sender<Vec<GsCmd>>>,
+    /// The archives' quadwords the VIF walk reads, kept across frames (`pkt::vif::Reads`: tied
+    /// to one world; [`Pipeline::forget_reads`] if a world's archives are changed in place).
+    reads: pkt::vif::Reads,
 }
 
 impl Pipeline {
@@ -372,11 +380,18 @@ impl Pipeline {
             threaded: false,
             queue: Vec::new(),
             out: None,
+            reads: Default::default(),
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
         p.feed(&w, &mut st);
         Ok(p)
+    }
+
+    /// The archive reads kept across frames dropped (a world's archives changed in place; another
+    /// world drops them by itself).
+    pub fn forget_reads(&mut self) {
+        self.reads.clear();
     }
 
     /// `world_frame` with the GS (and its kick hook: the GPU back end) on a thread of its own,
@@ -420,15 +435,13 @@ impl Pipeline {
         }
     }
 
-    /// A texture load's quadwords on PATH3 (to the GS thread in a threaded frame), through
-    /// `Gs::gif_feed_load`: the world buffer's chain is sent again every frame, and a load
-    /// whose quadwords, GS registers and destination blocks are as the last time is skipped.
+    /// A texture load's quadwords on PATH3 (to the GS thread in a threaded frame).
     fn path3(&mut self, q: Vec<[u32; 4]>) {
         if self.out.is_some() {
             self.queue.push(GsCmd::FeedQ(3, q));
             self.send();
         } else {
-            self.gs.gif_feed_load(3, &q);
+            self.gs.gif_feed(3, q.as_flattened());
         }
     }
 
@@ -525,12 +538,33 @@ impl Pipeline {
             let h = s.spawn(move || {
                 let mut gs = gs;
                 let mut t_gs = 0.0;
+                let dbg = std::env::var_os("PIPE_DEBUG").is_some();
+                let mut by = [0f64; 3];
                 for batch in rx {
                     let t = std::time::Instant::now();
                     for c in batch {
-                        c.apply(&mut gs.0);
+                        if dbg {
+                            let k = match c {
+                                GsCmd::Kick(_) => 0,
+                                GsCmd::Feed(..) => 1,
+                                GsCmd::FeedQ(..) => 2,
+                            };
+                            let t = std::time::Instant::now();
+                            c.apply(&mut gs.0);
+                            by[k] += t.elapsed().as_secs_f64();
+                        } else {
+                            c.apply(&mut gs.0);
+                        }
                     }
                     t_gs += t.elapsed().as_secs_f64();
+                }
+                if dbg {
+                    eprintln!(
+                        "[pipeline] GS thread: XGKICKs {:.2} ms, DIRECT {:.2} ms, texture loads {:.2} ms",
+                        by[0] * 1e3,
+                        by[1] * 1e3,
+                        by[2] * 1e3
+                    );
                 }
                 (gs, t_gs)
             });
@@ -638,7 +672,7 @@ impl Pipeline {
     /// concrete, fed.
     fn feed_kicks(&mut self, world: &World, assets: &Assets, k: &[Vec<Q>], img: pkt::vif::Image, st: &mut FrameStats) -> f64 {
         st.groups += 1;
-        let Ok(stream) = pkt::vif::stream_full(world, assets, k, self.selects.as_deref(), Some(img)) else {
+        let Ok(stream) = pkt::vif::stream_cached(world, assets, k, self.selects.as_deref(), Some(img), &mut self.reads) else {
             return 0.0;
         };
         let words: Vec<u32> = stream.iter().map(|w| self.reloc.concrete(*w)).collect();

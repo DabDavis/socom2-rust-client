@@ -442,7 +442,7 @@ fn main() {
         }
         print_times(&t, w0.elapsed().as_secs_f64());
         let g = &s.pipe.gs;
-        eprintln!("PATH3 loads skipped {} ({} qw)", g.loads_skipped, g.loads_skipped_qw);
+        eprintln!("GS: transfers skipped (memory already as they leave it) {} ({} bytes)", g.xfers_skipped, g.xfers_skipped_bytes);
         return;
     }
     window::run(iso_path, map, grey, texmgr);

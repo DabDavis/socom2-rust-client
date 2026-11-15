@@ -305,25 +305,11 @@ fn blocks_sig(mem: &LocalMem, blocks: &[(u32, u32)]) -> u64 {
     h
 }
 
-/// What a transfer that only writes registers and memory reads of the GS's state (its path's
-/// parser, the transfer's progress, the registers IMAGE and TRXDIR read) and what it leaves
-/// beyond its register writes (the parser, the progress): [`Gs::gif_feed_load`].
-#[derive(Clone, PartialEq)]
-struct Snap {
-    path: GifPath,
-    trx: Trx,
-    xfer: [u64; 3],
-}
-
-/// A transfer [`Gs::gif_feed_load`] has seen: its path and quadwords, the state it read and
-/// left, its register writes in order, and each block it wrote with the block's generation
-/// once it had.
-struct LoadEntry {
-    path: usize,
-    words: Vec<[u32; 4]>,
-    before: Snap,
-    after: Snap,
-    writes: Vec<(u8, u64)>,
+/// A whole host -> local transfer as [`Gs::image`] last stored it: its destination and pixels,
+/// and each block it wrote with the block's generation once it had.
+struct XferEntry {
+    dest: [u32; 7],
+    words: Vec<u32>,
     blocks: Vec<(u32, u32)>,
 }
 
@@ -401,15 +387,12 @@ pub struct Gs {
     ctx_serial: u64,
     tex_serial: u64,
     tcache: HashMap<TexKey, TexEntry>,
-    /// [`Gs::gif_feed_load`]'s transfers by the hash of their words, and while one is recorded
-    /// whether it did anything but write registers and memory (a kick, a CLUT load, a local ->
-    /// host or local -> local transfer: each reads state the entry does not hold).
-    loads: HashMap<u64, LoadEntry>,
-    impure: bool,
-    rec_writes: Option<Vec<(u8, u64)>>,
-    /// Transfers [`Gs::gif_feed_load`] skipped, and their quadwords.
-    pub loads_skipped: u64,
-    pub loads_skipped_qw: u64,
+    /// Host -> local transfers seen whole in one IMAGE ([`Gs::image`]), by the hash of their
+    /// destination and pixels.
+    xfers: HashMap<u64, XferEntry>,
+    /// Whole transfers skipped (their memory already as they would leave it), and their bytes.
+    pub xfers_skipped: u64,
+    pub xfers_skipped_bytes: u64,
 }
 
 impl Default for Gs {
@@ -441,11 +424,9 @@ impl Gs {
             ctx_serial: 0,
             tex_serial: 0,
             tcache: HashMap::new(),
-            loads: HashMap::new(),
-            impure: false,
-            rec_writes: None,
-            loads_skipped: 0,
-            loads_skipped_qw: 0,
+            xfers: HashMap::new(),
+            xfers_skipped: 0,
+            xfers_skipped_bytes: 0,
         }
     }
 
@@ -455,9 +436,6 @@ impl Gs {
 
     /// One register write (gs.c's gs_write).
     pub fn write(&mut self, reg: u8, v: u64) {
-        if let Some(w) = self.rec_writes.as_mut() {
-            w.push((reg, v));
-        }
         if !(0x01..=0x05).contains(&reg) && reg != 0x0A && reg != 0x0C && reg != 0x0D {
             self.dirty();
         }
@@ -531,7 +509,6 @@ impl Gs {
     /// TEX0's CLUT load (gs.c's load_clut, as its reference load_clut_ref reads it: the memo and
     /// fast paths give the same buffer).
     fn load_clut(&mut self, tex0: u64) {
-        self.impure = true; // reads CBP0/CBP1, and memory
         let t = Tex0::from(tex0);
         let t8 = t.psm == psm::T8 || t.psm == psm::T8H;
         match t.cld {
@@ -604,9 +581,6 @@ impl Gs {
         let (sx, sy) = (bits(r.trxpos, 0, 11) as i32, bits(r.trxpos, 16, 11) as i32);
         let (dx, dy) = (bits(r.trxpos, 32, 11) as i32, bits(r.trxpos, 48, 11) as i32);
         let (w, h) = (bits(r.trxreg, 0, 12) as i32, bits(r.trxreg, 32, 12) as i32);
-        if dir != 0 {
-            self.impure = true;
-        }
         if dir == 1 {
             // local -> host, packed in the source's format, the last quadword padded
             let nb = psm::bits(spsm);
@@ -742,7 +716,65 @@ impl Gs {
 
     /// [`Gs::image`]'s pixels of `NB` bits out of whole quadwords, as `trx_pixel` would store
     /// them one by one: a quadword is taken whole once begun, none after the transfer ends.
+    ///
+    /// A transfer begun and ended in `words` is skipped when it would change nothing: the same
+    /// destination and pixels as one stored before, and every block that one wrote untouched
+    /// since (its generation as the store left it) and held by no GPU buffer (`watch_fb`: a
+    /// write there makes the back end re-read memory). Each store puts a fixed value at a fixed
+    /// place, so memory already holds what the transfer would leave; only the written blocks'
+    /// generations do not move (the texture cache then keeps decodes it would have found equal
+    /// by their bytes).
     fn image_run<const NB: u32>(&mut self, words: &[u32]) {
+        let t = self.trx;
+        let per = 32 / NB;
+        let npx = t.w.max(0) as u64 * t.h.max(0) as u64;
+        // the words the whole transfer takes: whole quadwords
+        let need = (npx.div_ceil(per as u64).div_ceil(4) * 4) as usize;
+        let whole = t.active && t.x == 0 && t.y == 0 && npx > 0 && words.len() >= need;
+        let mut key = None;
+        if whole {
+            let dest = [t.dpsm, t.dbp, t.dbw, t.dx as u32, t.dy as u32, t.w as u32, t.h as u32];
+            let data = &words[..need];
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &d in dest.iter().chain(data) {
+                h = (h ^ d as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            if let Some(e) = self.xfers.get(&h)
+                && e.dest == dest
+                && e.words.as_slice() == data
+                && e.blocks
+                    .iter()
+                    .all(|&(b, g)| self.mem.blkgen[b as usize] == g && !self.mem.is_fb_watched(b))
+            {
+                (self.trx.x, self.trx.y, self.trx.active) = (0, t.h, false);
+                self.xfers_skipped += 1;
+                self.xfers_skipped_bytes += npx * NB as u64 / 8;
+                return;
+            }
+            key = Some((h, dest, need));
+        }
+        let mut written: Vec<u32> = Vec::new();
+        self.image_store::<NB>(words, key.is_some().then_some(&mut written));
+        if let Some((h, dest, need)) = key {
+            written.sort_unstable();
+            written.dedup();
+            let blocks = written.iter().map(|&b| (b, self.mem.blkgen[b as usize])).collect();
+            if self.xfers.len() >= 8192 {
+                self.xfers.clear();
+            }
+            self.xfers.insert(
+                h,
+                XferEntry {
+                    dest,
+                    words: words[..need].to_vec(),
+                    blocks,
+                },
+            );
+        }
+    }
+
+    /// [`Gs::image_run`]'s stores; the blocks touched listed into `blocks` when given.
+    fn image_store<const NB: u32>(&mut self, words: &[u32], mut blocks: Option<&mut Vec<u32>>) {
         let t = &mut self.trx;
         let mem = &mut self.mem;
         let (dpsm, dbp, dbw, dx, dy, w, h) = (t.dpsm, t.dbp, t.dbw, t.dx, t.dy, t.w, t.h);
@@ -761,6 +793,9 @@ impl Gs {
                         if b != blk {
                             mem.touch_n(blk, n);
                             (blk, n) = (b, 0);
+                            if let Some(l) = blocks.as_mut() {
+                                l.push(b & (crate::mem::NBLOCKS as u32 - 1));
+                            }
                         }
                         n += 1;
                     }
@@ -784,19 +819,16 @@ impl Gs {
 
     /// PACKED RGBAQ: the colour, with the Q that ST left (gs.c's gs_rgbaq_packed).
     pub fn rgbaq_packed(&mut self, r: u32, g: u32, b: u32, a: u32) {
-        self.impure = true; // reads Q
         self.regs.rgbaq = r as u64 | (g as u64) << 8 | (b as u64) << 16 | (a as u64) << 24 | (self.q.to_bits() as u64) << 32;
     }
     /// PACKED ST: S and T, and Q into the internal Q (gs.c's gs_st_packed).
     pub fn st_packed(&mut self, s: u32, t: u32, q: u32) {
-        self.impure = true; // not a register write
         self.regs.st = s as u64 | (t as u64) << 32;
         self.q = f32::from_bits(q);
     }
 
     /// A vertex: XYZ(F)2 kicks, XYZ(F)3 does not (gs.c's gs_vertex_packed).
     pub fn vertex(&mut self, x: u32, y: u32, z: u32, f: u32, has_f: bool, kick: bool) {
-        self.impure = true; // reads the vertex registers and the queue
         let r = &self.regs;
         let ty = bits(r.prim, 0, 3);
         let mut v = Vtx {
@@ -1092,7 +1124,6 @@ impl Gs {
     }
 
     fn kick(&mut self, kind: Kind, v: [Vtx; 3]) {
-        self.impure = true;
         let mut ctx = self.context();
         let n = self.stats.kicks;
         if let Some(s) = self.sampler_script.as_mut() {
@@ -1174,8 +1205,25 @@ impl Gs {
 
     /// Words on a GIF path (gif.c's gif_feed).
     pub fn gif_feed(&mut self, p: usize, w: &[u32]) {
-        for &word in w {
+        let mut i = 0;
+        while i < w.len() {
             let g = &mut self.paths[p];
+            // IMAGE at a quadword's start: every whole quadword of the tag here in one call (the
+            // held quadword left as the last one, as word by word leaves it)
+            if g.in_tag && g.flg >= 2 && g.nq == 0 && w.len() - i >= 4 {
+                let n = (g.nloop as usize).min((w.len() - i) / 4);
+                let qs = &w[i..i + 4 * n];
+                g.q.copy_from_slice(&qs[qs.len() - 4..]);
+                g.nloop -= n as u32;
+                if g.nloop == 0 {
+                    g.in_tag = false;
+                }
+                i += 4 * n;
+                self.image(qs);
+                continue;
+            }
+            let word = w[i];
+            i += 1;
             g.q[g.nq as usize] = word;
             g.nq += 1;
             if !g.in_tag {
@@ -1237,107 +1285,6 @@ impl Gs {
                 self.image(&q);
             }
         }
-    }
-
-    fn snap(&self, p: usize) -> Snap {
-        Snap {
-            path: self.paths[p],
-            trx: self.trx,
-            xfer: [self.regs.bitbltbuf, self.regs.trxpos, self.regs.trxreg],
-        }
-    }
-
-    /// Quadwords on a path -- a texture load, sent again every frame as the game does --
-    /// skipped when sending them could change nothing: the same quadwords as a transfer seen
-    /// before, what it read of the GS's state (its path's parser, the transfer's progress,
-    /// BITBLTBUF/TRXPOS/TRXREG) as it was then, and every block it wrote untouched since (its
-    /// generation as that transfer left it), none of them held by a GPU buffer (`watch_fb`: a
-    /// write there makes the back end re-read memory). Memory then already holds what the
-    /// transfer would write (each write puts fixed values at fixed places); its register writes
-    /// are made again and the parser and progress set as it left them. Only a transfer that does
-    /// nothing but store registers and write memory by IMAGE is kept: a vertex, a TEX0 (its
-    /// CLUT load), RGBAQ/ST in PACKED (they read or write Q) or a local -> host / local -> local
-    /// transfer reads state the entry does not hold. What differs from feeding it: the written
-    /// blocks' generations do not move -- the texture cache then keeps its decodes of them,
-    /// which it would have found equal by their bytes. True when skipped.
-    pub fn gif_feed_load(&mut self, p: usize, q: &[[u32; 4]]) -> bool {
-        if self.tag_log.is_some() || q.is_empty() {
-            self.gif_feed(p, q.as_flattened());
-            return false;
-        }
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ p as u64;
-        for w in q {
-            h = (h ^ (w[0] as u64 | (w[1] as u64) << 32)).wrapping_mul(0x0100_0000_01b3);
-            h = (h ^ (w[2] as u64 | (w[3] as u64) << 32)).wrapping_mul(0x0100_0000_01b3);
-        }
-        let now = self.snap(p);
-        if let Some(e) = self.loads.get_mut(&h)
-            && e.path == p
-            && e.before == now
-            && e.words.as_slice() == q
-            && e.blocks
-                .iter()
-                .all(|&(b, g)| self.mem.blkgen[b as usize] == g && !self.mem.is_fb_watched(b))
-        {
-            let (writes, after) = (std::mem::take(&mut e.writes), e.after.clone());
-            for &(r, v) in &writes {
-                self.write(r, v);
-            }
-            self.loads.get_mut(&h).unwrap().writes = writes;
-            self.paths[p] = after.path;
-            self.trx = after.trx;
-            self.dirty();
-            self.loads_skipped += 1;
-            self.loads_skipped_qw += q.len() as u64;
-            return true;
-        }
-        if std::env::var_os("GS_LOAD_DEBUG").is_some() {
-            match self.loads.get(&h) {
-                None => eprintln!("[gs] load {h:016x} {} qw: new", q.len()),
-                Some(e) => eprintln!(
-                    "[gs] load {h:016x}: before {} words {} blocks {}/{} fb {}",
-                    e.before == now,
-                    e.words.as_slice() == q,
-                    e.blocks.iter().filter(|&&(b, g)| self.mem.blkgen[b as usize] != g).count(),
-                    e.blocks.len(),
-                    e.blocks.iter().filter(|&&(b, _)| self.mem.is_fb_watched(b)).count()
-                ),
-            }
-        }
-        let gens = self.mem.blkgen.clone();
-        self.impure = false;
-        self.rec_writes = Some(Vec::new());
-        self.gif_feed(p, q.as_flattened());
-        let writes = self.rec_writes.take().unwrap_or_default();
-        if self.impure {
-            if std::env::var_os("GS_LOAD_DEBUG").is_some() {
-                eprintln!("[gs] load {h:016x}: impure");
-            }
-            self.loads.remove(&h);
-            return false;
-        }
-        let blocks: Vec<(u32, u32)> = gens
-            .iter()
-            .zip(&self.mem.blkgen)
-            .enumerate()
-            .filter(|(_, (a, b))| a != b)
-            .map(|(k, (_, &b))| (k as u32, b))
-            .collect();
-        if self.loads.len() >= 32 {
-            self.loads.clear();
-        }
-        self.loads.insert(
-            h,
-            LoadEntry {
-                path: p,
-                words: q.to_vec(),
-                before: now,
-                after: self.snap(p),
-                writes,
-                blocks,
-            },
-        );
-        false
     }
 
     /// PATH1's parser set back at an XGKICK (gif.c's gif_path1_kick).

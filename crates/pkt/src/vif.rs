@@ -31,6 +31,91 @@ pub fn stream_full(
     selects: Option<&crate::frame::Selects>,
     image: Option<Image>,
 ) -> Result<Vec<Word>, i32> {
+    walk(world, assets, kicks, selects, image, None)
+}
+
+/// A small fast hasher for the read cache's integer keys (FxHash's multiply-rotate).
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+
+/// An archive's quadwords as [`stream_full`] reads them for a `ref` (`mdl_q`: the textured
+/// selects, relocated words and blend copies resolved), kept across walks: they depend only on the
+/// world's archives and textures, which a loaded world does not change. Tied to one world (its
+/// address and its archives' list); another world, or [`Reads::clear`], empties it. A caller that
+/// changes a world's archives in place must clear it.
+#[derive(Default)]
+pub struct Reads {
+    world: (usize, usize),
+    map: std::collections::HashMap<(u16, u32, u32), std::rc::Rc<[Word]>, FxBuild>,
+    /// archive id -> index in `world.mdls`
+    index: std::collections::HashMap<usize, usize, FxBuild>,
+}
+
+impl Reads {
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.index.clear();
+    }
+}
+
+/// [`stream_full`] with the archive reads kept in `reads` (the same words).
+pub fn stream_cached(
+    world: &World,
+    assets: &Assets,
+    kicks: &[Vec<Q>],
+    selects: Option<&crate::frame::Selects>,
+    image: Option<Image>,
+    reads: &mut Reads,
+) -> Result<Vec<Word>, i32> {
+    let id = (world as *const World as usize, world.mdls.as_ptr() as usize);
+    if reads.world != id {
+        reads.clear();
+        reads.world = id;
+    }
+    walk(world, assets, kicks, selects, image, Some(reads))
+}
+
+fn walk(
+    world: &World,
+    assets: &Assets,
+    kicks: &[Vec<Q>],
+    selects: Option<&crate::frame::Selects>,
+    image: Option<Image>,
+    mut reads: Option<&mut Reads>,
+) -> Result<Vec<Word>, i32> {
     let all: Vec<Q> = kicks.iter().flatten().copied().collect();
     let mut out = vec![];
     let mut i = 0;
@@ -54,6 +139,33 @@ pub fn stream_full(
             }
             0 | 3 | 4 => {
                 if qwc != 0 {
+                    if let (Word::P(Ptr::Mdl { mdl, pos }), Some(r)) = (t[1], reads.as_deref_mut()) {
+                        let key = (mdl, pos, qwc as u32);
+                        if let Some(d) = r.map.get(&key) {
+                            out.extend_from_slice(d);
+                        } else {
+                            if r.index.is_empty() {
+                                // the first archive of an id, as `read`'s `find` takes it
+                                for (k, m) in world.mdls.iter().enumerate() {
+                                    r.index.entry(m.id).or_insert(k);
+                                }
+                            }
+                            let m = r.index.get(&(mdl as usize)).map(|&k| &world.mdls[k]).ok_or(-1)?;
+                            let d: Vec<Word> = (0..qwc)
+                                .map(|k| crate::frame::mdl_q(world, assets, m, pos as usize + 16 * k))
+                                .collect::<Option<Vec<Q>>>()
+                                .ok_or(-1)?
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                            out.extend_from_slice(&d);
+                            r.map.insert(key, d.into());
+                        }
+                        if id == 0 {
+                            break;
+                        }
+                        continue;
+                    }
                     let d = match (t[1], image) {
                         (Word::P(Ptr::Image(a)), Some(img)) => (0..qwc as u32).map(|k| img(a + 16 * k).map(q)).collect::<Option<Vec<Q>>>(),
                         _ => read(world, assets, t[1], qwc, selects),
