@@ -10,8 +10,11 @@
 //! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
 //! ```
 //!
-//! The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_NO_CULL=1`: the walk without RenderNode's
-//! FOV cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
+//! The frame is RenderWorld's whole (`Pipeline::world_frame`, held to op 17: the grid's cells and
+//! clutter, the entities in ring order from the camera, the landmarks, the alpha pass in depth order
+//! with its own texture list). The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_OP15=1`: op 15's
+//! walk instead (every atom, no cells or clutter); with it `VIEW_NO_CULL=1` drops RenderNode's FOV
+//! cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
 //! Space/C up/down (Shift: 4x faster), the mouse with the left button held (or the arrow keys)
 //! turns, `[` / `]` the previous / next map, P prints the camera as `--shot` JSON, F12 saves a
 //! PNG to `~/.cache/socom-view/`, Esc quits.
@@ -184,9 +187,16 @@ impl Scene {
 
     /// One frame, the picture left where it was drawn (the GPU's buffer).
     fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
-        let st = self
-            .pipe
-            .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        let st = if std::env::var_os("VIEW_OP15").is_some() {
+            self.pipe
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        } else {
+            self.pipe
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        };
+        if let Some(why) = &st.refused {
+            eprintln!("the frame stopped: {why}");
+        }
         t.pkt += st.t_pkt;
         t.vu += st.t_vu;
         t.gs += st.t_gs;
@@ -195,9 +205,16 @@ impl Scene {
 
     /// One frame; the displayed picture as RGBA (frames.c's read-out of GS memory).
     fn frame(&mut self, cam: &Fly, t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
-        let st = self
-            .pipe
-            .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        let st = if std::env::var_os("VIEW_OP15").is_some() {
+            self.pipe
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        } else {
+            self.pipe
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+        };
+        if let Some(why) = &st.refused {
+            eprintln!("the frame stopped: {why}");
+        }
         t.pkt += st.t_pkt;
         t.vu += st.t_vu;
         t.gs += st.t_gs;

@@ -18,8 +18,8 @@
 //! or specular map with no texture (null), the saved selects' 32 quadwords overrun, a mesh
 //! visual on a plain node. None of these occurs on the disc.
 //!
-//! **Not known** ([`Word::Unknown`], not compared): VuSpecularSetup's frame, crossed with
-//! the stack's leftovers in `func_00307700`.
+//! **Not known** ([`Word::Unknown`]): none since the port zeroes `func_00307700`'s unset `up`
+//! lanes (decomp e0e9b4c7); VuSpecularSetup's frame is computed.
 
 use crate::camera::Camera;
 use crate::spr::{Ptr, Q, Spr, Word, q, qf};
@@ -544,8 +544,13 @@ impl<'a> Frame<'a> {
         let qp = p + 1;
         self.copy_select(qp, tex)?;
         self.save_select(qp, tex, DEFAULT_BLEND)?;
-        for i in 6..10 {
-            self.spr.set(qp + i, [Word::Unknown; 4]);
+        // VuSpecularSetup: func_00307700(dir, unit_w) -- the up vector's unset lanes 0 (the port's
+        // Z_PORT, the axis the original means) -- times the model-to-world matrix
+        let look = specular_frame(&[band.f(0x20), band.f(0x24), band.f(0x28), band.f(0x2C)]);
+        let m = vu0::mul(&look, &self.st.m2w);
+        for i in 0..4u32 {
+            let r = i as usize * 4;
+            self.spr.set(qp + 6 + i, qf([m[r], m[r + 1], m[r + 2], m[r + 3]]));
         }
         self.spr.set_word(qp + 10, 0, Word::V(band.f(0x10).to_bits()));
         self.spr.set_word(qp + 10, 1, Word::V(band.f(0x30).to_bits()));
@@ -1050,6 +1055,46 @@ fn facade(kind: u32, view: &M44, out: &mut M44) {
         _ => return,
     }
     out[..12].copy_from_slice(&m[..12]);
+}
+
+/// `func_00307700(zd, (0, 0, 0, 1), out)` (zmath_main.cpp) on the port's libvu0: an up axis
+/// across the direction (x unless the direction leans more along z than x, then z; its other lanes
+/// 0 under the port's Z_PORT), `yd` their cross product normalised and turned up, then
+/// `sceVu0CameraMatrix(out, p, zd, yd)`: x = yd x zd and zd normalised, y = z x x, the rigid inverse.
+fn specular_frame(zd: &[f32; 4]) -> M44 {
+    let outer = |a: &[f32; 4], b: &[f32; 4]| {
+        [
+            a[1] * b[2] - b[1] * a[2],
+            a[2] * b[0] - b[2] * a[0],
+            a[0] * b[1] - b[0] * a[1],
+            0.0f32,
+        ]
+    };
+    let mut up = [0f32; 4];
+    if zd[0].abs() < zd[2].abs() {
+        up[0] = 1.0;
+    } else {
+        up[2] = 1.0;
+    }
+    up[3] = 1.0;
+    let mut yd = vu0::normalize(&outer(zd, &up));
+    if yd[1] < 0.0 {
+        yd[0] = -yd[0];
+        yd[1] = -yd[1];
+        yd[2] = -yd[2];
+    }
+    let mut m0 = vu0::IDENTITY;
+    let x = vu0::normalize(&outer(&yd, zd));
+    let z = vu0::normalize(zd);
+    let y = outer(&z, &x);
+    m0[0..4].copy_from_slice(&x);
+    m0[4..8].copy_from_slice(&y);
+    m0[8..12].copy_from_slice(&z);
+    // sceVu0TransMatrix by p = (0, 0, 0, 1): each lane plus 0
+    m0[12] += 0.0;
+    m0[13] += 0.0;
+    m0[14] += 0.0;
+    vu0::invers(&m0)
 }
 
 /// `CNode::GetRadius`: the root of the larger corner's squared length (its own box).

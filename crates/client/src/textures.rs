@@ -73,4 +73,20 @@ impl TextureSource for TexMgr {
     fn selects(&self) -> Option<Rc<Selects>> {
         Some(self.selects.clone())
     }
+
+    fn frame_alpha(&mut self, _assets: &Assets, buf: usize, list: &[pkt::frame::AlphaTex]) {
+        let m = &self.m;
+        let tid = |id: u32| m.texture((id >> 16) as usize, (id & 0xFFFF) as usize);
+        let mut all = vec![];
+        for a in list {
+            let own: Vec<usize> = a.textures.iter().filter_map(|&i| tid(i)).collect();
+            all.extend(if a.searched { m.with_mip_levels(&own) } else { own });
+            all.extend(a.material.and_then(tid));
+        }
+        let (t, p) = self.m.dyn_list(&all);
+        self.m.set_dyn_list(buf, &t, &p);
+        if let Some(lm) = self.m.light_map {
+            self.m.add_dyn_tex(buf, lm);
+        }
+    }
 }
