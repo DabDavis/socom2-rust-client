@@ -1,0 +1,9 @@
+[package]
+name = "gs"
+description = "The PS2 Graphics Synthesizer as the GIF stream drives it: the GIF parser, the registers, 4 MB of local memory with the PSM swizzles, transfers, CLUTs, texture decode, primitive assembly into draws, and gs.c's software rasteriser as the reference -- held to socom2-native-port's gs.c on recorded fields"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

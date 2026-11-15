@@ -11,4 +11,5 @@ publish = false
 [workspace.dependencies]
 iso = { path = "crates/iso" }
 gamez = { path = "crates/gamez" }
+gs = { path = "crates/gs" }
 oracle = { path = "crates/oracle" }
