@@ -25,6 +25,8 @@
 //! `params` or `points` key is shorter than the read.
 
 use crate::zar::{Fetched, Key, Zar};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const PARAMS: usize = 0x60;
 
@@ -32,11 +34,18 @@ pub const TYPE_INSTANCE: u16 = 2;
 pub const TYPE_LIGHT: u16 = 8;
 pub const TYPE_LENS_FLARE: u16 = 9;
 
+pub const F_ACTIVE: u32 = 1;
+pub const F_DYNAMIC_MOTION: u32 = 1 << 1;
 pub const F_DYNAMIC_LIGHT: u32 = 1 << 2;
+pub const F_LANDMARK: u32 = 1 << 3;
 pub const F_TRANSPARENT: u32 = 1 << 7;
+pub const F_BUMPMAP: u32 = 1 << 11;
 pub const F_HAS_DI: u32 = 1 << 12;
+pub const F_SHADOW: u32 = 1 << 19;
+pub const F_CHAR_COMMON: u32 = 1 << 21;
 pub const F_HAS_VISUALS: u32 = 1 << 23;
 pub const F_HAS_MESH: u32 = 1 << 24;
+pub const F_CLUTTER: u32 = 1 << 28;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Visual {
@@ -55,7 +64,18 @@ pub struct Visual {
     /// `m_lodMesh`: each view's buffer head, as its position in the `_MDL.ZED`'s
     /// data ([`crate::vis::Mdl`]), or none (set by the hookup).
     pub views: Vec<Option<usize>>,
+    /// The archive the views are in ([`crate::vis::Mdl::id`]), once a hookup set one.
+    pub mdl: Option<usize>,
+    /// `m_dynTexList`'s texture handles as the hookup's selects listed them (ids, each
+    /// once; the detail layers' are not modelled).
+    pub textures: Vec<u32>,
 }
+
+/// A visual as nodes hold it: shared. `CNode::_Copy` gives a copy the same plain
+/// visuals (`AddVisual` counting a reference), so a view a hookup adds to a model's
+/// visual is its instances' too; the holders are the `Rc`'s strong count, which is
+/// what `CVisual::Release` counts down.
+pub type VisRef = Rc<RefCell<Visual>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Di {
@@ -78,6 +98,10 @@ pub enum Kind {
     LensFlare,
     /// An instance of the named model.
     Instance,
+    /// The world (type 6).
+    World,
+    /// A grid cell (type 10).
+    Cell,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,16 +112,52 @@ pub struct Node {
     pub region_mask: u32,
     /// An instance's model.
     pub model_name: Option<Vec<u8>>,
-    pub visuals: Vec<Visual>,
+    pub visuals: Vec<VisRef>,
     pub dis: Vec<Di>,
     pub children: Vec<Node>,
     /// `m_vid`: the view this node draws (the hookup sets an instance's).
     pub vid: i16,
     /// A mesh model's hookup (`hookupMesh`).
     pub mesh: Option<crate::vis::MeshHook>,
+    /// `m_model`: the model an instance is of, by its name (the model's own spelling).
+    pub model: Option<Vec<u8>>,
+    /// An instance's place in the order `CNode::CreateInstance` made them (its
+    /// model's `m_list` holds these), so the hookups can find it again.
+    pub serial: Option<u32>,
+    /// `m_socom2_a1`'s bit 2: an instance of a common-character model, or a node the
+    /// world made one (`CopyParams` gives its copies a bump map for it).
+    pub character: bool,
+    /// Added somewhere with `m_shadow` set: `AddChild` made it a shadow caster
+    /// (`UpdateShadowCasters` switches it off at the load's end).
+    pub caster: bool,
+    /// Flag bits (word 0x5C) the game never writes on this node, leaving what its
+    /// allocator found: `m_mtx_is_identity` (bit 29) of a node `new CNode` makes and
+    /// `InitNodeParams` fills (a cell, the world, a copy -- nothing copies the bit).
+    /// Held 0 here; not comparable.
+    pub unset: u32,
 }
 
 impl Node {
+    /// `new CNode` (or a light, a lens flare) with these params, nothing else set.
+    pub fn new(kind: Kind, name: Vec<u8>, params: [u8; PARAMS]) -> Node {
+        Node {
+            kind,
+            name,
+            params,
+            region_mask: 0,
+            model_name: None,
+            visuals: vec![],
+            dis: vec![],
+            children: vec![],
+            vid: 0,
+            mesh: None,
+            model: None,
+            serial: None,
+            character: false,
+            caster: false,
+            unset: 0,
+        }
+    }
     pub fn ty(&self) -> u16 {
         u16::from_le_bytes([self.params[0x58], self.params[0x59]])
     }
@@ -106,6 +166,14 @@ impl Node {
     }
     pub fn set_flags(&mut self, f: u32) {
         self.params[0x5C..0x60].copy_from_slice(&f.to_le_bytes());
+    }
+    pub fn set_ty(&mut self, t: u16) {
+        self.params[0x58..0x5A].copy_from_slice(&t.to_le_bytes());
+    }
+    pub fn set_matrix(&mut self, m: &[f32; 16]) {
+        for (i, x) in m.iter().enumerate() {
+            self.params[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
     }
     pub fn matrix(&self) -> [f32; 16] {
         std::array::from_fn(|i| f32::from_le_bytes(self.params[4 * i..4 * i + 4].try_into().unwrap()))
@@ -116,13 +184,29 @@ impl Node {
     }
     /// `GetMesh`: the first visual, if it is a mesh (type 1).
     pub fn is_mesh(&self) -> bool {
-        self.visuals.first().is_some_and(|v| v.ty == 1)
+        self.visuals.first().is_some_and(|v| v.borrow().ty == 1)
     }
     /// Every node, preorder.
     pub fn walk(&self, f: &mut impl FnMut(&Node)) {
         f(self);
         for c in &self.children {
             c.walk(f);
+        }
+    }
+    /// Every node, preorder, mutably.
+    pub fn walk_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
+        f(self);
+        for c in &mut self.children {
+            c.walk_mut(f);
+        }
+    }
+    /// `CNode::FindChild(name, deep)`: among the children (exact name), then below
+    /// each in turn -- never the node itself.
+    pub fn find_child_mut(&mut self, name: &[u8]) -> Option<&mut Node> {
+        let i = self.children.iter().position(|c| c.name == name);
+        match i {
+            Some(i) => Some(&mut self.children[i]),
+            None => self.children.iter_mut().find_map(|c| c.find_child_mut(name)),
         }
     }
 }
@@ -140,32 +224,38 @@ pub fn default_params() -> [u8; PARAMS] {
     p
 }
 
-/// Something that resolves an instance's `model_name` (`CWorld::GetModel`): the
-/// model's own node, which the instance copies. None skips the instance, as the
-/// game does for a model it has not loaded.
+/// What resolves an instance's `model_name`: `CNode::CreateInstance(io)`'s
+/// `CWorld::GetModel(name)`, then `CreateInstance(model, 0, 0)` -- the model's copy,
+/// listed on the model (the world's [`crate::world`] does both). `Ok(None)` skips
+/// the instance, as the game does for a model it has not loaded; `Err` refuses the
+/// read (a copy the game would make out of memory the data does not describe).
 pub trait Models {
-    fn model(&self, name: &[u8]) -> Option<&Node>;
+    fn instance(&mut self, name: &[u8]) -> Result<Option<Node>, Refused>;
 }
+
+/// A read this side will not follow (see the module that says so).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refused;
 
 /// No models loaded (the oracle's op 12: no library).
 pub struct NoModels;
 impl Models for NoModels {
-    fn model(&self, _: &[u8]) -> Option<&Node> {
-        None
+    fn instance(&mut self, _: &[u8]) -> Result<Option<Node>, Refused> {
+        Ok(None)
     }
 }
 
-struct Reader<'a> {
+struct Reader<'a, 'm> {
     zar: &'a Zar,
-    models: &'a dyn Models,
+    models: RefCell<&'m mut dyn Models>,
 }
 
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
 
-impl Reader<'_> {
-    fn fetch(&self, key: &Key, name: &[u8], size: usize) -> Fetched<'_> {
+impl<'a> Reader<'a, '_> {
+    fn fetch(&self, key: &Key, name: &[u8], size: usize) -> Fetched<'a> {
         match key.find(name) {
             Some(k) => self.zar.fetch_size(k, size),
             None => Fetched::Failed, // Fetch(0, ...): OpenKey(0) answers 0
@@ -230,6 +320,8 @@ impl Reader<'_> {
             matrix_id,
             key: key.name.clone().unwrap_or_default(),
             views: vec![],
+            mdl: None,
+            textures: vec![],
         })
     }
 
@@ -274,7 +366,7 @@ impl Reader<'_> {
                         f |= F_HAS_MESH;
                     }
                     f |= F_HAS_VISUALS;
-                    n.visuals.push(v);
+                    n.visuals.push(Rc::new(RefCell::new(v)));
                 }
             }
         }
@@ -290,15 +382,12 @@ impl Reader<'_> {
         Some(())
     }
 
-    /// `ReadChildren`: each child read and `AddChild`ed (a child with visuals marks this node).
+    /// `ReadChildren`: each child read and `AddChild`ed.
     fn children(&self, key: &Key, n: &mut Node, depth: u32) -> Option<()> {
         if let Some(cs) = key.find(b"children") {
             for k in &cs.children {
                 if let Some(c) = self.read(k, depth + 1)? {
-                    if c.flags() & F_HAS_VISUALS != 0 {
-                        n.set_flags(n.flags() | F_HAS_VISUALS);
-                    }
-                    n.children.push(c);
+                    add_child(n, c);
                 }
             }
         }
@@ -321,18 +410,7 @@ impl Reader<'_> {
             if let Fetched::Read(b) = self.fetch(key, b"bbox", 24) {
                 params[0x40..0x58].copy_from_slice(b);
             }
-            let mut n = Node {
-                kind: Kind::Node,
-                name,
-                params,
-                region_mask: 0,
-                model_name: None,
-                visuals: vec![],
-                dis: vec![],
-                children: vec![],
-                vid: 0,
-                mesh: None,
-            };
+            let mut n = Node::new(Kind::Node, name, params);
             self.data(key, &mut n)?;
             self.children(key, &mut n, depth)?;
             return Some(Some(n));
@@ -348,20 +426,10 @@ impl Reader<'_> {
             _ => return Some(None),
         };
         if kind == Kind::Instance {
-            return Some(self.instance(key, params, region_mask));
+            return self.instance(key, params, region_mask);
         }
-        let mut n = Node {
-            kind: kind.clone(),
-            name,
-            params,
-            region_mask,
-            model_name: None,
-            visuals: vec![],
-            dis: vec![],
-            children: vec![],
-            vid: 0,
-            mesh: None,
-        };
+        let mut n = Node::new(kind.clone(), name, params);
+        n.region_mask = region_mask;
         self.data(key, &mut n)?;
         if kind == Kind::Light {
             // CLight::Read: no children; SetMinRange then SetMaxRangeSq, each UpdateBBox: the box
@@ -385,46 +453,63 @@ impl Reader<'_> {
         Some(Some(n))
     }
 
-    /// `CNode::CreateInstance(io)`: none when no such model is loaded. The instance
-    /// is the model's copy (its visuals shared), its params and region the key's,
-    /// type 2, then its own visuals and DIs.
-    fn instance(&self, key: &Key, params: [u8; PARAMS], region_mask: u32) -> Option<Node> {
-        let model_name = self.fetch_string(key, b"model_name");
-        let m = self.models.model(model_name.as_deref()?)?;
-        let mut n = m.clone();
-        n.kind = Kind::Instance;
+    /// `CNode::CreateInstance(io)`: `Some(None)` when no such model is loaded. The
+    /// instance is the model's copy ([`Models::instance`]), then the key's params
+    /// over it whole (its copied flags with them) and its region, type 2, then its
+    /// own visuals and DIs (`ReadDataBegin`, which names it after its key).
+    fn instance(&self, key: &Key, params: [u8; PARAMS], region_mask: u32) -> Option<Option<Node>> {
+        let Some(model_name) = self.fetch_string(key, b"model_name") else {
+            return Some(None); // GetModel(0)
+        };
+        let made = self.models.borrow_mut().instance(&model_name);
+        let Some(mut n) = made.ok()? else { return Some(None) };
         n.params = params;
-        n.params[0x58..0x5A].copy_from_slice(&TYPE_INSTANCE.to_le_bytes());
+        n.unset = 0;
+        n.set_ty(TYPE_INSTANCE);
         n.region_mask = region_mask;
-        n.model_name = model_name;
         n.name = key.name.clone().unwrap_or_default();
-        // (the copy's exact rules -- CNode::_Copy, CreateInstance(model, ...) -- are op 14's)
         self.data(key, &mut n)?;
-        Some(n)
+        Some(Some(n))
     }
 }
 
+/// `CNode::AddChild(child)` as a read makes it: a child with `m_shadow` a shadow
+/// caster, then listed; one with visuals marks the parent.
+pub fn add_child(n: &mut Node, mut c: Node) {
+    if c.flags() & F_SHADOW != 0 {
+        c.caster = true;
+    }
+    if c.flags() & F_HAS_VISUALS != 0 {
+        n.set_flags(n.flags() | F_HAS_VISUALS);
+    }
+    n.children.push(c);
+}
+
 /// `CModel::Create(io, 0)` over a model's key (the one under `models`).
-pub fn read_model(zar: &Zar, key: &Key, models: &dyn Models) -> Option<Node> {
-    let r = Reader { zar, models };
+pub fn read_model(zar: &Zar, key: &Key, models: &mut dyn Models) -> Option<Node> {
+    let r = Reader {
+        zar,
+        models: RefCell::new(models),
+    };
     if key.find(b"matrix").is_some() || key.find(b"bbox").is_some() {
         return None;
     }
     let params = r.nparams(key)?;
     let region_mask = r.fetch_u32(key, b"regionmask", 0);
-    let mut n = Node {
-        kind: Kind::Model,
-        name: key.name.clone().unwrap_or_default(),
-        params,
-        region_mask,
-        model_name: None,
-        visuals: vec![],
-        dis: vec![],
-        children: vec![],
-        vid: 0,
-        mesh: None,
-    };
+    let mut n = Node::new(Kind::Model, key.name.clone().unwrap_or_default(), params);
+    n.region_mask = region_mask;
     r.data(key, &mut n)?;
     r.children(key, &mut n, 0)?;
     Some(n)
+}
+
+/// `CNode::Read(io, parent)` over a key outside a model (the world's `light_list`
+/// and `world_tree`): `Some(None)` for a node the game does not make. The node is
+/// not yet added to its parent.
+pub fn read_node(zar: &Zar, key: &Key, models: &mut dyn Models) -> Option<Option<Node>> {
+    let r = Reader {
+        zar,
+        models: RefCell::new(models),
+    };
+    r.read(key, 0)
 }

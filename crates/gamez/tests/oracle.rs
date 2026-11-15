@@ -405,7 +405,7 @@ fn every_model() {
                 continue;
             }
             let where_ = format!("{name}:{}", String::from_utf8_lossy(&kn));
-            let mine = gamez::node::read_model(&z, k, &gamez::node::NoModels).unwrap_or_else(|| panic!("{where_}: refused"));
+            let mine = gamez::node::read_model(&z, k, &mut gamez::node::NoModels).unwrap_or_else(|| panic!("{where_}: refused"));
             let theirs = o
                 .model(&name, ver, &kn)
                 .unwrap_or_else(|| panic!("{where_}: the oracle's Create failed"));
@@ -496,6 +496,7 @@ fn vnode_diff(
     }
     let mut delta = None;
     for (j, (tv, mv)) in t.visuals.iter().zip(&m.visuals).enumerate() {
+        let mv = mv.borrow();
         if tv.utype != mv.ty as u8 as i32 || tv.flags != mv.flags {
             return Some(format!(
                 "{here}: visual {j} type/flags {}/{:#x} vs {}/{:#x}",
@@ -581,7 +582,7 @@ fn every_model_hooked_up() {
             let keys: Vec<&Key> = g.root.find(b"models").map(|l| l.children.iter().collect()).unwrap_or_default();
             assert_eq!(keys.len(), theirs.2.len(), "{geo}: models");
             for (k, t) in keys.iter().zip(&theirs.2) {
-                let mine = gamez::node::read_model(&g, k, &gamez::node::NoModels);
+                let mine = gamez::node::read_model(&g, k, &mut gamez::node::NoModels);
                 assert_eq!(mine.is_some(), t.is_some(), "{geo}:{}: created", k.name_str());
                 let (Some(mut m), Some(t)) = (mine, t) else { continue };
                 let where_ = format!("{geo}:{}", String::from_utf8_lossy(&m.name));
@@ -616,7 +617,7 @@ fn every_model_hooked_up() {
                     let got = oracle::OracleMesh {
                         matrices: hook.map_or(0, |h| h.matrices),
                         lods: 1,
-                        views: m.visuals[0].views.len() as u32,
+                        views: m.visuals[0].borrow().views.len() as u32,
                         head_ofs: hook.map_or(-1, |h| (h.head - h.block) as i32),
                         in_place: if block.is_some() {
                             hook.map_or(0, |h| (Some(h.block) == block) as i32)
@@ -637,7 +638,7 @@ fn every_model_hooked_up() {
                     let mut c = 0;
                     m.walk(&mut |n| {
                         c += n.visuals.len();
-                        nview += n.visuals.iter().filter(|v| v.views.iter().any(Option::is_some)).count();
+                        nview += n.visuals.iter().filter(|v| v.borrow().views.iter().any(Option::is_some)).count();
                     });
                     c
                 };
@@ -649,4 +650,299 @@ fn every_model_hooked_up() {
     }
     eprintln!("{ngeo} GEOs, {nmodel} models hooked up ({nmesh} meshes), {nview} visuals given buffers, {ndrop} dropped: all agree");
     assert!(nmodel > 0);
+}
+
+/// A head in a world: [`same_head`], but a select resolved to a texture (kind 5)
+/// compared by its kind alone (the rest is the texture's DMA reference, a pointer).
+fn same_head_textured(theirs: &[u8], mdl: &gamez::vis::Mdl, at: usize, delta: &mut Option<u32>) -> Result<(), String> {
+    let mut t = theirs.to_vec();
+    let mine = mdl.head(at).ok_or("no head")?;
+    if mine.len() == t.len() {
+        for q in 1..t.len() / 16 {
+            if mdl.textured.contains_key(&(at + 16 * q)) {
+                if t[16 * q + 2] != 5 {
+                    return Err(format!("select {q}: resolved here, kind {} in the oracle", t[16 * q + 2]));
+                }
+                t[16 * q..16 * q + 16].copy_from_slice(&mine[16 * q..16 * q + 16]);
+            }
+            if mdl.blends.contains_key(&(at + 16 * q)) {
+                // a blend list copied out (8): its word the copy's address
+                t[16 * q + 4..16 * q + 8].copy_from_slice(&mine[16 * q + 4..16 * q + 8]);
+            }
+        }
+    }
+    same_head(&t, mdl, at, delta)
+}
+
+/// op 14's model tree against this side's: every node's name, params, view, model,
+/// visuals (type, flags, sub-mesh, each view's head where its hookup put it).
+/// Params with the flag bits the game leaves unwritten ([`gamez::node::Node::unset`]) cleared.
+fn masked(p: &[u8], unset: u32) -> Vec<u8> {
+    let mut p = p.to_vec();
+    let f = u32::from_le_bytes(p[0x5C..0x60].try_into().unwrap()) & !unset;
+    p[0x5C..0x60].copy_from_slice(&f.to_le_bytes());
+    p
+}
+
+fn wvnode_diff(m: &gamez::node::Node, t: &oracle::OracleVNode, mdls: &[gamez::vis::Mdl], path: &str, nviews: &mut usize) -> Option<String> {
+    let here = format!("{path}/{}", String::from_utf8_lossy(&m.name));
+    if t.name.as_deref() != Some(&m.name[..]) {
+        return Some(format!(
+            "{here}: name {:?}",
+            t.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned())
+        ));
+    }
+    let tparams = masked(&t.params, m.unset);
+    if tparams != masked(&m.params, m.unset) {
+        let i = tparams.iter().zip(&m.params).position(|(x, y)| x != y).unwrap();
+        return Some(format!(
+            "{here}: params differ at {i:#x}: {:02x?} vs mine {:02x?}",
+            &tparams[i & !3..(i & !3) + 4],
+            &m.params[i & !3..(i & !3) + 4]
+        ));
+    }
+    if t.vid != m.vid as i32 || t.model != m.model || t.pre != -1 {
+        return Some(format!("{here}: vid/model {}/{:?} vs {}/{:?}", t.vid, t.model, m.vid, m.model));
+    }
+    if t.visuals.len() != m.visuals.len() {
+        return Some(format!("{here}: {} visuals vs {}", t.visuals.len(), m.visuals.len()));
+    }
+    for (j, (tv, mv)) in t.visuals.iter().zip(&m.visuals).enumerate() {
+        let mv = mv.borrow();
+        if tv.utype != mv.ty as u8 as i32 || tv.flags != mv.flags {
+            return Some(format!(
+                "{here}: visual {j} type/flags {}/{:#x} vs {}/{:#x}",
+                tv.utype, tv.flags, mv.ty, mv.flags
+            ));
+        }
+        if let Some(s) = tv.sub
+            && s != (mv.matrix_id.unwrap_or(0xABCD) as i32, 0)
+        {
+            return Some(format!("{here}: visual {j} sub-mesh {s:?}"));
+        }
+        if tv.views.len() != mv.views.len() {
+            return Some(format!("{here}: visual {j}: {} views vs {}", tv.views.len(), mv.views.len()));
+        }
+        let mut delta = None;
+        for (k, (a, b)) in tv.views.iter().zip(&mv.views).enumerate() {
+            match (a, b) {
+                (None, None) => {}
+                (Some((ofs, head)), Some(at)) => {
+                    let Some(mdl) = mv.mdl.and_then(|i| mdls.get(i)) else {
+                        return Some(format!("{here}: visual {j} view {k}: no archive"));
+                    };
+                    let Some(&block) = mdl.owner.get(at) else {
+                        return Some(format!("{here}: visual {j} view {k}: a head no hookup made ready"));
+                    };
+                    if *ofs as i64 != *at as i64 - block as i64 {
+                        return Some(format!("{here}: visual {j} view {k}: at {ofs} vs {}", *at as i64 - block as i64));
+                    }
+                    if let Err(e) = same_head_textured(head, mdl, *at, &mut delta) {
+                        return Some(format!("{here}: visual {j} view {k}: {e}"));
+                    }
+                    *nviews += 1;
+                }
+                _ => return Some(format!("{here}: visual {j} view {k}: {:?} vs {:?}", a.as_ref().map(|x| x.0), b)),
+            }
+        }
+    }
+    if t.children.len() != m.children.len() {
+        return Some(format!(
+            "{here}: {} children vs {} ({:?} / {:?})",
+            t.children.len(),
+            m.children.len(),
+            t.children
+                .iter()
+                .map(|c| String::from_utf8_lossy(c.name.as_deref().unwrap_or_default()).into_owned())
+                .collect::<Vec<_>>(),
+            m.children
+                .iter()
+                .map(|c| String::from_utf8_lossy(&c.name).into_owned())
+                .collect::<Vec<_>>()
+        ));
+    }
+    m.children
+        .iter()
+        .zip(&t.children)
+        .find_map(|(c, tc)| wvnode_diff(c, tc, mdls, &here, nviews))
+}
+
+/// op 14's world tree against this side's.
+fn wnode_diff(m: &gamez::node::Node, t: &oracle::OracleWNode, path: &str, count: &mut usize) -> Option<String> {
+    let here = format!("{path}/{}", String::from_utf8_lossy(&m.name));
+    *count += 1;
+    if t.name.as_deref() != Some(&m.name[..]) {
+        return Some(format!(
+            "{here}: name {:?}",
+            t.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned())
+        ));
+    }
+    let tparams = masked(&t.params, m.unset);
+    if tparams != masked(&m.params, m.unset) {
+        let i = tparams.iter().zip(&m.params).position(|(x, y)| x != y).unwrap();
+        return Some(format!(
+            "{here}: params differ at {i:#x}: {:02x?} vs mine {:02x?}",
+            &tparams[i & !3..(i & !3) + 4],
+            &m.params[i & !3..(i & !3) + 4]
+        ));
+    }
+    if (t.region_mask, &t.model_name, &t.model, t.vid) != (m.region_mask, &m.model_name, &m.model, m.vid as i32) {
+        return Some(format!(
+            "{here}: region/modelname/model/vid {:#x}/{:?}/{:?}/{} vs {:#x}/{:?}/{:?}/{}",
+            t.region_mask, t.model_name, t.model, t.vid, m.region_mask, m.model_name, m.model, m.vid
+        ));
+    }
+    if t.children.len() != m.children.len() {
+        return Some(format!(
+            "{here}: {} children vs {} ({:?} / {:?})",
+            t.children.len(),
+            m.children.len(),
+            t.children
+                .iter()
+                .take(6)
+                .map(|c| String::from_utf8_lossy(c.name.as_deref().unwrap_or_default()).into_owned())
+                .collect::<Vec<_>>(),
+            m.children
+                .iter()
+                .take(6)
+                .map(|c| String::from_utf8_lossy(&c.name).into_owned())
+                .collect::<Vec<_>>()
+        ));
+    }
+    m.children
+        .iter()
+        .zip(&t.children)
+        .find_map(|(c, tc)| wnode_diff(c, tc, &here, count))
+}
+
+/// Every instance where it is: its serial, its name, view and parent's name.
+fn instances_of(n: &gamez::node::Node, parent: Option<&[u8]>, out: &mut std::collections::HashMap<u32, oracle::OracleInstance>) {
+    if let Some(s) = n.serial {
+        out.insert(s, (Some(n.name.clone()), n.vid as i32, parent.map(<[u8]>::to_vec)));
+    }
+    for c in &n.children {
+        instances_of(c, Some(&n.name), out);
+    }
+}
+
+#[test]
+fn every_world() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let mut e = gamez::world::Engine::new();
+    let (mut nmap, mut nlib, mut nmodel, mut ninst, mut nnode, mut nland, mut nview, mut nwinst) = (0, 0, 0, 0, 0, 0, 0, 0);
+    for zdb in disc_names(&f, ".ZDB") {
+        if zdb.to_ascii_uppercase().ends_with("APACHE00.ZDB") {
+            continue;
+        }
+        let game = zdb.to_ascii_lowercase();
+        let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
+        f.mount(Some(&game)).unwrap();
+        o.package(&game);
+        let theirs = o.world(&db).unwrap();
+        let mine = e.load_world(&mut f, &db).unwrap_or_else(|| panic!("{db}: refused"));
+        assert_eq!(mine.as_ref().map(|w| w.loaded), theirs.1.as_ref().map(|_| theirs.0), "{db}: loaded");
+        let (Some(w), Some(t)) = (mine, theirs.1) else {
+            panic!("{db}: the world's .zed did not open");
+        };
+        assert!(w.loaded && theirs.0, "{db}: LoadWorld failed");
+        nmap += 1;
+        let a = &e.assets;
+        assert_eq!(
+            a.libs.iter().map(|l| l.name.clone()).collect::<Vec<_>>(),
+            t.libs.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(),
+            "{db}: the libraries"
+        );
+        let mut where_inst = std::collections::HashMap::new();
+        instances_of(&w.tree, None, &mut where_inst);
+        for l in &w.landmarks {
+            instances_of(l, None, &mut where_inst);
+        }
+        for lib in &a.libs {
+            for m in &lib.models {
+                instances_of(&m.node, None, &mut where_inst);
+            }
+        }
+        for n in &a.leaked {
+            instances_of(n, None, &mut where_inst);
+        }
+        for (ml, tl) in a.libs.iter().zip(&t.libs) {
+            let wl = format!("{db}:{}", String::from_utf8_lossy(&ml.name));
+            nlib += 1;
+            assert_eq!(
+                (
+                    Some(ml.root_name().to_vec()),
+                    ml.autoload as i32,
+                    ml.phase,
+                    ml.textures.len() as u32,
+                    ml.palettes as u32
+                ),
+                (tl.root.clone(), tl.autoload, tl.phase, tl.textures, tl.palettes),
+                "{wl}: root, autoload, phase, textures, palettes"
+            );
+            assert_eq!(ml.models.len(), tl.models.len(), "{wl}: models");
+            for (mm, tm) in ml.models.iter().zip(&tl.models) {
+                let wm = format!("{wl}:{}", String::from_utf8_lossy(&mm.node.name));
+                nmodel += 1;
+                assert_eq!(mm.force as i32, tm.force, "{wm}: m_bForceExport");
+                let insts: Vec<_> = mm
+                    .list
+                    .iter()
+                    .map(|s| {
+                        where_inst
+                            .get(s)
+                            .cloned()
+                            .unwrap_or_else(|| panic!("{wm}: instance {s} is nowhere"))
+                    })
+                    .collect();
+                assert_eq!(insts, tm.instances, "{wm}: m_list");
+                ninst += insts.len();
+                assert_eq!(mm.node.is_mesh(), tm.meshrec.is_some(), "{wm}: a mesh");
+                if let Some(rec) = &tm.meshrec {
+                    let hook = mm.node.mesh.as_ref();
+                    let mdl = mm.node.visuals[0].borrow().mdl.and_then(|i| w.mdls.get(i));
+                    let got = oracle::OracleMesh {
+                        matrices: hook.map_or(0, |h| h.matrices),
+                        lods: 1,
+                        views: mm.node.visuals[0].borrow().views.len() as u32,
+                        head_ofs: hook.map_or(-1, |h| (h.head - h.block) as i32),
+                        in_place: -1,
+                        head: hook.and_then(|h| mdl.and_then(|z| z.head(h.head))).map(<[u8]>::to_vec),
+                    };
+                    let mut r = rec.clone();
+                    // a resolved name (5) by its kind alone
+                    if let (Some(h), Some(z), Some(th), Some(gh)) = (hook, mdl, r.head.as_mut(), got.head.as_ref()) {
+                        for q in 1..th.len().min(gh.len()) / 16 {
+                            if z.textured.contains_key(&(h.head + 16 * q)) && th[16 * q + 2] == 5 {
+                                th[16 * q..16 * q + 16].copy_from_slice(&gh[16 * q..16 * q + 16]);
+                            }
+                        }
+                    }
+                    assert_eq!(got, r, "{wm}: the mesh");
+                }
+                if let Some(d) = wvnode_diff(&mm.node, &tm.node, &w.mdls, &wl, &mut nview) {
+                    panic!("{d}");
+                }
+            }
+        }
+        let mut c = 0;
+        if let Some(d) = wnode_diff(&w.tree, &t.tree, &db, &mut c) {
+            panic!("{d}");
+        }
+        assert_eq!(w.landmarks.len(), t.landmarks.len(), "{db}: landmarks");
+        for (ml, tl) in w.landmarks.iter().zip(&t.landmarks) {
+            if let Some(d) = wnode_diff(ml, tl, &format!("{db}:landmark"), &mut c) {
+                panic!("{d}");
+            }
+        }
+        w.tree.walk(&mut |n| nwinst += n.serial.is_some() as usize);
+        nnode += c;
+        nland += w.landmarks.len();
+        o.world("");
+        f.mount(None);
+        o.package("");
+    }
+    eprintln!(
+        "{nmap} maps, {nlib} libraries, {nmodel} models ({ninst} instances listed, {nview} views' heads), {nnode} world nodes ({nwinst} instances), {nland} landmarks: all agree"
+    );
+    assert!(nmap > 0);
 }

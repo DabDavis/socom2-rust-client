@@ -27,9 +27,10 @@
 //! a console pointer, dereferenced), a blend list of 0 entries under a texture
 //! (the copy's do-while runs 65,536 times), `MESH_<name>_START` unread.
 
-use crate::node::{F_HAS_MESH, Node, TYPE_INSTANCE};
+use crate::node::{F_HAS_MESH, Node, TYPE_INSTANCE, Visual};
 use crate::zar::{Fetched, Key, Zar};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// The textures a select's name resolves against (`CWorld::GetTexHandle`).
 pub trait Textures {
@@ -61,6 +62,8 @@ pub struct MeshHook {
 
 /// An `_MDL.ZED` as the hookups leave it: the archive and its data, edited.
 pub struct Mdl {
+    /// What this archive is to its caller (a visual's [`crate::node::Visual::mdl`]).
+    pub id: usize,
     pub zar: Zar,
     pub data: Vec<u8>,
     /// Select words made absolute, each by the block whose address the game added.
@@ -106,6 +109,7 @@ impl Mdl {
     pub fn new(zar: Zar) -> Mdl {
         let data = zar.data().to_vec();
         Mdl {
+            id: 0,
             zar,
             data,
             relocated: HashMap::new(),
@@ -137,9 +141,11 @@ impl Mdl {
         tex.find(name).or_else(|| tex.find(NULL_TEXTURE))
     }
 
-    /// `CVisual::SetBuffer(buf, vid, block)`: the view's head, made ready once.
-    fn set_buffer(&mut self, views: &mut [Option<usize>], head: usize, vid: usize, block: usize, tex: &dyn Textures) -> Option<()> {
-        *views.get_mut(vid)? = Some(head);
+    /// `CVisual::SetBuffer(buf, vid, block)`: the view's head, made ready once (the
+    /// textures its names resolve to listed on the visual then).
+    fn set_buffer(&mut self, v: &mut Visual, head: usize, vid: usize, block: usize, tex: &dyn Textures) -> Option<()> {
+        *v.views.get_mut(vid)? = Some(head);
+        v.mdl = Some(self.id);
         if *self.data.get(head + 2)? != 0 {
             return Some(());
         }
@@ -154,6 +160,9 @@ impl Mdl {
                 6 => {
                     t = self.find_texture(tex, block.checked_add(word)?);
                     if let Some(id) = t {
+                        if !v.textures.contains(&id) {
+                            v.textures.push(id);
+                        }
                         // the select becomes the texture's VU reference (the console's pointers: the id here)
                         let q = self.data.get_mut(p..p + 16)?;
                         q.fill(0);
@@ -258,7 +267,9 @@ impl Mdl {
                 lit: false,
             };
             for j in 0..node.visuals.len() {
-                node.visuals[j].views.push(None);
+                let vis = Rc::clone(&node.visuals[j]);
+                let mut vis = vis.borrow_mut();
+                vis.views.push(None);
                 let name = format!("N{ni:03}_I{i:03}_V{j:02}");
                 let mut ok = self.fetch_off(w, &format!("{name}_L"), &mut off);
                 if ok {
@@ -269,9 +280,8 @@ impl Mdl {
                 if !ok {
                     i = 0;
                     iv.vid = 0;
-                    let v = &mut node.visuals[j].views;
-                    if v.len() > 1 {
-                        v.pop();
+                    if vis.views.len() > 1 {
+                        vis.views.pop();
                     }
                     ok = self.fetch_off(w, &format!("N{ni:03}_{j:03}"), &mut off);
                 }
@@ -279,10 +289,7 @@ impl Mdl {
                     drop.push(j);
                 } else {
                     let head = w.block.checked_add(off as usize)?;
-                    let mut views = std::mem::take(&mut node.visuals[j].views);
-                    let r = self.set_buffer(&mut views, head, i as usize, w.block, w.tex);
-                    node.visuals[j].views = views;
-                    r?;
+                    self.set_buffer(&mut vis, head, i as usize, w.block, w.tex)?;
                     result = true;
                 }
             }
@@ -292,7 +299,9 @@ impl Mdl {
         if w.instances == 0 || w.force || w.model_is_mesh {
             let mut lit = false;
             for j in 0..node.visuals.len() {
-                node.visuals[j].views.push(None);
+                let vis = Rc::clone(&node.visuals[j]);
+                let mut vis = vis.borrow_mut();
+                vis.views.push(None);
                 let name = format!("N{ni:03}_I000_V{j:02}");
                 let mut ok = self.fetch_off(w, &format!("{name}_L"), &mut off);
                 if ok {
@@ -314,10 +323,7 @@ impl Mdl {
                     }
                 }
                 let head = w.block.checked_add(off as usize)?;
-                let mut views = std::mem::take(&mut node.visuals[j].views);
-                let r = self.set_buffer(&mut views, head, 0, w.block, w.tex);
-                node.visuals[j].views = views;
-                r?;
+                self.set_buffer(&mut vis, head, 0, w.block, w.tex)?;
                 result = true;
             }
             if lit {
@@ -329,18 +335,21 @@ impl Mdl {
             if set.len() != drop.len() {
                 return None;
             }
-            let mut j = 0;
-            node.visuals.retain(|_| {
-                j += 1;
-                !set.contains(&(j - 1))
-            });
-            // DeleteVisual: the mesh flag from the visuals left
-            let mesh = node.visuals.iter().any(|v| v.ty == 1);
-            node.set_flags(if mesh {
-                node.flags() | F_HAS_MESH
-            } else {
-                node.flags() & !F_HAS_MESH
-            });
+            // DeleteVisual(v, true) in the drop list's order: off the list, a reference
+            // given back, and only a visual no other node holds deleted -- the mesh flag
+            // then made again from the visuals left (a copy's visual stays, the flag too)
+            let gone: Vec<Rc<std::cell::RefCell<Visual>>> = drop.iter().map(|&j| Rc::clone(&node.visuals[j])).collect();
+            for v in gone {
+                node.visuals.retain(|x| !Rc::ptr_eq(x, &v));
+                if Rc::strong_count(&v) == 1 {
+                    let mesh = node.visuals.iter().any(|v| v.borrow().ty == 1);
+                    node.set_flags(if mesh {
+                        node.flags() | F_HAS_MESH
+                    } else {
+                        node.flags() & !F_HAS_MESH
+                    });
+                }
+            }
         }
         for c in node.children.iter_mut() {
             if c.ty() != TYPE_INSTANCE && self.walk(w, c, depth + 1)? {
@@ -363,7 +372,8 @@ impl Mdl {
             Some(Fetched::Read(b)) => u32::from_le_bytes(b.try_into().unwrap()),
             _ => 0,
         };
-        model.visuals[0].views.push(None);
+        model.visuals[0].borrow_mut().views.push(None);
+        model.visuals[0].borrow_mut().mdl = Some(self.id);
         let head = usize::try_from(block as i64 + start as i64).ok()?;
         // SetMeshTextureSelects: once, the names resolved (no shortening here)
         if *self.data.get(head + 2)? == 0 {
@@ -374,6 +384,10 @@ impl Mdl {
                 if *self.data.get(p + 2)? == 6 {
                     let word = u32_at(&self.data, p + 4)? as usize;
                     if let Some(id) = self.find_texture(tex, block.checked_add(word)?) {
+                        let mut v = model.visuals[0].borrow_mut();
+                        if !v.textures.contains(&id) {
+                            v.textures.push(id);
+                        }
                         let q = &mut self.data[p..p + 16];
                         q.fill(0);
                         q[2] = 5;
