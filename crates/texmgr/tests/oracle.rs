@@ -161,13 +161,13 @@ fn compare_chain(m: &TexManager, mine: &Chain, o: &oracle::OracleChain, assets: 
 /// A texture decoded from its own bytes: what the GS should hold at its TEX0 once loaded. Texel
 /// (x, y) of the w x h upload; the CLUT entry i of a CSM1 load is the upload's 16-wide image at
 /// (i with bits 3 and 4 swapped) for 8 bits, (i % 8, i / 8) for 4 bits.
+#[allow(clippy::too_many_arguments)]
 fn reference(pix: &[u8], w: usize, x: usize, y: usize, fmt: u32, clut: Option<&[u8]>, cpsm: u32, ctx: &gs::tex::TexCtx) -> Option<u32> {
     let i = y * w + x;
     let entry = |e: usize, t8: bool| -> Option<u32> {
         let c = clut?;
         let pos = if t8 {
-            let j = (e & 0xE7) | ((e & 8) << 1) | ((e & 16) >> 1);
-            j
+            (e & 0xE7) | ((e & 8) << 1) | ((e & 16) >> 1)
         } else {
             (e >> 3) * 16 + (e & 7)
         };
@@ -200,6 +200,9 @@ struct GsStats {
     away: usize,
     csa: usize,
     aliased: usize,
+    clobbered: usize,
+    clobbered_texels: usize,
+    clut_clobbered: usize,
     caught: usize,
 }
 
@@ -213,14 +216,30 @@ fn gs_check(m: &TexManager, chain: &Chain, assets: &gamez::world::Assets, shift:
         g.gif_feed(3, q);
     }
     let mut bad = 0;
+    // each upload's destination (its BITBLTBUF and TRXREG, five and three quadwords before its ref)
+    // and the GS blocks it writes, to know what a LATER upload overwrote: the buffers pack items by
+    // gsWords, which does not follow the swizzle -- a 32x64 PSMT8 texture (8 blocks by count) writes
+    // blocks 0-3 and 8-11 of its page, so the next item, 8 blocks on, lands on its lower half
     let mut dbp_of = std::collections::HashMap::new();
-    for (k, r) in chain.refs.iter().enumerate() {
-        // the BITBLTBUF two quadwords... before: the cnt's third quadword holds DBP
-        let bb = chain.raw[r.at - 5];
-        let _ = k;
-        dbp_of.insert(r.data, bb[1] & 0x3FFF);
-    }
+    let mut writes: Vec<std::collections::HashSet<u32>> = vec![];
     for r in &chain.refs {
+        if r.offset != 0 {
+            writes.push(Default::default());
+            continue;
+        }
+        let (bb, rg) = (chain.raw[r.at - 5], chain.raw[r.at - 3]);
+        let (dbp, dbw, dpsm) = (bb[1] & 0x3FFF, bb[1] >> 16 & 0x3F, bb[1] >> 24 & 0x3F);
+        dbp_of.insert(r.data, dbp);
+        let mut set = std::collections::HashSet::new();
+        for y in 0..rg[1] as i32 {
+            for x in 0..rg[0] as i32 {
+                set.insert(gs::mem::LocalMem::block_of(dpsm, dbp, dbw, x, y));
+            }
+        }
+        writes.push(set);
+    }
+    let later = |k: usize, b: u32| writes[k + 1..].iter().any(|s| s.contains(&b));
+    for (k, r) in chain.refs.iter().enumerate() {
         let Data::Texture(t) = r.data else { continue };
         if r.offset != 0 {
             continue;
@@ -270,8 +289,22 @@ fn gs_check(m: &TexManager, chain: &Chain, assets: &gamez::world::Assets, shift:
         let (w, h) = (x.width as usize, x.height as usize);
         let (tw, th) = (1usize << ctx.tw, 1usize << ctx.th);
         let mut ok = true;
+        let mut clobbered = false;
+        let cblocks: Vec<u32> = (0..16)
+            .flat_map(|y| (0..16).map(move |x| (x, y)))
+            .map(|(x, y)| gs::mem::LocalMem::block_of(if t0.cpsm == 0 { psm::CT32 } else { psm::CT16 }, t0.cbp, 1, x, y))
+            .collect();
+        if gs::mem::psm::is_indexed(t0.psm) && cblocks.iter().any(|&b| later(k, b)) {
+            st.clut_clobbered += 1;
+            continue;
+        }
         for y in 0..h.min(th) {
             for xx in 0..w.min(tw) {
+                if later(k, gs::mem::LocalMem::block_of(t0.psm, t0.tbp, t0.tbw, xx as i32, y as i32)) {
+                    clobbered = true;
+                    st.clobbered_texels += (shift == 0) as usize;
+                    continue;
+                }
                 let want = reference(pix, w, xx, y, t0.psm, clut, t0.cpsm, &ctx);
                 if want != Some(dec[y * tw + xx]) {
                     if ok && shift == 0 {
@@ -289,15 +322,6 @@ fn gs_check(m: &TexManager, chain: &Chain, assets: &gamez::world::Assets, shift:
                             x.palette.map(|p| &m.pal[p]),
                             t0.cbp
                         );
-                        let idx = g.mem.rd(t0.psm, ctx.tbp, ctx.tbw, xx as i32, y as i32);
-                        let c = clut.unwrap();
-                        eprintln!(
-                            "idx {idx} want {} clut mem {:x} bytes {:02x?} gsclut {:x}",
-                            pix[y * w + xx],
-                            g.mem.rd(psm::CT16, t0.cbp, 1, 0, 0),
-                            &c[..8],
-                            g.clut.c16[idx as usize]
-                        );
                     }
                     ok = false;
                 }
@@ -311,6 +335,7 @@ fn gs_check(m: &TexManager, chain: &Chain, assets: &gamez::world::Assets, shift:
             }
         } else if shift == 0 {
             st.textures += 1;
+            st.clobbered += clobbered as usize;
         }
     }
     bad
@@ -406,9 +431,9 @@ fn every_world_texture_manager() {
     }
     eprintln!(
         "{nmap} maps, {nbuf} buffers, {nchain} chains ({nqw} quadwords, {nref} refs), {nhandle} handle addresses: all agree; \
-         through the GS {} textures ({} texels) decode equal, {} selects point away from their load, {} 4-bit with CSA and {} with an odd TBW over two page rows not compared; \
+         through the GS {} textures ({} texels) decode equal, {} selects point away from their load, {} with texels a later load overwrote ({} texels skipped), {} whose CLUT a later load overwrote, {} 4-bit with CSA and {} with an odd TBW over two page rows not compared; \
          negative control: a TEX0 one block off caught in {} buffers",
-        st.textures, st.texels, st.away, st.csa, st.aliased, st.caught
+        st.textures, st.texels, st.away, st.clobbered, st.clobbered_texels, st.clut_clobbered, st.csa, st.aliased, st.caught
     );
     assert!(nmap > 0);
     assert!(st.caught > 0, "negative control never caught");

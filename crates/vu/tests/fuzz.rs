@@ -44,8 +44,8 @@ const LNOP: u32 = VU_LOWER_NOP;
 const E: u32 = 1 << 30;
 /// Lower ops the timing turns on.
 const TIMING: [u8; 18] = [
-    L_DIV, L_SQRT, L_RSQRT, L_WAITQ, L_ELENG, L_ERLENG, L_WAITP, L_MFP, L_FMAND, L_FMEQ, L_FCAND, L_FCGET, L_ILW, L_IBEQ, L_IBNE,
-    L_IBLTZ, L_IBGEZ, L_IBGTZ,
+    L_DIV, L_SQRT, L_RSQRT, L_WAITQ, L_ELENG, L_ERLENG, L_WAITP, L_MFP, L_FMAND, L_FMEQ, L_FCAND, L_FCGET, L_ILW, L_IBEQ, L_IBNE, L_IBLTZ,
+    L_IBGEZ, L_IBGTZ,
 ];
 /// The lower ops the interpreter refuses (as the port's does).
 const UNIMPLEMENTED: [u8; 20] = [

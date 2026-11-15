@@ -553,6 +553,11 @@ impl Oracle {
     }
 }
 
+/// op 16: a library's textures' states and its palettes' (gsaddr, id).
+pub type OracleTexLib = (Vec<OracleTexState>, Vec<(u32, u32)>);
+/// op 16: a handle no library holds -- its texture's name, [width, height, format, m_size], pixels, state.
+pub type OracleExtra = (Vec<u8>, [u32; 4], bool, OracleTexState);
+
 /// op 16's response.
 #[derive(Debug, Default, PartialEq)]
 pub struct OracleTexMgr {
@@ -564,9 +569,9 @@ pub struct OracleTexMgr {
     pub phase: [[i32; 3]; 19],
     pub buffers: Vec<OracleBuffer>,
     /// per library: each texture's state, each palette's (gsaddr, id)
-    pub libs: Vec<(Vec<OracleTexState>, Vec<(u32, u32)>)>,
+    pub libs: Vec<OracleTexLib>,
     /// the handles no library holds: name, [width, height, format, m_size], has pixels, state
-    pub extra: Vec<Option<(Vec<u8>, [u32; 4], bool, OracleTexState)>>,
+    pub extra: Vec<Option<OracleExtra>>,
 }
 
 #[derive(Debug, Default, PartialEq)]
