@@ -1892,10 +1892,16 @@ const M_DIV: u8 = 40; // a s, b t, c fsf, d ftf
 fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     // Q's and P's visibility first, whatever the pair becomes
     if pp.ev & EV_Q != 0 {
-        out.push(Mop { kind: M_EVQ, ..Default::default() });
+        out.push(Mop {
+            kind: M_EVQ,
+            ..Default::default()
+        });
     }
     if pp.ev & EV_P != 0 {
-        out.push(Mop { kind: M_EVP, ..Default::default() });
+        out.push(Mop {
+            kind: M_EVP,
+            ..Default::default()
+        });
     }
     let whole = |out: &mut Vec<Mop>| {
         out.push(Mop {
@@ -1936,7 +1942,13 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
         L_LQ if o.lvf_ok => Some((Some(lo(M_LQ, is_, o.lt, 0, o.imm11)), o.lt)),
         L_LQ => Some((None, 0)),
         L_SQ => Some((Some(lo(M_SQ, it, o.ls, 0, o.imm11)), 0)),
-        L_LQI => Some((Some(Mop { f: o.lvf_ok as u8, ..lo(M_LQI, is_, o.lt, 0, 0) }), if o.lvf_ok { o.lt } else { 0 })),
+        L_LQI => Some((
+            Some(Mop {
+                f: o.lvf_ok as u8,
+                ..lo(M_LQI, is_, o.lt, 0, 0)
+            }),
+            if o.lvf_ok { o.lt } else { 0 },
+        )),
         L_SQI => Some((Some(lo(M_SQI, it, o.ls, 0, 0)), 0)),
         L_ILW => Some((Some(lo(M_ILW, is_, it, o.lfirst, o.imm11)), 0)),
         L_ILWR => Some((Some(lo(M_ILWR, is_, it, o.lfirst, 0)), 0)),
@@ -1957,7 +1969,13 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
         L_MFIR => Some((Some(lo(M_MFIR, is_, o.lt, 0, 0)), o.lt)),
         L_MTIR => Some((Some(lo(M_MTIR, o.ls, it, o.lfsf, 0)), 0)),
         L_XGKICK => Some((Some(lo(M_XGKICK, is_, 0, 0, 0)), 0)),
-        L_DIV => Some((Some(Mop { d: o.lftf, ..lo(M_DIV, o.ls, o.lt, o.lfsf, 0) }), 0)),
+        L_DIV => Some((
+            Some(Mop {
+                d: o.lftf,
+                ..lo(M_DIV, o.ls, o.lt, o.lfsf, 0)
+            }),
+            0,
+        )),
         _ => None,
     };
     let (Some(um), Some((lm, lvf))) = (um, lm) else {
@@ -2518,7 +2536,11 @@ impl Vu1 {
                 };
                 if let Some(id) = id {
                     let Plans {
-                        plans: all, pool, mops: allm, run, ..
+                        plans: all,
+                        pool,
+                        mops: allm,
+                        run,
+                        ..
                     } = &mut *plans;
                     let plan = &mut all[id as usize];
                     let (start, len) = (plan.start as usize, plan.len as usize);

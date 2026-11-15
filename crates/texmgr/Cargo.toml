@@ -1,0 +1,15 @@
+[package]
+name = "texmgr"
+description = "The texture manager (ztex_manager.cpp: CTexManager, CGSTexBuffer): the GS texture buffers a loaded world sets up, where their textures and palettes are relocated, the rewritten selects, and the DMA chains that load them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gamez.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true
+iso.workspace = true
+gs.workspace = true

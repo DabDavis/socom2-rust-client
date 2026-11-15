@@ -84,6 +84,10 @@ pub struct Lib {
     pub models: Vec<Model>,
     /// The textures themselves, as `CTexture::Read` left them (`textures`' order).
     pub texdata: Vec<crate::tex::Texture>,
+    /// The palettes, `m_palettes`' order: each as `CTexPalette::Read` left it, `None` where Read
+    /// answered false (the palette is listed all the same, its id then the constructor's
+    /// `m_palId` counter -- the history of every palette made before it, which nothing here keeps).
+    pub paldata: Vec<Option<crate::tex::Palette>>,
 }
 
 impl Lib {
@@ -247,6 +251,7 @@ impl Assets {
             palettes: 0,
             models: vec![],
             texdata: vec![],
+            paldata: vec![],
         });
         let i = self.libs.len() - 1;
         self.load_lib(files, i)?;
@@ -287,12 +292,12 @@ impl Assets {
         }
         if let Some(z) = open_zed(files, &lib_file(&name, "_pal"), crate::WORLD_VERSION) {
             // LoadPalettes_PS2: each key a palette, added whether its Read answers or not
-            self.libs[i].palettes = z.root.find(b"palettes").map_or(0, |p| {
-                for k in &p.children {
-                    let _ = crate::tex::read_palette(&z, k);
-                }
-                p.children.len()
-            });
+            let pals: Vec<_> = z
+                .root
+                .find(b"palettes")
+                .map_or(vec![], |p| p.children.iter().map(|k| crate::tex::read_palette(&z, k)).collect());
+            self.libs[i].palettes = pals.len();
+            self.libs[i].paldata = pals;
         }
         if let Some(z) = open_zed(files, &lib_file(&name, "_geo"), crate::WORLD_VERSION) {
             // LoadModels_PS2

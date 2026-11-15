@@ -57,6 +57,33 @@ that cannot fail will lie).
     (zRndrInit's 0xCD fill), so a VIF-only model of VU memory is wrong without the recording's
     EEMEM records. An UNPACK V3's w reads one element past the code's data (the buffer's stale
     word): a VIF replay must start from the whole buffer.
+- `texmgr` (op 16): **textures and palettes are shared between buffers** (a phase's B1 and B2 take the
+  same libraries): an address is whichever buffer placed it last, and a select is rewritten in place
+  -- one table of textures, buffers holding ids, the calls in the game's order. Op 16's commands
+  persist on the oracle's world, and **op 15 after an op 16 signal sends the RELOCATED selects**
+  (alone, op 15 sends Read's: no FIFO command runs in its prelude).
+  - `Load(false)` with a chain already built only RELOCATES (no overflow test) and keeps the old
+    chain's addresses; MakeChain tests overflow and skips what does not fit, UpdateTextureSelects does
+    not -- past a skipped item the select and the load part (none on the disc so far: 0 "away").
+  - A handle's `m_gsAddr` is the heap's until a Hookup or a signal writes it (the font's HUD buffers
+    are added, never hooked up): `Tex::handle_gs` is an Option and refused only where read (mip
+    parents to move).
+  - Hookup is passed the library explicitly by LoadWorld, `m_assetLib` by Load(true); a texture's
+    palette list order depends on whether an earlier buffer's Hookup already linked its palette (the
+    font's second buffer lists palettes by texture, then the rest).
+  - `CPipe::Flush` at LoadWorld's end empties both alpha buffers (lists, chain, packet storage): the
+    phase-11 libraries' Add and Hookup leave only their side effects.
+  - The shadow texture (`ShadowX_0`, CWorld's constructor, LoadGS with no pixels) has gsWords 0 (LoadGS
+    returns the count, nothing stores it) and an unset `m_size`; its TEX0 is SetupSpecialTextures'.
+  - dyntex.rdr is in each map's READERM.ZAR (MP1 `boundaries` 0.25, M51 0.24), which op 14's
+    environment never registers: there TexBufParams stay the constructor's (0.2, 0.6, 0.4, 0.8). The
+    game's own load has the archive: `TexManager::new(.., Some(x))` takes the boundary -- that path is
+    NOT yet held to the oracle.
+  - The oracle names a ref's data by the item whose buffer CONTAINS the pointer first: a second piece's
+    `data + 0x80000` equals another texture's start in the same archive buffer.
+  - The GS check must model the game's layout: odd-TBW indexed textures fold onto themselves, and
+    items packed by gsWords overlap in swizzled blocks (a 32x64 PSMT8 writes blocks 0-3 and 8-11), so a
+    later load overwrites part of an earlier one -- skipped by block, counted.
 - `overlay` runs the disc's own boot to decrypt the engine (never a decryptor of our own, never
   socom-unzipped's code: it is GPL-3.0, this repository MIT -- read it, write from the MIPS). Its
   traps:
