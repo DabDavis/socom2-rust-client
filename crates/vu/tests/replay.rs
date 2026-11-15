@@ -11,7 +11,8 @@
 //! passes. `cargo test --release -p vu --test replay -- --nocapture` for the counts.
 //!
 //! The negative controls plant a change in the model (rounding to nearest, a VF latency of 5, a
-//! flag delay of 3) and require the replay to catch it; the default model is untouched.
+//! flag delay of 3) or a fault in the interpreter's block plans (each plan's end forgets a ready
+//! time) and require the replay to catch it; the default model is untouched.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -447,6 +448,13 @@ fn negative_controls() {
             "flag delay 3",
             Model {
                 flag_delay: 3,
+                ..Model::default()
+            },
+        ),
+        (
+            "a fault planted in the block plans",
+            Model {
+                plan_fault: true,
                 ..Model::default()
             },
         ),

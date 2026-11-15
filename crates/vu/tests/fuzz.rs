@@ -267,10 +267,16 @@ fn compare(count: u64, seed: u64, plant: Option<Model>) -> (u64, Vec<String>, [u
         old.mem.copy_from_slice(&mem);
         let w: [u32; STATE_WORDS] = st.to_words();
         old.state = core_v0::VuState::from_words(&w);
+        // the reference runs the port's model the new one runs (a planted plan fault aside), or
+        // the random one when the plant is a model change in the new one only
+        let m = match plant {
+            Some(p) if p.plan_fault => p,
+            _ => model,
+        };
         old.model = core_v0::Model {
-            vf_latency: model.vf_latency,
-            flag_delay: model.flag_delay,
-            round_nearest: model.round_nearest,
+            vf_latency: m.vf_latency,
+            flag_delay: m.flag_delay,
+            round_nearest: m.round_nearest,
         };
         let mut pc = 0;
         for launch in 0..2 {
@@ -320,8 +326,8 @@ fn random_programs_run_as_the_first_interpreter() {
     assert_eq!(differ, 0, "the interpreter differs from its first form");
 }
 
-/// The control: a model planted in the new interpreter only (VF latency 3 against the reference's
-/// own) must be caught.
+/// The controls: a model planted in the new interpreter only (VF latency 3 against the
+/// reference's own), and a fault planted in its block plans, must be caught.
 #[test]
 fn a_planted_change_is_caught() {
     let (differ, _, _) = compare(
@@ -334,4 +340,14 @@ fn a_planted_change_is_caught() {
     );
     println!("VF latency 3 in the new interpreter only: {differ} of 500 programs differ");
     assert!(differ > 50);
+    let (differ, _, _) = compare(
+        2000,
+        11,
+        Some(Model {
+            plan_fault: true,
+            ..Model::default()
+        }),
+    );
+    println!("a fault planted in the block plans: {differ} of 2000 programs differ");
+    assert!(differ > 5, "the planted plan fault was not caught");
 }
