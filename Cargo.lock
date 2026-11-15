@@ -1391,6 +1391,7 @@ dependencies = [
  "gamez",
  "iso",
  "oracle",
+ "overlay",
  "vu",
 ]
 
@@ -1847,6 +1848,7 @@ dependencies = [
  "gs",
  "iso",
  "oracle",
+ "pkt",
 ]
 
 [[package]]
