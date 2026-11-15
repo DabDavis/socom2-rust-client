@@ -13,7 +13,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 
 1. **The data layer** (`gamez`), the oracle's ops one by one, each test reading the whole disc;
    textures and palettes (ops 10, 11) as the map loaders read them.
-2. **The world**: models (12), visuals and meshes (13), a
+2. **The world**: models (12) and visuals and meshes (13) done; a
    map's libraries, world tree and landmarks (14) -- the rules recorded in the port's oracle notes:
    the string table's walk, the flags set on load, the visual-key fallback
    (`N<i>_I<k>_V<j>[_L]`, failing it `N<i>_<j>`), instances resolving only against models already
@@ -27,7 +27,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | crate | what | held to |
 |---|---|---|
 | `iso` | ISO 9660 reader (eqoa-rust-client-vanilla's) | the disc |
-| `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch/FetchLIP, `package` CPackage, `files` CFileIO::Open's lookup, `tex` CTexture::Read and CTexPalette::Read | oracle ops 1-11 |
+| `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch/FetchLIP, `package` CPackage, `files` CFileIO::Open's lookup, `tex` CTexture::Read and CTexPalette::Read, `node` CModel::Create's scene graph, `vis` hookupVisuals / hookupMesh / SetBuffer | oracle ops 1-13 |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
 
 ## Status
@@ -43,13 +43,15 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 9 consts | CWorld::GetVersion | 0x10001 |
 | 10 texture | CTexture::Read: TEXTURE_PARAMS, format, palette id, GS words, TEX0/MIPTBP1/2 out of the GIF select, the pixels, the select | **agrees**: all 16,578 textures in every .zed on the disc and in the 34 packages (111 with mip levels) |
 | 11 palette | CTexPalette::Read: PALETTE_PARAMS, the id, the CLUT | **agrees**: all 14,846 palettes |
-| 12-14 | models, visuals, the world | next |
+| 12 model | CModel::Create: every node's params (the bits AddVisual / AddDI / AddChild turn on), region mask, visuals, DIs, children | **agrees**: all 5,628 models -- 44,141 nodes (194 lights), 36,129 visuals, 279,018 DIs |
+| 13 visuals | hookupVisuals / hookupMesh out of each library's `_MDL.ZED` (and `WORL_MDL.ZED`): node numbering, the key fallback, dropped visuals, every view's head as SetBuffer edits it | **agrees**: 230 GEOs, 5,556 models (560 meshes), 20,578 visuals' buffers, head for head |
+| 14 world | LoadWorld: the libraries, instances, the world tree, landmarks | next |
 
 ## Testing
 
 ```bash
 cargo test                       # unit tests; the oracle tests SKIP without the oracle or the disc
-cargo test --release -p gamez --test oracle -- --nocapture    # ~17 s, disc-wide
+cargo test --release -p gamez --test oracle -- --nocapture    # ~50 s, disc-wide
 ```
 
 The oracle tests need socom2-native-port built beside this repository (`../socom-port`,

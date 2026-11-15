@@ -222,6 +222,43 @@ impl Oracle {
         Some((ok, params, id, r.sized()))
     }
 
+    /// op 12: `CModel::Create` of `models/<name>` (no library: instances skipped).
+    pub fn model(&mut self, path: &str, dir: i32, name: &[u8]) -> Option<OracleNode> {
+        let (st, mut r) = self.call(12, &[zarargs(path, dir, 1), name.to_vec()].concat());
+        if st == 0 {
+            return None;
+        }
+        assert_eq!(r.u(), 0x60, "tag_NODE_PARAMS is not 0x60 bytes on the host");
+        Some(r.node())
+    }
+
+    /// op 13: every model of a `_GEO.ZED` created, then hooked up out of the
+    /// `_MDL.ZED` ("worldmodel" out of `worl`, "" for none): (mdl opened, worl
+    /// opened, each model or `None` where Create failed).
+    pub fn visuals(&mut self, geo: &str, dir: i32, mdl: &str, worl: &str) -> Option<(bool, bool, Vec<Option<OracleHooked>>)> {
+        let p = [zarargs(geo, dir, 1), s(mdl.as_bytes()), s(worl.as_bytes())].concat();
+        let (st, mut r) = self.call(13, &p);
+        if st == 0 {
+            return None;
+        }
+        let (okm, okw, n) = (r.i() != 0, r.i() != 0, r.u());
+        let models = (0..n)
+            .map(|_| {
+                if r.i() == 0 {
+                    return None;
+                }
+                let (size, mesh) = (r.i(), r.i() != 0);
+                let meshrec = mesh.then(|| r.mesh());
+                Some(OracleHooked {
+                    size,
+                    meshrec,
+                    node: r.vnode(),
+                })
+            })
+            .collect();
+        Some((okm, okw, models))
+    }
+
     /// op 9: `CWorld::GetVersion()`.
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
@@ -230,6 +267,61 @@ impl Oracle {
 
 /// op 11's palette: (ok, PALETTE_PARAMS, the id, the CLUT -- `None` when not ok).
 pub type OraclePalette = (bool, [u8; 8], u32, Option<Vec<u8>>);
+
+/// op 12's node (`put_node`).
+#[derive(Debug, PartialEq)]
+pub struct OracleNode {
+    pub name: Option<Vec<u8>>,
+    pub params: Vec<u8>,
+    pub region_mask: u32,
+    pub model_name: Option<Vec<u8>>,
+    pub visuals: u32,
+    pub dis: u32,
+    pub children: Vec<OracleNode>,
+}
+
+/// op 13's model: its key's size in its archive (-1 none), a mesh's record, the tree.
+#[derive(Debug)]
+pub struct OracleHooked {
+    pub size: i32,
+    pub meshrec: Option<OracleMesh>,
+    pub node: OracleVNode,
+}
+
+/// `put_mesh`.
+#[derive(Debug, PartialEq, Clone)]
+pub struct OracleMesh {
+    pub matrices: u32,
+    pub lods: u32,
+    pub views: u32,
+    /// The head's offset in the buffer, -1 none.
+    pub head_ofs: i32,
+    /// The buffer the key's block (1), not (0), not known (-1).
+    pub in_place: i32,
+    pub head: Option<Vec<u8>>,
+}
+
+/// `put_vnode`.
+#[derive(Debug)]
+pub struct OracleVNode {
+    pub name: Option<Vec<u8>>,
+    pub params: Vec<u8>,
+    pub vid: i32,
+    pub model: Option<Vec<u8>>,
+    pub pre: i32,
+    pub visuals: Vec<OracleVisual>,
+    pub children: Vec<OracleVNode>,
+}
+
+#[derive(Debug)]
+pub struct OracleVisual {
+    pub utype: i32,
+    pub flags: u32,
+    /// A sub-mesh's (matrix index, mesh: 0 none, 1 the model's, 2 another).
+    pub sub: Option<(i32, i32)>,
+    /// Each view: (the head's offset in the block, its quadwords), or none.
+    pub views: Vec<Option<(i32, Vec<u8>)>>,
+}
 
 /// op 10's texture: the registers 0 where the select has none, the buffers
 /// `None` where the pointer is null.
@@ -305,6 +397,62 @@ impl Reader {
     pub fn sized(&mut self) -> Option<Vec<u8>> {
         let n = self.i();
         (n >= 0).then(|| self.take(n as usize).to_vec())
+    }
+    pub fn node(&mut self) -> OracleNode {
+        let name = self.bytes();
+        let params = self.take(0x60).to_vec();
+        let (region_mask, model_name, visuals, dis) = (self.u(), self.bytes(), self.u(), self.u());
+        let n = self.u();
+        OracleNode {
+            name,
+            params,
+            region_mask,
+            model_name,
+            visuals,
+            dis,
+            children: (0..n).map(|_| self.node()).collect(),
+        }
+    }
+    pub fn mesh(&mut self) -> OracleMesh {
+        let (matrices, lods, views, head_ofs, in_place) = (self.u(), self.u(), self.u(), self.i(), self.i());
+        OracleMesh {
+            matrices,
+            lods,
+            views,
+            head_ofs,
+            in_place,
+            head: self.sized(),
+        }
+    }
+    pub fn vnode(&mut self) -> OracleVNode {
+        let name = self.bytes();
+        let params = self.take(0x60).to_vec();
+        let (vid, model, pre) = (self.i(), self.bytes(), self.i());
+        let nv = self.u();
+        let visuals = (0..nv)
+            .map(|_| {
+                let (utype, flags) = (self.i(), self.u());
+                let sub = (utype == 2).then(|| (self.i(), self.i()));
+                let n = self.u();
+                let views = (0..n)
+                    .map(|_| {
+                        let ofs = self.i();
+                        (ofs >= 0).then(|| (ofs, self.sized().unwrap_or_default()))
+                    })
+                    .collect();
+                OracleVisual { utype, flags, sub, views }
+            })
+            .collect();
+        let n = self.u();
+        OracleVNode {
+            name,
+            params,
+            vid,
+            model,
+            pre,
+            visuals,
+            children: (0..n).map(|_| self.vnode()).collect(),
+        }
     }
     pub fn key(&mut self) -> Key {
         let name = self.bytes();

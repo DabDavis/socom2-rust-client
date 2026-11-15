@@ -345,3 +345,308 @@ fn every_texture_and_palette() {
     eprintln!("{nzed} texture/palette lists, {ntex} textures ({nmip} with mip levels), {npal} palettes: all agree");
     assert!(ntex > 0 && npal > 0);
 }
+
+fn as_oracle(n: &gamez::node::Node) -> oracle::OracleNode {
+    oracle::OracleNode {
+        name: Some(n.name.clone()),
+        params: n.params.to_vec(),
+        region_mask: n.region_mask,
+        model_name: n.model_name.clone(),
+        visuals: n.visuals.len() as u32,
+        dis: n.dis.len() as u32,
+        children: n.children.iter().map(as_oracle).collect(),
+    }
+}
+
+/// The first difference between two node trees, as a path.
+fn node_diff(a: &oracle::OracleNode, b: &oracle::OracleNode, path: &str) -> Option<String> {
+    let here = format!("{path}/{}", String::from_utf8_lossy(a.name.as_deref().unwrap_or(b"?")));
+    if a.name != b.name || a.region_mask != b.region_mask || a.model_name != b.model_name || a.visuals != b.visuals || a.dis != b.dis {
+        return Some(format!(
+            "{here}: name/region/model/visuals/DIs {:?} vs {:?}",
+            (&a.region_mask, a.visuals, a.dis),
+            (&b.region_mask, b.visuals, b.dis)
+        ));
+    }
+    if a.params != b.params {
+        let i = a.params.iter().zip(&b.params).position(|(x, y)| x != y).unwrap();
+        return Some(format!(
+            "{here}: params differ from byte {i:#x}: {:02x?} vs {:02x?}",
+            &a.params[i & !3..(i & !3) + 4],
+            &b.params[i & !3..(i & !3) + 4]
+        ));
+    }
+    if a.children.len() != b.children.len() {
+        return Some(format!("{here}: {} children vs {}", a.children.len(), b.children.len()));
+    }
+    a.children.iter().zip(&b.children).find_map(|(x, y)| node_diff(x, y, &here))
+}
+
+#[test]
+fn every_model() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let ver = o.version();
+    let (mut nmodel, mut nnode, mut nvis, mut ndi, mut nlight, mut ninst) = (0, 0, 0, 0, 0, 0);
+    let mut mounted: Option<String> = None;
+    for (pkg, name) in every_zed(&mut o, &mut f) {
+        if pkg != mounted {
+            f.mount(pkg.as_deref());
+            o.package(pkg.as_deref().unwrap_or(""));
+            mounted = pkg.clone();
+        }
+        let Some(z) = f.open(&name).and_then(|b| Zar::open(&b, ver, 1)) else {
+            continue;
+        };
+        let Some(l) = z.root.find(b"models") else { continue };
+        let mut seen = std::collections::HashSet::new();
+        for k in &l.children {
+            let Some(kn) = k.name.clone() else { continue };
+            if !seen.insert(kn.clone()) {
+                continue;
+            }
+            let where_ = format!("{name}:{}", String::from_utf8_lossy(&kn));
+            let mine = gamez::node::read_model(&z, k, &gamez::node::NoModels).unwrap_or_else(|| panic!("{where_}: refused"));
+            let theirs = o
+                .model(&name, ver, &kn)
+                .unwrap_or_else(|| panic!("{where_}: the oracle's Create failed"));
+            if let Some(d) = node_diff(&as_oracle(&mine), &theirs, &name) {
+                panic!("{d}");
+            }
+            nmodel += 1;
+            mine.walk(&mut |n| {
+                nnode += 1;
+                nvis += n.visuals.len();
+                ndi += n.dis.len();
+                nlight += (n.kind == gamez::node::Kind::Light) as u32;
+            });
+            // the instances the oracle skipped (no library): counted from the keys
+            fn insts(k: &Key) -> usize {
+                k.find(b"children").map_or(0, |c| {
+                    c.children.iter().map(|c| c.find(b"model_name").is_some() as usize + insts(c)).sum()
+                })
+            }
+            ninst += insts(k);
+        }
+    }
+    o.package("");
+    eprintln!(
+        "{nmodel} models, {nnode} nodes ({nlight} lights), {nvis} visuals, {ndi} DIs ({ninst} instances skipped, no library): all agree"
+    );
+    assert!(nmodel > 0);
+}
+
+/// A head as the oracle printed it against this side's: equal but for the owner (word 2) and
+/// the words made absolute, which must all differ by one address (the block's).
+fn same_head(theirs: &[u8], mdl: &gamez::vis::Mdl, at: usize, delta: &mut Option<u32>) -> Result<(), String> {
+    let mine = mdl.head(at).ok_or("no head")?;
+    if mine.len() != theirs.len() {
+        return Err(format!("{} quadwords vs {}", mine.len() / 16, theirs.len() / 16));
+    }
+    for q in 0..mine.len() / 16 {
+        for w in 0..4 {
+            let p = 16 * q + 4 * w;
+            let (a, b) = (
+                u32::from_le_bytes(mine[p..p + 4].try_into().unwrap()),
+                u32::from_le_bytes(theirs[p..p + 4].try_into().unwrap()),
+            );
+            if q == 0 && w == 2 {
+                continue; // the CVisBase
+            }
+            if mdl.relocated.contains_key(&(at + p)) {
+                let d = b.wrapping_sub(a);
+                if *delta.get_or_insert(d) != d {
+                    return Err(format!("select {q}: made absolute by another base"));
+                }
+            } else if a != b {
+                return Err(format!("select {q} word {w}: {a:#010x} vs the oracle's {b:#010x}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn vnode_diff(
+    m: &gamez::node::Node,
+    pre: &mut std::collections::VecDeque<i32>,
+    t: &oracle::OracleVNode,
+    mdl: Option<&gamez::vis::Mdl>,
+    block: Option<usize>,
+    path: &str,
+) -> Option<String> {
+    let here = format!("{path}/{}", String::from_utf8_lossy(&m.name));
+    if t.name.as_deref() != Some(&m.name[..]) {
+        return Some(format!(
+            "{here}: name {:?}",
+            t.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned())
+        ));
+    }
+    if t.params != m.params {
+        let i = t.params.iter().zip(&m.params).position(|(x, y)| x != y).unwrap();
+        return Some(format!("{here}: params differ at {i:#x}"));
+    }
+    if t.vid != m.vid as i32 || t.model.is_some() {
+        return Some(format!("{here}: vid {} vs {}", t.vid, m.vid));
+    }
+    let p = pre.pop_front().unwrap_or(-1);
+    if t.pre != p {
+        return Some(format!("{here}: {} visuals before vs {p}", t.pre));
+    }
+    if t.visuals.len() != m.visuals.len() {
+        return Some(format!("{here}: {} visuals vs {}", t.visuals.len(), m.visuals.len()));
+    }
+    let mut delta = None;
+    for (j, (tv, mv)) in t.visuals.iter().zip(&m.visuals).enumerate() {
+        if tv.utype != mv.ty as u8 as i32 || tv.flags != mv.flags {
+            return Some(format!(
+                "{here}: visual {j} type/flags {}/{:#x} vs {}/{:#x}",
+                tv.utype, tv.flags, mv.ty, mv.flags
+            ));
+        }
+        if let Some(s) = tv.sub
+            && s != (mv.matrix_id.unwrap_or(0xABCD) as i32, 0)
+        {
+            return Some(format!("{here}: visual {j} sub-mesh {s:?}"));
+        }
+        if tv.views.len() != mv.views.len() {
+            return Some(format!("{here}: visual {j}: {} views vs {}", tv.views.len(), mv.views.len()));
+        }
+        for (k, (a, b)) in tv.views.iter().zip(&mv.views).enumerate() {
+            match (a, b, mdl, block) {
+                (None, None, _, _) => {}
+                (Some((ofs, head)), Some(at), Some(mdl), Some(block)) => {
+                    if *ofs as i64 != *at as i64 - block as i64 {
+                        return Some(format!("{here}: visual {j} view {k}: at {ofs} vs {}", *at as i64 - block as i64));
+                    }
+                    if let Err(e) = same_head(head, mdl, *at, &mut delta) {
+                        return Some(format!("{here}: visual {j} view {k}: {e}"));
+                    }
+                }
+                (None, Some(_), _, None) => {} // a view the oracle cannot place without a block
+                _ => return Some(format!("{here}: visual {j} view {k}: {:?} vs {:?}", a.as_ref().map(|x| x.0), b)),
+            }
+        }
+    }
+    if t.children.len() != m.children.len() {
+        return Some(format!("{here}: {} children vs {}", t.children.len(), m.children.len()));
+    }
+    m.children
+        .iter()
+        .zip(&t.children)
+        .find_map(|(c, tc)| vnode_diff(c, pre, tc, mdl, block, &here))
+}
+
+#[test]
+fn every_model_hooked_up() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let ver = o.version();
+    let (mut ngeo, mut nmodel, mut nmesh, mut nview, mut ndrop) = (0, 0, 0, 0, 0usize);
+    for zdb in disc_names(&f, ".ZDB") {
+        if zdb.to_ascii_uppercase().ends_with("APACHE00.ZDB") {
+            continue;
+        }
+        let game = zdb.to_ascii_lowercase();
+        let ents: Vec<String> = f
+            .mount(Some(&game))
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.name).into_owned())
+            .collect();
+        o.package(&game);
+        let upper: std::collections::HashMap<String, String> = ents.iter().map(|n| (n.to_ascii_uppercase(), n.clone())).collect();
+        for geo in &ents {
+            let up = geo.to_ascii_uppercase();
+            let Some(stem) = up.strip_suffix("_GEO.ZED") else { continue };
+            let Some(mdl) = upper.get(&format!("{stem}_MDL.ZED")) else {
+                continue;
+            };
+            let worl = up
+                .rsplit_once('\\')
+                .and_then(|(d, _)| upper.get(&format!("{d}\\WORL_MDL.ZED")))
+                .cloned()
+                .unwrap_or_default();
+            let theirs = o
+                .visuals(geo, ver, mdl, &worl)
+                .unwrap_or_else(|| panic!("{geo}: the oracle's GEO does not open"));
+            let g = Zar::open(&f.open(geo).unwrap(), ver, 1).unwrap();
+            let open = |f: &mut Files, n: &str| {
+                (!n.is_empty())
+                    .then(|| f.open(n).and_then(|b| Zar::open(&b, -1, 1)))
+                    .flatten()
+                    .map(gamez::vis::Mdl::new)
+            };
+            let mut za = [open(&mut f, mdl), open(&mut f, &worl)];
+            assert_eq!((za[0].is_some(), za[1].is_some()), (theirs.0, theirs.1), "{geo}: the archives open");
+            ngeo += 1;
+            let keys: Vec<&Key> = g.root.find(b"models").map(|l| l.children.iter().collect()).unwrap_or_default();
+            assert_eq!(keys.len(), theirs.2.len(), "{geo}: models");
+            for (k, t) in keys.iter().zip(&theirs.2) {
+                let mine = gamez::node::read_model(&g, k, &gamez::node::NoModels);
+                assert_eq!(mine.is_some(), t.is_some(), "{geo}:{}: created", k.name_str());
+                let (Some(mut m), Some(t)) = (mine, t) else { continue };
+                let where_ = format!("{geo}:{}", String::from_utf8_lossy(&m.name));
+                let a = if m.name == b"worldmodel" { 1 } else { 0 };
+                let mesh = m.is_mesh();
+                let mut pre = std::collections::VecDeque::new();
+                m.walk(&mut |n| pre.push_back(n.visuals.len() as i32));
+                let before = {
+                    let mut c = 0;
+                    m.walk(&mut |n| c += n.visuals.len());
+                    c
+                };
+                let (size, block) = match &za[a] {
+                    Some(z) => {
+                        let kn = if mesh { [b"MESH_", &m.name[..]].concat() } else { m.name.clone() };
+                        match z.key(&kn) {
+                            Some(k) => (k.size, z.zar.fetch_lip(k)),
+                            None => (-1, None),
+                        }
+                    }
+                    None => (-1, None),
+                };
+                if let Some(z) = za[a].as_mut() {
+                    z.hookup(&mut m, 0, false, &gamez::vis::NoTextures)
+                        .unwrap_or_else(|| panic!("{where_}: refused"));
+                }
+                assert_eq!(size, t.size, "{where_}: the key's size");
+                assert_eq!(mesh, t.meshrec.is_some(), "{where_}: a mesh");
+                if let Some(rec) = &t.meshrec {
+                    nmesh += 1;
+                    let hook = m.mesh.as_ref();
+                    let got = oracle::OracleMesh {
+                        matrices: hook.map_or(0, |h| h.matrices),
+                        lods: 1,
+                        views: m.visuals[0].views.len() as u32,
+                        head_ofs: hook.map_or(-1, |h| (h.head - h.block) as i32),
+                        in_place: if block.is_some() {
+                            hook.map_or(0, |h| (Some(h.block) == block) as i32)
+                        } else {
+                            -1
+                        },
+                        head: hook.and_then(|h| za[a].as_ref().unwrap().head(h.head)).map(<[u8]>::to_vec),
+                    };
+                    // (hookupMesh writes no owner word and makes nothing absolute: the head whole)
+                    assert_eq!(&got, rec, "{where_}: the mesh");
+                }
+                let z = za[a].as_ref();
+                if let Some(d) = vnode_diff(&m, &mut pre, &t.node, z, if mesh { None } else { block }, geo) {
+                    panic!("{d}");
+                }
+                nmodel += 1;
+                let after = {
+                    let mut c = 0;
+                    m.walk(&mut |n| {
+                        c += n.visuals.len();
+                        nview += n.visuals.iter().filter(|v| v.views.iter().any(Option::is_some)).count();
+                    });
+                    c
+                };
+                ndrop += before - after;
+            }
+        }
+        f.mount(None);
+        o.package("");
+    }
+    eprintln!("{ngeo} GEOs, {nmodel} models hooked up ({nmesh} meshes), {nview} visuals given buffers, {ndrop} dropped: all agree");
+    assert!(nmodel > 0);
+}
