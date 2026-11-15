@@ -286,6 +286,23 @@ struct TexEntry {
     gens: Vec<(u32, u32)>,
     epoch: u32,
     tex: Arc<Texture>,
+    /// The source blocks' bytes, hashed: a block rewritten with the same bytes (a buffer's chain
+    /// sent again each frame) decodes to the same texture.
+    sig: u64,
+}
+
+/// The bytes of a texture's blocks (256 each), hashed (FNV-1a over 64-bit words).
+fn blocks_sig(mem: &LocalMem, blocks: &[(u32, u32)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &(b, _) in blocks {
+        let at = b as usize * 256;
+        if let Some(x) = mem.bytes.get(at..at + 256) {
+            for c in x.as_chunks::<8>().0 {
+                h = (h ^ u64::from_le_bytes(*c)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    h
 }
 
 /// Textures to sample instead of the model's own decode, from a kick on (a recording's TEXUSE
@@ -939,6 +956,13 @@ impl Gs {
                 e.epoch = self.mem.watch_epoch;
                 return e.tex.clone();
             }
+            if blocks_sig(&self.mem, &e.gens) == e.sig {
+                for g in e.gens.iter_mut() {
+                    g.1 = self.mem.blkgen[g.0 as usize];
+                }
+                e.epoch = self.mem.watch_epoch;
+                return e.tex.clone();
+            }
         }
         let px = crate::tex::decode(&self.mem, &self.clut, t);
         self.stats.decodes += 1;
@@ -954,7 +978,8 @@ impl Gs {
         for &b in &bl {
             self.mem.watch(b);
         }
-        let gens = bl.iter().map(|&b| (b, self.mem.blkgen[b as usize])).collect();
+        let gens: Vec<(u32, u32)> = bl.iter().map(|&b| (b, self.mem.blkgen[b as usize])).collect();
+        let sig = blocks_sig(&self.mem, &gens);
         if self.tcache.len() > 4096 {
             self.tcache.clear();
         }
@@ -964,6 +989,7 @@ impl Gs {
                 gens,
                 epoch: self.mem.watch_epoch,
                 tex: tex.clone(),
+                sig,
             },
         );
         tex

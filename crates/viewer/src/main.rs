@@ -10,7 +10,8 @@
 //! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
 //! ```
 //!
-//! The disc: `$SOCOM_ISO`, else `run/socom.iso`. Controls: W/S forward/back, A/D left/right,
+//! The disc: `$SOCOM_ISO`, else `run/socom.iso`. `VIEW_NO_CULL=1`: the walk without RenderNode's
+//! FOV cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
 //! Space/C up/down (Shift: 4x faster), the mouse with the left button held (or the arrow keys)
 //! turns, `[` / `]` the previous / next map, P prints the camera as `--shot` JSON, F12 saves a
 //! PNG to `~/.cache/socom-view/`, Esc quits.
@@ -31,6 +32,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+
+thread_local! {
+    /// Seconds spent in the GPU back end's kick (the rest of the GS stage is the CPU GS).
+    static HOOK_S: Rc<std::cell::Cell<f64>> = Rc::new(std::cell::Cell::new(0.0));
+}
 
 struct Scene {
     files: gamez::files::Files,
@@ -116,7 +122,12 @@ impl Scene {
                 g.borrow_mut().kick(mem, clut, kind, &off, v)
             }));
         } else {
-            self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| g.borrow_mut().kick(mem, clut, kind, ctx, v)));
+            let hk = HOOK_S.with(|c| c.clone());
+            self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+                let t = std::time::Instant::now();
+                g.borrow_mut().kick(mem, clut, kind, ctx, v);
+                hk.set(hk.get() + t.elapsed().as_secs_f64());
+            }));
         }
     }
 
@@ -136,6 +147,9 @@ impl Scene {
         self.world = Some(w);
         // the renderer as the engine leaves it at a world's first frame
         self.pipe = Pipeline::new(&self.ovl)?;
+        if std::env::var_os("VIEW_NO_CULL").is_some() {
+            self.pipe.walk_flags = 2;
+        }
         if self.texmgr {
             match client::textures::TexMgr::new(&self.engine.assets) {
                 Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
@@ -167,6 +181,15 @@ impl Scene {
             .iter()
             .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
         Fly::looking([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c)
+    }
+
+    /// One frame, the picture left where it was drawn (the GPU's buffer).
+    fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
+        let st = self.pipe.frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions);
+        t.pkt += st.t_pkt;
+        t.vu += st.t_vu;
+        t.gs += st.t_gs;
+        st
     }
 
     /// One frame; the displayed picture as RGBA (frames.c's read-out of GS memory).
@@ -223,14 +246,16 @@ fn shots_dir() -> PathBuf {
 
 fn print_times(t: &Times, wall: f64) {
     let n = t.n.max(1) as f64;
+    let hook = HOOK_S.with(|c| c.replace(0.0));
     eprintln!(
-        "{} frames, {:.1} frames/s over {:.2} s; per frame: packets {:.2} ms, VIF1+VU1 {:.2} ms, GS+GPU kicks {:.2} ms, GPU sync {:.2} ms, read-out {:.2} ms, present {:.2} ms",
+        "{} frames, {:.1} frames/s over {:.2} s; per frame: packets {:.2} ms, VIF1+VU1 {:.2} ms, GS {:.2} ms (of it the GPU back end's kicks {:.2} ms), GPU sync {:.2} ms, read-out {:.2} ms, present {:.2} ms",
         t.n,
         n / wall,
         wall,
         t.pkt * 1e3 / n,
         t.vu * 1e3 / n,
         t.gs * 1e3 / n,
+        hook * 1e3 / n,
         t.sync * 1e3 / n,
         t.readout * 1e3 / n,
         t.present * 1e3 / n
@@ -329,9 +354,12 @@ mod window {
     use winit::keyboard::{KeyCode, PhysicalKey};
     use winit::window::{Window, WindowId};
 
+    /// The displayed rectangle of a colour buffer as the GPU back end holds it (Rgba32Float,
+    /// colour 0-255): each window pixel takes the GS pixel under it (nearest), rounded as a
+    /// write-back rounds it (floor(+1e-3), clamped) -- the picture `sync` + read-out would give.
     const BLIT: &str = r#"
 @group(0) @binding(0) var img: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(1) var<uniform> rect: vec4<u32>;
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let x = f32((i << 1u) & 2u);
@@ -341,7 +369,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     o.uv = vec2<f32>(x, y);
     return o;
 }
-@fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSample(img, smp, v.uv); }
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let p = vec2<u32>(min(v.uv * vec2<f32>(rect.zw), vec2<f32>(rect.zw) - 1.0)) + rect.xy;
+    let c = textureLoad(img, vec2<i32>(p), 0);
+    return vec4<f32>(clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, 1.0);
+}
 "#;
 
     struct Gfx {
@@ -350,8 +382,9 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         config: wgpu::SurfaceConfiguration,
         pipe: wgpu::RenderPipeline,
         layout: wgpu::BindGroupLayout,
-        sampler: wgpu::Sampler,
-        tex: Option<(u32, u32, wgpu::Texture, wgpu::BindGroup)>,
+        rect: wgpu::Buffer,
+        /// the read-out's texture, when memory (not the GPU) holds the displayed picture
+        fallback: Option<(u32, u32, wgpu::Texture)>,
     }
 
     struct App {
@@ -369,7 +402,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         times: Times,
         since: std::time::Instant,
         frames: u32,
-        last_frame: Option<(u32, u32, Vec<u8>)>,
     }
 
     impl App {
@@ -439,59 +471,71 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             self.last = now;
             self.step(dt);
             let scene = self.scene.as_mut().unwrap();
-            let (_st, w, h, rgba) = scene.frame(&self.cam, &mut self.times);
-            if w == 0 {
-                return;
-            }
+            scene.frame_only(&self.cam, &mut self.times);
+            let Some(r) = scene.pipe.display() else { return };
             let t0 = std::time::Instant::now();
-            let gpu = scene.gpu.borrow();
             let gfx = self.gfx.as_mut().unwrap();
-            if gfx.tex.as_ref().is_none_or(|t| (t.0, t.1) != (w, h)) {
-                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("display"),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
+            let mut gpu = scene.gpu.borrow_mut();
+            // the GPU's buffer when it holds the picture, else memory's read-out (the same values)
+            let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
+            let view = match direct {
+                Some(v) => {
+                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
+                    v
+                }
+                None => {
+                    let rgb = gs::display::read_rgb(&scene.pipe.gs.mem, &r);
+                    let f: Vec<f32> = rgb.chunks(3).flat_map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]).collect();
+                    if gfx.fallback.as_ref().is_none_or(|t| (t.0, t.1) != (r.w, r.h)) {
+                        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("display"),
+                            size: wgpu::Extent3d {
+                                width: r.w,
+                                height: r.h,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba32Float,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        gfx.fallback = Some((r.w, r.h, tex));
+                    }
+                    let tex = &gfx.fallback.as_ref().unwrap().2;
+                    gpu.queue.write_texture(
+                        tex.as_image_copy(),
+                        bytemuck_f32(&f),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(r.w * 16),
+                            rows_per_image: Some(r.h),
+                        },
+                        wgpu::Extent3d {
+                            width: r.w,
+                            height: r.h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
+                    tex.create_view(&Default::default())
+                }
+            };
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gfx.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &gfx.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&gfx.sampler),
-                        },
-                    ],
-                });
-                gfx.tex = Some((w, h, tex, group));
-            }
-            let (_, _, tex, group) = gfx.tex.as_ref().unwrap();
-            gpu.queue.write_texture(
-                tex.as_image_copy(),
-                &rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gfx.rect.as_entire_binding(),
+                    },
+                ],
+            });
             let frame = match gfx.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                 _ => {
@@ -499,13 +543,13 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     return;
                 }
             };
-            let view = frame.texture.create_view(&Default::default());
+            let out = frame.texture.create_view(&Default::default());
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("present"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: &out,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -519,12 +563,13 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&gfx.pipe);
-                pass.set_bind_group(0, group, &[]);
+                pass.set_bind_group(0, &group, &[]);
                 pass.draw(0..3, 0..1);
             }
             gpu.queue.submit([enc.finish()]);
             gpu.queue.present(frame);
             self.times.present += t0.elapsed().as_secs_f64();
+            self.times.n += 1;
             self.frames += 1;
             let el = self.since.elapsed().as_secs_f64();
             if el > 5.0 {
@@ -532,9 +577,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 self.times = Times::default();
                 self.since = std::time::Instant::now();
             }
-            self.last_frame = Some((w, h, rgba));
+            drop(gpu);
             gfx.window.request_redraw();
         }
+    }
+
+    fn bytemuck_u32(v: &[u32]) -> &[u8] {
+        // SAFETY: u32 has no padding and any byte pattern is a valid u8
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    }
+    fn bytemuck_f32(v: &[f32]) -> &[u8] {
+        // SAFETY: as above
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
     }
 
     impl ApplicationHandler for App {
@@ -576,7 +630,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         binding: 0,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
                             view_dimension: wgpu::TextureViewDimension::D2,
                             multisampled: false,
                         },
@@ -585,7 +639,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
                         count: None,
                     },
                 ],
@@ -616,10 +674,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 multiview_mask: None,
                 cache: None,
             });
-            let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
+            let rect = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rect"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
             let mut scene = Scene::new(&self.iso, gpu, self.grey, self.texmgr).unwrap_or_else(|e| panic!("{e}"));
             self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
@@ -631,8 +690,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 config,
                 pipe,
                 layout,
-                sampler,
-                tex: None,
+                rect,
+                fallback: None,
             });
             let t = self.title();
             self.gfx.as_ref().unwrap().window.set_title(&t);
@@ -659,8 +718,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                                 KeyCode::BracketRight => self.switch(1),
                                 KeyCode::KeyP => println!("{}", cam_json(&self.cam, self.scene.as_ref().unwrap().regions)),
                                 KeyCode::F12 => {
-                                    if let Some((w, h, rgba)) = &self.last_frame {
-                                        let s = self.scene.as_ref().unwrap();
+                                    let s = self.scene.as_mut().unwrap();
+                                    s.gpu.borrow_mut().sync(&mut s.pipe.gs.mem);
+                                    if let Some(r) = s.pipe.display() {
+                                        let rgba: Vec<u8> = gs::display::read_rgb(&s.pipe.gs.mem, &r).chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+                                        let (w, h, rgba) = (&r.w, &r.h, &rgba);
                                         let p = shots_dir().join(format!(
                                             "{}_{}.png",
                                             map_name(&s.maps[s.map]),
@@ -722,7 +784,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             times: Times::default(),
             since: std::time::Instant::now(),
             frames: 0,
-            last_frame: None,
         };
         el.run_app(&mut app).expect("the event loop");
     }

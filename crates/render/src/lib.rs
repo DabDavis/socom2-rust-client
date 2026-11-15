@@ -161,6 +161,7 @@ pub struct GpuGs {
     batches: Vec<Batch>,
     last_ctx: Option<(u64, u64, usize, usize, u32)>,
     tex_blocks: HashMap<(u32, u32, u32, u32, u32), Vec<u32>>,
+    tex_hit: HashMap<((u32, u32, u32, u32, u32), usize), (u64, bool)>,
     overlap: HashMap<(usize, usize), (u64, bool)>,
     area_version: u64,
     own_serial: u64,
@@ -322,6 +323,7 @@ impl GpuGs {
             batches: Vec::new(),
             last_ctx: None,
             tex_blocks: HashMap::new(),
+            tex_hit: HashMap::new(),
             overlap: HashMap::new(),
             area_version: 0,
             own_serial: 1 << 48,
@@ -433,7 +435,8 @@ impl GpuGs {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            // TEXTURE_BINDING: a presenter samples the displayed colour buffer in place (`drawn_color`)
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
@@ -749,6 +752,20 @@ impl GpuGs {
         self.seen_fb_epoch = mem.fb_epoch;
     }
 
+    /// The colour buffer at `bp` (blocks), `bw`, `psm` when the GPU holds draws memory does not
+    /// have yet: its texture (Rgba32Float, `b.w` wide; colour channels in 0-255 as drawn, alpha
+    /// 1.0 for 0x80) -- what a presenter shows without a write-back (the display's pixels then go
+    /// through the same rounding `sync` would give them: floor(+1e-3), clamped). None: memory is
+    /// current, read it there.
+    pub fn drawn_color(&mut self, bp: u32, bw: u32, psm: u32) -> Option<(&wgpu::Texture, u32)> {
+        self.flush();
+        let b = self
+            .bufs
+            .iter()
+            .find(|b| b.kind == BufKind::Color && b.bp == bp && b.bw == bw && b.psm == psm && b.dirty)?;
+        Some((&b.tex, b.w))
+    }
+
     /// Everything drawn into memory: what the display, or anything on the CPU, reads next.
     pub fn sync(&mut self, mem: &mut LocalMem) {
         self.flush();
@@ -820,7 +837,20 @@ impl GpuGs {
         let blocks = self.tex_blocks.entry(key).or_insert_with(|| gs::tex::blocks(t)).clone();
         let mut hit = Vec::new();
         for (j, b) in self.bufs.iter().enumerate() {
-            if b.dirty && b.drawn.iter().any(|&k| blocks.binary_search(&k).is_ok()) {
+            if !b.dirty {
+                continue;
+            }
+            // whether the buffer's drawn blocks meet the texture's, kept per drawn version (the
+            // search is the drawn list against the texture's blocks: thousands a kick otherwise)
+            let h = match self.tex_hit.get(&(key, j)) {
+                Some(&(ver, h)) if ver == b.version => h,
+                _ => {
+                    let h = b.drawn.iter().any(|&k| blocks.binary_search(&k).is_ok());
+                    self.tex_hit.insert((key, j), (b.version, h));
+                    h
+                }
+            };
+            if h {
                 hit.push(j);
             }
         }
@@ -1177,6 +1207,7 @@ impl GpuGs {
         self.bufs.clear();
         self.textures.clear();
         self.tex_blocks.clear();
+        self.tex_hit.clear();
         self.overlap.clear();
         self.seen_fb_epoch = u64::MAX;
     }

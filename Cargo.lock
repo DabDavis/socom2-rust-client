@@ -263,6 +263,7 @@ dependencies = [
  "overlay",
  "pkt",
  "render",
+ "texmgr",
  "vu",
 ]
 
