@@ -254,3 +254,94 @@ fn every_map_package_and_its_zeds() {
     eprintln!("{nzdb} packages, {nzed} .zed archives, {nkey} keys fetched: all agree");
     assert!(nzdb > 0);
 }
+
+/// The .zeds to read textures and palettes from: (the package to mount or None, the .zed's name).
+fn every_zed(o: &mut Oracle, f: &mut Files) -> Vec<(Option<String>, String)> {
+    let mut v: Vec<(Option<String>, String)> = disc_names(f, ".ZED").into_iter().map(|p| (None, p)).collect();
+    for zdb in disc_names(f, ".ZDB") {
+        if zdb.to_ascii_uppercase().ends_with("APACHE00.ZDB") {
+            continue;
+        }
+        let game = zdb.to_ascii_lowercase();
+        if let Some(p) = f.mount(Some(&game)) {
+            for e in &p.entries {
+                let n = String::from_utf8_lossy(&e.name).into_owned();
+                if n.to_ascii_uppercase().ends_with(".ZED") {
+                    v.push((Some(game.clone()), n));
+                }
+            }
+        }
+    }
+    f.mount(None);
+    let _ = o;
+    v
+}
+
+#[test]
+fn every_texture_and_palette() {
+    let Some((mut o, mut f)) = setup() else { return };
+    let ver = o.version();
+    let (mut ntex, mut npal, mut nmip, mut nzed) = (0, 0, 0, 0);
+    let mut mounted: Option<String> = None;
+    for (pkg, name) in every_zed(&mut o, &mut f) {
+        if pkg != mounted {
+            f.mount(pkg.as_deref());
+            o.package(pkg.as_deref().unwrap_or(""));
+            mounted = pkg.clone();
+        }
+        let Some(z) = f.open(&name).and_then(|b| Zar::open(&b, ver, 1)) else {
+            continue;
+        };
+        for (list, is_tex) in [(&b"textures"[..], true), (b"palettes", false)] {
+            let Some(l) = z.root.find(list) else { continue };
+            nzed += 1;
+            let mut seen = std::collections::HashSet::new();
+            for k in &l.children {
+                let Some(kn) = k.name.clone() else { continue };
+                if !seen.insert(kn.clone()) {
+                    continue; // the oracle's walk finds the first of a name
+                }
+                let where_ = format!("{name}:{}", String::from_utf8_lossy(&kn));
+                if is_tex {
+                    let mine = gamez::tex::read_texture(&z, k).unwrap_or_else(|| panic!("{where_}: refused"));
+                    let (ok, t) = o
+                        .texture(&name, ver, &kn)
+                        .unwrap_or_else(|| panic!("{where_}: no key in the oracle"));
+                    ntex += 1;
+                    nmip += mine.mip1.is_some() as u32;
+                    assert!(ok, "{where_}: the oracle's Read failed");
+                    assert_eq!(mine.params, t.params, "{where_}: params");
+                    assert_eq!(
+                        (mine.format, mine.pal_id, mine.gs_words, mine.select_qwc as u16),
+                        (t.format, t.pal_id, t.gs_words, t.select_qwc),
+                        "{where_}: format, palID, gsWords, selectQwc"
+                    );
+                    assert_eq!(
+                        (mine.tex0, mine.mip1.unwrap_or(0), mine.mip2.unwrap_or(0)),
+                        (t.tex0, t.mip1, t.mip2),
+                        "{where_}: TEX0, MIP1, MIP2"
+                    );
+                    assert_eq!(Some(&mine.pixels), t.pixels.as_ref(), "{where_}: pixels");
+                    let mut sel = t.select.clone().unwrap();
+                    if sel.len() >= 16 {
+                        sel[12..16].fill(0); // the CTexture's own address
+                    }
+                    assert_eq!(mine.select, sel, "{where_}: the GIF select");
+                } else {
+                    let mine = gamez::tex::read_palette(&z, k);
+                    let (ok, params, id, clut) = o
+                        .palette(&name, ver, &kn)
+                        .unwrap_or_else(|| panic!("{where_}: no key in the oracle"));
+                    npal += 1;
+                    assert_eq!(mine.is_some(), ok, "{where_}: Read");
+                    if let Some(p) = mine {
+                        assert_eq!((p.params, p.id, Some(p.clut)), (params, id, clut), "{where_}: the palette");
+                    }
+                }
+            }
+        }
+    }
+    o.package("");
+    eprintln!("{nzed} texture/palette lists, {ntex} textures ({nmip} with mip levels), {npal} palettes: all agree");
+    assert!(ntex > 0 && npal > 0);
+}

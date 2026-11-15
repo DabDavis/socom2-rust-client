@@ -58,6 +58,14 @@ impl Key {
     }
 }
 
+/// What `CZAR::Fetch(key, buf, size)` did.
+#[derive(Debug, PartialEq)]
+pub enum Fetched<'a> {
+    Failed,
+    Unread,
+    Read(&'a [u8]),
+}
+
 #[derive(Clone, Debug)]
 pub struct Zar {
     pub tail: [u8; TAIL_SIZE],
@@ -66,6 +74,7 @@ pub struct Zar {
     pub data_start: i32,
     /// What `m_pFile` reads: the data buffer, or (mode 0x20, or no data) the whole file.
     src: Vec<u8>,
+    buffered: bool,
 }
 
 fn w(b: &[u8], at: usize) -> Option<i32> {
@@ -132,6 +141,7 @@ impl Zar {
                 },
                 data_start: 0,
                 src: vec![],
+                buffered: false,
             });
         }
         let tail: [u8; TAIL_SIZE] = file.get(..TAIL_SIZE)?.try_into().ok()?;
@@ -143,7 +153,7 @@ impl Zar {
         let stable_ofs = w(&tail, 0xC)?;
         let padded = w(&tail, 0x10)?;
         let data_size = w(&tail, 0x54)?;
-        if stable_size < 0 || key_count < 0 || padded <= 0 {
+        if stable_size < 0 || key_count < 0 || padded <= 0 || data_size < 0 {
             return None;
         }
         let table = file.get(TAIL_SIZE..TAIL_SIZE + stable_size as usize)?;
@@ -169,6 +179,7 @@ impl Zar {
                 root,
                 data_start,
                 src: file.to_vec(),
+                buffered: false,
             });
         }
         // the data read into a buffer of data_size (a short file leaves its end unread)
@@ -182,12 +193,56 @@ impl Zar {
             root,
             data_start: 0,
             src,
+            buffered: true,
         })
     }
 
     /// The TAIL's word at `at`.
     pub fn tail_word(&self, at: usize) -> i32 {
         w(&self.tail, at).unwrap_or(0)
+    }
+
+    /// Whether the data is a buffer (`m_pFile` a CBufferIO: opened without mode
+    /// 0x20, the TAIL naming data). `FetchLIP` needs it.
+    pub fn in_buffer(&self) -> bool {
+        self.buffered
+    }
+
+    /// What `m_pFile` reads: the data buffer (see [`Zar::in_buffer`]) or the file.
+    pub fn data(&self) -> &[u8] {
+        &self.src
+    }
+
+    /// `CZAR::Fetch(key, buf, size, 0)`, the general form: `Failed` where it
+    /// answers false; `Unread` where it answers true without reading (the key
+    /// holds fewer than `size` bytes: the seek succeeded, the read is skipped).
+    pub fn fetch_size(&self, key: &Key, size: usize) -> Fetched<'_> {
+        if key.size == 0 {
+            return Fetched::Failed;
+        }
+        let pos = self.data_start as i64 + key.offset as i64;
+        if pos < 0 || pos > self.src.len() as i64 {
+            return Fetched::Failed;
+        }
+        if size as i64 > key.size as i64 {
+            return Fetched::Unread;
+        }
+        match self.src.get(pos as usize..pos as usize + size) {
+            Some(b) => Fetched::Read(b),
+            None => Fetched::Failed,
+        }
+    }
+
+    /// `CZAR::FetchLIP(key, &p)`: the key's data in place, as the position in
+    /// [`Zar::data`] the pointer would hold, or `None` where it answers false (a
+    /// size of 0, a seek outside the buffer, nothing left to read). `None` too for
+    /// an archive whose data is not a buffer: the game's cast gives a null CBufferIO.
+    pub fn fetch_lip(&self, key: &Key) -> Option<usize> {
+        if !self.in_buffer() || key.size == 0 {
+            return None;
+        }
+        let pos = usize::try_from(key.offset).ok()?;
+        (pos < self.src.len()).then_some(pos)
     }
 
     /// `CZAR::Fetch(key, buf, key->m_size, 0)`: the key's bytes, or `None` where

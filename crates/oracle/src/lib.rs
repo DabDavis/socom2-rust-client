@@ -176,10 +176,75 @@ impl Oracle {
         Some((0..n).map(|_| (r.bytes().unwrap_or_default(), r.i(), r.i())).collect())
     }
 
+    /// op 10: `CTexture::Read` of `textures/<name>` in a .zed (opened at `dir`, mode 1):
+    /// None if the key is not there, else (ok, the texture as the oracle reports it).
+    pub fn texture(&mut self, path: &str, dir: i32, name: &[u8]) -> Option<(bool, OracleTexture)> {
+        // the status is Read's result; a key not found sends nothing after it
+        let (st, mut r) = self.call(10, &[zarargs(path, dir, 1), name.to_vec()].concat());
+        if r.rest_len() == 0 {
+            return None;
+        }
+        let ok = st != 0;
+        let params: [u8; 16] = r.take(16).try_into().unwrap();
+        let h: Vec<u16> = (0..4).map(|_| u16::from_le_bytes(r.take(2).try_into().unwrap())).collect();
+        let mut reg = || u64::from_le_bytes(r.take(8).try_into().unwrap());
+        let (tex0, mip1, mip2) = (reg(), reg(), reg());
+        let pixels = r.sized();
+        let select = r.sized();
+        Some((
+            ok,
+            OracleTexture {
+                params,
+                format: h[0],
+                pal_id: h[1],
+                gs_words: h[2],
+                select_qwc: h[3],
+                tex0,
+                mip1,
+                mip2,
+                pixels,
+                select,
+            },
+        ))
+    }
+
+    /// op 11: `CTexPalette::Read` of `palettes/<name>`: None if the key is not
+    /// there, else (ok, params, id, the CLUT -- `None` when not ok).
+    pub fn palette(&mut self, path: &str, dir: i32, name: &[u8]) -> Option<OraclePalette> {
+        // the status is Read's result; a key not found sends nothing after it
+        let (st, mut r) = self.call(11, &[zarargs(path, dir, 1), name.to_vec()].concat());
+        if r.rest_len() == 0 {
+            return None;
+        }
+        let ok = st != 0;
+        let params: [u8; 8] = r.take(8).try_into().unwrap();
+        let id = r.u();
+        Some((ok, params, id, r.sized()))
+    }
+
     /// op 9: `CWorld::GetVersion()`.
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
     }
+}
+
+/// op 11's palette: (ok, PALETTE_PARAMS, the id, the CLUT -- `None` when not ok).
+pub type OraclePalette = (bool, [u8; 8], u32, Option<Vec<u8>>);
+
+/// op 10's texture: the registers 0 where the select has none, the buffers
+/// `None` where the pointer is null.
+#[derive(Debug)]
+pub struct OracleTexture {
+    pub params: [u8; 16],
+    pub format: u16,
+    pub pal_id: u16,
+    pub gs_words: u16,
+    pub select_qwc: u16,
+    pub tex0: u64,
+    pub mip1: u64,
+    pub mip2: u64,
+    pub pixels: Option<Vec<u8>>,
+    pub select: Option<Vec<u8>>,
 }
 
 pub fn s(b: &[u8]) -> Vec<u8> {
@@ -207,6 +272,9 @@ impl Reader {
         self.at += n;
         v
     }
+    pub fn rest_len(&self) -> usize {
+        self.buf.len() - self.at
+    }
     pub fn rest(&mut self) -> &[u8] {
         let n = self.buf.len() - self.at;
         self.take(n)
@@ -232,6 +300,11 @@ impl Reader {
             _ => Data::Word(self.u()),
         };
         Value { ty, flags, length, data }
+    }
+    /// `put_bytes`: i32 n then n bytes, or -1 for a null pointer.
+    pub fn sized(&mut self) -> Option<Vec<u8>> {
+        let n = self.i();
+        (n >= 0).then(|| self.take(n as usize).to_vec())
     }
     pub fn key(&mut self) -> Key {
         let name = self.bytes();

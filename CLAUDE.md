@@ -29,3 +29,9 @@ that cannot fail will lie).
     is 0.
   - The oracle's key path walk (ops 6, 7) takes the first key of each name, exactly;
     `CKey::FindKey` ignores case and skips deleted keys (size -1).
+  - Ops 10 and 11 send Read's result AS the status word (no separate ok); a key not found sends
+    the status alone.
+  - CTexture::Read writes into the archive's buffer as it reads (`GetTextureSelectBlock_ver2`:
+    the head quadword before the select zeroed, an end tag after it; the texture's own pointer
+    in the select tag's last word, held as 0 here and masked in the oracle's). `FetchLIP` needs
+    the data in a buffer (mode without 0x20): the game's cast is null otherwise.

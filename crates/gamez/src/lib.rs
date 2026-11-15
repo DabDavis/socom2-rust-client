@@ -9,12 +9,14 @@
 //! | [`rdr`] | `zrdr/zrdr_file.cpp` CRdrFile::Create, `zrdr_main.cpp`'s finders | 2, 3, 4, 7 |
 //! | [`zar`] | `zar/zar_main.cpp` CZAR::Open / ReadDirectory, `zar_key.cpp`, `zar_search.cpp` Fetch | 5, 6 |
 //! | [`package`] | `zutil/util_main.cpp` CPackage | 8 |
+//! | [`tex`] | `ztex/ztex_main.cpp` CTexture::Read, CTexPalette::Read (a draft) | 10, 11 |
 //! | [`files`] | CFileIO::Open's lookup: the mounted package's files, or the disc's | (8) |
 
 pub mod crc;
 pub mod files;
 pub mod package;
 pub mod rdr;
+pub mod tex;
 pub mod zar;
 
 /// `CWorld::GetVersion()`: the directory number a map's .zed is opened at (oracle op 9).
