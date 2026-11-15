@@ -1,0 +1,16 @@
+[package]
+name = "render"
+description = "The GS's draws on the GPU (wgpu, offscreen): the game's GIF stream through crates/gs into the PS2 frame buffer's own resolution, held to the port's frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+gs.workspace = true
+pollster = "1.0.1"
+wgpu = "30.0.1"
+
+[dev-dependencies]
+png = "0.18.1"
