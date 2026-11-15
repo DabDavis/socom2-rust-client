@@ -40,6 +40,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `overlay` | the engine's two overlays (OVL1 `ftscore` at 0x1E7000, OVL2 `zsealetc` at 0x4C5380: all the engine's code, its VU1 microcode among it) decrypted off the player's disc by running the disc's own boot -- MAIN's crt0, `sceCdInit`, the loader's disc path (`0x1C59C0`), DNAS.BIN self-decrypting as it runs, MAIN's own inflate -- in an EE interpreter (eqoa-rust-client-vanilla's `dnas` CPU); syscalls, SIF RPC and the IOP's file server answered in HLE. `overlay::overlays(&mut iso)`; kept in the platform cache dir (`$SOCOM_CACHE`) | the decomp's `extracted/overlays/` (`decrypt_overlays.py`), byte for byte, and the r0001 digests |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
 | `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats in software, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT | the port's recorded launches (`PLAT_VU1_RECORD`) |
+| `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
+| `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending | the port's frames and gs.c's memory |
 
 ## Status
 
@@ -57,8 +59,11 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 12 model | CModel::Create: every node's params (the bits AddVisual / AddDI / AddChild turn on), region mask, visuals, DIs, children | **agrees**: all 5,628 models -- 44,141 nodes (194 lights), 36,129 visuals, 279,018 DIs |
 | 13 visuals | hookupVisuals / hookupMesh out of each library's `_MDL.ZED` (and `WORL_MDL.ZED`): node numbering, the key fallback, dropped visuals, every view's head as SetBuffer edits it | **agrees**: 230 GEOs, 5,556 models (560 meshes), 20,578 visuals' buffers, head for head |
 | 14 world | LoadWorld after the engine's start-up: the libraries (root, autoload, render phase, textures, palettes), every model's tree with its instances (CNode::_Copy / CreateInstance) and their views, each model's `m_list` (name, view, parent), the world's tree (cells, lights, world_tree, the world model's children), the landmarks | **agrees**: 34 maps, 456 libraries, 5,530 models (7,194 instances listed, 64,799 views' heads), 35,216 world nodes (6,421 instances), 115 landmarks |
-
 | -- vu | VU1 launches from their recorded state, and the VIF1 stream fed whole | **agrees**: 140,000 launches (front end, mission load, M51 in play), 129.6 M instruction pairs, 570,110 XGKICK packets (5.3 M quadwords) -- end pc, both clocks, every register, data memory, every packet; the VIF replay of 41.6 M stream words reaches every launch's before-state exactly |
+| GS | what | state |
+|---|---|---|
+| `gs` | 54 recorded fields (front end: main menu 1000-1011, briefing 2700-2711; M51's opening cutscene 4300-4319 and 5100-5109) and a gsreplay field, each replayed from gs.c's state | **exact** with gs.c's sampler inputs: tags, counters, all 4 MiB, registers, CLUT, queue, paths, displayed frame; with its own decode every texture gs.c read agrees but those the field drew into, which gs.c samples stale |
+| `render` | the same fields on the GPU (RX 580 Vulkan; lavapipe on a sample) | every frame-buffer the fields draw 100% of pixels within 8 of gs.c's and of the port's frames (front end 60-90 dB PSNR, M51 45-55 dB); M51's half-size post-effect buffer agrees with the model's own render (51-62 dB), not with gs.c's stale sampling |
 
 ## Testing
 
@@ -84,6 +89,22 @@ The oracle tests need socom2-native-port built beside this repository (`../socom
 `make oracle` there; or `$SOCOM_PORT` / `$SOCOM_ORACLE`) with its run files
 (`SOCOM_LOADER`, `SOCOM_OVERLAYS`, `SOCOM_ISO`, read from its `build/runs/env.sh` when the
 environment lacks them). Without either, they print SKIP and pass.
+
+### The GS
+
+```bash
+# recordings: socom2-native-port's gs-record branch (PLAT_GS_RECORD, platform/gsrec.h); kept out of
+# every repository, in ~/.cache/socom-gs/<name>/ (or $SOCOM_GS_RECORD)
+cargo test --release -p gs --test recorded -- --nocapture     # exact against gs.c, field by field
+cargo test --release -p gs --test negative -- --nocapture     # planted CLUT swizzle and blend errors caught
+cargo test --release -p render --test frames -- --nocapture   # the GPU against gs.c and the port's frames
+cargo test --release -p render --test negative -- --nocapture # a planted blend error caught
+cargo run --release -p gs --example census -- DIR...           # what state the recorded draws use
+```
+
+`frames` writes side-by-side PNGs (port | wgpu | difference x4) to `~/.cache/socom-gs/sbs`
+(`$SOCOM_GS_OUT`); `$SOCOM_WGPU_ADAPTER=llvmpipe` picks lavapipe. Without recordings or an adapter
+with dual-source blending and blendable float32 targets the tests print SKIP and pass.
 
 ## License
 
