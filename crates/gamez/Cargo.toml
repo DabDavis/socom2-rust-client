@@ -1,0 +1,13 @@
+[package]
+name = "gamez"
+description = "The engine's data layer (the decomp's src/gamez): CRC32String, the .rdr reader and its finders, the ZAR archive, the .zdb package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true

@@ -1,0 +1,16 @@
+/target
+# Game data never goes in this repository.
+*.iso
+*.ISO
+*.zdb
+*.ZDB
+*.zar
+*.ZAR
+*.zed
+*.ZED
+*.rdr
+*.bin
+*.elf
+*.ELF
+*.EEmemory
+/run/

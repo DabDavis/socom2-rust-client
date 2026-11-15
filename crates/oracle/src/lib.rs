@@ -1,0 +1,246 @@
+//! The client side of socom2-native-port's oracle (`build/oracle`, its
+//! `modules/oracle.cpp` header documents the ops): the game's own executable,
+//! built from the decomp, answering requests with the decomp's functions over a
+//! pipe. The tests hold this client's crates to it, value for value.
+//!
+//! Framed little-endian: a request is u32 op, u32 len, the bytes; a response u32
+//! len, the bytes, an i32 status first (1 done, 0 refused, -1 malformed, -2 an
+//! unknown op).
+//!
+//! Where things are (each SKIPs a test when missing, never fails it):
+//! - the oracle: `$SOCOM_ORACLE`, else `../socom-port/build/oracle` beside this
+//!   repository (`make oracle` there);
+//! - the files it needs (`SOCOM_LOADER`, `SOCOM_OVERLAYS`, `SOCOM_ISO`): the
+//!   environment, else the port's `build/runs/env.sh`;
+//! - the disc for this side: `$SOCOM_ISO`, else `run/socom.iso`.
+
+use gamez::rdr::{Data, Value};
+use gamez::zar::Key;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+pub fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn port() -> PathBuf {
+    std::env::var("SOCOM_PORT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo().join("../socom-port"))
+}
+
+/// The variables the port's `build/runs/env.sh` exports, for those the
+/// environment lacks.
+fn port_env() -> Vec<(String, String)> {
+    let f = port().join("build/runs/env.sh");
+    if !f.exists() {
+        return vec![];
+    }
+    let Ok(out) = Command::new("sh").arg("-c").arg(format!(". '{}' && env -0", f.display())).output() else {
+        return vec![];
+    };
+    out.stdout
+        .split(|&b| b == 0)
+        .filter_map(|kv| {
+            let kv = String::from_utf8_lossy(kv);
+            let (k, v) = kv.split_once('=')?;
+            (k.starts_with("SOCOM_") && std::env::var_os(k).is_none()).then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// The disc this side reads: `$SOCOM_ISO`, the port's env.sh's, or `run/socom.iso`.
+pub fn disc() -> Option<iso::Iso> {
+    let path = std::env::var("SOCOM_ISO")
+        .ok()
+        .or_else(|| port_env().into_iter().find(|(k, _)| k == "SOCOM_ISO").map(|kv| kv.1))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("run/socom.iso"));
+    match iso::Iso::open(&path) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("SKIP: no disc at {} ({e})", path.display());
+            None
+        }
+    }
+}
+
+pub struct Oracle {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl Drop for Oracle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Oracle {
+    pub fn open() -> Option<Oracle> {
+        let path = std::env::var("SOCOM_ORACLE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| port().join("build/oracle"));
+        if !path.exists() {
+            eprintln!("SKIP: no oracle at {} (make oracle in socom2-native-port)", path.display());
+            return None;
+        }
+        let mut child = Command::new(&path)
+            .envs(port_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        Some(Oracle { child, stdin, stdout })
+    }
+
+    /// One request: the status and a reader over the rest.
+    pub fn call(&mut self, op: u32, payload: &[u8]) -> (i32, Reader) {
+        let mut head = op.to_le_bytes().to_vec();
+        head.extend((payload.len() as u32).to_le_bytes());
+        self.stdin.write_all(&head).unwrap();
+        self.stdin.write_all(payload).unwrap();
+        self.stdin.flush().unwrap();
+        let mut n = [0u8; 4];
+        self.stdout
+            .read_exact(&mut n)
+            .unwrap_or_else(|e| panic!("op {op}: the oracle died ({e})"));
+        let mut body = vec![0u8; u32::from_le_bytes(n) as usize];
+        self.stdout.read_exact(&mut body).unwrap();
+        let mut r = Reader { buf: body, at: 0 };
+        let st = r.i();
+        assert!(st >= 0, "op {op}: status {st}");
+        (st, r)
+    }
+
+    pub fn crc32(&mut self, text: &[u8]) -> u32 {
+        self.call(1, &s(text)).1.u()
+    }
+
+    /// op 2: `CRdrFile::Create` on packed bytes.
+    pub fn rdr(&mut self, packed: &[u8]) -> Option<Value> {
+        let (st, mut r) = self.call(2, packed);
+        (st != 0).then(|| r.val())
+    }
+
+    /// op 3: `zrdr_findtag` tag by tag.
+    pub fn rdr_find(&mut self, packed: &[u8], tags: &[&[u8]]) -> Option<Value> {
+        let (st, mut r) = self.call(3, &[s(packed), tags.join(&0u8)].concat());
+        (st != 0).then(|| r.val())
+    }
+
+    /// op 4: a typed finder (kind 1 int, 2 real, 3 uint, 4 bool, 5 STRING, 6 PNT3D)
+    /// after the path's findtags: (ok, the output's raw bytes; a STRING's as
+    /// `Some(bytes)` / `None` for a null pointer, behind a u32 n).
+    pub fn rdr_get(&mut self, packed: &[u8], kind: u32, count: i32, tags: &[&[u8]]) -> (bool, Vec<u8>) {
+        let mut p = s(packed);
+        p.extend(kind.to_le_bytes());
+        p.extend(count.to_le_bytes());
+        p.extend(tags.join(&0u8));
+        let (_, mut r) = self.call(4, &p);
+        let ok = r.i() != 0;
+        (ok, r.rest().to_vec())
+    }
+
+    /// op 5: `CZAR::Open`: (m_data_start, the root key).
+    pub fn zar(&mut self, path: &str, dir: i32, mode: u32) -> Option<(i32, Key)> {
+        let (st, mut r) = self.call(5, &zarargs(path, dir, mode));
+        (st != 0).then(|| (r.i(), r.key()))
+    }
+
+    /// op 6: `CZAR::Fetch` of the key at the path (exact names).
+    pub fn zar_fetch(&mut self, path: &str, dir: i32, mode: u32, keys: &[&[u8]]) -> Option<Vec<u8>> {
+        let (st, mut r) = self.call(6, &[zarargs(path, dir, mode), keys.join(&0u8)].concat());
+        (st != 0).then(|| r.bytes().unwrap_or_default())
+    }
+
+    /// op 7: `CRdrFile::Load` of the key at the path.
+    pub fn zar_rdr(&mut self, path: &str, dir: i32, mode: u32, keys: &[&[u8]]) -> Option<Value> {
+        let (st, mut r) = self.call(7, &[zarargs(path, dir, mode), keys.join(&0u8)].concat());
+        (st != 0).then(|| r.val())
+    }
+
+    /// op 8: a .zdb mounted ("" unmounts): its entries (name, offset, size).
+    pub fn package(&mut self, path: &str) -> Option<Vec<(Vec<u8>, i32, i32)>> {
+        let (st, mut r) = self.call(8, &s(path.as_bytes()));
+        if st == 0 {
+            return None;
+        }
+        let n = r.u();
+        Some((0..n).map(|_| (r.bytes().unwrap_or_default(), r.i(), r.i())).collect())
+    }
+
+    /// op 9: `CWorld::GetVersion()`.
+    pub fn version(&mut self) -> i32 {
+        self.call(9, &[]).1.i()
+    }
+}
+
+pub fn s(b: &[u8]) -> Vec<u8> {
+    let mut v = (b.len() as u32).to_le_bytes().to_vec();
+    v.extend(b);
+    v
+}
+
+pub fn zarargs(path: &str, dir: i32, mode: u32) -> Vec<u8> {
+    let mut v = s(path.as_bytes());
+    v.extend(dir.to_le_bytes());
+    v.extend(mode.to_le_bytes());
+    v.extend(16u32.to_le_bytes());
+    v
+}
+
+pub struct Reader {
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Reader {
+    pub fn take(&mut self, n: usize) -> &[u8] {
+        let v = self.buf.get(self.at..self.at + n).expect("a short response");
+        self.at += n;
+        v
+    }
+    pub fn rest(&mut self) -> &[u8] {
+        let n = self.buf.len() - self.at;
+        self.take(n)
+    }
+    pub fn u(&mut self) -> u32 {
+        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    pub fn i(&mut self) -> i32 {
+        self.u() as i32
+    }
+    /// A string: `None` for the null pointer (n 0xFFFFFFFF).
+    pub fn bytes(&mut self) -> Option<Vec<u8>> {
+        let n = self.u();
+        (n != u32::MAX).then(|| self.take(n as usize).to_vec())
+    }
+    /// An RDR value (a string sent as a null pointer panics: a resolved tree has none).
+    pub fn val(&mut self) -> Value {
+        let h = self.take(4).to_vec();
+        let (ty, flags, length) = (h[0], h[1], u16::from_le_bytes([h[2], h[3]]));
+        let data = match ty {
+            3 => Data::Str(self.bytes().expect("a null string pointer in a resolved tree")),
+            4 => Data::Array((0..length).map(|_| self.val()).collect()),
+            _ => Data::Word(self.u()),
+        };
+        Value { ty, flags, length, data }
+    }
+    pub fn key(&mut self) -> Key {
+        let name = self.bytes();
+        let (size, offset, n) = (self.i(), self.i(), self.u());
+        Key {
+            name,
+            size,
+            offset,
+            children: (0..n).map(|_| self.key()).collect(),
+        }
+    }
+}

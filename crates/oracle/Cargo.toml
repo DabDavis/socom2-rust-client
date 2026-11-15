@@ -1,0 +1,11 @@
+[package]
+name = "oracle"
+description = "The client side of socom2-native-port's build/oracle: the decomp's own functions over a pipe, for the tests to hold this client to"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso.workspace = true
+gamez.workspace = true

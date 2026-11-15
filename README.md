@@ -1,0 +1,59 @@
+# socom2-rust-client: a SOCOM II client in Rust
+
+A native client for *SOCOM II: U.S. Navy SEALs* (PS2, SCUS-97275) that owns its own data
+structures, rather than running the PS2 program the way socom2-native-port (the matching decomp
+compiled for the host) does. The model is eqoa-rust-client-vanilla, EQOA's: every piece is written
+from the decomp's source and **held to the port's oracle** -- the game's own executable answering
+requests with the decomp's functions over a pipe -- value for value, disc-wide.
+
+**No game data is in this repository**, and none is downloaded: you need your own disc image
+(`run/socom.iso`, or `$SOCOM_ISO`).
+
+## The plan
+
+1. **The data layer** (`gamez`), the oracle's ops one by one, each test reading the whole disc.
+2. **The world**: textures and palettes (ops 10, 11), models (12), visuals and meshes (13), a
+   map's libraries, world tree and landmarks (14) -- the rules recorded in the port's oracle notes:
+   the string table's walk, the flags set on load, the visual-key fallback
+   (`N<i>_I<k>_V<j>[_L]`, failing it `N<i>_<j>`), instances resolving only against models already
+   loaded, the landmark bit tests.
+3. **The renderer** (wgpu), held to the port's frame dumps (`PLAT_FRAMES`: the game's own VU1
+   microcode through a software GS), the front end and a mission.
+4. Then input, the front end, the simulation, sound, LAN play.
+
+## Crates
+
+| crate | what | held to |
+|---|---|---|
+| `iso` | ISO 9660 reader (eqoa-rust-client-vanilla's) | the disc |
+| `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch, `package` CPackage, `files` CFileIO::Open's lookup | oracle ops 1-9 |
+| `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
+
+## Status
+
+| oracle op | what | state |
+|---|---|---|
+| 1 crc32 | CRC32String | **agrees**: 2,003 strings |
+| 2, 7 rdr, zar_rdr | CRdrFile::Create / Load | **agrees**: all 179 .rdr files in the disc's 20 .ZARs, tree for tree (flags, counts, the `nofree` aliases) |
+| 3 rdr_find | zrdr_findtag | **agrees**: 5,969 tags (a tag last in its array is reported as past the end: the game reads the next packed slot, which nothing can compare) |
+| 4 rdr_get | findint/real/uint/bool/STRING/PNT3D | **agrees**: 6,976 finds |
+| 5, 6 zar, zar_fetch | CZAR::Open, the key tree, Fetch | **agrees**: 20 .ZARs and 1,809 .zeds, every tree, 23,384 keys' bytes |
+| 8 package | CPackage::Open's directory | **agrees**: all 34 map .ZDBs |
+| 9 consts | CWorld::GetVersion | 0x10001 |
+| 10-14 | textures, palettes, models, visuals, the world | next |
+
+## Testing
+
+```bash
+cargo test                       # unit tests; the oracle tests SKIP without the oracle or the disc
+cargo test --release -p gamez --test oracle -- --nocapture    # ~16 s, disc-wide
+```
+
+The oracle tests need socom2-native-port built beside this repository (`../socom-port`,
+`make oracle` there; or `$SOCOM_PORT` / `$SOCOM_ORACLE`) with its run files
+(`SOCOM_LOADER`, `SOCOM_OVERLAYS`, `SOCOM_ISO`, read from its `build/runs/env.sh` when the
+environment lacks them). Without either, they print SKIP and pass.
+
+## License
+
+MIT (LICENSE). The game, its data and its code are Sony's; none is here.

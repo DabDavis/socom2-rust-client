@@ -1,0 +1,21 @@
+//! The engine's data layer, after the decomp's `src/gamez`: each module names the
+//! decomp unit it follows, and does what that code does -- including where it can
+//! fail, and how -- rather than what a format's shape suggests. Every function here
+//! is held to the decomp's own over socom2-native-port's oracle (`tests/oracle.rs`).
+//!
+//! | module | the decomp's | oracle ops |
+//! |---|---|---|
+//! | [`crc`] | `zutil/util_crc.cpp` CRC32String | 1 |
+//! | [`rdr`] | `zrdr/zrdr_file.cpp` CRdrFile::Create, `zrdr_main.cpp`'s finders | 2, 3, 4, 7 |
+//! | [`zar`] | `zar/zar_main.cpp` CZAR::Open / ReadDirectory, `zar_key.cpp`, `zar_search.cpp` Fetch | 5, 6 |
+//! | [`package`] | `zutil/util_main.cpp` CPackage | 8 |
+//! | [`files`] | CFileIO::Open's lookup: the mounted package's files, or the disc's | (8) |
+
+pub mod crc;
+pub mod files;
+pub mod package;
+pub mod rdr;
+pub mod zar;
+
+/// `CWorld::GetVersion()`: the directory number a map's .zed is opened at (oracle op 9).
+pub const WORLD_VERSION: i32 = 0x10001;
