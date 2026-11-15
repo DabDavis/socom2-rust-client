@@ -35,3 +35,11 @@ that cannot fail will lie).
     the head quadword before the select zeroed, an end tag after it; the texture's own pointer
     in the select tag's last word, held as 0 here and masked in the oracle's). `FetchLIP` needs
     the data in a buffer (mode without 0x20): the game's cast is null otherwise.
+  - `vu`: the port's VU interpreter runs under an MXCSR of round toward zero + FTZ + DAZ; Rust has
+    no rounding-mode control, so `float.rs` rounds by hand in f64 (products exact, sums by TwoSum,
+    quotients/roots settled exactly when they land on a single). `tests/float_hw.rs` holds it to
+    the host's SSE unit with the MXCSR set. A run's end pc is the E bit's DELAY SLOT (the loop
+    breaks before advancing): MSCNT resumes there. The EE writes VU1 data memory itself
+    (zRndrInit's 0xCD fill), so a VIF-only model of VU memory is wrong without the recording's
+    EEMEM records. An UNPACK V3's w reads one element past the code's data (the buffer's stale
+    word): a VIF replay must start from the whole buffer.
