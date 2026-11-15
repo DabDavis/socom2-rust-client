@@ -114,7 +114,7 @@ fn run(field: &Field, before: &State, dict: &Dict, faithful: bool) -> Run {
         let tc = tc.clone();
         let dict = dict.clone();
         let mut last_ctx = 0u64;
-        gs.kick_hook = Some(Box::new(move |n, _kind, ctx, _v| {
+        gs.kick_hook = Some(Box::new(move |n, _kind, ctx, _v, _mem, _clut| {
             let mut tc = tc.borrow_mut();
             let mut fresh = false;
             while tc.idx < tc.uses.len() && tc.uses[tc.idx].0 <= n {

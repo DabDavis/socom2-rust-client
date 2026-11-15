@@ -14,3 +14,11 @@ pub mod soft;
 pub mod tex;
 
 pub use gs::{Draw, DrawCtx, Gs, Kind, Vtx};
+
+/// Fault injection for the negative controls (tests only; one test binary each, the value is
+/// process-wide): 1 loads 8-bit CLUTs without their entries' swizzle (bits 3 and 4 swapped), 2
+/// swaps the blend's A and B in the software rasteriser.
+pub static PLANT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) fn planted(n: u32) -> bool {
+    PLANT.load(std::sync::atomic::Ordering::Relaxed) == n
+}

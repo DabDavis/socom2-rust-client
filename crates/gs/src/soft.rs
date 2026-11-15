@@ -154,7 +154,8 @@ pub fn pixel(mem: &mut LocalMem, st: &mut Stats, p: &DrawCtx, x: i32, y: i32, rg
                 1 => cd[k],
                 _ => 0,
             };
-            res[k] = (((sel(p.a_a) - sel(p.a_b)) * cc) >> 7) + sel(p.a_d);
+            let (sa, sb) = if crate::planted(2) { (p.a_b, p.a_a) } else { (p.a_a, p.a_b) };
+            res[k] = (((sel(sa) - sel(sb)) * cc) >> 7) + sel(p.a_d);
         }
         if !fb32 && p.dthe {
             let d = p.dimx[(y & 3) as usize][(x & 3) as usize];

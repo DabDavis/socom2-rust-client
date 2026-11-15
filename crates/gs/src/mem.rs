@@ -210,6 +210,14 @@ pub struct LocalMem {
     /// while set, every block written is marked in `drawn` (the rasteriser sets it)
     pub drawing: bool,
     pub drawn: Vec<bool>,
+    /// a generation per block moved only by writes other than drawing (transfers), and their
+    /// count: a GPU back end re-reads what a transfer wrote into a buffer it draws into
+    pub trx_gen: Vec<u32>,
+    pub trx_epoch: u64,
+    /// blocks a GPU back end keeps a buffer of ([`LocalMem::watch_fb`]), and a count of writes
+    /// into them
+    fb_watched: Vec<bool>,
+    pub fb_epoch: u64,
 }
 
 impl Default for LocalMem {
@@ -227,6 +235,10 @@ impl LocalMem {
             watched: vec![false; NBLOCKS],
             drawing: false,
             drawn: vec![false; NBLOCKS],
+            trx_gen: vec![0; NBLOCKS],
+            trx_epoch: 0,
+            fb_watched: vec![false; NBLOCKS],
+            fb_epoch: 0,
         }
     }
     #[inline]
@@ -258,13 +270,23 @@ impl LocalMem {
         if self.watched[b] {
             self.watch_epoch = self.watch_epoch.wrapping_add(1);
         }
+        if self.fb_watched[b] {
+            self.fb_epoch += 1;
+        }
         if self.drawing {
             self.drawn[b] = true;
+        } else {
+            self.trx_gen[b] = self.trx_gen[b].wrapping_add(1);
+            self.trx_epoch += 1;
         }
     }
     /// Mark a block as read by a cache entry: a later write to it moves `watch_epoch`.
     pub fn watch(&mut self, block: u32) {
         self.watched[(block as usize) & (NBLOCKS - 1)] = true;
+    }
+    /// Mark a block as held in a GPU buffer: a later write to it moves `fb_epoch`.
+    pub fn watch_fb(&mut self, block: u32) {
+        self.fb_watched[(block as usize) & (NBLOCKS - 1)] = true;
     }
     /// The whole memory replaced (a state loaded): every cache entry is stale.
     pub fn load(&mut self, bytes: &[u8]) {
@@ -272,6 +294,11 @@ impl LocalMem {
         for g in self.blkgen.iter_mut() {
             *g = g.wrapping_add(1);
         }
+        for g in self.trx_gen.iter_mut() {
+            *g = g.wrapping_add(1);
+        }
+        self.trx_epoch += 1;
+        self.fb_epoch += 1;
         self.watch_epoch = self.watch_epoch.wrapping_add(1);
     }
 

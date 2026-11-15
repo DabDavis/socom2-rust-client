@@ -331,7 +331,9 @@ impl SamplerScript {
 }
 
 /// What a kick hook sees: the kick's number in the field, its kind, context and vertices.
-pub type KickHook = Box<dyn FnMut(u32, Kind, &DrawCtx, &[Vtx])>;
+/// The hook gets local memory and the CLUT buffer as they stand at the kick (a GPU back end reads
+/// textures out of them, and writes back what it drew when the game samples it).
+pub type KickHook = Box<dyn FnMut(u32, Kind, &Arc<DrawCtx>, &[Vtx; 3], &mut LocalMem, &Clut)>;
 
 /// The GS.
 pub struct Gs {
@@ -940,7 +942,8 @@ impl Gs {
         }
         let px = crate::tex::decode(&self.mem, &self.clut, t);
         self.stats.decodes += 1;
-        self.tex_serial += 1;
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.tex_serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tex = Arc::new(Texture {
             w: t.width(),
             h: t.height(),
@@ -973,7 +976,7 @@ impl Gs {
             ctx = s.apply(n, ctx);
         }
         if let Some(h) = self.kick_hook.as_mut() {
-            h(n, kind, &ctx, &v);
+            h(n, kind, &ctx, &v, &mut self.mem, &self.clut);
         }
         if self.rasterize {
             let epoch = self.mem.watch_epoch;
@@ -1127,7 +1130,11 @@ impl Gs {
 /// and 4 swapped), 8x2 for 4-bit.
 pub fn clut_xy(i: u32, t8: bool) -> (i32, i32) {
     if t8 {
-        let j = (i & 0xE7) | ((i & 8) << 1) | ((i & 16) >> 1);
+        let j = if crate::planted(1) {
+            i
+        } else {
+            (i & 0xE7) | ((i & 8) << 1) | ((i & 16) >> 1)
+        };
         ((j & 15) as i32, (j >> 4) as i32)
     } else {
         ((i & 7) as i32, (i >> 3) as i32)
