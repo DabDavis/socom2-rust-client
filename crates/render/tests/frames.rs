@@ -35,13 +35,14 @@ fn recorded_frames_agree_with_the_port() {
             let Some(r) = common::render_field(&gpu, rec, f) else { continue };
             for b in &r.buffers {
                 eprintln!(
-                    "  field {f} buffer {}/{}/{:#x} {}x{}: {:.2}% within 8 of gs.c's, PSNR {:.1} dB; of the model's own software render {:.2}%, {:.1} dB",
+                    "  field {f} buffer {}/{}/{:#x} {}x{}: {:.2}% within 8 of gs.c's ({:.2}% exact), PSNR {:.1} dB; of the model's own software render {:.2}%, {:.1} dB",
                     b.fbp,
                     b.fbw,
                     b.psm,
                     b.w,
                     b.h,
                     b.within * 100.0,
+                    common::exact(&b.gsc, &b.mine) * 100.0,
                     b.psnr,
                     b.soft_within * 100.0,
                     b.soft_psnr
@@ -58,9 +59,10 @@ fn recorded_frames_agree_with_the_port() {
                 let sbs = out.join(format!("{name}_{f:06}.png"));
                 common::side_by_side(&sbs, *w, *h, port, mine);
                 eprintln!(
-                    "    the port's frame {} (this field's buffer, displayed): {:.2}% within 8, PSNR {psnr:.1} dB -> {}",
+                    "    the port's frame {} (this field's buffer, displayed): {:.2}% within 8 ({:.2}% exact), PSNR {psnr:.1} dB -> {}",
                     f + 1,
                     within * 100.0,
+                    common::exact(port, mine) * 100.0,
                     sbs.display()
                 );
                 worst.push((format!("{name} {f} frame"), *within));

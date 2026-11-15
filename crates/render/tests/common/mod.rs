@@ -178,6 +178,11 @@ pub fn render_field(gpu: &Rc<RefCell<render::GpuGs>>, rec: &Recording, f: u32) -
     })
 }
 
+/// The share of pixels equal in every channel.
+pub fn exact(a: &[u8], b: &[u8]) -> f64 {
+    a.chunks(3).zip(b.chunks(3)).filter(|(p, q)| p == q).count() as f64 / (a.len() / 3) as f64
+}
+
 /// The share of pixels whose every channel is within `tol`, and the PSNR over all channels.
 pub fn compare(a: &[u8], b: &[u8], tol: i32) -> (f64, f64) {
     let n = a.len() / 3;

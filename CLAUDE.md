@@ -35,3 +35,31 @@ that cannot fail will lie).
     the head quadword before the select zeroed, an end tag after it; the texture's own pointer
     in the select tag's last word, held as 0 here and masked in the oracle's). `FetchLIP` needs
     the data in a buffer (mode without 0x20): the game's cast is null otherwise.
+
+## The GS (`crates/gs`, `crates/render`)
+
+Held to socom2-native-port's gs.c on fields recorded from the port (its gs-record branch:
+`PLAT_GS_RECORD`, format in `platform/gsrec.h`; `test/gsreplay.c` replays a field through gs.c alone,
+deterministically). **Recordings are game-derived: `~/.cache/socom-gs/`, never in a repository.**
+The traps met so far:
+
+- **gs.c's texture cache sees transfers, not drawing.** A texture the game draws into (M51's post
+  effect samples the frame buffer and the Z buffer as CT32) is sampled stale there. The model decodes
+  from memory as it stands, which is the GS's answer; `tests/recorded.rs` therefore replays twice --
+  its own decode (differences must be drawn-into textures) and gs.c's decodes (`SamplerScript`, the
+  recording's TEXUSE), where everything must agree exactly.
+- **The port's gs.c ran PATH1 under VU1's MXCSR** (round toward zero, denormals flushed: an XGKICK
+  comes mid-run). A live field and gsreplay of it then differed by a few hundred bytes. Fixed in the
+  port (vu1.c); a recording made before the fix will not replay exactly.
+- **Frame F shows field F-1's drawing** (double buffering): the image test compares the buffer field
+  F drew with gs.c's memory after F and with the port's frame F+1, not frame F.
+- **A frame buffer's GPU texture is taller than its memory**: FBP 4480's lines past 448 are the Z
+  buffer at 8960. A buffer's area (what it aliases, what it watches) is the lines its draws' scissor
+  reaches, not the texture's.
+- gif.c's fast paths read PACKED quadwords in place: a path's held words past `nq` are stale in gs.c
+  and not compared.
+- `soft` is gs.c's arithmetic operation for operation (double planes, float steps, the casts): reorder
+  an expression and pixels move by one.
+- The GPU blend is exact up to the GS's truncation; Cd is the buffer's float, COLCLAMP and a 16-bit
+  buffer's 5 bits are applied at write-back, DATE and C = Ad outside DstAlpha forms are not modelled
+  (`Stats::approximated` counts them; none in the recordings so far).

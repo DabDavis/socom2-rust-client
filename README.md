@@ -29,6 +29,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `iso` | ISO 9660 reader (eqoa-rust-client-vanilla's) | the disc |
 | `gamez` | the engine's data layer: `crc` CRC32String, `rdr` CRdrFile::Create and the zrdr finders, `zar` CZAR::Open/Fetch/FetchLIP, `package` CPackage, `files` CFileIO::Open's lookup, `tex` CTexture::Read and CTexPalette::Read, `node` CModel::Create's scene graph, `vis` hookupVisuals / hookupMesh / SetBuffer | oracle ops 1-13 |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
+| `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
+| `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending | the port's frames and gs.c's memory |
 
 ## Status
 
@@ -47,6 +49,11 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 13 visuals | hookupVisuals / hookupMesh out of each library's `_MDL.ZED` (and `WORL_MDL.ZED`): node numbering, the key fallback, dropped visuals, every view's head as SetBuffer edits it | **agrees**: 230 GEOs, 5,556 models (560 meshes), 20,578 visuals' buffers, head for head |
 | 14 world | LoadWorld: the libraries, instances, the world tree, landmarks | next |
 
+| GS | what | state |
+|---|---|---|
+| `gs` | 54 recorded fields (front end: main menu 1000-1011, briefing 2700-2711; M51's opening cutscene 4300-4319 and 5100-5109) and a gsreplay field, each replayed from gs.c's state | **exact** with gs.c's sampler inputs: tags, counters, all 4 MiB, registers, CLUT, queue, paths, displayed frame; with its own decode every texture gs.c read agrees but those the field drew into, which gs.c samples stale |
+| `render` | the same fields on the GPU (RX 580 Vulkan; lavapipe on a sample) | every frame-buffer the fields draw 100% of pixels within 8 of gs.c's and of the port's frames (front end 60-90 dB PSNR, M51 45-55 dB); M51's half-size post-effect buffer agrees with the model's own render (51-62 dB), not with gs.c's stale sampling |
+
 ## Testing
 
 ```bash
@@ -58,6 +65,22 @@ The oracle tests need socom2-native-port built beside this repository (`../socom
 `make oracle` there; or `$SOCOM_PORT` / `$SOCOM_ORACLE`) with its run files
 (`SOCOM_LOADER`, `SOCOM_OVERLAYS`, `SOCOM_ISO`, read from its `build/runs/env.sh` when the
 environment lacks them). Without either, they print SKIP and pass.
+
+### The GS
+
+```bash
+# recordings: socom2-native-port's gs-record branch (PLAT_GS_RECORD, platform/gsrec.h); kept out of
+# every repository, in ~/.cache/socom-gs/<name>/ (or $SOCOM_GS_RECORD)
+cargo test --release -p gs --test recorded -- --nocapture     # exact against gs.c, field by field
+cargo test --release -p gs --test negative -- --nocapture     # planted CLUT swizzle and blend errors caught
+cargo test --release -p render --test frames -- --nocapture   # the GPU against gs.c and the port's frames
+cargo test --release -p render --test negative -- --nocapture # a planted blend error caught
+cargo run --release -p gs --example census -- DIR...           # what state the recorded draws use
+```
+
+`frames` writes side-by-side PNGs (port | wgpu | difference x4) to `~/.cache/socom-gs/sbs`
+(`$SOCOM_GS_OUT`); `$SOCOM_WGPU_ADAPTER=llvmpipe` picks lavapipe. Without recordings or an adapter
+with dual-source blending and blendable float32 targets the tests print SKIP and pass.
 
 ## License
 
