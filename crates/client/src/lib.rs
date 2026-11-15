@@ -9,5 +9,6 @@
 
 pub mod camera;
 pub mod pipeline;
+pub mod textures;
 pub mod vu1init;
 pub mod zvid;

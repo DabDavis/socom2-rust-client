@@ -10,9 +10,10 @@
 //! What op 15 leaves out the frame leaves out too (its header): light maps, shadow casters, mesh
 //! models (skinned characters), the grid's cells and their clutter, the LOD filter.
 //!
-//! Textures are not uploaded here: CTexManager's uploads are another lane's ([`TextureSource`] is
-//! the seam: the GIF PATH3 words of a frame's uploads, fed ahead of its draws). Until it lands a
-//! textured primitive samples whatever GS memory holds where its TEX0 points.
+//! Textures: [`TextureSource`] is the seam -- RenderWorld's FIFO texture commands (loads on PATH3,
+//! signals that rewrite the selects the packets carry) at their places in the frame;
+//! [`crate::textures::TexMgr`] runs the `texmgr` crate's CTexManager behind it. With
+//! [`NoTextures`] a textured primitive samples whatever GS memory holds where its TEX0 points.
 
 use crate::vu1init;
 use crate::zvid::{self, ZVid};
@@ -21,23 +22,49 @@ use gs::Gs;
 use overlay::Overlays;
 use pkt::frame::{Frame, Rec};
 use pkt::spr::{Ptr, Q, Word};
+use pkt::frame::Selects;
 use std::collections::HashMap;
+use std::rc::Rc;
 use vu::{RunResult, Vif1, VifHost, Vu1, VuError};
 
-/// The seam for CTexManager's uploads: the GIF words (PATH3, as `sceDmaSend` on the GIF channel
-/// sends a texture block's chain) a frame needs in GS memory before it draws, given the frame's
-/// world. The default sends nothing.
+/// The seam for CTexManager: the buffers RenderWorld names (`TexPhase[phase][i]`), a buffer's
+/// load (the GIF quadwords its chain sends on PATH3, as the VIF1 interrupt's DMA on the GIF channel
+/// sends them when the GS reaches the FIFO marker), its signal (`UpdateTextureSelects`: the selects
+/// rewritten), and the selects as they stand. [`crate::textures::TexMgr`] is the texture manager's.
 pub trait TextureSource {
-    fn uploads(&mut self, world: &World, assets: &Assets) -> Vec<u32>;
+    fn phase_buf(&self, phase: usize, i: usize) -> Option<usize>;
+    fn load(&mut self, assets: &Assets, buf: usize) -> Vec<[u32; 4]>;
+    fn signal(&mut self, assets: &Assets, buf: usize);
+    fn selects(&self) -> Option<Rc<Selects>>;
 }
 
-/// No uploads (textures sample whatever GS memory holds).
+/// No texture manager: no FIFO commands are sent, the selects are Read's (op 15's), and a textured
+/// draw samples whatever GS memory holds where its TEX0 points.
 pub struct NoTextures;
 impl TextureSource for NoTextures {
-    fn uploads(&mut self, _: &World, _: &Assets) -> Vec<u32> {
+    fn phase_buf(&self, _: usize, _: usize) -> Option<usize> {
+        None
+    }
+    fn load(&mut self, _: &Assets, _: usize) -> Vec<[u32; 4]> {
         Vec::new()
     }
+    fn signal(&mut self, _: &Assets, _: usize) {}
+    fn selects(&self) -> Option<Rc<Selects>> {
+        None
+    }
 }
+
+/// A texture command FIFO_Load / FIFO_Signal queue (zrndr_pipe.cpp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexCmd {
+    Load(usize),
+    Signal(usize),
+}
+
+/// The VIF1 words of FIFO_Load's / FIFO_Signal's packet (`FifoPacket`): the cnt tag's upper half
+/// (FLUSH, DIRECT 1), an empty GIF tag (NLOOP 0, EOP, PRE with PRIM 0 -- it writes PRIM), then
+/// FLUSHA, two NOPs and a NOP with the interrupt bit, where the interrupt handler runs the command.
+pub const FIFO_PACKET: [u32; 10] = [0x1100_0000, 0x5000_0001, 0x0000_8000, 0x0000_4000, 0, 0, 0x1300_0000, 0, 0, 0x8000_0000];
 
 /// Host pointers made concrete. The packets carry the port's (and the console's) addresses of
 /// things this side holds as values: an archive's data, a texture's select block, the texture
@@ -119,6 +146,8 @@ pub struct FrameStats {
     pub gif_qw: u64,
     pub vu_pairs: u64,
     pub direct_words: u64,
+    /// Quadwords the texture loads sent on PATH3.
+    pub tex_qw: u64,
     pub visuals: u32,
     pub alpha: u32,
     pub unknown_words: u64,
@@ -175,7 +204,14 @@ impl VifHost for ToGs<'_> {
 /// block, then each drawn visual's set-up (the lights' packet) and its kicks, each translucent
 /// visual's likewise; up to a refusal.
 pub fn groups<'f>(fr: &'f Frame, block: &'f [Vec<Q>]) -> (Vec<&'f [Vec<Q>]>, Option<String>) {
+    let (g, why, _) = groups_split(fr, block);
+    (g, why)
+}
+
+/// [`groups`], and where the alpha pass's groups start.
+pub fn groups_split<'f>(fr: &'f Frame, block: &'f [Vec<Q>]) -> (Vec<&'f [Vec<Q>]>, Option<String>, usize) {
     let mut g: Vec<&[Vec<Q>]> = vec![block];
+    let mut alpha = None;
     for r in &fr.recs {
         match r {
             Rec::Visual {
@@ -187,14 +223,19 @@ pub fn groups<'f>(fr: &'f Frame, block: &'f [Vec<Q>]) -> (Vec<&'f [Vec<Q>]>, Opt
                 g.push(kicks);
             }
             Rec::Alpha { setup, kicks, .. } => {
+                alpha.get_or_insert(g.len());
                 g.push(setup);
                 g.push(kicks);
             }
-            Rec::Refused(why) => return (g, Some(why.clone())),
+            Rec::Refused(why) => {
+                let n = g.len();
+                return (g, Some(why.clone()), alpha.unwrap_or(n));
+            }
             _ => {}
         }
     }
-    (g, None)
+    let n = g.len();
+    (g, None, alpha.unwrap_or(n))
 }
 
 /// The engine's renderer state across frames.
@@ -214,6 +255,10 @@ pub struct Pipeline {
     /// With `keep_kicks`: per group fed, where its XGKICKs start in `kicks` and whether its
     /// stream held a word this side cannot know.
     pub group_marks: Vec<(usize, bool)>,
+    /// The selects the groups being fed read (the texture manager's after its last signal).
+    selects: Option<Rc<Selects>>,
+    /// Refusals and errors of the texture manager, counted.
+    pub tex_refused: u64,
 }
 
 impl Pipeline {
@@ -236,6 +281,8 @@ impl Pipeline {
             keep_kicks: false,
             kicks: Vec::new(),
             group_marks: Vec::new(),
+            selects: None,
+            tex_refused: 0,
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -264,6 +311,15 @@ impl Pipeline {
         self.kicks.clear();
         self.group_marks.clear();
         let t0 = std::time::Instant::now();
+        // RenderWorld signals the world's buffer (TexPhase[0][0]) right after the camera block:
+        // its selects rewritten to where the previous frame's end loaded it. The EE builds the
+        // frame's packets on from there, so the frame is built with them.
+        let p0 = self.textures.phase_buf(0, 0);
+        if let Some(b) = p0 {
+            self.textures.signal(assets, b);
+        }
+        self.selects = self.textures.selects();
+        let sel = self.selects.clone();
         let mut fr = match Frame::new(world, assets, matrix, hfov, regions) {
             Ok(f) => f,
             Err(why) => {
@@ -271,21 +327,18 @@ impl Pipeline {
                 return st;
             }
         };
+        fr.selects = sel.as_deref();
         let (block, _, _) = fr.render(self.walk_flags, 0, -1);
         st.t_pkt = t0.elapsed().as_secs_f64();
         // RenderWorld's prelude, GS side: the fog colour as FOGCOL and the next clear's colour
         let rgb = zvid::fog_rgb(fr.cam.fog_color(), fr.st.lens);
         let fogcol = (rgb[2] as u64) << 16 | (rgb[0] as u64 | (rgb[1] as u64) << 8);
-        let up = self.textures.uploads(world, assets);
         let t1 = std::time::Instant::now();
-        if !up.is_empty() {
-            self.gs.gif_feed(3, &up);
-        }
         let w = zvid::set_gs_reg(61, fogcol);
         let mut t_gs = self.feed(&w, &mut st);
         st.t_gs += t1.elapsed().as_secs_f64();
         self.zvid.clear_color(rgb);
-        let (gr, refused) = groups(&fr, &block);
+        let (gr, refused, alpha_at) = groups_split(&fr, &block);
         st.refused = refused;
         for r in &fr.recs {
             match r {
@@ -296,8 +349,22 @@ impl Pipeline {
         }
         let t2 = std::time::Instant::now();
         let before = self.reloc.unknown;
-        for g in gr {
+        let ng = gr.len();
+        for (i, g) in gr.into_iter().enumerate() {
+            if i == 1 && let Some(b) = p0 {
+                t_gs += self.fifo(TexCmd::Signal(b), assets, &mut st, false);
+            }
+            if i == alpha_at {
+                t_gs += self.before_alpha(assets, &mut st);
+            }
             t_gs += self.feed_group(world, assets, g, &mut st);
+        }
+        if alpha_at >= ng {
+            t_gs += self.before_alpha(assets, &mut st);
+        }
+        // CCoreState::Tick after RenderWorld (no HUD): FIFO_Load(TexPhase[0][0]) for the next frame
+        if let Some(b) = p0 {
+            t_gs += self.fifo(TexCmd::Load(b), assets, &mut st, true);
         }
         st.unknown_words = self.reloc.unknown - before;
         let w = self.zvid.swap(true, true);
@@ -307,11 +374,64 @@ impl Pipeline {
         st
     }
 
+    /// RenderWorld between the world and the alpha pass, with no character sets (the frame has
+    /// none: op 15's walk draws no meshes) and no common set or delayed node: `frame ^= 1` (now
+    /// 1), FIFO_Load of the common buffer TexPhase[2][0], of the alpha buffer TexPhase[11][1] (its
+    /// dynamic list the frame's alpha textures, light map, overlay and decals: none are modelled,
+    /// so its list is the one LoadWorld's Flush left, empty), of HUD1 TexPhase[12][0]; then
+    /// FIFO_Signal of the alpha buffer.
+    fn before_alpha(&mut self, assets: &Assets, st: &mut FrameStats) -> f64 {
+        let mut t = 0.0;
+        for (ph, i) in [(2, 0), (11, 1), (12, 0)] {
+            if let Some(b) = self.textures.phase_buf(ph, i) {
+                t += self.fifo(TexCmd::Load(b), assets, st, true);
+            }
+        }
+        if let Some(b) = self.textures.phase_buf(11, 1) {
+            t += self.fifo(TexCmd::Signal(b), assets, st, true);
+        }
+        t
+    }
+
+    /// A FIFO texture command: its packet through VIF1 (the empty GIF tag's PRIM write), then
+    /// what the interrupt does at its marker -- a load's chain on PATH3, a signal's selects.
+    /// `apply`: a signal's selects taken for the groups fed after it (the frame-start signal's
+    /// were taken before the frame was built).
+    fn fifo(&mut self, c: TexCmd, assets: &Assets, st: &mut FrameStats, apply: bool) -> f64 {
+        let t = std::time::Instant::now();
+        self.feed(&FIFO_PACKET, st);
+        match c {
+            TexCmd::Load(b) => {
+                let q = self.textures.load(assets, b);
+                st.tex_qw += q.len() as u64;
+                let words: Vec<u32> = q.into_iter().flatten().collect();
+                self.gs.gif_feed(3, &words);
+            }
+            TexCmd::Signal(b) => {
+                if apply {
+                    self.textures.signal(assets, b);
+                    self.selects = self.textures.selects();
+                }
+            }
+        }
+        t.elapsed().as_secs_f64()
+    }
+
+    /// The texture manager installed, and the world's buffer loaded as the tick before the
+    /// first frame leaves it (CCoreState::Tick ends each frame with FIFO_Load(TexPhase[0][0])).
+    pub fn set_textures(&mut self, src: Box<dyn TextureSource>, assets: &Assets) {
+        self.textures = src;
+        if let Some(b) = self.textures.phase_buf(0, 0) {
+            let mut st = FrameStats::default();
+            self.fifo(TexCmd::Load(b), assets, &mut st, true);
+        }
+    }
+
     /// One kick group (`groups`' order) walked into its VIF1 stream, its pointers made
     /// concrete, fed to VIF1/VU1 and the GS. The seconds the GS took.
     pub fn feed_group(&mut self, world: &World, assets: &Assets, g: &[Vec<Q>], st: &mut FrameStats) -> f64 {
         st.groups += 1;
-        let Ok(stream) = pkt::vif::stream(world, assets, g) else {
+        let Ok(stream) = pkt::vif::stream_sel(world, assets, g, self.selects.as_deref()) else {
             // a tag or address the walk does not take: the port's walk refuses it too (op 15's
             // status -1/-2) and feeds nothing
             if self.keep_kicks {

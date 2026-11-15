@@ -11,6 +11,11 @@ use gamez::world::{Assets, World};
 /// at a tag the walk does not take or an address it cannot read (op 15's -1), or a `cnt`
 /// past the kicks (-2).
 pub fn stream(world: &World, assets: &Assets, kicks: &[Vec<Q>]) -> Result<Vec<Word>, i32> {
+    stream_sel(world, assets, kicks, None)
+}
+
+/// [`stream`] with the texture manager's rewritten selects read for a select block.
+pub fn stream_sel(world: &World, assets: &Assets, kicks: &[Vec<Q>], selects: Option<&crate::frame::Selects>) -> Result<Vec<Word>, i32> {
     let all: Vec<Q> = kicks.iter().flatten().copied().collect();
     let mut out = vec![];
     let mut i = 0;
@@ -34,7 +39,7 @@ pub fn stream(world: &World, assets: &Assets, kicks: &[Vec<Q>]) -> Result<Vec<Wo
             }
             0 | 3 | 4 => {
                 if qwc != 0 {
-                    out.extend(read(world, assets, t[1], qwc).ok_or(-1)?.iter().flatten());
+                    out.extend(read(world, assets, t[1], qwc, selects).ok_or(-1)?.iter().flatten());
                 }
                 if id == 0 {
                     break;
@@ -47,14 +52,14 @@ pub fn stream(world: &World, assets: &Assets, kicks: &[Vec<Q>]) -> Result<Vec<Wo
 }
 
 /// `qwc` quadwords at an address.
-fn read(world: &World, assets: &Assets, at: Word, qwc: usize) -> Option<Vec<Q>> {
+fn read(world: &World, assets: &Assets, at: Word, qwc: usize, selects: Option<&crate::frame::Selects>) -> Option<Vec<Q>> {
     match at {
         Word::P(Ptr::Mdl { mdl, pos }) => {
             let m = world.mdls.iter().find(|m| m.id == mdl as usize)?;
             (0..qwc).map(|k| mdl_q(world, assets, m, pos as usize + 16 * k)).collect()
         }
         Word::P(Ptr::TexBlock { tex, off }) => {
-            let b = crate::frame::tex_block_pub(assets, world, tex)?;
+            let b = crate::frame::tex_block_pub(assets, world, tex, selects)?;
             if off % 16 != 0 {
                 return None;
             }

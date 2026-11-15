@@ -19,12 +19,11 @@
 //! looks along +z, pitch up; regions the bit mask the camera may see, default all; any key may
 //! be left out: the map's default camera then supplies it).
 //!
-//! Textures are not uploaded yet (CTexManager's uploads are another lane's; the seam is
-//! `client::pipeline::TextureSource`). Until they land the viewer draws every primitive with
-//! TME off -- its vertex colour, Gouraud, fog and blend as the GS has them -- which the window's
-//! title says. `--garbage-textures` keeps TME as the game set it: a draw then samples GS memory
-//! as it stands where its TEX0 points (zeros, or a frame buffer: each such draw writes the GPU's
-//! buffer back first, ~2 s a frame).
+//! Textures: the texture manager (`texmgr`, CTexManager) behind the pipeline's seam
+//! (`client::textures::TexMgr`): the world's buffer loaded on PATH3 and its selects rewritten
+//! as RenderWorld's FIFO commands do. `--untextured` draws every primitive with TME off (its
+//! vertex colour, Gouraud, fog and blend as the GS has them); `--no-texmgr` runs without the
+//! manager (a draw samples GS memory as it stands where Read's TEX0 points: mostly nothing).
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
@@ -43,6 +42,7 @@ struct Scene {
     pipe: Pipeline,
     gpu: Rc<RefCell<render::GpuGs>>,
     grey: bool,
+    texmgr: bool,
     regions: u32,
 }
 
@@ -64,7 +64,7 @@ fn map_name(p: &str) -> String {
 
 
 impl Scene {
-    fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool) -> Result<Scene, String> {
+    fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool, texmgr: bool) -> Result<Scene, String> {
         let mut disc = iso::Iso::open(iso_path).map_err(|e| format!("the disc at {}: {e}", iso_path.display()))?;
         let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
         let mut maps: Vec<String> = disc
@@ -86,6 +86,7 @@ impl Scene {
             pipe,
             gpu: Rc::new(RefCell::new(gpu)),
             grey,
+            texmgr,
             regions: u32::MAX,
         };
         s.hook();
@@ -135,6 +136,12 @@ impl Scene {
         self.world = Some(w);
         // the renderer as the engine leaves it at a world's first frame
         self.pipe = Pipeline::new(&self.ovl)?;
+        if self.texmgr {
+            match client::textures::TexMgr::new(&self.engine.assets) {
+                Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
+                Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
+            }
+        }
         self.gpu.borrow_mut().reset();
         self.hook();
         Ok(self.default_camera())
@@ -235,7 +242,8 @@ fn main() {
     let iso_path = std::env::var_os("SOCOM_ISO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("run/socom.iso"));
-    let grey = !args.iter().any(|a| a == "--garbage-textures");
+    let grey = args.iter().any(|a| a == "--untextured");
+    let texmgr = !args.iter().any(|a| a == "--no-texmgr");
     if args.iter().any(|a| a == "--list") {
         let disc = iso::Iso::open(&iso_path).unwrap_or_else(|e| panic!("the disc at {}: {e}", iso_path.display()));
         let mut v: Vec<String> = disc
@@ -254,7 +262,7 @@ fn main() {
     if let Some(i) = pos("--shot") {
         let (cj, out) = (args.get(i + 1).expect("--shot cam.json out.png"), args.get(i + 2).expect("--shot cam.json out.png"));
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
-        let mut s = Scene::new(&iso_path, gpu, grey).unwrap_or_else(|e| panic!("{e}"));
+        let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
         let text = std::fs::read_to_string(cj).unwrap_or_else(|e| panic!("{cj}: {e}"));
         if let Some(e) = json_nums(&text, "eye").filter(|e| e.len() == 3) {
@@ -290,7 +298,7 @@ fn main() {
         {
             let g = s.gpu.borrow();
             let gs = &s.pipe.gs.stats;
-            eprintln!("GPU: {:?}; GS: {} kicks, {} texture decodes", g.stats, gs.kicks, gs.decodes);
+            eprintln!("GPU: {:?}; GS: {} kicks, {} texture decodes; PATH3 texture loads {} qw", g.stats, gs.kicks, gs.decodes, st.tex_qw);
         }
         save_png(std::path::Path::new(out), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
         eprintln!("wrote {out} ({w}x{h})");
@@ -299,7 +307,7 @@ fn main() {
     if let Some(i) = pos("--bench") {
         let n: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
-        let mut s = Scene::new(&iso_path, gpu, grey).unwrap_or_else(|e| panic!("{e}"));
+        let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
         let mut t = Times::default();
         let w0 = std::time::Instant::now();
@@ -310,7 +318,7 @@ fn main() {
         print_times(&t, w0.elapsed().as_secs_f64());
         return;
     }
-    window::run(iso_path, map, grey);
+    window::run(iso_path, map, grey, texmgr);
 }
 
 mod window {
@@ -350,6 +358,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         iso: PathBuf,
         map: String,
         grey: bool,
+        texmgr: bool,
         gfx: Option<Gfx>,
         scene: Option<Scene>,
         cam: Fly,
@@ -369,7 +378,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             format!(
                 "SOCOM II {} -- {}{}",
                 map_name(&s.maps[s.map]),
-                if self.grey { "untextured (TME off: textures not uploaded yet)" } else { "textures not uploaded: sampling GS memory as it stands" },
+                if self.grey { "untextured (TME off)" } else if self.texmgr { "textured (texmgr)" } else { "no texture manager: GS memory as it stands" },
                 ""
             )
         }
@@ -612,7 +621,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             });
-            let mut scene = Scene::new(&self.iso, gpu, self.grey).unwrap_or_else(|e| panic!("{e}"));
+            let mut scene = Scene::new(&self.iso, gpu, self.grey, self.texmgr).unwrap_or_else(|e| panic!("{e}"));
             self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
             eprintln!("{} on {}", self.map, scene.gpu.borrow().adapter_name);
             self.scene = Some(scene);
@@ -690,7 +699,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
-    pub fn run(iso: PathBuf, map: String, grey: bool) {
+    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool) {
         eprintln!("[viewer] connecting to the display");
         let el = EventLoop::new().expect("an event loop");
         el.set_control_flow(ControlFlow::Poll);
@@ -698,6 +707,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             iso,
             map,
             grey,
+            texmgr,
             gfx: None,
             scene: None,
             cam: Fly {
