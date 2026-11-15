@@ -156,6 +156,16 @@ pub struct Node {
     /// `InitNodeParams` fills (a cell, the world, a copy -- nothing copies the bit).
     /// Held 0 here; not comparable.
     pub unset: u32,
+    /// A light's `CLight::Read` (and `CLight::_Copy`'s): its colour (none: the `diffuse`
+    /// key missing, the read's stack leftovers), its minimum range, its squared maximum.
+    pub light: Option<LightData>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightData {
+    pub diffuse: Option<[f32; 3]>,
+    pub min_range: f32,
+    pub max_range_sq: f32,
 }
 
 impl Node {
@@ -177,6 +187,7 @@ impl Node {
             character: false,
             caster: false,
             unset: 0,
+            light: None,
         }
     }
     pub fn ty(&self) -> u16 {
@@ -481,6 +492,15 @@ impl<'a> Reader<'a, '_> {
             if let Fetched::Read(b) = self.fetch(key, b"max_range_sq", 4) {
                 v = f32::from_le_bytes(b.try_into().unwrap());
             }
+            let diffuse = match self.fetch(key, b"diffuse", 12) {
+                Fetched::Read(b) => Some(std::array::from_fn(|i| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))),
+                _ => None,
+            };
+            n.light = Some(LightData {
+                diffuse,
+                min_range: min,
+                max_range_sq: v,
+            });
             let max = v.sqrt();
             let r = if max > min { max } else { min };
             for (i, x) in [-r, -r, -r, r, r, r].iter().enumerate() {

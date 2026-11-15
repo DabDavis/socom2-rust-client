@@ -395,6 +395,7 @@ fn copy(a: &Assets, src: &Node, regs: &mut Vec<(usize, usize, u32)>) -> Result<N
         to.kind = Kind::Node; // a model's copy is a plain node until CreateInstance types it
     }
     copy_params(src, &mut to);
+    to.light = src.light.clone(); // CLight::_Copy: the ranges and the colour
     let mut f = to.flags();
     for v in &src.visuals {
         let b = v.borrow();
@@ -499,6 +500,9 @@ pub struct World {
     /// `CVisual::m_specMapTexture`: LoadWorld's last texture of an autoloaded library (not
     /// the font's) whose name holds "map" and "specular_map".
     pub spec_map_texture: Option<u32>,
+    /// `grid_params`' cell size and counts (x, z): the grid's origin is the world's box's
+    /// minimum when it is made, 0.
+    pub grid: (f32, i32, i32),
 }
 
 /// A material band (`CMaterial_band`, 0x3C bytes): its `dat` over the constructor's,
@@ -890,6 +894,7 @@ impl Engine {
             lod,
             materials,
             spec_map_texture,
+            grid: (dim, cx, cy),
         }))
     }
 }

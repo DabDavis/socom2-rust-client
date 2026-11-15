@@ -10,13 +10,16 @@
 //! Op 15's own limits, which this follows: no light maps or shadow casters (their lists
 //! empty), meshes (an atom or a child) and the grid's cells not walked, the LOD filter off.
 //!
-//! **Refused** ([`Rec::Refused`], the frame ends there): where the game reads what this
-//! side does not model or what the data does not describe -- a lit node's local lights
-//! (`BuildNodeLocalLightList` walks the grid's lights), a visual's material band
-//! (`m_7` with the multipass bit: the world's material table), a view index past the views
-//! or a view with no buffer (`m_lodMesh[vid]` read past the vector or null), detail
-//! layers unread or past their block, a detail entry with no texture (null), the saved
-//! selects' 32 quadwords overrun, a mesh visual on a plain node.
+//! **Refused** ([`Rec::Refused`], the frame ends there): where the game reads what the
+//! data does not describe -- a local light whose `diffuse` key is missing (CLight::Read's
+//! stack leftovers), a material index past the table or a specular band whose texture word
+//! was never resolved, a view index past the views or a view with no buffer (`m_lodMesh[vid]`
+//! read past the vector or null), detail layers unread or past their block, a detail entry
+//! or specular map with no texture (null), the saved selects' 32 quadwords overrun, a mesh
+//! visual on a plain node. None of these occurs on the disc.
+//!
+//! **Not known** ([`Word::Unknown`], not compared): VuSpecularSetup's frame, crossed with
+//! the stack's leftovers in `func_00307700`.
 
 use crate::camera::Camera;
 use crate::spr::{Ptr, Q, Spr, Word, q, qf};
@@ -134,6 +137,8 @@ pub struct Statics {
     pub apply_detail: bool,
     pub apply_multipass: bool,
     pub local_light_cnt: i32,
+    /// `localLightBuf`: two quadwords a light.
+    pub local_buf: Vec<[f32; 4]>,
     /// 0x4B4AC8 (a position in the view's archive), 0x4B4AD0, 0x4B4EC0, 0x4B4EC8, 0x4B4ED0, 0x4B4ED8.
     pub chain: usize,
     pub chain_qwc: u32,
@@ -177,6 +182,7 @@ impl Default for Statics {
             apply_detail: false,
             apply_multipass: true,
             local_light_cnt: 0,
+            local_buf: vec![],
             chain: 0,
             chain_qwc: 0,
             sub: None,
@@ -294,6 +300,7 @@ struct Kept {
     lighting: bool,
     fog: bool,
     vid: i32,
+    bbox: [f32; 6],
 }
 
 /// The frame: the world, its camera, the scratchpad, the statics.
@@ -313,6 +320,9 @@ pub struct Frame<'a> {
     first_vis: bool,
     cull: bool,
     alpha: Vec<Kept>,
+    grid: Option<LightGrid>,
+    /// The node being drawn's box (`GetBBox`: its parent's when it borrows it).
+    cur_bbox: [f32; 6],
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
@@ -405,6 +415,8 @@ impl<'a> Frame<'a> {
             first_vis: true,
             cull: false,
             alpha: vec![],
+            grid: None,
+            cur_bbox: [0.0; 6],
         })
     }
 
@@ -582,7 +594,12 @@ impl<'a> Frame<'a> {
             self.spr.set_word(self.st.cursor_q, 0, Word::V(0));
         }
         if lit && self.st.apply_local_lights && self.st.local_light_cnt != 0 {
-            return Err("local lights (BuildNodeLocalLightList: the grid's lights)".into());
+            for l in self.st.local_buf.clone() {
+                self.spr.set(p, qf(l));
+                p += 1;
+            }
+            let n = (self.st.local_light_cnt * 2) as u32;
+            self.spr.set_word(self.st.cursor_q, 1, Word::V(n));
         }
         p = self.execute_state0(p);
         self.spr.kick(p, true);
@@ -1239,6 +1256,7 @@ impl<'a> Frame<'a> {
         let op = *self.opacity.last().unwrap();
         push(self, rec(0, fov as i32, self.st.clip_word, m, op));
         if !node.visuals.is_empty() {
+            self.cur_bbox = bbox;
             self.visuals(atom, node, fov)?;
         }
         for c in &node.children {
@@ -1329,6 +1347,7 @@ impl<'a> Frame<'a> {
                     lighting: self.st.lighting,
                     fog: self.st.fog_enable,
                     vid: *self.st.vids.last().unwrap(),
+                    bbox: self.cur_bbox,
                 });
                 continue;
             }
@@ -1337,7 +1356,8 @@ impl<'a> Frame<'a> {
                 self.first_vis = false;
                 self.node_setup(atom.flags(), -1, node, &m);
                 if self.st.apply_local_lights {
-                    return Err("local lights (BuildNodeLocalLightList: the grid's lights)".into());
+                    let b = self.cur_bbox;
+                    self.local_lights(node, &b)?;
                 }
                 self.lights_packet(node, fov, 1.0)?;
                 setup = Some(Setup {
@@ -1378,7 +1398,7 @@ impl<'a> Frame<'a> {
             self.st.vids.push(d.vid);
             self.node_setup(d.atom.flags(), -1, &d.node, &d.m);
             if self.st.apply_local_lights {
-                return Err("local lights (BuildNodeLocalLightList: the grid's lights)".into());
+                self.local_lights(&d.node, &d.bbox)?;
             }
             self.lights_packet(&d.node, d.fov, d.opacity)?;
             self.st.global_light_scale = d.light_scale;
@@ -1404,6 +1424,223 @@ impl<'a> Frame<'a> {
         self.st.global_light_scale = 1.0;
         self.st.add_color = [0.0; 3];
         self.ztest(); // AlphaEnable(false)
+        Ok(())
+    }
+}
+
+/// A light of the world's list (`CWorld::GenerateLightList`): its place in the world, its
+/// ranges and colour, its switch and regions.
+#[derive(Clone, Debug)]
+struct WLight {
+    pos: [f32; 3],
+    max_range: f32,
+    max_sq: f32,
+    min: f32,
+    diffuse: Option<[f32; 3]>,
+    active: bool,
+    region: u32,
+}
+
+/// The grid's lights: each cell's list (`m_lightList`), the cells' size and counts.
+#[derive(Clone, Debug, Default)]
+pub struct LightGrid {
+    lights: Vec<WLight>,
+    cells: Vec<Vec<usize>>,
+    cx: i32,
+    cy: i32,
+    inv: f32,
+}
+
+/// C's float-to-int conversion as the host's `cvttss2si` gives it: out of range (or NaN)
+/// the integer indefinite, `i32::MIN`.
+fn cvtt(f: f32) -> i32 {
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&f) {
+        f as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// `GridCellIndex(v, origin 0, inv, n)`: a ten-thousandth in, held inside the grid.
+fn grid_cell_index(v: f32, inv: f32, n: i32) -> i32 {
+    let i = cvtt(inv * (0.0001 + (v - 0.0)));
+    i.max(0).min(n - 1)
+}
+
+/// `CGrid::gridGetGridXandZIndex`: truncated on VU0 (saturating), held inside the grid.
+fn grid_xz(g: &LightGrid, x: f32, z: f32) -> (i32, i32) {
+    let ftoi = |f: f32| -> i32 {
+        let u = f.to_bits();
+        if u & 0x7F80_0000 >= 0x4F00_0000 {
+            if u & 0x8000_0000 != 0 { i32::MIN } else { i32::MAX }
+        } else {
+            f as i32
+        }
+    };
+    let (a, b) = (ftoi(g.inv * (x - 0.0)), ftoi(g.inv * (z - 0.0)));
+    let ix = if a < 0 { 0 } else { a }.min(g.cx - 1);
+    let iz = if b < 0 { 0 } else { b }.min(g.cy - 1);
+    (ix, iz)
+}
+
+impl LightGrid {
+    /// `LightList_Search(world)` (each light at the list's front, the cells left out) and
+    /// `GenerateLightList`: each light placed in the world (`TransformToWorld`) and listed in
+    /// every cell its range covers in x/z (`SetTraversalBoundary` of two points: the box of
+    /// cells, each cell's atom once), the cells inactive skipped.
+    pub fn new(world: &World) -> LightGrid {
+        let (dim, cx, cy) = world.grid;
+        let mut g = LightGrid {
+            lights: vec![],
+            cells: vec![vec![]; (cx.max(0) * cy.max(0)) as usize],
+            cx,
+            cy,
+            inv: 1.0 / dim,
+        };
+        fn search(n: &Node, path: &mut Vec<M44>, out: &mut Vec<WLight>) {
+            if n.ty() == 10 {
+                return;
+            }
+            path.push(n.matrix());
+            if n.ty() == 8
+                && let Some(l) = &n.light
+            {
+                let mut p = [0.0f32; 3];
+                for m in path.iter().rev() {
+                    p = vu0::transform3(m, &p);
+                }
+                out.insert(
+                    0,
+                    WLight {
+                        pos: p,
+                        max_range: l.max_range_sq.sqrt(),
+                        max_sq: l.max_range_sq,
+                        min: l.min_range,
+                        diffuse: l.diffuse,
+                        active: n.flags() & F_ACTIVE != 0,
+                        region: n.region_mask,
+                    },
+                );
+            }
+            for c in &n.children {
+                search(c, path, out);
+            }
+            path.pop();
+        }
+        for c in &world.tree.children {
+            search(c, &mut vec![], &mut g.lights);
+        }
+        let active: Vec<bool> = world
+            .tree
+            .children
+            .iter()
+            .filter(|n| n.ty() == 10)
+            .map(|n| n.flags() & F_ACTIVE != 0)
+            .collect();
+        for (k, l) in g.lights.iter().enumerate() {
+            let (r, p) = (l.max_range, l.pos);
+            let pts = [[p[0] - r, p[2] - r], [p[0] + r, p[2] + r]];
+            let (mut ix, mut iz) = (grid_cell_index(pts[0][0], g.inv, cx), grid_cell_index(pts[0][1], g.inv, cy));
+            let (mut ixb, mut izb) = (ix, iz);
+            for q in &pts {
+                let (x, z) = (grid_cell_index(q[0], g.inv, cx), grid_cell_index(q[1], g.inv, cy));
+                ix = ix.min(x);
+                iz = iz.min(z);
+                ixb = ixb.max(x);
+                izb = izb.max(z);
+            }
+            for x in ix..=ixb {
+                for z in iz..=izb {
+                    let c = (x + z * cx) as usize;
+                    if active.get(c).copied().unwrap_or(false) {
+                        g.cells[c].push(k);
+                    }
+                }
+            }
+        }
+        g
+    }
+}
+
+/// `SpanMeets(v, r, lo, hi)`.
+fn span_meets(v: f32, r: f32, lo: f32, hi: f32) -> bool {
+    !(v + r < lo) && v - r <= hi
+}
+
+impl<'a> Frame<'a> {
+    /// `BuildNodeLocalLightList(node)`: the node's box into the world (its two corners put in
+    /// order under a matrix of unit scale, its eight corners' box under any other); the cells
+    /// it spans row by row (`SetCellBoundary` / `GetNextCell`); each cell's active lights not
+    /// yet taken for this node, of no region the node is in, whose sphere meets the box, into
+    /// the model's frame and added (`AddLocalLight`) -- ten at most.
+    fn local_lights(&mut self, node: &Node, bbox: &[f32; 6]) -> R<()> {
+        if self.grid.is_none() {
+            self.grid = Some(LightGrid::new(self.world));
+        }
+        let g = self.grid.as_ref().unwrap();
+        self.st.local_light_cnt = 0;
+        self.st.local_buf.clear();
+        let m = self.st.m2w;
+        let w = |i: usize| m[i].to_bits();
+        let scales = w(0) != 0x3F80_0000 || w(5) != 0x3F80_0000 || w(10) != 0x3F80_0000;
+        let bx = if !scales {
+            let a = vu0::transform3(&m, &[bbox[0], bbox[1], bbox[2]]);
+            let b = vu0::transform3(&m, &[bbox[3], bbox[4], bbox[5]]);
+            let mut bx = [a[0], a[1], a[2], b[0], b[1], b[2]];
+            for k in 0..3 {
+                if bx[k] > bx[k + 3] {
+                    bx.swap(k, k + 3);
+                }
+            }
+            bx
+        } else {
+            let c = corners(bbox).map(|p| vu0::transform3(&m, &[p[0], p[1], p[2]]));
+            let mut bx = [c[0][0], c[0][1], c[0][2], c[0][0], c[0][1], c[0][2]];
+            for p in &c[1..] {
+                for k in 0..3 {
+                    bx[k] = if p[k] <= bx[k] { p[k] } else { bx[k] };
+                }
+                for k in 0..3 {
+                    bx[k + 3] = if p[k] >= bx[k + 3] { p[k] } else { bx[k + 3] };
+                }
+            }
+            bx
+        };
+        let (x0, z0) = grid_xz(g, bx[0], bx[2]);
+        let (x1, z1) = grid_xz(g, bx[3], bx[5]);
+        let mut taken = std::collections::HashSet::new();
+        let mut z = z0;
+        while z <= z1 {
+            let mut x = x0;
+            while x <= x1 {
+                let c = (x.max(0).min(g.cx - 1) + z.max(0).min(g.cy - 1) * g.cx) as usize;
+                for &k in &g.cells[c] {
+                    if self.st.local_light_cnt >= 10 {
+                        continue;
+                    }
+                    let l = &g.lights[k];
+                    if !l.active || !taken.insert(k) || l.region & node.region_mask != 0 {
+                        continue;
+                    }
+                    let p = l.pos;
+                    let meets = span_meets(p[0], l.max_range, bx[0], bx[3])
+                        && span_meets(p[1], l.max_range, bx[1], bx[4])
+                        && span_meets(p[2], l.max_range, bx[2], bx[5]);
+                    if meets {
+                        let local = vu0::transform3(&self.st.w2m, &p);
+                        let d = l
+                            .diffuse
+                            .ok_or("a local light whose diffuse key is missing (the read's stack leftovers)")?;
+                        let min2 = l.min * l.min;
+                        self.st.local_buf.push([local[0], local[1], local[2], l.max_sq]);
+                        self.st.local_buf.push([d[0], d[1], d[2], 1.0 / (l.max_sq - min2)]);
+                        self.st.local_light_cnt += 1;
+                    }
+                }
+                x += 1;
+            }
+            z += 1;
+        }
         Ok(())
     }
 }

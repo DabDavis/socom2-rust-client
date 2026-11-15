@@ -57,3 +57,33 @@ that cannot fail will lie).
     (zRndrInit's 0xCD fill), so a VIF-only model of VU memory is wrong without the recording's
     EEMEM records. An UNPACK V3's w reads one element past the code's data (the buffer's stale
     word): a VIF replay must start from the whole buffer.
+  - `pkt` (op 15): **a packet sends quadwords it never writes** -- `VuCommand` leaves word 3,
+    `0x3B6870` the tint quadword with the tint switch down, a fog-less `VuObjectSetup` its fog pair
+    and the header's word 3 -- so the scratchpad is modelled as memory (`spr.rs`, both buffers, the
+    ring's alternation, `zSysFifoKick`'s pad, `zVid_ZTestOnWriteSet`'s one-quadword packets that move
+    the ring); op 15 zeroes the buffers first. The negative control that forgets the history fails.
+  - The clip word VuObjectSetup sends (`data_004B4E58 >> 8`) holds the VU0 clip register's HISTORY:
+    the port's `sceVu0ClipBBox` ORs the register's whole 24 bits, the last call's corners in it. Model
+    the register across TestFOV calls ([`pkt::vu0::Clip`]); op 15 clears it first.
+  - vis_vu.cpp reads the camera by MW's raw offsets (+0x400 the clip set, +0x4E0/+0x500 the fogs,
+    +0x130/+0x134 fog A/B, byte 335 the altitude switch): the host's CNode is 0xD0 long (its matrix
+    at 0x10, after the vtable pointer), every CCamera member 0x10 later. The port sent the matrix
+    set's VU pointer as a clip point until socom-port's decomp-patches 0028 (Z_OFS). RenderNode's
+    `(CMatrix *)m_camera` for a facade reads the vtable pointer on the host: op 15 passes
+    `&cam->m_matrix`, the PS2's meaning.
+  - `func_00307700` (VuSpecularSetup's frame) crosses the band's direction with an `up` two of
+    whose lanes are the stack's leftovers: those 16 words are `Word::Unknown`, not compared, and VU1
+    is followed only to the first of them.
+  - `CCamera::m_do_region_test` is on in the image and `m_SeeRegions` the constructor's 1: an
+    `m_apply_clip` node in any region but the outdoors is not drawn until the camera's regions are
+    set (op 15's request carries them).
+  - Statics a request inherits from the last: `m_applyDetailTexture`, `m_rangeSqdToCamera` (set by
+    RenderVisual only for a visual with detail layers), `m_local_light_cnt`, the camera's regions --
+    op 15 resets each; a static read without being written is a cross-request difference.
+  - `CLight::_Copy` copies the ranges and the colour: an instance's lights are lights (the world's
+    list missed MP1's alarm horn and shack lights until the copy kept them).
+  - Host pointers in packets (DMA tag addresses, a texture's `this` in its select, a blend list's
+    copy) are carried as `spr::Ptr` and compared by relocation: one base per archive and per
+    texture block, one value per texture and per copy, learned at first sight.
+  - `sinf`/`cosf` are the host's libm (`f32::sin`), as the port's are its i386 glibc's: the
+    camera's trigonometry is compared first on every frame and has always agreed.
