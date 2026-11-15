@@ -12,3 +12,4 @@ publish = false
 iso = { path = "crates/iso" }
 gamez = { path = "crates/gamez" }
 oracle = { path = "crates/oracle" }
+pkt = { path = "crates/pkt" }

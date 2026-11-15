@@ -1,0 +1,15 @@
+[package]
+name = "pkt"
+description = "The engine's per-visual VU packets: the camera's Update, the render pipe's walk, CVisual::VuUpdate and what it calls (zcamera, zrndr_pipe.cpp, vis_vu.cpp), over gamez's world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gamez.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true
+iso.workspace = true
+vu = { path = "../vu" }

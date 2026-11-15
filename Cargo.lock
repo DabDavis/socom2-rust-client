@@ -23,5 +23,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkt"
+version = "0.1.0"
+dependencies = [
+ "gamez",
+ "iso",
+ "oracle",
+ "vu",
+]
+
+[[package]]
 name = "vu"
 version = "0.1.0"

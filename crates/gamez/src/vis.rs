@@ -202,7 +202,32 @@ impl Mdl {
                 _ => {}
             }
         }
-        // (the detail layers' texture names are resolved too, in their own copy: nothing kept here)
+        // the detail layers' texture names resolved in their own block (the visual's), once: the
+        // first layer's m_6 set after; each entry's texture word holds the id then
+        // ([`crate::node::Visual::detail_tex`] which entries found one)
+        if let crate::node::Details::Read { count, block: layers } = &v.details
+            && layers.get(6..8) == Some(&[0, 0])
+        {
+            let (count, mut layers) = (*count as usize, layers.clone());
+            let mut found = vec![];
+            let mut at = 16 * count;
+            for l in 0..count {
+                let n = u16_at(&layers, 16 * l + 4)?;
+                for _ in 0..n {
+                    let off = u32_at(&layers, at)? as usize;
+                    let t = self.find_texture(tex, block.checked_add(off)?);
+                    layers[at..at + 4].copy_from_slice(&t.unwrap_or(0).to_le_bytes());
+                    found.push(t);
+                    at += 12;
+                }
+            }
+            layers[6] = 1;
+            v.details = crate::node::Details::Read {
+                count: count as u32,
+                block: layers,
+            };
+            v.detail_tex = found;
+        }
         self.data[head + 2] = 1;
         Some(())
     }

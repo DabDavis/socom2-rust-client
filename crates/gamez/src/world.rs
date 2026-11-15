@@ -82,6 +82,8 @@ pub struct Lib {
     /// `m_palettes`: how many.
     pub palettes: usize,
     pub models: Vec<Model>,
+    /// The textures themselves, as `CTexture::Read` left them (`textures`' order).
+    pub texdata: Vec<crate::tex::Texture>,
 }
 
 impl Lib {
@@ -244,6 +246,7 @@ impl Assets {
             textures: vec![],
             palettes: 0,
             models: vec![],
+            texdata: vec![],
         });
         let i = self.libs.len() - 1;
         self.load_lib(files, i)?;
@@ -276,8 +279,9 @@ impl Assets {
                     }
                     // (Read failing deletes the texture: every disc texture reads, and where this
                     // side cannot follow Read it refuses)
-                    crate::tex::read_texture(&z, k)?;
+                    let t = crate::tex::read_texture(&z, k)?;
                     self.libs[i].textures.push(tname);
+                    self.libs[i].texdata.push(t);
                 }
             }
         }
@@ -480,6 +484,41 @@ pub struct World {
     pub landmarks: Vec<Node>,
     /// Each hookup's archive, as the hookups left it ([`crate::node::Visual::mdl`] indexes it).
     pub mdls: Vec<Mdl>,
+    /// `cameras`/`camera`: the 0x90 bytes of tag_CAMERA_PARAMS `CSaveLoad::Load` reads
+    /// over the camera's defaults (`None`: no such key; `Some(Err)`: a key shorter than
+    /// the read).
+    pub camera: Option<Result<[u8; 0x90], ()>>,
+    /// `GlobalLighting`'s 0x70 bytes over the world's defaults (`m_gLight`: three
+    /// directions, three colours, the ambient), or the defaults.
+    pub global_light: [f32; 28],
+    /// `LOD_Object`: the bands (`CLOD_band`, 0x20 bytes each) `m_LOD_Object.Read` reads
+    /// whole; `None` where the key's size is no multiple of a band (the read overruns).
+    pub lod: Option<Vec<[u8; 0x20]>>,
+}
+
+impl World {
+    /// `CWorld::GetTexHandle(id)`'s texture: an id [`Assets::find_texture`] gave.
+    pub fn texture<'a>(&self, assets: &'a Assets, id: u32) -> Option<&'a crate::tex::Texture> {
+        assets.libs.get((id >> 16) as usize)?.texdata.get((id & 0xFFFF) as usize)
+    }
+}
+
+/// `CWorld::CWorld`'s global lights: the first direction (0.5, -0.8, 0.5, 1)
+/// normalised by `sceVu0Normalize` (w 0), the other two 0; colours 0.8 grey and 0, w
+/// 1; the ambient 0.2 grey, w 1.
+pub fn default_global_light() -> [f32; 28] {
+    let (x, y, z) = (0.5f32, -0.8f32, 0.5f32);
+    let mut l = x * x;
+    l += y * y;
+    l += z * z;
+    let q = 1.0f32 / (0.0f32 + l.sqrt());
+    let mut g = [0f32; 28];
+    g[0..4].copy_from_slice(&[x * q, y * q, z * q, 0.0]);
+    g[12..16].copy_from_slice(&[0.8, 0.8, 0.8, 1.0]);
+    g[19] = 1.0;
+    g[23] = 1.0;
+    g[24..28].copy_from_slice(&[0.2, 0.2, 0.2, 1.0]);
+    g
 }
 
 /// The engine as `main` starts it, and the asset list that outlives a world.
@@ -559,6 +598,32 @@ impl Engine {
         self.loaded = true;
         let a = &mut self.assets;
         let mut world = world_node(d);
+        // the world's own keys the renderer reads: the global lights, the camera, the LOD bands
+        let mut global_light = default_global_light();
+        if let Some(k) = z.root.find(b"GlobalLighting")
+            && let Fetched::Read(b) = z.fetch_size(k, 0x70)
+        {
+            for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
+                global_light[i] = f32::from_le_bytes(*c);
+            }
+        }
+        let camera = z
+            .root
+            .find(b"cameras")
+            .and_then(|c| c.find(b"camera"))
+            .and_then(|k| match z.fetch_size(k, 0x90) {
+                Fetched::Read(b) => Some(Ok(b.try_into().unwrap())),
+                Fetched::Unread => Some(Err(())),
+                Fetched::Failed => None,
+            });
+        let lod = match z.root.find(b"LOD_Object") {
+            None => Some(vec![]),
+            Some(k) if k.size % 0x20 != 0 || k.size < 0 => None,
+            Some(k) => match z.fetch_size(k, k.size as usize) {
+                Fetched::Read(b) => Some(b.as_chunks::<0x20>().0.to_vec()),
+                _ => Some(vec![[0; 0x20]; k.size as usize / 0x20]),
+            },
+        };
 
         // the grid's cells
         let mut gp: [u8; 0x14] = [0; 0x14];
@@ -730,6 +795,9 @@ impl Engine {
             tree: world,
             landmarks,
             mdls,
+            camera,
+            global_light,
+            lod,
         }))
     }
 }
