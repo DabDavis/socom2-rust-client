@@ -259,6 +259,52 @@ impl Oracle {
         Some((okm, okw, models))
     }
 
+    /// op 14: `LoadWorld(db)` after the engine's start-up (the map's package mounted
+    /// first, op 8; a load unloads the last world first). `""` unloads: `None`.
+    /// Otherwise whether it loaded, and if it did what it loaded.
+    pub fn world(&mut self, db: &str) -> Option<(bool, Option<OracleWorld>)> {
+        let (st, mut r) = self.call(14, &s(db.as_bytes()));
+        if db.is_empty() {
+            assert_eq!(st, 1, "op 14: unload");
+            return None;
+        }
+        if st == 0 {
+            return Some((false, None));
+        }
+        let libs = (0..r.u())
+            .map(|_| {
+                let (name, root) = (r.bytes(), r.bytes());
+                let (autoload, phase, textures, palettes) = (r.i(), r.i(), r.u(), r.u());
+                let models = (0..r.u())
+                    .map(|_| {
+                        let meshrec = (r.i() != 0).then(|| r.mesh());
+                        let force = r.i();
+                        let instances = (0..r.u()).map(|_| (r.bytes(), r.i(), r.bytes())).collect();
+                        OracleWorldModel {
+                            meshrec,
+                            force,
+                            instances,
+                            node: r.vnode(),
+                        }
+                    })
+                    .collect();
+                OracleLib {
+                    name,
+                    root,
+                    autoload,
+                    phase,
+                    textures,
+                    palettes,
+                    models,
+                }
+            })
+            .collect();
+        let tree = r.wnode();
+        let landmarks = (0..r.u()).map(|_| r.wnode()).collect();
+        assert_eq!(r.rest_len(), 0, "op 14: bytes left over");
+        Some((true, Some(OracleWorld { libs, tree, landmarks })))
+    }
+
     /// op 9: `CWorld::GetVersion()`.
     pub fn version(&mut self) -> i32 {
         self.call(9, &[]).1.i()
@@ -321,6 +367,51 @@ pub struct OracleVisual {
     pub sub: Option<(i32, i32)>,
     /// Each view: (the head's offset in the block, its quadwords), or none.
     pub views: Vec<Option<(i32, Vec<u8>)>>,
+}
+
+/// op 14's world: the libraries (`CAssetMgr::m_assets`), the world's tree, its landmarks.
+#[derive(Debug)]
+pub struct OracleWorld {
+    pub libs: Vec<OracleLib>,
+    pub tree: OracleWNode,
+    pub landmarks: Vec<OracleWNode>,
+}
+
+#[derive(Debug)]
+pub struct OracleLib {
+    pub name: Option<Vec<u8>>,
+    pub root: Option<Vec<u8>>,
+    pub autoload: i32,
+    pub phase: i32,
+    pub textures: u32,
+    pub palettes: u32,
+    pub models: Vec<OracleWorldModel>,
+}
+
+/// An instance on a model's `m_list`: its name, `m_vid`, its parent's name.
+pub type OracleInstance = (Option<Vec<u8>>, i32, Option<Vec<u8>>);
+
+#[derive(Debug)]
+pub struct OracleWorldModel {
+    pub meshrec: Option<OracleMesh>,
+    pub force: i32,
+    /// `m_list`: each instance's name, `m_vid`, its parent's name.
+    pub instances: Vec<OracleInstance>,
+    pub node: OracleVNode,
+}
+
+/// `put_wnode`.
+#[derive(Debug)]
+pub struct OracleWNode {
+    pub name: Option<Vec<u8>>,
+    pub params: Vec<u8>,
+    pub region_mask: u32,
+    /// `m_modelname`.
+    pub model_name: Option<Vec<u8>>,
+    /// `m_model`'s name.
+    pub model: Option<Vec<u8>>,
+    pub vid: i32,
+    pub children: Vec<OracleWNode>,
 }
 
 /// op 10's texture: the registers 0 where the select has none, the buffers
@@ -452,6 +543,21 @@ impl Reader {
             pre,
             visuals,
             children: (0..n).map(|_| self.vnode()).collect(),
+        }
+    }
+    pub fn wnode(&mut self) -> OracleWNode {
+        let name = self.bytes();
+        let params = self.take(0x60).to_vec();
+        let (region_mask, model_name, model, vid) = (self.u(), self.bytes(), self.bytes(), self.i());
+        let n = self.u();
+        OracleWNode {
+            name,
+            params,
+            region_mask,
+            model_name,
+            model,
+            vid,
+            children: (0..n).map(|_| self.wnode()).collect(),
         }
     }
     pub fn key(&mut self) -> Key {

@@ -1,5 +1,6 @@
-//! The files the game opens by name (`CFileIO::Open`): the disc's, or -- while a
-//! package is mounted -- the package's and only those.
+//! The files the game opens by name (`CFileIO::Open`): while a package is mounted
+//! the package's, and the disc's where it has none (util_sonyio.cpp: an entry not
+//! found leaves the descriptor -1, and the CD boot then looks on the disc).
 
 use crate::package::Package;
 
@@ -39,15 +40,27 @@ impl Files {
         self.mounted.as_ref().map(|m| &m.0)
     }
 
-    /// `CFileIO::Open(name)` then a read of the whole file.
+    /// `MakeFileName`: the path's components (either separator, empty ones dropped)
+    /// joined by `\\`, upper case.
+    pub fn game_name(name: &str) -> String {
+        name.split(['/', '\\'])
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\\")
+            .to_ascii_uppercase()
+    }
+
+    /// `CFileIO::Open(name)` then a read of the whole file: the mounted package's
+    /// file of that name (`MakeFileName`'s, any case), else -- as the game's CD boot
+    /// does when the package has none -- the disc's.
     pub fn open(&mut self, name: &str) -> Option<Vec<u8>> {
-        match &self.mounted {
-            Some((p, bytes)) => {
-                let e = p.find(name.as_bytes())?;
-                let (o, n) = (usize::try_from(e.offset).ok()?, usize::try_from(e.size).ok()?);
-                bytes.get(o..o.checked_add(n)?).map(<[u8]>::to_vec)
-            }
-            None => self.disc_file(name),
+        let up = Self::game_name(name);
+        if let Some((p, bytes)) = &self.mounted
+            && let Some(e) = p.find(up.as_bytes())
+        {
+            let (o, n) = (usize::try_from(e.offset).ok()?, usize::try_from(e.size).ok()?);
+            return bytes.get(o..o.checked_add(n)?).map(<[u8]>::to_vec);
         }
+        self.disc_file(name)
     }
 }
