@@ -50,6 +50,13 @@ fn port_env() -> Vec<(String, String)> {
         .collect()
 }
 
+/// `$name`, else the port's env.sh's value for it.
+pub fn var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .or_else(|| port_env().into_iter().find(|(k, _)| k == name).map(|kv| kv.1))
+}
+
 /// The disc this side reads: `$SOCOM_ISO`, the port's env.sh's, or `run/socom.iso`.
 pub fn disc() -> Option<iso::Iso> {
     let path = std::env::var("SOCOM_ISO")

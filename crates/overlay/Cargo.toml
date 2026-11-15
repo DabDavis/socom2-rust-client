@@ -1,0 +1,14 @@
+[package]
+name = "overlay"
+description = "The engine's two overlays (OVL1 ftscore, OVL2 zsealetc) decrypted off the player's disc by the disc's own loader and DNAS code, run in an EE interpreter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true

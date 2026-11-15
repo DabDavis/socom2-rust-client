@@ -12,3 +12,9 @@ publish = false
 iso = { path = "crates/iso" }
 gamez = { path = "crates/gamez" }
 oracle = { path = "crates/oracle" }
+overlay = { path = "crates/overlay" }
+sha2 = "0.10"
+
+# overlay interprets ~10^9 EE instructions a run: optimized in debug and test builds too.
+[profile.dev.package.overlay]
+opt-level = 3
