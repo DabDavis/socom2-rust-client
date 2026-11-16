@@ -589,6 +589,120 @@ impl Oracle {
         st == 1 && r.i() != 0
     }
 
+    /// Op 21 with no type: character.rdr's types as CCharacterType::Open read them, each (name,
+    /// model, texture asset, whether the loaded world holds the model).
+    pub fn character_types(&mut self) -> Option<Vec<OracleCharType>> {
+        let mut p = s(b"");
+        p.extend(s(b""));
+        p.extend(0u32.to_le_bytes());
+        for v in IDENTITY {
+            p.extend(v.to_le_bytes());
+        }
+        let (st, mut r) = self.call(21, &p);
+        if st != 1 {
+            return None;
+        }
+        Some(
+            (0..r.u())
+                .map(|_| OracleCharType {
+                    name: r.bytes(),
+                    model: r.bytes(),
+                    texture: r.bytes(),
+                    held: r.i() != 0,
+                })
+                .collect(),
+        )
+    }
+
+    /// Op 21: `ftsCreateSeal(type, name, control)` in the loaded world, then `TeleportTo(matrix)`.
+    pub fn character(&mut self, ty: &[u8], name: &[u8], control: u32, matrix: &[f32; 16]) -> Option<OracleCharacter> {
+        let mut p = s(ty);
+        p.extend(s(name));
+        p.extend(control.to_le_bytes());
+        for v in matrix {
+            p.extend(v.to_le_bytes());
+        }
+        let (st, mut r) = self.call(21, &p);
+        if st != 1 {
+            return None;
+        }
+        let index = r.i();
+        let model = r.bytes();
+        let texture = r.bytes();
+        let lods = (0..r.u()).map(|_| (r.bytes().unwrap_or_default(), r.f())).collect();
+        let anim_sets = (0..r.u()).map(|_| r.bytes().unwrap_or_default()).collect();
+        let parent = r.bytes();
+        let world_children = r.u();
+        let node = r.cnode();
+        let (parts, aux) = r.parts();
+        let sets = (0..r.u())
+            .map(|_| OracleCharSet {
+                lib: r.bytes(),
+                buffer: r.i() != 0,
+                nodes: (0..r.u()).map(|_| r.bytes().unwrap_or_default()).collect(),
+            })
+            .collect();
+        Some(OracleCharacter {
+            index,
+            model,
+            texture,
+            lods,
+            anim_sets,
+            parent,
+            world_children,
+            node,
+            parts,
+            aux,
+            sets,
+        })
+    }
+
+    /// Op 22 with SEAL -1: the motion scripts both archives read, each (name, frames, looped,
+    /// archive: 1 the common, 2 the map's).
+    pub fn anims(&mut self) -> Option<Vec<(Vec<u8>, i32, bool, i32)>> {
+        let mut p = (-1i32).to_le_bytes().to_vec();
+        p.extend(s(b""));
+        p.extend(0f32.to_le_bytes());
+        p.extend(0u32.to_le_bytes());
+        let (st, mut r) = self.call(22, &p);
+        if st != 1 {
+            return None;
+        }
+        Some(
+            (0..r.u())
+                .map(|_| (r.bytes().unwrap_or_default(), r.i(), r.i() != 0, r.i()))
+                .collect(),
+        )
+    }
+
+    /// Op 22: the SEAL op 21 made posed by one motion script at a fraction (`func_00577DF0`;
+    /// flag 1 OrientParts after, 2 BuildMatrixPalette).
+    pub fn pose(&mut self, index: i32, anim: &[u8], t: f32, flags: u32) -> Option<OraclePose> {
+        let mut p = index.to_le_bytes().to_vec();
+        p.extend(s(anim));
+        p.extend(t.to_le_bytes());
+        p.extend(flags.to_le_bytes());
+        let (st, mut r) = self.call(22, &p);
+        if st != 1 {
+            return None;
+        }
+        let (frame, ffrac, frames) = (r.i(), r.f(), r.i());
+        let (parts, aux) = r.parts();
+        let matrices = (0..r.u())
+            .map(|_| (r.bytes().unwrap_or_default(), r.fs(16).try_into().unwrap()))
+            .collect();
+        let palette = (r.i() != 0).then(|| (0..r.u()).map(|_| r.fs(16).try_into().unwrap()).collect());
+        Some(OraclePose {
+            frame,
+            ffrac,
+            frames,
+            parts,
+            aux,
+            matrices,
+            palette,
+        })
+    }
+
     pub fn grid(&mut self) -> Option<OracleGrid> {
         let (st, mut r) = self.call(18, &[]);
         if st == 0 {
@@ -752,6 +866,81 @@ pub struct OracleWorldFrame {
 }
 
 /// Op 18's grid.
+pub const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCharType {
+    pub name: Option<Vec<u8>>,
+    pub model: Option<Vec<u8>>,
+    pub texture: Option<Vec<u8>>,
+    pub held: bool,
+}
+
+/// Op 21's node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCNode {
+    pub name: Option<Vec<u8>>,
+    pub params: Vec<u8>,
+    pub region: u32,
+    pub model: Option<Vec<u8>>,
+    pub vid: i32,
+    /// (type, flags, a sub-mesh's (matrix index, mesh: 0 none, 1 the tree's, 2 another))
+    pub visuals: Vec<(i32, u32, Option<(i32, i32)>)>,
+    pub mesh: Option<OracleCMesh>,
+    pub children: Vec<OracleCNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCMesh {
+    /// (m_dist, the head's offset in its buffer, the head's quadwords)
+    pub lods: Vec<(f32, i32, Option<Vec<u8>>)>,
+    pub palette: u32,
+    pub matrices: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OraclePart {
+    pub id: i32,
+    pub node: Option<Vec<u8>>,
+    pub parent: i32,
+    pub live: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCharSet {
+    pub lib: Option<Vec<u8>>,
+    pub buffer: bool,
+    pub nodes: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleCharacter {
+    pub index: i32,
+    pub model: Option<Vec<u8>>,
+    pub texture: Option<Vec<u8>>,
+    pub lods: Vec<(Vec<u8>, f32)>,
+    pub anim_sets: Vec<Vec<u8>>,
+    pub parent: Option<Vec<u8>>,
+    pub world_children: u32,
+    pub node: OracleCNode,
+    pub parts: Vec<Option<OraclePart>>,
+    pub aux: Vec<OraclePart>,
+    pub sets: Vec<OracleCharSet>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OraclePose {
+    pub frame: i32,
+    pub ffrac: f32,
+    pub frames: i32,
+    pub parts: Vec<Option<OraclePart>>,
+    pub aux: Vec<OraclePart>,
+    pub matrices: Vec<(Vec<u8>, [f32; 16])>,
+    pub palette: Option<Vec<[f32; 16]>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OracleGrid {
     pub origin: [f32; 3],
@@ -1154,6 +1343,57 @@ impl Reader {
     }
     pub fn fs(&mut self, n: usize) -> Vec<f32> {
         (0..n).map(|_| self.f()).collect()
+    }
+    /// Op 21's node tree.
+    pub fn cnode(&mut self) -> OracleCNode {
+        let name = self.bytes();
+        let params = self.take(0x60).to_vec();
+        let (region, model, vid) = (self.u(), self.bytes(), self.i());
+        let visuals = (0..self.u())
+            .map(|_| {
+                let (t, f) = (self.i(), self.u());
+                (t, f, (t == 2).then(|| (self.i(), self.i())))
+            })
+            .collect();
+        let mesh = (self.i() != 0).then(|| {
+            let lods = (0..self.u()).map(|_| (self.f(), self.i(), self.bytes())).collect();
+            OracleCMesh {
+                lods,
+                palette: self.u(),
+                matrices: self.u(),
+            }
+        });
+        let children = (0..self.u()).map(|_| self.cnode()).collect();
+        OracleCNode {
+            name,
+            params,
+            region,
+            model,
+            vid,
+            visuals,
+            mesh,
+            children,
+        }
+    }
+    pub fn part(&mut self) -> OraclePart {
+        let (id, node, parent) = (self.i(), self.bytes(), self.i());
+        let live = self.take(1)[0] != 0;
+        let pos = [self.f(), self.f(), self.f()];
+        let rot = [self.f(), self.f(), self.f(), self.f()];
+        OraclePart {
+            id,
+            node,
+            parent,
+            live,
+            pos,
+            rot,
+        }
+    }
+    /// Op 21's and 22's `parts`: the body parts by id, then the aux parts.
+    pub fn parts(&mut self) -> (Vec<Option<OraclePart>>, Vec<OraclePart>) {
+        let parts = (0..self.u()).map(|_| (self.i() != 0).then(|| self.part())).collect();
+        let aux = (0..self.u()).map(|_| self.part()).collect();
+        (parts, aux)
     }
     /// Op 15's kicks.
     pub fn kicks(&mut self) -> Kicks {
