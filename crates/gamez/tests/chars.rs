@@ -70,11 +70,9 @@ fn params_diff(a: &[u8], b: &[u8], unset: u32) -> Option<String> {
     let mut b = b.to_vec();
     // bit 29 (m_mtx_is_identity) of a node the game makes: as the allocator left it
     if unset != 0 {
-        for (x, y) in [(a, &mut b)] {
-            let f = u32::from_le_bytes(x[0x5C..0x60].try_into().unwrap()) & unset;
-            let g = u32::from_le_bytes(y[0x5C..0x60].try_into().unwrap()) & !unset | f;
-            y[0x5C..0x60].copy_from_slice(&g.to_le_bytes());
-        }
+        let f = u32::from_le_bytes(a[0x5C..0x60].try_into().unwrap()) & unset;
+        let g = u32::from_le_bytes(b[0x5C..0x60].try_into().unwrap()) & !unset | f;
+        b[0x5C..0x60].copy_from_slice(&g.to_le_bytes());
     }
     let d: Vec<usize> = (0..0x60).filter(|&i| a[i] != b[i]).collect();
     if d.is_empty() {
@@ -108,7 +106,7 @@ fn cnode_diff(t: &oracle::OracleCNode, m: &gamez::node::Node, mesh: Option<&game
             t.region, t.model, t.vid, m.region_mask, m.model, m.vid
         ));
     }
-    let mv: Vec<(i32, u32, Option<(i32, i32)>)> = m
+    let mv: Vec<oracle::OracleCVisual> = m
         .visuals
         .iter()
         .map(|v| {
@@ -142,8 +140,10 @@ fn cnode_diff(t: &oracle::OracleCNode, m: &gamez::node::Node, mesh: Option<&game
             let theirs: Vec<(f32, Option<&[u8]>)> = tl.iter().map(|(d, h)| (*d, h.as_deref())).collect();
             let mine: Vec<(f32, Option<&[u8]>)> = mm.lods.iter().map(|(d, h)| (*d, Some(h.as_slice()))).collect();
             for (a, b) in theirs.iter().zip(&mine) {
-                if let (Some(x), Some(y)) = (a.1, b.1) {
-                    if let Some(i) = (0..x.len().min(y.len())).find(|&i| x[i] != y[i]) {
+                if let (Some(x), Some(y)) = (a.1, b.1)
+                    && let Some(i) = (0..x.len().min(y.len())).find(|&i| x[i] != y[i])
+                {
+                    {
                         out.push(format!(
                             "{here}: head byte {i} of {}/{}: {:02x?} vs {:02x?}",
                             x.len(),
@@ -222,7 +222,7 @@ fn every_character() {
         assert!(o.world(&db).unwrap().0);
         let w = e.load_world(&mut f, &db).unwrap().unwrap();
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
-        let motion_list: Vec<(Vec<u8>, i32, bool, i32)> = {
+        let motion_list: Vec<oracle::OracleScript> = {
             let m = cast.motion.as_ref().expect("the motion archives");
             let mut v: Vec<_> = m
                 .common

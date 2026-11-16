@@ -91,6 +91,9 @@ pub struct Lod {
     pub dist: f32,
 }
 
+/// A default weapon: (weapon name, ammo name, ammo count, mag count).
+pub type Weapon = (Vec<u8>, Option<Vec<u8>>, i32, i32);
+
 /// A character type (CCharacterType): what Parse reads, over what its base gave it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CharType {
@@ -103,7 +106,7 @@ pub struct CharType {
     /// Indices into [`Characters::gears`].
     pub gear: Vec<usize>,
     /// (weapon name, ammo name, ammo count, mag count) as written: the ids are the weapon table's.
-    pub weapons: Vec<(Vec<u8>, Option<Vec<u8>>, i32, i32)>,
+    pub weapons: Vec<Weapon>,
     /// The base's place in the list (`m_parentID`), -1 none.
     pub parent: i32,
 }

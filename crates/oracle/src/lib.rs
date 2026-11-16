@@ -659,7 +659,7 @@ impl Oracle {
 
     /// Op 22 with SEAL -1: the motion scripts both archives read, each (name, frames, looped,
     /// archive: 1 the common, 2 the map's).
-    pub fn anims(&mut self) -> Option<Vec<(Vec<u8>, i32, bool, i32)>> {
+    pub fn anims(&mut self) -> Option<Vec<OracleScript>> {
         let mut p = (-1i32).to_le_bytes().to_vec();
         p.extend(s(b""));
         p.extend(0f32.to_le_bytes());
@@ -866,6 +866,11 @@ pub struct OracleWorldFrame {
 }
 
 /// Op 18's grid.
+/// A motion script op 22 lists: (name, frames, looped, archive).
+pub type OracleScript = (Vec<u8>, i32, bool, i32);
+/// Op 21's visual: (type, flags, a sub-mesh's (matrix index, mesh)).
+pub type OracleCVisual = (i32, u32, Option<(i32, i32)>);
+
 pub const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -885,7 +890,7 @@ pub struct OracleCNode {
     pub model: Option<Vec<u8>>,
     pub vid: i32,
     /// (type, flags, a sub-mesh's (matrix index, mesh: 0 none, 1 the tree's, 2 another))
-    pub visuals: Vec<(i32, u32, Option<(i32, i32)>)>,
+    pub visuals: Vec<OracleCVisual>,
     pub mesh: Option<OracleCMesh>,
     pub children: Vec<OracleCNode>,
 }
