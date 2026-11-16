@@ -109,8 +109,17 @@ pub struct Scene {
     pub popup: Popup,
     /// `SetMission`'s database (the map DEPLOY loads).
     pub mission: Option<Vec<u8>>,
-    /// The mission's mission.rdr, by database (its readerm.zar's).
-    pub mission_rdr: Option<Box<dyn FnMut(&[u8]) -> Option<gamez::rdr::Value>>>,
+    /// A mission's reader file (`mission.rdr`, `vehicles.rdr`), by database and name: its
+    /// readerm.zar's, as UpdateMissionArchive registers it.
+    pub mission_rdr: Option<Box<dyn FnMut(&[u8], &[u8]) -> Option<gamez::rdr::Value>>>,
+    /// The UI variables (`theUIVarManager`).
+    pub uivars: crate::equip::UiVars,
+    /// `CZWeapon::m_listWeapons` (zweapon.rdr; empty when not given).
+    pub weapons: crate::equip::Weapons,
+    /// A character type's weapons (`CCharacterType::GetByNameMod(name)->m_weapons`), by name.
+    pub char_weapons: Box<dyn Fn(&[u8]) -> Option<Vec<crate::equip::CharWeap>>>,
+    /// The custom character types SetMission makes and the equipment handlers change.
+    pub loadouts: crate::equip::Loadouts,
 }
 
 /// `CPopUpDialog`'s state the scripts reach: its answer's valve (`m_330`), the choice, whether
@@ -144,7 +153,7 @@ pub struct Frontend {
     pub screens: Vec<(usize, Vec<u8>)>,
     pub frame: usize,
     /// The design reader: a dialog's name to its design (its libraries loaded).
-    pub designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+    pub designs: Box<dyn FnMut(&[u8], &crate::equip::UiVars) -> Option<Design>>,
     /// `CNode::CreateInstance(name)`'s model: the library model's tree.
     pub models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
     /// Each world node's model node (the instance's tree as the library holds it), by menu node.
@@ -347,26 +356,11 @@ impl Host for Scene {
                 true
             }
             b"SETMISSION" => {
-                // strcpy(database, name) and theMission.PreOpen: the map chosen, and its
-                // mission.rdr's Valves made (CValve::Create(name, value, type): the value set
-                // even on a valve that is there); its UiVars are not modelled
+                // UISetMission: a string UI variable of the name stands for it; strcpy(database)
+                // and theMission.PreOpen (fts_mission.cpp)
+                let t = self.uivars.string(&t).map(<[u8]>::to_vec).unwrap_or(t);
                 self.mission = Some(t.clone());
-                let rdr = self.mission_rdr.as_mut().and_then(|f| f(&t));
-                if let Some(rdr) = rdr {
-                    if let Some(vs) = gamez::rdr::findtag(&rdr, b"Valves").and_then(|f| f.value()) {
-                        for v in vs.items() {
-                            let name = crate::design::findstring(v, b"NAME").unwrap_or_default().to_vec();
-                            let has = |tag: &[u8]| gamez::rdr::findtag(v, tag).is_some();
-                            let ty = if has(b"PERSIST") { 3 } else if has(b"PERM") { 1 } else { 2 };
-                            let mut value = [0i32];
-                            gamez::rdr::find_int(v, b"VALUE", &mut value);
-                            let i = z.valve_create(&name, ty);
-                            z.set_valve(i, value[0]);
-                        }
-                    }
-                } else {
-                    z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(&t)));
-                }
+                self.pre_open(z, &t);
                 true
             }
             b"MC_MKDIR" => {
@@ -374,6 +368,20 @@ impl Host for Scene {
                 true
             }
             b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" | b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"DOALLSELCHARSHAVELOCKEDEQUIP1" | b"DOALLSELCHARSHAVELOCKEDEQUIP2" | b"DOALLSELCHARSHAVELOCKEDEQUIP3" => {
+                let equip = (v[v.len() - 1] - b'1') as usize;
+                match self.loadouts.sel_chars_have_locked_equip(z, equip) {
+                    Some(r) => r,
+                    None => {
+                        z.refused.get_or_insert("SelCharsHaveLockedEquip with no UiCharSet valve (the game faults)".into());
+                        true
+                    }
+                }
+            }
+            b"DOALLSELCHARSHAVEEQUIP1" | b"DOALLSELCHARSHAVEEQUIP2" | b"DOALLSELCHARSHAVEEQUIP3" => {
+                let equip = (v[v.len() - 1] - b'1') as usize;
+                self.loadouts.sel_chars_have_equip(z, equip, &t, &self.weapons)
+            }
             b"POPUPDIALOG" => {
                 // CMenuStack::PopUpDialog: an entry 3, the POPUP node up
                 self.stack.push(3, &t);
@@ -394,6 +402,46 @@ impl Host for Scene {
     }
 }
 
+impl Scene {
+    /// `CMission::PreOpen(database)` as far as the front end reads it: mission.rdr's `UiVars` and
+    /// `Valves` (CValve::Create(name, value, type): the value set even on a valve that is there),
+    /// the custom character types out of `UiVehicles` and vehicles.rdr, `DBNAME`. Not modelled:
+    /// the loading screen's assets, the extra string tables, the mission's own settings (Read), the
+    /// map visibilities, the zooms, the reverbs -- none of them a valve or a UI variable.
+    fn pre_open(&mut self, z: &mut Zanim, db: &[u8]) {
+        if db.is_empty() {
+            return;
+        }
+        let Some(rdr) = self.mission_rdr.as_mut().and_then(|f| f(db, b"mission.rdr")) else {
+            z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(db)));
+            return;
+        };
+        if let Some(vars) = gamez::rdr::findtag(&rdr, b"UiVars").and_then(|f| f.value()) {
+            self.uivars.add_specs(vars);
+        }
+        if let Some(vs) = gamez::rdr::findtag(&rdr, b"Valves").and_then(|f| f.value()) {
+            for v in vs.items() {
+                let name = crate::design::findstring(v, b"NAME").unwrap_or_default().to_vec();
+                let has = |tag: &[u8]| gamez::rdr::findtag(v, tag).is_some();
+                let ty = if has(b"PERSIST") { 3 } else if has(b"PERM") { 1 } else { 2 };
+                let mut value = [0i32];
+                gamez::rdr::find_int(v, b"VALUE", &mut value);
+                let i = z.valve_create(&name, ty);
+                z.set_valve(i, value[0]);
+            }
+        }
+        // CloseVehicleRdr / OpenVehicleRdr, then CreateCustomCharTypes(m_vehicle_rdr, rdr)
+        let vehicles = self.mission_rdr.as_mut().and_then(|f| f(db, b"vehicles.rdr"));
+        if self.weapons.list.is_empty() {
+            z.refused.get_or_insert("the custom character types with no weapon list (zweapon.rdr)".into());
+        }
+        if let Err(e) = self.loadouts.create_custom(&rdr, vehicles.as_ref(), &*self.char_weapons, &self.weapons, &mut self.uivars) {
+            z.refused.get_or_insert(e);
+        }
+        self.uivars.set_str(b"DBNAME", db, crate::equip::UIVL_TEMPORARY);
+    }
+}
+
 /// `atof`'s prefix.
 fn atof(s: &[u8]) -> f32 {
     let t: String = s
@@ -407,7 +455,7 @@ fn atof(s: &[u8]) -> f32 {
 impl Frontend {
     pub fn new(
         zar: Vec<SetData>,
-        designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+        designs: Box<dyn FnMut(&[u8], &crate::equip::UiVars) -> Option<Design>>,
         models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
     ) -> Frontend {
         let mut menu = Menu::new();
@@ -429,6 +477,10 @@ impl Frontend {
                 film: (false, false, false),
                 mission: None,
                 mission_rdr: None,
+                uivars: crate::equip::UiVars::default(),
+                weapons: crate::equip::Weapons::default(),
+                char_weapons: Box::new(|_| None),
+                loadouts: crate::equip::Loadouts::new(),
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -461,7 +513,7 @@ impl Frontend {
     pub fn load(&mut self, name: &[u8]) {
         self.clear();
         self.s.fader_trans = 128.0;
-        let Some(d) = (self.designs)(name) else {
+        let Some(d) = (self.designs)(name, &self.s.uivars) else {
             self.z.refused.get_or_insert(format!("the design {:?}", String::from_utf8_lossy(name)));
             return;
         };
@@ -765,8 +817,10 @@ impl Frontend {
         eng.load_world(&mut files, "ui")??;
         let shared = std::rc::Rc::new(std::cell::RefCell::new((eng, files)));
         let sh = shared.clone();
-        let designs = Box::new(move |n: &[u8]| {
-            let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load(&r))?;
+        let designs = Box::new(move |n: &[u8], vars: &crate::equip::UiVars| {
+            // a library named through a UI variable: `Add(name, 0, UIVL_TEMPORARY)`'s string
+            let uivar = |v: &[u8]| Some(vars.string(v).map(<[u8]>::to_vec));
+            let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load_with(&r, &uivar))?;
             let (eng, files) = &mut *sh.borrow_mut();
             for l in &d.libraries {
                 eng.lib_ref(files, l);
@@ -780,15 +834,26 @@ impl Frontend {
         let mut fe = Frontend::new(sets, designs, models);
         let mut files2 = open()?;
         let zdbs: Vec<String> = files2.disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
-        fe.s.mission_rdr = Some(Box::new(move |db: &[u8]| {
+        fe.s.mission_rdr = Some(Box::new(move |db: &[u8], name: &[u8]| {
             // the map's package mounted (CPackage), its readerm.zar's mission.rdr
             let db = String::from_utf8_lossy(db).to_ascii_lowercase();
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
             let game = zdbs.iter().find(|p| p.ends_with(&format!("/{db}.zdb")))?;
             files2.mount(Some(game))?;
             let z = gamez::zar::Zar::open(&files2.open(&format!("{dir}/{db}/readerm.zar"))?, 0, 1)?;
-            gamez::rdr::create(z.fetch(z.root.find(b"mission.rdr")?)?)
+            gamez::rdr::create(z.fetch(z.root.find(name)?)?)
         }));
+        // CZWeapon::Init's zweapon.rdr (RUN/ZWEAPON.ZAR) and CCharacterType::Open's character.rdr
+        let mut files3 = open()?;
+        let wz = gamez::zar::Zar::open(&files3.disc_file("run/zweapon.zar")?, 0, 1)?;
+        let weapons = crate::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr")?)?)?);
+        let chars = gamez::chars::Characters::open(
+            &gamez::chars::read_rdr(&mut files3, b"character.rdr")?,
+            &mut gamez::chars::BodyIds::default(),
+        );
+        let w2 = weapons.clone();
+        fe.s.char_weapons = Box::new(move |n: &[u8]| chars.find(n).map(|i| crate::equip::type_weapons(&chars.types[i], &w2)));
+        fe.s.weapons = weapons;
         Some(fe)
     }
 

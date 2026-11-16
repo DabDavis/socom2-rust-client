@@ -621,19 +621,34 @@ pub struct Design {
 }
 
 impl Design {
-    /// `LoadFromRdr`.
+    /// `LoadFromRdr` with no UI variables: a library named through one is refused (`None`).
     pub fn load(rdr: &Value) -> Option<Design> {
+        Design::load_with(rdr, &|_| None)
+    }
+
+    /// `LoadFromRdr`. `uivar` answers a UI variable's string (`theUIVarManager.Add(name, 0,
+    /// UIVL_TEMPORARY)`: `Some(Some(s))` a string variable, `Some(None)` one of another type -- the
+    /// library is then the word `UIVAR` itself, as the game leaves it); `None` refuses the design.
+    pub fn load_with(rdr: &Value, uivar: &dyn Fn(&[u8]) -> Option<Option<Vec<u8>>>) -> Option<Design> {
         let mut libraries = vec![];
         if let Some(l) = findstring(rdr, b"LIBRARY") {
             libraries.push(l.to_vec());
         }
         if let Some(libs) = rdr::findtag(rdr, b"LIBRARIES").and_then(|f| f.value()) {
-            for it in libs.items() {
-                let name = it.string()?; // (strcasecmp of a null name: the game faults)
-                if name.eq_ignore_ascii_case(b"UIVAR") {
-                    return None;
+            let items = libs.items();
+            let mut i = 0;
+            while i < items.len() {
+                let mut name = items[i].string()?.to_vec(); // (strcasecmp of a null name: the game faults)
+                if name.eq_ignore_ascii_case(b"UIVAR") && i + 1 < items.len() {
+                    i += 1;
+                    if let Some(var) = items[i].string() {
+                        if let Some(v) = uivar(var)? {
+                            name = v;
+                        }
+                    }
                 }
-                libraries.push(name.to_vec());
+                libraries.push(name);
+                i += 1;
             }
         }
         let uses_memcard = has(rdr, b"USES_MEMCARD");

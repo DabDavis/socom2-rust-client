@@ -13,6 +13,7 @@
 pub mod assets;
 pub mod bitmap;
 pub mod design;
+pub mod equip;
 pub mod exec;
 pub mod fe;
 pub mod font;
