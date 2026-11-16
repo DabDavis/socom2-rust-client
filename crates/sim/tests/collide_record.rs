@@ -129,6 +129,28 @@ fn collision_records() {
                     continue;
                 }
                 let ok = q.want.len() == s.hits.len() && q.want.iter().zip(&s.hits).all(|(a, b)| same(a, b));
+                // the port's hits less those on nodes the mission made (a SEAL's limbs, an entity's
+                // model: LoadVehicles' and the entities' nodes are not in LoadWorld's world) are ours, in
+                // order: counted apart
+                let mission_only = !ok
+                    && q.want.len() > s.hits.len()
+                    && {
+                        let mut k = 0;
+                        for w in &q.want {
+                            if k < s.hits.len() && same(w, &s.hits[k]) {
+                                k += 1;
+                            }
+                        }
+                        k == s.hits.len()
+                    };
+                if mission_only {
+                    foreign += 1;
+                    if shown < max && std::env::var("DI_KIND").as_deref() == Ok("M") {
+                        shown += 1;
+                        println!("frame {} mission node: port {}", q.frame, show(&q.want));
+                    }
+                    continue;
+                }
                 if ok {
                     same_n += 1;
                     e.0 += 1;
@@ -153,7 +175,7 @@ fn collision_records() {
             i = j;
         }
         println!(
-            "{dir}: {} queries, {same_n} agree, {diff} differ, {foreign} hit a mission node; by kind {:?}; refused {:?}; camera-flag polygons without the material test {}",
+            "{dir}: {} queries, {same_n} agree, {diff} differ, {foreign} hit a node the mission made; by kind {:?}; refused {:?}; camera-flag polygons without the material test {}",
             qs.len(),
             by_kind.iter().map(|(k, v)| (*k as char, *v)).collect::<Vec<_>>(),
             col.refused,

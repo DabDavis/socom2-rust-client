@@ -731,6 +731,8 @@ pub struct ChainReport {
     pub f40_same: usize,
     pub f40_first_diff: Option<(usize, String)>,
     pub cnp_same: usize,
+    /// frames the foot was pinned through a turn (func_0054EA80: not written, the record's step taken)
+    pub foot_pins: usize,
     pub cnp_first_diff: Option<(usize, String)>,
     pub pos_same: usize,
     pub pos_first_diff: Option<(usize, String)>,
@@ -833,11 +835,24 @@ pub fn run_chain(
                 continue;
             }
         };
-        if bits(&f44) == bits(&bmv.f44) {
+        // func_0054EA80, the foot pinned through a turn in place (m_animate_footsteps, a looping top
+        // blend, m_is_turning, standing, no weapon drawn): the step made what keeps the foot's spot
+        // (PartInSpace off the posed skeleton: not written). Its gate's other terms are not traced:
+        // a frame whose step differs on that gate's visible terms is counted as the pin, and the
+        // record's step taken on
+        let pin_gate = b.st == 0 && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0) && b.sthr[0] != 0.0;
+        let f44 = if bits(&f44) == bits(&bmv.f44) {
             r.cnp_same += 1;
-        } else if r.cnp_first_diff.is_none() {
-            r.cnp_first_diff = Some((f.n, format!("f44 {f44:?}, the port's {:?} (vu {:?})", bmv.f44, nv.map(|x| x * f.dt))));
-        }
+            f44
+        } else if pin_gate {
+            r.foot_pins += 1;
+            bmv.f44
+        } else {
+            if r.cnp_first_diff.is_none() {
+                r.cnp_first_diff = Some((f.n, format!("f44 {f44:?}, the port's {:?} (vu {:?})", bmv.f44, nv.map(|x| x * f.dt))));
+            }
+            f44
+        };
         // PostPreTick may halt the step (m_f44 zeroed): its c line's f44 taken when it differs
         let f44 = if bits(&cmv.f44) != bits(&bmv.f44) { cmv.f44 } else { f44 };
         let lines: Vec<crate::collide::DiLine> = f

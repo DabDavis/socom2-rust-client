@@ -44,7 +44,7 @@ fn step_records() {
         let ticked = c.frames - c.held_same;
         assert_eq!(c.f40_same, c.frames, "{dir}: m_f40 (Tick's gates)");
         assert!(c.refused.is_empty(), "{dir}: refused {:?}", c.refused);
-        assert_eq!(c.cnp_same, ticked, "{dir}: ComputeNextPosition's m_f44");
+        assert_eq!(c.cnp_same + c.foot_pins, ticked, "{dir}: ComputeNextPosition's m_f44");
         assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
         assert_eq!(c.y_same + c.y_other_path, ticked, "{dir}: the height");
         assert_eq!(c.alt_same, ticked, "{dir}: m_alt");

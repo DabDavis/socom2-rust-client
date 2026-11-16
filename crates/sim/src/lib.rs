@@ -7,10 +7,13 @@
 //! it (lane S2): `body` (PreTick's throttle cuts, Tick's turn cut, `CQuat` and ComputeNextPosition's
 //! turn, GetVelocity over the top blend's anims with Tick_0's quadrant hold and the crawl's dpos,
 //! `CQuat::Apply` as the game's own VU0 program), `stance` (the stance button into m_desiredState),
-//! `mreplay` (all of it against the record). Not written: the blend machine that picks the anims
-//! (SealAnim, UpdateStance, InState*: the record's anims are taken), the step and wall probes
-//! (Hit1100/Hit1120, func_005483D0: collision with the map's _GEO), the altitude. `replay` and
-//! `mreplay` compare only what is, and say which frames they could not take.
+//! `mreplay` (all of it against the record); and the collision (lane S3): `collide` (the world's grid
+//! queries on the game's VU0 polygon programs), `material` (the mission's materials), `step`
+//! (ComputeNextPosition's tail, PrePostTick's step against the delayed probes' walls, the height and
+//! PostTick's ground answer, Tick's gate). Not written: the blend machine that picks the anims
+//! (SealAnim, UpdateStance, InState*: the record's anims are taken), PostPreTick's probe rays (the
+//! record's), the player's wall step. `replay`, `mreplay` and `step` compare only what is, and say
+//! which frames they could not take.
 
 pub mod body;
 pub mod collide;
