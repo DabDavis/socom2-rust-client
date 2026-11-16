@@ -177,11 +177,15 @@ pub fn read(log: &str) -> Vec<Frame> {
                 }
             }
             (Some("[ms]"), Some("E")) => {
-                let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
-                if let (Some(f), true) = (out.last_mut(), w.len() >= 22) {
+                // zVid's buffers in decimal, the pipe's words in hex
+                let (Some(rb), Some(db)) = (it.next().and_then(|x| x.parse().ok()), it.next().and_then(|x| x.parse().ok())) else {
+                    continue;
+                };
+                let Some(w) = words(&mut it, 20) else { continue };
+                if let Some(f) = out.last_mut() {
                     let mut p = [0u32; 20];
-                    p.copy_from_slice(&w[2..22]);
-                    f.post = Some((w[0], w[1], p));
+                    p.copy_from_slice(&w);
+                    f.post = Some((rb, db, p));
                 }
             }
             (Some("[ms]"), Some("V")) => {
