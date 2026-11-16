@@ -1214,6 +1214,24 @@ impl TexManager {
         Ok(())
     }
 
+    /// `CWorld::AddChild`'s common characters, as LoadWorld added them: each world child that is a
+    /// common character's (`m_char_common`: made dynamic, `m_socom2_a1` bit 2, bump-mapped) put on
+    /// the common set (`AddTextureAssetCharacter(FindLib(CHARSETCOMMON), node)`), in the world's
+    /// order. The children taken, by index.
+    pub fn add_common_children(&mut self, assets: &Assets, world: &mut gamez::world::World) -> Result<Vec<usize>, Refused> {
+        let kids: Vec<usize> = (0..world.tree.children.len())
+            .filter(|&i| world.tree.children[i].flags() & gamez::node::F_CHAR_COMMON != 0)
+            .collect();
+        if kids.is_empty() {
+            return Ok(kids);
+        }
+        let lib = assets.find_lib_phase(CHARSETCOMMON).ok_or(Refused("no CHARSETCOMMON library (FindLib answers null)"))?;
+        for &c in &kids {
+            self.add_texture_asset_character(assets, world, lib, c, &[], None)?;
+        }
+        Ok(kids)
+    }
+
     /// `CWorld::AddCustomCharacters` (CMission::Open, after LoadVehicles and CZWeapon::Open):
     /// `FindCustomCharacters` down the world's tree -- a node of type 10 skipped with what is under
     /// it; a bump-mapped node (`m_bumpmap`, bit 11) that is no common character's (`m_socom2_a1` bit

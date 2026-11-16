@@ -435,7 +435,8 @@ impl<'a> Frame<'a> {
         let mut visible = vec![];
         let (found, common) = self.sets_test_fov(&mut visible)?;
         if std::env::var_os("MSTART_SETS").is_some() {
-            eprintln!("[sets] visible {:?} found {found:?} common {common:?}", visible);
+            let n: Vec<usize> = self.world.char_sets.iter().map(|s| s.nodes.len()).collect();
+            eprintln!("[sets] visible {:?} nodes {n:?} found {found:?} common {common:?}", visible);
         }
         let mut cur: Option<CharBuf> = None;
         if let Some(k) = found {

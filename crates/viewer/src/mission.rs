@@ -40,6 +40,9 @@ pub struct Frame {
     pub overlay: Option<String>,
     /// `[ms] P`: the particles' texture list at the frame.
     pub particles: Vec<String>,
+    /// `[ms] Z` (the line after the frame's): the overlay texture's pixels as this frame's
+    /// RandomizeOverlay left them (the host's rand, tick state) -- what its alpha load sends.
+    pub noise: Option<Vec<u8>>,
 }
 
 /// A world child with a mesh of its own (a SEAL), its tree in preorder.
@@ -99,6 +102,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                     alpha: None,
                     overlay: None,
                     particles: vec![],
+                    noise: None,
                 });
             }
             (Some("[ms]"), Some("X")) => {
@@ -106,6 +110,14 @@ pub fn read(log: &str) -> Vec<Frame> {
                     continue;
                 };
                 ticks.push((n, f32::from_bits(dt)));
+            }
+            (Some("[ms]"), Some("Z")) => {
+                // printed before the next frame's RenderWorld: the pixels this frame's
+                // RandomizeOverlay left, which its alpha load sends (the chain goes out when the GS
+                // reaches the frame's FIFO marker, after the tick has run on)
+                if let (Some(h), Some(f)) = (it.next(), out.last_mut()) {
+                    f.noise = (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
+                }
             }
             (Some("[ms]"), Some("A")) => {
                 let name = it.next().unwrap_or("-").to_string();

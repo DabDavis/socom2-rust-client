@@ -284,6 +284,13 @@ impl Scene {
         for e in &world.texfx.effects {
             eprintln!("[ms] texture effect {}: u {} v {} type {} stopped {} view {}", e.id, e.u, e.v, e.ty, e.stopped, e.view);
         }
+        // LoadWorld's AddChild: the world's common characters on the common set
+        if let Some(tm) = self.pipe.textures.texmgr() {
+            match tm.add_common_children(&self.engine.assets, world) {
+                Ok(k) => eprintln!("[ms] the common set: {} world children", k.len()),
+                Err(e) => eprintln!("[ms] the common set: {}", e.0),
+            }
+        }
         // CMission::Open's CZWeapon::OpenDecals and the mark list's Init (before LoadVehicles): the
         // PERSON decal's texture with every character's, the others' and the blood decals' with
         // the decals
@@ -377,6 +384,14 @@ impl Scene {
         if let (Some(f), Some(tm)) = (self.rec_frame.as_ref(), self.pipe.textures.texmgr()) {
             tm.overlay = f.overlay.as_deref().and_then(|n| tm.handle(n.as_bytes()));
             tm.particles = f.particles.iter().filter_map(|n| tm.handle(n.as_bytes())).collect();
+            // the overlay's pixels as RandomizeOverlay left them (the record's)
+            if let (Some(px), Some(o)) = (f.noise.as_ref(), tm.overlay)
+                && let Some((l, i)) = tm.tex[o].lib
+                && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
+            {
+                let n = px.len().min(t.pixels.len());
+                t.pixels[..n].copy_from_slice(&px[..n]);
+            }
         }
         // the camera's m_SeeRegions as the record has it (MSTART_REGIONS overrides; else all)
         let regions = std::env::var("MSTART_REGIONS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).or(see).unwrap_or(self.regions);
@@ -456,6 +471,7 @@ impl Scene {
                 }
             }
             self.rec_frame = Some(f.clone());
+
             // the texture effects' ticks since the last frame (the record's dt)
             if !f.ticks.is_empty() {
                 let w = self.world.as_mut().unwrap();
