@@ -1,0 +1,13 @@
+//! The game's front end, after the decomp's `zui/`, `ztwod/` and the menu's ZAnim: what it reads
+//! and the 2D packets it builds, each module held to socom2-native-port's oracle (`tests/oracle.rs`).
+//!
+//! | module | the decomp's | oracle ops |
+//! |---|---|---|
+//! | [`loc`] | `zutil/util_loc.cpp` CStringTables, CLocTable | 21 |
+//! | [`font`] | `ztwod/c2dfont.cpp` C2DFont::Load, LoadChar, GetGlyph | 22 |
+//! | [`string`] | `ztwod/c2dstring.cpp` C2DString: Load, the layout cursor, MakePacket's writer | 23 |
+
+pub mod assets;
+pub mod font;
+pub mod loc;
+pub mod string;

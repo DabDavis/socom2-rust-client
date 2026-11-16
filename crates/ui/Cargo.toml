@@ -1,0 +1,15 @@
+[package]
+name = "ui"
+description = "The front end (the decomp's zui/, ztwod/, the menu's ZAnim): the string tables, the fonts, the 2D packets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gamez.workspace = true
+pkt.workspace = true
+iso.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true
