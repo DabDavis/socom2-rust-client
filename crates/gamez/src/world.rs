@@ -348,7 +348,7 @@ impl node::Models for Maker<'_> {
 /// the model's, type 2; a common character's marked. Its serial (and those of
 /// the instances the copy made) noted in `regs` in the order `AddInstance` lists
 /// them: the copy's own after those inside it.
-fn create_instance(a: &Assets, (l, m): (usize, usize), regs: &mut Vec<(usize, usize, u32)>) -> Result<Node, Refused> {
+pub(crate) fn create_instance(a: &Assets, (l, m): (usize, usize), regs: &mut Vec<(usize, usize, u32)>) -> Result<Node, Refused> {
     let model = &a.libs[l].models[m].node;
     let mut n = copy(a, model, regs)?;
     let serial = a.serial + regs.len() as u32;
@@ -392,7 +392,7 @@ fn copy_params(from: &Node, to: &mut Node) {
     to.vid = from.vid;
 }
 
-/// `CNode::_Copy(0)`: see the module's note. `Err` for a mesh or sub-mesh visual.
+/// `CNode::_Copy(0)`: see the module's note.
 fn copy(a: &Assets, src: &Node, regs: &mut Vec<(usize, usize, u32)>) -> Result<Node, Refused> {
     let mut to = Node::new(src.kind.clone(), vec![], [0; PARAMS]);
     to.unset = F_MTX_IS_IDENTITY;
@@ -404,15 +404,21 @@ fn copy(a: &Assets, src: &Node, regs: &mut Vec<(usize, usize, u32)>) -> Result<N
     let mut f = to.flags();
     for v in &src.visuals {
         let b = v.borrow();
-        if b.ty == 1 || b.ty == 2 {
-            return Err(Refused); // CMesh::Clone reads the unset level of detail; a sub-mesh takes the clone
-        }
-        // AddVisual: shared, counted
+        // AddVisual: shared, counted -- but a mesh, cloned (CMesh::Clone: its own levels and
+        // matrices, `Node::mesh` the source's hookup), and a sub-mesh, made anew over the clone
         if b.flags & 1 != 0 && b.flags & 0x100 == 0 {
             f |= F_TRANSPARENT;
         }
         f |= F_HAS_VISUALS;
-        to.visuals.push(Rc::clone(v));
+        match b.ty {
+            1 => {
+                f |= node::F_HAS_MESH;
+                to.visuals.push(Rc::new(std::cell::RefCell::new(b.clone())));
+                to.mesh = src.mesh.clone();
+            }
+            2 => to.visuals.push(Rc::new(std::cell::RefCell::new(b.clone()))),
+            _ => to.visuals.push(Rc::clone(v)),
+        }
     }
     if !src.dis.is_empty() {
         f |= F_HAS_DI;
@@ -1082,4 +1088,18 @@ pub fn dyntex_boundary(files: &mut Files, db: &str) -> Option<f32> {
     let rdr = crate::rdr::create(z.fetch(k)?)?;
     let mut b = [0f32; 2];
     crate::rdr::find_real(&rdr, b"boundaries", &mut b).then_some(b[0])
+}
+
+impl Assets {
+    /// `CNode::CreateInstance(GetModel(name), 0, 0)` by the model's place: the copy, listed on
+    /// its model (and the nested instances on theirs), as a reader's instance is.
+    pub fn instance_of(&mut self, at: (usize, usize)) -> Option<Node> {
+        let mut regs = vec![];
+        let n = create_instance(self, at, &mut regs).ok()?;
+        self.serial += regs.len() as u32;
+        for (l, m, serial) in regs {
+            self.libs[l].models[m].list.push(serial);
+        }
+        Some(n)
+    }
 }
