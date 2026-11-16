@@ -258,9 +258,26 @@ fn pose_free() {
         {
             let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
             let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+            let real = |t: &[u8], d: f32| {
+                let mut v = [d];
+                gamez::rdr::find_real(&r, t, &mut v);
+                v[0]
+            };
             let mut jf = [0f32];
             assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
-            sim::mrun::set_fall_dynamics(dy.max_slope_cos, jf[0], dy.gravity);
+            // m_landSpeed: FALLING_DAMAGE_* (the constructor's 1.3, 2.6, 8 m) in world units --
+            // CWorld::m_scale 10 (1 m = 10 units) -- as g * sqrtf(2 d / g)
+            let g = dy.gravity;
+            let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+                .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn {
+                max_slope_cos: dy.max_slope_cos,
+                jump_factor: jf[0],
+                gravity: g,
+                ground_touch: dy.ground_touch,
+                land_speed: ls,
+                land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+            });
         }
         let cx = sim::machine::Ctx {
             motion: &motion,

@@ -81,6 +81,14 @@ pub struct Report {
     /// machine's `m_23c`, times turn_maxrate) and the quaternion ComputeNextPosition leaves
     /// (`body::next_quat` chained from the record's first), each against the record's; the first
     /// differences.
+    /// Lane S8: frames PostCheckDIDown ran here (the fall's state the record's at Tick's start),
+    /// and those whose fall after Tick -- m_airborne, m_133c, m_alt, m_135c, m_1360, bits 9 and 10,
+    /// m_jumped -- equals the record's; the first difference.
+    pub fall_n: usize,
+    pub fall_same: usize,
+    /// Frames with bit 9 whose m_alt Tick_0's root follow (func_0059B870) moved: m_alt not compared.
+    pub fall_alt_root: usize,
+    pub first_fall_diff: Option<(usize, String)>,
     pub velr_n: usize,
     pub velr_same: usize,
     pub quat_n: usize,
@@ -151,6 +159,9 @@ impl Env for PoseEnv<'_, '_> {
     }
     fn head_room(&mut self, b: &Body) -> R<bool> {
         self.inner.head_room(b)
+    }
+    fn into_body(&mut self, b: &Body, v: [f32; 3]) -> R<[f32; 3]> {
+        self.inner.into_body(b, v)
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
         self.inner.slope(b, z, x)
@@ -242,6 +253,13 @@ impl DiEnv<'_, '_> {
 }
 
 impl Env for DiEnv<'_, '_> {
+    /// The body's quaternion as Tick finds it (the record's after PreTick), its vector negated,
+    /// applied on VU0.
+    fn into_body(&mut self, _b: &Body, v: [f32; 3]) -> R<[f32; 3]> {
+        let q = self.rec.quat;
+        let inv = crate::body::Quat([-q[0], -q[1], -q[2], q[3]]);
+        self.vu0.apply(&inv, v).ok_or("the VU0 program at 0x50")
+    }
     /// func_0057F150's ray: the record's camera-flagged `I` line straight up 20 (its tail 1 over
     /// the head on the SEAL's axis -- PartInSpace of the head: the record's), its hits this side's;
     /// clear unless the nearest polygon's camera type is other than 1.
@@ -420,13 +438,32 @@ pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], z: &mut f32
 
 thread_local! {
     static SLACK: std::cell::RefCell<f32> = const { std::cell::RefCell::new(0.03) };
-    static FALL_DYN: std::cell::Cell<Option<(f32, f32, f32)>> = const { std::cell::Cell::new(None) };
+    static FALL_DYN: std::cell::Cell<Option<FallDyn>> = const { std::cell::Cell::new(None) };
 }
 
-/// Lane S8: theCharacterDynamics' `m_maxSlopeCos`, `m_jumpFactor` and `m_gravity` for the jump
-/// (func_0057E1B0) -- without them a jump asked is refused.
-pub fn set_fall_dynamics(max_slope_cos: f32, jump_factor: f32, gravity: f32) {
-    FALL_DYN.with(|d| d.set(Some((max_slope_cos, jump_factor, gravity))));
+/// Lane S8: theCharacterDynamics' values the jump and the fall read (dynamics.rdr).
+#[derive(Clone, Copy, Debug)]
+pub struct FallDyn {
+    pub max_slope_cos: f32,
+    pub jump_factor: f32,
+    pub gravity: f32,
+    pub ground_touch: f32,
+    /// `m_landSpeed`: `g * sqrtf(2 * fall_dist / g)` of FALLING_DAMAGE_LIGHT/HEAVY/DEATH in world
+    /// units (`CWorld::m_scale`).
+    pub land_speed: [f32; 3],
+    pub land_hard_fall_rate: f32,
+}
+
+/// Lane S8: the dynamics for the jump and the fall -- set, every ticked frame of a record with the
+/// `fl` group runs PostCheckDIDown here (the fall's state the record's at Tick's start); unset, a
+/// jump asked or an airborne SEAL is refused.
+pub fn set_fall_dynamics(d: FallDyn) {
+    FALL_DYN.with(|c| c.set(Some(d)));
+}
+
+/// The dynamics [`set_fall_dynamics`] set.
+pub fn fall_dynamics() -> Option<FallDyn> {
+    FALL_DYN.with(|c| c.get())
 }
 
 /// `CQuat::ToMatrix`'s three rows (x, y, z, w as the record prints the quaternion).
@@ -650,14 +687,15 @@ fn frame(
         *cx.picks.borrow_mut() = picks(kb);
         set_draws(cx, f, 1, r);
         // (the jump asked: the controller's PreTick sets it, Tick takes it -- the record's after
-        // PreTick; and the fall's state Tick starts from, the record's until the fall is written)
+        // PreTick; and, with the dynamics set and the record's fl group, the fall's state Tick
+        // starts from, the record's: PostCheckDIDown runs here)
         s.action_jump = ka.action_jump;
-        if s.action_jump {
-            let (Some(fl), Some(pq), Some(pp)) = (&a.fl, &a.pq, &a.pp) else {
-                return Err("a jump asked in a record without the fall's lines (fl: lane S8)");
+        let fall = FALL_DYN.with(|d| d.get());
+        if let (Some(d), Some(fl), Some(pq), Some(pp)) = (fall, &a.fl, &a.pq, &a.pp) {
+            let foot = match (a.alt_poly, world.as_ref().and_then(|w| w.0.materials)) {
+                (true, Some(m)) => Some(m.ex(m.of_poly((pq.alt_flags >> 10) & 0xFF)).foot_step_offset),
+                _ => None,
             };
-            let (max_slope_cos, jump_factor, gravity) =
-                FALL_DYN.with(|d| d.get()).ok_or("a jump asked without the dynamics (mrun::set_fall_dynamics)")?;
             s.fall = crate::machine::Fall {
                 m_133c: fl.m_133c,
                 m_135c: fl.m_135c,
@@ -670,13 +708,26 @@ fn frame(
                 m_1344_y: pq.m_1344[1],
                 held_1090: pp.held[3],
                 vel_w: a.vel_w,
-                max_slope_cos,
-                jump_factor,
-                gravity,
+                max_slope_cos: d.max_slope_cos,
+                jump_factor: d.jump_factor,
+                gravity: d.gravity,
                 carry: cut.carry,
+                m_alt: fl.alt,
+                jumped: fl.jumped,
+                m_1340: pp.m_1340,
+                alt_hit: Some((a.alt_pos[1], foot)),
+                ground_touch: d.ground_touch,
+                land_speed: d.land_speed,
+                land_hard_fall_rate: d.land_hard_fall_rate,
+                speed: 0.0,
             };
+            s.airborne = ka.airborne;
+        } else {
+            if s.action_jump {
+                return Err("a jump asked without the fall's lines (fl: lane S8) or the dynamics (mrun::set_fall_dynamics)");
+            }
+            s.airborne = kb.airborne;
         }
-        s.airborne = if s.action_jump { ka.airborne } else { kb.airborne };
         let saved0 = s.stack.saved;
         let turns0 = s.turn_setups;
         let inner = env_for(cx, a, f, 1, world);
@@ -842,6 +893,33 @@ fn frame(
                 };
                 crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
                 pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
+            }
+        }
+        if s.fall.gravity != 0.0
+            && let (Some(fl), Some(pq)) = (&b.fl, &b.pq)
+        {
+            r.fall_n += 1;
+            let fno = f.n;
+            let f = &s.fall;
+            let mine = (s.airborne, f.m_133c.to_bits(), f.m_alt.to_bits(), f.m_135c.to_bits(), f.m_1360.to_bits(), f.bit9, f.bit10, f.jumped);
+            let theirs = (pq.airborne, fl.m_133c.to_bits(), fl.alt.to_bits(), fl.m_135c.to_bits(), fl.m_1360.to_bits(), fl.bit9, fl.bit10, fl.jumped);
+            let mut mine = mine;
+            if f.bit9 && fl.bit9 && mine.2 != theirs.2 {
+                // bit 9: Tick_0's func_0059B870 moves m_alt with the root part (the pose's root
+                // against a point of 0x57A330's) -- not written here: m_alt not compared
+                r.fall_alt_root += 1;
+                mine.2 = theirs.2;
+            }
+            if mine == theirs {
+                r.fall_same += 1;
+            } else {
+                note(&mut r.first_fall_diff, fno, || {
+                    format!(
+                        "airborne/133c/alt/135c/1360/bit9/bit10/jumped {:?}, the port's {:?}",
+                        (s.airborne, f.m_133c, f.m_alt, f.m_135c, f.m_1360, f.bit9, f.bit10, f.jumped),
+                        (pq.airborne, fl.m_133c, fl.alt, fl.m_135c, fl.m_1360, fl.bit9, fl.bit10, fl.jumped)
+                    )
+                });
             }
         }
         s.cnp_vel(cx)?;

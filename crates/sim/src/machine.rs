@@ -108,6 +108,19 @@ pub struct Fall {
     pub gravity: f32,
     /// A body carried (`m_carry`).
     pub carry: bool,
+    /// `m_alt`, `m_jumped`, `m_1340` (the slide's), the health (alive above 0: `m_health`'s sign).
+    pub m_alt: f32,
+    pub jumped: bool,
+    pub m_1340: f32,
+    /// `m_last_altitude` as Tick finds it: a hit (its height and its material's FOOT_STEP_OFFSET),
+    /// or none.
+    pub alt_hit: Option<(f32, Option<f32>)>,
+    /// theCharacterDynamics' `m_groundTouchDistance`, `m_landSpeed[3]`, `m_landHardFallRate`.
+    pub ground_touch: f32,
+    pub land_speed: [f32; 3],
+    pub land_hard_fall_rate: f32,
+    /// PostCheckDIDown's speed handed to a landing (for the report).
+    pub speed: f32,
 }
 
 impl Body {
@@ -480,6 +493,11 @@ pub trait Env {
     fn head_room(&mut self, _b: &Body) -> R<bool> {
         Err("func_0057F150 (room over the head: PartInSpace and a camera-flagged ray): not written")
     }
+    /// `inv.Apply(v)` with `inv` the body's quaternion with its vector negated (VU0's program at
+    /// 0x50): a world velocity into the body's frame (lane S8: a fast landing's velM).
+    fn into_body(&mut self, _b: &Body, _v: [f32; 3]) -> R<[f32; 3]> {
+        Err("a velocity turned into the body (the quaternion on VU0): not written for this env")
+    }
     /// What the world answered (rays cast, rays whose hits differ from a reference's, root tests
     /// taken from a reference): for the reports.
     fn stats(&self) -> [usize; 3] {
@@ -627,6 +645,214 @@ impl Body {
             let _ = pushed;
             self.fall.bit14 = true;
         }
+        Ok(())
+    }
+
+    /// `func_0059B440`: the fall stepped against the ground's hit (lane S8) -- gravity into m_133c
+    /// (0.8 of it under 0x3DEF50: refused), m_alt dropped by it; out of the 0x3DEF08 anim (refused)
+    /// and without bit 9 (held: refused), on or under the ground the speed handed back and the SEAL
+    /// stood on it at its material's foot offset, and landed when m_1340 is past 0.001 or at the
+    /// ground (within the touch distance when it touched) and not rising.
+    fn fall_step(&mut self, cx: &Ctx, hit: (f32, Option<f32>), speed: &mut f32, touch: bool) -> R<()> {
+        if self.is_current(cx, cx.t("EF50")) {
+            return Err("the fall step under 0x3DEF50 (0.8 of gravity): not written");
+        }
+        let f = &mut self.fall;
+        f.m_133c += f.gravity * self.m_2e0;
+        f.m_alt -= f.m_133c * self.m_2e0;
+        let dist = if touch { f.ground_touch } else { 0.0 };
+        if self.is_current(cx, cx.t("EF08")) {
+            return Err("the fall step under 0x3DEF08 (the landing's hold): not written");
+        }
+        let f = &mut self.fall;
+        if f.bit9 {
+            if f.bit10 {
+                self.airborne = false;
+                f.m_alt = hit.0;
+            }
+            return Ok(());
+        }
+        if f.m_alt <= hit.0 {
+            if !(f.m_133c < 0.0) {
+                *speed = f.m_133c;
+                f.m_133c = 0.0;
+            }
+            f.m_alt = hit.0 + hit.1.ok_or("a landing on an altitude without a polygon (its material's foot offset)")?;
+        }
+        if !(f.m_1340 <= 0.001) || (f.m_alt <= hit.0 + dist && !(f.m_133c < 0.0)) {
+            // (the ground's normal kept and the polygon's inside flag: the step's)
+            self.airborne = false;
+        }
+        Ok(())
+    }
+
+    /// `PostCheckDIDown(m_240, m_244, m_23c)` (OVL2 0x5AF930), lane S8: climbing only the altitude
+    /// kept; else the jump's and the fall's waits run down, the SEAL put in the air and stepped
+    /// against the ground (`fall_step`), the throttles stopped in the air; a living SEAL in the air
+    /// begun on its jump's anim 9 (func_0057E130 / func_0057E050) and its velocity kept; one come
+    /// down landed -- the plain landing (HandleLanding) written, the fall anims' and the carries'
+    /// refused.
+    fn post_check_di_down(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        let climbing = [46, 42, cx.t("ClimbMedium"), 35, cx.t("StepUp"), 45].iter().any(|&t| self.is_current(cx, t));
+        if climbing || self.stack.state == 4 {
+            if let Some(h) = self.fall.alt_hit {
+                self.fall.m_alt = h.0;
+            }
+            self.airborne = false;
+            return Ok(());
+        }
+        let dt = self.m_2e0;
+        let mut speed = self.fall.m_133c;
+        let f = &mut self.fall;
+        if f.m_135c > 0.0 {
+            f.m_135c -= dt;
+            if f.m_135c < 0.0 {
+                f.m_135c = 0.0;
+            }
+        }
+        if f.m_1360 > 0.0 {
+            f.m_1360 -= dt;
+            if f.m_1360 <= 0.0 {
+                f.m_133c = f.m_1364;
+            }
+            f.jumped = true;
+        }
+        let grounded = !self.airborne;
+        self.airborne = true;
+        if let Some(h) = self.fall.alt_hit
+            && !self.is_current(cx, cx.t("ClimbOver"))
+        {
+            self.fall_step(cx, h, &mut speed, grounded)?;
+        }
+        if self.airborne {
+            self.m_240 = 0.0;
+            self.m_244 = 0.0;
+            self.m_23c = 0.0;
+        }
+        let not_in = |b: &Body, names: &[&str], nums: &[i32]| {
+            !names.iter().any(|n| b.is_current(cx, cx.t(n))) && !nums.iter().any(|&t| b.is_current(cx, t))
+        };
+        if self.alive
+            && self.airborne
+            && !self.fall.carry
+            && not_in(self, &["EED0", "EED8", "EEE8", "EEF0", "ClimbOver", "EF50", "EF40", "RifleM203Reload"], &[8, 9])
+        {
+            if !self.is_current(cx, 9) && !self.is_current(cx, cx.t("EF08")) {
+                match self.stack.state {
+                    3 | 9 | 10 => return Err("a jump begun from a stance change or a carry (func_0057DFE0): not written"),
+                    _ => {
+                        // func_0057E130 (offline: func_00589900), func_0057E050: anim 9 pushed in
+                        // the state, bits 9 set and 10 cleared, the velocity kept
+                        if self.can_go_on(cx)? {
+                            let st = self.stack.state;
+                            self.push(cx, 9, st, false)?;
+                            self.fall.bit9 = true;
+                            self.fall.bit10 = false;
+                            self.fall.m_1350 = self.fall.vel_w;
+                        }
+                    }
+                }
+                self.fall.m_1350 = self.fall.vel_w;
+            }
+            return Ok(());
+        }
+        let air = self.airborne;
+        if !air && !grounded {
+            if self.is_current(cx, cx.t("EED8")) || self.is_current(cx, cx.t("EED0")) {
+                return Err("a fall anim's landing (FallLanding): not written");
+            }
+            if self.stack.state == 9 {
+                return Err("a carry's landing: not written");
+            }
+            if self.stack.state == 10 || self.is_current(cx, cx.t("EEF8")) || self.is_current(cx, cx.t("EF00")) {
+                return Ok(());
+            }
+            for n in ["EED0", "EED8", "EEE8", "EEF0", "EF00", "EEF8"] {
+                if self.is_current(cx, cx.t(n)) {
+                    return Err("func_00587FE0's anims at a landing: not written");
+                }
+            }
+            if self.is_current(cx, cx.t("EF50")) {
+                return Err("the ladder's landing (func_0057F310): not written");
+            }
+            if self.is_current(cx, cx.t("ClimbOver")) {
+                self.pop(cx)?;
+                return Ok(());
+            }
+            if self.is_current(cx, cx.t("EF08")) {
+                return Err("the 0x3DEF08 anim's landing (func_00580360): not written");
+            }
+            self.fall.m_135c = 0.4;
+            if self.stack.state != 8 && self.top()?.state != 8 {
+                self.fall.jumped = false;
+                if !self.fall.carry {
+                    let v = self.fall.vel_w;
+                    if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 400.0 {
+                        self.clear_stack(cx, 1, true)?;
+                    } else {
+                        if self.count() > 1 {
+                            self.pop(cx)?;
+                        }
+                        let v = env.into_body(self, self.fall.vel_w)?;
+                        self.vel_m = v;
+                    }
+                }
+                self.fall.speed = speed;
+                self.handle_landing(cx, speed)?;
+            }
+        } else if !air && grounded {
+            if self.is_current(cx, cx.t("EED8")) || self.is_current(cx, cx.t("EED0")) {
+                return Err("a fall anim's landing (FallLanding): not written");
+            }
+            if self.is_current(cx, cx.t("EF50")) {
+                return Err("the ladder's drop's end (0x3DEF60): not written");
+            }
+        }
+        Ok(())
+    }
+
+    /// `HandleLanding(speed)` (OVL2 0x5AF590), the landings being open (theMission+0x108 <= 0: taken
+    /// as open -- the record's stack after Tick shows it): the damage's grade by the landing speeds
+    /// (none in states 8 and 10; any damage refused), over the hard fall rate anim 11 (a hard one's
+    /// rand() pick refused), else a moving landing keeps the anims with the interpolation at 0.4, a
+    /// still one anim 10; pushed over the blends cleared to the base; the state 0.
+    fn handle_landing(&mut self, cx: &Ctx, speed: f32) -> R<()> {
+        let ls = self.fall.land_speed;
+        let st = self.stack.state;
+        let sev = if st == 8 || st == 10 || speed <= ls[0] {
+            0
+        } else if speed <= ls[1] {
+            1
+        } else if speed < ls[2] {
+            2
+        } else {
+            3
+        };
+        if sev != 0 {
+            return Err("a landing's damage (HandleFallingDamage: health, adrenaline): not written");
+        }
+        let anim = if speed > self.fall.land_hard_fall_rate {
+            11
+        } else {
+            let v = self.fall.vel_w;
+            if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0
+                && self.m_244 * self.m_244 + self.m_240 * self.m_240 > cx.slack * cx.slack
+            {
+                self.stack.interp1 = 0.4;
+                self.stack.interp2 = 0.4;
+                self.prevx = self.m_244;
+                self.prevz = self.m_240;
+                -1
+            } else {
+                10
+            }
+        };
+        if !self.fall.carry && anim > -1 {
+            self.clear_to_base(cx, false)?;
+            self.push(cx, anim, 0, false)?;
+            self.bit_21c_2 = false;
+        }
+        self.stack.state = 0;
         Ok(())
     }
 
@@ -1936,11 +2162,26 @@ impl Body {
             8 => Ok(()),
             4 => Err("InStateHang: not written"),
             5 => Err("InStateClimbLadder: not written"),
-            6 => Err("InAirControl: not written"),
+            6 => self.in_air_control(cx),
             7 => Err("the idle state: not written"),
             9 | 10 => Err("a carry's state: not written"),
             _ => Err("SealAnim's default state (the blends cleared, standing): not written"),
         }
+    }
+
+    /// `InAirControl()`: the top's representative weighted whole, played at the larger throttle's
+    /// size (the sign of m_240's) times its script's playback rate.
+    fn in_air_control(&mut self, cx: &Ctx) -> R<()> {
+        let (x, z) = (self.m_240, self.m_244);
+        let (ax, az) = (x.abs(), z.abs());
+        let mut sz = if ax > az { ax } else { az };
+        if x < 0.0 {
+            sz = -sz;
+        }
+        self.set_rep_wt(1.0)?;
+        // (the script's m_1c: motion.rdr's tuning, `Tuning::scale`)
+        let k = cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.scale;
+        self.set_rep_playback(cx, sz * k)
     }
 
     /// Tick's anim step for a grounded player SEAL (seal.cpp's CZSealBody::Tick from the top blend's
@@ -1967,11 +2208,15 @@ impl Body {
             self.action_jump = false;
             self.jump(cx, env)?;
         }
-        if self.airborne {
-            return Err("airborne (PostCheckDIDown's cut and the fall): not written");
-        }
         if self.is_current(cx, cx.t("EF08")) {
             return Err("the 0x3DEF08 anim's landing: not written");
+        }
+        if self.fall.gravity != 0.0 {
+            // lane S8: PostCheckDIDown, its fall step and its landing (the fall's state the
+            // record's at Tick's start: mrun)
+            self.post_check_di_down(cx, env)?;
+        } else if self.airborne {
+            return Err("airborne (PostCheckDIDown's cut and the fall): not written");
         }
         self.fc80 = 1.0;
         let ty = ty0;
@@ -2141,7 +2386,10 @@ impl Body {
             || self.is_current(cx, cx.t("EED0"))
             || self.is_current(cx, cx.t("EED8"))
             || self.is_current(cx, cx.t("EF08"));
-        if held {
+        if held && self.fall.gravity != 0.0 {
+            // lane S8: held by a jump's or a landing's anim, the move straight down at m_133c
+            self.vel_m = [0.0, -self.fall.m_133c, 0.0];
+        } else if held {
             return Err("ComputeNextPosition's hold (velM straight down by m_133c): not written");
         }
         Ok(f50)

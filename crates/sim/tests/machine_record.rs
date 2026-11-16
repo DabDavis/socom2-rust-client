@@ -9,7 +9,7 @@ use sim::{machine, mrun, record};
 fn machine_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_MACHINE_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-move-1", "s8-stance-1", "s8-slope-1", "s8-wall2-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-move-1", "s8-stance-1", "s8-slope-1", "s8-wall2-1", "s8-jump-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -61,9 +61,26 @@ fn machine_records() {
         {
             let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
             let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+            let real = |t: &[u8], d: f32| {
+                let mut v = [d];
+                gamez::rdr::find_real(&r, t, &mut v);
+                v[0]
+            };
             let mut jf = [0f32];
             assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
-            sim::mrun::set_fall_dynamics(dy.max_slope_cos, jf[0], dy.gravity);
+            // m_landSpeed: FALLING_DAMAGE_* (the constructor's 1.3, 2.6, 8 m) in world units --
+            // CWorld::m_scale 10 (1 m = 10 units) -- as g * sqrtf(2 d / g)
+            let g = dy.gravity;
+            let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+                .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn {
+                max_slope_cos: dy.max_slope_cos,
+                jump_factor: jf[0],
+                gravity: g,
+                ground_touch: dy.ground_touch,
+                land_speed: ls,
+                land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+            });
         }
         let cx = machine::Ctx {
             motion: &motion,
@@ -145,7 +162,12 @@ fn machine_records() {
             "{dir} PickVariant: bracketed {} -- picks made from the port's draws {}, equal {}, the port's not made {}; first {:?}",
             free.variant_lines, free.draws, free.draws_same, free.draws_left, free.first_draw_diff
         );
+        println!(
+            "{dir} PostCheckDIDown here (lane S8): {} frames, the fall after Tick equal {} (m_alt left out on {}: bit 9's root follow); first {:?}",
+            free.fall_n, free.fall_same, free.fall_alt_root, free.first_fall_diff
+        );
         if all {
+            assert_eq!(free.fall_same, free.fall_n, "{dir}: the fall after Tick {:?}", free.first_fall_diff);
             assert!(
                 free.variant_lines,
                 "{dir}: a record without PickVariant's brackets (made before lane S8)"
@@ -162,10 +184,28 @@ fn machine_records() {
             assert_eq!(free.vel_same, free.ticked, "{dir}: velM");
             assert_eq!(free.cuts_same, free.pre, "{dir}: PreTick's cuts");
             assert_eq!(free.ray_diff, 0, "{dir}: the probes' hits");
-            assert!(c.refused.is_empty(), "{dir}: the step refused {:?}", c.first_refused);
-            assert_eq!(c.cnp_same + c.foot_pins, ticked, "{dir}: m_f44");
-            assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
-            assert_eq!(c.alt_same, ticked, "{dir}: m_alt");
+            // (lane S8: the step in the air -- m_next_velw held by a jump's anim, the push m_1350 --
+            // is crate::step's, not written: those frames refused, every other equal)
+            let air = c.refused.keys().all(|k| k.contains("m_next_velw") || k.contains("the push m_1350"));
+            assert!(c.refused.is_empty() || air, "{dir}: the step refused {:?}", c.first_refused);
+            let stepped = ticked - c.refused.values().sum::<usize>();
+            assert_eq!(c.cnp_same + c.foot_pins, stepped, "{dir}: m_f44");
+            assert_eq!(c.pos_same, stepped, "{dir}: the step onto the node");
+            assert_eq!(c.alt_same, stepped, "{dir}: m_alt");
+        }
+        // negative control (lane S8): gravity a tenth up -- an airborne SEAL's fall after Tick differs
+        if free.fall_n > 0 && rec.frames.iter().any(|f| f.phases[1].as_ref().and_then(|b| b.pq.as_ref()).is_some_and(|q| q.airborne)) {
+            let d = sim::mrun::fall_dynamics().expect("set");
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn { gravity: d.gravity * 1.1, ..d });
+            let n4 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+            sim::mrun::set_fall_dynamics(d);
+            println!(
+                "{dir}: negative control (gravity + 10%): the fall {} of {} equal, first {:?}",
+                n4.fall_same, n4.fall_n, n4.first_fall_diff
+            );
+            if all {
+                assert!(n4.fall_same < n4.fall_n, "{dir}: gravity made no difference");
+            }
         }
         // negative control: SmoothXZThrottles' easing rates one ulp up -- the machine's run differs
         let cx2 = machine::Ctx {
