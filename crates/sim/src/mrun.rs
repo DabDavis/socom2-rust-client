@@ -63,7 +63,8 @@ pub struct Report {
     pub pose_refused: BTreeMap<&'static str, usize>,
     pub root_tests: usize,
     pub root_tests_agree: usize,
-    /// The parts after each frame's PrePostTick (PostPreTick's probes and the next frames read them).
+    /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
+    /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
 }
 
@@ -624,6 +625,7 @@ fn frame(
         if let Some(ps) = ps.as_deref_mut() {
             crate::pose::smooth(&mut ps.parts, before, (s.stack.interp1, s.m_10d0), s.stack.interp2)?;
             pose_note(r, 2, f.n, f.pose('b'), &ps.parts);
+            r.parts.insert(f.n, ps.parts.clone());
             // PrePostTick (the step's quaternion and ground the record's: crate::step's)
             if let (Some(dd), Some(vu0)) = (&f.phases[3], world.as_mut().map(|w| &mut *w.1)) {
                 let up = ps.parts.root_up().ok_or("the root's node")?;
@@ -646,7 +648,6 @@ fn frame(
                 };
                 crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
                 pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
-                r.parts.insert(f.n, ps.parts.clone());
             }
         }
         s.cnp_vel(cx)?;

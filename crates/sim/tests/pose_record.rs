@@ -297,6 +297,88 @@ fn pose_free() {
             }
         }
         all_ok &= r.refused.is_empty() && r.pose_same == r.pose_n && r.vel_same == r.ticked;
+        // PostPreTick's rays off this side's parts against the record's player probes
+        let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+        let fwd_scale = f32::from_le_bytes(ovl.zsealetc.at(0x64FCE8, 4).expect("OVL2").try_into().unwrap());
+        let (mut rn, mut rsame, mut rref) = (0, 0, std::collections::BTreeMap::<&str, usize>::new());
+        let mut rfirst: Option<(usize, String)> = None;
+        let mut prev_parts: Option<&sim::pose::Parts> = None;
+        let mut neg = 0;
+        for f in &rec.frames {
+            let (Some(parts), Some(b), Some(c), Some(kb)) = (r.parts.get(&f.n), &f.phases[1], &f.phases[2], &f.machine[1]) else {
+                continue;
+            };
+            let (Some(cmv), Some(cpq), Some(cpp), Some(cws), Some(ctop)) = (&c.mv, &c.pq, &c.pp, &c.ws, &c.top) else {
+                continue;
+            };
+            let top = kb.stack.top().unwrap();
+            let ibits = c.ib.unwrap_or(0);
+            let notdone = ibits & record::ib::F587FE0 != 0 && !top.is_done(&motion, cmv.m_2e0).unwrap_or(true);
+            let inp = sim::ppt::In {
+                ib: ibits,
+                notdone,
+                top_state: ctop.state,
+                top_flags: ctop.flags as u16,
+                state: c.st,
+                bit_21c_2: cpq.bit_21c_2,
+                carry: c.cut.as_ref().is_some_and(|x| x.carry),
+                f44: b.mv.as_ref().unwrap().f44,
+                vel_r_y: cmv.vel_r[1],
+                vel_m: c.vel_m,
+                dt: cmv.m_2e0,
+                gravity: dy.gravity,
+                step_height: dy.step_height,
+                quat: c.quat,
+                node_pos: c.pos,
+                firept: cws.firept,
+                firepos: cpq.firepos,
+                wep_linear: cws.wep_linear_weight,
+                m_1340: cpp.m_1340,
+                fwd_scale,
+                blend_17: kb.is_current(&cx, 17),
+                blend_25: kb.is_current(&cx, 25),
+            };
+            let want: Vec<([f32; 3], [f32; 3])> =
+                f.di.iter()
+                    .filter(|(seen, _)| *seen == 3)
+                    .filter_map(|(_, l)| sim::collide::parse_di(l, false))
+                    .filter(|x| x.kind == b'B' && x.set.ty() == 2 && x.set.ignore.as_deref() == Some(b"player".as_slice()))
+                    .map(|x| (x.set.tail, x.set.tip))
+                    .collect();
+            // negative control: the last frame's parts
+            if let Some(pp) = prev_parts
+                && let Ok(g) = sim::ppt::rays(pp, &mut vu0, &inp)
+                && g.iter()
+                    .map(|(a, b)| (a.map(f32::to_bits), b.map(f32::to_bits)))
+                    .ne(want.iter().map(|(a, b)| (a.map(f32::to_bits), b.map(f32::to_bits))))
+            {
+                neg += 1;
+            }
+            prev_parts = Some(parts);
+            match sim::ppt::rays(parts, &mut vu0, &inp) {
+                Ok(got) => {
+                    rn += 1;
+                    let bits = |v: &[([f32; 3], [f32; 3])]| {
+                        v.iter()
+                            .map(|(a, b)| (a.map(f32::to_bits), b.map(f32::to_bits)))
+                            .collect::<Vec<_>>()
+                    };
+                    if bits(&got) == bits(&want) {
+                        rsame += 1;
+                    } else if rfirst.is_none() {
+                        rfirst = Some((f.n, format!("{} rays {got:?}, the port's {} {want:?}", got.len(), want.len())));
+                    }
+                }
+                Err(e) => *rref.entry(e).or_default() += 1,
+            }
+        }
+        println!(
+            "{dir}: PostPreTick's rays from this side's parts: {rsame} of {rn} frames; refused {rref:?}; negative control (the last frame's parts): {neg} frames differ"
+        );
+        all_ok &= rsame == rn && rref.is_empty() && neg > 0;
+        if let Some((n, d)) = &rfirst {
+            println!("  first diff frame {n}: {}", &d[..d.len().min(600)]);
+        }
         // negative control: the weapon's part not filed for BodyAddAnim -- the rifle misses the
         // weapon object's turn
         let m2 = motion_with(&mut files, &rec, false);
