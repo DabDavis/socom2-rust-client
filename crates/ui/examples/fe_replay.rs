@@ -5,65 +5,9 @@
 //! sequence, place, type, result) in order, the valves changed, the screens loaded.
 //! Usage: fe_replay REC_DIR [SCREEN] [FRAMES]   (FE_VERBOSE=1: every frame's lines)
 use std::collections::BTreeMap;
-use ui::assets::RdrArchives;
-use ui::design::Design;
 use ui::fe::Frontend;
 
-#[derive(Default, Debug)]
-struct Frame {
-    cmds: Vec<String>,
-    valves: Vec<(String, u16)>,
-    screens: Vec<String>,
-    /// the commands after the frame's screen line (the load's)
-    after_screen: usize,
-    dt: f32,
-    pad: [u8; 16],
-    field: u32,
-}
-
-fn hexf(s: &str) -> f32 {
-    // C's %a of a double: [-]0xh.hhhp[+-]d
-    let neg = s.starts_with('-');
-    let s = s.trim_start_matches('-').trim_start_matches("0x");
-    let (m, e) = s.split_once('p').unwrap();
-    let (i, f) = m.split_once('.').unwrap_or((m, ""));
-    let mut v = u64::from_str_radix(i, 16).unwrap() as f64;
-    let mut scale = 1.0 / 16.0;
-    for c in f.chars() {
-        v += c.to_digit(16).unwrap() as f64 * scale;
-        scale /= 16.0;
-    }
-    let v = v * 2f64.powi(e.parse().unwrap());
-    (if neg { -v } else { v }) as f32
-}
-
-fn parse(log: &str) -> Vec<Frame> {
-    let mut out = vec![];
-    let mut cur = Frame::default();
-    for l in log.lines() {
-        if let Some(r) = l.strip_prefix("[fe] C ") {
-            let w: Vec<&str> = r.split(' ').collect();
-            // anim seq pc type name done -> anim seq pc type done
-            let n = w.len();
-            cur.cmds.push(format!("{} {}", w[..n - 2].join(" "), w[n - 1]));
-        } else if let Some(r) = l.strip_prefix("[fe] V ") {
-            let (n, v) = r.rsplit_once(' ').unwrap();
-            cur.valves.push((n.to_string(), v.parse::<i32>().unwrap() as u16));
-        } else if let Some(r) = l.strip_prefix("[ui] screen ") {
-            cur.screens.push(r.split(' ').next().unwrap().to_string());
-            cur.after_screen = cur.cmds.len();
-        } else if let Some(r) = l.strip_prefix("[fe] F ") {
-            let w: Vec<&str> = r.split(' ').collect();
-            cur.field = w[1].parse().unwrap();
-            cur.dt = hexf(w[2]);
-            for (i, c) in w[3].chars().enumerate().take(16) {
-                cur.pad[i] = c.to_digit(16).unwrap() as u8;
-            }
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    out
-}
+use ui::fe::record::parse;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -74,39 +18,7 @@ fn main() {
     let log = String::from_utf8_lossy(&std::fs::read(format!("{dir}/run.log")).expect("run.log")).into_owned();
     let frames = parse(&log);
     let k = frames.iter().position(|f| f.screens.iter().any(|s| *s == screen)).expect("the screen's frame");
-    let disc = oracle::disc().expect("the disc");
-    let mut files = gamez::files::Files::new(disc);
-    let sets = ui::zanim::load(&mut files, "RUN/UIZANIM.ZAR").expect("uizanim.zar");
-    let arch = RdrArchives::front_end(&mut files);
-    let mut eng = gamez::world::Engine::new();
-    eng.load_world(&mut files, "ui").expect("refused").expect("ui.zed");
-    let shared = std::rc::Rc::new(std::cell::RefCell::new((eng, files)));
-    let sh = shared.clone();
-    let designs = Box::new(move |n: &[u8]| {
-        let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load(&r))?;
-        let (eng, files) = &mut *sh.borrow_mut();
-        for l in &d.libraries {
-            eng.lib_ref(files, l);
-        }
-        Some(d)
-    });
-    let models = Box::new(move |n: &[u8]| {
-        let (eng, _) = &*shared.borrow();
-        eng.assets.find_model(n).map(|(l, m)| eng.assets.libs[l].models[m].node.clone())
-    });
-    let mut fe = Frontend::new(sets, designs, models);
-    let disc2 = oracle::disc().expect("the disc");
-    let zdbs: Vec<String> = disc2.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
-    let mut files2 = gamez::files::Files::new(disc2);
-    fe.s.mission_rdr = Some(Box::new(move |db: &[u8]| {
-        let db = String::from_utf8_lossy(db).to_ascii_lowercase();
-        let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
-        // the map's package mounted (CPackage), its readerm.zar's mission.rdr
-        let game = zdbs.iter().find(|p| p.ends_with(&format!("/{db}.zdb")))?;
-        files2.mount(Some(game))?;
-        let z = gamez::zar::Zar::open(&files2.open(&format!("{dir}/{db}/readerm.zar"))?, 0, 1)?;
-        gamez::rdr::create(z.fetch(z.root.find(b"mission.rdr")?)?)
-    }));
+    let mut fe = Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end's data");
     // the valves as they stood before the screen's frame
     let mut port_valves: BTreeMap<String, u16> = BTreeMap::new();
     for f in &frames[..k] {
@@ -136,6 +48,7 @@ fn main() {
         let n0 = fe.screens.len();
         if i == k {
             fe.load(screen.as_bytes());
+            fe.render();
         } else {
             fe.tick(f.dt, &f.pad);
         }

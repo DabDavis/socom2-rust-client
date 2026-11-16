@@ -182,6 +182,33 @@ fn main() {
     eng.load_world(&mut files, "ui").expect("refused").expect("ui.zed");
     let mut shown = std::collections::BTreeSet::new();
     let fields = rec.fields();
+    // FE_EXEC=1 (a PLAT_ZANIM_TRACE=4 record): each recorded field's menu as ui::fe's run of the
+    // scripts leaves it (from dlgMenu on; FE_EXEC_SHIFT: the frame whose field is that much off)
+    let mut exec_menus: std::collections::BTreeMap<u32, Menu> = Default::default();
+    if std::env::var("FE_EXEC").is_ok() {
+        let shift: i64 = std::env::var("FE_EXEC_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let frames = ui::fe::record::parse(&String::from_utf8_lossy(&log));
+        let mut fe = ui::fe::Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end");
+        let want: std::collections::BTreeSet<u32> = fields.iter().copied().collect();
+        ui::fe::record::replay(&mut fe, &frames, "dlgMenu.rdr", |fe, _, f| {
+            let at = (f.field as i64 + shift) as u32;
+            if want.contains(&at) {
+                let m = fe.drawn_menu(&tables);
+                if std::env::var("FE_EXEC_DEBUG").is_ok() {
+                    for d in m.walk(m.back).iter().chain(m.walk(m.fore).iter()) {
+                        let n = m.objs[d.obj].obj.as_ref().map_or("-".into(), |o| String::from_utf8_lossy(&o.name).into_owned());
+                        println!("  field {at}: {n} {:?} trans {:?} node opacity {} m {:?}", m.objs[d.obj].kind, d.trans, m.nodes[m.objs[d.obj].node].opacity, &d.m[12..15]);
+                    }
+                }
+                exec_menus.insert(at, m);
+            }
+            fe.z.refused.is_none()
+        });
+        if let Some(r) = &fe.z.refused {
+            println!("the scripts' run stopped: {r}");
+        }
+        println!("the scripts' menus at {} recorded fields", exec_menus.len());
+    }
     let mut g: Option<Gs> = None;
     let mut last = 0;
     for &f in &fields {
@@ -245,13 +272,14 @@ fn main() {
             }
             let has = |n: &[u8]| eng.assets.find_texture(n).is_some();
             let font = |n: &[u8]| Font::load(&fonts, n, &|t| libs.font_tex(t));
-            let menu = Menu::load_from_design(&d, &has);
+            let menu = exec_menus.get(&f).cloned().unwrap_or_else(|| Menu::load_from_design(&d, &has));
             let paint = Paint {
                 scr,
                 tables: &tables,
                 font: &font,
                 menu_font: d.font.clone(),
                 has_texture: &has,
+                ticked: exec_menus.contains_key(&f),
             };
             let verbose = !shown.contains(screen);
             let n = probe_menu(&menu, &paint, &path2, verbose);

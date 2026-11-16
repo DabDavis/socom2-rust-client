@@ -661,8 +661,11 @@ impl Frontend {
             }
             self.s.stack.handle();
         }
-        // the pop-up's tick, the objects' and buttons' ticks (pulses, the pressed state's end):
-        // their pictures, not the scripts'
+        // the pop-up's tick, the objects' (m_6d4: not modelled) and the buttons' ticks: the
+        // pulses, the pressed state's end
+        for o in self.s.menu.buttons.clone() {
+            self.s.menu.tick_button(o, dt);
+        }
     }
 
     /// `HandlePad`.
@@ -745,6 +748,177 @@ impl Frontend {
             self.s.menu.make_prev_button_active();
             self.run_activated();
         }
+    }
+}
+
+impl Frontend {
+    /// The front end over the disc: RUN/UIZANIM.ZAR's sets, the dialogs through the front end's
+    /// reader archives (each design's libraries loaded into the ui world's engine, for its
+    /// models), each mission's mission.rdr out of its package's readerm.zar. `open` gives a fresh
+    /// view of the disc (two are kept: the menu's and the missions').
+    pub fn from_disc(open: &dyn Fn() -> Option<gamez::files::Files>) -> Option<Frontend> {
+        use crate::assets::RdrArchives;
+        let mut files = open()?;
+        let sets = crate::zanim::load(&mut files, "RUN/UIZANIM.ZAR")?;
+        let arch = RdrArchives::front_end(&mut files);
+        let mut eng = gamez::world::Engine::new();
+        eng.load_world(&mut files, "ui")??;
+        let shared = std::rc::Rc::new(std::cell::RefCell::new((eng, files)));
+        let sh = shared.clone();
+        let designs = Box::new(move |n: &[u8]| {
+            let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load(&r))?;
+            let (eng, files) = &mut *sh.borrow_mut();
+            for l in &d.libraries {
+                eng.lib_ref(files, l);
+            }
+            Some(d)
+        });
+        let models = Box::new(move |n: &[u8]| {
+            let (eng, _) = &*shared.borrow();
+            eng.assets.find_model(n).map(|(l, m)| eng.assets.libs[l].models[m].node.clone())
+        });
+        let mut fe = Frontend::new(sets, designs, models);
+        let mut files2 = open()?;
+        let zdbs: Vec<String> = files2.disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
+        fe.s.mission_rdr = Some(Box::new(move |db: &[u8]| {
+            // the map's package mounted (CPackage), its readerm.zar's mission.rdr
+            let db = String::from_utf8_lossy(db).to_ascii_lowercase();
+            let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+            let game = zdbs.iter().find(|p| p.ends_with(&format!("/{db}.zdb")))?;
+            files2.mount(Some(game))?;
+            let z = gamez::zar::Zar::open(&files2.open(&format!("{dir}/{db}/readerm.zar"))?, 0, 1)?;
+            gamez::rdr::create(z.fetch(z.root.find(b"mission.rdr")?)?)
+        }));
+        Some(fe)
+    }
+
+    /// The menu as the frame draws it: each object's caption a script set written into its spec
+    /// (`SetStringId(id)`: the table's string; `SetString(name, true)`: the name, translated at
+    /// draw as the spec's own).
+    pub fn drawn_menu(&self, tables: &crate::loc::Tables) -> Menu {
+        let mut m = self.s.menu.clone();
+        for (o, c) in self.s.captions.iter().enumerate() {
+            let Some(c) = c else { continue };
+            let text = match c {
+                Caption::Text(t) => t.clone(),
+                Caption::Id(i) => tables.string(*i as i32).to_vec(),
+            };
+            if let Some(obj) = m.objs[o].obj.as_mut() {
+                match &mut obj.spec {
+                    Spec::Text { caption, .. } | Spec::Button { caption, .. } => *caption = text,
+                    _ => {}
+                }
+            }
+        }
+        m
+    }
+}
+
+/// The port's `PLAT_ZANIM_TRACE=4` record, frame by frame.
+pub mod record {
+    /// One menu frame of the port's: the commands CmdTick ran (`anim seq pc type done`, the
+    /// registered name dropped), the valves changed, the screens loaded (and how many commands
+    /// came before the load), the frame's time, pad and field.
+    #[derive(Default, Debug, Clone)]
+    pub struct Frame {
+        pub cmds: Vec<String>,
+        pub valves: Vec<(String, u16)>,
+        pub screens: Vec<String>,
+        pub after_screen: usize,
+        pub dt: f32,
+        pub pad: [u8; 16],
+        pub field: u32,
+    }
+
+    /// C's `%a` of a double.
+    pub fn hexf(s: &str) -> f32 {
+        let neg = s.starts_with('-');
+        let s = s.trim_start_matches('-').trim_start_matches("0x");
+        let (m, e) = s.split_once('p').unwrap_or((s, "0"));
+        let (i, f) = m.split_once('.').unwrap_or((m, ""));
+        let mut v = u64::from_str_radix(i, 16).unwrap_or(0) as f64;
+        let mut scale = 1.0 / 16.0;
+        for c in f.chars() {
+            v += c.to_digit(16).unwrap_or(0) as f64 * scale;
+            scale /= 16.0;
+        }
+        let v = v * 2f64.powi(e.parse().unwrap_or(0));
+        (if neg { -v } else { v }) as f32
+    }
+
+    /// The front end run over the record from the frame `screen` loaded in: the valves as they
+    /// stood before it, the screen loaded, then each frame ticked with the port's time and pad
+    /// (`mc_changed_slot` -- what HasChanged leaves in a slot it does not write -- copied from the
+    /// record). `each` sees the front end after every frame. The frame the screen loaded in, or
+    /// `None` where the record never loads it.
+    pub fn replay(
+        fe: &mut super::Frontend,
+        frames: &[Frame],
+        screen: &str,
+        mut each: impl FnMut(&mut super::Frontend, usize, &Frame) -> bool,
+    ) -> Option<usize> {
+        let k = frames.iter().position(|f| f.screens.iter().any(|s| s == screen))?;
+        let mut vs = std::collections::BTreeMap::new();
+        for f in &frames[..k] {
+            for (n, v) in &f.valves {
+                vs.insert(n.clone(), *v);
+            }
+        }
+        for (n, v) in &vs {
+            let i = fe.z.valve_create(n.as_bytes(), 2);
+            fe.z.valves[i].value = *v;
+        }
+        fe.frame = k;
+        for (i, f) in frames.iter().enumerate().skip(k) {
+            if i == k {
+                fe.load(screen.as_bytes());
+                fe.render();
+                fe.frame += 1;
+            } else {
+                fe.tick(f.dt, &f.pad);
+            }
+            if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "mc_changed_slot") {
+                let x = fe.z.valve_create(b"mc_changed_slot", 1);
+                fe.z.valves[x].value = *v;
+            }
+            if !each(fe, i, f) {
+                break;
+            }
+        }
+        Some(k)
+    }
+
+    pub fn parse(log: &str) -> Vec<Frame> {
+        let mut out = vec![];
+        let mut cur = Frame::default();
+        for l in log.lines() {
+            if let Some(r) = l.strip_prefix("[fe] C ") {
+                let w: Vec<&str> = r.split(' ').collect();
+                let n = w.len();
+                if n >= 6 {
+                    cur.cmds.push(format!("{} {}", w[..n - 2].join(" "), w[n - 1]));
+                }
+            } else if let Some(r) = l.strip_prefix("[fe] V ") {
+                if let Some((n, v)) = r.rsplit_once(' ') {
+                    cur.valves.push((n.to_string(), v.parse::<i32>().unwrap_or(0) as u16));
+                }
+            } else if let Some(r) = l.strip_prefix("[ui] screen ") {
+                cur.screens.push(r.split(' ').next().unwrap_or("").to_string());
+                cur.after_screen = cur.cmds.len();
+            } else if let Some(r) = l.strip_prefix("[fe] F ") {
+                let w: Vec<&str> = r.split(' ').collect();
+                if w.len() < 4 {
+                    continue;
+                }
+                cur.field = w[1].parse().unwrap_or(0);
+                cur.dt = hexf(w[2]);
+                for (i, c) in w[3].chars().enumerate().take(16) {
+                    cur.pad[i] = c.to_digit(16).unwrap_or(0) as u8;
+                }
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        out
     }
 }
 

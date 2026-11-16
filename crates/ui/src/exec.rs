@@ -1172,7 +1172,8 @@ impl Zanim {
             }
             ty::NODE_ACTIVE => {
                 let b = &self.anims[a].seq;
-                let (node, mode) = (rd16(b, pc + 4) as usize, rd16(b, pc + 6));
+                // zanim_cmd_nodetest: the mode at 4, the node at 6
+                let (mode, node) = (rd16(b, pc + 4), rd16(b, pc + 6) as usize);
                 let n = self.get_node(host, a, node, false);
                 match n {
                     Some(n) => host.active(n) == (mode == 1),
@@ -1236,7 +1237,8 @@ impl Zanim {
             }
             ty::OBJECT_ACTIVE_STATE => {
                 let b = &self.anims[a].seq;
-                let (node, mode) = (rd16(b, pc + 4) as usize, rd16(b, pc + 6));
+                // zanim_cmd_nodetest: the mode at 4, the node at 6
+                let (mode, node) = (rd16(b, pc + 4), rd16(b, pc + 6) as usize);
                 if let Some(n) = self.get_node(host, a, node, false) {
                     host.set_active(n, mode == 1);
                 }
