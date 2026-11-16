@@ -35,6 +35,8 @@ pub struct Weapon {
     /// `GetDefaultAmmo`: the first `AMMO_TYPES` entry's `NAME` when the ammunition list holds it
     /// (an unknown name is pushed as a null: `AMMO_NONE`).
     pub default_ammo: Option<Vec<u8>>,
+    /// `ModelName` ("NOT FOUND" when absent): what `CZKit::InitItemModel` asks the world for.
+    pub model: Vec<u8>,
 }
 
 /// `CZWeapon::m_listWeapons`, in the file's order.
@@ -93,6 +95,7 @@ impl Weapons {
                     ammo_capacity: cap[0],
                     num_mags: mags[0],
                     default_ammo,
+                    model: s(b"ModelName"),
                 });
             }
         }

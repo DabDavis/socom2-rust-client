@@ -19,6 +19,12 @@ pub struct Frame {
     pub matrix: [f32; 16],
     pub params: [u8; 0x90],
     pub seals: Vec<Seal>,
+    /// `[ms] R`: the camera's `m_SeeRegions` (a record made before the line: `None`).
+    pub see_regions: Option<u32>,
+    /// The GS field this frame's drawing went out in: the `[frame] .../frame_<F>.ppm` line (frames.c,
+    /// at VBlank F) the frame's W line last precedes -- recorded fields and every PLAT_FRAME_EVERY'th
+    /// have one. The port is synchronous: a frame's kicks reach the GS before the VBlank after it.
+    pub field: Option<u32>,
 }
 
 /// A world child with a mesh of its own (a SEAL), its tree in preorder.
@@ -65,7 +71,23 @@ pub fn read(log: &str) -> Vec<Frame> {
                     matrix: m16(&w),
                     params,
                     seals: vec![],
+                    see_regions: None,
+                    field: None,
                 });
+            }
+            (Some("[frame]"), Some(path)) => {
+                let n = path.rsplit("frame_").next().and_then(|t| t.split('.').next()).and_then(|t| t.parse().ok());
+                if let (Some(f), Some(n)) = (out.last_mut(), n)
+                    && f.field.is_none()
+                {
+                    f.field = Some(n);
+                }
+            }
+            (Some("[ms]"), Some("R")) => {
+                let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+                if let (Some(f), Some(&see)) = (out.last_mut(), w.get(2)) {
+                    f.see_regions = Some(see);
+                }
             }
             (Some("[ms]"), Some("N")) => {
                 let (Some(name), Some(model)) = (it.next(), it.next()) else { continue };
@@ -94,25 +116,28 @@ pub fn read(log: &str) -> Vec<Frame> {
     out
 }
 
-/// The record's tree over a made SEAL's node tree: every node's matrix by its path of names (the
+/// The record's tree over a made SEAL's node tree: every node's matrix and active bit by its path of names (the
 /// record's tree holds what this side does not make -- the weapons LoadVehicle hangs on the hands,
 /// `pistol` under a hand -- which are counted, not drawn). (nodes posed, this side's nodes the
 /// record lacks, the record's nodes this side lacks).
 pub fn apply_tree(node: &mut gamez::node::Node, tree: &[(usize, String, bool, [f32; 16])]) -> Result<(usize, usize, usize), String> {
     use std::collections::HashMap;
-    let mut by_path: HashMap<Vec<String>, [f32; 16]> = HashMap::new();
+    let mut by_path: HashMap<Vec<String>, ([f32; 16], bool)> = HashMap::new();
     let mut stack: Vec<String> = vec![];
-    for (d, name, _, m) in tree {
+    for (d, name, active, m) in tree {
         stack.truncate(*d);
         stack.push(name.clone());
-        by_path.entry(stack.clone()).or_insert(*m);
+        by_path.entry(stack.clone()).or_insert((*m, *active));
     }
-    fn walk(n: &mut gamez::node::Node, path: &mut Vec<String>, by: &HashMap<Vec<String>, [f32; 16]>, hit: &mut usize, miss: &mut usize) {
+    fn walk(n: &mut gamez::node::Node, path: &mut Vec<String>, by: &HashMap<Vec<String>, ([f32; 16], bool)>, hit: &mut usize, miss: &mut usize) {
         path.push(String::from_utf8_lossy(&n.name).into_owned());
         match by.get(path) {
-            Some(m) => {
+            Some((m, active)) => {
                 n.set_matrix(m);
                 n.unknown = false;
+                // m_active as the tick left it (EnableMPBombGear, the items' SetActive)
+                let f = n.flags() & !gamez::node::F_ACTIVE;
+                n.set_flags(if *active { f | gamez::node::F_ACTIVE } else { f });
                 *hit += 1;
             }
             None => *miss += 1,
@@ -128,4 +153,135 @@ pub fn apply_tree(node: &mut gamez::node::Node, tree: &[(usize, String, bool, [f
         return Err("no node of the record's tree".into());
     }
     Ok((hit, miss, tree.len() - hit))
+}
+
+/// Who crews each vehicle entry of the mission (`CMission::LoadVehicle`'s
+/// `GetByNameMod(entry->m_character)`): vehicles.rdr's entries by name, their `character` (else
+/// `vehicle`), the `UiVehicles` entries renamed to their custom type (`CreateCustomCharTypes`:
+/// `UiCharType<i+1>`, made here from DEPLOY's loadout over the entry's own type). Each custom type
+/// is made in `cast` with the loadout's weapons (InternalName; the ammunition the weapon's
+/// default, the counts its own -- what the type's weapon list holds for the kit's SetItem).
+pub fn crew(
+    files: &mut gamez::files::Files,
+    db: &str,
+    loadout: &[ui::fe::Loadout],
+    cast: &mut gamez::chars::Cast,
+) -> std::collections::HashMap<Vec<u8>, usize> {
+    use gamez::rdr;
+    let mut out = std::collections::HashMap::new();
+    let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+    let Some(z) = files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)) else {
+        eprintln!("[ms] {db}: no readerm.zar");
+        return out;
+    };
+    let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(rdr::create);
+    let (Some(mission), Some(vehicles)) = (read(b"mission.rdr"), read(b"vehicles.rdr")) else {
+        eprintln!("[ms] {db}: no mission.rdr / vehicles.rdr");
+        return out;
+    };
+    let Some(list) = vehicles.item(0) else { return out };
+    let mut by_entry: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+    for e in list.items() {
+        let Some(name) = rdr::find_string(e, b"name").flatten() else { continue };
+        let ch = rdr::find_string(e, b"character").flatten().or_else(|| rdr::find_string(e, b"vehicle").flatten()).unwrap_or(b"");
+        by_entry.push((name.to_vec(), ch.to_vec()));
+    }
+    if let Some(ui) = rdr::findtag(&mission, b"UiVehicles").and_then(|f| f.value()) {
+        for i in 0..if ui.is_array() { ui.count().min(32) } else { 0 } {
+            let Some(want) = ui.item(i).and_then(|it| rdr::find_string(it, b"Name").flatten()) else { continue };
+            let Some(e) = by_entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(want)) else { continue };
+            let Some(l) = loadout.iter().find(|l| l.index == i) else { continue };
+            let name = format!("UiCharType{}", i + 1).into_bytes();
+            let weapons: Vec<gamez::chars::Weapon> = l.weapons.iter().map(|(_, n)| (n.clone(), None, 0, 0)).collect();
+            if cast.chars.create_custom(&name, &e.1, weapons).is_some() {
+                e.1 = name;
+            } else {
+                eprintln!("[ms] {}: no type {} to copy", String::from_utf8_lossy(&e.0), String::from_utf8_lossy(&e.1));
+            }
+        }
+    }
+    for (n, ch) in by_entry {
+        if let Some(t) = cast.chars.find(&ch) {
+            out.entry(n).or_insert(t);
+        }
+    }
+    out
+}
+
+/// The kit's item models hung where the record's tree has them (the body's first tick's
+/// ChangeToRifleMode / ReParentTo*: the tick's, taken from the record): each item node goes under
+/// the node at its recorded parent's path, at the recorded place among that parent's children,
+/// where the record holds a node of its name with the same children. (hung, not in the record).
+pub fn hang_kit(node: &mut gamez::node::Node, kit: &[Option<gamez::node::Node>], tree: &[(usize, String, bool, [f32; 16])]) -> (usize, usize) {
+    // the record's nodes: (path of names, place among the parent's children, child names)
+    let mut stack: Vec<String> = vec![];
+    let mut places: Vec<usize> = vec![];
+    let mut recs: Vec<(Vec<String>, usize, Vec<String>)> = vec![];
+    for (k, (d, name, _, _)) in tree.iter().enumerate() {
+        stack.truncate(*d);
+        places.truncate(*d + 1);
+        while places.len() < *d + 1 {
+            places.push(0);
+        }
+        let place = places[*d];
+        places[*d] += 1;
+        stack.push(name.clone());
+        let kids: Vec<String> = tree[k + 1..].iter().take_while(|t| t.0 > *d).filter(|t| t.0 == d + 1).map(|t| t.1.clone()).collect();
+        recs.push((stack.clone(), place, kids));
+    }
+    fn at<'a>(n: &'a mut gamez::node::Node, path: &[String]) -> Option<&'a mut gamez::node::Node> {
+        let mut cur = n;
+        for p in path {
+            cur = cur.children.iter_mut().find(|c| c.name == p.as_bytes())?;
+        }
+        Some(cur)
+    }
+    let (mut hung, mut missing) = (0, 0);
+    let mut used = vec![false; recs.len()];
+    for item in kit.iter().flatten() {
+        let name = String::from_utf8_lossy(&item.name).into_owned();
+        let kids: Vec<String> = item.children.iter().map(|c| String::from_utf8_lossy(&c.name).into_owned()).collect();
+        let Some(k) = (0..recs.len()).find(|&k| !used[k] && recs[k].0.len() > 1 && recs[k].0.last() == Some(&name) && recs[k].2 == kids) else {
+            missing += 1;
+            continue;
+        };
+        used[k] = true;
+        let (path, place, _) = &recs[k];
+        // the path below the SEAL's own node (the record's first name is the SEAL's)
+        let Some(parent) = at(node, &path[1..path.len() - 1]) else {
+            missing += 1;
+            continue;
+        };
+        let i = (*place).min(parent.children.len());
+        parent.children.insert(i, item.clone());
+        hung += 1;
+    }
+    (hung, missing)
+}
+
+/// DEPLOY's outcome as the port's run left it (`[fe] D <mission> <n>`, then `[fe] L <i>
+/// item/ammo/count/mags ...` per custom type): the mission and each `UiCharType<i+1>`'s weapons
+/// (their InternalNames from zweapon.rdr's list) -- the front end skipped (`--mission-from`).
+pub fn deploy_from_log(log: &str, weapons: &ui::equip::Weapons) -> Option<(Vec<u8>, Vec<ui::fe::Loadout>)> {
+    let mut mission = None;
+    let mut out = vec![];
+    for l in log.lines() {
+        let mut it = l.split_ascii_whitespace();
+        match (it.next(), it.next()) {
+            (Some("[fe]"), Some("D")) if mission.is_none() => mission = it.next().map(|m| m.as_bytes().to_vec()),
+            (Some("[fe]"), Some("L")) if mission.is_some() => {
+                let Some(index) = it.next().and_then(|s| s.parse().ok()) else { continue };
+                if out.iter().any(|x: &ui::fe::Loadout| x.index == index) {
+                    continue;
+                }
+                let ws = it
+                    .filter_map(|w| w.split('/').next().and_then(|i| i.parse::<u8>().ok()))
+                    .map(|id| (id, weapons.get(id).map_or(vec![], |w| w.name.clone())))
+                    .collect();
+                out.push(ui::fe::Loadout { index, base: vec![], selected: false, weapons: ws });
+            }
+            _ => {}
+        }
+    }
+    mission.map(|m| (m, out))
 }

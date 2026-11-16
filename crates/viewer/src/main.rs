@@ -73,6 +73,8 @@ struct Scene {
     regions: u32,
     /// TexBufParams' boundary as the last map's load left it
     boundary: Option<f32>,
+    /// The next load is the mission's from the front end (DEPLOY): dyntex.rdr not read.
+    from_menus: bool,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
     chars: Option<chars::Chars>,
 }
@@ -119,6 +121,7 @@ impl Scene {
             texmgr,
             regions: u32::MAX,
             boundary: None,
+            from_menus: false,
             chars: None,
         };
         s.hook();
@@ -183,7 +186,14 @@ impl Scene {
         if self.texmgr {
             // dyntex.rdr's boundary, as a mission's load reads it; TexBufParams is a static, so a
             // map without one keeps the last map's
-            self.boundary = gamez::world::dyntex_boundary(&mut self.files, &db).or(self.boundary);
+            //
+            // From DEPLOY (`from_menus`): LoadThreadEntry's doSetupBuffers runs before testLoad
+            // mounts the mission's readers, so its zrdr_read("dyntex.rdr") finds none and the
+            // buffers take TexBufParams as they stand -- the constructor's 0.2 after the front end
+            // (M51: the port's TexShadow:A ends at 0x2FCB, not the map's 0.24's 0x309B)
+            if !self.from_menus {
+                self.boundary = gamez::world::dyntex_boundary(&mut self.files, &db).or(self.boundary);
+            }
             match client::textures::TexMgr::new(&self.engine.assets, self.boundary) {
                 Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
                 Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
@@ -240,11 +250,28 @@ impl Scene {
         self.frame_m(&cam.matrix(), t)
     }
 
+    /// The kit's weapons (zweapon.rdr: CZWeapon::Init's list) and who crews the mission's vehicle
+    /// entries (`mission::crew`: the custom types from DEPLOY's loadout).
+    fn crew(&mut self, db: &str, loadout: &[ui::fe::Loadout]) -> std::collections::HashMap<Vec<u8>, usize> {
+        let Some(ch) = self.chars.as_mut() else { return Default::default() };
+        let w = self
+            .files
+            .disc_file("run/zweapon.zar")
+            .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+            .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+            .map(|r| ui::equip::Weapons::read(&r));
+        match w {
+            Some(w) => ch.cast.weapons = w.list.iter().map(|x| (x.name.clone(), x.id, x.model.clone())).collect(),
+            None => eprintln!("[ms] no zweapon.rdr: the kit's models not made"),
+        }
+        mission::crew(&mut self.files, db, loadout, &mut ch.cast)
+    }
+
     /// The mission's start as CCoreState::Init leaves the renderer (GetLandmarkFarPlane), then
     /// the record's camera (its parameters as the mission's ZAnim left them) and SEALs: each made
     /// as LoadVehicles does (the first the player's: its shadow), posed by the record's nodes.
     /// The camera matrix to draw from.
-    fn mission_start(&mut self, f: &mission::Frame) -> [f32; 16] {
+    fn mission_start(&mut self, f: &mission::Frame, crew: &std::collections::HashMap<Vec<u8>, usize>) -> [f32; 16] {
         let world = self.world.as_mut().unwrap();
         match client::front::landmark_far_plane(world) {
             Ok(v) => self.pipe.landmark_far = Some(v),
@@ -256,7 +283,8 @@ impl Scene {
             return f.matrix;
         };
         for (i, r) in f.seals.iter().enumerate() {
-            let Some(ty) = ch.type_by_model(&r.model) else {
+            // the entry's crew (custom types from DEPLOY's loadout), else the first type of the model
+            let Some(ty) = crew.get(r.name.as_bytes()).copied().or_else(|| ch.type_by_model(&r.model)) else {
                 eprintln!("[ms] {}: no type of model {}", r.name, r.model);
                 continue;
             };
@@ -265,13 +293,22 @@ impl Scene {
             match ch.spawn_at(&mut self.engine.assets, world, &mut self.pipe, ty, &r.name, ctl, &r.matrix) {
                 Ok(child) => {
                     let p = ch.seals.last_mut().unwrap();
+                    let kit = p.0.seal.kit.clone();
+                    let (hung, unhung) = mission::hang_kit(&mut p.0.seal.node, &kit, &r.tree);
                     match mission::apply_tree(&mut p.0.seal.node, &r.tree) {
                         Ok((n, mine_only, rec_only)) => {
                             world.tree.children[child] = p.0.seal.node.clone();
                             for (k, m) in p.0.seal.palette().into_iter().enumerate() {
                                 self.pipe.chars.palettes.insert((child, k as u32), m);
                             }
-                            eprintln!("[ms] {} ({}, {:?}): {n} nodes posed by the record; {mine_only} not in it, {rec_only} of its not made here", r.name, r.model, ctl);
+                            eprintln!(
+                                "[ms] {} ({}, {}, {:?}): kit {} items, {hung} hung where the record has them ({unhung} not); {n} nodes posed by the record; {mine_only} not in it, {rec_only} of its not made here",
+                                r.name,
+                                r.model,
+                                String::from_utf8_lossy(&ch.cast.chars.types[ty].name),
+                                ctl,
+                                kit.iter().flatten().count()
+                            );
                         }
                         Err(e) => eprintln!("[ms] {} ({}): its pose not taken: {e}", r.name, r.model),
                     }
@@ -280,6 +317,149 @@ impl Scene {
             }
         }
         f.matrix
+    }
+
+    /// A recorded mission frame's poses on the SEALs made at the start (by name): each tree
+    /// applied, its world child replaced, the pipeline's palette for it seeded again.
+    fn mission_pose(&mut self, f: &mission::Frame) {
+        let world = self.world.as_mut().unwrap();
+        world.camera = Some(Ok(f.params));
+        let Some(ch) = self.chars.as_mut() else { return };
+        for r in &f.seals {
+            let Some(p) = ch.seals.iter_mut().find(|p| p.0.seal.node.name == r.name.as_bytes()) else { continue };
+            if r.tree.is_empty() {
+                continue;
+            }
+            if let Err(e) = mission::apply_tree(&mut p.0.seal.node, &r.tree) {
+                eprintln!("[ms] frame {}: {}: {e}", f.frame_number, r.name);
+                continue;
+            }
+            let child = p.0.child;
+            world.tree.children[child] = p.0.seal.node.clone();
+            for (k, m) in p.0.seal.palette().into_iter().enumerate() {
+                self.pipe.chars.palettes.insert((child, k as u32), m);
+            }
+        }
+    }
+
+    /// CCoreState::Tick's frame as far as this side draws it: zVid_Swap(true, true), the camera's
+    /// RenderWorld, then (no HUD) `FIFO_Load(TexPhase[0])`.
+    fn mission_frame(&mut self, m: &[f32; 16], see: Option<u32>) -> client::pipeline::FrameStats {
+        self.pipe.swap(true, true);
+        // the camera's m_SeeRegions as the record has it (MSTART_REGIONS overrides; else all)
+        let regions = std::env::var("MSTART_REGIONS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).or(see).unwrap_or(self.regions);
+        let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, -1.0, regions);
+        self.pipe.fifo_load_phase0(&self.engine.assets);
+        st
+    }
+
+    /// The mission's recorded fields (`MSTART_FIELDS`: socom-port's tools/mstart_record.sh's
+    /// directory, whose run.log `rec` is): every record frame from the first drawn here in turn
+    /// (its camera and poses), the GS not rasterising, and at each recorded field (the frame's
+    /// number + `MSTART_SHIFT`) the GS set to the recording's state before it, the field replayed
+    /// on the port's side and this side's frame on the other: GS memory, the displayed frame,
+    /// the streams (`FE_VERBOSE`). PNGs port | rust | diff x4 into `out`.
+    fn mission_fields(&mut self, rec: &[mission::Frame], dir: &std::path::Path, out: &std::path::Path) {
+        use gs::record::{Field, Priv, Recording, State, replay};
+        let shift: i64 = std::env::var("MSTART_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let only: Option<u32> = std::env::var("MSTART_ONLY").ok().and_then(|s| s.parse().ok());
+        let verbose = std::env::var_os("FE_VERBOSE").is_some();
+        let recd = Recording::new(dir.to_str().unwrap_or("."));
+        let fields: std::collections::BTreeSet<u32> = recd.fields().into_iter().collect();
+        let Some(&last) = fields.iter().next_back() else {
+            eprintln!("[ms] no recorded field in {}", dir.display());
+            return;
+        };
+        self.pipe.settle();
+        // this side's texture buffers, as the port's [ms] B lines list its own
+        if std::env::var_os("MSTART_BUFFERS").is_some()
+            && let Some(tm) = self.pipe.textures.texmgr()
+        {
+            for (i, b) in tm.buffers.iter().enumerate() {
+                println!("[ms] B {i} {} {:x} {:x} {:x} {:x}", b.name, b.start, b.next, b.end, b.texs.len());
+            }
+        }
+        let (mut drawn, mut exact) = (0, 0);
+        for (k, f) in rec.iter().enumerate() {
+            // the field the frame went out in (the record's [frame] lines), else its number + shift
+            let at = f.field.map_or((f.frame_number as i64 + shift) as u32, |x| (x as i64 + shift) as u32);
+            if f.field.is_some() && (at > last || only.is_some_and(|o| at > o)) {
+                break;
+            }
+            if k > 0 {
+                self.mission_pose(f);
+                // a frame number the record skips: a frame that swapped without RenderWorld
+                // (zVid.frameNumber counts zVid_Swap's flips: CCoreState::Init's own frame)
+                for _ in rec[k - 1].frame_number + 1..f.frame_number {
+                    self.pipe.gs.rasterize = false;
+                    self.pipe.swap(true, true);
+                }
+            }
+            let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
+            // the state before the field, and the recorded fields between it and this one
+            let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
+            let Some((from, st)) = start else {
+                self.pipe.gs.rasterize = false;
+                self.mission_frame(&f.matrix, f.see_regions);
+                self.pipe.settle();
+                continue;
+            };
+            let mut port = gs::Gs::new();
+            st.apply(&mut port);
+            self.pipe.settle();
+            self.pipe.gs = gs::Gs::new();
+            st.apply(&mut self.pipe.gs);
+            let mut pr = Priv::default();
+            for g in from + 1..at {
+                let Ok(fl) = Field::read(&recd.field_path(g)) else { continue };
+                replay(&mut port, &fl, &mut pr);
+                replay(&mut self.pipe.gs, &fl, &mut pr);
+            }
+            let Ok(field) = Field::read(&recd.field_path(at)) else { continue };
+            port.rasterize = true;
+            self.pipe.gs.rasterize = true;
+            port.feed_log = Some(vec![]);
+            self.pipe.gs.feed_log = Some(vec![]);
+            replay(&mut port, &field, &mut pr);
+            if let Some(fbp) = client::gsdiff::restore_fbp(&field)
+                && self.pipe.zvid.display_buf != fbp
+            {
+                println!("field {at}: parity: this side displays {} before the swap, the port {fbp}", self.pipe.zvid.display_buf);
+                // the double buffer's parity: the load's frames (the menu world's, before the
+                // first mission frame) swap a number of times the record does not hold, so the
+                // first field drawn takes it from its restore; later ones are only checked
+                // (MSTART_PARITY=record: every field's taken)
+                if drawn == 0 || std::env::var("MSTART_PARITY").is_ok_and(|v| v == "record") {
+                    let z = &mut self.pipe.zvid;
+                    std::mem::swap(&mut z.render_buf, &mut z.display_buf);
+                }
+            }
+            let ws = self.mission_frame(&f.matrix, f.see_regions);
+            self.pipe.settle();
+            let (pl, ml) = (port.feed_log.take().unwrap(), self.pipe.gs.feed_log.take().unwrap());
+            for l in client::gsdiff::divergence(&pl, &ml) {
+                println!("    {l}");
+            }
+            if verbose {
+                client::gsdiff::stream_diff(pl, ml);
+            }
+            self.pipe.gs.feed_log = None;
+            let (diff, close, (img, w, h)) = client::gsdiff::compare(&port, &self.pipe.gs, &self.pipe.zvid);
+            drawn += 1;
+            exact += (diff == 0) as usize;
+            let png = out.join(format!("mfield_{at:06}.png"));
+            let rgba: Vec<u8> = img.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+            let _ = save_png(&png, w, h, &rgba);
+            println!(
+                "field {at} (frame {}): GS memory {diff} bytes differ; display {:.3}% within 8; world {} XGKICKs{} -> {}",
+                f.frame_number,
+                100.0 * close,
+                ws.xgkicks,
+                ws.refused.as_ref().map_or(String::new(), |r| format!(" (stopped: {r})")),
+                png.display()
+            );
+        }
+        println!("[ms] fields: {drawn} drawn, {exact} with GS memory equal");
     }
 
     /// One frame from a camera matrix.
@@ -390,16 +570,36 @@ fn main() {
         return;
     }
     let pos = |k: &str| args.iter().position(|a| a == k);
-    if let Some(i) = pos("--fe-script") {
-        let script = args.get(i + 1).expect("--fe-script SCRIPT");
+    if pos("--fe-script").is_some() || pos("--mission-from").is_some() {
         let out = pos("--out")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
-        let outcome = fe::script(&iso_path, script, &out).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
+        // --mission-from RUN_LOG: DEPLOY's outcome out of the port's run (its [fe] D / L lines), the
+        // front end skipped; its [ms] lines the record unless SOCOM_MSTART_REC names another
+        let outcome = if let Some(i) = pos("--mission-from") {
+            let log = args.get(i + 1).expect("--mission-from RUN_LOG");
+            if std::env::var_os("SOCOM_MSTART_REC").is_none() {
+                // SAFETY: set before any thread of this process reads the environment
+                unsafe { std::env::set_var("SOCOM_MSTART_REC", log) };
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(log).expect("the run log")).into_owned();
+            let mut files = gamez::files::Files::new(iso::Iso::open(&iso_path).expect("the disc"));
+            let w = files
+                .disc_file("run/zweapon.zar")
+                .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+                .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+                .map(|r| ui::equip::Weapons::read(&r))
+                .expect("zweapon.rdr");
+            let (mission, loadout) = mission::deploy_from_log(&text, &w).expect("no [fe] D line in the run log");
+            ui::fe::Outcome::Deploy { mission: Some(mission), loadout }
+        } else {
+            let script = args.get(pos("--fe-script").unwrap() + 1).expect("--fe-script SCRIPT");
+            fe::script(&iso_path, script, &out).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            })
+        };
         // DEPLOY: the hand-off to the mission's map (LoadState's world, as the window does), its
         // first frames drawn from the map's default camera -- the mission's own opening camera
         // (its insertion cutscene) is not modelled. Two frames, as `--shot`: the first on the
@@ -409,6 +609,7 @@ fn main() {
             eprintln!("[fe] DEPLOY {map}: {} loadouts; loading the map", loadout.len());
             let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
             let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+            s.from_menus = true;
             let cam = s.load(&map).unwrap_or_else(|e| panic!("{map}: {e}"));
             // SOCOM_MSTART_REC: the port's run.log of the same pad (`[ms]` lines): the mission's
             // camera and SEALs from its first world frames (mission.rs)
@@ -418,10 +619,15 @@ fn main() {
                 .unwrap_or_default();
             let mut m = cam.matrix();
             if let Some(f) = rec.first() {
-                m = s.mission_start(f);
+                let crew = s.crew(&map.to_ascii_lowercase(), &loadout);
+                m = s.mission_start(f, &crew);
                 eprintln!("[ms] the record's first mission frame {} ({} SEALs)", f.frame_number, f.seals.len());
             } else {
                 eprintln!("[ms] no record (SOCOM_MSTART_REC): the map's default camera, no SEAL");
+            }
+            if let Some(d) = std::env::var_os("MSTART_FIELDS") {
+                s.mission_fields(&rec, std::path::Path::new(&d), &out);
+                return;
             }
             let mut t = Times::default();
             let nframes: usize = std::env::var("MSTART_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(2);

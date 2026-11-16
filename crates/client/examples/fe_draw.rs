@@ -13,6 +13,7 @@
 //! Game-derived output: keep OUT_DIR outside every repository (~/.cache/socom-fe/rust).
 use client::front::Front;
 use client::pipeline::Pipeline;
+use client::gsdiff::stream_diff;
 use gs::Gs;
 use gs::record::{Field, Priv, Recording, State, replay};
 
@@ -192,123 +193,6 @@ fn draw_field(
         }
     }
     fe.z.refused.is_none()
-}
-
-/// A path's words as the GS reads them: a line per GIF tag (NLOOP, EOP, PRE/PRIM, FLG, the
-/// registers), per PACKED element the bits its register takes (A+D: the register and its 64 bits;
-/// RGBAQ the four bytes; ST/Q the floats; UV 14 bits each; XYZ2/XYZF2 x, y and z, the ADC bit), an
-/// IMAGE's data as its length and a hash. Words the GS never reads (a tag's REGS past NREG, the
-/// upper bits of a packed element) are not in it.
-fn gif_lines(w: &[u32]) -> Vec<String> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i + 4 <= w.len() {
-        let lo = w[i] as u64 | (w[i + 1] as u64) << 32;
-        let regs = w[i + 2] as u64 | (w[i + 3] as u64) << 32;
-        let nloop = (lo & 0x7FFF) as usize;
-        let eop = lo >> 15 & 1;
-        let pre = lo >> 46 & 1;
-        let prim = lo >> 47 & 0x7FF;
-        let flg = lo >> 58 & 3;
-        let nreg = match (lo >> 60) as usize { 0 => 16, n => n };
-        let regs_s = (0..nreg).map(|k| format!("{:x}", regs >> (4 * k) & 0xF)).collect::<String>();
-        out.push(format!("TAG n{nloop} e{eop} f{flg}{} r{regs_s}", if pre == 1 { format!(" prim {prim:x}") } else { String::new() }));
-        i += 4;
-        match flg {
-            0 => {
-                for _ in 0..nloop {
-                    for k in 0..nreg {
-                        if i + 4 > w.len() {
-                            return out;
-                        }
-                        let q = &w[i..i + 4];
-                        let r = regs >> (4 * k) & 0xF;
-                        out.push(match r {
-                            0xE => format!("  AD {:02x} = {:08x}{:08x}", q[2] & 0xFF, q[1], q[0]),
-                            0x1 => format!("  RGBAQ {:02x}{:02x}{:02x}{:02x}", q[0] & 0xFF, q[1] & 0xFF, q[2] & 0xFF, q[3] & 0xFF),
-                            0x2 => format!("  ST {:08x} {:08x} {:08x}", q[0], q[1], q[2]),
-                            0x3 => format!("  UV {:x} {:x}", q[0] & 0x3FFF, q[1] & 0x3FFF),
-                            0x4 | 0x5 => format!("  XYZ{} {:x} {:x} {:x} adc{}", if r == 4 { "F2" } else { "2" }, q[0] & 0xFFFF, q[1] & 0xFFFF, if r == 4 { q[2] >> 4 & 0xFFFFFF } else { q[2] }, q[3] >> 15 & 1),
-                            0xF => "  NOP".to_string(),
-                            _ => format!("  r{r:x} {:08x?}", q),
-                        });
-                        i += 4;
-                    }
-                }
-            }
-            1 => {
-                let n = (nloop * nreg).div_ceil(2) * 4;
-                out.push(format!("  REGLIST {:08x?}", &w[i..(i + n).min(w.len())]));
-                i += n;
-            }
-            _ => {
-                let n = (nloop * 4).min(w.len() - i);
-                let mut h: u64 = 0xcbf29ce484222325;
-                for &x in &w[i..i + n] {
-                    h = (h ^ x as u64).wrapping_mul(0x100000001b3);
-                }
-                if n <= 4 {
-                    out.push(format!("  IMAGE {n} words {:08x?}", &w[i..i + n]));
-                } else {
-                    out.push(format!("  IMAGE {n} words #{h:016x}"));
-                }
-                i += n;
-            }
-        }
-    }
-    out
-}
-
-/// Each path's stream as the GS reads it ([`gif_lines`]), the two sides compared line by line
-/// (a longest common subsequence over a window: lines only one side has are listed).
-fn stream_diff(port: Vec<(u8, Vec<u32>)>, mine: Vec<(u8, Vec<u32>)>) {
-    let max: usize = std::env::var("FE_DIFF_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
-    for p in 1..4u8 {
-        let a: Vec<u32> = port.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
-        let b: Vec<u32> = mine.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
-        let (la, lb) = (gif_lines(&a), gif_lines(&b));
-        if let Ok(d) = std::env::var("FE_DUMP") {
-            std::fs::write(format!("{d}/port_p{p}.txt"), la.join("\n")).unwrap();
-            std::fs::write(format!("{d}/rust_p{p}.txt"), lb.join("\n")).unwrap();
-        }
-        let d = diff(&la, &lb);
-        let n = d.iter().filter(|x| x.0 != ' ').count();
-        for (k, (c, l)) in d.iter().enumerate().filter(|x| x.1.0 != ' ').take(max) {
-            println!("    P{p} {k} {c} {l}");
-        }
-        println!("    P{p}: port {} lines, rust {}, {n} on one side only", la.len(), lb.len());
-    }
-}
-
-/// A line diff (dynamic programming over the two lists; they are a few thousand lines).
-fn diff(a: &[String], b: &[String]) -> Vec<(char, String)> {
-    let (n, m) = (a.len(), b.len());
-    if n * m > 60_000_000 {
-        return vec![('!', format!("too long to diff: {n} x {m}"))];
-    }
-    let mut t = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            t[i * (m + 1) + j] = if a[i] == b[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
-        }
-    }
-    let (mut i, mut j, mut out) = (0, 0, vec![]);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            out.push((' ', a[i].clone()));
-            i += 1;
-            j += 1;
-        } else if t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1] {
-            out.push(('-', a[i].clone()));
-            i += 1;
-        } else {
-            out.push(('+', b[j].clone()));
-            j += 1;
-        }
-    }
-    out.extend(a[i..].iter().map(|l| ('-', l.clone())));
-    out.extend(b[j..].iter().map(|l| ('+', l.clone())));
-    out
 }
 
 /// The front end run on the record's frames from a screen's load (`None`: the run's first screen,

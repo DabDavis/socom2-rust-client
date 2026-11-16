@@ -161,6 +161,20 @@ impl Characters {
         self.types.iter().position(|t| t.name == name)
     }
 
+    /// `CreateCustomCharTypes`' `CCharacterType::Create(name, GetByNameMod(base), false)`, the copy
+    /// then given `weapons` (the equipment screen's choices, `m_weapons` as DEPLOY leaves it): the
+    /// new type's index, or the one of that name already made (Create answers none for it).
+    pub fn create_custom(&mut self, name: &[u8], base: &[u8], weapons: Vec<Weapon>) -> Option<usize> {
+        if let Some(i) = self.find(name) {
+            return Some(i);
+        }
+        let b = self.find(base)?;
+        let mut t = CharType::new(name, Some((b, &self.types[b])));
+        t.weapons = weapons;
+        self.types.push(t);
+        Some(self.types.len() - 1)
+    }
+
     /// `CCharacterType::Open` over the file's tree, the ids asked for in its order.
     pub fn open(rdr: &Value, ids: &mut BodyIds) -> Characters {
         let mut c = Characters::default();
@@ -407,6 +421,11 @@ pub struct Seal {
     /// The creation pose's script (archive 0 the common, 1 the map's; the common), or why it is
     /// not known; `None` without the anim sets.
     pub bind: Option<Result<(usize, usize), String>>,
+    /// The kit's item models (`CZKit::m_itemptr`): the "null" model's first, then each weapon's
+    /// that `SetItem` took -- an instance named by its fire class ("rifle", "pistol", "launcher"),
+    /// `None` for no model or a grenade's. Made, not hung: the body's parts take them on its
+    /// first tick (ChangeToRifleMode / ReParentTo*). Empty when [`Cast::weapons`] is.
+    pub kit: Vec<Option<Node>>,
 }
 
 /// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
@@ -422,6 +441,9 @@ pub struct Cast {
     /// animset.rdr's sets (the creation pose's), when loaded: without them a made SEAL's parts
     /// are not known ([`Part::known`]).
     pub animsets: Option<crate::animset::AnimSets>,
+    /// zweapon.rdr's weapons as the kit reads them: (InternalName, ID, ModelName). Empty: the
+    /// kit's item models are not made.
+    pub weapons: Vec<(Vec<u8>, u8, Vec<u8>)>,
 }
 
 // the quaternion helpers as zmath_main.cpp and the port's vu0.c compute them
@@ -479,6 +501,61 @@ pub fn quat_to_matrix(q: &[f32; 4], m: &mut [f32; 16]) {
 fn set_bbox(n: &mut Node, b: [f32; 6]) {
     for (i, x) in b.iter().enumerate() {
         n.params[0x40 + 4 * i..0x44 + 4 * i].copy_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// `CZWeapon::GetIDType(id)` (OVL1 0x3D1A60): an item's class, the first id of its range.
+pub fn id_type(id: u8) -> u8 {
+    const STARTS: [u8; 16] = [4, 31, 51, 81, 91, 101, 121, 141, 145, 151, 171, 185, 190, 201, 205, 230];
+    let mut t = 254;
+    for (k, &s) in STARTS.iter().enumerate() {
+        let end = STARTS.get(k + 1).copied().unwrap_or(254);
+        if id >= s && id < end {
+            t = s;
+        }
+    }
+    t
+}
+
+/// `CZKit::FireClassOfId` (kit.h): 1 a primary class (`IsPrimaryType`: 31, 51, 81, 91, 101, 141),
+/// 2 the pistols' (4), 4 the launchers' (145), 3 a grenade's or an explosive's, else 0.
+pub fn fire_class(id: u8) -> u8 {
+    match id_type(id) {
+        31 | 51 | 81 | 91 | 141 | 101 => 1,
+        4 => 2,
+        145 => 4,
+        // IDTYPE_GRENADE, IDTYPE_EXPLOSIVE
+        121 | 151 => 3,
+        _ => 0,
+    }
+}
+
+/// The node name PostCreateSeal gives an item's model by its fire class ("grenade": no node).
+pub fn item_node_name(class: u8) -> &'static [u8] {
+    match class {
+        1 => b"rifle",
+        2 => b"pistol",
+        4 => b"launcher",
+        _ => b"grenade",
+    }
+}
+
+impl Cast {
+    /// `CZKit::InitItemModel(model, name)` (OVL2 0x5C72C0): the world's model of that name, its
+    /// tree mode 2 (as the character model cache acquires it), lit dynamically through its tree
+    /// (`SetDynamicLight(true, true)`), and -- unless `name` is "grenade" -- an instance of it at
+    /// the origin, named. `None` for no node (no model, or the grenade's).
+    pub fn item_model(&mut self, assets: &mut Assets, model: &[u8], name: &[u8]) -> Option<Node> {
+        let at = assets.find_model(model)?;
+        let m = &mut assets.libs[at.0].models[at.1].node;
+        set_mode_tree(m, 2);
+        or_flags_tree(m, F_DYNAMIC_LIGHT);
+        if name == b"grenade" {
+            return None;
+        }
+        let mut n = assets.instance_of(at)?;
+        n.name = name.to_vec();
+        Some(n)
     }
 }
 
@@ -547,6 +624,7 @@ impl Cast {
             gear_models: HashMap::new(),
             motion: None,
             animsets: None,
+            weapons: vec![],
         }
     }
 
@@ -717,6 +795,21 @@ impl Cast {
                 self.ids.name(e);
             }
         }
+        // the kit (PostCreateSeal): InitItemModel("null", "null"), then each of the type's weapons
+        // SetItem takes (an id the list holds; the padding EQUIP_END and EQUIP_NONE take none),
+        // its model named by its fire class
+        let mut kit = vec![];
+        if !self.weapons.is_empty() {
+            kit.push(self.item_model(assets, b"null", b"null"));
+            for w in &t.weapons {
+                let Some((_, id, model)) = self.weapons.iter().find(|x| x.0 == w.0).cloned() else { continue };
+                if id == 254 || id == 255 {
+                    continue;
+                }
+                let name = item_node_name(fire_class(id));
+                kit.push(self.item_model(assets, &model, name));
+            }
+        }
         // Create: a player's camera-effects node
         if control == Control::Player {
             let mut fx = Node::new(nd::Kind::Node, b"camera_effects".to_vec(), nd::default_params());
@@ -734,6 +827,7 @@ impl Cast {
             parts,
             aux,
             bind: None,
+            kit,
         };
         // func_0058C600's bind: the type's first anim set standing, the top blend's first anim
         // posing the parts at frame 0 (the nodes keep theirs until a tick's OrientParts)
