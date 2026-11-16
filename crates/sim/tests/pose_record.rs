@@ -5,6 +5,7 @@
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
 //! (`b` from `r`), PrePostTick's save and orient (`d` from `b`).
+mod common;
 use sim::pose::{self, Blender, Parts};
 use sim::record;
 
@@ -55,6 +56,7 @@ fn pose_records() {
         .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
+    common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -240,6 +242,7 @@ fn pose_free() {
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
     let mut all_ok = true;
+    common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");

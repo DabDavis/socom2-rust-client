@@ -4,6 +4,7 @@
 //! probe sets keep their hits). A hit on a node this world does not hold (a SEAL's) is counted apart.
 //! Negative control: the camera's flag ignored -- its rays through volumetric and camera-passable
 //! polygons then differ.
+mod common;
 use sim::{body, collide};
 
 struct Q {
@@ -95,6 +96,7 @@ fn collision_records() {
         s
     };
     let max: usize = std::env::var("DI_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    common::require_records("collide_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");

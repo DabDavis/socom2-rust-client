@@ -1,6 +1,7 @@
 //! The AI SEALs' controller (lane S5, `sim::ai`) held to the port's `[ai]` records:
 //! socom-port `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 SIM=2 tools/sim_record.sh`. SOCOM_AI_RECS: records
 //! (colon-separated), default ~/.cache/socom-ai/walkc{1,2}.
+mod common;
 use sim::ai;
 
 #[test]
@@ -14,6 +15,7 @@ fn ai_records() {
     };
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
+    common::require_records("ai_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
@@ -49,6 +51,7 @@ fn ai_drive() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
+    common::require_records("ai_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");

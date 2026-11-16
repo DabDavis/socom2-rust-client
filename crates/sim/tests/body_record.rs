@@ -1,6 +1,7 @@
 //! The body past the controller (lane S2, `sim::mreplay`) held to the port's mission records:
 //! PreTick's throttle cuts, Tick's turn cut, velR and the quaternion run free. SOCOM_SIM_RECS as
 //! sim_record.rs, default ~/.cache/socom-sim/{walk,turn,move,stance}{1,2}.
+mod common;
 use sim::{body, mreplay, record};
 
 #[test]
@@ -22,6 +23,7 @@ fn body_records() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let mut vu0 = body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     println!("turn_maxrate {rate}");
+    common::require_records("body_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");

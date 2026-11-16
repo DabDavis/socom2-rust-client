@@ -1,6 +1,7 @@
 //! The step after the move (lane S3, `sim::step`: func_005483D0) held to the port's records made with
 //! PLAT_DI_TRACE=1 (socom-port `tools/sim_record.sh`). SOCOM_STEP_RECS, default
 //! ~/.cache/socom-sim/s8-{walk,turn,move,stance,slope,wall2}-1 (lane S8, the newlib rand; earlier fix-*).
+mod common;
 use sim::{body, collide, material, record, step};
 
 #[test]
@@ -29,6 +30,7 @@ fn step_records() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let mut vu0 = body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     println!("dynamics {dy:?}");
+    common::require_records("step_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");

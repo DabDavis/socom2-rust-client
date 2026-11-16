@@ -3,6 +3,7 @@
 //! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s8-{walk,turn,move,stance,slope,wall2}-1
 //! (lane S8: re-recorded on the port's newlib rand with PickVariant bracketed -- its weighted picks
 //! made here from the record's draws).
+mod common;
 use sim::{machine, mrun, record};
 
 #[test]
@@ -38,6 +39,7 @@ fn machine_records() {
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
     println!("ease {ease:?} water {water:?} slack {slack} {slack_t}");
+    common::require_records("machine_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
