@@ -14,11 +14,15 @@
 //! | [`vis`] | `znode/vis_load.cpp` hookupVisuals, hookupMesh; `vis_main.cpp` CVisual::SetBuffer | 13 |
 //! | [`world`] | `Apps/FTS/database.cpp` LoadWorld; `znode/node_saveload.cpp` CSaveLoad::Load and the library loaders; `node_assetlib.cpp`; `node_world.cpp`; the copies of `node_main.cpp` / `node_model.cpp` | 14 |
 //! | [`grid`] | `znode/grid_main.cpp` gridAddNodeToGrids, ReadClutter, AddClutter; `grid_cell.cpp`; `grid_clutter.cpp` CClutterList::Add | 18 |
+//! | [`chars`] | `zchar/char_type.cpp` CCharacterType::Open / Parse; `zseal/seal_cfg.cpp`'s body-part ids | 25 |
+//! | [`motion`] | `zbody/bone_init.cpp`, `bone_archive.cpp`, `si_script.cpp`, `si_object.cpp`, `body.cpp`'s BodyAddAnim; `zseal/seal_anim.cpp`'s AnimPush/AnimPop | 26 |
 //! | [`files`] | CFileIO::Open's lookup: the mounted package's files, or the disc's | (8) |
 
+pub mod chars;
 pub mod crc;
 pub mod files;
 pub mod grid;
+pub mod motion;
 pub mod node;
 pub mod package;
 pub mod rdr;

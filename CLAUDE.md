@@ -172,6 +172,33 @@ that cannot fail will lie).
   - A top-level TEXT object's string is drawn at its design XPOS/YPOS (the probe finds the packets
     verbatim); a child's place is its parent node's, and a script can replace a caption
     (`DescriptionText`): neither is modelled yet.
+- `chars` / `motion` (ops 25, 26: characters). Their traps:
+  - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
+    CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance
+    list holding a freed node); the rest of Close is not run and which part matters is not known.
+  - Body-part ids are handed out in the game's order for the whole run (`BodyIds`: skel_root 0,
+    rifle/pistol/grenade/weapon the top four of 32 slots, rifle_out 32; `func_0058CB30` below 28,
+    then -1, which ends BodySetup's branch; `func_0058CA60` unbounded): character.rdr's body items,
+    gear nodes and gears, then each SEAL's BodySetup, its scripts' extra objects (BodyAddAnim), its
+    gear and eyes. A test must make the SEALs in the oracle's order.
+  - `Acquire` sets mode 2 (bits 16-17 of word 0x58) on the type's and each gear's LIBRARY model:
+    InitNodeParams copies those bits into every later instance.
+  - A cloned mesh's levels carry host pointers (SetMeshBuffer: the buffer, each palette matrix,
+    each data select's address): op 25 sends them made symbolic again, which is exactly the source
+    model's head as hookupMesh left it; a resolved texture select (5) is compared by kind.
+  - RenderMesh and BuildMatrixPalette write the palette through the uncached mirror (`| 0x20000000`):
+    the port's heap has none (decomp `Z_UNCACHED`). The palette is `sceVu0MulMatrix(top, parent,
+    child)` down from the mesh's node, the unit matrix pushed there.
+  - The pose reads the RAW tracks (CEntity's constructor sets `m_interpolate_animations`): lerped
+    8.8 positions, slerped 1.15 quaternions (`CQuat::Slerp`: acosf/sinf, the host's libm, agreed),
+    the nearer frame within 0.01 of either. AnimPush takes a position from the script only for the
+    "kept" slots -- skel_root, hips, both biceps, both shoulder weights -- and those past the
+    script's `m_nBodyObjects`; every other part keeps its node's translation.
+  - A made SEAL's parts already hold the anim set's bind pose (`func_0058C600`: BindAnimSet, the top
+    blend's first anim -- animset.rdr, not written): a part no script has moved is not known here
+    (`Part::known`, `Node::unknown`), and its node after OrientParts is not compared.
+  - The port draws characters (`client --example charpic`: ops 25, 26, 19 into
+    `~/.cache/socom-chars/`); the Rust frame does not yet (`pkt` refuses RenderMesh).
 - **Speed** (the viewer's frame; README's table). Its traps:
   - `perf` is not allowed here (perf_event_paranoid 3) and the box is shared: wall-clock numbers
     swing 2x with the other lanes' load. Compare builds interleaved (`crates/viewer/tools/
