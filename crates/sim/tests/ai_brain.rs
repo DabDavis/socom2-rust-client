@@ -56,9 +56,10 @@ fn ai_brain_drive() {
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
-                "{dir} seal {id}: frames {} thr {} quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} teleport {}/{} | collide {}/{} (in {}, cut {}, refused {}) first {:?} | first thr {:?} pos {:?} leg {:?}",
+                "{dir} seal {id}: frames {} thr {} (stops taken {}) quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} teleport {}/{} | collide {}/{} (in {}, cut {}, refused {}) first {:?} | first thr {:?} pos {:?} leg {:?}",
                 d.frames,
                 d.thr_same,
+                d.thr_stop_taken,
                 d.quat_same,
                 d.pos_same,
                 d.goals_ours,

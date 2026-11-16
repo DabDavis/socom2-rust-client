@@ -20,6 +20,7 @@
 
 pub mod ai;
 pub mod aimap;
+pub mod alert;
 pub mod blend;
 pub mod body;
 pub mod collide;
@@ -34,5 +35,6 @@ pub mod pose;
 pub mod ppt;
 pub mod record;
 pub mod replay;
+pub mod sense;
 pub mod stance;
 pub mod step;

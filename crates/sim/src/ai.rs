@@ -1441,6 +1441,9 @@ pub struct DriveReport {
     /// creep -- else the record's `thg`, each frame's ramp from this side's last) against the `a` line's
     pub thr_same: usize,
     pub thr_first_diff: Option<(usize, String)>,
+    /// lane S9: frames whose throttles were stopped outright under the record's goals (StopThrottles
+    /// from a brain not written for the frame): the record's zeros taken (counted in `thr_same`)
+    pub thr_stop_taken: usize,
     /// goals this side made, and those taken from the record (the brain not written for that frame)
     pub goals_ours: usize,
     pub goals_record: usize,
@@ -1744,6 +1747,14 @@ pub fn drive_with(
                 },
                 f.dt,
             )
+        };
+        // the record's goals with the throttles stopped outright (StopThrottles, in a brain not written
+        // for the frame: CAiSFollow::Tick, the AI states): the record's zeros taken, counted
+        let t = if !ours && goal == [0.0; 3] && rthr == [0.0; 4] && bits4(&t) != bits4(&rthr) {
+            r.thr_stop_taken += 1;
+            rthr
+        } else {
+            t
         };
         thr = Some(t);
         if bits4(&t) == bits4(&rthr) {
