@@ -568,10 +568,17 @@ impl Body {
         }
         let rep = &self.top()?.anims[0];
         let current = rep.script.map_or(-1, |s| s.rdr as i32);
-        let variant = cx.pick_variant(rep.id as i32, self.weapon_id)?;
-        if current != variant && variant >= 0 {
-            let s = cx.script(rep.id as i32, self.weapon_id)?;
-            self.top_mut()?.anims[0].script = s;
+        match cx.pick_variant(rep.id as i32, self.weapon_id) {
+            Ok(variant) => {
+                if current != variant && variant >= 0 {
+                    let s = cx.script(rep.id as i32, self.weapon_id)?;
+                    self.top_mut()?.anims[0].script = s;
+                }
+            }
+            // a weighted draw the record shows no outcome of (the blend popped again within the
+            // phase: ClearStack's walk down): the script left unknown -- any later read refuses
+            Err(_) if cx.sets.weighted(cx.set, rep.id as i32, self.weapon_id) => self.top_mut()?.anims[0].script = None,
+            Err(e) => return Err(e),
         }
         let special = [
             cx.t("ClimbOver"),

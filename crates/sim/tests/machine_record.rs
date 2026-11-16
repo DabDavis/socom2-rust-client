@@ -102,7 +102,9 @@ fn machine_records() {
         // the record's first frame -- take the record's velM)
         let first = free.stretches.first().map_or(usize::MAX, |s| s.0);
         let mut vel = free.vel.clone();
-        for f in rec.frames.iter().filter(|f| f.n < first) {
+        let last = free.stretches.last().map_or(0, |s| s.0 + s.1);
+        // (and the record's last frame, cut off by the run's end: no pad line, the machine stops)
+        for f in rec.frames.iter().filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty())) {
             if let Some(b) = &f.phases[1] {
                 vel.insert(f.n, b.vel_m);
             }
