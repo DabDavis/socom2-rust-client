@@ -1722,6 +1722,8 @@ dependencies = [
  "gamez",
  "iso",
  "oracle",
+ "overlay",
+ "vu",
 ]
 
 [[package]]
