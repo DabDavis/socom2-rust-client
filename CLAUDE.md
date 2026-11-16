@@ -186,6 +186,27 @@ that cannot fail will lie).
     set, so the UI command is 0x101 (0x102 the app's), not core 0x3B; core ids from 0x3B are other
     systems' (0x3D, which names the scripts' valves -- MenuButtonChanged -- unread). A condition's UI command sits inside its IF's EXPRESSION, and a
     parsed UI command's verb index names nothing (the trace prints `?`).
+- **The executor** (`ui::exec`, `ui::fe`; README's rows). Its traps:
+  - **The port's dT is wall-clock** (hw.c's T0 counts host time; ~0.1 s a frame with VU1 on), so the
+    replay takes each frame's dT and pad from the record (`[fe] F`), never a nominal 1/60. CGameMenu
+    clamps the scheduler's dT to 0.05; `m_900` (SuspendMenuInput) counts the raw one.
+  - Commands write their own records (a WAIT's count, a UI command's type cached at +0xA, a from-to's
+    velocity): run them on the anim's sequence bytes, pc an offset into them. An IF's EXPRESSION is
+    inside the IF's record (`CmdNext(8)`), its operands ticked through CmdTick (the trace lists them).
+  - `zanim_cmd_nodetest` is MODE at 4, NODE at 6 (OBJECT_ACTIVE_STATE, NODE_ACTIVE): read the other
+    way the trace still agrees and the main menu draws LoadGameBack.
+  - A 2D command whose node is missing falls to RunUICommand with no name: type 232, which reads
+    UICommandTable[232] past the table's 208 and finds no record: done (the port's `?(NA) -> done`).
+  - The port's films end at once (sceMpegIsEnd 1): a film background is RUNNING after LoadFromDesign
+    and TickMPEG fires ONMPEGEND the next frame, every frame when it loops. The real console differs.
+  - IMAGEs (CPlainBmp's constructor) and CRenderableString's kin (TELETYPE, ...) take no input: the
+    focus a screen opens on is its first BUTTON, whose ONACTIVATE runs (C2DButton::SetActive).
+  - The fade waits on the fader's `GetTrans() == 128`, which C2DVisual::Render sets from the node's
+    opacity during the frame's UI walk: `Frontend::render` after every tick, as CMenuState::Tick.
+  - `mc_changed_slot` is what MemCard::HasChanged leaves in a slot it does not write (141, 37616 on
+    the port's run: its stack): copied from the record, not compared.
+  - The menu stack is LIFO (`m_top`): a frame's ActivateButton/EnableButton/DisableButton run in
+    reverse order of their pushes; SWITCHMENU (2) returns from the tick at once.
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance
