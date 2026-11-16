@@ -1,0 +1,14 @@
+[package]
+name = "sim"
+description = "The mission's simulation (the decomp's per-frame tick after DEPLOY), held to the port's [sim] record: the player SEAL's pad, controller and throttles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gamez.workspace = true
+iso.workspace = true
+
+[dev-dependencies]
+oracle.workspace = true

@@ -1,0 +1,280 @@
+//! The port's per-frame record of the mission's tick (socom-port `modules/port_trace_sim.cpp`,
+//! `PLAT_SIM_TRACE=1`, `tools/sim_record.sh`): one [`Frame`] per `CCoreState::Tick`. Every float is
+//! printed `%a` (exact). The lines, in a frame's order:
+//!
+//! ```text
+//! [sim] K <hex>                      (first frame only: the controller layout's bytes 0xc-0x1f)
+//! [sim] P <stick> <CStickType's fields>   (first frame only: the sticks as the front end left them)
+//! [sim] F <frame> <field> <dT> <frameNumber> m <m_18> <m_fc>
+//! [sim] a|b|c|d|e pos .. velW .. velM .. quat .. st .. top .. thr .. sthr .. aim .. alt .. gate ..
+//! [sim] N <count> <id>:<type>:<index> ...      (the entity list, when it changes)
+//! [sim] H <frame> <hash> <entities>
+//! [sim] I <pad> <lx> <ly> <rx> <ry> raw <b0> <b1> <b2> <b3>   (the pad as this frame read it)
+//! ```
+//!
+//! The phase lines are the player SEAL after each of its entity ticks: a PreTick (the controller's
+//! PreTick inside it), b Tick, c PostPreTick, d PrePostTick, e PostTick.
+
+/// A C `%a` float ("0x1.d5322ap+9", "-0x0p+0"), exact.
+pub fn hexf(s: &str) -> Option<f32> {
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let s = s.strip_prefix("0x")?;
+    let (mant, exp) = s.split_once('p')?;
+    let exp: i32 = exp.parse().ok()?;
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut m: u64 = u64::from_str_radix(int, 16).ok()?;
+    for c in frac.chars() {
+        m = m * 16 + c.to_digit(16)? as u64;
+    }
+    let v = m as f64 * 2f64.powi(exp - 4 * frac.len() as i32);
+    let v = v as f32;
+    Some(if neg { -v } else { v })
+}
+
+/// The pad as a frame's `CInput::Tick` read it (`CPad`): each button's KEY_STATE, the sticks as the
+/// game reads them (`m_220`: left x, y, right x, y) and their raw bytes (`m_lastStickRaw`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PadRead {
+    pub state: Vec<u8>,
+    pub sticks: [f32; 4],
+    pub raw: [u8; 4],
+}
+
+/// What ThrottlesPreTick and TickAimPitch read besides the pad (the controller's menu state and
+/// input switch, the body's `m_eb8`, the kit's zoom, binoculars and scope, the body's `m_zoomval`,
+/// the look's latch `data_0066B3D8`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gate {
+    pub menustate: i32,
+    pub input_enabled: bool,
+    pub eb8: bool,
+    pub zoom: f32,
+    pub binocs: bool,
+    pub scope: bool,
+    pub zoomval: f32,
+    pub look_latch: i32,
+}
+
+/// The top blend (`CZBodyAnimBlend`): its anim type, state, fraction, flags and the stack's size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Top {
+    pub anim_type: i32,
+    pub state: i32,
+    pub tfrac: f32,
+    pub flags: u32,
+    pub blends: i32,
+}
+
+/// The player SEAL after one of its entity ticks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Phase {
+    pub pos: [f32; 3],
+    pub vel_w: [f32; 3],
+    pub vel_m: [f32; 3],
+    pub quat: [f32; 4],
+    /// `CBody::m_state` (SEAL_STATE: 0 stand, 1 crouch, 2 prone, ...).
+    pub st: i32,
+    pub top: Option<Top>,
+    /// The controller's `m_throttle[0..4]` (fwd, side, turn, pitch step).
+    pub thr: Option<[f32; 4]>,
+    /// The body's throttles after PreTick's cuts (`m_23c` turn, `m_240` fwd, `m_244` side).
+    pub sthr: [f32; 3],
+    /// The controller's aim pitch and yaw and `m_138` (the pitch stick's reading).
+    pub aim: Option<[f32; 3]>,
+    pub alt_pos: [f32; 3],
+    pub alt_poly: bool,
+    pub alt_norm: [f32; 3],
+    pub gate: Option<Gate>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub n: usize,
+    pub field: u32,
+    pub dt: f32,
+    pub frame_number: u32,
+    pub m18: i32,
+    pub mfc: i32,
+    /// a b c d e
+    pub phases: [Option<Phase>; 5],
+    pub hash: Option<(u32, usize)>,
+    pub pad: Option<PadRead>,
+}
+
+/// The record: the controller layout's bytes (`K`) and the frames.
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub layout: Option<Vec<u8>>,
+    /// The sticks' types the front end left (`P` lines), left then right.
+    pub stick_types: [Option<crate::pad::StickType>; 2],
+    pub frames: Vec<Frame>,
+}
+
+fn f3(t: &[&str]) -> Option<[f32; 3]> {
+    Some([hexf(t.first()?)?, hexf(t.get(1)?)?, hexf(t.get(2)?)?])
+}
+
+fn phase(t: &[&str]) -> Option<Phase> {
+    let at = |k: &str| t.iter().position(|x| *x == k).map(|i| &t[i + 1..]);
+    let pos = f3(at("pos")?)?;
+    let vel_w = f3(at("velW")?)?;
+    let vel_m = f3(at("velM")?)?;
+    let q = at("quat")?;
+    let quat = [hexf(q[0])?, hexf(q[1])?, hexf(q[2])?, hexf(q[3])?];
+    let st = at("st")?.first()?.parse().ok()?;
+    let tp = at("top")?;
+    let top = if tp[0] == "-" {
+        None
+    } else {
+        Some(Top {
+            anim_type: tp[0].parse().ok()?,
+            state: tp[1].parse().ok()?,
+            tfrac: hexf(tp[2])?,
+            flags: u32::from_str_radix(tp[3], 16).ok()?,
+            blends: tp[4].parse().ok()?,
+        })
+    };
+    let th = at("thr")?;
+    let thr = if th[0] == "-" {
+        None
+    } else {
+        Some([hexf(th[0])?, hexf(th[1])?, hexf(th[2])?, hexf(th[3])?])
+    };
+    let sthr = f3(at("sthr")?)?;
+    let a = at("aim")?;
+    let aim = if a[0] == "-" { None } else { f3(a) };
+    let al = at("alt")?;
+    let alt_pos = f3(al)?;
+    let alt_poly = al.get(3)? == &"1";
+    let alt_norm = f3(&al[4..])?;
+    let gate = match at("gate") {
+        Some(g) if g.first() != Some(&"-") && g.len() >= 8 => Some(Gate {
+            menustate: g[0].parse().ok()?,
+            input_enabled: g[1] == "1",
+            eb8: g[2] == "1",
+            zoom: hexf(g[3])?,
+            binocs: g[4] == "1",
+            scope: g[5] == "1",
+            zoomval: hexf(g[6])?,
+            look_latch: g[7].parse().ok()?,
+        }),
+        _ => None,
+    };
+    Some(Phase {
+        pos,
+        vel_w,
+        vel_m,
+        quat,
+        st,
+        top,
+        thr,
+        sthr,
+        aim,
+        alt_pos,
+        alt_poly,
+        alt_norm,
+        gate,
+    })
+}
+
+/// The `[sim]` lines of a run.log, frame by frame (lines before the first `F` other than `K` are
+/// ignored; a frame cut short by the run's end is kept as far as it got).
+pub fn parse(log: &str) -> Record {
+    let mut r = Record::default();
+    for line in log.lines() {
+        let Some(rest) = line.strip_prefix("[sim] ") else { continue };
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        let Some((&kind, t)) = t.split_first() else { continue };
+        match kind {
+            "K" => {
+                let h = t.first().copied().unwrap_or("");
+                r.layout = (0..h.len() / 2)
+                    .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
+                    .collect();
+            }
+            "P" => {
+                let g = |i: usize| t.get(i).copied().unwrap_or("");
+                let b = |i: usize| g(i) == "1";
+                let st = (|| {
+                    Some(crate::pad::StickType {
+                        min_stick_velocity: hexf(g(1))?,
+                        absolute_dead_zone: hexf(g(2))?,
+                        velocity_dead_zone: hexf(g(3))?,
+                        value_for_constant: hexf(g(4))?,
+                        value_for_n: hexf(g(5))?,
+                        velocity_separate: b(6),
+                        min_zero_velocity_time: hexf(g(8))?,
+                        normalize: b(9),
+                        dilate: b(10),
+                        slew_on: b(11),
+                        slew_k: hexf(g(12))?,
+                        curve: [b(13), b(14)],
+                    })
+                })();
+                if let (Ok(i @ 0..=1), Some(st)) = (g(0).parse::<usize>(), st) {
+                    r.stick_types[i] = Some(st);
+                }
+            }
+            "F" => {
+                let mut f = Frame::default();
+                f.n = t.first().and_then(|x| x.parse().ok()).unwrap_or(r.frames.len());
+                f.field = t.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+                f.dt = t.get(2).and_then(|x| hexf(x)).unwrap_or(f32::NAN);
+                f.frame_number = t.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                if t.get(4) == Some(&"m") {
+                    f.m18 = t.get(5).and_then(|x| x.parse().ok()).unwrap_or(-1);
+                    f.mfc = t.get(6).and_then(|x| x.parse().ok()).unwrap_or(-1);
+                }
+                r.frames.push(f);
+            }
+            "a" | "b" | "c" | "d" | "e" => {
+                let i = (kind.as_bytes()[0] - b'a') as usize;
+                if let Some(f) = r.frames.last_mut() {
+                    f.phases[i] = phase(t);
+                }
+            }
+            "H" => {
+                if let Some(f) = r.frames.last_mut() {
+                    let h = t.get(1).and_then(|x| u32::from_str_radix(x, 16).ok());
+                    let n = t.get(2).and_then(|x| x.parse().ok());
+                    f.hash = h.zip(n);
+                }
+            }
+            "I" => {
+                if let Some(f) = r.frames.last_mut() {
+                    let state = t
+                        .first()
+                        .map(|s| s.bytes().map(|c| (c as char).to_digit(16).unwrap_or(0) as u8).collect());
+                    let sticks = (|| Some([hexf(t.get(1)?)?, hexf(t.get(2)?)?, hexf(t.get(3)?)?, hexf(t.get(4)?)?]))();
+                    let raw = (|| {
+                        let i = t.iter().position(|x| *x == "raw")?;
+                        let b = |k: usize| t.get(i + 1 + k)?.parse::<u8>().ok();
+                        Some([b(0)?, b(1)?, b(2)?, b(3)?])
+                    })();
+                    if let (Some(state), Some(sticks), Some(raw)) = (state, sticks, raw) {
+                        f.pad = Some(PadRead { state, sticks, raw });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_floats() {
+        assert_eq!(hexf("0x0p+0"), Some(0.0));
+        assert_eq!(hexf("-0x0p+0").map(|v| v.to_bits()), Some(0x8000_0000));
+        assert_eq!(hexf("0x1p+0"), Some(1.0));
+        assert_eq!(hexf("0x1.111112p-6"), Some(f32::from_bits(0x3c88_8889)));
+        assert_eq!(hexf("-0x1.241e7ap+7"), Some(-146.05952));
+    }
+}
