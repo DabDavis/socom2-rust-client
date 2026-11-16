@@ -201,6 +201,9 @@ pub struct FrameStats {
     pub refused: Option<String>,
     /// VU1 errors (the launch's packets up to it dropped).
     pub vu_errors: u32,
+    /// RenderWorld's return: the frame parity its character sets left (CCoreState::Tick's
+    /// data_00408C08, which picks the HUD's second buffer TexPhase[13][it]).
+    pub world_result: i32,
     /// Seconds in: the packet build, VIF+VU1, the GS (with its kick hook).
     pub t_pkt: f64,
     pub t_vu: f64,
@@ -762,6 +765,17 @@ impl Pipeline {
         st
     }
 
+    /// FIFO_Load / FIFO_Signal of a phase's buffer (TexPhase[p][i]) outside RenderWorld: the
+    /// HUD's (CCoreState::Tick).
+    pub fn fifo_phase(&mut self, assets: &Assets, p: usize, i: usize, load: bool) -> FrameStats {
+        self.settle();
+        let mut st = FrameStats::default();
+        if let Some(b) = self.textures.phase_buf(p, i) {
+            self.fifo(if load { TexCmd::Load(b) } else { TexCmd::Signal(b) }, assets, &mut st, true);
+        }
+        st
+    }
+
     /// Words into VIF1 (a 2D kick's DMA tags' upper halves and their quadwords), on this thread.
     pub fn feed_vif(&mut self, words: &[u32]) -> FrameStats {
         self.settle();
@@ -828,6 +842,7 @@ impl Pipeline {
         self.palettes = wf.palettes.clone();
         st.t_pkt = t0.elapsed().as_secs_f64();
         st.refused = wf.refused.clone();
+        st.world_result = wf.result;
         st.visuals = wf.trace.iter().filter(|e| e.0 == 6).count() as u32;
         st.alpha = wf.trace.iter().filter(|e| e.0 == 7).count() as u32 - st.visuals;
         // the next restore's clear colour: RenderWorld's fog colour
@@ -879,6 +894,20 @@ impl Pipeline {
                                 self.textures.frame_alpha(assets, b, &wf.alpha_textures);
                             }
                             let q = self.textures.load(assets, b);
+                            if std::env::var_os("MSTART_TEXCMD").is_some() {
+                                let dbps: Vec<String> = q
+                                    .iter()
+                                    .filter(|w| w[2] == 0x50)
+                                    .take(400)
+                                    .map(|w| format!("{:x}", w[1] & 0x3FFF))
+                                    .collect();
+                                eprintln!(
+                                    "[texcmd] Load({p}, {i}) buffer {b}: {} quadwords; BITBLTBUF {} {:?}",
+                                    q.len(),
+                                    dbps.len(),
+                                    &dbps[..dbps.len().min(6)]
+                                );
+                            }
                             st.tex_qw += q.len() as u64;
                             self.path3(q);
                         }
