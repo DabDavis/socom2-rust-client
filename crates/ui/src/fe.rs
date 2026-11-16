@@ -1124,7 +1124,10 @@ impl Frontend {
             let i = fe.z.valve_create(n, 1);
             fe.z.set_valve(i, v);
         }
-        // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
+        // CMission::Init's HudC table (start-up's, never unloaded: the equipment screen's character
+        // names, _60884_WARDOG_MSG ...), CMenuState::Init's UIMn; the faces out of fonts.rdr over
+        // the font library
+        fe.s.tables.load(&mut files3, "HudC", 0);
         fe.s.tables.load(&mut files3, "UIMn", 0);
         let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
         let libs = crate::assets::TexLibs::font_library(&mut files3);

@@ -123,6 +123,8 @@ impl Front {
         let arch = RdrArchives::front_end(&mut files);
         let fonts = arch.read("fonts.rdr").ok_or("fonts.rdr")?;
         let mut tables = Tables::default();
+        // CMission::Init's HudC (at start-up, for good), then CMenuState::Init's UIMn
+        tables.load(&mut files, "HudC", 0);
         tables.load(&mut files, "UIMn", 0);
         let mut camera = pkt::vu0::IDENTITY;
         camera[12] = 320.0;
