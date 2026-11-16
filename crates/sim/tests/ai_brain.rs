@@ -1,7 +1,7 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s7-walk{1,2}),
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s7-walk{A,B}),
 //! SOCOM_AI_IDS (default 6,8,23,3,4,5).
 use sim::{ai, aimap};
 
@@ -9,7 +9,7 @@ use sim::{ai, aimap};
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s7-walk1", "s7-walk2"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s7-walkA", "s7-walkB"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')
@@ -50,13 +50,12 @@ fn ai_brain_drive() {
                 d.frames, d.thr_same, d.quat_same, d.pos_same, d.goals_ours, old.goals_ours, d.goals_record, d.pft,
                 d.pft_legs_same, d.pft_legs_same + d.pft_legs_differ, d.pft_stops, d.pft_refused, d.repelled, d.thr_first_diff, d.pos_first_diff, d.pft_leg_first_diff
             );
-            // negative control: the action offset 0 (each centre off its action's side) and the
-            // first map's x origin one ulp on -- the legs RouteLegBack sets move
+            // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();
-            m2.first.min[0] = f32::from_bits(maps.first.min[0].to_bits() + 1);
+            m2.first.min[0] += 0.01;
             let b2 = ai::Brain { maps: &m2, ladder_anims: brain.ladder_anims, repel: brain.repel };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
-            println!("{dir} seal {id} negative control (min.x + 1 ulp): legs {}/{} thr {}", n.pft_legs_same, n.pft_legs_same + n.pft_legs_differ, n.thr_same);
+            println!("{dir} seal {id} negative control (the map's min.x + 0.01): legs {}/{} thr {}", n.pft_legs_same, n.pft_legs_same + n.pft_legs_differ, n.thr_same);
             assert_eq!(d.pft_legs_differ, 0, "{dir} seal {id}: the legs set");
             assert_eq!(d.thr_same, d.frames, "{dir} seal {id}: the throttles");
             assert_eq!(d.quat_same, d.frames, "{dir} seal {id}: the quaternion");

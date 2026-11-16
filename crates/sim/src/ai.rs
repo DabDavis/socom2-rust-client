@@ -553,6 +553,8 @@ pub struct TickIn<'a> {
     pub map_loc: Option<crate::aimap::Loc>,
     /// the SEAL's m_restrained where the record has it (the follow's line walk reads it)
     pub restrained: Option<bool>,
+    /// the stamp's m_amount and m_c where the record has them (AlertHeld)
+    pub alert_rec: Option<(f32, i32)>,
     /// the AI state's kind (GetJumpFlag), the body's m_state and its top blend's state and anim type
     pub ai_state: i32,
     pub body_state: i32,
@@ -739,8 +741,12 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
         if let Some(_hit) = seal_line_walk(t, cur_loc, 30.0)? {
             return Err("the line walk met or blocked (the alert: not written)");
         }
+        // AlertHeld (m_c == 0, m_level == 1) with m_amount under 1: StopThrottles(true)
         if leg.stamp != 0 {
-            return Err("the alert (m_stamp) held");
+            let Some((amount, cnt)) = t.alert_rec else { return Err("the alert (m_stamp) held") };
+            if cnt == 0 && leg.stamp & 0xff == 1 && amount < 1.0 {
+                return Ok(TickOut::Stop { keep: true, mode1: false, popped });
+            }
         }
         leg.last = last;
         leg.cur_width = cur.1;
@@ -856,6 +862,8 @@ pub struct Group {
     pub col: Option<(bool, bool, u32, i32)>,
     /// the SEAL's m_restrained (`rs`, after `col`)
     pub restrained: Option<bool>,
+    /// the stamp's alert record (`al`): m_amount, m_c
+    pub alert_rec: Option<(f32, i32)>,
 }
 
 fn group(t: &[&str]) -> Option<Group> {
@@ -921,6 +929,7 @@ fn group(t: &[&str]) -> Option<Group> {
             Some((c.first()? == &"1", c.get(1)? == &"1", hex(ml.first()?)?, int(veh.first()?)? as i32))
         })(),
         restrained: at("rs").and_then(|v| v.first()).map(|v| *v == "1"),
+        alert_rec: at("al").and_then(|v| Some((hexf(v.first()?)?, int(v.get(1)?)? as i32))),
     })
 }
 
@@ -1496,6 +1505,7 @@ pub fn drive_with(
                 here: crate::aimap::Loc::from_word(p.here),
                 map_loc: p.col.map(|c| crate::aimap::Loc::from_word(c.2)),
                 restrained: p.restrained,
+                alert_rec: p.alert_rec,
                 ai_state: p.state,
                 body_state: sf.st_a.unwrap_or(0),
                 top_state: top_a.state,
