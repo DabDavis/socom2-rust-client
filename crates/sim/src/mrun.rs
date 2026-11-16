@@ -77,6 +77,16 @@ pub struct Report {
     pub pins_same: usize,
     pub first_pin_diff: Option<(usize, String)>,
     pub pin_f44: BTreeMap<usize, [f32; 3]>,
+    /// Lane S8, [`run_posed_free`]: Tick's `m_velR` (after the anim step: `body::tick_turn_cut` on the
+    /// machine's `m_23c`, times turn_maxrate) and the quaternion ComputeNextPosition leaves
+    /// (`body::next_quat` chained from the record's first), each against the record's; the first
+    /// differences.
+    pub velr_n: usize,
+    pub velr_same: usize,
+    pub quat_n: usize,
+    pub quat_same: usize,
+    pub first_velr_diff: Option<(usize, String)>,
+    pub first_quat_diff: Option<(usize, String)>,
     /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
     /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
@@ -92,6 +102,11 @@ pub struct PoseState {
     pub along: Option<f32>,
     /// The record's part names (for a fresh start).
     pub names: Vec<(i32, i32, String)>,
+    /// Lane S8 ([`run_posed_free`]): dynamics.rdr's `turn_maxrate` -- Tick's turn (`m_velR`, the
+    /// pose's lean) and ComputeNextPosition's quaternion (the tilt's) run here from the machine's
+    /// `m_23c`, not taken from the record; and the quaternion so far.
+    pub turn_rate: Option<f32>,
+    pub quat: Option<crate::body::Quat>,
 }
 
 /// An [`Env`] whose root is this side's pose: `root_pos` poses the top blend (func_00577EA0) on the
@@ -666,6 +681,31 @@ fn frame(
                 recoil: q.recoil,
                 can_head_look: None,
             };
+            let mut after = after;
+            if let Some(rate) = ps.turn_rate {
+                // Tick's turn: m_velR = (0, turn_maxrate * the turn cut of m_23c, 0)
+                if s.is_current(cx, cx.t("EAE0")) {
+                    return Err("the blend 0x3DEAE0 holds velR (Tick leaves it)");
+                }
+                let t23c = crate::body::tick_turn_cut(
+                    s.m_23c,
+                    top.anim_type as i32,
+                    s.stack.state,
+                    top.state as i32,
+                    s.is_current(cx, 46),
+                );
+                let vel_r = [0.0f32, rate * t23c, 0.0];
+                r.velr_n += 1;
+                let want = b.mv.as_ref().map_or([0.0; 3], |m| m.vel_r);
+                if vel_r.map(f32::to_bits) == want.map(f32::to_bits) {
+                    r.velr_same += 1;
+                } else {
+                    note(&mut r.first_velr_diff, f.n, || format!("velR {vel_r:?}, the port's {want:?}"));
+                }
+                after.vel_r_y = vel_r[1];
+                let q0 = ps.quat.ok_or("no quaternion to start from")?;
+                ps.quat = Some(crate::body::next_quat(&q0, vel_r, f.dt));
+            }
             crate::pose::after_pose(&mut ps.parts, &after)?;
             pose_note(r, 1, f.n, f.pose('r'), &ps.parts);
         }
@@ -722,7 +762,18 @@ fn frame(
                     blend_19_25: s.is_current(cx, 19) || s.is_current(cx, 25),
                     prone: dd.st == 2,
                     norm: dd.alt_norm,
-                    quat: dd.quat,
+                    quat: match ps.quat {
+                        Some(q) if ps.turn_rate.is_some() => {
+                            r.quat_n += 1;
+                            if q.0.map(f32::to_bits) == dd.quat.map(f32::to_bits) {
+                                r.quat_same += 1;
+                            } else {
+                                note(&mut r.first_quat_diff, f.n, || format!("quat {:?}, the port's {:?}", q.0, dd.quat));
+                            }
+                            q.0
+                        }
+                        _ => dd.quat,
+                    },
                 };
                 crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
                 pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
@@ -793,7 +844,27 @@ pub fn run_posed(rec: &Record, cx: &Ctx, world: World, along: Option<f32>) -> Re
     run_with(rec, cx, false, world, true, along)
 }
 
-fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool, along: Option<f32>) -> Report {
+/// [`run_posed`] with Tick's turn and the quaternion run here (lane S8): `m_velR` from the machine's
+/// `m_23c` and `turn_rate` (dynamics.rdr's `turn_maxrate`, `body::turn_max_rate`), the quaternion
+/// chained from the record's last before the machine's first frame -- the pose's lean and the
+/// tilt's quaternion this side's.
+pub fn run_posed_free(rec: &Record, cx: &Ctx, world: World, along: Option<f32>, turn_rate: f32) -> Report {
+    run_with_turn(rec, cx, false, world, true, along, Some(turn_rate))
+}
+
+fn run_with(rec: &Record, cx: &Ctx, resync: bool, world: World, posed: bool, along: Option<f32>) -> Report {
+    run_with_turn(rec, cx, resync, world, posed, along, None)
+}
+
+fn run_with_turn(
+    rec: &Record,
+    cx: &Ctx,
+    resync: bool,
+    mut world: World,
+    posed: bool,
+    along: Option<f32>,
+    turn_rate: Option<f32>,
+) -> Report {
     SLACK.with(|s| *s.borrow_mut() = cx.slack);
     let mut r = Report {
         variant_lines: rec.variant_lines,
@@ -830,6 +901,8 @@ fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool,
                         pin: Default::default(),
                         along,
                         names: rec.parts.clone(),
+                        turn_rate,
+                        quat: prev.and_then(|p| p.phases[4].as_ref()).map(|e| crate::body::Quat(e.quat)),
                     })
                 });
                 if let Some(ps) = &ps {

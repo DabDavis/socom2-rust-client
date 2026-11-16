@@ -271,7 +271,33 @@ fn pose_free() {
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        let r = sim::mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));
+        // (lane S8: Tick's turn and the quaternion run here -- the pose's lean and the tilt's
+        // quaternion this side's, held to the record's velR and quaternion)
+        let rate = sim::body::turn_max_rate(&mut files).expect("turn_maxrate");
+        let r = sim::mrun::run_posed_free(&rec, &cx, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)), rate);
+        println!(
+            "{dir}: Tick's velR this side's {} of {}, the quaternion {} of {}; first {:?} {:?}",
+            r.velr_same, r.velr_n, r.quat_same, r.quat_n, r.first_velr_diff, r.first_quat_diff
+        );
+        all_ok &= r.velr_same == r.velr_n && r.quat_same == r.quat_n && r.quat_n > 0;
+        // negative control: turn_maxrate one ulp up -- the turning frames' velR and the quaternion
+        // after them differ
+        // (a record that never turns -- stance1 -- has no frame for it to show on)
+        let turns = rec.frames.iter().any(|f| f.phases[1].as_ref().and_then(|b| b.mv.as_ref()).is_some_and(|m| m.vel_r[1] != 0.0));
+        if r.velr_n > 0 && turns {
+            let n = sim::mrun::run_posed_free(
+                &rec,
+                &cx,
+                Some((&mut col, &mut vu0)),
+                Some(rd(0x3F3430)),
+                f32::from_bits(rate.to_bits() + 1),
+            );
+            println!(
+                "{dir}: negative control (turn_maxrate + 1 ulp): velR {} of {}, the quaternion {} of {}",
+                n.velr_same, n.velr_n, n.quat_same, n.quat_n
+            );
+            all_ok &= n.quat_same < n.quat_n;
+        }
         println!(
             "{dir} free with the pose: frames {} ticked {} (after Tick {} same, velM {}); posed {}: stages q r b d {:?} of {:?}; root tests {} (the ray's answer {}); stretches {:?}; refused {:?} first {:?}",
             r.frames,
