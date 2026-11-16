@@ -151,9 +151,9 @@ that cannot fail will lie).
   - `s_prim` is c2dstring.cpp's static: the first transparent string's flush ORs alpha blending in
     FOR GOOD (`string::Statics`); the constructor makes every string transparent, so 0x15E is the
     steady state, 0x11E only before the first.
-  - `C2DString::GetSpacing` (a newline's step) and the HUD's two row offsets (`s_yoffset0/1`, 0 in
-    the front end; the HUD sets and resets them) are not in the decomp: strings with a newline are
-    refused, the offsets passed in `Screen`.
+  - A newline steps down by the string's `GetSpacing` slot: C2DString's answers 0.0 (OVL1 0x1FE1A0,
+    an automatched draft in decomp/src/auto), CRenderableString's its height at +0xBC (`Str::spacing`).
+    The HUD's two row offsets (`s_yoffset0/1`, 0 in the front end) are passed in `Screen`.
   - The oracle's start-up does not run CMission::Init: op 22 registers its reader archives
     (run/ui and run's readerc.zar) before reading fonts.rdr. A face's texture no loaded library
     holds is a null handle with height 0 (font_titlebar_01's texture lives in the ui libraries).
