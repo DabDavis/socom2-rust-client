@@ -278,6 +278,15 @@ impl Scene {
             Err(e) => eprintln!("[ms] GetLandmarkFarPlane: {e}"),
         }
         world.camera = Some(Ok(f.params));
+        // CMission::Open's CZWeapon::OpenDecals and the mark list's Init (before LoadVehicles): the
+        // PERSON decal's texture with every character's, the others' and the blood decals' with
+        // the decals
+        let decals = gamez::chars::read_rdr(&mut self.files, b"decals.rdr");
+        if let (Some(d), Some(tm)) = (decals.as_ref(), self.pipe.textures.texmgr())
+            && let Err(e) = tm.open_decals(d).and_then(|_| tm.blood_decals(d))
+        {
+            eprintln!("[ms] OpenDecals / the mark list's decals: {}", e.0);
+        }
         let Some(ch) = self.chars.as_mut() else {
             eprintln!("[ms] no characters in this world");
             return f.matrix;
@@ -314,6 +323,14 @@ impl Scene {
                     }
                 }
                 Err(e) => eprintln!("[ms] {}: not made: {e}", r.name),
+            }
+        }
+        // CMission::Open after LoadVehicles and CZWeapon::Open: the world's custom characters
+        self.pipe.settle();
+        if let Some(tm) = self.pipe.textures.texmgr() {
+            match tm.add_custom_characters(&self.engine.assets, world) {
+                Ok(n) => eprintln!("[ms] AddCustomCharacters: {}", n.join(" ")),
+                Err(e) => eprintln!("[ms] AddCustomCharacters: {}", e.0),
             }
         }
         f.matrix
