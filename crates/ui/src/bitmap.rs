@@ -149,6 +149,12 @@ impl Bitmap {
     /// `PreGetSprPacket`; the kick into `spr`. `select_qwc` the texture's select length (its
     /// reference's count), `tex_ref` the pointer the reference names.
     pub fn make_packet(&self, spr: &mut Spr, scr: &Screen, max_z: f32, select_qwc: Option<u32>) {
+        self.make_packet_m(spr, scr, max_z, None, select_qwc)
+    }
+
+    /// `MakePacket(cam, mgr, &m)` (`Draw(m, mgr)`): the corners through the matrix (`Transform`,
+    /// their depth the matrix's); without one at the 2D depth `max_z`.
+    pub fn make_packet_m(&self, spr: &mut Spr, scr: &Screen, max_z: f32, m: Option<&pkt::vu0::M44>, select_qwc: Option<u32>) {
         let p0 = spr.get_packet(false);
         let mut p = p0;
         if let (Some(t), Some(n)) = (self.tex, select_qwc) {
@@ -170,8 +176,15 @@ impl Bitmap {
             [self.x as f32, self.y as f32],
             [self.x.wrapping_add(self.w) as f32, self.y.wrapping_add(self.h) as f32],
         );
+        let (a, b) = match m {
+            Some(m) => (
+                pkt::vu0::transform3(m, &[a[0], a[1], 0.0]),
+                pkt::vu0::transform3(m, &[b[0], b[1], 0.0]),
+            ),
+            None => ([a[0], a[1], max_z], [b[0], b[1], max_z]),
+        };
         for (c, k) in [a, b].iter().zip(0..2) {
-            let v = [scr.topx + c[0] * scr.xpixel, scr.topy + c[1] * scr.ypixel, max_z, 1.0];
+            let v = [scr.topx + c[0] * scr.xpixel, scr.topy + c[1] * scr.ypixel, c[2], 1.0];
             spr.set(p, pkt::spr::qf(self.uv[k]));
             spr.set(p + 1, self.rgb[k].map(|x| Word::V(ftoi(x) as u32)));
             spr.set(p + 2, v.map(|x| Word::V(ftoi(x * 16.0) as u32)));

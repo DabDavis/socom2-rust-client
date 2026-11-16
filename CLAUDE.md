@@ -169,9 +169,23 @@ that cannot fail will lie).
     LoadWorld are added to `texmgr` with `add_lib` and `hookup_lib` (zui.cpp's HookupLib: a stack
     buffer hooked up with no library, then dropped).
   - Oracle op numbers 25 and 26 are the characters lane's: the front end's go on from 27.
-  - A top-level TEXT object's string is drawn at its design XPOS/YPOS (the probe finds the packets
-    verbatim); a child's place is its parent node's, and a script can replace a caption
-    (`DescriptionText`): neither is modelled yet.
+  - The menu's tree (`ui::menu`): an object's CHILDOF is searched (`FindChild(name, true)`, exact
+    names, children before subtrees) AS IT IS ADDED -- a name made later finds nothing and the
+    object goes under the backplane (63 objects on the disc). Its place is its node's matrix under
+    its parents' (the foreplane at zVid.maxZ - 1 = 65534: a string's depth is `(int)p.z`).
+  - During the UI walk `m_renderingUi` is `m_simpletrans` (0x711): a translucent 2D visual is drawn
+    at once, never deferred to the alpha list; RenderVisual's VU lights packet (NodeSetup,
+    0x3B6B20) still goes before each node's first visual -- VIF1 to VU1, not modelled, not PATH2.
+  - `m_buttons` is every CONTROLS object, images and texts included, and C2D's constructor lets
+    each take input (a TEXT's LoadSpec clears it): dlgSelectRank's first "button" is an image. The
+    focus a screen shows is mostly a script's (ActivateButton), not LoadFromDesign's.
+  - A button's states: the C2DButton's `m_pressed` is the spec's ACTIVE (the focus, SetActive) and
+    its `m_active` the spec's PRESSED (Slot27, 0.2 s) -- LoadSpec swaps them. A caption's alpha is
+    100 (SetCaptionStyle); a glowing one and a pulsing image ride their Tick (refused unticked).
+  - ZAnim command ids are `(set << 8) | place`: AddCmd splits "ui::UI_COMMAND" at `::` into the ui
+    set, so the UI command is 0x101 (0x102 the app's), not core 0x3B; core ids from 0x3B are other
+    systems' (0x3D, which names the scripts' valves -- MenuButtonChanged -- unread). A condition's UI command sits inside its IF's EXPRESSION, and a
+    parsed UI command's verb index names nothing (the trace prints `?`).
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance

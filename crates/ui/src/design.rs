@@ -222,6 +222,13 @@ pub enum Spec {
         states: Box<[ButtonState; 4]>,
         actions: Vec<Action>,
     },
+    /// CImageSpec: FILENAME, SIZE (or XSIZE and YSIZE), a PULSE rate. `pulse`: `Some` when the
+    /// tag is there, its rate `None` when no real follows it (the member is then the heap's).
+    Image {
+        filename: Option<Vec<u8>>,
+        size: [i32; 2],
+        pulse: Option<Option<f32>>,
+    },
     /// Another type, kept by its `GetType()` name.
     Other(&'static str),
 }
@@ -247,6 +254,7 @@ impl Obj {
             Spec::Text { .. } => "TEXT",
             Spec::Button { handler: false, .. } => "BUTTON",
             Spec::Button { handler: true, .. } => "HANDLERBUTTON",
+            Spec::Image { .. } => "IMAGE",
             Spec::Other(t) => t,
         }
     }
@@ -485,6 +493,26 @@ fn set_name(name: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
+/// `CImageSpec::CImageSpec`: FILENAME (`zrdr_findstring`), SIZE as an IPNT2D, then XSIZE and
+/// YSIZE over it, PULSE's rate when the tag is there.
+fn image_spec(rdr: &Value) -> Spec {
+    let mut size = [0, 0];
+    find_ipnt(rdr, b"SIZE", &mut size);
+    let mut x = [size[0]];
+    rdr::find_int(rdr, b"XSIZE", &mut x);
+    let mut y = [size[1]];
+    rdr::find_int(rdr, b"YSIZE", &mut y);
+    let pulse = has(rdr, b"PULSE").then(|| {
+        let mut r = [0.0];
+        rdr::find_real(rdr, b"PULSE", &mut r).then_some(r[0])
+    });
+    Spec::Image {
+        filename: findstring(rdr, b"FILENAME").map(<[u8]>::to_vec),
+        size: [x[0], y[0]],
+        pulse,
+    }
+}
+
 /// `GetObjectSpec`: `Ok(None)` for no such type (the object is skipped).
 fn object_spec(rdr: &Value, ty: Option<&[u8]>) -> Option<Option<(Spec, Vec<Obj>)>> {
     let Some(ty) = ty else { return Some(None) };
@@ -499,6 +527,9 @@ fn object_spec(rdr: &Value, ty: Option<&[u8]>) -> Option<Option<(Spec, Vec<Obj>)
             return None;
         }
         return Some(Some((s, vec![])));
+    }
+    if *t == "IMAGE" {
+        return Some(Some((image_spec(rdr), vec![])));
     }
     Some(Some((Spec::Other(t), vec![])))
 }
