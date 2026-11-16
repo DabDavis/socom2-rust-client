@@ -1,0 +1,1301 @@
+//! The AI SEALs' controller (lane S5): `CSealCtrlAi`'s frame -- what turns an AI SEAL's brain into
+//! the throttles its body reads, the way the pad drives the player's -- written from the decomp
+//! (`gamez/zseal/seal_ai.cpp`, `ai/seal_aifollow.cpp`) and held to the port's `[ai]` record
+//! (socom-port `PLAT_AI_TRACE=1 SIM=2 tools/sim_record.sh`; `PLAT_RAND_TRACE=1` adds the draws).
+//!
+//! The record, per awake AI SEAL and frame: `[ai] <id> p ...` (the controller on PreTick's entry),
+//! `[ai] <id> g ...` (on its return), and the player's five phase lines as `[ai] <id> a..e`.
+//!
+//! Written:
+//! - [`approach`]: the throttles run toward the goals the brain asked (`func_0056C550`, the end of
+//!   `CSealCtrlAi::PreTick`: `ApproachThrottle` per axis at the mode's rate, the look's scale);
+//! - [`creep`]: `CSealCtrl::CreepTick` (OVL2 0x566DC0) -- the goal point's critically damped pull
+//!   along and across, the goal direction's turn (`CSealCtrlAi::ComputeTurnThrottle`: the alert
+//!   band's and the look's slowing) -- the throttle goals;
+//! - [`Lcg`]: newlib's rand (the port's, since socom-port c6a59a9; the game's one source of
+//!   nondeterminism) and the RTC's seed;
+//! - [`seal_record`]: an AI SEAL's phase lines as a [`crate::record::Record`], so the body's replay
+//!   (`crate::mreplay`) runs on it unchanged -- with the record's `thr` or this side's.
+//!
+//! Not written (refused where a frame needs them): the brain above the throttles' goals -- the AI
+//! state stack's ticks (`StateTick`), the follow state (`CAiSFollow::Tick`), the path planner (A*
+//! over AIMAPS.MPS), `PathFollowTick`'s line walk and actions, the AI map's line walk in
+//! `CSealCtrlAi::CreepTick`, the perception (`SensorPreTick`), the events.
+
+use crate::record::{Record, hexf};
+
+/// The AI's tunings (OVL2 data, r0001): the throttle ramp's and the creep's.
+#[derive(Clone, Debug)]
+pub struct Consts {
+    /// data_006500A0: the ramp's factor by AI mode (`m_3f4`)
+    pub mode_k: [f32; 9],
+    /// data_0064FFB0 / 0064FFC0: each axis's rate rising (the goal the larger) and falling
+    pub up: [f32; 3],
+    pub down: [f32; 3],
+    /// data_0064FFD0: close enough to snap
+    pub eps: f32,
+    /// data_006500D0: the goals' scale; data_006500E0: the walk's two at look mode 9
+    pub scale: [f32; 4],
+    pub look9: f32,
+    /// data_00650128..34: the creep's pulls -- across (k, damping), along (k, damping)
+    pub across_k: f32,
+    pub across_d: f32,
+    pub along_k: f32,
+    pub along_d: f32,
+    /// data_0064FDA0: the side throttle's cap
+    pub side_max: f32,
+    /// data_006501D8: nearer than this the goal point is not yet "arrived" for the turn
+    pub near: f32,
+    /// data_006501E0 / 006501E8: the turn's goal and its tolerance (the direction dropped)
+    pub dir_goal: f32,
+    pub dir_eps: f32,
+    /// data_0064FD98: the AI's turn rate
+    pub turn_max: f32,
+    /// data_0065C700: the alert bands' ceilings
+    pub bands: [f32; 5],
+    /// PathFollowTick's: data_006501B0 (a leg's near end), 006501B8 (a point reached), 006501C0 /
+    /// 006501C8 (the pull's cone and reach), 006501D0 (the facing-away cap), 00650138 (PullTo's k),
+    /// 0064FDA8 (the fudge push's cap), 0064FDC0 (a Navy SEAL's slow speed)
+    pub leg_near: f32,
+    pub reached: f32,
+    pub pull_cone: f32,
+    pub pull_reach: f32,
+    pub away_cap: f32,
+    pub pull_to_k: f32,
+    pub push_cap: f32,
+    pub slow_speed: f32,
+}
+
+fn f32s<const N: usize>(o: &overlay::Overlay, va: u32) -> Option<[f32; N]> {
+    let b = o.at(va, 4 * N)?;
+    let mut r = [0.0; N];
+    for (i, c) in b.chunks_exact(4).enumerate() {
+        r[i] = f32::from_le_bytes(c.try_into().ok()?);
+    }
+    Some(r)
+}
+
+impl Consts {
+    /// From OVL2 (`ZSealEtc.bin`, r0001).
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
+        let one = |va| f32s::<1>(zsealetc, va).map(|v| v[0]);
+        let c = f32s::<4>(zsealetc, 0x0065_0128)?;
+        Some(Consts {
+            mode_k: f32s(zsealetc, 0x0065_00A0)?,
+            up: f32s(zsealetc, 0x0064_FFB0)?,
+            down: f32s(zsealetc, 0x0064_FFC0)?,
+            eps: one(0x0064_FFD0)?,
+            scale: f32s(zsealetc, 0x0065_00D0)?,
+            look9: one(0x0065_00E0)?,
+            across_k: c[0],
+            across_d: c[1],
+            along_k: c[2],
+            along_d: c[3],
+            side_max: one(0x0064_FDA0)?,
+            near: one(0x0065_01D8)?,
+            dir_goal: one(0x0065_01E0)?,
+            dir_eps: one(0x0065_01E8)?,
+            turn_max: one(0x0064_FD98)?,
+            bands: f32s(zsealetc, 0x0065_C700)?,
+            leg_near: one(0x0065_01B0)?,
+            reached: one(0x0065_01B8)?,
+            pull_cone: one(0x0065_01C0)?,
+            pull_reach: one(0x0065_01C8)?,
+            away_cap: one(0x0065_01D0)?,
+            pull_to_k: one(0x0065_0138)?,
+            push_cap: one(0x0064_FDA8)?,
+            slow_speed: one(0x0064_FDC0)?,
+        })
+    }
+}
+
+/// `_close_enough<f>`: `d >= -eps && d <= eps`.
+fn close(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b;
+    d >= -eps && d <= eps
+}
+
+fn saturate(v: f32, lo: f32, hi: f32) -> f32 {
+    if v > hi {
+        hi
+    } else if v < lo {
+        lo
+    } else {
+        v
+    }
+}
+
+/// One axis's `ApproachThrottle` (func_0056C550's inline): the throttle moved toward its goal by the
+/// axis's rate -- rising when the goal is the larger in size -- times the mode's factor and the
+/// frame's time, never past it; at once with no rate; snapped once close enough.
+pub fn approach_axis(c: &Consts, mode: u8, axis: usize, cur: f32, goal: f32, dt: f32) -> f32 {
+    let d = goal - cur;
+    if d == 0.0 {
+        return cur;
+    }
+    let k = c.mode_k[mode as usize];
+    let rate = if goal.abs() >= cur.abs() { c.up[axis] } else { c.down[axis] };
+    if rate <= 0.0 {
+        return goal;
+    }
+    let sign = if d >= 0.0 { 1.0 } else { -1.0 };
+    let mut step = dt * (rate * k) * sign;
+    step = if step.abs() <= d.abs() { step } else { d };
+    let t = cur + step;
+    if close(t, goal, c.eps) { goal } else { t }
+}
+
+/// What func_0056C550 reads besides the throttles.
+#[derive(Clone, Debug, Default)]
+pub struct ApproachIn {
+    pub mode: u8,
+    /// the AI state's kind (`GetJumpFlag`: 9 the follow)
+    pub state: i32,
+    pub look_mode: i32,
+    /// the controller's `m_throttle[0..3]` as the brain left them
+    pub thr: [f32; 4],
+    /// `m_throttle_goal[0..2]` and the fourth throttle (`m_260`, copied)
+    pub goal: [f32; 3],
+    pub thr3: f32,
+}
+
+/// func_0056C550 (OVL2): the AI's throttles run toward the goals it asked. Refused: an AI anim
+/// holding them (func_005712F0), a leaning SEAL (state 4), the creep's stamp (bit 0 of m_stamp.m_8),
+/// a restrained prone SEAL (not traced).
+pub fn approach(c: &Consts, i: &ApproachIn, dt: f32) -> [f32; 4] {
+    let mut scale = c.scale;
+    if i.state != 9 && i.look_mode == 9 {
+        scale[0] = c.look9;
+        scale[1] = c.look9;
+    }
+    let x = approach_axis(c, i.mode, 0, i.thr[0], i.goal[0] * scale[0], dt);
+    let y = approach_axis(c, i.mode, 1, i.thr[1], i.goal[1] * scale[1], dt);
+    let z = approach_axis(c, i.mode, 2, i.thr[2], i.goal[2] * scale[2], dt);
+    [x, y, z, i.thr3]
+}
+
+/// What `CSealCtrl::CreepTick` reads.
+#[derive(Clone, Debug, Default)]
+pub struct CreepIn {
+    pub pos_valid: bool,
+    pub dir_valid: bool,
+    pub goal_pos: [f32; 3],
+    pub goal_dir: [f32; 3],
+    pub tolerance: f32,
+    pub speed: f32,
+    /// the SEAL's place (`m_posW`) and its node's facing (`-m_matrix[2]` x and z)
+    pub pos: [f32; 3],
+    pub face: [f32; 2],
+    /// `m_throttle[0]`, `[1]`
+    pub thr: [f32; 2],
+    /// asked to walk at the goal point
+    pub walk: bool,
+    /// the AI's mode (7 turns while walking)
+    pub mode: u8,
+    /// what CSealCtrlAi::ComputeTurnThrottle reads: the alertness (m_aware's value), the look mode
+    pub alert: f32,
+    pub look_mode: i32,
+    pub navy_seal: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreepOut {
+    /// the three throttle goals set (none when there was no goal)
+    pub goal: Option<[f32; 3]>,
+    pub pos_valid: bool,
+    pub dir_valid: bool,
+}
+
+/// `CVector::Normalize` on (x, 0, z) (the game's: 1/sqrt times each).
+fn normalize_xz(x: f32, z: f32) -> (f32, f32) {
+    let l = (x * x + 0.0 * 0.0 + z * z).sqrt();
+    if l == 0.0 {
+        return (x, z);
+    }
+    let inv = 1.0 / l;
+    (x * inv, z * inv)
+}
+
+/// The free `ComputeTurnThrottle` (seal_ai.cpp's inline): none past the dead zone, the cross product
+/// times 1.25 within 20 degrees (held to `max`), the whole rate by its sign beyond. Returns the turn
+/// and the dot product.
+pub fn turn_throttle(dir: [f32; 2], goal: [f32; 3], max: f32) -> (f32, f32) {
+    let dot = dir[0] * goal[0] + dir[1] * goal[2];
+    let cross = dir[1] * goal[0] - dir[0] * goal[2];
+    let turn = if dot > 1.0 {
+        0.0
+    } else if dot > 0.939_689_99_f32 {
+        saturate(cross * 1.25, -max, max)
+    } else {
+        max * if cross >= 0.0 { 1.0 } else { -1.0 }
+    };
+    (turn, dot)
+}
+
+/// `CSealCtrlAi::ComputeTurnThrottle` (OVL2, slot 0x9C): the AI's rate, slowed by its speed in the
+/// two lowest alert bands or at look mode 9 -- not for a Navy SEAL in mode 6.
+pub fn ai_turn_throttle(c: &Consts, i: &CreepIn, dir: [f32; 2]) -> (f32, f32) {
+    turn_throttle(dir, i.goal_dir, ai_turn_max(c, i.mode, i.navy_seal, i.alert, i.look_mode, i.speed))
+}
+
+/// The AI's turn rate as `CSealCtrlAi::ComputeTurnThrottle` sets it.
+pub fn ai_turn_max(c: &Consts, mode: u8, navy_seal: bool, alert: f32, look_mode: i32, speed: f32) -> f32 {
+    let mut max = c.turn_max;
+    if !(mode == 6 && navy_seal) {
+        let band = (0..5).find(|&b| alert < c.bands[b]).unwrap_or(4);
+        let slow = band <= 1 || look_mode == 9;
+        if slow {
+            max *= 0.35 * (1.0 - speed) + 1.0 * speed;
+        }
+    }
+    max
+}
+
+/// `CSealCtrl::CreepTick` past its goal timer (OVL2 0x566DC0): the goal point's pulls and the goal
+/// direction's turn, the three throttle goals set. `dt` is the frame's (data_0066B0F8, PreTick's).
+pub fn creep(c: &Consts, i: &CreepIn, dt: f32) -> CreepOut {
+    let mut o = CreepOut {
+        goal: None,
+        pos_valid: i.pos_valid,
+        dir_valid: i.dir_valid,
+    };
+    if !(i.pos_valid || i.dir_valid) {
+        return o;
+    }
+    let (fx, fz) = normalize_xz(i.face[0], i.face[1]);
+    let (rx, rz) = (-fz, fx);
+    let mut t = [0.0f32; 3];
+    let mut arrived = true;
+    if i.pos_valid && i.walk {
+        let mut dx = i.goal_pos[0] - i.pos[0];
+        let mut dz = i.goal_pos[2] - i.pos[2];
+        let dist = (dx * dx + dz * dz).sqrt();
+        if dist != 0.0 {
+            let inv = 1.0 / dist;
+            dx *= inv;
+            dz *= inv;
+        }
+        // DotP: a.x*b.x + a.y*b.y + a.z*b.z, the y terms zero
+        let along = fx * dx + 0.0 * 0.0 + fz * dz;
+        let across = rx * dx + 0.0 * 0.0 + rz * dz;
+        if dist < c.near {
+            arrived = false;
+        }
+        let vx = i.thr[0];
+        let mut x = c.along_k * 0.0 - (c.along_k * (-dist * along) + c.along_d * vx);
+        x *= dt;
+        x += vx;
+        t[0] = saturate(x, -i.speed, i.speed);
+        let vz = i.thr[1];
+        let top = if i.speed < c.side_max { i.speed } else { c.side_max };
+        let mut z = c.across_k * 0.0 - (c.across_k * (-dist * across) + c.across_d * vz);
+        z *= dt;
+        z += vz;
+        t[1] = saturate(z, -top, top);
+        if dist <= i.tolerance {
+            o.pos_valid = false;
+            arrived = true;
+        }
+    }
+    let turn = !o.pos_valid || arrived || i.mode == 7;
+    if i.dir_valid && turn {
+        let (tt, _) = ai_turn_throttle(c, i, [fx, fz]);
+        t[2] = tt;
+        if close(t[2], c.dir_goal, c.dir_eps) {
+            o.dir_valid = false;
+        }
+    }
+    o.goal = Some(t);
+    o
+}
+
+type V3 = [f32; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `CPnt3D::DistToVector(a, b, &nearest, &dist)` (zmath_pnt3d.cpp): the distance to an endpoint
+/// (0) when the point lies beyond it, else to the line (1) through two VU0 cross products (the
+/// port's sceVu0OuterProduct and sceVu0Normalize), the nearest point of the segment.
+pub fn dist_to_vector(p: V3, a: V3, b: V3) -> (bool, Option<V3>, f32) {
+    let ab = sub(b, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    if d1 <= 0.0 {
+        return (false, None, dot(ap, ap).sqrt());
+    }
+    let ba = sub(a, b);
+    let ap = sub(p, b);
+    let d2 = dot(ba, ap);
+    if d2 <= 0.0 {
+        return (false, None, dot(ap, ap).sqrt());
+    }
+    let outer = |v1: V3, v2: V3| -> V3 {
+        [v1[1] * v2[2] - v2[1] * v1[2], v1[2] * v2[0] - v2[2] * v1[0], v1[0] * v2[1] - v2[0] * v1[1]]
+    };
+    let c = outer(ap, ba);
+    let n = outer(ba, c);
+    let mut x = n[0] * n[0];
+    let y = n[1] * n[1];
+    let z = n[2] * n[2];
+    x += y;
+    x += z;
+    let q = 1.0 / (0.0 + x.sqrt());
+    let n = [n[0] * q, n[1] * q, n[2] * q];
+    let sum = d1 + d2;
+    let dist = n[0] * ap[0] + n[1] * ap[1] + n[2] * ap[2];
+    let mut nearest = None;
+    if sum > 0.0 {
+        let k = d1 / sum;
+        nearest = Some([a[0] + ab[0] * k, a[1] + ab[1] * k, a[2] + ab[2] * k]);
+    }
+    (true, nearest, dist)
+}
+
+/// What the leg's walk in `CSealCtrlAi::PathFollowTick` reads.
+#[derive(Clone, Debug, Default)]
+pub struct LegIn {
+    pub pos: V3,
+    pub face: [f32; 2],
+    pub leg_from: V3,
+    pub leg_to: V3,
+    pub leg_len: f32,
+    pub leg_done: f32,
+    pub leg_dot: f32,
+    pub strafe_time: f32,
+    pub speed: f32,
+    pub thr: [f32; 2],
+    /// the path's one point left, the current point's width and flags
+    pub last: bool,
+    pub cur_width: u8,
+    pub cur_flags: u8,
+    pub mode: u8,
+    pub path_tolerance: f32,
+    pub goal_type: i32,
+    pub pos_valid: bool,
+    pub dir_valid: bool,
+    pub goal_dir: V3,
+    /// m_stateStack.m_14, the 0x264 bits (bit 1 a Navy SEAL, 2 and 3 the turn's and the strafe's)
+    pub ss: u32,
+    pub bits: u32,
+    pub look_mode: i32,
+    pub stance: i32,
+    pub alert: f32,
+    /// m_stamp.m_8 (the alert's), the body's m_state
+    pub stamp: u32,
+    pub body_state: i32,
+    /// data_0066B200 and data_0066B1E8 (runtime globals)
+    pub dot_limit: f32,
+    pub strafe_switch: bool,
+}
+
+/// The leg walked on: the throttles' goals and what it leaves.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LegOut {
+    pub thg: V3,
+    pub leg_dot: f32,
+    pub leg_done: f32,
+    pub strafe_time: f32,
+    /// the fudge velocity's push back onto the leg (added to m_fudge_velM.x)
+    pub push: Option<f32>,
+}
+
+/// `CSealCtrlAi::PathFollowTick` (OVL2 0x567900) from its line walk on: the leg from `m_leg_from`
+/// to `m_leg_to` walked -- the pulls along it (or toward the speed limit), the turn toward it, the
+/// facing-away cap, the push back onto it. Refused, by name: the leg ending (RouteLegBack: the next
+/// point, a recursion), the facing past the leg's end where only the AI map can say (GetLocationDelta /
+/// CanTravelLine), the side step (func_005698A0: rand). The gates before -- planning, the actions,
+/// the ladder, the line walk's block and the alert -- are the caller's to have passed.
+pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'static str> {
+    let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+    let (fx, fz) = normalize_xz(i.face[0], i.face[1]);
+    let face = [fx, 0.0, fz];
+    let right = [-fz, 0.0, fx];
+    let mut d = sub(i.leg_to, i.pos);
+    let dist = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    if dist != 0.0 {
+        let inv = 1.0 / dist;
+        d[0] *= inv;
+        d[2] *= inv;
+    }
+    let mut t = 0.0f32;
+    let mut side = 0.0f32;
+    let along = dot(face, d);
+    let flat = [i.pos[0], 0.0, i.pos[2]];
+    let (mut on_leg, nearest, td) = dist_to_vector(flat, i.leg_from, i.leg_to);
+    let mut leg_done = i.leg_done;
+    let mut proj = [0.0f32; 3];
+    if on_leg {
+        t = td;
+        // the nearest point is written only when d1 + d2 > 0 (else the caller's stays: a zero proj)
+        proj = nearest.unwrap_or([0.0; 3]);
+        if t == 0.0 {
+            on_leg = false;
+        } else {
+            let v = sub(proj, flat);
+            let s = 1.0 / t;
+            let v = [v[0] * s, v[1] * s, v[2] * s];
+            side = -dot(right, v);
+            let w = sub(i.leg_from, proj);
+            leg_done = (w[0] * w[0] + w[2] * w[2]).sqrt();
+        }
+    }
+    let _ = side;
+    if on_leg && 0.1 * dist < i.cur_width as f32 && t <= c.leg_near {
+        return Err("the leg's end (RouteLegBack: on the leg near its end)");
+    }
+    if (i.last && dist <= i.path_tolerance) || dist < c.reached {
+        return Err("the leg's end (RouteLegBack: the point reached)");
+    }
+    if i.leg_dot != 0.0 && i.leg_dot > 0.0 && along < 0.0 {
+        return Err("the leg passed (the AI map's GetLocationDelta / CanTravelLine)");
+    }
+    let mut limit = i.speed;
+    if i.last && i.mode != 6 {
+        limit = 0.0;
+    } else if i.cur_flags & 1 != 0 {
+        limit = 0.0;
+    } else if i.cur_flags & 2 != 0 {
+        limit = 0.35;
+    }
+    let mut thr = [0.0f32; 3];
+    let alerted = i.stamp != 0;
+    let navy = i.bits & 2 != 0;
+    let slow = navy && i.look_mode == 9 && i.speed <= c.slow_speed && i.stance != 2;
+    let mut turn = true;
+    if !(i.bits & 4 != 0 || slow) {
+        let v = i.goal_type == 4 && (i.dir_valid || i.pos_valid) && i.ss & 2 != 0;
+        if !v {
+            turn = false;
+        }
+    }
+    let strafe = !alerted && (i.bits & 8 != 0 || i.strafe_switch) && on_leg;
+    if strafe {
+        return Err("the side step (func_005698A0: rand)");
+    }
+    let max = ai_turn_max(c, i.mode, navy, i.alert, i.look_mode, i.speed);
+    let pull_along = |pos: f32, v: f32| -> f32 {
+        let mut x = c.along_k * 0.0 - (c.along_k * -pos + c.along_d * v);
+        x *= dt;
+        x += v;
+        saturate(x, -i.speed, i.speed)
+    };
+    let pull_across = |pos: f32, v: f32| -> f32 {
+        let top = if i.speed < c.side_max { i.speed } else { c.side_max };
+        let mut z = c.across_k * 0.0 - (c.across_k * pos + c.across_d * v);
+        z *= dt;
+        z += v;
+        saturate(z, -top, top)
+    };
+    let mut push = None;
+    if turn && i.dir_valid {
+        let ahead = dist * along;
+        let across = dist * dot(right, d);
+        thr[0] = pull_along(ahead, i.thr[0]);
+        thr[1] = pull_across(-across, i.thr[1]);
+        thr[2] = turn_throttle([fx, fz], i.goal_dir, max).0;
+    } else {
+        let (tt, dt_dot) = turn_throttle([fx, fz], d, max);
+        thr[2] = tt;
+        if !(dist <= c.pull_reach) || !(along < c.pull_cone) || i.body_state == 4 {
+            if limit == 0.0 {
+                thr[0] = pull_along(dist, i.thr[0]);
+            } else {
+                let mut x = -c.pull_to_k * (i.thr[0] - limit);
+                x *= dt;
+                x += i.thr[0];
+                thr[0] = saturate(x, -i.speed, i.speed);
+            }
+        }
+        if dt_dot < i.dot_limit {
+            thr[0] = saturate(thr[0], -c.away_cap, c.away_cap);
+        }
+        if on_leg && !(t <= c.leg_near) {
+            let dir = sub(proj, i.pos);
+            let (dx, dz) = normalize_xz(dir[0], dir[2]);
+            let p = inv_dt * (dot(right, [dx, 0.0, dz]) * t);
+            push = Some(saturate(p, -c.push_cap, c.push_cap));
+        }
+    }
+    Ok(LegOut {
+        thg: thr,
+        leg_dot: along,
+        leg_done,
+        strafe_time: i.strafe_time + dt,
+        push,
+    })
+}
+
+/// newlib's rand (stdlib/rand.c): the 64-bit LCG, Knuth's multiplier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lcg(pub u64);
+
+impl Lcg {
+    pub fn srand(seed: u32) -> Lcg {
+        Lcg(seed as u64)
+    }
+    pub fn rand(&mut self) -> i32 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((self.0 >> 32) & 0x7fff_ffff) as i32
+    }
+    /// zsys_init.cpp's seed from the RTC (`sceCdReadClock`'s BCD fields, as read):
+    /// srand(year + month + day + hour * 100 + minute * 10000 + second), then srand(rand()).
+    pub fn from_rtc(bcd: [u8; 6]) -> (u32, Lcg) {
+        let [ss, mm, hh, dd, mo, yy] = bcd.map(|b| b as u32);
+        let seed = yy + mo + dd + hh * 100 + mm * 10000 + ss;
+        let mut g = Lcg::srand(seed);
+        let r = g.rand() as u32;
+        (seed, Lcg::srand(r))
+    }
+    /// The RTC's BCD fields (second, minute, hour, day, month, year) of a Unix time, UTC -- the
+    /// port's PLAT_CLOCK.
+    pub fn bcd_of_unix(t: u64) -> [u8; 6] {
+        let days = (t / 86400) as i64;
+        let s = t % 86400;
+        // civil from days (Howard Hinnant's algorithm)
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let y = (if m <= 2 { y + 1 } else { y }) as u32;
+        let bcd = |v: u32| ((v / 10) << 4 | (v % 10)) as u8;
+        [
+            bcd((s % 60) as u32),
+            bcd((s / 60 % 60) as u32),
+            bcd((s / 3600) as u32),
+            bcd(d),
+            bcd(m),
+            bcd(y % 100),
+        ]
+    }
+}
+
+/// The controller's state as an `[ai] <id> p|g` line prints it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group {
+    pub mode: u8,
+    pub mode_prev: u8,
+    pub state: i32,
+    pub bits: u32,
+    pub thg: [f32; 4],
+    pub goal_type: i32,
+    pub pos_valid: bool,
+    pub dir_valid: bool,
+    pub goal_pos: [f32; 3],
+    pub goal_dir: [f32; 3],
+    pub tolerance: f32,
+    pub speed: f32,
+    pub stance: i32,
+    pub stance_asked: i32,
+    pub look_mode: i32,
+    pub aware: [f32; 2],
+    /// the path's points and its last two (loc word, width, flags), the last first
+    pub path_len: usize,
+    pub path_tail: Vec<(u32, u8, u8)>,
+    pub leg_from: [f32; 3],
+    pub leg_to: [f32; 3],
+    pub leg_dot: f32,
+    pub leg_done: f32,
+    pub path_tolerance: f32,
+    pub strafe_time: f32,
+    pub strafe: f32,
+    pub here: u32,
+    pub face: [f32; 2],
+    pub thr: [f32; 4],
+    pub stamp: u32,
+    pub ss: u32,
+    /// m_leg_len, m_fudge_velM, data_0066B200, data_0066B1E8 (records after socom-port's `ll` group)
+    pub leg_len: Option<f32>,
+    pub fudge_vel_m: [f32; 3],
+    pub dot_limit: f32,
+    pub strafe_switch: bool,
+}
+
+fn group(t: &[&str]) -> Option<Group> {
+    let at = |k: &str| t.iter().position(|x| *x == k).map(|i| &t[i + 1..]);
+    let fs = |s: &[&str], n: usize| -> Option<Vec<f32>> { (0..n).map(|i| hexf(s.get(i)?)).collect() };
+    let int = |s: &str| s.parse::<i64>().ok();
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let m = at("mode")?;
+    let gl = at("gl")?;
+    let stn = at("stn")?;
+    let path = at("path")?;
+    let path_len = int(path.first()?)? as usize;
+    let mut path_tail = Vec::new();
+    for k in 0..path_len.min(2) {
+        let b = 1 + 3 * k;
+        path_tail.push((hex(path.get(b)?)?, int(path.get(b + 1)?)? as u8, int(path.get(b + 2)?)? as u8));
+    }
+    let leg = fs(at("leg")?, 11)?;
+    let face = fs(at("face")?, 2)?;
+    let thr = fs(at("thr")?, 4)?;
+    let thg = fs(at("thg")?, 4)?;
+    let glf = fs(&gl[3..], 8)?;
+    let aw = fs(at("aw")?, 2)?;
+    Some(Group {
+        mode: int(m.first()?)? as u8,
+        mode_prev: int(m.get(1)?)? as u8,
+        state: int(at("as")?.first()?)? as i32,
+        bits: hex(at("bits")?.first()?)?,
+        thg: [thg[0], thg[1], thg[2], thg[3]],
+        goal_type: int(gl.first()?)? as i32,
+        pos_valid: gl.get(1)? == &"1",
+        dir_valid: gl.get(2)? == &"1",
+        goal_pos: [glf[0], glf[1], glf[2]],
+        goal_dir: [glf[3], glf[4], glf[5]],
+        tolerance: glf[6],
+        speed: glf[7],
+        stance: int(stn.first()?)? as i32,
+        stance_asked: int(stn.get(1)?)? as i32,
+        look_mode: int(at("look")?.first()?)? as i32,
+        aware: [aw[0], aw[1]],
+        path_len,
+        path_tail,
+        leg_from: [leg[0], leg[1], leg[2]],
+        leg_to: [leg[3], leg[4], leg[5]],
+        leg_dot: leg[6],
+        leg_done: leg[7],
+        path_tolerance: leg[8],
+        strafe_time: leg[9],
+        strafe: leg[10],
+        here: hex(at("here")?.first()?)?,
+        face: [face[0], face[1]],
+        thr: [thr[0], thr[1], thr[2], thr[3]],
+        stamp: hex(at("stamp")?.first()?)?,
+        ss: hex(at("ss")?.first()?)?,
+        leg_len: at("ll").and_then(|v| hexf(v.first()?)),
+        fudge_vel_m: at("fv").and_then(|v| Some([hexf(v.first()?)?, hexf(v.get(1)?)?, hexf(v.get(2)?)?])).unwrap_or_default(),
+        dot_limit: at("gx").and_then(|v| hexf(v.first()?)).unwrap_or(0.0),
+        strafe_switch: at("gx").and_then(|v| v.get(1).copied()) == Some("1"),
+    })
+}
+
+/// One AI SEAL's controller on one frame.
+#[derive(Clone, Debug, Default)]
+pub struct SealFrame {
+    pub p: Option<Group>,
+    pub g: Option<Group>,
+    /// the body's place on its `a` line (after its PreTick, the controller's inside it)
+    pub pos_a: Option<[f32; 3]>,
+    pub st_a: Option<i32>,
+    /// the base CSealCtrl::CreepTick's first entry this frame (`K`: after the AI map's line walk and
+    /// the follow's sight test): walk, goal point valid, goal direction valid, m_posW
+    pub creep_base: Option<(bool, bool, bool, [f32; 3])>,
+    /// how many times the base creep ran this frame
+    pub creeps: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub n: usize,
+    pub dt: f32,
+    pub seals: std::collections::BTreeMap<u32, SealFrame>,
+    /// the frame's rand draws: (caller, value)
+    pub rand: Vec<(u32, i32)>,
+}
+
+/// The `[ai]` and `[rand]` lines of a record.
+#[derive(Clone, Debug, Default)]
+pub struct AiRecord {
+    pub seeds: Vec<u32>,
+    /// draws before the first mission frame
+    pub rand_before: Vec<(u32, i32)>,
+    pub frames: Vec<Frame>,
+}
+
+pub fn parse(log: &str) -> AiRecord {
+    let mut r = AiRecord::default();
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[sim] F ") {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            r.frames.push(Frame {
+                n: t.first().and_then(|x| x.parse().ok()).unwrap_or(r.frames.len()),
+                dt: t.get(2).and_then(|x| hexf(x)).unwrap_or(f32::NAN),
+                ..Frame::default()
+            });
+        } else if let Some(rest) = line.strip_prefix("[rand] ") {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.first() == Some(&"seed") {
+                if let Some(s) = t.get(1).and_then(|x| x.parse().ok()) {
+                    r.seeds.push(s);
+                }
+            } else if let (Some(c), Some(v)) = (
+                t.first().and_then(|x| u32::from_str_radix(x, 16).ok()),
+                t.get(1).and_then(|x| x.parse().ok()),
+            ) {
+                match r.frames.last_mut() {
+                    Some(f) => f.rand.push((c, v)),
+                    None => r.rand_before.push((c, v)),
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("[ai] ") {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            let (Some(id), Some(kind)) = (t.first().and_then(|x| x.parse::<u32>().ok()), t.get(1)) else {
+                continue;
+            };
+            let Some(f) = r.frames.last_mut() else { continue };
+            let sf = f.seals.entry(id).or_default();
+            match *kind {
+                "p" => sf.p = group(&t[2..]),
+                "g" => sf.g = group(&t[2..]),
+                "K" => {
+                    sf.creeps += 1;
+                    if sf.creep_base.is_none() {
+                        let b = |k: usize| t.get(k) == Some(&"1");
+                        sf.creep_base = (|| Some((b(2), b(3), b(4), [hexf(t.get(5)?)?, hexf(t.get(6)?)?, hexf(t.get(7)?)?])))();
+                    }
+                }
+                "a" => {
+                    if let Some(i) = t.iter().position(|x| *x == "pos") {
+                        sf.pos_a = (|| Some([hexf(t.get(i + 1)?)?, hexf(t.get(i + 2)?)?, hexf(t.get(i + 3)?)?]))();
+                    }
+                    if let Some(i) = t.iter().position(|x| *x == "st") {
+                        sf.st_a = t.get(i + 1).and_then(|x| x.parse().ok());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    r
+}
+
+/// An AI SEAL's phase lines as a [`Record`]: its `[ai] <id> a..e` lines read as the player's
+/// `[sim] a..e`, under the record's own frame lines -- the body's replay (`crate::mreplay`) runs on
+/// it as on the player's. No pad, layout or `[di]` lines (the grid's queries are not told apart by
+/// SEAL in the record).
+pub fn seal_record(log: &str, id: u32) -> Record {
+    let pre = format!("[ai] {id} ");
+    let mut s = String::with_capacity(log.len() / 8);
+    for line in log.lines() {
+        if line.starts_with("[sim] F ") {
+            s.push_str(line);
+            s.push('\n');
+        } else if let Some(rest) = line.strip_prefix(&pre)
+            && matches!(rest.as_bytes().first(), Some(b'a'..=b'e'))
+            && rest.as_bytes().get(1) == Some(&b' ')
+        {
+            s.push_str("[sim] ");
+            s.push_str(rest);
+            s.push('\n');
+        }
+    }
+    crate::record::parse(&s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtc_seed() {
+        // PLAT_CLOCK 1068508800: 2003-11-11 00:00:00 UTC -> 03 + 11 + 11 = 37 in BCD
+        let bcd = Lcg::bcd_of_unix(1_068_508_800);
+        assert_eq!(bcd, [0, 0, 0, 0x11, 0x11, 0x03]);
+        let (seed, g) = Lcg::from_rtc(bcd);
+        assert_eq!(seed, 37);
+        assert_eq!(g, Lcg(1_138_248_332));
+    }
+
+    #[test]
+    fn turn() {
+        // straight ahead: no turn; behind: the whole rate by the cross product's sign
+        assert_eq!(turn_throttle([0.0, 1.0], [0.0, 0.0, 1.0], 2.0).0, 0.0);
+        assert_eq!(turn_throttle([0.0, 1.0], [1.0, 0.0, -0.1], 2.0).0, 2.0);
+        assert_eq!(turn_throttle([0.0, 1.0], [-1.0, 0.0, -0.1], 2.0).0, -2.0);
+    }
+}
+
+/// One AI SEAL's controller held to the record (see [`replay`]).
+#[derive(Clone, Debug, Default)]
+pub struct SealReport {
+    /// frames with both the entry and the return lines
+    pub frames: usize,
+    /// func_0056C550 from the brain's goals (the `g` line's `thg`) and the entry's throttles,
+    /// against the return's `m_throttle`
+    pub ramp_same: usize,
+    pub ramp_first_diff: Option<(usize, String)>,
+    /// frames the ramp's refusals held (the creep's stamp, bit 0 of m_stamp.m_8)
+    pub ramp_refused: usize,
+    /// frames by mode (`m_3f4` on return)
+    pub modes: std::collections::BTreeMap<u8, usize>,
+    /// CreepTick's goals (mode 6 with the follow creeping, modes 2 and 4) against the `g` line's
+    /// `thg` and goal bits
+    pub creep_same: usize,
+    pub creep_frames: usize,
+    pub creep_first_diff: Option<(usize, String)>,
+    /// PathFollowTick's leg walk (mode 3, the leg the same on entry and return): the goals, the
+    /// leg's dot and done, the side step's time and the fudge push, against the `g` line
+    pub leg_frames: usize,
+    pub leg_same: usize,
+    pub leg_first_diff: Option<(usize, String)>,
+    pub leg_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// mode-3 frames whose leg changed (RouteLegBack, a new route): not compared
+    pub leg_changed: usize,
+}
+
+fn bits4(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The controller's frame for each AI SEAL in `ids` (every one when empty), held to the record:
+/// the ramp on every frame, the creep where the brain creeps.
+pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTreeMap<u32, SealReport> {
+    let mut out: std::collections::BTreeMap<u32, SealReport> = Default::default();
+    // records with the creeps' hooks (`K`) say where the base creep ran; older ones are guessed by mode
+    let has_k = rec.frames.iter().any(|f| f.seals.values().any(|s| s.creeps > 0));
+    for f in &rec.frames {
+        for (&id, sf) in &f.seals {
+            if !ids.is_empty() && !ids.contains(&id) {
+                continue;
+            }
+            let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
+            let r = out.entry(id).or_default();
+            r.frames += 1;
+            *r.modes.entry(g.mode).or_default() += 1;
+            // the ramp
+            if g.stamp & 1 != 0 {
+                r.ramp_refused += 1;
+            } else {
+                let i = ApproachIn {
+                    mode: g.mode,
+                    state: g.state,
+                    look_mode: g.look_mode,
+                    thr: p.thr,
+                    goal: [g.thg[0], g.thg[1], g.thg[2]],
+                    thr3: g.thr[3],
+                };
+                let t = approach(c, &i, f.dt);
+                if bits4(&t) == bits4(&g.thr) {
+                    r.ramp_same += 1;
+                } else if r.ramp_first_diff.is_none() {
+                    r.ramp_first_diff = Some((
+                        f.n,
+                        format!(
+                            "mode {} from {:?} to goals {:?}: ours {:?}, the port's {:?}",
+                            g.mode, p.thr, g.thg, t, g.thr
+                        ),
+                    ));
+                }
+            }
+            // PathFollowTick's leg walk
+            if matches!(p.mode, 3 | 6) && p.mode == g.mode && p.path_len > 0 && sf.creeps == 0 {
+                let same_leg = p.leg_from == g.leg_from && p.leg_to == g.leg_to && p.path_len == g.path_len;
+                if !same_leg {
+                    r.leg_changed += 1;
+                } else if let (Some(pos), Some(ll)) = (sf.pos_a, p.leg_len) {
+                    let cur = p.path_tail[0];
+                    let i = LegIn {
+                        pos,
+                        face: p.face,
+                        leg_from: p.leg_from,
+                        leg_to: p.leg_to,
+                        leg_len: ll,
+                        leg_done: p.leg_done,
+                        leg_dot: p.leg_dot,
+                        strafe_time: p.strafe_time,
+                        speed: p.speed,
+                        thr: [p.thr[0], p.thr[1]],
+                        last: p.path_len == 1,
+                        cur_width: cur.1,
+                        cur_flags: cur.2,
+                        mode: p.mode,
+                        path_tolerance: p.path_tolerance,
+                        goal_type: p.goal_type,
+                        pos_valid: p.pos_valid,
+                        dir_valid: p.dir_valid,
+                        goal_dir: p.goal_dir,
+                        ss: p.ss,
+                        bits: p.bits,
+                        look_mode: p.look_mode,
+                        stance: p.stance,
+                        alert: p.aware[0],
+                        stamp: p.stamp,
+                        body_state: sf.st_a.unwrap_or(0),
+                        dot_limit: p.dot_limit,
+                        strafe_switch: p.strafe_switch,
+                    };
+                    match path_follow_leg(c, &i, f.dt) {
+                        Err(why) => *r.leg_refused.entry(why).or_default() += 1,
+                        Ok(o) => {
+                            r.leg_frames += 1;
+                            let fv = o.push.map_or(p.fudge_vel_m[0], |x| p.fudge_vel_m[0] + x);
+                            let ok = bits4(&o.thg) == bits4(&g.thg[..3])
+                                && o.leg_dot.to_bits() == g.leg_dot.to_bits()
+                                && o.leg_done.to_bits() == g.leg_done.to_bits()
+                                && o.strafe_time.to_bits() == g.strafe_time.to_bits()
+                                && fv.to_bits() == g.fudge_vel_m[0].to_bits();
+                            if ok {
+                                r.leg_same += 1;
+                            } else if r.leg_first_diff.is_none() {
+                                r.leg_first_diff = Some((
+                                    f.n,
+                                    format!(
+                                        "ours {o:?} fv.x {fv}; the port's thg {:?} dot {} done {} strafe {} fv {:?}",
+                                        g.thg, g.leg_dot, g.leg_done, g.strafe_time, g.fudge_vel_m
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // the creep: the follow's (mode 6) and the plain creeps' (2, 4) -- with the goal point
+            // walked only where the AI map's line walk would not drop it (not modelled: refused when
+            // the return lost the point short of its tolerance)
+            if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
+                let i = creep_in_of(p, k, [p.thr[0], p.thr[1]]);
+                let o = creep(c, &i, f.dt);
+                r.creep_frames += 1;
+                let want = [g.thg[0], g.thg[1], g.thg[2]];
+                let same = match o.goal {
+                    Some(t) => bits4(&t) == bits4(&want),
+                    // no goal: nothing set, the goals the last frame's
+                    None => true,
+                };
+                if same {
+                    r.creep_same += 1;
+                } else if r.creep_first_diff.is_none() {
+                    r.creep_first_diff = Some((f.n, format!("{i:?} -> {o:?}; the port's thg {:?} pos_valid {} dir_valid {}", g.thg, g.pos_valid, g.dir_valid)));
+                }
+            } else if sf.creep_base.is_none() && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !has_k {
+                let i = CreepIn {
+                    pos_valid: p.pos_valid,
+                    dir_valid: p.dir_valid,
+                    goal_pos: p.goal_pos,
+                    goal_dir: p.goal_dir,
+                    tolerance: p.tolerance,
+                    speed: p.speed,
+                    pos: [0.0; 3],
+                    face: p.face,
+                    thr: [p.thr[0], p.thr[1]],
+                    walk: false,
+                    mode: p.mode,
+                    alert: p.aware[0],
+                    look_mode: p.look_mode,
+                    navy_seal: p.bits & 2 != 0,
+                };
+                if p.pos_valid {
+                    // the goal point needs the SEAL's place and the line walk: not taken yet
+                    continue;
+                }
+                let o = creep(c, &i, f.dt);
+                r.creep_frames += 1;
+                let want = if p.pos_valid || p.dir_valid {
+                    Some([g.thg[0], g.thg[1], g.thg[2]])
+                } else {
+                    None
+                };
+                let same = o.goal.map(|t| bits4(&t)) == want.map(|t| bits4(&t)) && o.dir_valid == g.dir_valid;
+                if same || (o.goal.is_none() && g.thg[..3].iter().all(|x| *x == 0.0)) {
+                    r.creep_same += 1;
+                } else if r.creep_first_diff.is_none() {
+                    r.creep_first_diff = Some((f.n, format!("{i:?} -> {o:?}; the port's thg {:?} dir_valid {}", g.thg, g.dir_valid)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The base creep's input on a frame the record shows it ran (`K`): the goal as the line walk left it,
+/// the throttles as the brain left them (`thr`: StopThrottles(false) first in PathFollowTick's planning).
+pub fn creep_in_of(p: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+    CreepIn {
+        pos_valid: k.1,
+        dir_valid: k.2,
+        goal_pos: p.goal_pos,
+        goal_dir: p.goal_dir,
+        tolerance: p.tolerance,
+        speed: p.speed,
+        pos: k.3,
+        face: p.face,
+        thr: if p.mode == 3 { [0.0, 0.0] } else { thr },
+        walk: k.0,
+        mode: p.mode,
+        alert: p.aware[0],
+        look_mode: p.look_mode,
+        navy_seal: p.bits & 2 != 0,
+    }
+}
+
+/// One AI SEAL driven: its controller's throttles run free into the body's tick (see [`drive`]).
+#[derive(Clone, Debug, Default)]
+pub struct DriveReport {
+    pub frames: usize,
+    /// the controller's throttles run free (this side's goals where written -- the leg walk, the
+    /// creep -- else the record's `thg`, each frame's ramp from this side's last) against the `a` line's
+    pub thr_same: usize,
+    pub thr_first_diff: Option<(usize, String)>,
+    /// goals this side made, and those taken from the record (the brain not written for that frame)
+    pub goals_ours: usize,
+    pub goals_record: usize,
+    /// PreTick's cuts from this side's throttles against the `a` line's `sthr`; Tick's turn cut
+    pub cut_same: usize,
+    pub cut_first_diff: Option<(usize, String)>,
+    /// frames the controller's PreTick did not ask for the body's tick (the cuts not written)
+    pub cut_idle: usize,
+    pub tick_same: usize,
+    /// velR from this side's turn: (0, rate * m_23c, 0) plus the controller's fudge -- frames whose
+    /// record velR has a fudge counted apart, the record's taken
+    pub velr_same: usize,
+    pub velr_fudged: usize,
+    /// the quaternion run free against the `e` line's
+    pub quat_same: usize,
+    pub quat_first_diff: Option<(usize, String)>,
+    /// the step: m_next_velw = (this side's next quaternion).Apply(the record's velM), f44 = * dT; the
+    /// position run free from the first frame's (x, z: pos += f44 where the body ticked and moved)
+    /// against the `e` line's; `step_same` the frames whose own step (the record's a + this f44)
+    /// lands on the record's e -- the rest a collision's or a ground step's
+    pub step_same: usize,
+    pub pos_same: usize,
+    pub pos_first_diff: Option<(usize, String)>,
+    pub body_idle: usize,
+    /// frames whose quaternion was set outside the body's tick (taken from the record)
+    pub quat_set: usize,
+    /// frames whose place was set between the frames (taken from the record), the first
+    pub pos_set: usize,
+    pub pos_set_first: Option<(usize, String)>,
+    /// frames whose record m_next_velw is not Apply(velM) (a fudge velW), and whose record step
+    /// is not its own f44 (the step's collision, slide or ground push)
+    pub velw_fudged: usize,
+    pub step_moved: usize,
+    pub refused: Option<(usize, &'static str)>,
+}
+
+/// An AI SEAL's frames driven by its controller: the throttles from [`approach`] over this side's
+/// goals ([`path_follow_leg`], [`creep`]; the record's where neither is written for the frame),
+/// then the body as the player's (`crate::body`: PreTick's cuts, Tick's turn cut, velR, the next
+/// quaternion run free, the step through the VU0 program onto a position run free). Taken from the
+/// record, as the player's path takes them: the anims (the blend machine, lane S4) and with them
+/// velM, the cut group, the body's state; the collision (the record does not tell the grid's
+/// queries apart by SEAL).
+pub fn drive(
+    rec: &AiRecord,
+    srec: &Record,
+    id: u32,
+    c: &Consts,
+    turn_rate: f32,
+    vu0: &mut crate::body::Vu0,
+    goals: bool,
+) -> DriveReport {
+    use crate::body::{self, Quat};
+    let mut r = DriveReport::default();
+    let mut thr: Option<[f32; 4]> = None;
+    let mut quat: Option<Quat> = None;
+    let mut pos: Option<[f32; 3]> = None;
+    let mut last_e_quat: Option<[f32; 4]> = None;
+    let mut last_e_pos: Option<[f32; 3]> = None;
+    let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
+    for f in &srec.frames {
+        let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else { continue };
+        let Some(sf) = by_n.get(&f.n).and_then(|af| af.seals.get(&id)) else { continue };
+        let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
+        let (Some(cut), Some(top_a), Some(gate), Some(rthr)) = (&a.cut, &a.top, &a.gate, a.thr) else {
+            r.refused.get_or_insert((f.n, "an a line without the cut/top/gate/thr groups"));
+            continue;
+        };
+        r.frames += 1;
+        // the controller: this side's goals where written, the ramp from this side's last throttles
+        let prev = thr.unwrap_or(p.thr);
+        let mut goal = [g.thg[0], g.thg[1], g.thg[2]];
+        let mut ours = false;
+        if goals {
+            let same_leg = p.leg_from == g.leg_from && p.leg_to == g.leg_to && p.path_len == g.path_len;
+            if matches!(p.mode, 3 | 6) && p.mode == g.mode && p.path_len > 0 && sf.creeps == 0 && same_leg {
+                if let (Some(pp), Some(ll)) = (sf.pos_a, p.leg_len) {
+                    let li = LegIn {
+                        pos: pp,
+                        face: p.face,
+                        leg_from: p.leg_from,
+                        leg_to: p.leg_to,
+                        leg_len: ll,
+                        leg_done: p.leg_done,
+                        leg_dot: p.leg_dot,
+                        strafe_time: p.strafe_time,
+                        speed: p.speed,
+                        thr: [prev[0], prev[1]],
+                        last: p.path_len == 1,
+                        cur_width: p.path_tail[0].1,
+                        cur_flags: p.path_tail[0].2,
+                        mode: p.mode,
+                        path_tolerance: p.path_tolerance,
+                        goal_type: p.goal_type,
+                        pos_valid: p.pos_valid,
+                        dir_valid: p.dir_valid,
+                        goal_dir: p.goal_dir,
+                        ss: p.ss,
+                        bits: p.bits,
+                        look_mode: p.look_mode,
+                        stance: p.stance,
+                        alert: p.aware[0],
+                        stamp: p.stamp,
+                        body_state: sf.st_a.unwrap_or(0),
+                        dot_limit: p.dot_limit,
+                        strafe_switch: p.strafe_switch,
+                    };
+                    if let Ok(o) = path_follow_leg(c, &li, f.dt) {
+                        goal = o.thg;
+                        ours = true;
+                    }
+                }
+            } else if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
+                if let Some(t) = creep(c, &creep_in_of(p, k, [prev[0], prev[1]]), f.dt).goal {
+                    goal = t;
+                    ours = true;
+                }
+            } else if sf.creeps == 0 && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !p.pos_valid {
+                let ci = CreepIn {
+                    pos_valid: false,
+                    dir_valid: p.dir_valid,
+                    goal_pos: p.goal_pos,
+                    goal_dir: p.goal_dir,
+                    tolerance: p.tolerance,
+                    speed: p.speed,
+                    pos: [0.0; 3],
+                    face: p.face,
+                    thr: [prev[0], prev[1]],
+                    walk: false,
+                    mode: p.mode,
+                    alert: p.aware[0],
+                    look_mode: p.look_mode,
+                    navy_seal: p.bits & 2 != 0,
+                };
+                if let Some(t) = creep(c, &ci, f.dt).goal {
+                    goal = t;
+                    ours = true;
+                }
+            }
+        }
+        if ours {
+            r.goals_ours += 1;
+        } else {
+            r.goals_record += 1;
+        }
+        let t = if g.stamp & 1 != 0 {
+            // the creep's stamp turns the throttles (not written): the record's
+            g.thr
+        } else {
+            approach(
+                c,
+                &ApproachIn {
+                    mode: g.mode,
+                    state: g.state,
+                    look_mode: g.look_mode,
+                    thr: prev,
+                    goal,
+                    thr3: g.thr[3],
+                },
+                f.dt,
+            )
+        };
+        thr = Some(t);
+        if bits4(&t) == bits4(&rthr) {
+            r.thr_same += 1;
+        } else if r.thr_first_diff.is_none() {
+            r.thr_first_diff = Some((f.n, format!("ours {t:?}, the port's {rthr:?} (mode {}, goals ours {ours})", g.mode)));
+        }
+        // the body: PreTick writes m_23c/m_240/m_244 only when the controller's PreTick asked for the
+        // body's tick (m_doPostTick), and scales them by m_1368 only for the player
+        let ticked = a.do_post_tick != Some(false);
+        let mut cut = cut.clone();
+        cut.m_1368 = 1.0;
+        let cuts = match body::pre_tick_cuts(t, &cut, a.st, top_a.state, gate.eb8) {
+            Ok(x) => x,
+            Err(why) => {
+                r.refused.get_or_insert((f.n, why));
+                continue;
+            }
+        };
+        if !ticked {
+            r.cut_idle += 1;
+        } else if bits4(&cuts) == bits4(&a.sthr) {
+            r.cut_same += 1;
+        } else if r.cut_first_diff.is_none() {
+            r.cut_first_diff = Some((f.n, format!("{cuts:?}, the port's {:?}", a.sthr)));
+        }
+        let (Some(top_b), Some(cut_b), Some(mv)) = (&b.top, &b.cut, &b.mv) else { continue };
+        let t23c = body::tick_turn_cut(cuts[0], top_b.anim_type, b.st, top_b.state, cut_b.blend_46);
+        if t23c.to_bits() == b.sthr[0].to_bits() {
+            r.tick_same += 1;
+        }
+        let mut vel_r = [0.0f32, turn_rate * t23c, 0.0];
+        // the record's own velR beside its own m_23c: where they part, the AI's fudge velR (m_798,
+        // CSealCtrlAi::Tick) or a blend's turn rides on it -- the record's taken there, ours elsewhere
+        let plain = [0.0f32, turn_rate * b.sthr[0], 0.0];
+        if bits4(&plain) != bits4(&mv.vel_r) {
+            r.velr_fudged += 1;
+            vel_r = mv.vel_r;
+        } else if bits4(&vel_r) == bits4(&mv.vel_r) {
+            r.velr_same += 1;
+        }
+        // PrePostTick sets m_quat from m_next_quat only past its gate (m_f40): an idle body holds it
+        let idle = b.do_post_tick == Some(false) || b.quad.as_ref().is_some_and(|x| x.skip_move) || !b.pp.as_ref().is_some_and(|x| x.f40);
+        // a quaternion set outside the body's tick (the record's a line not the last frame's e: the
+        // mission's start sets each SEAL's from its matrix) is taken
+        let mut q0 = quat.unwrap_or(Quat(a.quat));
+        if let Some(last_e) = last_e_quat
+            && bits4(&last_e) != bits4(&a.quat)
+        {
+            r.quat_set += 1;
+            q0 = Quat(a.quat);
+        }
+        last_e_quat = Some(e.quat);
+        let q = if idle { q0 } else { body::next_quat(&q0, vel_r, f.dt) };
+        if q.bits()[..] == bits4(&e.quat)[..] {
+            r.quat_same += 1;
+        } else if r.quat_first_diff.is_none() {
+            r.quat_first_diff = Some((f.n, format!("{:?}, the port's {:?}", q.0, e.quat)));
+        }
+        quat = Some(q);
+        // a place set between the frames (the last e line's not this a line's): counted and taken,
+        // with its first frame
+        let mut here = pos.unwrap_or(a.pos);
+        if let Some(le) = last_e_pos
+            && (le[0].to_bits() != a.pos[0].to_bits() || le[2].to_bits() != a.pos[2].to_bits())
+        {
+            r.pos_set += 1;
+            r.pos_set_first.get_or_insert((f.n, format!("e ({}, {}) -> a ({}, {})", le[0], le[2], a.pos[0], a.pos[2])));
+            here = a.pos;
+        }
+        last_e_pos = Some(e.pos);
+        if idle {
+            r.body_idle += 1;
+            pos = Some([here[0], e.pos[1], here[2]]);
+        } else {
+            let Some(nv) = vu0.apply(&q, b.vel_m) else {
+                r.refused.get_or_insert((f.n, "the VU0 program did not run"));
+                continue;
+            };
+            // the fudge velW (CSealCtrlAi::Tick's m_780) rides on m_next_velw: counted
+            if bits4(&nv) != bits4(&mv.next_velw) {
+                r.velw_fudged += 1;
+            }
+            if (a.pos[0] + mv.f44[0]).to_bits() != e.pos[0].to_bits() || (a.pos[2] + mv.f44[2]).to_bits() != e.pos[2].to_bits() {
+                r.step_moved += 1;
+            }
+            let f44 = nv.map(|x| x * f.dt);
+            if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
+                r.step_same += 1;
+            }
+            pos = Some([here[0] + f44[0], e.pos[1], here[2] + f44[2]]);
+        }
+        let pz = pos.unwrap();
+        if pz[0].to_bits() == e.pos[0].to_bits() && pz[2].to_bits() == e.pos[2].to_bits() {
+            r.pos_same += 1;
+        } else if r.pos_first_diff.is_none() {
+            r.pos_first_diff = Some((f.n, format!("({}, {}), the port's ({}, {})", pz[0], pz[2], e.pos[0], e.pos[2])));
+        }
+    }
+    r
+}

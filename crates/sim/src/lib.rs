@@ -19,6 +19,7 @@
 //! machine by `mrun::run_posed`.
 
 pub mod blend;
+pub mod ai;
 pub mod body;
 pub mod collide;
 pub mod ctrl;
