@@ -505,7 +505,18 @@ impl Scene {
                 }
             }
         }
+        // the HUD (gopt[0]): its second buffer TexPhase[13][RenderWorld's parity] loaded, the
+        // first (TexPhase[12][parity ^ 1], loaded inside RenderWorld) signalled, phase 12 drawn;
+        // TexHUDSmall (TexPhase[14][0]) loaded, the second signalled, phase 13 drawn; the world's
+        // buffer loaded, TexHUDSmall signalled, phase 14 (this side draws no HUD phase yet)
+        let par = (st.world_result & 1) as usize;
+        let a = &self.engine.assets;
+        self.pipe.fifo_phase(a, 13, par, true);
+        self.pipe.fifo_phase(a, 12, par ^ 1, false);
+        self.pipe.fifo_phase(a, 14, 0, true);
+        self.pipe.fifo_phase(a, 13, par, false);
         self.pipe.fifo_load_phase0(&self.engine.assets);
+        self.pipe.fifo_phase(&self.engine.assets, 14, 0, false);
         // the HUD's phase 14 as far as this side draws it: the letterbox (CLetterBox::Draw, its
         // slide the record's)
         if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
