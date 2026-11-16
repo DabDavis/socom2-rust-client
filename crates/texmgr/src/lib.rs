@@ -179,6 +179,12 @@ pub struct TexManager {
     /// `CWorld::m_TextureDecals` (`AddTextureAssetDecals`: OpenDecals' other materials' textures,
     /// each once).
     pub decals: Vec<TexId>,
+    /// The pipe's overlay (`CPipe::m_overlay`) as RenderWorld's frame finds it: tick state, set by
+    /// the caller (the record's `[ms] O`).
+    pub overlay: Option<TexId>,
+    /// The particles' texture list (`func_00324A60`, Particle::AddDynTexture's): tick state, set by
+    /// the caller (the record's `[ms] P`).
+    pub particles: Vec<TexId>,
 }
 
 /// One texture command (what op 16 and the render pipe issue).
@@ -235,6 +241,8 @@ impl TexManager {
             spec_map: None,
             char_common: vec![],
             decals: vec![],
+            overlay: None,
+            particles: vec![],
         };
         for (l, lib) in assets.libs.iter().enumerate() {
             m.lib_tex.push(m.tex.len());

@@ -104,8 +104,13 @@ impl TextureSource for TexMgr {
         if let Some(lm) = self.m.light_map {
             self.m.add_dyn_tex(buf, lm);
         }
-        // (the pipe's overlay: none modelled) the world's decal textures
+        // the pipe's overlay, the world's decal textures, the particles' textures
+        if let Some(o) = self.m.overlay {
+            self.m.add_dyn_tex(buf, o);
+        }
         let decals = self.m.decals.clone();
         self.m.add_tex_list(buf, &decals, true);
+        let particles = self.m.particles.clone();
+        self.m.add_tex_list(buf, &particles, true);
     }
 }

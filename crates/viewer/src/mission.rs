@@ -25,6 +25,21 @@ pub struct Frame {
     /// at VBlank F) the frame's W line last precedes -- recorded fields and every PLAT_FRAME_EVERY'th
     /// have one. The port is synchronous: a frame's kicks reach the GS before the VBlank after it.
     pub field: Option<u32>,
+    /// `[ms] W ... F <n>`: the vblanks counted when the frame was drawn (its kicks go out in field
+    /// n + 1); records made before the word have none.
+    pub vblank: Option<u32>,
+    /// `[ms] X`: the texture effects' ticks (`CNode::VisualEffectsTick`: zVid.frameNumber, dt) since
+    /// the last frame kept -- the first frame's all of them since DEPLOY.
+    pub ticks: Vec<(u32, f32)>,
+    /// `[ms] L`: the letterbox as CLetterBox::Draw found it after this frame (m_slidedir, m_curpos,
+    /// each bar on).
+    pub letterbox: Option<(i32, f32, bool, bool)>,
+    /// `[ms] A`: the alpha buffer's dynamic list as the port's frame left it (names): checked.
+    pub alpha: Option<(String, Vec<String>)>,
+    /// `[ms] O`: the pipe's overlay texture (`m_overlay`) at the frame.
+    pub overlay: Option<String>,
+    /// `[ms] P`: the particles' texture list at the frame.
+    pub particles: Vec<String>,
 }
 
 /// A world child with a mesh of its own (a SEAL), its tree in preorder.
@@ -49,6 +64,7 @@ fn m16(w: &[u32]) -> [f32; 16] {
 pub fn read(log: &str) -> Vec<Frame> {
     let mut out: Vec<Frame> = vec![];
     let mut after = false;
+    let mut ticks: Vec<(u32, f32)> = vec![];
     for l in log.lines() {
         if l.starts_with("[fe] D ") {
             after = true;
@@ -66,6 +82,10 @@ pub fn read(log: &str) -> Vec<Frame> {
                 for (i, x) in w[16..].iter().enumerate() {
                     params[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
                 }
+                let vblank = match (it.next(), it.next()) {
+                    (Some("F"), Some(v)) => v.parse().ok(),
+                    _ => None,
+                };
                 out.push(Frame {
                     frame_number: n,
                     matrix: m16(&w),
@@ -73,7 +93,45 @@ pub fn read(log: &str) -> Vec<Frame> {
                     seals: vec![],
                     see_regions: None,
                     field: None,
+                    vblank,
+                    ticks: std::mem::take(&mut ticks),
+                    letterbox: None,
+                    alpha: None,
+                    overlay: None,
+                    particles: vec![],
                 });
+            }
+            (Some("[ms]"), Some("X")) => {
+                let (Some(n), Some(dt)) = (it.next().and_then(|s| s.parse().ok()), it.next().and_then(|s| u32::from_str_radix(s, 16).ok())) else {
+                    continue;
+                };
+                ticks.push((n, f32::from_bits(dt)));
+            }
+            (Some("[ms]"), Some("A")) => {
+                let name = it.next().unwrap_or("-").to_string();
+                let _n = it.next();
+                if let Some(f) = out.last_mut() {
+                    f.alpha = Some((name, it.map(String::from).collect()));
+                }
+            }
+            (Some("[ms]"), Some("O")) => {
+                let _on = it.next();
+                if let (Some(f), Some(n)) = (out.last_mut(), it.next()) {
+                    f.overlay = (n != "-").then(|| n.to_string());
+                }
+            }
+            (Some("[ms]"), Some("P")) => {
+                let _n = it.next();
+                if let Some(f) = out.last_mut() {
+                    f.particles = it.map(String::from).collect();
+                }
+            }
+            (Some("[ms]"), Some("L")) => {
+                let _n = it.next();
+                let (Some(dir), Some(pos), Some(a), Some(b)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+                if let (Some(f), Ok(dir), Ok(pos)) = (out.last_mut(), dir.parse(), u32::from_str_radix(pos, 16)) {
+                    f.letterbox = Some((dir, f32::from_bits(pos), a == "1", b == "1"));
+                }
             }
             (Some("[frame]"), Some(path)) => {
                 let n = path.rsplit("frame_").next().and_then(|t| t.split('.').next()).and_then(|t| t.parse().ok());
@@ -111,9 +169,30 @@ pub fn read(log: &str) -> Vec<Frame> {
             _ => {}
         }
     }
-    // the load screen's frames (the menu's world, no SEAL) are not the mission's
-    out.retain(|f| !f.seals.is_empty());
-    out
+    // the load screen's frames (the menu's world, no SEAL) are not the mission's: their ticks
+    // go to the next frame kept
+    // the field each frame went out in: the W line's vblank count + 1 where the record has it
+    // (checked against the [frame] line's inference)
+    for f in out.iter_mut() {
+        if let Some(v) = f.vblank {
+            if let Some(g) = f.field
+                && g != v + 1
+            {
+                eprintln!("[ms] frame {}: the [frame] line says field {g}, the vblank count {}", f.frame_number, v + 1);
+            }
+            f.field = Some(v + 1);
+        }
+    }
+    let mut carry: Vec<(u32, f32)> = vec![];
+    let mut kept = vec![];
+    for mut f in out {
+        carry.append(&mut f.ticks);
+        if !f.seals.is_empty() {
+            f.ticks = std::mem::take(&mut carry);
+            kept.push(f);
+        }
+    }
+    kept
 }
 
 /// The record's tree over a made SEAL's node tree: every node's matrix and active bit by its path of names (the
