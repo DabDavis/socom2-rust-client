@@ -953,6 +953,9 @@ pub struct SealFrame {
     pub creeps: usize,
     /// the AI map's occupied cells (their loc words) as the `p` line found them (`[ai] o`)
     pub occ: Vec<u32>,
+    /// how many times CSealCtrlAi::CreepTick ran this frame (`k`: a path still planning, the
+    /// follow's own creep)
+    pub ai_creeps: usize,
     /// func_0056A760's answers inside the controller's PreTick (`[ai] <id> v <tell> <id>`), in order
     pub veh: Vec<(bool, u32)>,
 }
@@ -1031,6 +1034,7 @@ pub fn parse(log: &str) -> AiRecord {
                     sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
                 }
                 "g" => sf.g = group(&t[2..]),
+                "k" => sf.ai_creeps += 1,
                 "v" => {
                     if let (Some(tl), Some(v)) = (t.get(2), t.get(3).and_then(|x| u32::from_str_radix(x, 16).ok())) {
                         sf.veh.push((*tl == "1", v));
@@ -1492,6 +1496,7 @@ pub fn drive_with(
             && p.mode == g.mode
             && p.path_len > 0
             && sf.creeps == 0
+            && sf.ai_creeps == 0
             && sf.pos_a.is_some()
             && p.leg_len.is_some();
         let mut pft_done = false;

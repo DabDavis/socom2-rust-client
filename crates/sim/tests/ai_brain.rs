@@ -1,7 +1,7 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s7-walk{A,B}),
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s7-walk{C,D}),
 //! SOCOM_AI_IDS (default 6,8,23,3,4,5).
 use sim::{ai, aimap};
 
@@ -9,7 +9,7 @@ use sim::{ai, aimap};
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s7-walkA", "s7-walkB"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s7-walkC", "s7-walkD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')
