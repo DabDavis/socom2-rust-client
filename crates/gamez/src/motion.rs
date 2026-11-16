@@ -75,6 +75,13 @@ pub struct Tuning {
     pub use_vel_y: bool,
     /// A tag this tuning reads was the animation's last item (the game reads past the array).
     pub past_end: bool,
+    /// `m_4a_0`: motion.rdr's `Lateral` (CSealAnim::AnimBlend combines the lateral anims first).
+    pub lateral: bool,
+    /// `m_24`, `m_28`: motion.rdr's `Normalize` marks (func_00548090's span of the root's tilt onto
+    /// the ground): its two items (the second 1 when alone), 0 and 0 for an empty tag, 1 and 1 without
+    /// it, SetDefaults' -1 and -1 for a script motion.rdr does not name; `None` when the tag is the
+    /// animation's last item (the game reads the packed slot past it).
+    pub normalize: Option<(f32, f32)>,
 }
 
 impl Default for Tuning {
@@ -93,6 +100,8 @@ impl Default for Tuning {
             callbacks: false,
             use_vel_y: false,
             past_end: false,
+            lateral: false,
+            normalize: Some((-1.0, -1.0)),
         }
     }
 }
@@ -274,6 +283,17 @@ impl Motion {
     /// name, every unused object but "do_not_use" given an id (and a slot from the top down when
     /// the id is past the parts').
     pub fn add_body(&mut self, tree: &crate::node::Node, parts: &[Option<Part>], ids: &mut BodyIds) {
+        let named: Vec<(i32, Vec<u8>)> = parts
+            .iter()
+            .flatten()
+            .map(|p| (p.id, part_node_name(tree, p).unwrap_or_default()))
+            .collect();
+        self.add_body_named(&named, ids);
+    }
+
+    /// [`Motion::add_body`] over the body's parts in slot order as (id, its node's name) -- a body
+    /// known by its parts' names alone (the sim's record of the player SEAL).
+    pub fn add_body_named(&mut self, parts: &[(i32, Vec<u8>)], ids: &mut BodyIds) {
         for a in 0..2 {
             if a == 1 && self.map.is_none() {
                 continue;
@@ -289,18 +309,16 @@ impl Motion {
                     continue;
                 }
                 c.for_body = vec![None; BODY_OBJECTS as usize];
-                for p in parts.iter() {
-                    let Some(p) = p else { continue };
-                    let slot = p.id as usize;
+                for (id, name) in parts.iter() {
+                    let slot = *id as usize;
                     if slot < c.for_body.len() && c.for_body[slot].is_some() {
                         continue;
                     }
-                    let name = part_node_name(tree, p).unwrap_or_default();
-                    if let Some(o) = c.objects.iter().position(|o| o.name.eq_ignore_ascii_case(&name)) {
+                    if let Some(o) = c.objects.iter().position(|o| o.name.eq_ignore_ascii_case(name)) {
                         c.objects[o].in_use = true;
-                        c.objects[o].body_part_id = p.id as u8;
-                        if (p.id as usize) < c.for_body.len() {
-                            c.for_body[p.id as usize] = Some(o);
+                        c.objects[o].body_part_id = *id as u8;
+                        if slot < c.for_body.len() {
+                            c.for_body[slot] = Some(o);
                         }
                     }
                 }
@@ -414,6 +432,21 @@ fn tuning(anim: &Value, c: &Common, id: i32, maxv: f32, real: &dyn Fn(&[u8]) -> 
     t.callbacks = rdr::findtag(anim, b"zanim_callback").is_some();
     t.vertical = rdr::findtag(anim, b"VerticalMotion").is_some();
     t.use_vel_y = rdr::findtag(anim, b"UseVelY").is_some();
+    t.lateral = rdr::findtag(anim, b"Lateral").is_some();
+    t.normalize = match rdr::findtag(anim, b"Normalize") {
+        None => Some((1.0, 1.0)),
+        Some(rdr::Found::PastEnd) => None,
+        Some(rdr::Found::Value(v)) => {
+            let n = v.count();
+            if n > 0 {
+                let a = v.item(0).map_or(0.0, |x| x.real());
+                let b = if n > 1 { v.item(1).map_or(0.0, |x| x.real()) } else { 1.0 };
+                Some((a, b))
+            } else {
+                Some((0.0, 0.0))
+            }
+        }
+    };
     // a tag's first item: (found, count > 0, Real of item 0)
     let mut past_end = false;
     let mut first = |tag: &[u8]| -> Option<Option<f32>> {
@@ -502,7 +535,7 @@ impl Object {
         Some(std::array::from_fn(|k| (b[k] - a[k]) * t + a[k]))
     }
     /// `GetRotRaw`: the nearer frame close to either, else the two slerped.
-    fn rot_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
+    pub fn rot_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
         if !(0.01..=0.99).contains(&t) {
             return self.rot_fast(f0, f1, t);
         }
@@ -514,7 +547,7 @@ impl Object {
     }
     /// `GetPosFast`: the nearer frame's.
     #[allow(dead_code)]
-    fn pos_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
+    pub fn pos_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
         let i = if self.const_pos {
             0
         } else if t < 0.5 {
@@ -525,7 +558,7 @@ impl Object {
         Some(pos_of(self.pos.get(i..i + 3)?))
     }
     /// `GetRotFast`: `GetRot` of the nearer frame (frame 0 when constant).
-    fn rot_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
+    pub fn rot_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
         let f = if t < 0.5 { f0 } else { f1 };
         let f = if self.const_rot { 0 } else { f as usize };
         Some(rot_of(self.rot.get(4 * f..4 * f + 4)?))

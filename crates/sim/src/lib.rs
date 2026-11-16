@@ -24,6 +24,7 @@ pub mod material;
 pub mod mreplay;
 pub mod mrun;
 pub mod pad;
+pub mod pose;
 pub mod record;
 pub mod replay;
 pub mod stance;

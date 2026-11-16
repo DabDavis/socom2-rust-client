@@ -275,6 +275,136 @@ pub struct Frame {
     pub di: Vec<(usize, String)>,
     /// Lane S4's `k<phase>` lines: the blend machine after each phase.
     pub machine: [Option<crate::machine::Body>; 5],
+    /// Lane S6's `P<tag>` lines (PLAT_POSE_TRACE): the player's parts after func_00577EA0 (`q`),
+    /// Tick_0 (`r`), Tick (`b`) and PrePostTick (`d`).
+    pub pose: Vec<(char, PoseLine)>,
+}
+
+impl Frame {
+    /// The frame's pose line of a tag.
+    pub fn pose(&self, tag: char) -> Option<&PoseLine> {
+        self.pose.iter().find(|(t, _)| *t == tag).map(|(_, p)| p)
+    }
+}
+
+/// A `CLook` as the pose line prints it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    pub curr_dir: [f32; 3],
+    pub goal_dir: [f32; 3],
+    pub rate: f32,
+    pub delta_t: f32,
+    pub frac_t: f32,
+    pub done: bool,
+}
+
+/// One body part on a pose line: its id, live bit, pose, saved pose and its node's translation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PosePart {
+    pub id: i32,
+    pub active: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub saved_pos: [f32; 3],
+    pub saved_rot: [f32; 4],
+    pub node_t: Option<[f32; 3]>,
+}
+
+/// Lane S6's `[sim] P<tag>` line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoseLine {
+    pub animate_me: bool,
+    pub blink_eyes: bool,
+    pub interpolate: bool,
+    pub lean: bool,
+    pub recoil_on: bool,
+    pub recoil: f32,
+    pub interp1: f32,
+    pub interp2: f32,
+    pub m_10d0: f32,
+    /// m_look, m_eyelook, m_blink
+    pub looks: [Look; 3],
+    pub blink_org: i32,
+    pub blink_next: f32,
+    pub look_dir: [f32; 3],
+    pub aim_goal: [f32; 3],
+    pub parts: Vec<PosePart>,
+}
+
+fn pose_line(t: &[&str]) -> Option<PoseLine> {
+    let mut i = 0;
+    let mut nx = || {
+        let v = t.get(i).copied();
+        i += 1;
+        v
+    };
+    if nx()? != "f" {
+        return None;
+    }
+    let b = |s: &str| s == "1";
+    let mut l = PoseLine {
+        animate_me: b(nx()?),
+        blink_eyes: b(nx()?),
+        interpolate: b(nx()?),
+        lean: b(nx()?),
+        recoil_on: b(nx()?),
+        recoil: hexf(nx()?)?,
+        interp1: hexf(nx()?)?,
+        interp2: hexf(nx()?)?,
+        m_10d0: hexf(nx()?)?,
+        ..Default::default()
+    };
+    if nx()? != "lk" {
+        return None;
+    }
+    for k in 0..3 {
+        let mut f = || hexf(nx()?);
+        let curr_dir = [f()?, f()?, f()?];
+        let goal_dir = [f()?, f()?, f()?];
+        let (rate, delta_t, frac_t) = (f()?, f()?, f()?);
+        l.looks[k] = Look {
+            curr_dir,
+            goal_dir,
+            rate,
+            delta_t,
+            frac_t,
+            done: b(nx()?),
+        };
+    }
+    l.blink_org = nx()?.parse().ok()?;
+    l.blink_next = hexf(nx()?)?;
+    l.look_dir = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    l.aim_goal = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    while let Some(w) = nx() {
+        if w != "p" {
+            return None;
+        }
+        let id = nx()?.parse().ok()?;
+        let active = b(nx()?);
+        let mut f = || hexf(nx()?);
+        let pos = [f()?, f()?, f()?];
+        let rot = [f()?, f()?, f()?, f()?];
+        let saved_pos = [f()?, f()?, f()?];
+        let saved_rot = [f()?, f()?, f()?, f()?];
+        let n = nx()?;
+        let node_t = if n == "-" {
+            nx()?;
+            nx()?;
+            None
+        } else {
+            Some([hexf(n)?, hexf(nx()?)?, hexf(nx()?)?])
+        };
+        l.parts.push(PosePart {
+            id,
+            active,
+            pos,
+            rot,
+            saved_pos,
+            saved_rot,
+            node_t,
+        });
+    }
+    Some(l)
 }
 
 /// The record: the controller layout's bytes (`K`) and the frames.
@@ -290,6 +420,10 @@ pub struct Record {
     pub slack: Option<(f32, f32)>,
     /// theCharacterDynamics + 0x44..0x50: SmoothXZThrottles' easing rates.
     pub ease: Option<[f32; 4]>,
+    /// Lane S6's `PN` line: the player's parts (id, its parent's id or -1, its node's name), and
+    /// its character type's name and model when the line has them.
+    pub parts: Vec<(i32, i32, String)>,
+    pub char_type: Option<(String, String)>,
 }
 
 fn f3(t: &[&str]) -> Option<[f32; 3]> {
@@ -550,6 +684,25 @@ pub fn parse(log: &str) -> Record {
                 let i = (kind.as_bytes()[1] - b'a') as usize;
                 if let Some(f) = r.frames.last_mut() {
                     f.machine[i] = crate::machine::Body::parse(t);
+                }
+            }
+            "PN" => {
+                let mut t = t;
+                if t.first() == Some(&"type") && t.len() >= 4 {
+                    r.char_type = Some((t[1].to_string(), t[3].to_string()));
+                    t = &t[4..];
+                }
+                r.parts = t
+                    .iter()
+                    .filter_map(|x| {
+                        let mut it = x.splitn(3, ':');
+                        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.to_string()))
+                    })
+                    .collect();
+            }
+            k if k.len() == 2 && k.starts_with('P') => {
+                if let (Some(f), Some(l)) = (r.frames.last_mut(), pose_line(t)) {
+                    f.pose.push((k.as_bytes()[1] as char, l));
                 }
             }
             "T" => {

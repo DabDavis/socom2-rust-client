@@ -1,0 +1,787 @@
+//! The SEAL's pose per frame (lane S6), written from the decomp's `zseal/seal_anim.cpp` (CSealAnim:
+//! AnimPush, AnimOverlay, CombineRotations, AnimBlend, AnimPop; func_00577EA0 the pose of the top
+//! blend; func_00576860 the blend-in's smoothing), `zbody/body.cpp` (SaveParts, SmoothAnims,
+//! SmoothPart, SetPartActive, OrientParts), `zseal/seal_body.cpp`'s Tick_0 after the pose (the root's
+//! travel kept and its x and z zeroed, the look, the lean into turns) and `zbody/bone_math.cpp`'s
+//! PartInSpace -- the parts (`CBody::m_body_parts`) as the tick leaves them, held to the port's
+//! `[sim] P<tag>` lines (socom-port `PLAT_POSE_TRACE=1`).
+//!
+//! Every float is the game's single precision in the decomp's order: VU0's interpolations as the
+//! port's vu0.c computes them (`sceVu0InterVectorXYZ`: `v1 * r + v2 * (1 - r)`), `func_00309280`
+//! (`a * s + b`), `CQuat::Slerp` (`gamez::motion::slerp`), `CQuat::Mul` / `Normalize`
+//! (`crate::body::Quat`).
+//!
+//! Refused where it is not written: an anim's overlays (the pistol's item anims, the weapon up's
+//! fire pose), the body's overlay (reload, swap: `m_overlay`, func_00576700's eased parts), the
+//! 0x44D400 set's pickup anim, a carry, the look turning (CLook::LookTick while not done, the look
+//! anims' tables for a look off straight ahead), the prone look (anim 82), the pitch (the weapon
+//! up), the recoil's kick, the fast (nearest-frame) readers.
+
+use crate::blend::{ActiveAnim, Blend};
+use crate::body::Quat;
+use crate::record::{PoseLine, PosePart};
+use gamez::motion::{Common, Motion, slerp};
+
+type R<T> = Result<T, &'static str>;
+
+/// `siNumBodyObjects` (OVL1 data 0x3DE1E8).
+pub const N: usize = gamez::chars::BODY_OBJECTS as usize;
+
+/// A body part (`CZBodyPart`): its own id, its parent's, its node's name, the live bit, the pose,
+/// the saved pose (SaveParts') and its node's translation (what AnimPush reads for a part that
+/// keeps its position; OrientParts writes it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub id: i32,
+    pub parent: i32,
+    pub name: String,
+    pub active: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub saved_pos: [f32; 3],
+    pub saved_rot: [f32; 4],
+    pub node_t: Option<[f32; 3]>,
+    /// The rotation last set on its node (OrientParts', func_00548090's for the root).
+    pub node_r: Option<[f32; 4]>,
+}
+
+/// The body's parts: the parts by their own id and `m_body_parts`' slots (SetBodyPart moves the
+/// weapon in hand between its own slot and the weapon's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parts {
+    pub parts: Vec<Option<Part>>,
+    pub slots: [Option<usize>; N],
+}
+
+/// The ids of the named parts the code reads (`m_root`, `m_hips`, ...).
+pub fn named(p: &Parts, name: &str) -> Option<usize> {
+    p.parts.iter().flatten().find(|x| x.name == name).map(|x| x.id as usize)
+}
+
+impl Parts {
+    /// The parts as a record's `PN` line names them and a pose line leaves them (each part in its
+    /// own id's slot).
+    pub fn from_record(names: &[(i32, i32, String)], line: &PoseLine) -> Option<Parts> {
+        let mut parts: Vec<Option<Part>> = vec![None; N];
+        let mut slots = [None; N];
+        for (id, parent, name) in names {
+            let p = line.parts.iter().find(|p| p.id == *id)?;
+            let i = usize::try_from(*id).ok().filter(|&i| i < N)?;
+            parts[i] = Some(Part {
+                id: *id,
+                parent: *parent,
+                name: name.clone(),
+                active: p.active,
+                pos: p.pos,
+                rot: p.rot,
+                saved_pos: p.saved_pos,
+                saved_rot: p.saved_rot,
+                node_t: p.node_t,
+                // (a part's node turns with it: OrientParts, and the root's tilt sets both)
+                node_r: p.node_t.map(|_| p.rot),
+            });
+            slots[i] = Some(i);
+        }
+        Some(Parts { parts, slots })
+    }
+
+    fn part(&self, id: usize) -> Option<&Part> {
+        self.parts.get(id)?.as_ref()
+    }
+    fn part_mut(&mut self, id: usize) -> Option<&mut Part> {
+        self.parts.get_mut(id)?.as_mut()
+    }
+    fn id(&self, name: &str) -> Option<usize> {
+        named(self, name)
+    }
+
+    /// `data_0066ACD0` as func_005483D0 sets it: the root node's matrix row 1 (its up).
+    pub fn root_up(&self) -> Option<[f32; 3]> {
+        let q = self.part(self.id("skel_root")?)?.node_r?;
+        let mut m = [0.0f32; 16];
+        gamez::chars::quat_to_matrix(&q, &mut m);
+        Some([m[4], m[5], m[6]])
+    }
+
+    /// `CBody::SaveParts()`: every part's pose saved.
+    pub fn save(&mut self) {
+        for p in self.parts.iter_mut().flatten() {
+            p.saved_pos = p.pos;
+            p.saved_rot = p.rot;
+        }
+    }
+
+    /// OrientParts as func_005762E0 runs it: every part with an id and a node placed on it (the
+    /// node's translation the part's position).
+    pub fn orient(&mut self) {
+        for p in self.parts.iter_mut().flatten() {
+            if p.id >= 0
+                && let Some(t) = &mut p.node_t
+            {
+                *t = p.pos;
+                p.node_r = Some(p.rot);
+            }
+        }
+    }
+
+    /// `CBody::SmoothPart(t, part)` / SmoothAnims' body: a live part eased from its saved pose
+    /// toward the new one (`sceVu0InterVectorXYZ(pos, saved, pos, t)`, `rot.Slerp(saved, t)`).
+    fn smooth_one(p: &mut Part, t: f32) {
+        if !p.active {
+            return;
+        }
+        let s = 1.0f32 - t;
+        let v: [f32; 3] = std::array::from_fn(|i| {
+            let acc = p.saved_pos[i] * t;
+            acc + p.pos[i] * s
+        });
+        p.pos = v;
+        p.rot = slerp(&p.rot, &p.saved_rot, t);
+    }
+
+    /// `CBody::SmoothAnims(t)`: every live part in the parts' order.
+    pub fn smooth_anims(&mut self, t: f32) {
+        for slot in 0..N {
+            if let Some(i) = self.slots[slot]
+                && let Some(p) = self.parts[i].as_mut()
+            {
+                Parts::smooth_one(p, t);
+            }
+        }
+    }
+
+    /// `CBody::SetPartActive(1, part)` for the named parts.
+    fn set_active(&mut self, name: &str) {
+        if let Some(i) = self.id(name)
+            && let Some(p) = self.part_mut(i)
+        {
+            p.active = true;
+        }
+    }
+
+    /// `CBody::PartInSpace(part, offset, pos, rot)`: the part's spot (offset turned by the part,
+    /// carried up through its parents' positions and rotations) and its rotation in the body.
+    pub fn part_in_space(&self, vu0: &mut crate::body::Vu0, id: usize, offset: Option<[f32; 3]>) -> R<([f32; 3], [f32; 4])> {
+        let mut part = self.part(id).ok_or("PartInSpace of a part the body lacks")?;
+        let mut p = match offset {
+            Some(o) => vu0.apply(&Quat(part.rot), o).ok_or("CQuat::Apply")?,
+            None => [0.0; 3],
+        };
+        let mut q = Quat(part.rot);
+        while part.parent >= 0 {
+            let t = [p[0] + part.pos[0], p[1] + part.pos[1], p[2] + part.pos[2]];
+            let parent = self.part(part.parent as usize).ok_or("a part's parent the body lacks")?;
+            let prot = Quat(parent.rot);
+            p = vu0.apply(&prot, t).ok_or("CQuat::Apply")?;
+            q = prot.mul(&q);
+            part = parent;
+        }
+        let pos = [p[0] + part.pos[0], p[1] + part.pos[1], p[2] + part.pos[2]];
+        Ok((pos, q.normalize().0))
+    }
+
+    /// The first difference against a record's pose line: (part id, what), or None.
+    pub fn diff(&self, line: &PoseLine) -> Option<String> {
+        let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for rp in &line.parts {
+            let Some(p) = self.part(rp.id as usize) else {
+                return Some(format!("part {} not here", rp.id));
+            };
+            let PosePart {
+                active,
+                pos,
+                rot,
+                saved_pos,
+                saved_rot,
+                node_t,
+                ..
+            } = rp;
+            if p.active != *active {
+                return Some(format!("part {} ({}) live {} the port's {}", p.id, p.name, p.active, active));
+            }
+            if b(&p.pos) != b(pos) {
+                return Some(format!("part {} ({}) pos {:?} the port's {:?}", p.id, p.name, p.pos, pos));
+            }
+            if b(&p.rot) != b(rot) {
+                return Some(format!("part {} ({}) rot {:?} the port's {:?}", p.id, p.name, p.rot, rot));
+            }
+            if b(&p.saved_pos) != b(saved_pos) {
+                return Some(format!(
+                    "part {} ({}) saved pos {:?} the port's {:?}",
+                    p.id, p.name, p.saved_pos, saved_pos
+                ));
+            }
+            if b(&p.saved_rot) != b(saved_rot) {
+                return Some(format!(
+                    "part {} ({}) saved rot {:?} the port's {:?}",
+                    p.id, p.name, p.saved_rot, saved_rot
+                ));
+            }
+            if p.node_t.map(|t| b(&t)) != node_t.map(|t| b(&t)) {
+                return Some(format!("part {} ({}) node {:?} the port's {:?}", p.id, p.name, p.node_t, node_t));
+            }
+        }
+        None
+    }
+}
+
+/// One part's record in a blender frame (SOCOM 1's records: the position, the slot, whether the
+/// position is the node's, the rotation).
+#[derive(Clone, Copy, Debug)]
+struct Rec {
+    pos: [f32; 3],
+    id: i16,
+    nopos: bool,
+    rot: [f32; 4],
+}
+
+const REC0: Rec = Rec {
+    pos: [0.0; 3],
+    id: -1,
+    nopos: false,
+    rot: [0.0; 4],
+};
+
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    wt: f32,
+    recs: [Rec; N],
+    lateral: bool,
+}
+
+/// `CSealAnim` (OVL1 bss 0x44CDE0): its eight frames. The records are kept across poses as the
+/// game's are (AnimPush rewrites every record of the frame it takes).
+#[derive(Clone, Debug)]
+pub struct Blender {
+    frames: [Frame; 8],
+    count: usize,
+}
+
+impl Default for Blender {
+    fn default() -> Blender {
+        Blender {
+            frames: [Frame {
+                wt: 0.0,
+                recs: [REC0; N],
+                lateral: false,
+            }; 8],
+            count: 0,
+        }
+    }
+}
+
+/// What the pose reads off the body besides its parts.
+pub struct Ctx<'a> {
+    pub motion: &'a Motion,
+    /// `m_interpolate_animations`: the raw (interpolating) readers.
+    pub interpolate: bool,
+    /// `m_item` (1 the rifle, 2 the pistol) and whether the weapons are changing.
+    pub item: u8,
+    pub changing: bool,
+}
+
+/// The body-part ids of the rifle, the pistol and the weapon (`data_003DF148`, `data_003DF150`,
+/// `data_003DF160`: their names' ids).
+pub const RIFLE: usize = N - 4;
+pub const PISTOL: usize = N - 3;
+pub const WEAPON: usize = N - 1;
+
+fn common<'m>(m: &'m Motion, a: &ActiveAnim) -> R<&'m Common> {
+    a.script
+        .ok_or("an anim without a script")?
+        .get(m)
+        .ok_or("a script the archives lack")
+}
+
+impl Blender {
+    /// `CSealAnim::AnimPush(anim, ffrac, wt, frame)`.
+    fn push(&mut self, cx: &Ctx, parts: &Parts, c: &Common, ffrac: f32, wt: f32, frame: i32) -> R<()> {
+        if self.count >= 8 {
+            return Err("the blender's eight frames full");
+        }
+        if !cx.interpolate {
+            return Err("the fast (nearest-frame) readers: not written");
+        }
+        let next = frame + 1;
+        let f = &mut self.frames[self.count];
+        f.lateral = c.tune.lateral;
+        f.wt = wt;
+        for r in f.recs.iter_mut() {
+            r.id = -1;
+            r.nopos = true;
+        }
+        for n in ["skel_root", "hips", "lbicep", "rbicep", "lshoulder_wgt", "rshoulder_wgt"] {
+            if let Some(i) = parts.id(n) {
+                f.recs[i].nopos = false;
+            } else if n == "skel_root" {
+                return Err("a body without its root");
+            }
+        }
+        for j in (c.body_objects as usize).min(N)..N {
+            f.recs[j].nopos = false;
+        }
+        for j in 0..N {
+            let Some(part) = parts.slots[j].and_then(|i| parts.part(i)) else {
+                continue;
+            };
+            let Some(node_t) = part.node_t else { continue };
+            let Some(Some(o)) = c.for_body.get(j) else { continue };
+            let o = &c.objects[*o];
+            let r = &mut f.recs[j];
+            r.pos = if !r.nopos {
+                o.pos_raw(frame, next, ffrac).ok_or("an object's position track ends")?
+            } else {
+                node_t
+            };
+            r.rot = o.rot_raw(frame, next, ffrac).ok_or("an object's rotation track ends")?;
+            r.id = j as i16;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// `CSealAnim::AnimPop()`: the top frame's records onto the parts in their slots.
+    fn pop(&mut self, parts: &mut Parts) {
+        let f = &self.frames[self.count - 1];
+        for r in f.recs.iter() {
+            if r.id > -1
+                && let Some(i) = parts.slots[r.id as usize]
+                && let Some(p) = parts.parts[i].as_mut()
+            {
+                p.pos = r.pos;
+                p.rot = r.rot;
+            }
+        }
+        self.count -= 1;
+    }
+
+    /// `CSealAnim::CombineRotations(a, b)`.
+    fn combine(&mut self, a: usize, b: usize) {
+        let sum = self.frames[a].wt + self.frames[b].wt;
+        let mut frac = self.frames[b].wt / sum;
+        if frac < 0.0 {
+            frac = 0.0;
+        }
+        if frac > 1.0 {
+            frac = 1.0;
+        }
+        for i in 0..N {
+            let rb = self.frames[b].recs[i];
+            let ra = &mut self.frames[a].recs[i];
+            if ra.id != -1 {
+                if rb.id != -1 {
+                    if frac > 0.001 {
+                        if frac >= 0.999 {
+                            ra.rot = rb.rot;
+                        } else {
+                            ra.rot = slerp(&ra.rot, &rb.rot, frac);
+                        }
+                    }
+                } else {
+                    ra.rot = rb.rot;
+                }
+            }
+        }
+        self.frames[a].wt = sum;
+    }
+
+    /// `CSealAnim::AnimBlend(count)`: the top `count` frames into the lowest of them.
+    fn blend(&mut self, count: usize) {
+        if count < 2 {
+            return;
+        }
+        let base = self.count - count;
+        let wt = self.frames[base].wt;
+        for r in self.frames[base].recs.iter_mut() {
+            if !r.nopos && r.id > -1 {
+                r.pos = r.pos.map(|v| v * wt);
+            }
+        }
+        for k in base + 1..self.count {
+            let w = self.frames[k].wt;
+            for i in 0..N {
+                let src = self.frames[k].recs[i];
+                let dst = &mut self.frames[base].recs[i];
+                if !dst.nopos && dst.id > -1 {
+                    // func_00309280(dst, src, dst, w): src * w + dst
+                    let t: [f32; 3] = std::array::from_fn(|c| src.pos[c] * w);
+                    dst.pos = std::array::from_fn(|c| t[c] + dst.pos[c]);
+                }
+            }
+        }
+        let mut used = [0i32; 10];
+        // the lateral anims first, then the others, then what is left
+        for pass in 0..3 {
+            let mut c = 0;
+            for _ in 0..30 {
+                let mut pick = [0usize; 10];
+                let mut got = 0;
+                for j in 0..self.count {
+                    if used[j] >= 0 {
+                        let take = match pass {
+                            0 => self.frames[j].lateral,
+                            1 => !self.frames[j].lateral,
+                            _ => true,
+                        };
+                        if take {
+                            pick[got] = j;
+                            got += 1;
+                            c += 1;
+                        }
+                        if got >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if c == 2 {
+                    self.combine(pick[0], pick[1]);
+                    used[pick[1]] = -1;
+                } else if c < 2 {
+                    break;
+                }
+                c = 0;
+            }
+        }
+        let left = self.count;
+        let mut j = 0;
+        while j < left {
+            if used[j] == 0 {
+                break;
+            }
+            j += 1;
+        }
+        let last = base;
+        if j != last {
+            for i in 0..N {
+                self.frames[last].recs[i].rot = self.frames[j].recs[i].rot;
+            }
+        }
+        self.count = base + 1;
+    }
+}
+
+/// `func_005763E0(seal, script)`: the weapon in hand put on the slot the script animates.
+fn weapon_slot(parts: &mut Parts, item: u8, c: &Common) -> R<()> {
+    let has = |id: usize| c.for_body.get(id).is_some_and(|o| o.is_some());
+    let (own, part) = match item {
+        1 => (RIFLE, parts.id("rifle")),
+        2 => return Err("the pistol's parts (func_005763E0 with item 2): not written"),
+        _ => return Ok(()),
+    };
+    if has(own) {
+        parts.slots[own] = part;
+        parts.slots[WEAPON] = None;
+    } else if has(WEAPON) {
+        parts.slots[own] = None;
+        parts.slots[WEAPON] = part;
+    }
+    Ok(())
+}
+
+/// func_00577EA0: the SEAL posed from the top blend's anims -- each pushed (its weapon put on its
+/// slot first unless the weapons are changing), the anims blended, the pose popped onto the parts.
+/// `overlay` the body's overlay running (`m_overlay`'s anim and state), `pickup_set` the 0x44D400 set.
+pub fn pose(bl: &mut Blender, cx: &Ctx, parts: &mut Parts, top: &Blend, overlay: bool, pickup_set: bool) -> R<()> {
+    bl.count = 0;
+    let mut n = 0;
+    for a in &top.anims {
+        let c = common(cx.motion, a)?;
+        if !cx.changing {
+            weapon_slot(parts, cx.item, c)?;
+        }
+        bl.push(cx, parts, c, a.ffrac, a.wt, a.frame as i32)?;
+        n += 1;
+        if !a.overlays.is_empty() {
+            return Err("an anim's overlays in the pose (AnimOverlay): not written");
+        }
+    }
+    bl.blend(n);
+    if overlay {
+        return Err("the body's overlay in the pose (reload, swap): not written");
+    }
+    if pickup_set {
+        return Err("the 0x44D400 set's pickup anim over the pose: not written");
+    }
+    bl.pop(parts);
+    Ok(())
+}
+
+/// `quadW(t)`.
+pub fn quad_w(t: f32) -> f32 {
+    if t <= 0.5 {
+        return 2.0 * t * t;
+    }
+    let s = 2.0 * (t - 1.0);
+    1.0 - 0.5 * s * s
+}
+
+/// func_00576860's smoothing, given the body's run-down as it was before (`interp1`, `m_10d0`)
+/// and after (the machine's `interp_rundown`): the blend-in's quadratic weight eases the anims;
+/// the overlay's eased parts refused; once a weight reaches 0, ten parts made live again.
+pub fn smooth(parts: &mut Parts, before: (f32, f32), after: (f32, f32), interp2: f32) -> R<()> {
+    let (i1b, d0b) = before;
+    let (i1, d0) = after;
+    let w_anims = || quad_w(i1 / interp2);
+    let w_over = || quad_w(d0 / 0.4);
+    let mut done = false;
+    if d0b <= 0.0 {
+        if !(i1b > 0.0) {
+            return Ok(());
+        }
+        let w = w_anims();
+        if w == 0.0 {
+            done = true;
+        } else {
+            parts.smooth_anims(w);
+        }
+    } else if !(i1b > 0.0) {
+        if w_over() == 0.0 {
+            done = true;
+        } else {
+            return Err("the overlay's parts eased (func_00576700): not written");
+        }
+    } else if i1 <= 0.0 {
+        if w_over() == 0.0 {
+            done = true;
+        } else {
+            return Err("the overlay's parts eased (func_00576700): not written");
+        }
+    } else {
+        let w = w_anims();
+        if w == 0.0 {
+            done = true;
+        } else {
+            parts.smooth_anims(w);
+        }
+    }
+    if done {
+        for n in [
+            "skel_root",
+            "rifle",
+            "pistol",
+            "weapon",
+            "rthigh",
+            "lthigh",
+            "rcalf",
+            "lcalf",
+            "rfoot",
+            "lfoot",
+        ] {
+            parts.set_active(n);
+        }
+    }
+    Ok(())
+}
+
+/// What Tick_0 reads after the pose.
+pub struct After {
+    /// IsCurrentBlend(0x3DEAE0): the root's rotation the identity.
+    pub eae0: bool,
+    pub animate_me: bool,
+    pub top_state: i32,
+    /// `m_wep_seq.Weight()` (1 under the 0x44D408 set).
+    pub wep_weight: f32,
+    /// CBody::m_state.
+    pub state: i32,
+    /// The top blend is 26 (the prone look's anim).
+    pub blend_26: bool,
+    /// The head's look: its direction and whether it is done.
+    pub look_dir: [f32; 3],
+    pub look_done: bool,
+    pub lean: bool,
+    pub airborne: bool,
+    pub vel_r_y: f32,
+    pub vel_m_z: f32,
+    pub recoil_on: bool,
+    pub recoil: f32,
+    /// CanHeadLook / CanPitch (their anims' Headlooks and pitch flags: not read here).
+    pub can_head_look: Option<bool>,
+}
+
+/// `GetFractionalRotations(v)`: (yaw, pitch) -- only straight ahead written.
+fn straight_ahead(v: [f32; 3]) -> bool {
+    v[0] == 0.0 && v[1] == 0.0 && v[2] == -1.0
+}
+
+/// Tick_0 after the pose (seal_body.cpp, OVL2 0x57A330's tail): the root's place kept (returned:
+/// `RootPrev`), the root's rotation the identity under 0x3DEAE0, its x and z zeroed; then the look
+/// (straight ahead: every look quaternion the identity, the parts unchanged), the pitch (the weapon
+/// down), the recoil (no kick), the lean into turns.
+pub fn after_pose(parts: &mut Parts, a: &After) -> R<[f32; 3]> {
+    let root = parts.id("skel_root").ok_or("no root")?;
+    let prev = parts.part(root).ok_or("no root")?.pos;
+    if a.eae0 {
+        parts.part_mut(root).unwrap().rot = Quat::IDENTITY.0;
+    }
+    {
+        let r = parts.part_mut(root).unwrap();
+        r.pos[0] = 0.0;
+        r.pos[2] = 0.0;
+    }
+    // func_0059B870: the root's move kept in m_alt (the step's: crate::step)
+    if !a.animate_me {
+        return Ok(prev);
+    }
+    if a.top_state != 8 {
+        let w = a.wep_weight;
+        if w == 0.0 || !a.look_done {
+            // LookTick and the look anims, when CanHeadLook
+            if !a.look_done && a.can_head_look != Some(false) {
+                return Err("the head's look turning (CLook::LookTick): not written");
+            }
+            if !straight_ahead(a.look_dir) && a.can_head_look != Some(false) {
+                return Err("a look off straight ahead (GetLookQuat's tables): not written");
+            }
+            // straight ahead: yaw and pitch 0 -- GetLookQuat's Exp of a zero axis, the identity;
+            // the prone look's anim 82 turned by a zero share, the identity
+        }
+        // the eyes and the blink turn parts the body's table lacks (the eyeballs and lids)
+        if !(w <= 0.0) {
+            return Err("the pitch (PitchAnim: the weapon up): not written");
+        }
+    }
+    if a.recoil_on && !(a.recoil < 0.01) {
+        return Err("the recoil's kick (CZSealBody::Recoil): not written");
+    }
+    if a.lean
+        && !a.airborne
+        && a.vel_r_y != 0.0
+        && a.vel_m_z != 0.0
+        && let Some(sl) = parts.id("spinelo")
+    {
+        let ang = a.vel_r_y * (-0.000375f32 * a.vel_m_z);
+        let half = 0.5f32 * ang;
+        let q = Quat([0.0, 0.0, half.sin(), half.cos()]);
+        let p = parts.part_mut(sl).unwrap();
+        p.rot = q.mul(&Quat(p.rot)).normalize().0;
+    }
+    Ok(prev)
+}
+
+/// `CQuat::Align(from, to)` (zmath_main.cpp): about the cross of `from` and the half-way vector.
+pub fn align(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut half = [from[0] + to[0], from[1] + to[1], from[2] + to[2]];
+    if half != [0.0; 3] {
+        // CPnt3D::Normalize
+        let len = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+        if len != 0.0 {
+            let inv = 1.0 / len;
+            half = half.map(|v| v * inv);
+        }
+        let (a, b) = (from, half);
+        let c = [a[1] * b[2] - b[1] * a[2], a[2] * b[0] - b[2] * a[0], a[0] * b[1] - b[0] * a[1]];
+        if c != [0.0; 3] || !(dot(from, to) < 0.0) {
+            return [c[0], c[1], c[2], dot(from, half)];
+        }
+    }
+    if from[0] == 0.0 {
+        [1.0, 0.0, 0.0, 0.0]
+    } else {
+        let inv = 1.0 / (from[0] * from[0] + from[1] * from[1]).sqrt();
+        [from[1] * inv, -from[0] * inv, 0.0, 0.0]
+    }
+}
+
+/// `CPnt3D::Interp(b, t)`: the ends exact, else `a * (1 - t) + b * t`.
+fn interp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let s = 1.0 - t;
+    std::array::from_fn(|i| {
+        let o = a[i] * s;
+        o + b[i] * t
+    })
+}
+
+/// What func_00548090 reads.
+pub struct Tilt {
+    pub airborne: bool,
+    pub top_state: i32,
+    pub tfrac: f32,
+    /// The top blend's first anim's `Normalize` marks (`m_24`, `m_28`).
+    pub marks: Option<(f32, f32)>,
+    /// IsCurrentBlend(0x3DEF08), IsCurrentBlend(19) or (25).
+    pub ef08: bool,
+    pub blend_19_25: bool,
+    /// m_state == stateProne.
+    pub prone: bool,
+    /// m_last_altitude's normal, m_quat (the step's).
+    pub norm: [f32; 3],
+    pub quat: [f32; 4],
+}
+
+/// `func_00548090` (PrePostTick's last pose step, after OrientParts): the root tilted onto the
+/// ground through the top blend's span -- the ground's normal blended in from straight up, turned
+/// into the SEAL's frame, a prone SEAL's eased from the root node's up as the step found it
+/// (`data_0066ACD0`, func_005483D0's), the root part's and its node's turn.
+pub fn tilt(parts: &mut Parts, vu0: &mut crate::body::Vu0, t: &Tilt, up_static: [f32; 3]) -> R<()> {
+    let (a, b) = if !t.airborne {
+        if t.ef08 {
+            (0.5, 0.9)
+        } else {
+            t.marks.ok_or("a Normalize tag read past its array")?
+        }
+    } else if t.top_state == 8 {
+        (0.8, 0.99)
+    } else {
+        return Ok(());
+    };
+    let x = t.tfrac;
+    let w: f32 = if a == b {
+        if x <= a {
+            0.0
+        } else if x > b {
+            1.0
+        } else {
+            return Err("func_00548090's weight unset (equal marks)");
+        }
+    } else if !(b <= a) {
+        if x <= a {
+            0.0
+        } else if x >= b {
+            1.0
+        } else {
+            (x - a) / (b - a)
+        }
+    } else if x <= b {
+        1.0
+    } else if x >= a {
+        0.0
+    } else {
+        1.0 - (x - b) / (a - b)
+    };
+    if w <= 0.0 {
+        return Ok(());
+    }
+    let n = interp([0.0, 1.0, 0.0], t.norm, w);
+    let q = [-t.quat[0], -t.quat[1], -t.quat[2], t.quat[3]];
+    let up = vu0.apply(&Quat(q), n).ok_or("CQuat::Apply")?;
+    let n = if t.prone && !t.blend_19_25 {
+        interp(up_static, up, 0.2)
+    } else {
+        up
+    };
+    let r = align([0.0, 1.0, 0.0], n);
+    let root = parts.id("skel_root").ok_or("no root")?;
+    let p = parts.part_mut(root).unwrap();
+    p.rot = r;
+    p.node_r = Some(r);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quad_weight() {
+        assert_eq!(quad_w(0.0), 0.0);
+        assert_eq!(quad_w(1.0), 1.0);
+        assert_eq!(quad_w(0.5), 0.5);
+    }
+}
