@@ -13,3 +13,5 @@ iso.workspace = true
 
 [dev-dependencies]
 oracle.workspace = true
+gs.workspace = true
+png = "0.18.1"

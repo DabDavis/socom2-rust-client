@@ -1989,9 +1989,11 @@ name = "ui"
 version = "0.1.0"
 dependencies = [
  "gamez",
+ "gs",
  "iso",
  "oracle",
  "pkt",
+ "png",
 ]
 
 [[package]]

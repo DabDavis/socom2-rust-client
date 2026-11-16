@@ -140,6 +140,29 @@ that cannot fail will lie).
     CPipe::Flush left both indices) and `PLAT_VSYNC_HZ=0` (zVid_Swap waits a VBlank).
   - zVid_Swap's zSysFifoEnable spins while VIF1's channel runs: the tick's zSysFifoEnd (its END tag)
     stops it -- call it first, as CCoreState::Tick does.
+- **The front end** (`ui`, ops 21-24; README's rows). Its traps:
+  - The disc ships one locale, STATES; the port's `GetLanguage()` answers it (0). The tables'
+    `m_last` caches cross tables (CStringTables::Find(id) answers the last entry found when the id
+    matches, whatever its table): harmless while the tables' ids do not overlap (UIMn 1-1441, UIMPX
+    2100+, UIX 2201+, HUDC 60000+).
+  - C2DString's packet writer leaves words unwritten (UV's upper pair, the first corner's Z and
+    ADC, the halves above X and Y, the cnt tag's address): the scratchpad's history -- build in a
+    `pkt::spr::Spr` shared with everything else the frame kicks, never in fresh memory.
+  - `s_prim` is c2dstring.cpp's static: the first transparent string's flush ORs alpha blending in
+    FOR GOOD (`string::Statics`); the constructor makes every string transparent, so 0x15E is the
+    steady state, 0x11E only before the first.
+  - `C2DString::GetSpacing` (a newline's step) and the HUD's two row offsets (`s_yoffset0/1`, 0 in
+    the front end; the HUD sets and resets them) are not in the decomp: strings with a newline are
+    refused, the offsets passed in `Screen`.
+  - The oracle's start-up does not run CMission::Init: op 22 registers its reader archives
+    (run/ui and run's readerc.zar) before reading fonts.rdr. A face's texture no loaded library
+    holds is a null handle with height 0 (font_titlebar_01's texture lives in the ui libraries).
+  - The port's front end is NOT field-deterministic before the main menu (the memory card's
+    thread: dlgMenu at field 752, 756 or 757 across runs); after it, on `PLAT_PAD_FIELDS=1`, the
+    screens arrive at the same fields. Record windows inside a screen's steady state.
+  - A top-level TEXT object's string is drawn at its design XPOS/YPOS (the probe finds the packets
+    verbatim); a child's place is its parent node's, and a script can replace a caption
+    (`DescriptionText`): neither is modelled yet.
 - **Speed** (the viewer's frame; README's table). Its traps:
   - `perf` is not allowed here (perf_event_paranoid 3) and the box is shared: wall-clock numbers
     swing 2x with the other lanes' load. Compare builds interleaved (`crates/viewer/tools/
