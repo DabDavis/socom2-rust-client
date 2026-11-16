@@ -618,6 +618,52 @@ pub struct Design {
     pub controls: Vec<Obj>,
     pub objects: Vec<Obj>,
     pub models: Vec<Model>,
+    /// The TELETYPE objects' specs, by object name (`CTtySpec`), in the lists' order.
+    pub ttys: Vec<(Vec<u8>, TtySpec)>,
+}
+
+/// A `CTtySpec`: the text spec's scale, caption and font, then MAXHEIGHT (-1), PULSERATE, SPACING,
+/// INTERVAL, MAXLENGTH, NOCURSOR, FADECURSOR.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TtySpec {
+    pub caption: Vec<u8>,
+    pub scale: f32,
+    pub font: Option<Vec<u8>>,
+    pub max_height: i32,
+    pub pulse_rate: f32,
+    pub spacing: f32,
+    pub interval: f32,
+    pub max_length: f32,
+    pub no_cursor: bool,
+    pub fade_cursor: bool,
+}
+
+/// The TELETYPEs of a list (`CONTROLS` or `OBJECTS`): each item's SPEC read as `CTtySpec(rdr)`.
+fn tty_specs(rdr: &Value, tag: &[u8], out: &mut Vec<(Vec<u8>, TtySpec)>) {
+    let Some(list) = rdr::findtag(rdr, tag).and_then(|f| f.value()) else { return };
+    for item in list.items() {
+        if findstring(item, b"TYPE") != Some(b"TELETYPE") {
+            continue;
+        }
+        let Some(sp) = rdr::findtag(item, b"SPEC").and_then(|f| f.value()) else { continue };
+        let mut h = [-1i32];
+        rdr::find_int(sp, b"MAXHEIGHT", &mut h);
+        out.push((
+            set_name(findstring(item, b"NAME")),
+            TtySpec {
+                caption: findstring(sp, b"CAPTION").unwrap_or(b"").to_vec(),
+                scale: find_real(sp, b"SCALE", 1.0),
+                font: findstring(sp, b"FONT").map(<[u8]>::to_vec),
+                max_height: h[0],
+                pulse_rate: find_real(sp, b"PULSERATE", 0.0),
+                spacing: find_real(sp, b"SPACING", 0.0),
+                interval: find_real(sp, b"INTERVAL", 0.0),
+                max_length: find_real(sp, b"MAXLENGTH", 0.0),
+                no_cursor: has(sp, b"NOCURSOR"),
+                fade_cursor: has(sp, b"FADECURSOR"),
+            },
+        ));
+    }
 }
 
 impl Design {
@@ -712,6 +758,12 @@ impl Design {
             controls,
             objects: objs,
             models,
+            ttys: {
+                let mut t = vec![];
+                tty_specs(rdr, b"CONTROLS", &mut t);
+                tty_specs(rdr, b"OBJECTS", &mut t);
+                t
+            },
         })
     }
 

@@ -120,6 +120,22 @@ pub struct Scene {
     pub char_weapons: Box<dyn Fn(&[u8]) -> Option<Vec<crate::equip::CharWeap>>>,
     /// The custom character types SetMission makes and the equipment handlers change.
     pub loadouts: crate::equip::Loadouts,
+    /// The string tables (`g_stringTables`: UIMn, CMenuState::Init's) for TranslateString.
+    pub tables: crate::loc::Tables,
+    /// A face by name (`C2DFont::Load` over fonts.rdr), for the teletypes' measure.
+    pub fonts: Box<dyn FnMut(&[u8]) -> Option<std::rc::Rc<crate::font::Font>>>,
+    /// Each TELETYPE object's typing (by object index) and its font.
+    pub ttys: Vec<Option<(crate::tty::Tty, std::rc::Rc<crate::font::Font>)>>,
+    /// ON_TTY_DONE events the frame's teletypes raised, run after their tick.
+    pub tty_events: usize,
+}
+
+impl Scene {
+    /// `TranslateString`: a name's string when a table holds it, else the name.
+    pub fn translate(&self, s: &[u8]) -> Vec<u8> {
+        let id = self.tables.id(s);
+        if id > 0 { self.tables.string(id as i32).to_vec() } else { s.to_vec() }
+    }
 }
 
 /// `CPopUpDialog`'s state the scripts reach: its answer's valve (`m_330`), the choice, whether
@@ -267,18 +283,48 @@ impl Host for Scene {
             // CTeleType: Continue (236) taken; the scrolls and Finish (the typing, which only its
             // Tick runs) fall through to CRenderableString's, which takes Caption and Valve
             (Kind::Other("TELETYPE"), 1) => {
+                // SetStringId(id) (the table's text, untranslated) or SetString(name, true)
+                let text = if string_id != 0 {
+                    self.tables.string(string_id as i32).to_vec()
+                } else {
+                    self.translate(&name(z).unwrap_or_default())
+                };
                 self.captions[o] = Some(if string_id != 0 {
                     Caption::Id(string_id)
                 } else {
                     Caption::Text(name(z).unwrap_or_default())
                 });
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.set_string(&text);
+                }
                 Some(true)
             }
             (Kind::Other("TELETYPE"), 2) => {
-                self.captions[o] = Some(Caption::Text(valve_text(z)));
+                let text = valve_text(z);
+                let tx = self.translate(&text);
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.set_string(&tx);
+                }
+                self.captions[o] = Some(Caption::Text(text));
                 Some(true)
             }
-            (Kind::Other("TELETYPE"), 4) => Some(true),
+            // Continue: the #P pause ended
+            (Kind::Other("TELETYPE"), 4) => {
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.pause = 0.0;
+                }
+                Some(true)
+            }
+            // finish: typed out at once (Tick(100000) while any is left), then CRenderableString's
+            // (which does not take it: on to RunUICommand)
+            (Kind::Other("TELETYPE"), 7) => {
+                if let Some(Some((t, f))) = self.ttys.get_mut(o) {
+                    let mut n = 0;
+                    t.finish(f, &mut || n += 1);
+                    self.tty_events += n;
+                }
+                None
+            }
             (Kind::Other("TELETYPE"), _) => None,
             (Kind::Text | Kind::Button | Kind::Image | Kind::Background { .. } | Kind::Fader, _) => None,
             (k, _) => {
@@ -481,6 +527,10 @@ impl Frontend {
                 weapons: crate::equip::Weapons::default(),
                 char_weapons: Box::new(|_| None),
                 loadouts: crate::equip::Loadouts::new(),
+                tables: crate::loc::Tables::default(),
+                fonts: Box::new(|_| None),
+                ttys: vec![],
+                tty_events: 0,
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -538,6 +588,23 @@ impl Frontend {
         }
         self.s.world = w;
         self.s.captions = vec![None; menu.objs.len()];
+        // the TELETYPEs (CTtySpec::CreateDisplayObj: LoadSpec, its font the spec's or the menu's)
+        self.s.ttys = vec![None; menu.objs.len()];
+        for (o, ob) in menu.objs.iter().enumerate() {
+            if ob.kind != Kind::Other("TELETYPE") {
+                continue;
+            }
+            let Some(name) = ob.obj.as_ref().map(|x| x.name.clone()) else { continue };
+            let Some((_, spec)) = d.ttys.iter().find(|t| t.0 == name) else { continue };
+            let face = spec.font.clone().unwrap_or(d.font.clone());
+            let Some(font) = (self.s.fonts)(&face) else {
+                self.z.refused.get_or_insert(format!("the teletype {:?}'s font {:?}", String::from_utf8_lossy(&name), String::from_utf8_lossy(&face)));
+                continue;
+            };
+            let s = &self.s;
+            let t = crate::tty::Tty::load(spec, &|x| s.translate(x));
+            self.s.ttys[o] = Some((t, font));
+        }
         // LoadFromDesign's focus ran inside load_from_design, after the scripts here: the
         // ONACTIVATE actions it set off wait until the scripts are up
         let early = std::mem::take(&mut menu.activated);
@@ -675,6 +742,10 @@ impl Frontend {
         }
         let dt = dt.min(0.05);
         self.z.sched_tick(&mut self.s, dt);
+        // a `finish` command's ON_TTY_DONE (the game runs it inside the command's tick)
+        for _ in 0..std::mem::take(&mut self.s.tty_events) {
+            self.run_event(21, None);
+        }
         self.run_activated();
         if self.s.fade_steps >= 0 {
             opacity += 2.0 * dt;
@@ -713,8 +784,17 @@ impl Frontend {
             }
             self.s.stack.handle();
         }
-        // the pop-up's tick, the objects' (m_6d4: not modelled) and the buttons' ticks: the
-        // pulses, the pressed state's end
+        // the pop-up's tick, the objects' (m_6d4: the teletypes' typing, each ON_TTY_DONE run
+        // as it is raised) and the buttons' ticks: the pulses, the pressed state's end
+        for o in 0..self.s.ttys.len() {
+            let mut n = 0;
+            if let Some(Some((t, f))) = self.s.ttys.get_mut(o) {
+                t.tick(dt, f, &mut || n += 1);
+            }
+            for _ in 0..n {
+                self.run_event(21, None);
+            }
+        }
         for o in self.s.menu.buttons.clone() {
             self.s.menu.tick_button(o, dt);
         }
@@ -854,6 +934,19 @@ impl Frontend {
         let w2 = weapons.clone();
         fe.s.char_weapons = Box::new(move |n: &[u8]| chars.find(n).map(|i| crate::equip::type_weapons(&chars.types[i], &w2)));
         fe.s.weapons = weapons;
+        // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
+        fe.s.tables.load(&mut files3, "UIMn", 0);
+        let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
+        let libs = crate::assets::TexLibs::font_library(&mut files3);
+        let mut cache: Vec<(Vec<u8>, Option<std::rc::Rc<crate::font::Font>>)> = vec![];
+        fe.s.fonts = Box::new(move |n: &[u8]| {
+            if let Some(c) = cache.iter().find(|c| c.0 == n) {
+                return c.1.clone();
+            }
+            let f = crate::font::Font::load(&fonts_rdr, n, &|t| libs.font_tex(t)).map(std::rc::Rc::new);
+            cache.push((n.to_vec(), f.clone()));
+            f
+        });
         Some(fe)
     }
 
