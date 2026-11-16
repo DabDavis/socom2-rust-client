@@ -40,6 +40,7 @@ fn main() {
             seen += 1;
         }
         let menu = fe.drawn_menu(&front.tables);
+        front.sync_models(&menu, &fe.model_nodes);
         let at = (f.field as i64 + shift) as u32;
         let screen = String::from_utf8_lossy(fe.screens.last().map_or(&b"?"[..], |s| &s.1)).trim_end_matches(".rdr").to_string();
         if !fields.contains(&at) || only.is_some_and(|o| o != at) {

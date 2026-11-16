@@ -32,6 +32,12 @@ pub trait Host {
     /// The translation row (`m_matrix.m_matrix[3]`).
     fn position(&self, n: NodeId) -> [f32; 3];
     fn set_position(&mut self, n: NodeId, p: [f32; 3]);
+    /// `CNode::GetRotation(CQuat *)` (`CMatrix::ToQuat`); `None` where the host keeps no matrix.
+    fn rotation(&self, _n: NodeId) -> Option<[f32; 4]> {
+        None
+    }
+    /// `CNode::SetRotation(const CQuat &)` (`CQuat::ToMatrix`: the 3x3 part).
+    fn set_rotation(&mut self, _n: NodeId, _q: [f32; 4]) {}
     /// Whether the node's first visual is a 2D object (`GetCommandC2D`).
     fn has_c2d(&self, n: NodeId) -> bool;
     /// `c2d->TickZAnimCmd(cmd, dT, &done)`: `Some(done)` when the object took the command.
@@ -1149,9 +1155,28 @@ impl Zanim {
                 }
             }
         }
-        if flags & 0x40 != 0 || flags & 0x200 != 0 && rd16(&self.anims[a].seq, pc + 0x30) != 0 {
-            // a rotation or a scale: the node's own (CNode::GetRotation/SetScale) not modelled
-            // yet -- the timing holds, the node is not turned
+        if flags & 0x40 != 0 {
+            // the start: the node's own rotation, or (0x20) the record's set on it
+            if flags & 1 == 0 && flags & 0x20 != 0 {
+                let s = &self.anims[a].seq;
+                let q = [rdf(s, pc + 0x10), rdf(s, pc + 0x14), rdf(s, pc + 0x18), rdf(s, pc + 0x1C)];
+                host.set_rotation(n, q);
+            } else {
+                let Some(q) = host.rotation(n) else {
+                    self.refuse("OBJECT_MOTION_FROM_TO turning a node the host keeps no matrix for".into());
+                    return;
+                };
+                for k in 0..4 {
+                    wrf(&mut self.anims[a].seq, pc + 0x10 + 4 * k, q[k]);
+                }
+            }
+            if flags & 0x80 != 0 {
+                self.refuse("OBJECT_MOTION_FROM_TO to a node's rotation".into());
+                return;
+            }
+        }
+        if flags & 0x200 != 0 && rd16(&self.anims[a].seq, pc + 0x30) != 0 {
+            // a scale: CNode::GetScale/SetScale not modelled yet -- the timing holds
         }
     }
 
@@ -1415,7 +1440,14 @@ impl Zanim {
         let p = if pos != 0 { Some(pc + pos) } else { None };
         let to_node = p.is_some_and(|p| self.anims[a].seq[p] & 2 != 0);
         let s = &self.anims[a].seq;
+        // the turn's goal: the record's, or (1) it after the start
+        let quat = |o: usize| [rdf(s, pc + o), rdf(s, pc + o + 4), rdf(s, pc + o + 8), rdf(s, pc + o + 12)];
+        let (qfrom, qto) = (quat(0x10), quat(0x20));
+        let goal = if flags & 1 != 0 { gamez::chars::quat_mul(&qto, &qfrom) } else { qto };
         if done {
+            if flags & 0x40 != 0 {
+                host.set_rotation(n, goal);
+            }
             if (flags & 0x418 != 0 || to_node) && flags & 0x2000 == 0 {
                 if let Some(p) = p {
                     let from = [rdf(s, p + 4), rdf(s, p + 8), rdf(s, p + 12)];
@@ -1430,6 +1462,11 @@ impl Zanim {
                 let c = host.position(n);
                 host.set_position(n, [c[0] + v[0] * step, c[1] + v[1] * step, c[2] + v[2] * step]);
             }
+        }
+        if !done && flags & 0x40 != 0 {
+            // CQuat::Slerp of the start towards the goal at the command's time
+            let at = step + t;
+            host.set_rotation(n, gamez::motion::slerp(&qfrom, &goal, at / time));
         }
         done
     }

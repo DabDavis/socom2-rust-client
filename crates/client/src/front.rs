@@ -61,6 +61,8 @@ pub struct Front {
     /// menu draws no such string (fields 960-1162) -- which side differs is not settled (an oracle
     /// op reading the TEXT's string would), so the text is refused, as the walk's other unknowns.
     pub draw_uivars: bool,
+    /// The world's children PrepModels added for the screen (`m_modelNodes`), by index.
+    pub models: Vec<usize>,
     /// Fonts loaded (by face).
     font_cache: FontCache,
 }
@@ -95,6 +97,9 @@ impl Front {
             }
         }
         let draw = Draw2d::new(&mut tx.m);
+        // thePipe.m_714 (m_doUI) = 1
+        pipe.do_ui = true;
+        pipe.landmark_far = Some(landmark_far_plane(&world)?);
         pipe.set_textures(Box::new(tx), &eng.assets);
         let arch = RdrArchives::front_end(&mut files);
         let fonts = arch.read("fonts.rdr").ok_or("fonts.rdr")?;
@@ -114,6 +119,7 @@ impl Front {
             camera,
             vars: std::cell::RefCell::new(vars),
             draw_uivars: false,
+            models: vec![],
             font_cache: Default::default(),
         })
     }
@@ -138,7 +144,70 @@ impl Front {
                 tm(pipe).hookup_lib(l).map_err(|e| format!("{e:?}"))?;
             }
         }
+        self.prep_models(d)?;
         Ok(())
+    }
+
+    /// `CGameMenu::PrepModels`: each design model made an instance (`CreateInstance(name, &pos)`:
+    /// at (320 + azimuth, elev, 320 - distance)), dynamically lit through its tree, named, added to
+    /// the world (its grid cells), its descendants' visual flags set, turned by `SetRotation` of
+    /// the design's angles. The last screen's are taken out of the world first (the menu's
+    /// unload deletes them).
+    pub fn prep_models(&mut self, d: &Design) -> Result<(), String> {
+        for &c in self.models.iter().rev() {
+            self.world.cells.remove(c);
+            self.world.tree.children.remove(c);
+        }
+        self.models.clear();
+        for m in &d.models {
+            if m.use_model_uivar {
+                return Err("a model named by a UI variable".into());
+            }
+            let Some(at) = self.eng.assets.find_model(&m.model) else { continue };
+            let Some(mut node) = self.eng.assets.instance_of(at) else { continue };
+            let mut mx = node.matrix();
+            mx[12] = 320.0 + m.azimuth;
+            mx[13] = m.elev;
+            mx[14] = 320.0 - m.distance;
+            node.walk_mut(&mut |n| n.set_flags(n.flags() | gamez::node::F_DYNAMIC_LIGHT));
+            node.name = m.name.clone();
+            descendant_visuals(&mut node);
+            ui::menu::set_rotate(&mut mx, [m.rot_x; 3]);
+            node.set_matrix(&mx);
+            let i = self.world.tree.children.len();
+            self.world.cells.insert(i, &node.matrix(), &node.bbox());
+            self.world.tree.children.push(node);
+            self.models.push(i);
+        }
+        Ok(())
+    }
+
+    /// The models' nodes as the scripts left them (`ui::fe`'s menu nodes for each instance's tree,
+    /// in the tree's order): each matrix and active flag copied into the world's instance.
+    pub fn sync_models(&mut self, menu: &Menu, model_nodes: &[(usize, gamez::node::Node)]) {
+        let mut src = model_nodes.iter();
+        for &c in &self.models {
+            let mut moved = false;
+            self.world.tree.children[c].walk_mut(&mut |n| {
+                if let Some((k, _)) = src.next() {
+                    let m = menu.nodes[*k].matrix;
+                    if m != n.matrix() {
+                        n.set_matrix(&m);
+                        moved = true;
+                    }
+                    let f = n.flags();
+                    let on = menu.nodes[*k].active;
+                    n.set_flags(if on { f | gamez::node::F_ACTIVE } else { f & !gamez::node::F_ACTIVE });
+                }
+            });
+            if moved {
+                // SetPosition's UpdateGrid: the node's cells again
+                let n = &self.world.tree.children[c];
+                let (m, b) = (n.matrix(), n.bbox());
+                self.world.cells.remove(c);
+                self.world.cells.insert(c, &m, &b);
+            }
+        }
     }
 
     /// One root's walk (`RenderUiNode`) then `m_buffer[0]->Load(true)` and `ClearSaved`: what
@@ -201,6 +270,52 @@ impl Front {
         feed(pipe, fore);
         st
     }
+}
+
+/// `CCamera::GetLandmarkFarPlane(world)` for the world's camera as loaded: twice the largest
+/// landmark's radius (`GetRadiusSq`: the further bbox corner from the origin), at least the grid's
+/// diagonal across x/z, four times the camera's far plane when that is further.
+pub fn landmark_far_plane(world: &World) -> Result<f32, String> {
+    let mut max_r = 0f32;
+    for l in &world.landmarks {
+        let b = l.bbox();
+        let a = (b[0] * b[0] + b[1] * b[1]) + b[2] * b[2];
+        let c = (b[3] * b[3] + b[4] * b[4]) + b[5] * b[5];
+        let r = a.max(c);
+        if r > max_r {
+            max_r = r;
+        }
+    }
+    let mut f = 2.0 * max_r.sqrt();
+    let g = &world.cells;
+    let xx = 0.0 - g.dim * g.cx as f32;
+    let zz = 0.0 - g.dim * g.cy as f32;
+    let diag = (xx * xx + zz * zz).sqrt();
+    if diag > f {
+        f = diag;
+    }
+    let mut cam = pkt::camera::Camera::new();
+    match &world.camera {
+        Some(Ok(p)) => cam.load(p),
+        _ => return Err("the ui world has no camera".into()),
+    }
+    let far = cam.p[pkt::camera::p::FAR];
+    if far > f {
+        f = 4.0 * far;
+    }
+    Ok(f)
+}
+
+/// `CNode::SetDescendantVisuals(true)`: a node has visuals when it or a descendant has one.
+fn descendant_visuals(n: &mut gamez::node::Node) -> bool {
+    let mut any = false;
+    for c in &mut n.children {
+        any |= descendant_visuals(c);
+    }
+    let has = !n.visuals.is_empty() || any;
+    let f = n.flags();
+    n.set_flags(if has { f | gamez::node::F_HAS_VISUALS } else { f & !gamez::node::F_HAS_VISUALS });
+    has
 }
 
 type FontCache = std::cell::RefCell<std::collections::HashMap<Vec<u8>, Option<Font>>>;

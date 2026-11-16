@@ -409,6 +409,11 @@ pub struct Pipeline {
     reads: pkt::vif::Reads,
     /// The SEALs' state across frames.
     pub chars: CharState,
+    /// `CPipe::m_doUI`: the front end's (translucent visuals drawn at once; [`pkt::frame::Frame::do_ui`]).
+    pub do_ui: bool,
+    /// `CCamera::m_landmark_far_plane` as `GetLandmarkFarPlane` left it (`None`: the constructor's
+    /// 300, which RenderWorld's frames otherwise keep).
+    pub landmark_far: Option<f32>,
     /// The frame's palette matrices for the VIF walk.
     palettes: pkt::vif::Palettes,
 }
@@ -444,6 +449,8 @@ impl Pipeline {
             worker: None,
             reads: Default::default(),
             chars: CharState::default(),
+            do_ui: false,
+            landmark_far: None,
             palettes: Default::default(),
         };
         let w = p.zvid.swap(false, true);
@@ -786,6 +793,13 @@ impl Pipeline {
             }
         };
         fr.selects = sel.as_deref();
+        fr.do_ui = self.do_ui;
+        if let Some(f) = self.landmark_far {
+            // the camera's GetLandmarkFarPlane (the menu's start-up): Update again with it
+            fr.cam.landmark_far = f;
+            fr.cam.update();
+            fr.cam.set_camera_regions(regions);
+        }
         fr.in_view = std::mem::take(&mut self.chars.in_view);
         fr.palettes = std::mem::take(&mut self.chars.palettes);
         fr.lods = std::mem::take(&mut self.chars.lods);

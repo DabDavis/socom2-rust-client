@@ -185,6 +185,12 @@ impl Host for Scene {
     fn set_position(&mut self, n: NodeId, p: [f32; 3]) {
         self.menu.set_position(n, p[0], p[1], p[2]);
     }
+    fn rotation(&self, n: NodeId) -> Option<[f32; 4]> {
+        Some(crate::menu::to_quat(&self.menu.nodes[n].matrix))
+    }
+    fn set_rotation(&mut self, n: NodeId, q: [f32; 4]) {
+        gamez::chars::quat_to_matrix(&q, &mut self.menu.nodes[n].matrix);
+    }
     fn has_c2d(&self, n: NodeId) -> bool {
         self.menu.nodes[n].visual.is_some()
     }
@@ -483,6 +489,8 @@ impl Frontend {
             let n = add_tree(&mut menu, w, &tree, &mut self.model_nodes);
             menu.nodes[n].name = m.name.clone();
             menu.set_position(n, 320.0 + m.azimuth, m.elev, 320.0 - m.distance);
+            // SetRotation(rot): the design's x, y, z (all three ROTZ's, as LoadFromRdr leaves them)
+            crate::menu::set_rotate(&mut menu.nodes[n].matrix, [m.rot_x; 3]);
         }
         self.s.world = w;
         self.s.captions = vec![None; menu.objs.len()];
@@ -926,6 +934,8 @@ pub mod record {
 fn add_tree(menu: &mut Menu, parent: NodeId, t: &gamez::node::Node, out: &mut Vec<(NodeId, gamez::node::Node)>) -> NodeId {
     menu.nodes.push(crate::menu::Node::new_named(&t.name));
     let n = menu.nodes.len() - 1;
+    // the instance's node: its own matrix (CreateInstance copies the model's)
+    menu.nodes[n].matrix = t.matrix();
     menu.add_child(parent, n);
     let mut plain = t.clone();
     plain.children.clear();

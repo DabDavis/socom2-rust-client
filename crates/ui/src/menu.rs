@@ -523,6 +523,56 @@ impl Menu {
     }
 }
 
+/// `CMatrix::ToQuat` (Shoemake: from the trace when it is positive, else from the largest diagonal
+/// element), the quaternion as (x, y, z, w).
+pub fn to_quat(m: &M44) -> [f32; 4] {
+    let a = |r: usize, c: usize| m[4 * r + c];
+    let tr = (a(0, 0) + a(1, 1)) + a(2, 2);
+    let mut q = [0f32; 4];
+    if tr > 0.0 {
+        let s = (tr + 1.0).sqrt();
+        q[3] = 0.5 * s;
+        let s = 0.5 / s;
+        q[0] = s * (a(1, 2) - a(2, 1));
+        q[1] = s * (a(2, 0) - a(0, 2));
+        q[2] = s * (a(0, 1) - a(1, 0));
+    } else {
+        const NEXT: [usize; 3] = [1, 2, 0];
+        let mut i = 0;
+        if a(1, 1) > a(0, 0) {
+            i = 1;
+        }
+        if a(2, 2) > a(i, i) {
+            i = 2;
+        }
+        let j = NEXT[i];
+        let k = NEXT[j];
+        let s = (((a(i, i) + 1.0) - a(j, j)) - a(k, k)).sqrt();
+        q[i] = 0.5 * s;
+        let s = 0.5 / s;
+        q[j] = s * (a(j, i) + a(i, j));
+        q[k] = s * (a(k, i) + a(i, k));
+        q[3] = s * (a(j, k) - a(k, j));
+    }
+    q
+}
+
+/// `CMatrix::SetRotate(euler)`: the 3x3 part from angles (x, y, z).
+pub fn set_rotate(m: &mut M44, e: [f32; 3]) {
+    let (sx, cx) = (e[0].sin(), e[0].cos());
+    let (sy, cy) = (e[1].sin(), e[1].cos());
+    let (sz, cz) = (e[2].sin(), e[2].cos());
+    m[0] = cz * cy + sz * (sy * sx);
+    m[1] = sz * cx;
+    m[2] = -cz * sy + cy * sz * sx;
+    m[4] = -(cy * sz) + cz * (sy * sx);
+    m[5] = cz * cx;
+    m[6] = sz * sy + sx * (cz * cy);
+    m[8] = cx * sy;
+    m[9] = -sx;
+    m[10] = cx * cy;
+}
+
 /// `CMatrix::Transform` of a point (row 3 the translation).
 pub fn transform(m: &M44, p: [f32; 3]) -> [f32; 3] {
     vu0::transform3(m, &p)

@@ -427,7 +427,7 @@ pub struct Cast {
 // the quaternion helpers as zmath_main.cpp and the port's vu0.c compute them
 
 /// `CQuat::Mul` (sceVu0OuterProduct, ScaleVector, AddVector, InnerProduct in their order).
-fn quat_mul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+pub fn quat_mul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
     let mut o = [
         a[1] * b[2] - b[1] * a[2],
         a[2] * b[0] - b[2] * a[0],
