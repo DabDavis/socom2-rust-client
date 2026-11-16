@@ -163,10 +163,13 @@ impl Vif1 {
                 let mut e = [0u32; 4];
                 for (k, ek) in e.iter_mut().enumerate().take((nel + (vn == 2) as u32) as usize) {
                     let q = src + k * (4 >> vl);
+                    // (q is a multiple of the element's size: a 32-bit element is a buffer word,
+                    // a 16-bit one half of one)
+                    let word = |i: usize| self.buf.get(i / 4).copied().unwrap_or(0);
                     *ek = match vl {
-                        0 => u32::from_le_bytes([self.buf_byte(q), self.buf_byte(q + 1), self.buf_byte(q + 2), self.buf_byte(q + 3)]),
+                        0 => word(q),
                         1 => {
-                            let x = self.buf_byte(q) as u32 | (self.buf_byte(q + 1) as u32) << 8;
+                            let x = (word(q) >> ((q & 2) * 8)) & 0xFFFF;
                             if usn { x } else { x as u16 as i16 as i32 as u32 }
                         }
                         _ => {

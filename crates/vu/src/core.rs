@@ -10,6 +10,7 @@
 //! memories and the start pc carry a launch's input.
 
 use crate::float as fl;
+use crate::float::hw as fh;
 use crate::tables::*;
 
 /// Data memory, in quadwords.
@@ -751,7 +752,7 @@ struct Branch {
 }
 
 /// The condition on VI values (each read as its low 16 bits, signed).
-#[inline]
+#[inline(always)]
 fn cond_eval(b: &Branch, vi: &[u32; 16]) -> bool {
     let v = |r: usize| vi[r] as u16 as i16 as i32;
     match b.name {
@@ -927,7 +928,7 @@ fn fmul<const NEAR: bool>(a: u32, b: u32) -> u32 {
     if NEAR {
         near(fl::clamp(a), fl::clamp(b), |x, y| x * y)
     } else {
-        fl::mul(a, b)
+        fh::mul(a, b)
     }
 }
 #[inline(always)]
@@ -935,15 +936,30 @@ fn fadd<const NEAR: bool>(a: u32, b: u32) -> u32 {
     if NEAR {
         near(fl::clamp(a), fl::clamp(b), |x, y| x + y)
     } else {
-        fl::add(a, b)
+        fh::add(a, b)
     }
 }
+#[inline]
+fn fdiv<const NEAR: bool>(a: u32, b: u32) -> u32 {
+    if NEAR { fl::div(a, b) } else { fh::div(a, b) }
+}
+
+#[inline]
+fn fsqrt<const NEAR: bool>(a: u32) -> u32 {
+    if NEAR { fl::sqrt(a) } else { fh::sqrt(a) }
+}
+
+#[inline]
+fn fftoi<const NEAR: bool>(a: u32, shift: u32) -> u32 {
+    if NEAR { fl::ftoi(a, shift) } else { fh::ftoi(a, shift) }
+}
+
 #[inline(always)]
 fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
     if NEAR {
         near(fl::clamp(a), fl::clamp(b), |x, y| x - y)
     } else {
-        fl::sub(a, b)
+        fh::sub(a, b)
     }
 }
 
@@ -1037,7 +1053,7 @@ fn step<const NEAR: bool>(
                     if has(d, c) {
                         uout[c] = match o.uop {
                             U_ABS => a[c] & 0x7FFF_FFFF,
-                            U_FTOI => fl::ftoi(a[c], o.uparam as u32),
+                            U_FTOI => fftoi::<NEAR>(a[c], o.uparam as u32),
                             _ => fl::itof(a[c], o.uparam as u32),
                         };
                     }
@@ -1092,11 +1108,11 @@ fn step<const NEAR: bool>(
                     }
                     match o.uop {
                         // four lanes at once (the dest's are kept: the others are never read)
-                        U_ADD if !NEAR => uout = fl::add4(a, b),
-                        U_SUB if !NEAR => uout = fl::sub4(a, b),
-                        U_MUL if !NEAR => uout = fl::mul4(a, b),
-                        U_MADD if !NEAR => uout = fl::madd4(acc, a, b),
-                        U_MSUB if !NEAR => uout = fl::msub4(acc, a, b),
+                        U_ADD if !NEAR => uout = fh::add4(a, b),
+                        U_SUB if !NEAR => uout = fh::sub4(a, b),
+                        U_MUL if !NEAR => uout = fh::mul4(a, b),
+                        U_MADD if !NEAR => uout = fh::madd4(acc, a, b),
+                        U_MSUB if !NEAR => uout = fh::msub4(acc, a, b),
                         U_ADD => lanes!(|x, y, c| fadd::<NEAR>(x, y)),
                         U_SUB => lanes!(|x, y, c| fsub::<NEAR>(x, y)),
                         U_MUL => lanes!(|x, y, c| fmul::<NEAR>(x, y)),
@@ -1224,18 +1240,18 @@ fn step<const NEAR: bool>(
             L_XTOP => viw!(it, st.top),
             L_XITOP => viw!(it, st.itop),
             L_XGKICK => kick(mem, vi[is_] & (MEMQ as u32 - 1), kicks),
-            L_DIV => r.q_next = fl::div(st.vf[sr][fsf], st.vf[t][ftf]),
-            L_RSQRT => r.q_next = fl::div(st.vf[sr][fsf], fl::sqrt(st.vf[t][ftf])),
-            L_SQRT => r.q_next = fl::sqrt(st.vf[t][ftf]),
+            L_DIV => r.q_next = fdiv::<NEAR>(st.vf[sr][fsf], st.vf[t][ftf]),
+            L_RSQRT => r.q_next = fdiv::<NEAR>(st.vf[sr][fsf], fsqrt::<NEAR>(st.vf[t][ftf])),
+            L_SQRT => r.q_next = fsqrt::<NEAR>(st.vf[t][ftf]),
             L_WAITQ | L_WAITP => {}
             L_ELENG | L_ERLENG => {
                 let v = st.vf[sr];
                 let (s0, s1, s2) = (fmul::<NEAR>(v[0], v[0]), fmul::<NEAR>(v[1], v[1]), fmul::<NEAR>(v[2], v[2]));
                 let tot = fadd::<NEAR>(fadd::<NEAR>(s1, s0), s2);
                 r.p_next = if o.lname == L_ELENG {
-                    fl::sqrt(tot)
+                    fsqrt::<NEAR>(tot)
                 } else {
-                    fl::div(0x3F80_0000, fl::sqrt(tot))
+                    fdiv::<NEAR>(0x3F80_0000, fsqrt::<NEAR>(tot))
                 };
             }
             L_FMAND | L_FMOR | L_FMEQ => {
@@ -1364,14 +1380,24 @@ fn step<const NEAR: bool>(
 /// `a` where the lanes are set, else `b`.
 #[inline(always)]
 fn sel4(lanes: &[u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    // written out: array::from_fn is not always inlined here
-    let l = lanes;
-    [
-        (a[0] & l[0]) | (b[0] & !l[0]),
-        (a[1] & l[1]) | (b[1] & !l[1]),
-        (a[2] & l[2]) | (b[2] & !l[2]),
-        (a[3] & l[3]) | (b[3] & !l[3]),
-    ]
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 (x86-64's baseline) on 16 plain bytes
+    unsafe {
+        use std::arch::x86_64::*;
+        let t = |v: [u32; 4]| std::mem::transmute::<[u32; 4], __m128i>(v);
+        let l = t(*lanes);
+        std::mem::transmute::<__m128i, [u32; 4]>(_mm_or_si128(_mm_and_si128(l, t(a)), _mm_andnot_si128(l, t(b))))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let l = lanes;
+        [
+            (a[0] & l[0]) | (b[0] & !l[0]),
+            (a[1] & l[1]) | (b[1] & !l[1]),
+            (a[2] & l[2]) | (b[2] & !l[2]),
+            (a[3] & l[3]) | (b[3] & !l[3]),
+        ]
+    }
 }
 
 /// MAC from four results, the dest's lanes: zero (bits 3..0, x first) and sign (bits 7..4).
@@ -1530,11 +1556,11 @@ fn exec<const NEAR: bool>(
         }
         let acc = st.acc;
         match o.uh {
-            UH_ADD if !NEAR => uout = fl::add4(a, b()),
-            UH_SUB if !NEAR => uout = fl::sub4(a, b()),
-            UH_MUL if !NEAR => uout = fl::mul4(a, b()),
-            UH_MADD if !NEAR => uout = fl::madd4(acc, a, b()),
-            UH_MSUB if !NEAR => uout = fl::msub4(acc, a, b()),
+            UH_ADD if !NEAR => uout = fh::add4(a, b()),
+            UH_SUB if !NEAR => uout = fh::sub4(a, b()),
+            UH_MUL if !NEAR => uout = fh::mul4(a, b()),
+            UH_MADD if !NEAR => uout = fh::madd4(acc, a, b()),
+            UH_MSUB if !NEAR => uout = fh::msub4(acc, a, b()),
             UH_ADD => lanes!(b(), |x, y, c| fadd::<NEAR>(x, y)),
             UH_SUB => lanes!(b(), |x, y, c| fsub::<NEAR>(x, y)),
             UH_MUL => lanes!(b(), |x, y, c| fmul::<NEAR>(x, y)),
@@ -1547,7 +1573,7 @@ fn exec<const NEAR: bool>(
                     if has(d, c) {
                         uout[c] = match o.uop {
                             U_ABS => a[c] & 0x7FFF_FFFF,
-                            U_FTOI => fl::ftoi(a[c], o.uparam as u32),
+                            U_FTOI => fftoi::<NEAR>(a[c], o.uparam as u32),
                             _ => fl::itof(a[c], o.uparam as u32),
                         };
                     }
@@ -1690,18 +1716,18 @@ fn exec<const NEAR: bool>(
             L_XTOP => viw!(it!(), st.top),
             L_XITOP => viw!(it!(), st.itop),
             L_XGKICK => kick(mem, vi!(is_!()) & (MEMQ as u32 - 1), kicks),
-            L_DIV => r.q_next = fl::div(st.vf[sr!()][o.lfsf as usize & 3], st.vf[t!()][o.lftf as usize & 3]),
-            L_RSQRT => r.q_next = fl::div(st.vf[sr!()][o.lfsf as usize & 3], fl::sqrt(st.vf[t!()][o.lftf as usize & 3])),
-            L_SQRT => r.q_next = fl::sqrt(st.vf[t!()][o.lftf as usize & 3]),
+            L_DIV => r.q_next = fdiv::<NEAR>(st.vf[sr!()][o.lfsf as usize & 3], st.vf[t!()][o.lftf as usize & 3]),
+            L_RSQRT => r.q_next = fdiv::<NEAR>(st.vf[sr!()][o.lfsf as usize & 3], fsqrt::<NEAR>(st.vf[t!()][o.lftf as usize & 3])),
+            L_SQRT => r.q_next = fsqrt::<NEAR>(st.vf[t!()][o.lftf as usize & 3]),
             L_WAITQ | L_WAITP => {}
             L_ELENG | L_ERLENG => {
                 let v = st.vf[sr!()];
                 let (s0, s1, s2) = (fmul::<NEAR>(v[0], v[0]), fmul::<NEAR>(v[1], v[1]), fmul::<NEAR>(v[2], v[2]));
                 let tot = fadd::<NEAR>(fadd::<NEAR>(s1, s0), s2);
                 r.p_next = if o.lname == L_ELENG {
-                    fl::sqrt(tot)
+                    fsqrt::<NEAR>(tot)
                 } else {
-                    fl::div(0x3F80_0000, fl::sqrt(tot))
+                    fdiv::<NEAR>(0x3F80_0000, fsqrt::<NEAR>(tot))
                 };
             }
             L_FMAND => viw!(it!(), r.flag_get(true) & vi!(is_!())),
@@ -1887,6 +1913,57 @@ const M_MFIR: u8 = 37; // a is, b t, e dest
 const M_MTIR: u8 = 38; // a s, b it, c fsf
 const M_XGKICK: u8 = 39; // a is
 const M_DIV: u8 = 40; // a s, b t, c fsf, d ftf
+// I bit: imm the lower word (into I, before the upper op reads it)
+const M_LOI: u8 = 41;
+// upper CVT (ABS/FTOI/ITOF): a fs, b op, c param, e dest, f where, g reg
+const M_UCVT: u8 = 42;
+// a deferred upper op's result written (its lower op wrote a VF it reads): e dest, f where, g
+// reg, cyc
+const M_UWRITE: u8 = 43;
+// the MAC flag read (at the pair's cycle): a is, b it
+const M_FMAND: u8 = 44;
+const M_FMOR: u8 = 45;
+const M_FMEQ: u8 = 46;
+// the clip flag read: a is, b it, imm the lower word
+const M_FCGET: u8 = 47;
+const M_FCAND: u8 = 48;
+const M_FCEQ: u8 = 49;
+const M_FCOR: u8 = 50;
+// branches: imm the target (pc + 1 + imm11), cyc pc + 2 (the link), a is, b it
+const M_B: u8 = 51;
+const M_BAL: u8 = 52;
+const M_JR: u8 = 53;
+const M_JALR: u8 = 54;
+// a conditional branch: a is, b it, c the name, d two VIs read (LK_IB2), imm target, stall;
+// f and g the VI history entries (most recent first) whose older value each VI read takes
+// (`branch_vi_delay`, settled when planned: the block's history is its own), 255 none
+const M_IB: u8 = 55;
+
+/// A lower Mop that writes a VI (its `viw!`).
+fn writes_vi(kind: u8) -> bool {
+    matches!(
+        kind,
+        M_LQI
+            | M_SQI
+            | M_ILW
+            | M_ILWR
+            | M_IADDIU
+            | M_ISUBIU
+            | M_IADDI
+            | M_IADD
+            | M_ISUB
+            | M_IAND
+            | M_IOR
+            | M_MTIR
+            | M_FMAND
+            | M_FMOR
+            | M_FMEQ
+            | M_FCGET
+            | M_FCAND
+            | M_FCEQ
+            | M_FCOR
+    )
+}
 
 /// The pair at `pc` (decoded `o`, planned `pp`) as Mops, appended to `out`.
 fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
@@ -1916,6 +1993,7 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     // the upper op on its own: the arithmetic ones
     let um = match o.uh {
         UH_NOP => Some(None),
+        UH_CVT => Some(Some(M_UCVT)),
         UH_ADD => Some(Some(M_UADD)),
         UH_SUB => Some(Some(M_USUB)),
         UH_MUL => Some(Some(M_UMUL)),
@@ -1976,31 +2054,100 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
             }),
             0,
         )),
+        L_FMAND => Some((Some(lo(M_FMAND, is_, it, 0, 0)), 0)),
+        L_FMOR => Some((Some(lo(M_FMOR, is_, it, 0, 0)), 0)),
+        L_FMEQ => Some((Some(lo(M_FMEQ, is_, it, 0, 0)), 0)),
+        L_FCGET => Some((Some(lo(M_FCGET, is_, it, 0, o.low as i32)), 0)),
+        L_FCAND => Some((Some(lo(M_FCAND, is_, it, 0, o.low as i32)), 0)),
+        L_FCEQ => Some((Some(lo(M_FCEQ, is_, it, 0, o.low as i32)), 0)),
+        L_FCOR => Some((Some(lo(M_FCOR, is_, it, 0, o.low as i32)), 0)),
+        L_B | L_BAL | L_JR | L_JALR => {
+            let kind = match o.lname {
+                L_B => M_B,
+                L_BAL => M_BAL,
+                L_JR => M_JR,
+                _ => M_JALR,
+            };
+            Some((
+                Some(Mop {
+                    cyc: pc as i32 + 2,
+                    ..lo(kind, is_, it, 0, pc as i32 + 1 + o.imm11)
+                }),
+                0,
+            ))
+        }
+        L_IBEQ | L_IBNE | L_IBLTZ | L_IBGTZ | L_IBLEZ | L_IBGEZ => Some((
+            Some(Mop {
+                d: (o.lkind == LK_IB2) as u8,
+                e: 0, // the history, until the plan finds its slots
+                f: 255,
+                g: 255,
+                stall: pp.stall,
+                ..lo(M_IB, is_, it, o.lname, pc as i32 + 1 + o.imm11)
+            }),
+            0,
+        )),
+        _ if o.ibit => Some((None, 0)),
         _ => None,
     };
     let (Some(um), Some((lm, lvf))) = (um, lm) else {
         return whole(out);
     };
-    // the lower op goes first: it must not write a VF the upper op reads
-    if o.ibit || (um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft)) {
-        return whole(out);
-    }
-    if let Some(m) = lm {
-        out.push(m);
-    }
-    if let Some(kind) = um {
+    if o.ibit {
+        // the immediate into I first (the upper op may read it); the lower word is no op
         out.push(Mop {
-            kind,
-            a: o.ufs,
-            b: o.uft,
-            c: o.ubs,
-            d: o.ubc,
-            e: o.ud,
-            f: o.uwhere,
-            g: o.ureg,
-            cyc: pp.cyc,
+            kind: M_LOI,
+            imm: o.low as i32,
             ..Default::default()
         });
+    }
+    // the lower op goes first, unless it writes a VF the upper op reads: then the upper op's
+    // result is made first and written after the lower op's (`M_UWRITE`)
+    let defer = um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft);
+    let upper = um.map(|kind| {
+        if kind == M_UCVT {
+            Mop {
+                kind,
+                a: o.ufs,
+                b: o.uop,
+                c: o.uparam,
+                e: o.ud,
+                f: o.uwhere,
+                g: o.ureg,
+                cyc: pp.cyc,
+                imm: defer as i32,
+                ..Default::default()
+            }
+        } else {
+            Mop {
+                kind,
+                a: o.ufs,
+                b: o.uft,
+                c: o.ubs,
+                d: o.ubc,
+                e: o.ud,
+                f: o.uwhere,
+                g: o.ureg,
+                cyc: pp.cyc,
+                imm: defer as i32,
+                ..Default::default()
+            }
+        }
+    });
+    if defer {
+        let u = upper.unwrap();
+        out.push(u);
+        if let Some(m) = lm {
+            out.push(m);
+        }
+        out.push(Mop { kind: M_UWRITE, ..u });
+    } else {
+        if let Some(m) = lm {
+            out.push(m);
+        }
+        if let Some(u) = upper {
+            out.push(u);
+        }
     }
     if pp.ev & EV_HIST != 0 {
         out.push(Mop {
@@ -2032,6 +2179,11 @@ fn run_mops(
     let mut before = 0u16;
     let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
     let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
+    // a deferred upper op's result, and whether it makes MAC flags
+    let mut pend = ([0u32; 4], false);
+    // the VI values a conditional branch may read instead of the current ones (`M_IB`), by its
+    // history entry + 1, modulo 4
+    let mut saved = [0u16; 4];
     for m in mops {
         let (a, b, c) = (m.a as usize, m.b as usize, m.c as usize);
         macro_rules! viw {
@@ -2041,6 +2193,9 @@ fn run_mops(
                 if k != 0 {
                     before = st.vi[k] as u16;
                     st.vi[k] = v & 0xFFFF;
+                    if m.g != 0 {
+                        saved[m.g as usize & 3] = before;
+                    }
                 }
             }};
         }
@@ -2050,18 +2205,11 @@ fn run_mops(
                 st.vf[t] = sel4(&LANES[m.e as usize & 15], v, st.vf[t]);
             }};
         }
-        macro_rules! upper {
-            ($f:expr, $mac:expr) => {{
-                let x = st.vf[a & 31];
-                let y = match m.c {
-                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
-                    BS_Q => [st.q; 4],
-                    BS_I => [st.i; 4],
-                    _ => st.vf[b & 31],
-                };
-                let acc = st.acc;
+        // an upper op's result: its MAC flags, its write
+        macro_rules! uwrite {
+            ($out:expr, $mac:expr) => {{
+                let out: [u32; 4] = $out;
                 let d = m.e as u32;
-                let out: [u32; 4] = $f(acc, x, y);
                 if $mac {
                     st.mac = mac_of(&out, d);
                     let n = r.nmac;
@@ -2077,6 +2225,24 @@ fn run_mops(
                 } else if m.f == UW_VF {
                     let k = m.g as usize & 31;
                     st.vf[k] = sel4(l, out, st.vf[k]);
+                }
+            }};
+        }
+        macro_rules! upper {
+            ($f:expr, $mac:expr) => {{
+                let x = st.vf[a & 31];
+                let y = match m.c {
+                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
+                    BS_Q => [st.q; 4],
+                    BS_I => [st.i; 4],
+                    _ => st.vf[b & 31],
+                };
+                let acc = st.acc;
+                let out: [u32; 4] = $f(acc, x, y);
+                if m.imm != 0 {
+                    pend = (out, $mac);
+                } else {
+                    uwrite!(out, $mac);
                 }
             }};
         }
@@ -2098,11 +2264,11 @@ fn run_mops(
                 let k = m.a as u32;
                 r.push_hist(ViHist::new(k, if k != 0 { before } else { 0 }, m.stall, m.b != 0));
             }
-            M_UADD => upper!(|_, x, y| fl::add4(x, y), true),
-            M_USUB => upper!(|_, x, y| fl::sub4(x, y), true),
-            M_UMUL => upper!(|_, x, y| fl::mul4(x, y), true),
-            M_UMADD => upper!(fl::madd4, true),
-            M_UMSUB => upper!(fl::msub4, true),
+            M_UADD => upper!(|_, x, y| fh::add4(x, y), true),
+            M_USUB => upper!(|_, x, y| fh::sub4(x, y), true),
+            M_UMUL => upper!(|_, x, y| fh::mul4(x, y), true),
+            M_UMADD => upper!(fh::madd4, true),
+            M_UMSUB => upper!(fh::msub4, true),
             M_UMAX => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::max(x[k], y[k])), false),
             M_UMINI => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::min(x[k], y[k])), false),
             M_LQ => vfw!(b, m4(mem, qa(sx16(st.vi[a & 15]) + m.imm))),
@@ -2138,9 +2304,92 @@ fn run_mops(
             M_MFIR => vfw!(b, [sx16(st.vi[a & 15]) as u32; 4]),
             M_MTIR => viw!(b, st.vf[a & 31][c & 3] & 0xFFFF),
             M_XGKICK => kick(mem, st.vi[a & 15] & (MEMQ as u32 - 1), kicks),
+            M_DIV => r.q_next = fh::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]),
+            M_LOI => st.i = m.imm as u32,
+            M_UCVT => {
+                let x = st.vf[a & 31];
+                let out: [u32; 4] = match m.b {
+                    U_ABS => x.map(|v| v & 0x7FFF_FFFF),
+                    U_FTOI => fh::ftoi4(x, m.c as u32),
+                    _ => fh::itof4(x, m.c as u32),
+                };
+                if m.imm != 0 {
+                    pend = (out, false);
+                } else {
+                    uwrite!(out, false);
+                }
+            }
+            M_UWRITE => uwrite!(pend.0, pend.1),
+            M_FMAND | M_FMOR | M_FMEQ => {
+                r.cycle = c0 + m.cyc;
+                let mm = r.flag_get(true);
+                let s = st.vi[a & 15];
+                viw!(
+                    b,
+                    match m.kind {
+                        M_FMAND => mm & s,
+                        M_FMOR => mm | s,
+                        _ => (mm == (s & 0xFFFF)) as u32,
+                    }
+                );
+            }
+            M_FCGET | M_FCAND | M_FCEQ | M_FCOR => {
+                r.cycle = c0 + m.cyc;
+                let cl = r.flag_get(false);
+                let w = m.imm as u32;
+                match m.kind {
+                    M_FCGET => viw!(b, cl & 0xFFF),
+                    M_FCAND => viw!(1, (cl & w & 0xFF_FFFF) != 0),
+                    M_FCEQ => viw!(1, cl == w & 0xFF_FFFF),
+                    _ => viw!(1, ((cl | w) & 0xFF_FFFF) == 0xFF_FFFF),
+                }
+            }
+            M_B => target = m.imm,
+            M_BAL => {
+                target = m.imm;
+                viw!(b, m.cyc);
+            }
+            M_JR => target = st.vi[a & 15] as i32,
+            M_JALR => {
+                target = st.vi[a & 15] as i32;
+                viw!(b, m.cyc);
+            }
             _ => {
-                // M_DIV
-                r.q_next = fl::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]);
+                // M_IB: IBEQ IBNE IBLTZ IBGTZ IBLEZ IBGEZ, `branch_vi_delay` with its history
+                // entries settled by the plan
+                let br = Branch {
+                    name: m.c,
+                    it: b & 15,
+                    is_: a & 15,
+                    ..Default::default()
+                };
+                let taken = if m.f == 255 && m.g == 255 {
+                    cond_eval(&br, &st.vi)
+                } else {
+                    let mut vals = st.vi;
+                    let (mut regs, mut n) = ([0usize; 2], 0);
+                    if m.d != 0 && br.it != 0 {
+                        regs[n] = br.it;
+                        n += 1;
+                    }
+                    if br.is_ != 0 {
+                        regs[n] = br.is_;
+                        n += 1;
+                    }
+                    for (k, &j) in [m.f, m.g].iter().enumerate().take(n) {
+                        if j != 255 {
+                            vals[regs[k]] = if m.e != 0 {
+                                saved[(j as usize + 1) & 3]
+                            } else {
+                                r.hist(j as usize).before()
+                            } as u32;
+                        }
+                    }
+                    cond_eval(&br, &vals)
+                };
+                if taken {
+                    target = m.imm;
+                }
             }
         }
     }
@@ -2398,9 +2647,81 @@ impl Plans {
             exit.n -= 1;
         }
         let moff = self.mops.len() as u32;
+        // each pair's first Mop (and the end)
+        let mut pm = Vec::with_capacity(len + 1);
         for k in 0..len {
             let q = (start + k) & (MICROP - 1);
+            pm.push(self.mops.len());
             compile_pair(&dec[q], &self.pool[off as usize + k], q, &mut self.mops);
+        }
+        pm.push(self.mops.len());
+        // a conditional branch's delayed VI reads (`branch_vi_delay`), from the block's own history:
+        // the pairs before it flagged EV_HIST, most recent first, each with its VI written,
+        // whether it read flags and its stall -- all the plan's
+        if len >= 2 {
+            let kb = len - 2;
+            let st = self.pool[off as usize + kb].stall;
+            if let Some(m) = self.mops[moff as usize..].iter_mut().find(|m| m.kind == M_IB)
+                && st == 0
+            {
+                let (it, is_) = (m.b as usize & 15, m.a as usize & 15);
+                let (mut regs, mut n) = ([0usize; 2], 0);
+                if m.d != 0 && it != 0 {
+                    regs[n] = it;
+                    n += 1;
+                }
+                if is_ != 0 {
+                    regs[n] = is_;
+                    n += 1;
+                }
+                let hist: Vec<usize> = (kb.saturating_sub(4)..kb).rev().collect();
+                let nhist = hist.len();
+                let mut js = [255u8; 2];
+                for (k, &reg) in regs[..n].iter().enumerate() {
+                    let (mut j, mut i, mut cyc) = (-1i32, 0usize, 0i32);
+                    while i < 4 && cyc < 4 && i < nhist {
+                        let p = (start + hist[i]) & (MICROP - 1);
+                        let (o, pst) = (&dec[p], self.pool[off as usize + hist[i]].stall);
+                        if o.wvi as usize == reg {
+                            if o.rflags {
+                                break;
+                            }
+                            j = i as i32;
+                        } else if i == 0 {
+                            break;
+                        }
+                        cyc += pst.min(255) + 1;
+                        i += 1;
+                    }
+                    if j >= 0 {
+                        js[k] = j as u8;
+                    }
+                }
+                (m.f, m.g) = (js[0], js[1]);
+                // the history itself is read only here: when every pair of it is made of Mops, the
+                // VI-writing one keeps its old value in a slot (`g`: entry + 1) and the entries go
+                let window = &hist[..nhist];
+                let whole = window.iter().any(|&k| self.mops[pm[k]..pm[k + 1]].iter().any(|m| m.kind == M_PAIR));
+                if !whole && nhist > 0 {
+                    for (i, &k) in window.iter().enumerate() {
+                        for m in &mut self.mops[pm[k]..pm[k + 1]] {
+                            if writes_vi(m.kind) {
+                                m.g = i as u8 + 1;
+                            }
+                        }
+                    }
+                    if let Some(m) = self.mops[moff as usize..].iter_mut().find(|m| m.kind == M_IB) {
+                        m.e = 1; // read the slots
+                    }
+                    let (lo, hi) = (pm[window[nhist - 1]], pm[window[0] + 1]);
+                    let mut k = 0;
+                    self.mops.retain(|m| {
+                        let keep = !(k >= lo && k < hi && m.kind == M_HIST);
+                        k += 1;
+                        keep
+                    });
+                }
+            }
         }
         let mlen = self.mops.len() as u32 - moff;
         let id = self.plans.len() as u32;
@@ -2477,6 +2798,9 @@ impl Vu1 {
     /// form: in blocks it is a [`Sig`] (the ready array then holds no time ahead of the clock),
     /// by pairs the ready array itself.
     fn run_as<const NEAR: bool>(&mut self, pc: u32) -> Result<RunResult, VuError> {
+        // the port's MXCSR for the run (the arithmetic is the host unit's, `float::hw`); the
+        // planted round-to-nearest control keeps the host's own and the software forms
+        let _rtz = (!NEAR).then(fh::Rtz::new);
         let Vu1 {
             state,
             mem,

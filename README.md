@@ -47,12 +47,12 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `overlay` | the engine's two overlays (OVL1 `ftscore` at 0x1E7000, OVL2 `zsealetc` at 0x4C5380: all the engine's code, its VU1 microcode among it) decrypted off the player's disc by running the disc's own boot -- MAIN's crt0, `sceCdInit`, the loader's disc path (`0x1C59C0`), DNAS.BIN self-decrypting as it runs, MAIN's own inflate -- in an EE interpreter (eqoa-rust-client-vanilla's `dnas` CPU); syscalls, SIF RPC and the IOP's file server answered in HLE. `overlay::overlays(&mut iso)`; kept in the platform cache dir (`$SOCOM_CACHE`) | the decomp's `extracted/overlays/` (`decrypt_overlays.py`), byte for byte, and the r0001 digests |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
 | `pkt` | a frame's per-visual VU packets: `vu0` the VU0 macro helpers (zmath_matrix, fov, the port's libvu0), `camera` CCamera's defaults / Load / Update / TestFOV / TestFOG, `spr` the scratchpad's packet ring and `CSPR::Kick`/`Copy`/`zSysFifoKick`, `frame` RenderAtom/RenderNode/RenderVisual/CAlpha::Render with NodeSetup, BuildNodeLocalLightList over the grid's lights, 0x3B6B20, VuUpdate and its builders, `vif` the kicks walked into the VIF1 stream; `frame::walk` `CPipe::RenderWorld` whole (`Frame::render_world`: the prelude's FOGCOL, z-write and texture-command packets, the grid's ordered walk over the frustum's hull, `RenderCell` and the clutter, `RenderAtom`/`PrepareAtom`, the mid plane, the landmarks, `CAlpha::Insert`'s depth order, the alpha buffer's frame list) | oracle ops 15, 17 |
-| `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats in software, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT | the port's recorded launches (`PLAT_VU1_RECORD`) |
-| `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
+| `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats (in software, `float`; and on the host's SSE unit under the port's MXCSR for a run, `float::hw`: what `run` uses), planned blocks as Mops, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT | the port's recorded launches (`PLAT_VU1_RECORD`) |
+| `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`); a whole host->local transfer skipped when its blocks already hold what it writes (`skip_transfers`: the world's textures are sent every frame) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
 | `texmgr` | the texture manager (`ztex_manager.cpp`): the GS texture buffers a world's load sets up (`doSetupBuffers`, the default and shadow buffers, LoadWorld's walk of the libraries by render phase with each Hookup, the light/specular maps, `CPipe::Flush`), `Load(false)` (MakeChain / RelocateAll), `UpdateTextureSelects`, `Hookup`, the load chains as DMA tags with symbolic refs and as the GIF quadwords PATH3 gets (`TexManager::gif`, ready for `gs::Gs::gif_feed(3, ..)`), a texture's select with its relocated TEX0/MIPTBP (`TexManager::select`); a frame's alpha buffer (`dyn_list`, `with_mip_levels`, `set_dyn_list`, `add_dyn_tex`, `add_tex_list`) | oracle ops 16, 17 |
 | `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending; `drawn_color` for a presenter that shows the displayed buffer in place | the port's frames and gs.c's memory |
-| `client` | the frame pipeline as a library: `vu1init` (zRndrInit: VU1's 0xCD fill, `vu1_DataSegment1` 0x3DBFE0 and `vu1_CodeSegment1` 0x3D8270 walked as DMA source chains out of the OVL1 image into VIF1), `zvid` (initcode, the frame restore and its clear sprite, FOGCOL and the clear colour from the camera's fog, zVid_Swap's DISPFB/DISPLAY2/PMODE -- the packets read out of the image and patched where zvid_init.cpp patches them), `pipeline` (a world's frame: pkt -> the VIF1 stream with its pointers made concrete -> VU1 -> XGKICKs -> `gs::Gs`; RenderWorld's FIFO texture commands at their places; `TextureSource` the seam), `textures` (`texmgr` behind it), `camera`; `Pipeline::world_frame` RenderWorld's whole frame, each FIFO command acted on at its marker | op 15 flag 4's VU1/VIF1 snapshot and XGKICKs; op 17 flag 4's XGKICKs |
-| `viewer` | a map viewer: winit + wgpu presenting the displayed buffer, free-fly camera, map picker; `--shot cam.json out.png`, `--bench N` headless | (eyes: screenshots) |
+| `client` | the frame pipeline as a library: `vu1init` (zRndrInit: VU1's 0xCD fill, `vu1_DataSegment1` 0x3DBFE0 and `vu1_CodeSegment1` 0x3D8270 walked as DMA source chains out of the OVL1 image into VIF1), `zvid` (initcode, the frame restore and its clear sprite, FOGCOL and the clear colour from the camera's fog, zVid_Swap's DISPFB/DISPLAY2/PMODE -- the packets read out of the image and patched where zvid_init.cpp patches them), `pipeline` (a world's frame: pkt -> the VIF1 stream with its pointers made concrete -> VU1 -> XGKICKs -> `gs::Gs`; RenderWorld's FIFO texture commands at their places; `TextureSource` the seam), `textures` (`texmgr` behind it), `camera`; `Pipeline::world_frame` RenderWorld's whole frame, each FIFO command acted on at its marker; `set_threaded`: the GS (and its kick hook, the GPU back end) on a thread of its own a frame behind the packets (`settle`, `after_gs`) | op 15 flag 4's VU1/VIF1 snapshot and XGKICKs; op 17 flag 4's XGKICKs |
+| `viewer` | a map viewer: winit + wgpu presenting the displayed buffer (from the GS thread), free-fly camera, map picker; `--shot cam.json out.png` (`--seq N`: N frames, each PNG and GS memory's hash), `--bench N` headless (`--nosync --cam cam.json`: the window's path); `tools/identity.sh` the cross-build identity check | (eyes: screenshots) |
 
 ## Status
 
@@ -98,7 +98,11 @@ run time). All maps ~1 min.
 
 The frame pipeline: `cargo test --release -p client -- --nocapture` (`tests/vu1init.rs`, the
 start-up against the snapshot; `tests/endtoend.rs`, `E2E_MAPS=all` ~3 min, "mp1,m51" by default).
-`cargo run --release -p client --example frame -- MP2 3` times a map's frames on the CPU GS.
+`cargo run --release -p client --example frame -- MP2 3` times a map's frames on the CPU GS
+(`WORLD=1 EYE=x,y,z YAW= PITCH=`: RenderWorld's frame from a camera; under valgrind's callgrind it
+is the GPU-less profile). `tests/threaded.rs` (`THREAD_MAPS=all`, ~50 s): the threaded,
+transfer-skipping `world_frame` against one thread feeding every transfer, GS memory with the
+frames drawn by `gs::soft` equal after each frame.
 
 The viewer (the disc from `$SOCOM_ISO` or `run/socom.iso`):
 
@@ -107,6 +111,31 @@ cargo run --release -p viewer -- MP1          # a window (RenderWorld's whole fr
 cargo run --release -p viewer -- M51 --shot cam.json out.png   # headless, two frames, a PNG
 cargo run --release -p viewer -- MP2 --bench 60                 # headless, timed
 ```
+
+Its speed (RX 580, i7-3770 shared with other work; `--bench 60 --nosync --cam`, the window's
+path; `crates/viewer/tools/identity.sh bench` runs master's build and this one interleaved):
+
+| frames/s (per frame: VIF1+VU1 / GS ms) | before (master 57a14c6) | now |
+|---|---|---|
+| MP2, inside (`{"eye": [850, 90, 836]}`) | 28 (18.8 / 12.9) | 49-54 (16.6-17.4 / 12.6-14.1) |
+| M51, inside (`{"eye": [619, 20, 470]}`) | 37 (10.5 / 13.4) | 59 (10.0 / 12.2-12.9) |
+| MP1, inside by the outhouse (`{"eye": [1880, 110, 1130], "yaw": 30}`) | 21 (26.3 / 15.8) | 34-35 (24.4-25.8 / 16.2-16.9) |
+| MP2 / M51 / MP1, the default camera turning | 29-30 / 29-34 / 54-59 | 52 / 56-64 / 73-88 |
+
+Before, a frame cost the sum of its stages (packets + VIF1/VU1 + GS + the GPU's wait); now it
+costs the longer of VIF1/VU1 and GS+GPU (`--bench` is headless: the window adds its present to
+the GS thread's side, ~3-7 ms).
+
+What changed: the GS and the GPU back end run on their own thread one frame behind the packets,
+the present there too (the frame takes the longer of VU1 and GS rather than their sum); the GS
+skips a whole texture transfer whose blocks already hold what it writes (the world buffer is sent
+every frame, as the game sends it) and stores IMAGE data by run; VU1's arithmetic runs on the SSE
+unit under the port's MXCSR, more of a planned block runs as Mops (CVT, the I bit, flag reads,
+branches with their delayed VI reads settled at plan time), the VIF walk keeps its archive reads.
+The output is the same byte for byte: `crates/viewer/tools/identity.sh check` (103 PNGs and GS
+memory hashes on six maps against master's build) and `tests/threaded.rs` (all 34 maps). VU1 is
+now the frame's bound on the heavy views (MP1's 2.5 M instruction pairs a frame); the next step
+there is a compiler of planned blocks, not more interpretation.
 
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to

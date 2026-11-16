@@ -305,6 +305,14 @@ fn blocks_sig(mem: &LocalMem, blocks: &[(u32, u32)]) -> u64 {
     h
 }
 
+/// A whole host -> local transfer as [`Gs::image`] last stored it: its destination and pixels,
+/// and each block it wrote with the block's generation once it had.
+struct XferEntry {
+    dest: [u32; 7],
+    words: Vec<u32>,
+    blocks: Vec<(u32, u32)>,
+}
+
 /// Textures to sample instead of the model's own decode, from a kick on (a recording's TEXUSE
 /// events with gs.c's decodes): replaying with gs.c's sampler inputs isolates gs.c's texture
 /// cache from everything else (before the port's fix of 2026-11-15 it saw transfers only, so a
@@ -379,6 +387,15 @@ pub struct Gs {
     ctx_serial: u64,
     tex_serial: u64,
     tcache: HashMap<TexKey, TexEntry>,
+    /// Host -> local transfers seen whole in one IMAGE ([`Gs::image`]), by the hash of their
+    /// destination and pixels.
+    xfers: HashMap<u64, XferEntry>,
+    /// Whether [`Gs::image`] skips a whole transfer that would change nothing (on by default; off
+    /// for the check that the skip changes nothing).
+    pub skip_transfers: bool,
+    /// Whole transfers skipped (their memory already as they would leave it), and their bytes.
+    pub xfers_skipped: u64,
+    pub xfers_skipped_bytes: u64,
 }
 
 impl Default for Gs {
@@ -410,6 +427,10 @@ impl Gs {
             ctx_serial: 0,
             tex_serial: 0,
             tcache: HashMap::new(),
+            xfers: HashMap::new(),
+            skip_transfers: true,
+            xfers_skipped: 0,
+            xfers_skipped_bytes: 0,
         }
     }
 
@@ -636,6 +657,16 @@ impl Gs {
         if self.trx.active && self.trx.y >= self.trx.h {
             self.trx.active = false;
         }
+        // whole quadwords of a 32-, 16-, 8- or 4-bit transfer: the pixels in order, each store's
+        // touch counted per run of one block (`touch_n`: the counters as single touches leave them)
+        let whole = &qw[..qw.len() & !3];
+        match nb {
+            32 => return self.image_run::<32>(whole),
+            16 => return self.image_run::<16>(whole),
+            8 => return self.image_run::<8>(whole),
+            4 => return self.image_run::<4>(whole),
+            _ => {}
+        }
         for q in qw.as_chunks::<4>().0 {
             if !self.trx.active {
                 break;
@@ -685,6 +716,107 @@ impl Gs {
                 }
             }
         }
+    }
+
+    /// [`Gs::image`]'s pixels of `NB` bits out of whole quadwords, as `trx_pixel` would store
+    /// them one by one: a quadword is taken whole once begun, none after the transfer ends.
+    ///
+    /// A transfer begun and ended in `words` is skipped when it would change nothing: the same
+    /// destination and pixels as one stored before, and every block that one wrote untouched
+    /// since (its generation as the store left it) and held by no GPU buffer (`watch_fb`: a
+    /// write there makes the back end re-read memory). Each store puts a fixed value at a fixed
+    /// place, so memory already holds what the transfer would leave; only the written blocks'
+    /// generations do not move (the texture cache then keeps decodes it would have found equal
+    /// by their bytes).
+    fn image_run<const NB: u32>(&mut self, words: &[u32]) {
+        let t = self.trx;
+        let per = 32 / NB;
+        let npx = t.w.max(0) as u64 * t.h.max(0) as u64;
+        // the words the whole transfer takes: whole quadwords
+        let need = (npx.div_ceil(per as u64).div_ceil(4) * 4) as usize;
+        let whole = self.skip_transfers && t.active && t.x == 0 && t.y == 0 && npx > 0 && words.len() >= need;
+        let mut key = None;
+        if whole {
+            let dest = [t.dpsm, t.dbp, t.dbw, t.dx as u32, t.dy as u32, t.w as u32, t.h as u32];
+            let data = &words[..need];
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &d in dest.iter().chain(data) {
+                h = (h ^ d as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            if let Some(e) = self.xfers.get(&h)
+                && e.dest == dest
+                && e.words.as_slice() == data
+                && e.blocks
+                    .iter()
+                    .all(|&(b, g)| self.mem.blkgen[b as usize] == g && !self.mem.is_fb_watched(b))
+            {
+                (self.trx.x, self.trx.y, self.trx.active) = (0, t.h, false);
+                self.xfers_skipped += 1;
+                self.xfers_skipped_bytes += npx * NB as u64 / 8;
+                return;
+            }
+            key = Some((h, dest, need));
+        }
+        let mut written: Vec<u32> = Vec::new();
+        self.image_store::<NB>(words, key.is_some().then_some(&mut written));
+        if let Some((h, dest, need)) = key {
+            written.sort_unstable();
+            written.dedup();
+            let blocks = written.iter().map(|&b| (b, self.mem.blkgen[b as usize])).collect();
+            if self.xfers.len() >= 8192 {
+                self.xfers.clear();
+            }
+            self.xfers.insert(
+                h,
+                XferEntry {
+                    dest,
+                    words: words[..need].to_vec(),
+                    blocks,
+                },
+            );
+        }
+    }
+
+    /// [`Gs::image_run`]'s stores; the blocks touched listed into `blocks` when given.
+    fn image_store<const NB: u32>(&mut self, words: &[u32], mut blocks: Option<&mut Vec<u32>>) {
+        let t = &mut self.trx;
+        let mem = &mut self.mem;
+        let (dpsm, dbp, dbw, dx, dy, w, h) = (t.dpsm, t.dbp, t.dbw, t.dx, t.dy, t.w, t.h);
+        let (mut x, mut y, mut active) = (t.x, t.y, t.active);
+        let (mut blk, mut n) = (u32::MAX, 0u32);
+        let per = 32 / NB;
+        let mask = if NB == 32 { u32::MAX } else { (1u32 << NB) - 1 };
+        'q: for q in words.as_chunks::<4>().0 {
+            if !active {
+                break;
+            }
+            for &wd in q {
+                for k in 0..per {
+                    let v = (wd >> (k * NB)) & mask;
+                    if let Some(b) = mem.put(dpsm, dbp, dbw, (dx + x) & 2047, (dy + y) & 2047, v) {
+                        if b != blk {
+                            mem.touch_n(blk, n);
+                            (blk, n) = (b, 0);
+                            if let Some(l) = blocks.as_mut() {
+                                l.push(b & (crate::mem::NBLOCKS as u32 - 1));
+                            }
+                        }
+                        n += 1;
+                    }
+                    x += 1;
+                    if x >= w {
+                        x = 0;
+                        y += 1;
+                        if y >= h {
+                            active = false;
+                            break 'q;
+                        }
+                    }
+                }
+            }
+        }
+        mem.touch_n(blk, n);
+        (t.x, t.y, t.active) = (x, y, active);
     }
 
     // ---- vertices ---------------------------------------------------------------------------
@@ -1077,8 +1209,25 @@ impl Gs {
 
     /// Words on a GIF path (gif.c's gif_feed).
     pub fn gif_feed(&mut self, p: usize, w: &[u32]) {
-        for &word in w {
+        let mut i = 0;
+        while i < w.len() {
             let g = &mut self.paths[p];
+            // IMAGE at a quadword's start: every whole quadword of the tag here in one call (the
+            // held quadword left as the last one, as word by word leaves it)
+            if g.in_tag && g.flg >= 2 && g.nq == 0 && w.len() - i >= 4 {
+                let n = (g.nloop as usize).min((w.len() - i) / 4);
+                let qs = &w[i..i + 4 * n];
+                g.q.copy_from_slice(&qs[qs.len() - 4..]);
+                g.nloop -= n as u32;
+                if g.nloop == 0 {
+                    g.in_tag = false;
+                }
+                i += 4 * n;
+                self.image(qs);
+                continue;
+            }
+            let word = w[i];
+            i += 1;
             g.q[g.nq as usize] = word;
             g.nq += 1;
             if !g.in_tag {

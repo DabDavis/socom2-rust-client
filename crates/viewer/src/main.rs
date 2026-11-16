@@ -31,15 +31,16 @@
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-thread_local! {
-    /// Seconds spent in the GPU back end's kick (the rest of the GS stage is the CPU GS).
-    static HOOK_S: Rc<std::cell::Cell<f64>> = Rc::new(std::cell::Cell::new(0.0));
-}
+/// Nanoseconds spent in the GPU back end's kick (the rest of the GS stage is the CPU GS).
+static HOOK_NS: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds of the stages run on the GS thread after a frame (`Pipeline::after_gs`): the
+/// GPU waited for (`--bench --nosync`), the present (the window).
+static SYNC_NS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 
 struct Scene {
     files: gamez::files::Files,
@@ -49,7 +50,9 @@ struct Scene {
     engine: gamez::world::Engine,
     world: Option<gamez::world::World>,
     pipe: Pipeline,
-    gpu: Rc<RefCell<render::GpuGs>>,
+    /// The GPU back end: the GS's kick hook draws with it on the GS thread
+    /// (`Pipeline::set_threaded`), this thread between frames once settled.
+    gpu: Arc<Mutex<render::GpuGs>>,
     grey: bool,
     texmgr: bool,
     regions: u32,
@@ -94,7 +97,7 @@ impl Scene {
             engine: gamez::world::Engine::new(),
             world: None,
             pipe,
-            gpu: Rc::new(RefCell::new(gpu)),
+            gpu: Arc::new(Mutex::new(gpu)),
             grey,
             texmgr,
             regions: u32::MAX,
@@ -105,13 +108,18 @@ impl Scene {
     }
 
     fn hook(&mut self) {
+        self.pipe.settle();
+        // the GS and the GPU back end on a thread of their own, a frame behind the packets
+        // (`VIEW_THREADS=0`: one thread). SAFETY: the hook captures only an Arc<Mutex<GpuGs>>
+        // and a static.
+        unsafe { self.pipe.set_threaded(std::env::var("VIEW_THREADS").map_or(true, |v| v != "0")) };
         let g = self.gpu.clone();
         if self.grey {
             // TME off, the context otherwise as drawn (one copy per context the GS resolves)
             let mut last: Option<(Arc<gs::DrawCtx>, Arc<gs::DrawCtx>)> = None;
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
                 if !ctx.tme {
-                    return g.borrow_mut().kick(mem, clut, kind, ctx, v);
+                    return g.lock().unwrap().kick(mem, clut, kind, ctx, v);
                 }
                 let off = match &last {
                     Some((a, b)) if Arc::ptr_eq(a, ctx) => b.clone(),
@@ -124,14 +132,13 @@ impl Scene {
                         b
                     }
                 };
-                g.borrow_mut().kick(mem, clut, kind, &off, v)
+                g.lock().unwrap().kick(mem, clut, kind, &off, v)
             }));
         } else {
-            let hk = HOOK_S.with(|c| c.clone());
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
                 let t = std::time::Instant::now();
-                g.borrow_mut().kick(mem, clut, kind, ctx, v);
-                hk.set(hk.get() + t.elapsed().as_secs_f64());
+                g.lock().unwrap().kick(mem, clut, kind, ctx, v);
+                HOOK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }));
         }
     }
@@ -164,7 +171,7 @@ impl Scene {
                 Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
             }
         }
-        self.gpu.borrow_mut().reset();
+        self.gpu.lock().unwrap().reset();
         self.hook();
         Ok(self.default_camera())
     }
@@ -223,9 +230,11 @@ impl Scene {
         }
         t.pkt += st.t_pkt;
         t.vu += st.t_vu;
-        t.gs += st.t_gs;
         let t0 = std::time::Instant::now();
-        self.gpu.borrow_mut().sync(&mut self.pipe.gs.mem);
+        self.pipe.settle();
+        t.gs += st.t_gs.max(t0.elapsed().as_secs_f64());
+        let t0 = std::time::Instant::now();
+        self.gpu.lock().unwrap().sync(&mut self.pipe.gs.mem);
         t.sync += t0.elapsed().as_secs_f64();
         let t1 = std::time::Instant::now();
         let Some(r) = self.pipe.display() else {
@@ -276,7 +285,9 @@ fn shots_dir() -> PathBuf {
 
 fn print_times(t: &Times, wall: f64) {
     let n = t.n.max(1) as f64;
-    let hook = HOOK_S.with(|c| c.replace(0.0));
+    let hook = HOOK_NS.swap(0, Ordering::Relaxed) as f64 * 1e-9;
+    let sync = t.sync + SYNC_NS.swap(0, Ordering::Relaxed) as f64 * 1e-9;
+    let present = t.present + PRESENT_NS.swap(0, Ordering::Relaxed) as f64 * 1e-9;
     eprintln!(
         "{} frames, {:.1} frames/s over {:.2} s; per frame: packets {:.2} ms, VIF1+VU1 {:.2} ms, GS {:.2} ms (of it the GPU back end's kicks {:.2} ms), GPU sync {:.2} ms, read-out {:.2} ms, present {:.2} ms",
         t.n,
@@ -286,9 +297,9 @@ fn print_times(t: &Times, wall: f64) {
         t.vu * 1e3 / n,
         t.gs * 1e3 / n,
         hook * 1e3 / n,
-        t.sync * 1e3 / n,
+        sync * 1e3 / n,
         t.readout * 1e3 / n,
-        t.present * 1e3 / n
+        present * 1e3 / n
     );
 }
 
@@ -314,7 +325,7 @@ fn main() {
     }
     let map = args
         .iter()
-        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.ends_with(".png") && a.parse::<u32>().is_err())
+        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.starts_with('-') && !a.ends_with(".png") && a.parse::<u32>().is_err())
         .cloned()
         .unwrap_or("MP1".into());
     let pos = |k: &str| args.iter().position(|a| a == k);
@@ -343,6 +354,52 @@ fn main() {
         // clear in the fog colour RenderWorld set during the first (zVid_Swap's restore)
         let mut t = Times::default();
         let w0 = std::time::Instant::now();
+        // `--seq N`: N frames, the camera turned `--spin` degrees and moved `--step` units along
+        // its view each frame; every frame's PNG written (out_K.png) and GS memory's FNV-1a hash
+        // after each read-out (out.txt) -- the identity check across builds. `--nosync`: only
+        // the last frame is synced and read out (the window's path: the GPU keeps the frames).
+        let seq: Option<u32> = pos("--seq").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+        if let Some(n) = seq {
+            let spin: f32 = pos("--spin")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3.0);
+            let step: f32 = pos("--step")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2.0);
+            let nosync = args.iter().any(|a| a == "--nosync");
+            let stem = out.trim_end_matches(".png");
+            let mut log = String::new();
+            for k in 0..n {
+                if k > 0 {
+                    cam.yaw += spin;
+                    let f = cam.forward();
+                    for (e, d) in cam.eye.iter_mut().zip(f) {
+                        *e += d * step;
+                    }
+                }
+                if nosync && k + 1 < n {
+                    s.frame_only(&cam, &mut t);
+                    continue;
+                }
+                let (_, w, h, rgba) = s.frame(&cam, &mut t);
+                let hash = s
+                    .pipe
+                    .gs
+                    .mem
+                    .bytes
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+                let p = format!("{stem}_{k}.png");
+                save_png(std::path::Path::new(&p), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
+                log += &format!("{k} {hash:016x}\n");
+            }
+            std::fs::write(format!("{stem}.txt"), &log).unwrap_or_else(|e| panic!("{e}"));
+            print_times(&t, w0.elapsed().as_secs_f64());
+            eprint!("{log}");
+            return;
+        }
         let _ = s.frame(&cam, &mut t);
         let (st, w, h, rgba) = s.frame(&cam, &mut t);
         print_times(&t, w0.elapsed().as_secs_f64());
@@ -358,7 +415,7 @@ fn main() {
             cam_json(&cam, s.regions)
         );
         {
-            let g = s.gpu.borrow();
+            let g = s.gpu.lock().unwrap();
             let gs = &s.pipe.gs.stats;
             eprintln!(
                 "GPU: {:?}; GS: {} kicks, {} texture decodes; PATH3 texture loads {} qw",
@@ -374,13 +431,48 @@ fn main() {
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        // `--cam cam.json`: the camera to start from (the map's default otherwise)
+        if let Some(cj) = pos("--cam").and_then(|i| args.get(i + 1)) {
+            let text = std::fs::read_to_string(cj).unwrap_or_else(|e| panic!("{cj}: {e}"));
+            if let Some(e) = json_nums(&text, "eye").filter(|e| e.len() == 3) {
+                cam.eye = [e[0], e[1], e[2]];
+            }
+            if let Some(y) = json_nums(&text, "yaw").and_then(|v| v.first().copied()) {
+                cam.yaw = y;
+            }
+            if let Some(p) = json_nums(&text, "pitch").and_then(|v| v.first().copied()) {
+                cam.pitch = p;
+            }
+        }
         let mut t = Times::default();
         let w0 = std::time::Instant::now();
+        // `--nosync`: the window's path -- no write-back or read-out, the GPU waited for at each
+        // frame's end (its time is "GPU sync")
+        let nosync = args.iter().any(|a| a == "--nosync");
         for _ in 0..n {
             cam.yaw += 360.0 / n as f32;
-            s.frame(&cam, &mut t);
+            if nosync {
+                s.frame_only(&cam, &mut t);
+                let g = s.gpu.clone();
+                s.pipe.after_gs(Box::new(move |_| {
+                    let t0 = std::time::Instant::now();
+                    let mut g = g.lock().unwrap();
+                    g.flush();
+                    let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                    SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }));
+                t.n += 1;
+            } else {
+                s.frame(&cam, &mut t);
+            }
         }
+        s.pipe.settle();
         print_times(&t, w0.elapsed().as_secs_f64());
+        let g = &s.pipe.gs;
+        eprintln!(
+            "GS: transfers skipped (memory already as they leave it) {} ({} bytes)",
+            g.xfers_skipped, g.xfers_skipped_bytes
+        );
         return;
     }
     window::run(iso_path, map, grey, texmgr);
@@ -417,7 +509,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 "#;
 
     struct Gfx {
-        window: Arc<Window>,
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
         pipe: wgpu::RenderPipeline,
@@ -432,7 +523,9 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         map: String,
         grey: bool,
         texmgr: bool,
-        gfx: Option<Gfx>,
+        /// What the present needs, shared with the GS thread that presents.
+        gfx: Option<Arc<Mutex<Gfx>>>,
+        window: Option<Arc<Window>>,
         scene: Option<Scene>,
         cam: Fly,
         held: std::collections::HashSet<KeyCode>,
@@ -474,7 +567,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 Err(e) => eprintln!("{name}: {e}"),
             }
             let t = self.title();
-            self.gfx.as_ref().unwrap().window.set_title(&t);
+            self.window.as_ref().unwrap().set_title(&t);
         }
 
         fn step(&mut self, dt: f32) {
@@ -522,105 +615,17 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             self.step(dt);
             let scene = self.scene.as_mut().unwrap();
             scene.frame_only(&self.cam, &mut self.times);
-            let Some(r) = scene.pipe.display() else { return };
-            let t0 = std::time::Instant::now();
-            let gfx = self.gfx.as_mut().unwrap();
-            let mut gpu = scene.gpu.borrow_mut();
-            // the GPU's buffer when it holds the picture, else memory's read-out (the same values)
-            let direct = gpu
-                .drawn_color(r.fbp, r.fbw, r.psm)
-                .map(|(t, _)| t.create_view(&Default::default()));
-            let view = match direct {
-                Some(v) => {
-                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
-                    v
-                }
-                None => {
-                    let rgb = gs::display::read_rgb(&scene.pipe.gs.mem, &r);
-                    let f: Vec<f32> = rgb.chunks(3).flat_map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]).collect();
-                    if gfx.fallback.as_ref().is_none_or(|t| (t.0, t.1) != (r.w, r.h)) {
-                        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                            label: Some("display"),
-                            size: wgpu::Extent3d {
-                                width: r.w,
-                                height: r.h,
-                                depth_or_array_layers: 1,
-                            },
-                            mip_level_count: 1,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba32Float,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                            view_formats: &[],
-                        });
-                        gfx.fallback = Some((r.w, r.h, tex));
-                    }
-                    let tex = &gfx.fallback.as_ref().unwrap().2;
-                    gpu.queue.write_texture(
-                        tex.as_image_copy(),
-                        bytemuck_f32(&f),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(r.w * 16),
-                            rows_per_image: Some(r.h),
-                        },
-                        wgpu::Extent3d {
-                            width: r.w,
-                            height: r.h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
-                    tex.create_view(&Default::default())
-                }
-            };
-            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &gfx.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: gfx.rect.as_entire_binding(),
-                    },
-                ],
-            });
-            let frame = match gfx.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-                _ => {
-                    gfx.surface.configure(&gpu.device, &gfx.config);
-                    return;
-                }
-            };
-            let out = frame.texture.create_view(&Default::default());
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("present"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &out,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&gfx.pipe);
-                pass.set_bind_group(0, &group, &[]);
-                pass.draw(0..3, 0..1);
+            let window = self.window.clone().unwrap();
+            if let Some(r) = scene.pipe.display() {
+                // shown from the GS thread once it has drawn the frame (this thread goes on to
+                // the next frame's packets meanwhile)
+                let (gfx, gpu) = (self.gfx.clone().unwrap(), scene.gpu.clone());
+                scene.pipe.after_gs(Box::new(move |gs| {
+                    let t0 = std::time::Instant::now();
+                    present(&mut gfx.lock().unwrap(), &mut gpu.lock().unwrap(), &gs.mem, r);
+                    PRESENT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }));
             }
-            gpu.queue.submit([enc.finish()]);
-            gpu.queue.present(frame);
-            self.times.present += t0.elapsed().as_secs_f64();
             self.times.n += 1;
             self.frames += 1;
             let el = self.since.elapsed().as_secs_f64();
@@ -629,9 +634,106 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 self.times = Times::default();
                 self.since = std::time::Instant::now();
             }
-            drop(gpu);
-            gfx.window.request_redraw();
+            window.request_redraw();
         }
+    }
+
+    /// The displayed buffer `r` into the window: the GPU's buffer when it holds the picture, else
+    /// memory's read-out (the same values).
+    fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect) {
+        let direct = gpu
+            .drawn_color(r.fbp, r.fbw, r.psm)
+            .map(|(t, _)| t.create_view(&Default::default()));
+        let view = match direct {
+            Some(v) => {
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
+                v
+            }
+            None => {
+                let rgb = gs::display::read_rgb(mem, &r);
+                let f: Vec<f32> = rgb.chunks(3).flat_map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, 1.0]).collect();
+                if gfx.fallback.as_ref().is_none_or(|t| (t.0, t.1) != (r.w, r.h)) {
+                    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("display"),
+                        size: wgpu::Extent3d {
+                            width: r.w,
+                            height: r.h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    gfx.fallback = Some((r.w, r.h, tex));
+                }
+                let tex = &gfx.fallback.as_ref().unwrap().2;
+                gpu.queue.write_texture(
+                    tex.as_image_copy(),
+                    bytemuck_f32(&f),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(r.w * 16),
+                        rows_per_image: Some(r.h),
+                    },
+                    wgpu::Extent3d {
+                        width: r.w,
+                        height: r.h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
+                tex.create_view(&Default::default())
+            }
+        };
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &gfx.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gfx.rect.as_entire_binding(),
+                },
+            ],
+        });
+        let frame = match gfx.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            _ => {
+                gfx.surface.configure(&gpu.device, &gfx.config);
+                return;
+            }
+        };
+        let out = frame.texture.create_view(&Default::default());
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&gfx.pipe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([enc.finish()]);
+        gpu.queue.present(frame);
     }
 
     fn bytemuck_u32(v: &[u32]) -> &[u8] {
@@ -740,30 +842,31 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             });
             let mut scene = Scene::new(&self.iso, gpu, self.grey, self.texmgr).unwrap_or_else(|e| panic!("{e}"));
             self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
-            eprintln!("{} on {}", self.map, scene.gpu.borrow().adapter_name);
+            eprintln!("{} on {}", self.map, scene.gpu.lock().unwrap().adapter_name);
             self.scene = Some(scene);
-            self.gfx = Some(Gfx {
-                window,
+            self.window = Some(window.clone());
+            self.gfx = Some(Arc::new(Mutex::new(Gfx {
                 surface,
                 config,
                 pipe,
                 layout,
                 rect,
                 fallback: None,
-            });
+            })));
             let t = self.title();
-            self.gfx.as_ref().unwrap().window.set_title(&t);
-            self.gfx.as_ref().unwrap().window.request_redraw();
+            window.set_title(&t);
+            window.request_redraw();
         }
 
         fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
             match ev {
                 WindowEvent::CloseRequested => el.exit(),
                 WindowEvent::Resized(sz) => {
-                    if let (Some(g), Some(s)) = (self.gfx.as_mut(), self.scene.as_ref()) {
+                    if let (Some(g), Some(s)) = (self.gfx.as_ref(), self.scene.as_ref()) {
+                        let mut g = g.lock().unwrap();
                         g.config.width = sz.width.max(1);
                         g.config.height = sz.height.max(1);
-                        g.surface.configure(&s.gpu.borrow().device, &g.config);
+                        g.surface.configure(&s.gpu.lock().unwrap().device, &g.config);
                     }
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
@@ -777,7 +880,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                                 KeyCode::KeyP => println!("{}", cam_json(&self.cam, self.scene.as_ref().unwrap().regions)),
                                 KeyCode::F12 => {
                                     let s = self.scene.as_mut().unwrap();
-                                    s.gpu.borrow_mut().sync(&mut s.pipe.gs.mem);
+                                    s.pipe.settle();
+                                    s.gpu.lock().unwrap().sync(&mut s.pipe.gs.mem);
                                     if let Some(r) = s.pipe.display() {
                                         let rgba: Vec<u8> = gs::display::read_rgb(&s.pipe.gs.mem, &r)
                                             .chunks(3)
@@ -839,6 +943,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             grey,
             texmgr,
             gfx: None,
+            window: None,
             scene: None,
             cam: Fly {
                 eye: [0.0; 3],
