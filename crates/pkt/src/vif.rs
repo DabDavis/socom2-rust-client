@@ -203,6 +203,7 @@ fn walk(
                     }
                     let d = match (t[1], image) {
                         (Word::P(Ptr::Image(a)), Some(img)) => (0..qwc as u32).map(|k| img(a + 16 * k).map(q)).collect::<Option<Vec<Q>>>(),
+                        (Word::P(Ptr::RenderMap { map, prim }), Some(img)) if qwc <= 13 => render_map_packet(world, img, map, prim).map(|p| p[..qwc].to_vec()),
                         (Word::P(Ptr::Palette { seal, idx }), _) if qwc <= 4 => {
                             palettes.and_then(|p| p.get(&(seal as usize, idx as u32))).map(|m| {
                                 (0..qwc)
@@ -255,4 +256,21 @@ fn read(world: &World, assets: &Assets, at: Word, qwc: usize, selects: Option<&c
         }
         _ => None,
     }
+}
+
+/// A render map's GS packet as the DMAC reads it: `data_003DFD40`'s 26 doublewords out of the
+/// image, the constructor's patches, the PRIM word Update wrote at doubleword 14.
+pub fn render_map_packet(world: &World, img: Image, map: u16, prim: u8) -> Option<Vec<Q>> {
+    let rm = world.render_maps.get(map as usize)?;
+    let mut d = [0u64; 26];
+    for k in 0..13u32 {
+        let w = img(crate::frame::shadow::RENDER_MAP_TEMPLATE + 16 * k)?;
+        d[2 * k as usize] = w[0] as u64 | (w[1] as u64) << 32;
+        d[2 * k as usize + 1] = w[2] as u64 | (w[3] as u64) << 32;
+    }
+    for &(i, v) in &rm.patch {
+        d[i] = v;
+    }
+    d[14] = prim as u64;
+    Some(d.as_chunks::<2>().0.iter().map(|c| q([c[0] as u32, (c[0] >> 32) as u32, c[1] as u32, (c[1] >> 32) as u32])).collect())
 }

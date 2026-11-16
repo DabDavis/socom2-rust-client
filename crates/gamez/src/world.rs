@@ -524,9 +524,129 @@ pub struct World {
     /// `m_TextureAssetCharacters`: the character texture sets in list order
     /// (`CWorld::AddTextureAssetCharacter`, which the texture manager runs: `texmgr`).
     pub char_sets: Vec<CharSet>,
-    /// `m_shadows`' count: a player's SEAL adds one (`AddShadow`, with its light map), which the
-    /// frame does not draw (the shadow pass, the light maps: refused).
+    /// `m_shadows`' count: a player's SEAL adds one (`AddShadow`, with its light map).
     pub shadows: u32,
+    /// `m_shadows` themselves (`CRenderMap`s), which are also `m_lightMaps` (the world's only
+    /// light maps on the disc: `CRenderMap`'s constructor's `AddLightMap`), in order.
+    pub render_maps: Vec<RenderMap>,
+    /// `m_shadow_vector`: `ShadowVector` (12 bytes, else zero) normalised by `CPnt3D::Normalize`
+    /// (`CSaveLoad::Load`; the constructor's (1, -1, 1) is overwritten).
+    pub shadow_vector: [f32; 3],
+    /// `m_shadow_weight`: `ShadowWeight`, else 0.25.
+    pub shadow_weight: f32,
+}
+
+/// `zVid_Init`'s `textureBaseAddr` (GS blocks of 64 words): the shadow texture's place (the world's
+/// constructor's `LoadGS(addr | 0x80000000, ..)`) and `CTexture::m_baseAddress`.
+pub const TEXTURE_BASE: u32 = 11200;
+
+/// The shadow texture (`m_shadowTex[0..4]`, all one `CTexture` "ShadowX_0": 256 x 256, PSMCT16, at
+/// the texture base), as the frame's texture id: its select is `SetupSpecialTextures`' (six
+/// registers: TEX0, TEX1, TEXA, CLAMP, ALPHA -- [`shadow_select`]).
+pub const SHADOW_TEX: u32 = u32::MAX;
+pub const SHADOW_TEX_W: u32 = 256;
+pub const SHADOW_TEX_PSM: u32 = 2;
+
+/// `CTexture::SetupSpecialTextures` for "ShadowX_0": the GIF tag (NLOOP 5, EOP, NREG 1, A+D; word 3
+/// the texture itself, left 0 here) and the five register pairs.
+pub fn shadow_select() -> [[u32; 4]; 6] {
+    let po2 = |v: u32| 31 - v.leading_zeros();
+    let w = SHADOW_TEX_W;
+    let tbw = if w > 64 { w / 64 } else { 1 };
+    let tex0 = TEXTURE_BASE as u64 | (tbw as u64) << 14 | (SHADOW_TEX_PSM as u64) << 20 | (po2(w) as u64) << 26 | (po2(w) as u64) << 30 | 1 << 34;
+    // ALPHA (2, 1, 0, 1, 0): the shadow's blend
+    let alpha: u64 = 2 | 1 << 2 | 1 << 6;
+    let pair = |v: u64, r: u32| [v as u32, (v >> 32) as u32, r, 0];
+    [
+        [5 | 0x8000, 0x1000_0000, 0xE, 0],
+        pair(tex0, 6),
+        pair(0x61, 0x14),
+        pair(0x80 << 32, 0x3B),
+        pair(5, 8),
+        pair(alpha, 0x42),
+    ]
+}
+
+/// A shadow: `CRenderMap` (node_shadow.cpp), which is its own light map (`m_lightmap == this`),
+/// made by `CWorld::AddShadow` for a player's SEAL (PostCreateSeal) -- what the constructor leaves.
+/// The per-frame part (`Update`'s view from the light, the box, the light's place and range) is
+/// the frame's (`pkt::frame`).
+#[derive(Clone, Debug)]
+pub struct RenderMap {
+    /// The world child casting it (`m_node`, the SEAL's instance; also the light map's
+    /// `m_instance`).
+    pub child: usize,
+    /// "render_map_%d" by the maps made so far in the run (`data_0045C310`).
+    pub name: Vec<u8>,
+    /// `m_size` (the texture's width less 2) and `m_bias` (1 - 1 / size).
+    pub size: f32,
+    pub bias: f32,
+    /// `m_axis`: the shadow direction crossed with the unit axis along its component nearest
+    /// zero, normalised. **The constructor leaves `up`'s other lanes uninitialised** (the
+    /// original's stack): they are taken as 0 here -- the port's are its stack's leftovers (op 50
+    /// reports its `m_axis`; on M51 its x lane is 2.1e-32 against this side's 0).
+    pub axis: [f32; 4],
+    /// The light: `SetRange(1, 30)`'s minimum (the maximum is Update's), the opacity (255 times
+    /// the world's shadow weight), the colour (CLight's 128 grey).
+    pub min_range: f32,
+    pub opacity: f32,
+    pub diffuse: [f32; 3],
+    /// The 208-byte packet's words the constructor writes over `data_003DFD40`'s template (by
+    /// 64-bit index): FRAME, SCISSOR, the clear sprite's RGBAQ and corners, XYOFFSET.
+    pub patch: Vec<(usize, u64)>,
+}
+
+impl RenderMap {
+    /// `new CRenderMap(node, RENDER_MAP_SHADOW, m_shadowTex[k])` as AddShadow makes the k-th.
+    pub fn new(world: &World, child: usize) -> RenderMap {
+        let k = world.render_maps.len();
+        let width = SHADOW_TEX_W as i32 as f32;
+        let size_u = width as u32;
+        let size = width - 2.0;
+        let bias = 1.0 - 1.0 / size;
+        let v = world.shadow_vector;
+        let dir = [v[0], v[1], v[2], 0.0f32];
+        let mut best = dir[0].abs();
+        let mut axis = 0;
+        if dir[1].abs() < best {
+            axis = 1;
+            best = dir[1].abs();
+        }
+        if dir[2].abs() < best {
+            axis = 2;
+        }
+        let mut up = [0f32; 4];
+        up[axis] = 1.0;
+        // sceVu0OuterProduct(m_axis, dir, up); sceVu0Normalize(m_axis, m_axis)
+        let x = dir[1] * up[2] - up[1] * dir[2];
+        let y = dir[2] * up[0] - up[2] * dir[0];
+        let z = dir[0] * up[1] - up[0] * dir[1];
+        let mut s = x * x;
+        s += y * y;
+        s += z * z;
+        let q = 1.0f32 / (0.0f32 + s.sqrt());
+        let m_axis = [x * q, y * q, z * q, 0.0];
+        let gsaddr = TEXTURE_BASE as u64;
+        let patch = vec![
+            (2, (gsaddr * 64) / 2048 | ((size_u >> 6) as u64) << 16 | (SHADOW_TEX_PSM as u64) << 24),
+            (12, ((size_u - 1) as u64) << 16 | ((size_u - 1) as u64) << 48),
+            (18, 0),
+            (20, ((size_u << 4) as u64) | ((size_u << 4) as u64) << 16),
+            (22, (((2048 - (size_u >> 1)) << 4) as u64) | (((2048 - (size_u >> 1)) << 4) as u64) << 32),
+            (24, 1 | ((size_u - 2) as u64) << 16 | 1 << 32 | ((size_u - 2) as u64) << 48),
+        ];
+        RenderMap {
+            child,
+            name: format!("render_map_{k}").into_bytes(),
+            size,
+            bias,
+            axis: m_axis,
+            min_range: 1.0,
+            opacity: 255.0 * world.shadow_weight,
+            diffuse: [128.0; 3],
+            patch,
+        }
+    }
 }
 
 /// A character texture set (`CTextureAssetCharacters`): its library, the world children drawn
@@ -692,6 +812,31 @@ impl Engine {
             for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
                 global_light[i] = f32::from_le_bytes(*c);
             }
+        }
+        // ShadowVector (12 bytes over zero, then CPnt3D::Normalize) and ShadowWeight (0.25)
+        let mut shadow_vector = [0f32; 3];
+        if let Some(k) = z.root.find(b"ShadowVector")
+            && let Fetched::Read(b) = z.fetch_size(k, 12)
+        {
+            for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
+                shadow_vector[i] = f32::from_le_bytes(*c);
+            }
+        }
+        {
+            let v = &mut shadow_vector;
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if len != 0.0 {
+                let inv = 1.0 / len;
+                v[0] *= inv;
+                v[1] *= inv;
+                v[2] *= inv;
+            }
+        }
+        let mut shadow_weight = 0.25f32;
+        if let Some(k) = z.root.find(b"ShadowWeight")
+            && let Fetched::Read(b) = z.fetch_size(k, 4)
+        {
+            shadow_weight = f32::from_le_bytes(b[0..4].try_into().unwrap());
         }
         let camera = z
             .root
@@ -1015,6 +1160,9 @@ impl Engine {
             clones: HashMap::new(),
             char_sets: vec![],
             shadows: 0,
+            render_maps: vec![],
+            shadow_vector,
+            shadow_weight,
         }))
     }
 }

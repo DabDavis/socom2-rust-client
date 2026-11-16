@@ -82,6 +82,7 @@ impl Reloc {
             Ptr::Saved(off) => ((4, 0), off),
             Ptr::Image(a) => ((5, 0), a),
             Ptr::Palette { seal, idx } => ((6, (seal as u32) << 16 | idx as u32), 0),
+            Ptr::RenderMap { map, .. } => ((7, map as u32), 0),
         }
     }
     fn word(&mut self, mine: Word, theirs: u32) -> Result<(), String> {

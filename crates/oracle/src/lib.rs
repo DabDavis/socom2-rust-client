@@ -615,6 +615,87 @@ impl Oracle {
     }
 
     /// Op 25: `ftsCreateSeal(type, name, control)` in the loaded world, then `TeleportTo(matrix)`.
+    /// Op 50: the world's render maps (its shadows) and their light maps, as they stand.
+    pub fn render_maps(&mut self) -> Option<OracleRenderMaps> {
+        let (st, mut r) = self.call(50, &[]);
+        if st != 1 {
+            return None;
+        }
+        let enabled = r.i();
+        let per_axis = r.i();
+        let vector = [r.f(), r.f(), r.f()];
+        let weight = r.f();
+        let lights = r.i();
+        let n = r.i();
+        let mut maps = vec![];
+        for _ in 0..n.max(0) {
+            let m16 = |r: &mut Reader| -> [f32; 16] { std::array::from_fn(|_| r.f()) };
+            let node = r.bytes();
+            let light_index = r.i();
+            let self_light = r.i() != 0;
+            let ty = r.i();
+            let tex = [r.i(), r.i(), r.i()];
+            let size = r.f();
+            let bias = r.f();
+            let mtx0 = m16(&mut r);
+            let mtx1 = m16(&mut r);
+            let mtx2 = m16(&mut r);
+            let axis = [r.f(), r.f(), r.f(), r.f()];
+            let vif0 = r.take(16).to_vec();
+            let vif1 = r.take(16).to_vec();
+            let giftag = r.take(16).to_vec();
+            let dmaref = r.take(16).to_vec();
+            let packet = r.take(208).to_vec();
+            let lname = r.bytes();
+            let active = r.i();
+            let is_shadow = r.i();
+            let is_reflection = r.i();
+            let matrix = m16(&mut r);
+            let bbox: [f32; 6] = std::array::from_fn(|_| r.f());
+            let ranges: [f32; 6] = std::array::from_fn(|_| r.f());
+            let diffuse = [r.f(), r.f(), r.f()];
+            let alpha = u64::from_le_bytes(r.take(8).try_into().unwrap());
+            let ptex_same = r.i() != 0;
+            let w2uv = m16(&mut r);
+            let dir = [r.f(), r.f(), r.f(), r.f()];
+            let spec_fade = r.f();
+            let instance = r.bytes();
+            maps.push(OracleRenderMap {
+                node,
+                light_index,
+                self_light,
+                ty,
+                tex,
+                size,
+                bias,
+                mtx0,
+                mtx1,
+                mtx2,
+                axis,
+                vif0,
+                vif1,
+                giftag,
+                dmaref,
+                packet,
+                lname,
+                active,
+                is_shadow,
+                is_reflection,
+                matrix,
+                bbox,
+                ranges,
+                diffuse,
+                alpha,
+                ptex_same,
+                w2uv,
+                dir,
+                spec_fade,
+                instance,
+            });
+        }
+        Some(OracleRenderMaps { enabled, per_axis, vector, weight, lights, maps })
+    }
+
     pub fn character(&mut self, ty: &[u8], name: &[u8], control: u32, matrix: &[f32; 16]) -> Option<OracleCharacter> {
         let mut p = s(ty);
         p.extend(s(name));
@@ -1572,4 +1653,54 @@ impl Reader {
             children: (0..n).map(|_| self.key()).collect(),
         }
     }
+}
+
+/// Op 50's answer.
+#[derive(Clone, Debug)]
+pub struct OracleRenderMaps {
+    /// `data_003DF138` (shadows on) and `data_0045C348` (one scale per axis).
+    pub enabled: i32,
+    pub per_axis: i32,
+    pub vector: [f32; 3],
+    pub weight: f32,
+    /// `m_lightMaps.size()`.
+    pub lights: i32,
+    pub maps: Vec<OracleRenderMap>,
+}
+
+/// A render map and its light map (op 50).
+#[derive(Clone, Debug)]
+pub struct OracleRenderMap {
+    pub node: Option<Vec<u8>>,
+    pub light_index: i32,
+    pub self_light: bool,
+    pub ty: i32,
+    /// The texture's m_gsaddr, m_width, m_format.
+    pub tex: [i32; 3],
+    pub size: f32,
+    pub bias: f32,
+    pub mtx0: [f32; 16],
+    pub mtx1: [f32; 16],
+    pub mtx2: [f32; 16],
+    pub axis: [f32; 4],
+    pub vif0: Vec<u8>,
+    pub vif1: Vec<u8>,
+    pub giftag: Vec<u8>,
+    pub dmaref: Vec<u8>,
+    pub packet: Vec<u8>,
+    pub lname: Option<Vec<u8>>,
+    pub active: i32,
+    pub is_shadow: i32,
+    pub is_reflection: i32,
+    pub matrix: [f32; 16],
+    pub bbox: [f32; 6],
+    /// m_maxRangeSq, m_maxRange, m_minRange, m_invMaxRange, m_invDeltaRange, m_opacity.
+    pub ranges: [f32; 6],
+    pub diffuse: [f32; 3],
+    pub alpha: u64,
+    pub ptex_same: bool,
+    pub w2uv: [f32; 16],
+    pub dir: [f32; 4],
+    pub spec_fade: f32,
+    pub instance: Option<Vec<u8>>,
 }

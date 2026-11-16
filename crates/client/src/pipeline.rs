@@ -57,6 +57,8 @@ pub struct CharState {
     pub in_view: std::collections::HashMap<usize, bool>,
     pub palettes: pkt::vif::Palettes,
     pub lods: std::collections::HashMap<usize, usize>,
+    /// The clip word (`data_004B4E58`) the last frame left: the shadow pass reads it first.
+    pub clip_word: u32,
 }
 
 /// No texture manager: no FIFO commands are sent, the selects are Read's (op 15's), and a textured
@@ -137,6 +139,7 @@ impl Reloc {
             Ptr::Saved(off) => ((4, 0), off),
             Ptr::Image(a) => ((5, 0), a),
             Ptr::Palette { seal, idx } => ((6, (seal as u32) << 16 | idx as u32), 0),
+            Ptr::RenderMap { map, .. } => ((7, map as u32), 0),
         }
     }
 
@@ -803,7 +806,9 @@ impl Pipeline {
         fr.in_view = std::mem::take(&mut self.chars.in_view);
         fr.palettes = std::mem::take(&mut self.chars.palettes);
         fr.lods = std::mem::take(&mut self.chars.lods);
+        fr.st.clip_word = self.chars.clip_word;
         let wf = fr.render_world();
+        self.chars.clip_word = wf.clip_word;
         self.chars.in_view = wf.in_view.clone();
         self.chars.palettes = wf.palettes.clone();
         self.chars.lods = wf.lods.clone();
@@ -819,7 +824,12 @@ impl Pipeline {
         let mut t_gs = 0.0;
         let mut at = 0;
         let img = self.image.clone();
+        // framecode as zVid holds it (patched in place: zVid_FrameRestore's reference reads it)
+        let fc = self.zvid.framecode.clone();
         let read = |a: u32| {
+            if (zvid::FRAMECODE..zvid::FRAMECODE + 16 * fc.len() as u32).contains(&a) && a % 16 == 0 {
+                return Some(fc[((a - zvid::FRAMECODE) / 16) as usize]);
+            }
             img.at(a, 16)
                 .map(|b| std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))
         };

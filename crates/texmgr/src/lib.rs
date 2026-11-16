@@ -47,7 +47,7 @@ pub struct Refused(pub &'static str);
 
 /// `zVid_Init`'s `textureBaseAddr` / `textureEndAddr` (zvid_init.cpp), which `CTexture::Init` copies
 /// into `CTexture::m_baseAddress` / `m_endAddress`: GS blocks (64 words).
-pub const BASE_ADDRESS: u32 = 11200;
+pub const BASE_ADDRESS: u32 = gamez::world::TEXTURE_BASE;
 pub const END_ADDRESS: u32 = 16384;
 /// `CTexManager`'s constructor's TexBufParams (kept when no dyntex.rdr is found).
 pub const DEFAULT_PARAMS: [f32; 4] = [0.2, 0.6, 0.4, 0.8];

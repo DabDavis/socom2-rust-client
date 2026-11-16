@@ -70,6 +70,9 @@ pub struct WorldFrame {
     pub in_view: HashMap<usize, bool>,
     pub palettes: crate::vif::Palettes,
     pub lods: HashMap<usize, usize>,
+    /// The clip word (`data_004B4E58`) as the frame left it: the next frame's shadow pass reads it
+    /// before any FOV test (VuObjectSetup), so a frame hands it on as it does the in-view bits.
+    pub clip_word: u32,
 }
 
 /// A translucent visual's part of the alpha pass's list: its `m_dynTexList`'s handles -- its views'
@@ -336,6 +339,7 @@ impl<'a> Frame<'a> {
         out.in_view = self.in_view.clone();
         out.palettes = self.palettes.clone();
         out.lods = self.lods.clone();
+        out.clip_word = self.st.clip_word;
         out
     }
 
@@ -360,9 +364,6 @@ impl<'a> Frame<'a> {
 
     fn world_walk(&mut self, out: &mut WorldFrame) -> R<()> {
         // (RemoveEmptyTextureAssetCharacters: the empty sets count nothing below)
-        if self.world.shadows != 0 {
-            return Err("a shadow map (a player's SEAL: the shadow pass and its light map): not written".into());
-        }
         // the fog's colour, through the lens scale, as FOGCOL (SetGSReg 61)
         let fog = self.cam.fog_color();
         let mut f = [fog[0] * 255.0, fog[1] * 255.0, fog[2] * 255.0];
@@ -391,6 +392,9 @@ impl<'a> Frame<'a> {
         self.ztest_set(true);
         self.draw_chars = true;
         self.fifo(TexCmd::Signal(0, 0), &mut out.cmds);
+        if !self.world.render_maps.is_empty() {
+            self.shadow_pass()?;
+        }
         self.draw_chars = false;
         self.delayed.clear();
 
@@ -418,7 +422,8 @@ impl<'a> Frame<'a> {
                     drawn_cells.push(c);
                 }
                 Atom::Node(a) => {
-                    // (m_applyShadow by the node's dynamic lighting: read by no list the world has)
+                    // m_applyShadow: off for a moving, lit node that casts a shadow (the player)
+                    self.set_apply_shadow_for(a);
                     let node = &self.world.tree.children[a];
                     self.atom_child = Some(a);
                     self.render_atom(node)?;
@@ -435,6 +440,7 @@ impl<'a> Frame<'a> {
             self.fifo_char(b, 0, true, &mut out.cmds);
             cur = Some(b);
         }
+        self.apply_shadow = false;
         let midplane = self.world.no_far_clip != 0 && far != self.cam.p[crate::camera::p::MID];
         let mid = self.cam.p[crate::camera::p::MID];
         while k < seq.len() {
@@ -472,6 +478,8 @@ impl<'a> Frame<'a> {
             .count() as u32;
         // the landmarks
         if !self.world.landmarks.is_empty() {
+            // the light lists' sizes cleared
+            self.shadow_list.clear();
             self.cam.fov_mask = 16175;
             for lm in &self.world.landmarks {
                 let f = lm.flags();
@@ -588,6 +596,7 @@ impl<'a> Frame<'a> {
                 self.landmark_enable(node.params[0x5A] & 4 == 0);
             } else {
                 self.landmark_enable(false);
+                self.build_light_map_list(node, self.atom_child)?;
                 self.do_fog = f & F_FOG != 0 && self.cam.test_fog(&pos, radius(node));
             }
         }

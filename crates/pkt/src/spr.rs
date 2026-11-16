@@ -29,6 +29,9 @@ pub enum Ptr {
     /// A cloned mesh's palette matrix (`m_palette[idx]`, `new CMatrix` each: one value per
     /// matrix), by the SEAL's world child and the index.
     Palette { seal: u16, idx: u16 },
+    /// A render map's 208-byte GS packet (`m_packet`, its own allocation): the template
+    /// (`data_003DFD40`) as its constructor patched it, the PRIM word Update wrote (6 or 0).
+    RenderMap { map: u16, prim: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
