@@ -78,10 +78,14 @@ impl MenuStack {
     }
 }
 
-/// The memory card as the port's run finds it: inserted, formatted, empty at first.
+/// The memory cards as the port's run finds them (`tools/fe_record.sh`: `SOCOM_MC0` a fresh
+/// directory, no `SOCOM_MC1`): a formatted, empty card in port 0 and none in port 1.
 #[derive(Clone, Debug)]
 pub struct Card {
     pub dirs: Vec<Vec<u8>>,
+    /// `m_selPort` (MC_ChPort) and which ports hold a card (IsInserted, IsFormatted).
+    pub port: usize,
+    pub inserted: [bool; 2],
     /// What `HasChanged(1, &slot)` leaves in the slot for an unchanged card: the port's answer is
     /// a value the call does not write (141 on its runs), not modelled -- given by the caller,
     /// else the valve is made and left as it is.
@@ -128,6 +132,8 @@ pub struct Scene {
     pub ttys: Vec<Option<(crate::tty::Tty, std::rc::Rc<crate::font::Font>)>>,
     /// ON_TTY_DONE events the frame's teletypes raised, run after their tick.
     pub tty_events: usize,
+    /// Whether pad 0 is plugged in (`CPad::m_dc == 1`: the port's pad is, PLAT_PAD unset).
+    pub pad_connected: bool,
 }
 
 impl Scene {
@@ -373,6 +379,13 @@ impl Host for Scene {
         };
         let t = text.clone().unwrap_or_default();
         let v = verb.to_ascii_uppercase();
+        // the card handlers past the presence tests, on a port with no card: not modelled
+        if matches!(&v[..], b"MC_EXISTS" | b"MC_MKDIR" | b"MC_CHDIR" | b"ISMEMCARDSAVEOK" | b"MC_CHANGED" | b"SAVECONFIG" | b"LOADCONFIG")
+            && !self.card.inserted.get(self.card.port).copied().unwrap_or(false)
+        {
+            z.refused.get_or_insert(format!("{} on memory card port {} (none there)", String::from_utf8_lossy(verb), self.card.port));
+            return Some(true);
+        }
         Some(match &v[..] {
             b"SUSPENDMENUINPUT" => {
                 self.suspend = atof(&t);
@@ -423,7 +436,15 @@ impl Host for Scene {
                 false
             }
             b"MC_EXISTS" => t == b".." || self.card.dirs.contains(&t),
-            b"MC_CHDIR" | b"MC_CHPORT" | b"MC_CHSLOT" | b"MC_CREATEICONFILES" | b"SAVECONFIG" => true,
+            b"MC_CHPORT" => {
+                // atoi(argument): a port of 0 or more selected
+                let p = atof(&t) as i32;
+                if p >= 0 {
+                    self.card.port = p as usize;
+                }
+                true
+            }
+            b"MC_CHDIR" | b"MC_CHSLOT" | b"MC_CREATEICONFILES" | b"SAVECONFIG" => true,
             b"ISMEMCARDSAVEOK" => {
                 // GetCardStatus: 0 on the card the port writes
                 let v = z.valve_create(b"memcard_error_code", 2);
@@ -442,7 +463,8 @@ impl Host for Scene {
                 self.card.dirs.push(t);
                 true
             }
-            b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" | b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" => self.card.inserted.get(self.card.port).copied().unwrap_or(false),
+            b"ISSPACEFORSAVEGAMEFILE" => true,
             b"DOALLSELCHARSHAVELOCKEDEQUIP1" | b"DOALLSELCHARSHAVELOCKEDEQUIP2" | b"DOALLSELCHARSHAVELOCKEDEQUIP3" => {
                 let equip = (v[v.len() - 1] - b'1') as usize;
                 match self.loadouts.sel_chars_have_locked_equip(z, equip) {
@@ -456,6 +478,11 @@ impl Host for Scene {
             b"DOALLSELCHARSHAVEEQUIP1" | b"DOALLSELCHARSHAVEEQUIP2" | b"DOALLSELCHARSHAVEEQUIP3" => {
                 let equip = (v[v.len() - 1] - b'1') as usize;
                 self.loadouts.sel_chars_have_equip(z, equip, &t, &self.weapons)
+            }
+            b"ISCONTROLLERCONNECTED" => {
+                // atoi(argument): NUM_PADS is 1
+                let port = atof(&t) as i32;
+                port == 0 && self.pad_connected
             }
             b"POPUPDIALOG" => {
                 // CMenuStack::PopUpDialog: an entry 3, the POPUP node up
@@ -543,7 +570,7 @@ impl Frontend {
                 design: Design::default(),
                 world,
                 stack: MenuStack::new(),
-                card: Card { dirs: vec![], changed_slot: None },
+                card: Card { dirs: vec![], port: 0, inserted: [true, false], changed_slot: None },
                 fade_steps: -1,
                 reader: vec![],
                 suspend: 0.0,
@@ -560,6 +587,7 @@ impl Frontend {
                 fonts: Box::new(|_| None),
                 ttys: vec![],
                 tty_events: 0,
+                pad_connected: true,
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -1007,6 +1035,20 @@ impl Frontend {
         let w2 = weapons.clone();
         fe.s.char_weapons = Box::new(move |n: &[u8]| chars.find(n).map(|i| crate::equip::type_weapons(&chars.types[i], &w2)));
         fe.s.weapons = weapons;
+        // CMission::Init's CValve::Open("global_valves.rdr", VALVE_PERM): each record's name, value
+        // and type (PERM, TEMP, PERSIST; else the caller's)
+        if let Some(g) = gamez::chars::read_rdr(&mut files3, b"global_valves.rdr") {
+            fe.open_valves(&g, 1);
+        }
+        // and the valves CMission::Init makes after it
+        for n in [&b"UiCharLocked"[..], b"mission_complete", b"mission_failure", b"mission_abort", b"mission_timeout", b"nofade"] {
+            fe.z.valve_create(n, 1);
+        }
+        // COurGame::StartEngine's two after theMission.Init
+        for (n, v) in [(&b"R_NAME_SIZE"[..], 31), (b"MAX_CHAT_TEXT_LENGTH", 99)] {
+            let i = fe.z.valve_create(n, 1);
+            fe.z.set_valve(i, v);
+        }
         // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
         fe.s.tables.load(&mut files3, "UIMn", 0);
         let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
@@ -1021,6 +1063,24 @@ impl Frontend {
             f
         });
         Some(fe)
+    }
+
+    /// `CValve::Parse(rdr, type)`: the file's `valves` list made into valves.
+    pub fn open_valves(&mut self, rdr: &gamez::rdr::Value, ty: u8) {
+        let Some(list) = gamez::rdr::findtag(rdr, b"valves").and_then(|f| f.value()) else { return };
+        for it in list.items() {
+            let name = crate::design::findstring(it, b"name").unwrap_or_default().to_vec();
+            let mut v = [0i32];
+            gamez::rdr::find_int(it, b"value", &mut v);
+            let t = match crate::design::findstring(it, b"type") {
+                Some(t) if t.eq_ignore_ascii_case(b"PERM") => 1,
+                Some(t) if t.eq_ignore_ascii_case(b"TEMP") => 2,
+                Some(t) if t.eq_ignore_ascii_case(b"PERSIST") => 3,
+                _ => ty,
+            };
+            let i = self.z.valve_create(&name, t);
+            self.z.set_valve(i, v[0]);
+        }
     }
 
     /// The menu as the frame draws it: each object's caption a script set written into its spec
