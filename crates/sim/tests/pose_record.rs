@@ -1,6 +1,6 @@
 //! The pose (lane S6, `sim::pose`) held to the port's records made with the pose's lines
 //! (socom-port `PLAT_POSE_TRACE=1 tools/sim_record.sh`: `[sim] PN`, `P<q|r|b|d>`). SOCOM_POSE_RECS,
-//! default ~/.cache/socom-sim/s6-{walk,turn,stance}1.
+//! default ~/.cache/socom-sim/s6-{walk,turn,stance,move,slope}1.
 //!
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
@@ -39,7 +39,7 @@ pub fn motion_with(files: &mut gamez::files::Files, rec: &record::Record, weapon
 fn pose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1"]
+        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -214,7 +214,7 @@ fn pose_records() {
 fn pose_free() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1"]
+        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });

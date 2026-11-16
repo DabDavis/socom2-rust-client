@@ -13,7 +13,10 @@
 //! PostTick's ground answer, Tick's gate). Not written: the blend machine that picks the anims
 //! (SealAnim, UpdateStance, InState*: the record's anims are taken), PostPreTick's probe rays (the
 //! record's), the player's wall step. `replay`, `mreplay` and `step` compare only what is, and say
-//! which frames they could not take.
+//! which frames they could not take. Lane S6: `pose` (the posed skeleton per frame: CSealAnim's
+//! blend of the top blend's anims, Tick_0's tail, the smoothing, PrePostTick's save, orient and tilt,
+//! PartInSpace, the foot pin) and `ppt` (PostPreTick's probe rays off the posed parts), run with the
+//! machine by `mrun::run_posed`.
 
 pub mod blend;
 pub mod body;
