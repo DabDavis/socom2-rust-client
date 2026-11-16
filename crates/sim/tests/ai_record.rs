@@ -1,13 +1,13 @@
 //! The AI SEALs' controller (lane S5, `sim::ai`) held to the port's `[ai]` records:
 //! socom-port `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 SIM=2 tools/sim_record.sh`. SOCOM_AI_RECS: records
-//! (colon-separated), default ~/.cache/socom-ai/walk{1,2}.
+//! (colon-separated), default ~/.cache/socom-ai/walkc{1,2}.
 use sim::ai;
 
 #[test]
 fn ai_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs =
-        std::env::var("SOCOM_AI_RECS").unwrap_or_else(|_| ["walk1", "walk2"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        std::env::var("SOCOM_AI_RECS").unwrap_or_else(|_| ["walkc1", "walkc2"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let Some(mut d2) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -33,7 +33,7 @@ fn ai_records() {
 fn ai_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["walk1", "walk2"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["walkc1", "walkc2"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')

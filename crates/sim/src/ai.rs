@@ -688,6 +688,11 @@ pub struct SealFrame {
     /// the body's place on its `a` line (after its PreTick, the controller's inside it)
     pub pos_a: Option<[f32; 3]>,
     pub st_a: Option<i32>,
+    /// the base CSealCtrl::CreepTick's first entry this frame (`K`: after the AI map's line walk and
+    /// the follow's sight test): walk, goal point valid, goal direction valid, m_posW
+    pub creep_base: Option<(bool, bool, bool, [f32; 3])>,
+    /// how many times the base creep ran this frame
+    pub creeps: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -743,6 +748,13 @@ pub fn parse(log: &str) -> AiRecord {
             match *kind {
                 "p" => sf.p = group(&t[2..]),
                 "g" => sf.g = group(&t[2..]),
+                "K" => {
+                    sf.creeps += 1;
+                    if sf.creep_base.is_none() {
+                        let b = |k: usize| t.get(k) == Some(&"1");
+                        sf.creep_base = (|| Some((b(2), b(3), b(4), [hexf(t.get(5)?)?, hexf(t.get(6)?)?, hexf(t.get(7)?)?])))();
+                    }
+                }
                 "a" => {
                     if let Some(i) = t.iter().position(|x| *x == "pos") {
                         sf.pos_a = (|| Some([hexf(t.get(i + 1)?)?, hexf(t.get(i + 2)?)?, hexf(t.get(i + 3)?)?]))();
@@ -840,6 +852,8 @@ fn bits4(v: &[f32]) -> Vec<u32> {
 /// the ramp on every frame, the creep where the brain creeps.
 pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTreeMap<u32, SealReport> {
     let mut out: std::collections::BTreeMap<u32, SealReport> = Default::default();
+    // records with the creeps' hooks (`K`) say where the base creep ran; older ones are guessed by mode
+    let has_k = rec.frames.iter().any(|f| f.seals.values().any(|s| s.creeps > 0));
     for f in &rec.frames {
         for (&id, sf) in &f.seals {
             if !ids.is_empty() && !ids.contains(&id) {
@@ -875,7 +889,7 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
                 }
             }
             // PathFollowTick's leg walk
-            if p.mode == 3 && g.mode == 3 && p.path_len > 0 {
+            if matches!(p.mode, 3 | 6) && p.mode == g.mode && p.path_len > 0 && sf.creeps == 0 {
                 let same_leg = p.leg_from == g.leg_from && p.leg_to == g.leg_to && p.path_len == g.path_len;
                 if !same_leg {
                     r.leg_changed += 1;
@@ -939,7 +953,22 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
             // the creep: the follow's (mode 6) and the plain creeps' (2, 4) -- with the goal point
             // walked only where the AI map's line walk would not drop it (not modelled: refused when
             // the return lost the point short of its tolerance)
-            if matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode {
+            if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
+                let i = creep_in_of(p, k, [p.thr[0], p.thr[1]]);
+                let o = creep(c, &i, f.dt);
+                r.creep_frames += 1;
+                let want = [g.thg[0], g.thg[1], g.thg[2]];
+                let same = match o.goal {
+                    Some(t) => bits4(&t) == bits4(&want),
+                    // no goal: nothing set, the goals the last frame's
+                    None => true,
+                };
+                if same {
+                    r.creep_same += 1;
+                } else if r.creep_first_diff.is_none() {
+                    r.creep_first_diff = Some((f.n, format!("{i:?} -> {o:?}; the port's thg {:?} pos_valid {} dir_valid {}", g.thg, g.pos_valid, g.dir_valid)));
+                }
+            } else if sf.creep_base.is_none() && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !has_k {
                 let i = CreepIn {
                     pos_valid: p.pos_valid,
                     dir_valid: p.dir_valid,
@@ -977,6 +1006,27 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
         }
     }
     out
+}
+
+/// The base creep's input on a frame the record shows it ran (`K`): the goal as the line walk left it,
+/// the throttles as the brain left them (`thr`: StopThrottles(false) first in PathFollowTick's planning).
+pub fn creep_in_of(p: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+    CreepIn {
+        pos_valid: k.1,
+        dir_valid: k.2,
+        goal_pos: p.goal_pos,
+        goal_dir: p.goal_dir,
+        tolerance: p.tolerance,
+        speed: p.speed,
+        pos: k.3,
+        face: p.face,
+        thr: if p.mode == 3 { [0.0, 0.0] } else { thr },
+        walk: k.0,
+        mode: p.mode,
+        alert: p.aware[0],
+        look_mode: p.look_mode,
+        navy_seal: p.bits & 2 != 0,
+    }
 }
 
 /// One AI SEAL driven: its controller's throttles run free into the body's tick (see [`drive`]).
@@ -1062,7 +1112,7 @@ pub fn drive(
         let mut ours = false;
         if goals {
             let same_leg = p.leg_from == g.leg_from && p.leg_to == g.leg_to && p.path_len == g.path_len;
-            if p.mode == 3 && g.mode == 3 && p.path_len > 0 && same_leg {
+            if matches!(p.mode, 3 | 6) && p.mode == g.mode && p.path_len > 0 && sf.creeps == 0 && same_leg {
                 if let (Some(pp), Some(ll)) = (sf.pos_a, p.leg_len) {
                     let li = LegIn {
                         pos: pp,
@@ -1099,7 +1149,12 @@ pub fn drive(
                         ours = true;
                     }
                 }
-            } else if matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !p.pos_valid {
+            } else if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
+                if let Some(t) = creep(c, &creep_in_of(p, k, [prev[0], prev[1]]), f.dt).goal {
+                    goal = t;
+                    ours = true;
+                }
+            } else if sf.creeps == 0 && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !p.pos_valid {
                 let ci = CreepIn {
                     pos_valid: false,
                     dir_valid: p.dir_valid,
