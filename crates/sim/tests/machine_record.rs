@@ -1,14 +1,16 @@
 //! The blend machine (lane S4, `sim::machine`, `sim::mrun`) held to the port's records made with the
 //! machine's lines (socom-port `tools/sim_record.sh` after its lane S4 commit: `[sim] k<phase>`,
-//! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s4-{walk,turn,move,stance,slope}1 and
-//! s4-wall2-1.
+//! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s8-{walk,turn,move,stance,slope,wall2}-1
+//! (lane S8: re-recorded on the port's newlib rand with PickVariant bracketed -- its weighted picks
+//! made here from the record's draws).
+mod common;
 use sim::{machine, mrun, record};
 
 #[test]
 fn machine_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_MACHINE_RECS").unwrap_or_else(|_| {
-        ["s4-walk1", "s4-turn1", "s4-move1", "s4-stance1", "s4-slope1", "s4-wall2-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-move-1", "s8-stance-1", "s8-slope-1", "s8-wall2-1", "s8-jump-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -37,6 +39,7 @@ fn machine_records() {
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
     println!("ease {ease:?} water {water:?} slack {slack} {slack_t}");
+    common::require_records("machine_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -56,6 +59,31 @@ fn machine_records() {
             Some(ease.map(f32::to_bits)),
             "{dir}: the easing rates"
         );
+        // (lane S8: the jump's dynamics -- max_slope's cosine, jump_factor, gravity)
+        {
+            let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+            let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+            let real = |t: &[u8], d: f32| {
+                let mut v = [d];
+                gamez::rdr::find_real(&r, t, &mut v);
+                v[0]
+            };
+            let mut jf = [0f32];
+            assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
+            // m_landSpeed: FALLING_DAMAGE_* (the constructor's 1.3, 2.6, 8 m) in world units --
+            // CWorld::m_scale 10 (1 m = 10 units) -- as g * sqrtf(2 d / g)
+            let g = dy.gravity;
+            let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+                .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn {
+                max_slope_cos: dy.max_slope_cos,
+                jump_factor: jf[0],
+                gravity: g,
+                ground_touch: dy.ground_touch,
+                land_speed: ls,
+                land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+            });
+        }
         let cx = machine::Ctx {
             motion: &motion,
             sets: &sets,
@@ -68,6 +96,7 @@ fn machine_records() {
             water,
             step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
             picks: Default::default(),
+            draws: Default::default(),
         };
         println!("{dir}: set {set} {:?}", String::from_utf8_lossy(sets.names()[set]));
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
@@ -104,7 +133,11 @@ fn machine_records() {
         let mut vel = free.vel.clone();
         let last = free.stretches.last().map_or(0, |s| s.0 + s.1);
         // (and the record's last frame, cut off by the run's end: no pad line, the machine stops)
-        for f in rec.frames.iter().filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty())) {
+        for f in rec
+            .frames
+            .iter()
+            .filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty()))
+        {
             if let Some(b) = &f.phases[1] {
                 vel.insert(f.n, b.vel_m);
             }
@@ -127,17 +160,54 @@ fn machine_records() {
             c.pos_first_diff
         );
         let all = std::env::var("MACHINE_ASSERT").as_deref() != Ok("0");
+        println!(
+            "{dir} PickVariant: bracketed {} -- picks made from the port's draws {}, equal {}, the port's not made {}; first {:?}",
+            free.variant_lines, free.draws, free.draws_same, free.draws_left, free.first_draw_diff
+        );
+        println!(
+            "{dir} PostCheckDIDown here (lane S8): {} frames, the fall after Tick equal {} (m_alt left out on {}: bit 9's root follow); first {:?}",
+            free.fall_n, free.fall_same, free.fall_alt_root, free.first_fall_diff
+        );
         if all {
+            assert_eq!(free.fall_same, free.fall_n, "{dir}: the fall after Tick {:?}", free.first_fall_diff);
+            assert!(
+                free.variant_lines,
+                "{dir}: a record without PickVariant's brackets (made before lane S8)"
+            );
+            assert_eq!(
+                (free.draws_same, free.draws_left),
+                (free.draws, 0),
+                "{dir}: PickVariant's picks {:?}",
+                free.first_draw_diff
+            );
             assert!(free.refused.is_empty(), "{dir}: refused {:?}", free.first_refused);
             assert_eq!(free.a_same, free.frames, "{dir}: after PreTick");
             assert_eq!(free.b_same, free.ticked, "{dir}: after Tick");
             assert_eq!(free.vel_same, free.ticked, "{dir}: velM");
             assert_eq!(free.cuts_same, free.pre, "{dir}: PreTick's cuts");
             assert_eq!(free.ray_diff, 0, "{dir}: the probes' hits");
-            assert!(c.refused.is_empty(), "{dir}: the step refused {:?}", c.first_refused);
-            assert_eq!(c.cnp_same + c.foot_pins, ticked, "{dir}: m_f44");
-            assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
-            assert_eq!(c.alt_same, ticked, "{dir}: m_alt");
+            // (lane S8: the step in the air -- m_next_velw held by a jump's anim, the push m_1350 --
+            // is crate::step's, not written: those frames refused, every other equal)
+            let air = c.refused.keys().all(|k| k.contains("m_next_velw") || k.contains("the push m_1350"));
+            assert!(c.refused.is_empty() || air, "{dir}: the step refused {:?}", c.first_refused);
+            let stepped = ticked - c.refused.values().sum::<usize>();
+            assert_eq!(c.cnp_same + c.foot_pins, stepped, "{dir}: m_f44");
+            assert_eq!(c.pos_same, stepped, "{dir}: the step onto the node");
+            assert_eq!(c.alt_same, stepped, "{dir}: m_alt");
+        }
+        // negative control (lane S8): gravity a tenth up -- an airborne SEAL's fall after Tick differs
+        if free.fall_n > 0 && rec.frames.iter().any(|f| f.phases[1].as_ref().and_then(|b| b.pq.as_ref()).is_some_and(|q| q.airborne)) {
+            let d = sim::mrun::fall_dynamics().expect("set");
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn { gravity: d.gravity * 1.1, ..d });
+            let n4 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+            sim::mrun::set_fall_dynamics(d);
+            println!(
+                "{dir}: negative control (gravity + 10%): the fall {} of {} equal, first {:?}",
+                n4.fall_same, n4.fall_n, n4.first_fall_diff
+            );
+            if all {
+                assert!(n4.fall_same < n4.fall_n, "{dir}: gravity made no difference");
+            }
         }
         // negative control: SmoothXZThrottles' easing rates one ulp up -- the machine's run differs
         let cx2 = machine::Ctx {
@@ -145,6 +215,7 @@ fn machine_records() {
             moves: cx.moves,
             types: cx.types.clone(),
             picks: Default::default(),
+            draws: Default::default(),
             ..cx
         };
         let n = mrun::run(&rec, &cx2, false, Some((&mut col, &mut vu0)));
@@ -156,6 +227,35 @@ fn machine_records() {
             assert!(
                 n.first_vel_diff.is_some() || n.first_b_diff.is_some(),
                 "{dir}: the easing made no difference"
+            );
+        }
+        // negative control (lane S8): every PickVariant draw moved half the generator's range -- the
+        // picks made from them differ from the port's
+        let mut rec3 = rec.clone();
+        for f in &mut rec3.frames {
+            for v in &mut f.variants {
+                for r in &mut v.rand {
+                    *r = ((*r as u32 + 0x4000_0000) & 0x7FFF_FFFF) as i32;
+                }
+            }
+        }
+        let cx3 = machine::Ctx {
+            ease,
+            moves: cx2.moves,
+            types: cx2.types.clone(),
+            picks: Default::default(),
+            draws: Default::default(),
+            ..cx2
+        };
+        let n3 = mrun::run(&rec3, &cx3, false, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir}: negative control (the draws moved): picks {} of {} equal, first {:?}",
+            n3.draws_same, n3.draws, n3.first_draw_diff
+        );
+        if all && free.draws > 0 {
+            assert!(
+                n3.draws_same < n3.draws || n3.first_draw_diff.is_some(),
+                "{dir}: the draws made no difference"
             );
         }
     }

@@ -1,10 +1,11 @@
 //! The pose (lane S6, `sim::pose`) held to the port's records made with the pose's lines
 //! (socom-port `PLAT_POSE_TRACE=1 tools/sim_record.sh`: `[sim] PN`, `P<q|r|b|d>`). SOCOM_POSE_RECS,
-//! default ~/.cache/socom-sim/s6-{walk,turn,stance,move,slope}1.
+//! default ~/.cache/socom-sim/s8-{walk,turn,stance,move,slope}-1 (lane S8: the newlib rand).
 //!
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
 //! (`b` from `r`), PrePostTick's save and orient (`d` from `b`).
+mod common;
 use sim::pose::{self, Blender, Parts};
 use sim::record;
 
@@ -39,7 +40,7 @@ pub fn motion_with(files: &mut gamez::files::Files, rec: &record::Record, weapon
 fn pose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -55,6 +56,7 @@ fn pose_records() {
         .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
+    common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -214,7 +216,7 @@ fn pose_records() {
 fn pose_free() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -240,6 +242,7 @@ fn pose_free() {
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
     let mut all_ok = true;
+    common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -254,6 +257,31 @@ fn pose_free() {
         let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
         let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
         let csl = rec.types["CrouchStrafeLeft"];
+        // (lane S8: the jump's dynamics -- max_slope's cosine, jump_factor, gravity)
+        {
+            let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+            let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+            let real = |t: &[u8], d: f32| {
+                let mut v = [d];
+                gamez::rdr::find_real(&r, t, &mut v);
+                v[0]
+            };
+            let mut jf = [0f32];
+            assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
+            // m_landSpeed: FALLING_DAMAGE_* (the constructor's 1.3, 2.6, 8 m) in world units --
+            // CWorld::m_scale 10 (1 m = 10 units) -- as g * sqrtf(2 d / g)
+            let g = dy.gravity;
+            let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+                .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+            sim::mrun::set_fall_dynamics(sim::mrun::FallDyn {
+                max_slope_cos: dy.max_slope_cos,
+                jump_factor: jf[0],
+                gravity: g,
+                ground_touch: dy.ground_touch,
+                land_speed: ls,
+                land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+            });
+        }
         let cx = sim::machine::Ctx {
             motion: &motion,
             sets: &sets,
@@ -266,11 +294,38 @@ fn pose_free() {
             water,
             step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
             picks: Default::default(),
+            draws: Default::default(),
         };
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        let r = sim::mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));
+        // (lane S8: Tick's turn and the quaternion run here -- the pose's lean and the tilt's
+        // quaternion this side's, held to the record's velR and quaternion)
+        let rate = sim::body::turn_max_rate(&mut files).expect("turn_maxrate");
+        let r = sim::mrun::run_posed_free(&rec, &cx, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)), rate);
+        println!(
+            "{dir}: Tick's velR this side's {} of {}, the quaternion {} of {}; first {:?} {:?}",
+            r.velr_same, r.velr_n, r.quat_same, r.quat_n, r.first_velr_diff, r.first_quat_diff
+        );
+        all_ok &= r.velr_same == r.velr_n && r.quat_same == r.quat_n && r.quat_n > 0;
+        // negative control: turn_maxrate one ulp up -- the turning frames' velR and the quaternion
+        // after them differ
+        // (a record that never turns -- stance1 -- has no frame for it to show on)
+        let turns = rec.frames.iter().any(|f| f.phases[1].as_ref().and_then(|b| b.mv.as_ref()).is_some_and(|m| m.vel_r[1] != 0.0));
+        if r.velr_n > 0 && turns {
+            let n = sim::mrun::run_posed_free(
+                &rec,
+                &cx,
+                Some((&mut col, &mut vu0)),
+                Some(rd(0x3F3430)),
+                f32::from_bits(rate.to_bits() + 1),
+            );
+            println!(
+                "{dir}: negative control (turn_maxrate + 1 ulp): velR {} of {}, the quaternion {} of {}",
+                n.velr_same, n.velr_n, n.quat_same, n.quat_n
+            );
+            all_ok &= n.quat_same < n.quat_n;
+        }
         println!(
             "{dir} free with the pose: frames {} ticked {} (after Tick {} same, velM {}); posed {}: stages q r b d {:?} of {:?}; root tests {} (the ray's answer {}); stretches {:?}; refused {:?} first {:?}",
             r.frames,
@@ -291,6 +346,11 @@ fn pose_free() {
             r.pins_same, r.pins, r.first_pin_diff
         );
         all_ok &= r.pins_same == r.pins;
+        println!(
+            "{dir}: PickVariant from the port's draws: bracketed {}, made {}, equal {}, not made {}; first {:?}",
+            r.variant_lines, r.draws, r.draws_same, r.draws_left, r.first_draw_diff
+        );
+        all_ok &= r.variant_lines && r.draws_same == r.draws && r.draws_left == 0;
         for (k, d) in r.first_pose_diff.iter().enumerate() {
             if let Some((n, d)) = d {
                 println!("  stage {}: first diff frame {n}: {d}", ["q", "r", "b", "d"][k]);
@@ -426,6 +486,7 @@ fn pose_free() {
             moves: sets.move_blends(set, &m2, csl),
             types: rec.types.clone(),
             picks: Default::default(),
+            draws: Default::default(),
             ..cx
         };
         let n = sim::mrun::run_posed(&rec, &cx2, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));

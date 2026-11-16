@@ -286,21 +286,27 @@ impl AnimSets {
     }
 
     /// `GetScript(type, kind)`: (the archive, 1 the common or 2 the map's, and the motion.rdr
-    /// index), or `None` for no script.
+    /// index), or `None` for no script; a weighted draw refused.
     pub fn get_script(&self, set: usize, ty: i32, kind: i32) -> Result<Option<(u32, usize)>, &'static str> {
+        self.get_script_drawn(set, ty, kind, &mut || Err("a weighted variant (PickVariant draws with rand())"))
+    }
+
+    /// [`Self::get_script`] with PickVariant's `rand()` taken from `draw` (called only for a
+    /// weighted group of the kind: one draw, as the game's).
+    pub fn get_script_drawn(
+        &self,
+        set: usize,
+        ty: i32,
+        kind: i32,
+        draw: &mut dyn FnMut() -> Result<i32, &'static str>,
+    ) -> Result<Option<(u32, usize)>, &'static str> {
         let Some(r) = self.rec(set, ty) else { return Ok(None) };
         if let Some(gs) = &r.groups {
             // PickVariant(kind)
             let mut v = r.id;
             for g in gs {
                 if g.kind == kind {
-                    if g.unread {
-                        return Err("a variant group the loader read past an empty array for");
-                    }
-                    if g.pairs.len() >= 2 {
-                        return Err("a weighted variant (PickVariant draws with rand())");
-                    }
-                    v = if g.pairs.is_empty() { g.anim } else { g.pairs[0].0 };
+                    v = Self::variant(g, draw)?;
                     break;
                 }
             }
@@ -320,15 +326,40 @@ impl AnimSets {
         Ok(None)
     }
 
+    /// A kind's group's anim (CAnimTypeRec::PickVariant, OVL2 0x5E5970): the one anim of a group of
+    /// fewer than two, else `r = (float)rand() * 4.656613e-10f` against the weights' running f32 sum
+    /// -- the first pair with `r <= sum`, the last when the draw passes them all.
+    fn variant(g: &Group, draw: &mut dyn FnMut() -> Result<i32, &'static str>) -> Result<i32, &'static str> {
+        if g.unread {
+            return Err("a variant group the loader read past an empty array for");
+        }
+        if g.pairs.len() < 2 {
+            return Ok(if g.pairs.is_empty() { g.anim } else { g.pairs[0].0 });
+        }
+        let r = draw()? as f32 * 4.656613e-10f32;
+        let mut sum = 0.0f32;
+        for p in &g.pairs {
+            sum += p.1;
+            if r <= sum {
+                return Ok(p.0);
+            }
+        }
+        Ok(g.pairs[g.pairs.len() - 1].0)
+    }
+
     /// The creation pose's script (func_0058C600 for a SEAL of anim sets `sets`): the first set
     /// found, Stand (type 1) for the rifle in hand, its base for the weapon (0), kind 0 -- the
     /// archive (0 common, 1 map) and the common's index there.
     pub fn creation_script(&self, sets: &[Vec<u8>], motion: &Motion) -> Result<(usize, usize), &'static str> {
-        let set = self.find(sets.first().ok_or("a type with no anim set")?).ok_or("an anim set animset.rdr lacks")?;
+        let set = self
+            .find(sets.first().ok_or("a type with no anim set")?)
+            .ok_or("an anim set animset.rdr lacks")?;
         // func_0058C820(seal, 1, rifle): BaseAnim(1) when it has one
         let b = self.base_anim(set, 1);
         let ty = if b >= 0 { b } else { 1 };
-        let Some((st, id)) = self.get_script(set, ty, 0)? else { return Err("no Stand script (PushBlend refused)") };
+        let Some((st, id)) = self.get_script(set, ty, 0)? else {
+            return Err("no Stand script (PushBlend refused)");
+        };
         let arch = if st == 1 { Some(&motion.common) } else { motion.map.as_ref() };
         let common = arch.and_then(|a| *a.by_rdr.get(id)?).and_then(|c| arch?.commons.get(c));
         if common.is_some_and(|c| c.blend_overlay) {
@@ -387,17 +418,22 @@ impl AnimSets {
     /// `PickVariant(type, kind)`: the record's own anim with no groups, the kind's group's one anim,
     /// -1 for no group of the kind; a weighted draw refused.
     pub fn pick_variant(&self, set: usize, ty: i32, kind: i32) -> Result<i32, &'static str> {
+        self.pick_variant_drawn(set, ty, kind, &mut || Err("a weighted variant (PickVariant draws with rand())"))
+    }
+
+    /// [`Self::pick_variant`] with the weighted draw's `rand()` taken from `draw`.
+    pub fn pick_variant_drawn(
+        &self,
+        set: usize,
+        ty: i32,
+        kind: i32,
+        draw: &mut dyn FnMut() -> Result<i32, &'static str>,
+    ) -> Result<i32, &'static str> {
         let Some(r) = self.rec(set, ty) else { return Ok(-1) };
         let Some(gs) = &r.groups else { return Ok(r.id) };
         for g in gs {
             if g.kind == kind {
-                if g.unread {
-                    return Err("a variant group the loader read past an empty array for");
-                }
-                if g.pairs.len() >= 2 {
-                    return Err("a weighted variant (PickVariant draws with rand())");
-                }
-                return Ok(if g.pairs.is_empty() { g.anim } else { g.pairs[0].0 });
+                return Self::variant(g, draw);
             }
         }
         Ok(-1)

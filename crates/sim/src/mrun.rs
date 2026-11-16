@@ -27,6 +27,14 @@ type R<T> = Result<T, &'static str>;
 #[derive(Debug, Default)]
 pub struct Report {
     pub frames: usize,
+    /// Lane S8: the record brackets PickVariant (its draws are taken from it, not the stacks);
+    /// weighted picks made here from the port's draws, equal to the port's, the port's draws not
+    /// made here; the first difference.
+    pub variant_lines: bool,
+    pub draws: usize,
+    pub draws_same: usize,
+    pub draws_left: usize,
+    pub first_draw_diff: Option<(usize, String)>,
     /// Frames the body's PreTick ran (UpdateStance) and Tick's anim step ran.
     pub pre: usize,
     pub ticked: usize,
@@ -69,6 +77,24 @@ pub struct Report {
     pub pins_same: usize,
     pub first_pin_diff: Option<(usize, String)>,
     pub pin_f44: BTreeMap<usize, [f32; 3]>,
+    /// Lane S8, [`run_posed_free`]: Tick's `m_velR` (after the anim step: `body::tick_turn_cut` on the
+    /// machine's `m_23c`, times turn_maxrate) and the quaternion ComputeNextPosition leaves
+    /// (`body::next_quat` chained from the record's first), each against the record's; the first
+    /// differences.
+    /// Lane S8: frames PostCheckDIDown ran here (the fall's state the record's at Tick's start),
+    /// and those whose fall after Tick -- m_airborne, m_133c, m_alt, m_135c, m_1360, bits 9 and 10,
+    /// m_jumped -- equals the record's; the first difference.
+    pub fall_n: usize,
+    pub fall_same: usize,
+    /// Frames with bit 9 whose m_alt Tick_0's root follow (func_0059B870) moved: m_alt not compared.
+    pub fall_alt_root: usize,
+    pub first_fall_diff: Option<(usize, String)>,
+    pub velr_n: usize,
+    pub velr_same: usize,
+    pub quat_n: usize,
+    pub quat_same: usize,
+    pub first_velr_diff: Option<(usize, String)>,
+    pub first_quat_diff: Option<(usize, String)>,
     /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
     /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
@@ -84,6 +110,11 @@ pub struct PoseState {
     pub along: Option<f32>,
     /// The record's part names (for a fresh start).
     pub names: Vec<(i32, i32, String)>,
+    /// Lane S8 ([`run_posed_free`]): dynamics.rdr's `turn_maxrate` -- Tick's turn (`m_velR`, the
+    /// pose's lean) and ComputeNextPosition's quaternion (the tilt's) run here from the machine's
+    /// `m_23c`, not taken from the record; and the quaternion so far.
+    pub turn_rate: Option<f32>,
+    pub quat: Option<crate::body::Quat>,
 }
 
 /// An [`Env`] whose root is this side's pose: `root_pos` poses the top blend (func_00577EA0) on the
@@ -125,6 +156,12 @@ impl Env for PoseEnv<'_, '_> {
     }
     fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool> {
         self.inner.probe_54d620(b, back, a, h)
+    }
+    fn head_room(&mut self, b: &Body) -> R<bool> {
+        self.inner.head_room(b)
+    }
+    fn into_body(&mut self, b: &Body, v: [f32; 3]) -> R<[f32; 3]> {
+        self.inner.into_body(b, v)
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
         self.inner.slope(b, z, x)
@@ -216,6 +253,42 @@ impl DiEnv<'_, '_> {
 }
 
 impl Env for DiEnv<'_, '_> {
+    /// The body's quaternion as Tick finds it (the record's after PreTick), its vector negated,
+    /// applied on VU0.
+    fn into_body(&mut self, _b: &Body, v: [f32; 3]) -> R<[f32; 3]> {
+        let q = self.rec.quat;
+        let inv = crate::body::Quat([-q[0], -q[1], -q[2], q[3]]);
+        self.vu0.apply(&inv, v).ok_or("the VU0 program at 0x50")
+    }
+    /// func_0057F150's ray: the record's camera-flagged `I` line straight up 20 (its tail 1 over
+    /// the head on the SEAL's axis -- PartInSpace of the head: the record's), its hits this side's;
+    /// clear unless the nearest polygon's camera type is other than 1.
+    fn head_room(&mut self, _b: &Body) -> R<bool> {
+        let i = self
+            .lines
+            .iter()
+            .position(|l| {
+                l.kind == b'I'
+                    && l.cam == Some(true)
+                    && l.set.tail[0].to_bits() == l.set.tip[0].to_bits()
+                    && l.set.tail[2].to_bits() == l.set.tip[2].to_bits()
+                    && (l.set.tail[1] + 20.0).to_bits() == l.set.tip[1].to_bits()
+            })
+            .ok_or("func_0057F150's ray not in the record's grid queries")?;
+        let l = self.lines.remove(i);
+        let mut s = l.set.clone();
+        self.col.camera_flag = true;
+        self.col.intersect(self.vu0, &mut s, std::ptr::null());
+        self.col.camera_flag = false;
+        self.rays += 1;
+        if s.hits.len() != l.hits.len() {
+            self.ray_diff += 1;
+        }
+        Ok(match s.nearest() {
+            Some(hit) => (hit.flags >> 18) & 3 == 1,
+            None => true,
+        })
+    }
     fn ok_to_stand(&mut self, _b: &Body, state: i32) -> R<bool> {
         let h = if state == 1 { 12.0 } else { 19.0 };
         let i = self.ray(h).ok_or("OKToStand's ray not in the record's grid queries")?;
@@ -365,6 +438,32 @@ pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], z: &mut f32
 
 thread_local! {
     static SLACK: std::cell::RefCell<f32> = const { std::cell::RefCell::new(0.03) };
+    static FALL_DYN: std::cell::Cell<Option<FallDyn>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S8: theCharacterDynamics' values the jump and the fall read (dynamics.rdr).
+#[derive(Clone, Copy, Debug)]
+pub struct FallDyn {
+    pub max_slope_cos: f32,
+    pub jump_factor: f32,
+    pub gravity: f32,
+    pub ground_touch: f32,
+    /// `m_landSpeed`: `g * sqrtf(2 * fall_dist / g)` of FALLING_DAMAGE_LIGHT/HEAVY/DEATH in world
+    /// units (`CWorld::m_scale`).
+    pub land_speed: [f32; 3],
+    pub land_hard_fall_rate: f32,
+}
+
+/// Lane S8: the dynamics for the jump and the fall -- set, every ticked frame of a record with the
+/// `fl` group runs PostCheckDIDown here (the fall's state the record's at Tick's start); unset, a
+/// jump asked or an airborne SEAL is refused.
+pub fn set_fall_dynamics(d: FallDyn) {
+    FALL_DYN.with(|c| c.set(Some(d)));
+}
+
+/// The dynamics [`set_fall_dynamics`] set.
+pub fn fall_dynamics() -> Option<FallDyn> {
+    FALL_DYN.with(|c| c.get())
 }
 
 /// `CQuat::ToMatrix`'s three rows (x, y, z, w as the record prints the quaternion).
@@ -433,6 +532,34 @@ fn env_for<'a, 'w>(cx: &'a Ctx, a: &Phase, f: &Frame, seen: usize, world: &'a mu
     }
 }
 
+/// Lane S8: the phase's weighted PickVariant draws from the record (when it brackets them), the last
+/// phase's tallied first: picks made and equal, the port's draws this side did not make.
+fn set_draws(cx: &Ctx, f: &Frame, phase: usize, r: &mut Report) {
+    tally_draws(cx, f.n, r);
+    if r.variant_lines {
+        let mut d = crate::machine::Draws::of(&f.variants, phase);
+        d.frame = f.n;
+        *cx.draws.borrow_mut() = Some(d);
+    }
+}
+
+/// The last phase's draws into the report.
+pub fn tally_draws(cx: &Ctx, _n: usize, r: &mut Report) {
+    if let Some(d) = cx.draws.borrow_mut().take() {
+        let n = d.frame;
+        r.draws += d.made;
+        r.draws_same += d.same;
+        r.draws_left += d.queue.len();
+        if let Some(e) = d.first_diff {
+            note(&mut r.first_draw_diff, n, || e);
+        } else if !d.queue.is_empty() {
+            note(&mut r.first_draw_diff, n, || {
+                format!("{} draws of the port's not made", d.queue.len())
+            });
+        }
+    }
+}
+
 fn frame(
     world: &mut World,
     s: &mut Body,
@@ -492,6 +619,7 @@ fn frame(
             .collect()
     };
     *cx.picks.borrow_mut() = picks(ka);
+    set_draws(cx, f, 0, r);
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
@@ -557,8 +685,49 @@ fn frame(
     if tick {
         r.ticked += 1;
         *cx.picks.borrow_mut() = picks(kb);
-        s.action_jump = kb.action_jump;
-        s.airborne = kb.airborne;
+        set_draws(cx, f, 1, r);
+        // (the jump asked: the controller's PreTick sets it, Tick takes it -- the record's after
+        // PreTick; and, with the dynamics set and the record's fl group, the fall's state Tick
+        // starts from, the record's: PostCheckDIDown runs here)
+        s.action_jump = ka.action_jump;
+        let fall = FALL_DYN.with(|d| d.get());
+        if let (Some(d), Some(fl), Some(pq), Some(pp)) = (fall, &a.fl, &a.pq, &a.pp) {
+            let foot = match (a.alt_poly, world.as_ref().and_then(|w| w.0.materials)) {
+                (true, Some(m)) => Some(m.ex(m.of_poly((pq.alt_flags >> 10) & 0xFF)).foot_step_offset),
+                _ => None,
+            };
+            s.fall = crate::machine::Fall {
+                m_133c: fl.m_133c,
+                m_135c: fl.m_135c,
+                m_1360: fl.m_1360,
+                m_1364: fl.m_1364,
+                m_1350: fl.m_1350,
+                bit9: fl.bit9,
+                bit10: fl.bit10,
+                bit14: s.fall.bit14,
+                m_1344_y: pq.m_1344[1],
+                held_1090: pp.held[3],
+                vel_w: a.vel_w,
+                max_slope_cos: d.max_slope_cos,
+                jump_factor: d.jump_factor,
+                gravity: d.gravity,
+                carry: cut.carry,
+                m_alt: fl.alt,
+                jumped: fl.jumped,
+                m_1340: pp.m_1340,
+                alt_hit: Some((a.alt_pos[1], foot)),
+                ground_touch: d.ground_touch,
+                land_speed: d.land_speed,
+                land_hard_fall_rate: d.land_hard_fall_rate,
+                speed: 0.0,
+            };
+            s.airborne = ka.airborne;
+        } else {
+            if s.action_jump {
+                return Err("a jump asked without the fall's lines (fl: lane S8) or the dynamics (mrun::set_fall_dynamics)");
+            }
+            s.airborne = kb.airborne;
+        }
         let saved0 = s.stack.saved;
         let turns0 = s.turn_setups;
         let inner = env_for(cx, a, f, 1, world);
@@ -628,6 +797,31 @@ fn frame(
                 recoil: q.recoil,
                 can_head_look: None,
             };
+            let mut after = after;
+            if let Some(rate) = ps.turn_rate {
+                // Tick's turn: m_velR = (0, turn_maxrate * the turn cut of m_23c, 0)
+                if s.is_current(cx, cx.t("EAE0")) {
+                    return Err("the blend 0x3DEAE0 holds velR (Tick leaves it)");
+                }
+                let t23c = crate::body::tick_turn_cut(
+                    s.m_23c,
+                    top.anim_type as i32,
+                    s.stack.state,
+                    top.state as i32,
+                    s.is_current(cx, 46),
+                );
+                let vel_r = [0.0f32, rate * t23c, 0.0];
+                r.velr_n += 1;
+                let want = b.mv.as_ref().map_or([0.0; 3], |m| m.vel_r);
+                if vel_r.map(f32::to_bits) == want.map(f32::to_bits) {
+                    r.velr_same += 1;
+                } else {
+                    note(&mut r.first_velr_diff, f.n, || format!("velR {vel_r:?}, the port's {want:?}"));
+                }
+                after.vel_r_y = vel_r[1];
+                let q0 = ps.quat.ok_or("no quaternion to start from")?;
+                ps.quat = Some(crate::body::next_quat(&q0, vel_r, f.dt));
+            }
             crate::pose::after_pose(&mut ps.parts, &after)?;
             pose_note(r, 1, f.n, f.pose('r'), &ps.parts);
         }
@@ -684,10 +878,48 @@ fn frame(
                     blend_19_25: s.is_current(cx, 19) || s.is_current(cx, 25),
                     prone: dd.st == 2,
                     norm: dd.alt_norm,
-                    quat: dd.quat,
+                    quat: match ps.quat {
+                        Some(q) if ps.turn_rate.is_some() => {
+                            r.quat_n += 1;
+                            if q.0.map(f32::to_bits) == dd.quat.map(f32::to_bits) {
+                                r.quat_same += 1;
+                            } else {
+                                note(&mut r.first_quat_diff, f.n, || format!("quat {:?}, the port's {:?}", q.0, dd.quat));
+                            }
+                            q.0
+                        }
+                        _ => dd.quat,
+                    },
                 };
                 crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
                 pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
+            }
+        }
+        if s.fall.gravity != 0.0
+            && let (Some(fl), Some(pq)) = (&b.fl, &b.pq)
+        {
+            r.fall_n += 1;
+            let fno = f.n;
+            let f = &s.fall;
+            let mine = (s.airborne, f.m_133c.to_bits(), f.m_alt.to_bits(), f.m_135c.to_bits(), f.m_1360.to_bits(), f.bit9, f.bit10, f.jumped);
+            let theirs = (pq.airborne, fl.m_133c.to_bits(), fl.alt.to_bits(), fl.m_135c.to_bits(), fl.m_1360.to_bits(), fl.bit9, fl.bit10, fl.jumped);
+            let mut mine = mine;
+            if f.bit9 && fl.bit9 && mine.2 != theirs.2 {
+                // bit 9: Tick_0's func_0059B870 moves m_alt with the root part (the pose's root
+                // against a point of 0x57A330's) -- not written here: m_alt not compared
+                r.fall_alt_root += 1;
+                mine.2 = theirs.2;
+            }
+            if mine == theirs {
+                r.fall_same += 1;
+            } else {
+                note(&mut r.first_fall_diff, fno, || {
+                    format!(
+                        "airborne/133c/alt/135c/1360/bit9/bit10/jumped {:?}, the port's {:?}",
+                        (s.airborne, f.m_133c, f.m_alt, f.m_135c, f.m_1360, f.bit9, f.bit10, f.jumped),
+                        (pq.airborne, fl.m_133c, fl.alt, fl.m_135c, fl.m_1360, fl.bit9, fl.bit10, fl.jumped)
+                    )
+                });
             }
         }
         s.cnp_vel(cx)?;
@@ -755,9 +987,32 @@ pub fn run_posed(rec: &Record, cx: &Ctx, world: World, along: Option<f32>) -> Re
     run_with(rec, cx, false, world, true, along)
 }
 
-fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool, along: Option<f32>) -> Report {
+/// [`run_posed`] with Tick's turn and the quaternion run here (lane S8): `m_velR` from the machine's
+/// `m_23c` and `turn_rate` (dynamics.rdr's `turn_maxrate`, `body::turn_max_rate`), the quaternion
+/// chained from the record's last before the machine's first frame -- the pose's lean and the
+/// tilt's quaternion this side's.
+pub fn run_posed_free(rec: &Record, cx: &Ctx, world: World, along: Option<f32>, turn_rate: f32) -> Report {
+    run_with_turn(rec, cx, false, world, true, along, Some(turn_rate))
+}
+
+fn run_with(rec: &Record, cx: &Ctx, resync: bool, world: World, posed: bool, along: Option<f32>) -> Report {
+    run_with_turn(rec, cx, resync, world, posed, along, None)
+}
+
+fn run_with_turn(
+    rec: &Record,
+    cx: &Ctx,
+    resync: bool,
+    mut world: World,
+    posed: bool,
+    along: Option<f32>,
+    turn_rate: Option<f32>,
+) -> Report {
     SLACK.with(|s| *s.borrow_mut() = cx.slack);
-    let mut r = Report::default();
+    let mut r = Report {
+        variant_lines: rec.variant_lines,
+        ..Default::default()
+    };
     let mut state: Option<(Body, crate::stance::Button)> = None;
     let mut stretch: Option<(usize, usize)> = None;
     let mut prev: Option<&Frame> = None;
@@ -789,6 +1044,8 @@ fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool,
                         pin: Default::default(),
                         along,
                         names: rec.parts.clone(),
+                        turn_rate,
+                        quat: prev.and_then(|p| p.phases[4].as_ref()).map(|e| crate::body::Quat(e.quat)),
                     })
                 });
                 if let Some(ps) = &ps {
@@ -830,6 +1087,7 @@ fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool,
     if let Some(st) = stretch {
         r.stretches.push(st);
     }
+    tally_draws(cx, rec.frames.last().map_or(0, |f| f.n), &mut r);
     let _ = flag::LOOPED;
     r
 }

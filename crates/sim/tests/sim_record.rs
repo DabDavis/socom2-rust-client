@@ -3,13 +3,14 @@
 //! game-derived and live outside every repository: SOCOM_SIM_RECS (a `:` list of socom-port
 //! `tools/sim_record.sh` directories), default ~/.cache/socom-sim/{walk,turn,move,stance}{1,2} (test/sim_walk.pad
 //! twice -- the port's determinism -- and test/sim_turn.pad); each one missing prints SKIP.
+mod common;
 use sim::{ctrl, record, replay};
 
 #[test]
 fn records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_SIM_RECS").unwrap_or_else(|_| {
-        ["walk1", "walk2", "turn1", "turn2", "move1", "move2", "stance1", "stance2"]
+        ["s8-walk-1", "s8-walk-2", "s8-turn-1", "s8-turn-2", "s8-move-1", "s8-move-2", "s8-stance-1", "s8-stance-2"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -25,6 +26,7 @@ fn records() {
         layouts.len(),
         layouts.iter().map(|l| String::from_utf8_lossy(&l.name)).collect::<Vec<_>>()
     );
+    common::require_records("sim_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");

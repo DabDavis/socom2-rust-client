@@ -1,9 +1,10 @@
 //! The world's collision (lane S3, `sim::collide`) held to the port's `[di]` lines: every grid
 //! query of the mission (`PLAT_DI_TRACE=1 tools/sim_record.sh`), its hits. SOCOM_DI_RECS, default
-//! ~/.cache/socom-sim/fix-{walk,turn,move,stance,slope}1 and fix-wall2-1 (made after decomp 3768a518: the SEALs'
+//! ~/.cache/socom-sim/s8-{walk,turn,move,stance,slope,wall2}-1 (lane S8, the newlib rand; earlier fix-*) (made after decomp 3768a518: the SEALs'
 //! probe sets keep their hits). A hit on a node this world does not hold (a SEAL's) is counted apart.
 //! Negative control: the camera's flag ignored -- its rays through volumetric and camera-passable
 //! polygons then differ.
+mod common;
 use sim::{body, collide};
 
 struct Q {
@@ -51,7 +52,7 @@ fn show(h: &[collide::Hit]) -> String {
 fn collision_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_DI_RECS").unwrap_or_else(|_| {
-        ["fix-walk1", "fix-turn1", "fix-move1", "fix-stance1", "fix-slope1", "fix-wall2-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-move-1", "s8-stance-1", "s8-slope-1", "s8-wall2-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -95,6 +96,7 @@ fn collision_records() {
         s
     };
     let max: usize = std::env::var("DI_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    common::require_records("collide_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
