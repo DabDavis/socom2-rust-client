@@ -1059,3 +1059,27 @@ fn inherit_region_masks(n: &mut Node, regions: u32, lights: u32) {
         inherit_region_masks(c, regions, lights);
     }
 }
+
+/// `CTexManager::doSetupBuffers`' `boundaries.x`, as a mission's load reads it: dyntex.rdr out of
+/// the map's reader archive, which `UpdateMissionArchive` registers before LoadWorld
+/// (`CRdrArchive::AddArchive("readerm.zar", "run/mp/<db>")`, "run/sp/" for a database starting
+/// "m" but not "mp"; `zrdr_read` -> `CRdrArchive::FindRdr` -> the archive's root key by the
+/// file's name, `CRdrFile::Load`), `zrdr_findPNT2D` (two reals). `None` where the game keeps the
+/// constructor's fractions: no archive, no such file, no `boundaries` pair. (The game's list holds
+/// the archives registered before -- the front end's readerc/readerx -- searched first; none
+/// carries a dyntex.rdr on the disc.)
+pub fn dyntex_boundary(files: &mut Files, db: &str) -> Option<f32> {
+    let db = db.to_ascii_lowercase();
+    let dir = if db.starts_with("mp") {
+        "mp/"
+    } else if db.starts_with('m') {
+        "sp/"
+    } else {
+        ""
+    };
+    let z = Zar::open(&files.open(&format!("run/{dir}{db}/readerm.zar"))?, 0, 1)?;
+    let k = z.root.find(b"dyntex.rdr")?;
+    let rdr = crate::rdr::create(z.fetch(k)?)?;
+    let mut b = [0f32; 2];
+    crate::rdr::find_real(&rdr, b"boundaries", &mut b).then_some(b[0])
+}

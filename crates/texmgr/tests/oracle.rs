@@ -22,6 +22,38 @@ fn setup() -> Option<(Oracle, Files)> {
     Some((o, Files::new(disc)))
 }
 
+/// `TEXMGR_MISSION=1`: each map loaded as a mission's load loads it -- the map's readerm.zar
+/// registered first (op 20), so doSetupBuffers reads its dyntex.rdr -- and this side's manager given
+/// the same boundary (`gamez::world::dyntex_boundary`). Otherwise op 14's bare environment: the
+/// constructor's fractions on both sides.
+fn mission() -> bool {
+    std::env::var("TEXMGR_MISSION").as_deref() == Ok("1")
+}
+
+/// The map's world loaded on both sides; the boundary this side's manager takes. `TexBufParams` is
+/// a static doSetupBuffers overwrites only when a dyntex.rdr has `boundaries`: a map without one
+/// keeps the last map's (`last`, the run's history).
+fn load(o: &mut Oracle, f: &mut Files, game: &str, db: &str, last: &mut Option<f32>) -> Option<f32> {
+    f.mount(Some(game)).unwrap();
+    o.package(game);
+    let b = if mission() {
+        let ok = o.mission_zar(db);
+        let b = gamez::world::dyntex_boundary(f, db).or(*last);
+        *last = b;
+        assert_eq!(
+            ok,
+            f.open(&format!("run/{}/{db}/readerm.zar", if db.starts_with("mp") { "mp" } else { "sp" }))
+                .is_some(),
+            "{db}: the archive"
+        );
+        b
+    } else {
+        None
+    };
+    o.world(db).unwrap();
+    b
+}
+
 fn maps(f: &Files) -> Vec<String> {
     let only = std::env::var("TEXMGR_MAPS").ok().map(|s| s.to_ascii_uppercase());
     let mut v: Vec<String> = f
@@ -347,16 +379,15 @@ fn every_world_texture_manager() {
     let mut e = gamez::world::Engine::new();
     let (mut nmap, mut nbuf, mut nchain, mut nqw, mut nref, mut nhandle) = (0, 0, 0, 0, 0, 0);
     let mut st = GsStats::default();
+    let mut last = None;
     for zdb in maps(&f) {
         let game = zdb.to_ascii_lowercase();
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
-        f.mount(Some(&game)).unwrap();
-        o.package(&game);
-        o.world(&db).unwrap();
+        let bound = load(&mut o, &mut f, &game, &db, &mut last);
         let w = e.load_world(&mut f, &db).unwrap_or_else(|| panic!("{db}: refused"));
         assert!(w.is_some(), "{db}: no world");
         let assets = &e.assets;
-        let mut m = TexManager::new(assets, None).unwrap_or_else(|r| panic!("{db}: refused: {}", r.0));
+        let mut m = TexManager::new(assets, bound).unwrap_or_else(|r| panic!("{db}: refused: {}", r.0));
         let t = o.texmgr(&[]).unwrap();
         nhandle += compare_state(&m, &t, &db);
         nmap += 1;
@@ -397,7 +428,7 @@ fn every_world_texture_manager() {
         }
 
         // the chains through the GS, each buffer's with the selects its signal left
-        let mut g = TexManager::new(assets, None).unwrap();
+        let mut g = TexManager::new(assets, bound).unwrap();
         for b in 0..n {
             let Some(chain) = g.load(b).cloned() else { continue };
             g.update_selects(b).unwrap();
@@ -424,10 +455,13 @@ fn every_world_texture_manager() {
                 "{db}: negative control: a BITBLTBUF one block off agrees"
             );
         }
-        eprintln!("{db}: {} buffers, agree", m.buffers.len());
+        eprintln!("{db}: {} buffers, agree (boundary {bound:?})", m.buffers.len());
         o.world("");
         f.mount(None);
         o.package("");
+        if mission() {
+            o.mission_zar("");
+        }
     }
     eprintln!(
         "{nmap} maps, {nbuf} buffers, {nchain} chains ({nqw} quadwords, {nref} refs), {nhandle} handle addresses: all agree; \
@@ -450,15 +484,14 @@ fn every_frame_texture_commands() {
     let Some((mut o, mut f)) = setup() else { return };
     let mut e = gamez::world::Engine::new();
     let (mut nframe, mut nchain, mut nalpha) = (0, 0, 0);
+    let mut last = None;
     for zdb in maps(&f) {
         let game = zdb.to_ascii_lowercase();
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
-        f.mount(Some(&game)).unwrap();
-        o.package(&game);
-        o.world(&db).unwrap();
+        let bound = load(&mut o, &mut f, &game, &db, &mut last);
         let w = e.load_world(&mut f, &db).unwrap().unwrap();
         let assets = &e.assets;
-        let mut m = TexManager::new(assets, None).unwrap();
+        let mut m = TexManager::new(assets, bound).unwrap();
         let pts: Vec<[f32; 3]> = w
             .tree
             .children
@@ -535,6 +568,9 @@ fn every_frame_texture_commands() {
             nframe += 1;
         }
         o.package("");
+        if mission() {
+            o.mission_zar("");
+        }
         f.mount(None);
     }
     o.world("");

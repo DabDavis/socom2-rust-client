@@ -280,6 +280,9 @@ pub struct Pipeline {
     image: Rc<overlay::Overlay>,
     /// With `keep_kicks`, RenderWorld frames: each kick's first XGKICK in `kicks`.
     pub kick_marks: Vec<usize>,
+    /// Told the index of each RenderWorld kick before it is fed (a probe: which kick -- and by op
+    /// 17's trace which node -- draws a pixel).
+    pub kick_probe: Option<Box<dyn FnMut(usize)>>,
 }
 
 impl Pipeline {
@@ -306,6 +309,7 @@ impl Pipeline {
             tex_refused: 0,
             image: Rc::new(ovl.ftscore.clone()),
             kick_marks: Vec::new(),
+            kick_probe: None,
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -448,6 +452,9 @@ impl Pipeline {
             for k in at..end {
                 if self.keep_kicks {
                     self.kick_marks.push(self.kicks.len());
+                }
+                if let Some(p) = self.kick_probe.as_mut() {
+                    p(k);
                 }
                 t_gs += self.feed_kicks(world, assets, &wf.kicks[k..k + 1], &read, &mut st);
             }

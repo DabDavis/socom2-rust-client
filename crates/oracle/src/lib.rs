@@ -105,7 +105,12 @@ impl Oracle {
             .envs(extra.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // ORACLE_STDERR=1: the port's own diagnostics (gs.c's VI_GS_PEEK, traces) on ours
+            .stderr(if std::env::var_os("ORACLE_STDERR").is_some() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .ok()?;
         let stdin = child.stdin.take()?;
@@ -536,6 +541,54 @@ impl Oracle {
     }
 
     /// Op 18: the world's grid as LoadWorld left it.
+    /// Op 19: frames of the loaded world drawn by the port's own GS (open the oracle with
+    /// `PLAT_VU1=1` and `PLAT_GS=1`). `prelude`: FIFO_Load of the world buffer and
+    /// zVid_Swap(false, true) first (on a freshly loaded world only). Each frame RenderWorld, the
+    /// world buffer's FIFO_Load and zVid_Swap(true, true), the kicks fed with the texture
+    /// commands' interrupts live. `live`: the port's own MFIFO drained as each kick is made (the GS
+    /// as fast as the EE: every select the EE copies is after the signals before it); otherwise the
+    /// frame's kicks are fed after it is built (the GS a frame behind). `None` without a world.
+    #[allow(clippy::too_many_arguments)]
+    pub fn world_image(
+        &mut self,
+        camera: &[f32; 16],
+        hfov: f32,
+        regions: u32,
+        frame: u32,
+        frames: u32,
+        prelude: bool,
+        live: bool,
+    ) -> Option<OracleImage> {
+        let mut v = (prelude as u32 | (live as u32) << 1).to_le_bytes().to_vec();
+        for f in camera {
+            v.extend(f.to_le_bytes());
+        }
+        v.extend(hfov.to_le_bytes());
+        v.extend(regions.to_le_bytes());
+        v.extend(frame.to_le_bytes());
+        v.extend(frames.to_le_bytes());
+        let (st, mut r) = self.call(19, &v);
+        if st == 0 {
+            return None;
+        }
+        let walk = r.i();
+        let mut privr = [0u64; 7];
+        for p in privr.iter_mut() {
+            let b = r.take(8);
+            *p = u64::from_le_bytes(b.try_into().unwrap());
+        }
+        let mem = r.take(4 << 20).to_vec();
+        Some(OracleImage { walk, privr, mem })
+    }
+
+    /// Op 20: the mission's reader archive registered as UpdateMissionArchive registers it
+    /// ("run/mp/<db>/readerm.zar"; "" removes it): an op 14 after it reads the map's dyntex.rdr.
+    /// Whether the archive was registered.
+    pub fn mission_zar(&mut self, db: &str) -> bool {
+        let (st, mut r) = self.call(20, &s(db.as_bytes()));
+        st == 1 && r.i() != 0
+    }
+
     pub fn grid(&mut self) -> Option<OracleGrid> {
         let (st, mut r) = self.call(18, &[]);
         if st == 0 {
@@ -642,6 +695,17 @@ impl Oracle {
         }
         Some(out)
     }
+}
+
+/// Op 19's answer: the port's GS after the frames.
+#[derive(Clone, Debug)]
+pub struct OracleImage {
+    /// The last kick walk's status (0; op 15's -1/-2).
+    pub walk: i32,
+    /// PMODE, SMODE2, DISPFB1, DISPLAY1, DISPFB2, DISPLAY2, BGCOLOR.
+    pub privr: [u64; 7],
+    /// gs.c's local memory, 4 MiB.
+    pub mem: Vec<u8>,
 }
 
 /// Op 17's answer: RenderWorld's frame.
