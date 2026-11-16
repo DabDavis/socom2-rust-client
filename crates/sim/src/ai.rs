@@ -17,10 +17,15 @@
 //! - [`seal_record`]: an AI SEAL's phase lines as a [`crate::record::Record`], so the body's replay
 //!   (`crate::mreplay`) runs on it unchanged -- with the record's `thr` or this side's.
 //!
+//! - [`path_follow_tick`] (lane S7): `PathFollowTick` from the path's points on -- the point's gates,
+//!   the line walk ([`seal_line_walk`]), the leg walk, RouteLegBack over [`crate::aimap`]'s centres;
+//!   [`drive_with`] runs it with a [`Brain`] and adds ComputeNextPosition's AI-map repel.
+//!
 //! Not written (refused where a frame needs them): the brain above the throttles' goals -- the AI
 //! state stack's ticks (`StateTick`), the follow state (`CAiSFollow::Tick`), the path planner (A*
-//! over AIMAPS.MPS), `PathFollowTick`'s line walk and actions, the AI map's line walk in
-//! `CSealCtrlAi::CreepTick`, the perception (`SensorPreTick`), the events.
+//! over AIMAPS.MPS), the points' actions (kinds 1, 4, 7), the alerts a line walk raises, the AI
+//! map's line walk in `CSealCtrlAi::CreepTick`, CollidePlayers (func_0054F7E0), the perception
+//! (`SensorPreTick`), the events.
 
 use crate::record::{Record, hexf};
 
