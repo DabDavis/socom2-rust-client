@@ -1,7 +1,9 @@
 //! The world's collision (lane S3, `sim::collide`) held to the port's `[di]` lines: every grid
 //! query of the mission (`PLAT_DI_TRACE=1 tools/sim_record.sh`), its hits. SOCOM_DI_RECS, default
-//! ~/.cache/socom-sim/s3turn1. A query naming a node this world does not hold (a SEAL's) is
-//! counted apart.
+//! ~/.cache/socom-sim/fix-{walk,turn,move,stance,wall,slope}1 (made after decomp 3768a518: the SEALs'
+//! probe sets keep their hits). A hit on a node this world does not hold (a SEAL's) is counted apart.
+//! Negative control: the camera's flag ignored -- its rays through volumetric and camera-passable
+//! polygons then differ.
 use sim::{body, collide};
 
 struct Q {
@@ -48,7 +50,11 @@ fn show(h: &[collide::Hit]) -> String {
 #[test]
 fn collision_records() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("SOCOM_DI_RECS").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s3turn1"));
+    let recs = std::env::var("SOCOM_DI_RECS").unwrap_or_else(|_| {
+        ["fix-walk1", "fix-turn1", "fix-move1", "fix-stance1", "fix-wall1", "fix-slope1"]
+            .map(|r| format!("{home}/.cache/socom-sim/{r}"))
+            .join(":")
+    });
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -110,7 +116,7 @@ fn collision_records() {
             }
             let mut sets: Vec<collide::Set> = qs[i..j].iter().map(|q| q.set.clone()).collect();
             let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
-            col.camera_flag = qs[i].cam;
+            col.camera_flag = qs[i].cam && std::env::var("DI_NEGATIVE").is_err();
             match qs[i].kind {
                 b'B' => col.batch(&mut vu0, &mut sets, &ign),
                 b'A' => col.altitude(&mut vu0, &mut sets[0], std::ptr::null()),
@@ -153,5 +159,9 @@ fn collision_records() {
             col.refused,
             col.camera_material.get()
         );
+        if std::env::var("DI_NEGATIVE").is_err() {
+            assert_eq!(diff, 0, "{dir}: the collision");
+            assert!(col.refused.is_none(), "{dir}: refused {:?}", col.refused);
+        }
     }
 }

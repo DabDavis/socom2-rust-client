@@ -39,7 +39,20 @@ fn step_records() {
         col.materials = Some(&mats);
         let r = step::run(&rec, &dy, &mats, &mut col, &mut vu0, std::env::var("STEP_HITS").as_deref() == Ok("record"));
         println!("{dir}: {r:#?}");
-        let c = step::run_chain(&rec, &dy, &mats, &mut col, &mut vu0);
+        let c = step::run_chain(&rec, &dy, &mats, &mut col, &mut vu0, false);
         println!("{dir} chained: {c:#?}");
+        let ticked = c.frames - c.held_same;
+        assert_eq!(c.f40_same, c.frames, "{dir}: m_f40 (Tick's gates)");
+        assert!(c.refused.is_empty(), "{dir}: refused {:?}", c.refused);
+        assert_eq!(c.cnp_same, ticked, "{dir}: ComputeNextPosition's m_f44");
+        assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
+        assert_eq!(c.y_same + c.y_other_path, ticked, "{dir}: the height");
+        assert_eq!(c.alt_same, ticked, "{dir}: m_alt");
+        assert_eq!(c.held_1100_same, ticked, "{dir}: m_1100");
+        assert_eq!(r.batch_diff, 0, "{dir}: the probes' hits");
+        // negative control: the probes' hits thrown away -- every frame a wall changed the step differs
+        let n = step::run_chain(&rec, &dy, &mats, &mut col, &mut vu0, true);
+        println!("{dir}: negative control (no probe hits): the step onto the node {} of {} (walls met on {})", n.pos_same, ticked, r.changed);
+        assert_eq!(n.pos_same + r.changed, ticked, "{dir}: the walls made no difference");
     }
 }

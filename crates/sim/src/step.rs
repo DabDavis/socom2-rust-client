@@ -752,12 +752,14 @@ pub struct ChainReport {
     pub first_refused: Option<(usize, &'static str)>,
 }
 
+/// `drop_hits`: the negative control -- the delayed probes' hits thrown away (the walls unmet).
 pub fn run_chain(
     rec: &crate::record::Record,
     d: &Dyn,
     m: &Materials,
     col: &mut Collide,
     vu0: &mut crate::body::Vu0,
+    drop_hits: bool,
 ) -> ChainReport {
     let mut r = ChainReport::default();
     let refuse = |r: &mut ChainReport, n: usize, why: &'static str| {
@@ -848,6 +850,9 @@ pub fn run_chain(
         let mut sets: Vec<Set> = lines.iter().map(|x| x.set.clone()).collect();
         let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut sets, &ign);
+        if drop_hits {
+            sets.iter_mut().for_each(|s| s.hits.clear());
+        }
         let probes: Vec<Set> = sets
             .into_iter()
             .filter(|s| s.ty() == 2 && s.ignore.as_deref() == Some(b"player".as_slice()))
