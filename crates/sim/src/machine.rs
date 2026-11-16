@@ -76,6 +76,8 @@ pub struct Body {
     pub stunned: bool,
     /// `m_curr_firepos` (func_00552EC0's crouch probe's reach).
     pub firepos: [f32; 3],
+    /// TurnSetup calls (lane S6: the foot pin's latches cleared), counted.
+    pub turn_setups: u32,
 }
 
 impl Body {
@@ -1169,7 +1171,8 @@ impl Body {
             if self.last_foot == 32 {
                 self.top_mut()?.tfrac = 0.5;
             }
-            // TurnSetup: the feet's bits only
+            // TurnSetup: the feet's bits only (the foot pin's latches: crate::pose::FootPin)
+            self.turn_setups += 1;
             self.turnip_start();
         }
         self.is_turning = true;

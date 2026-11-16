@@ -63,6 +63,12 @@ pub struct Report {
     pub pose_refused: BTreeMap<&'static str, usize>,
     pub root_tests: usize,
     pub root_tests_agree: usize,
+    /// The foot pin (func_0054EA80) on this side's parts: frames its gate was open, frames its step
+    /// equals the record's m_f44 after Tick, the first difference; the steps by frame (the step's).
+    pub pins: usize,
+    pub pins_same: usize,
+    pub first_pin_diff: Option<(usize, String)>,
+    pub pin_f44: BTreeMap<usize, [f32; 3]>,
     /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
     /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
@@ -72,6 +78,10 @@ pub struct Report {
 pub struct PoseState {
     pub parts: crate::pose::Parts,
     pub bl: crate::pose::Blender,
+    /// The foot pin's latches (func_0054EA80).
+    pub pin: crate::pose::FootPin,
+    /// `data_003F3430` (OVL1): the foot's spot along its part; the pin refused without it.
+    pub along: Option<f32>,
     /// The record's part names (for a fresh start).
     pub names: Vec<(i32, i32, String)>,
 }
@@ -550,6 +560,7 @@ fn frame(
         s.action_jump = kb.action_jump;
         s.airborne = kb.airborne;
         let saved0 = s.stack.saved;
+        let turns0 = s.turn_setups;
         let inner = env_for(cx, a, f, 1, world);
         let st;
         if let Some(ps) = ps.as_deref_mut() {
@@ -626,6 +637,35 @@ fn frame(
             crate::pose::smooth(&mut ps.parts, before, (s.stack.interp1, s.m_10d0), s.stack.interp2)?;
             pose_note(r, 2, f.n, f.pose('b'), &ps.parts);
             r.parts.insert(f.n, ps.parts.clone());
+            // ComputeNextPosition's foot pin (TurnSetup in the anim step cleared its latches)
+            if s.turn_setups != turns0 {
+                ps.pin.turn_setup();
+            }
+            if let (Some(ws), Some(mv), Some(along), Some(vu0)) = (&b.ws, &b.mv, ps.along, world.as_mut().map(|w| &mut *w.1))
+                && ws.animate_footsteps
+            {
+                let top = s.stack.top().ok_or("an empty stack")?;
+                let mut node = gamez::chars::IDENTITY;
+                gamez::chars::quat_to_matrix(&a.quat, &mut node);
+                node[12..15].copy_from_slice(&a.pos);
+                let pin = crate::pose::PinIn {
+                    gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && ws.wep_linear_weight == 0.0,
+                    tfrac: top.tfrac,
+                    node,
+                    next_quat: mv.next_quat,
+                    pos_w: a.pos,
+                    along,
+                };
+                if let Some(f44) = crate::pose::foot_pin(&ps.parts, vu0, &mut ps.pin, &pin)? {
+                    r.pins += 1;
+                    r.pin_f44.insert(f.n, f44);
+                    if f44.map(f32::to_bits) == mv.f44.map(f32::to_bits) {
+                        r.pins_same += 1;
+                    } else if r.first_pin_diff.is_none() {
+                        r.first_pin_diff = Some((f.n, format!("f44 {f44:?}, the port's {:?}", mv.f44)));
+                    }
+                }
+            }
             // PrePostTick (the step's quaternion and ground the record's: crate::step's)
             if let (Some(dd), Some(vu0)) = (&f.phases[3], world.as_mut().map(|w| &mut *w.1)) {
                 let up = ps.parts.root_up().ok_or("the root's node")?;
@@ -704,17 +744,18 @@ fn take(f: &Frame, motion: &gamez::motion::Motion) -> Option<(Body, crate::stanc
 
 /// The machine over a record (see the module's doc).
 pub fn run(rec: &Record, cx: &Ctx, resync: bool, world: World) -> Report {
-    run_with(rec, cx, resync, world, false)
+    run_with(rec, cx, resync, world, false, None)
 }
 
 /// [`run`] with the pose run alongside from the record's first parts (lane S6, `crate::pose`): the
 /// machine's root (the turn in place's travel, InStateCrouch's height test) this side's posed parts.
-/// `cx.motion` must have had the body added (`Motion::add_body_named`).
-pub fn run_posed(rec: &Record, cx: &Ctx, world: World) -> Report {
-    run_with(rec, cx, false, world, true)
+/// `cx.motion` must have had the body added (`Motion::add_body_named`); `along` is `data_003F3430`
+/// (OVL1: the foot pin's spot along the foot, the pin not run without it).
+pub fn run_posed(rec: &Record, cx: &Ctx, world: World, along: Option<f32>) -> Report {
+    run_with(rec, cx, false, world, true, along)
 }
 
-fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool) -> Report {
+fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool, along: Option<f32>) -> Report {
     SLACK.with(|s| *s.borrow_mut() = cx.slack);
     let mut r = Report::default();
     let mut state: Option<(Body, crate::stance::Button)> = None;
@@ -745,6 +786,8 @@ fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool)
                     Some(PoseState {
                         parts: crate::pose::Parts::from_record(&rec.parts, d)?,
                         bl: Default::default(),
+                        pin: Default::default(),
+                        along,
                         names: rec.parts.clone(),
                     })
                 });

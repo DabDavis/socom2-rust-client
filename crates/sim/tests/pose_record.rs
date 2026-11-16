@@ -270,7 +270,7 @@ fn pose_free() {
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        let r = sim::mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)));
+        let r = sim::mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));
         println!(
             "{dir} free with the pose: frames {} ticked {} (after Tick {} same, velM {}); posed {}: stages q r b d {:?} of {:?}; root tests {} (the ray's answer {}); stretches {:?}; refused {:?} first {:?}",
             r.frames,
@@ -286,6 +286,11 @@ fn pose_free() {
             r.refused,
             r.first_refused
         );
+        println!(
+            "{dir}: the foot pin on this side's parts: {} of {} frames; first diff {:?}",
+            r.pins_same, r.pins, r.first_pin_diff
+        );
+        all_ok &= r.pins_same == r.pins;
         for (k, d) in r.first_pose_diff.iter().enumerate() {
             if let Some((n, d)) = d {
                 println!("  stage {}: first diff frame {n}: {d}", ["q", "r", "b", "d"][k]);
@@ -303,6 +308,7 @@ fn pose_free() {
         let (mut rn, mut rsame, mut rref) = (0, 0, std::collections::BTreeMap::<&str, usize>::new());
         let mut rfirst: Option<(usize, String)> = None;
         let mut prev_parts: Option<&sim::pose::Parts> = None;
+        let mut ray_map = std::collections::BTreeMap::new();
         let mut neg = 0;
         for f in &rec.frames {
             let (Some(parts), Some(b), Some(c), Some(kb)) = (r.parts.get(&f.n), &f.phases[1], &f.phases[2], &f.machine[1]) else {
@@ -358,6 +364,7 @@ fn pose_free() {
             match sim::ppt::rays(parts, &mut vu0, &inp) {
                 Ok(got) => {
                     rn += 1;
+                    ray_map.insert(f.n, got.clone());
                     let bits = |v: &[([f32; 3], [f32; 3])]| {
                         v.iter()
                             .map(|(a, b)| (a.map(f32::to_bits), b.map(f32::to_bits)))
@@ -379,6 +386,38 @@ fn pose_free() {
         if let Some((n, d)) = &rfirst {
             println!("  first diff frame {n}: {}", &d[..d.len().min(600)]);
         }
+        // the step on this side's velM, rays and pins
+        let first = r.stretches.first().map_or(usize::MAX, |s| s.0);
+        let mut vel = r.vel.clone();
+        for f in rec
+            .frames
+            .iter()
+            .filter(|f| f.n < first || (f.pad.is_none() && r.refused.is_empty()))
+        {
+            if let Some(b) = &f.phases[1] {
+                vel.entry(f.n).or_insert(b.vel_m);
+            }
+        }
+        let posed = sim::step::Posed {
+            rays: &ray_map,
+            pins: &r.pin_f44,
+        };
+        let c = sim::step::run_chain_posed(&rec, &dy, &mats, &mut col, &mut vu0, false, Some(&vel), Some(posed));
+        let ticked = c.frames - c.held_same;
+        println!(
+            "{dir}: the step on this side's velM, rays and pins: ticked {ticked}: f44 {} (+{} pinned by the record, {} pins this side's), onto the node {}, m_alt {}; rays this side's {}; refused {:?} first {:?}; first diffs cnp {:?} pos {:?}",
+            c.cnp_same,
+            c.foot_pins,
+            c.pins_mine,
+            c.pos_same,
+            c.alt_same,
+            c.rays_mine,
+            c.refused,
+            c.first_refused,
+            c.cnp_first_diff,
+            c.pos_first_diff
+        );
+        all_ok &= c.refused.is_empty() && c.cnp_same + c.foot_pins == ticked && c.pos_same == ticked && c.alt_same == ticked;
         // negative control: the weapon's part not filed for BodyAddAnim -- the rifle misses the
         // weapon object's turn
         let m2 = motion_with(&mut files, &rec, false);
@@ -389,7 +428,7 @@ fn pose_free() {
             picks: Default::default(),
             ..cx
         };
-        let n = sim::mrun::run_posed(&rec, &cx2, Some((&mut col, &mut vu0)));
+        let n = sim::mrun::run_posed(&rec, &cx2, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));
         println!(
             "{dir}: negative control (the weapon's part unfiled): stage q {} of {}, first {:?}",
             n.pose_same[0], n.pose_n[0], n.first_pose_diff[0]

@@ -899,6 +899,10 @@ pub struct ChainReport {
     pub ground_probes: usize,
     pub refused: std::collections::BTreeMap<&'static str, usize>,
     pub first_refused: Option<(usize, &'static str)>,
+    /// Lane S6 ([`run_chain_posed`]): frames whose probes were this side's rays, and pinned frames
+    /// whose step was this side's pin and equal to the record's.
+    pub rays_mine: usize,
+    pub pins_mine: usize,
 }
 
 /// `drop_hits`: the negative control -- the delayed probes' hits thrown away (the walls unmet).
@@ -923,6 +927,31 @@ pub fn run_chain_vel(
     vu0: &mut crate::body::Vu0,
     drop_hits: bool,
     vel: Option<&std::collections::BTreeMap<usize, [f32; 3]>>,
+) -> ChainReport {
+    run_chain_posed(rec, d, m, col, vu0, drop_hits, vel, None)
+}
+
+/// What lane S6's pose gives the step in place of the record's: PostPreTick's rays (`crate::ppt`,
+/// the player's probe sets' tails and tips, in order) and the foot pin's step (func_0054EA80 on
+/// this side's parts, `crate::pose::foot_pin`), by frame.
+pub struct Posed<'a> {
+    pub rays: &'a std::collections::BTreeMap<usize, Vec<([f32; 3], [f32; 3])>>,
+    pub pins: &'a std::collections::BTreeMap<usize, [f32; 3]>,
+}
+
+/// [`run_chain_vel`] with the probes' rays and the foot pin this side's ([`Posed`]): a frame without
+/// them (the pose's start) takes the record's (`rays_mine` counts the others); a pinned frame takes
+/// this side's pin.
+#[allow(clippy::too_many_arguments)]
+pub fn run_chain_posed(
+    rec: &crate::record::Record,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+    drop_hits: bool,
+    vel: Option<&std::collections::BTreeMap<usize, [f32; 3]>>,
+    posed: Option<Posed>,
 ) -> ChainReport {
     let mut r = ChainReport::default();
     let refuse = |r: &mut ChainReport, n: usize, why: &'static str| {
@@ -1041,7 +1070,17 @@ pub fn run_chain_vel(
             }
             None => b.st == 0 && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0) && b.sthr[0] != 0.0,
         };
-        let f44 = if bits(&f44) == bits(&bmv.f44) {
+        let mine = posed.as_ref().and_then(|p| p.pins.get(&f.n));
+        let f44 = if let Some(pin) = mine {
+            // this side's pin (its gate opened on this side's machine): compared with the record's
+            if bits(pin) == bits(&bmv.f44) {
+                r.cnp_same += 1;
+                r.pins_mine += 1;
+            } else if r.cnp_first_diff.is_none() {
+                r.cnp_first_diff = Some((f.n, format!("the foot pin's f44 {pin:?}, the port's {:?}", bmv.f44)));
+            }
+            *pin
+        } else if bits(&f44) == bits(&bmv.f44) {
             r.cnp_same += 1;
             f44
         } else if pin_gate {
@@ -1065,6 +1104,24 @@ pub fn run_chain_vel(
                 .filter(|x| x.kind == b'B')
                 .collect();
         let mut sets: Vec<Set> = lines.iter().map(|x| x.set.clone()).collect();
+        // the player's probe sets' rays this side's (the other SEALs' sets the record's; a frame
+        // the pose did not run -- the record's first, its start -- the record's)
+        if let Some(p) = &posed
+            && let Some(mine) = p.rays.get(&f.n)
+        {
+            let idx: Vec<usize> = (0..sets.len())
+                .filter(|&k| sets[k].ty() == 2 && sets[k].ignore.as_deref() == Some(b"player".as_slice()))
+                .collect();
+            if idx.len() != mine.len() {
+                refuse(&mut r, f.n, "this side's PostPreTick rays differ in number from the record's sets");
+                continue;
+            }
+            for (&k, (tail, tip)) in idx.iter().zip(mine) {
+                sets[k].tail = *tail;
+                sets[k].tip = *tip;
+            }
+            r.rays_mine += 1;
+        }
         let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut sets, &ign);
         if drop_hits {

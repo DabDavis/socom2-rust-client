@@ -774,6 +774,68 @@ pub fn tilt(parts: &mut Parts, vu0: &mut crate::body::Vu0, t: &Tilt, up_static: 
     Ok(())
 }
 
+/// The foot pin's latches (`m_bit6`, `m_bit7`: the left and right foot's spot taken) and the spots
+/// (`m_lfootW`, `m_rfootW`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FootPin {
+    pub left: Option<[f32; 3]>,
+    pub right: Option<[f32; 3]>,
+}
+
+impl FootPin {
+    /// `CZSealBody::TurnSetup`: both latches cleared.
+    pub fn turn_setup(&mut self) {
+        self.left = None;
+        self.right = None;
+    }
+}
+
+/// What func_0054EA80 reads besides the parts.
+pub struct PinIn {
+    /// The gate: the top blend loops (0x40), m_is_turning, standing, no weapon, the draw's linear weight 0.
+    pub gate: bool,
+    pub tfrac: f32,
+    /// The node's matrix as ComputeNextPosition finds it (m_quat, the node's place), m_next_quat, m_posW.
+    pub node: [f32; 16],
+    pub next_quat: [f32; 4],
+    pub pos_w: [f32; 3],
+    /// `data_003F3430`: how far along its part a planted foot's spot sits.
+    pub along: f32,
+}
+
+/// `func_0054EA80` (ComputeNextPosition's, when the SEAL animates its footsteps): through a turn in
+/// place the foot about the anim's middle (the right within 0.2499 of 0.65, else the left) keeps the
+/// spot it had when first planted -- the step `m_f44` made what keeps it there. `None`: the gate shut.
+pub fn foot_pin(parts: &Parts, vu0: &mut crate::body::Vu0, pin: &mut FootPin, i: &PinIn) -> R<Option<[f32; 3]>> {
+    let (Some(lf), Some(rf)) = (named(parts, "lfoot"), named(parts, "rfoot")) else {
+        return Ok(None);
+    };
+    if !i.gate {
+        return Ok(None);
+    }
+    let right = (i.tfrac - 0.65f32).abs() <= 0.2499;
+    let (part, spot, other) = if right {
+        (rf, &mut pin.right, &mut pin.left)
+    } else {
+        (lf, &mut pin.left, &mut pin.right)
+    };
+    let (p, _) = parts.part_in_space(vu0, part, Some([i.along, 0.0, 0.0]))?;
+    if spot.is_none() {
+        let m = &i.node;
+        *spot = Some(std::array::from_fn(|k| {
+            let acc = m[k] * p[0];
+            let acc = acc + m[4 + k] * p[1];
+            let acc = acc + m[8 + k] * p[2];
+            acc + m[12 + k] * 1.0
+        }));
+        *other = None;
+    }
+    let w = spot.unwrap();
+    let q = vu0.apply(&Quat(i.next_quat), p).ok_or("CQuat::Apply")?;
+    let d = [w[0] - q[0], w[1] - q[1], w[2] - q[2]];
+    Ok(Some([d[0] - i.pos_w[0], d[1] - i.pos_w[1], d[2] - i.pos_w[2]]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
