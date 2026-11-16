@@ -236,3 +236,30 @@ pub fn hang_kit(node: &mut gamez::node::Node, kit: &[Option<gamez::node::Node>],
     }
     (hung, missing)
 }
+
+/// DEPLOY's outcome as the port's run left it (`[fe] D <mission> <n>`, then `[fe] L <i>
+/// item/ammo/count/mags ...` per custom type): the mission and each `UiCharType<i+1>`'s weapons
+/// (their InternalNames from zweapon.rdr's list) -- the front end skipped (`--mission-from`).
+pub fn deploy_from_log(log: &str, weapons: &ui::equip::Weapons) -> Option<(Vec<u8>, Vec<ui::fe::Loadout>)> {
+    let mut mission = None;
+    let mut out = vec![];
+    for l in log.lines() {
+        let mut it = l.split_ascii_whitespace();
+        match (it.next(), it.next()) {
+            (Some("[fe]"), Some("D")) if mission.is_none() => mission = it.next().map(|m| m.as_bytes().to_vec()),
+            (Some("[fe]"), Some("L")) if mission.is_some() => {
+                let Some(index) = it.next().and_then(|s| s.parse().ok()) else { continue };
+                if out.iter().any(|x: &ui::fe::Loadout| x.index == index) {
+                    continue;
+                }
+                let ws = it
+                    .filter_map(|w| w.split('/').next().and_then(|i| i.parse::<u8>().ok()))
+                    .map(|id| (id, weapons.get(id).map_or(vec![], |w| w.name.clone())))
+                    .collect();
+                out.push(ui::fe::Loadout { index, base: vec![], selected: false, weapons: ws });
+            }
+            _ => {}
+        }
+    }
+    mission.map(|m| (m, out))
+}
