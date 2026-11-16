@@ -207,6 +207,25 @@ that cannot fail will lie).
     the port's run: its stack): copied from the record, not compared.
   - The menu stack is LIFO (`m_top`): a frame's ActivateButton/EnableButton/DisableButton run in
     reverse order of their pushes; SWITCHMENU (2) returns from the tick at once.
+  - **The briefing sets the mission twice** (the cinematic's SetFirstMission, then CallSetMission):
+    the second PreOpen's `CCharacterType::Create` answers 0 for the custom types already there and
+    CreateCustomCharTypes writes through that null pointer (the image's low memory; the port goes
+    on). The types are kept as they are (`equip::Loadouts::create_custom`); the record agrees.
+  - **ON_TTY_DONE comes from a teletype's typing** (`ui::tty`: CTeleType::Tick, its word wrap, #N,
+    #P, and `finish`): the briefing sets a TTY to " " and the event fires a frame later. The measure
+    is C2DString's (UpdatePos; AddCharacter's `m_length += (int)m_length + advance` is SOCOM 1's
+    and harmless, every reader measures again), so the front end needs the faces and UIMn
+    (TranslateString) even with nothing drawn.
+  - The run's first screen is CMenuState::Init's load: its scripts tick in the SAME frame (a
+    SwitchMenu's load does not). Its first record frame lists every valve made since start-up:
+    global_valves.rdr, CMission::Init's (UiCharLocked, mission_*, nofade), StartEngine's
+    R_NAME_SIZE/MAX_CHAT_TEXT_LENGTH are made here; lodLevel (a tuner's 100, then zVid_Init's 1),
+    NETCNF_REQUIRED (theNetwork) and NumMultiMissions (missionlist.rdr) are copied from the record.
+  - The memory cards are by port (`MC_ChPort`): fe_record.sh gives port 0 a fresh card and port 1
+    none; `find_a_memcard` tries both. A card handler past the presence tests on an empty port is
+    refused.
+  - A design's `LIBRARIES UIVAR name` is the UI variable's string (mission.rdr's `UiVars`:
+    EQUIPMENT_LIBRARY for dlg_equipment_main): `Design::load_with`; op 24 has no UI variables.
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance
