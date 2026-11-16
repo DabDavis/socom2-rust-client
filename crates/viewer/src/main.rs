@@ -73,6 +73,8 @@ struct Scene {
     regions: u32,
     /// TexBufParams' boundary as the last map's load left it
     boundary: Option<f32>,
+    /// The next load is the mission's from the front end (DEPLOY): dyntex.rdr not read.
+    from_menus: bool,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
     chars: Option<chars::Chars>,
 }
@@ -119,6 +121,7 @@ impl Scene {
             texmgr,
             regions: u32::MAX,
             boundary: None,
+            from_menus: false,
             chars: None,
         };
         s.hook();
@@ -183,7 +186,14 @@ impl Scene {
         if self.texmgr {
             // dyntex.rdr's boundary, as a mission's load reads it; TexBufParams is a static, so a
             // map without one keeps the last map's
-            self.boundary = gamez::world::dyntex_boundary(&mut self.files, &db).or(self.boundary);
+            //
+            // From DEPLOY (`from_menus`): LoadThreadEntry's doSetupBuffers runs before testLoad
+            // mounts the mission's readers, so its zrdr_read("dyntex.rdr") finds none and the
+            // buffers take TexBufParams as they stand -- the constructor's 0.2 after the front end
+            // (M51: the port's TexShadow:A ends at 0x2FCB, not the map's 0.24's 0x309B)
+            if !self.from_menus {
+                self.boundary = gamez::world::dyntex_boundary(&mut self.files, &db).or(self.boundary);
+            }
             match client::textures::TexMgr::new(&self.engine.assets, self.boundary) {
                 Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
                 Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
@@ -415,8 +425,11 @@ impl Scene {
                 && self.pipe.zvid.display_buf != fbp
             {
                 println!("field {at}: parity: this side displays {} before the swap, the port {fbp}", self.pipe.zvid.display_buf);
-                // MSTART_PARITY=record: the double buffer's parity taken from the field's restore
-                if std::env::var("MSTART_PARITY").is_ok_and(|v| v == "record") {
+                // the double buffer's parity: the load's frames (the menu world's, before the
+                // first mission frame) swap a number of times the record does not hold, so the
+                // first field drawn takes it from its restore; later ones are only checked
+                // (MSTART_PARITY=record: every field's taken)
+                if drawn == 0 || std::env::var("MSTART_PARITY").is_ok_and(|v| v == "record") {
                     let z = &mut self.pipe.zvid;
                     std::mem::swap(&mut z.render_buf, &mut z.display_buf);
                 }
@@ -596,6 +609,7 @@ fn main() {
             eprintln!("[fe] DEPLOY {map}: {} loadouts; loading the map", loadout.len());
             let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
             let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+            s.from_menus = true;
             let cam = s.load(&map).unwrap_or_else(|e| panic!("{map}: {e}"));
             // SOCOM_MSTART_REC: the port's run.log of the same pad (`[ms]` lines): the mission's
             // camera and SEALs from its first world frames (mission.rs)
