@@ -78,10 +78,14 @@ impl MenuStack {
     }
 }
 
-/// The memory card as the port's run finds it: inserted, formatted, empty at first.
+/// The memory cards as the port's run finds them (`tools/fe_record.sh`: `SOCOM_MC0` a fresh
+/// directory, no `SOCOM_MC1`): a formatted, empty card in port 0 and none in port 1.
 #[derive(Clone, Debug)]
 pub struct Card {
     pub dirs: Vec<Vec<u8>>,
+    /// `m_selPort` (MC_ChPort) and which ports hold a card (IsInserted, IsFormatted).
+    pub port: usize,
+    pub inserted: [bool; 2],
     /// What `HasChanged(1, &slot)` leaves in the slot for an unchanged card: the port's answer is
     /// a value the call does not write (141 on its runs), not modelled -- given by the caller,
     /// else the valve is made and left as it is.
@@ -109,8 +113,35 @@ pub struct Scene {
     pub popup: Popup,
     /// `SetMission`'s database (the map DEPLOY loads).
     pub mission: Option<Vec<u8>>,
-    /// The mission's mission.rdr, by database (its readerm.zar's).
-    pub mission_rdr: Option<Box<dyn FnMut(&[u8]) -> Option<gamez::rdr::Value>>>,
+    /// A mission's reader file (`mission.rdr`, `vehicles.rdr`), by database and name: its
+    /// readerm.zar's, as UpdateMissionArchive registers it.
+    pub mission_rdr: Option<Box<dyn FnMut(&[u8], &[u8]) -> Option<gamez::rdr::Value>>>,
+    /// The UI variables (`theUIVarManager`).
+    pub uivars: crate::equip::UiVars,
+    /// `CZWeapon::m_listWeapons` (zweapon.rdr; empty when not given).
+    pub weapons: crate::equip::Weapons,
+    /// A character type's weapons (`CCharacterType::GetByNameMod(name)->m_weapons`), by name.
+    pub char_weapons: Box<dyn Fn(&[u8]) -> Option<Vec<crate::equip::CharWeap>>>,
+    /// The custom character types SetMission makes and the equipment handlers change.
+    pub loadouts: crate::equip::Loadouts,
+    /// The string tables (`g_stringTables`: UIMn, CMenuState::Init's) for TranslateString.
+    pub tables: crate::loc::Tables,
+    /// A face by name (`C2DFont::Load` over fonts.rdr), for the teletypes' measure.
+    pub fonts: Box<dyn FnMut(&[u8]) -> Option<std::rc::Rc<crate::font::Font>>>,
+    /// Each TELETYPE object's typing (by object index) and its font.
+    pub ttys: Vec<Option<(crate::tty::Tty, std::rc::Rc<crate::font::Font>)>>,
+    /// ON_TTY_DONE events the frame's teletypes raised, run after their tick.
+    pub tty_events: usize,
+    /// Whether pad 0 is plugged in (`CPad::m_dc == 1`: the port's pad is, PLAT_PAD unset).
+    pub pad_connected: bool,
+}
+
+impl Scene {
+    /// `TranslateString`: a name's string when a table holds it, else the name.
+    pub fn translate(&self, s: &[u8]) -> Vec<u8> {
+        let id = self.tables.id(s);
+        if id > 0 { self.tables.string(id as i32).to_vec() } else { s.to_vec() }
+    }
 }
 
 /// `CPopUpDialog`'s state the scripts reach: its answer's valve (`m_330`), the choice, whether
@@ -133,6 +164,33 @@ pub enum Caption {
     Id(u16),
 }
 
+/// What a frame of the front end ended in ([`Frontend::tick`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Still in the menus.
+    Continue,
+    /// DEPLOY: `SwitchMenu("LOAD_SCREEN")` past its fade -- `theGame.Switch(LoadState)`, the
+    /// front end over. The mission is SetMission's database (`m51`, `mp1`, ...; `None` when no
+    /// script set one), the loadout each custom character type's weapons (`UiCharType<n>`).
+    Deploy { mission: Option<Vec<u8>>, loadout: Vec<Loadout> },
+    /// Another game state the menus switched to (`POP_TO_MENU_STATE`, `MENU_SCREEN`, `SHUTDOWN`,
+    /// `REBOOT`): not a front-end screen, not modelled past the switch.
+    State(Vec<u8>),
+    /// Something the front end reached is not modelled: the reason (`Zanim::refused`).
+    Refused(String),
+}
+
+/// A custom character type as DEPLOY leaves it: its index (`UiCharType<index + 1>`), the type it
+/// was copied from (vehicles.rdr's character), whether `UiCharSet` selects it, and its weapons
+/// (item id and InternalName; `EQUIP_END` pads a two-slot weapon).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loadout {
+    pub index: usize,
+    pub base: Vec<u8>,
+    pub selected: bool,
+    pub weapons: Vec<(u8, Vec<u8>)>,
+}
+
 /// The front end: the scripts and the scene.
 pub struct Frontend {
     pub z: Zanim,
@@ -143,8 +201,10 @@ pub struct Frontend {
     /// The screens loaded, by the frame they were loaded in.
     pub screens: Vec<(usize, Vec<u8>)>,
     pub frame: usize,
+    /// Where the menus left the game, once they do.
+    pub outcome: Option<Outcome>,
     /// The design reader: a dialog's name to its design (its libraries loaded).
-    pub designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+    pub designs: Box<dyn FnMut(&[u8], &crate::equip::UiVars) -> Option<Design>>,
     /// `CNode::CreateInstance(name)`'s model: the library model's tree.
     pub models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
     /// Each world node's model node (the instance's tree as the library holds it), by menu node.
@@ -258,18 +318,48 @@ impl Host for Scene {
             // CTeleType: Continue (236) taken; the scrolls and Finish (the typing, which only its
             // Tick runs) fall through to CRenderableString's, which takes Caption and Valve
             (Kind::Other("TELETYPE"), 1) => {
+                // SetStringId(id) (the table's text, untranslated) or SetString(name, true)
+                let text = if string_id != 0 {
+                    self.tables.string(string_id as i32).to_vec()
+                } else {
+                    self.translate(&name(z).unwrap_or_default())
+                };
                 self.captions[o] = Some(if string_id != 0 {
                     Caption::Id(string_id)
                 } else {
                     Caption::Text(name(z).unwrap_or_default())
                 });
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.set_string(&text);
+                }
                 Some(true)
             }
             (Kind::Other("TELETYPE"), 2) => {
-                self.captions[o] = Some(Caption::Text(valve_text(z)));
+                let text = valve_text(z);
+                let tx = self.translate(&text);
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.set_string(&tx);
+                }
+                self.captions[o] = Some(Caption::Text(text));
                 Some(true)
             }
-            (Kind::Other("TELETYPE"), 4) => Some(true),
+            // Continue: the #P pause ended
+            (Kind::Other("TELETYPE"), 4) => {
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.pause = 0.0;
+                }
+                Some(true)
+            }
+            // finish: typed out at once (Tick(100000) while any is left), then CRenderableString's
+            // (which does not take it: on to RunUICommand)
+            (Kind::Other("TELETYPE"), 7) => {
+                if let Some(Some((t, f))) = self.ttys.get_mut(o) {
+                    let mut n = 0;
+                    t.finish(f, &mut || n += 1);
+                    self.tty_events += n;
+                }
+                None
+            }
             (Kind::Other("TELETYPE"), _) => None,
             (Kind::Text | Kind::Button | Kind::Image | Kind::Background { .. } | Kind::Fader, _) => None,
             (k, _) => {
@@ -289,6 +379,13 @@ impl Host for Scene {
         };
         let t = text.clone().unwrap_or_default();
         let v = verb.to_ascii_uppercase();
+        // the card handlers past the presence tests, on a port with no card: not modelled
+        if matches!(&v[..], b"MC_EXISTS" | b"MC_MKDIR" | b"MC_CHDIR" | b"ISMEMCARDSAVEOK" | b"MC_CHANGED" | b"SAVECONFIG" | b"LOADCONFIG")
+            && !self.card.inserted.get(self.card.port).copied().unwrap_or(false)
+        {
+            z.refused.get_or_insert(format!("{} on memory card port {} (none there)", String::from_utf8_lossy(verb), self.card.port));
+            return Some(true);
+        }
         Some(match &v[..] {
             b"SUSPENDMENUINPUT" => {
                 self.suspend = atof(&t);
@@ -329,7 +426,7 @@ impl Host for Scene {
             // state the front end's frames do not show (career stats, aim assist, streams,
             // the mission's memory, the options' store)
             b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
-            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" => true,
+            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" | b"FADEALLSOUNDS" | b"STOPALLSOUNDS" => true,
             b"MC_CHANGED" => {
                 // HasChanged(1, &slot): an unchanged card
                 let v = z.valve_create(b"mc_changed_slot", 1);
@@ -339,7 +436,15 @@ impl Host for Scene {
                 false
             }
             b"MC_EXISTS" => t == b".." || self.card.dirs.contains(&t),
-            b"MC_CHDIR" | b"MC_CHPORT" | b"MC_CHSLOT" | b"MC_CREATEICONFILES" | b"SAVECONFIG" => true,
+            b"MC_CHPORT" => {
+                // atoi(argument): a port of 0 or more selected
+                let p = atof(&t) as i32;
+                if p >= 0 {
+                    self.card.port = p as usize;
+                }
+                true
+            }
+            b"MC_CHDIR" | b"MC_CHSLOT" | b"MC_CREATEICONFILES" | b"SAVECONFIG" => true,
             b"ISMEMCARDSAVEOK" => {
                 // GetCardStatus: 0 on the card the port writes
                 let v = z.valve_create(b"memcard_error_code", 2);
@@ -347,33 +452,76 @@ impl Host for Scene {
                 true
             }
             b"SETMISSION" => {
-                // strcpy(database, name) and theMission.PreOpen: the map chosen, and its
-                // mission.rdr's Valves made (CValve::Create(name, value, type): the value set
-                // even on a valve that is there); its UiVars are not modelled
+                // UISetMission: a string UI variable of the name stands for it; strcpy(database)
+                // and theMission.PreOpen (fts_mission.cpp)
+                let t = self.uivars.string(&t).map(<[u8]>::to_vec).unwrap_or(t);
                 self.mission = Some(t.clone());
-                let rdr = self.mission_rdr.as_mut().and_then(|f| f(&t));
-                if let Some(rdr) = rdr {
-                    if let Some(vs) = gamez::rdr::findtag(&rdr, b"Valves").and_then(|f| f.value()) {
-                        for v in vs.items() {
-                            let name = crate::design::findstring(v, b"NAME").unwrap_or_default().to_vec();
-                            let has = |tag: &[u8]| gamez::rdr::findtag(v, tag).is_some();
-                            let ty = if has(b"PERSIST") { 3 } else if has(b"PERM") { 1 } else { 2 };
-                            let mut value = [0i32];
-                            gamez::rdr::find_int(v, b"VALUE", &mut value);
-                            let i = z.valve_create(&name, ty);
-                            z.set_valve(i, value[0]);
-                        }
-                    }
-                } else {
-                    z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(&t)));
-                }
+                self.pre_open(z, &t);
                 true
             }
             b"MC_MKDIR" => {
                 self.card.dirs.push(t);
                 true
             }
-            b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" | b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" => self.card.inserted.get(self.card.port).copied().unwrap_or(false),
+            b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"DOALLSELCHARSHAVELOCKEDEQUIP1" | b"DOALLSELCHARSHAVELOCKEDEQUIP2" | b"DOALLSELCHARSHAVELOCKEDEQUIP3" => {
+                let equip = (v[v.len() - 1] - b'1') as usize;
+                match self.loadouts.sel_chars_have_locked_equip(z, equip) {
+                    Some(r) => r,
+                    None => {
+                        z.refused.get_or_insert("SelCharsHaveLockedEquip with no UiCharSet valve (the game faults)".into());
+                        true
+                    }
+                }
+            }
+            b"DOALLSELCHARSHAVEEQUIP1" | b"DOALLSELCHARSHAVEEQUIP2" | b"DOALLSELCHARSHAVEEQUIP3" => {
+                let equip = (v[v.len() - 1] - b'1') as usize;
+                self.loadouts.sel_chars_have_equip(z, equip, &t, &self.weapons)
+            }
+            b"ISCONTROLLERCONNECTED" => {
+                // atoi(argument): NUM_PADS is 1
+                let port = atof(&t) as i32;
+                port == 0 && self.pad_connected
+            }
+            b"DOALLSELCHARSHAVEWEAPON" => self.loadouts.sel_chars_have_weapon(z, &t, &self.weapons),
+            b"CANCHARACTERSSELECTUIWEAPON" => self.loadouts.can_characters_select_ui_weapon(z),
+            b"COMPAREVALUES" => {
+                // UICompareValues over its parsed record (UICompareValuesCmd: the two names'
+                // indices at 0x10/0x12, each a UI variable's when 0x11/0x13, case at 0x14, the
+                // formatting at 0x15)
+                let r = z.ui_rec.clone();
+                let b = |o: usize| r.get(o).copied().unwrap_or(0);
+                let val = |z: &Zanim, i: u8, uivar: u8, vars: &crate::equip::UiVars| -> Option<Vec<u8>> {
+                    let mut x = z.name(a, i as usize)?.to_vec();
+                    if x == b"INPUT_STRING" {
+                        x = z.arg_str(a)?.to_vec();
+                    }
+                    if uivar == 1 {
+                        if let Some(s) = vars.string(&x) {
+                            x = s.to_vec();
+                        }
+                    }
+                    Some(x)
+                };
+                // (Add(name, 0, UIVAR_SESSION) makes a variable that is not there: not kept here)
+                let (x, y) = (val(z, b(0x10), b(0x11), &self.uivars), val(z, b(0x12), b(0x13), &self.uivars));
+                if b(0x15) != 0 && x.is_some() && y.is_some() {
+                    z.refused.get_or_insert("CompareValues after formatting (C2DString::Format)".into());
+                }
+                match (x, y) {
+                    (Some(x), Some(y)) if b(0x14) != 0 => x.eq_ignore_ascii_case(&y),
+                    (Some(x), Some(y)) => x == y,
+                    _ => false,
+                }
+            }
+            b"UPDATESELITEMVALVES" => match self.loadouts.update_sel_item_valves(z) {
+                Ok(r) => r,
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    true
+                }
+            },
             b"POPUPDIALOG" => {
                 // CMenuStack::PopUpDialog: an entry 3, the POPUP node up
                 self.stack.push(3, &t);
@@ -394,6 +542,46 @@ impl Host for Scene {
     }
 }
 
+impl Scene {
+    /// `CMission::PreOpen(database)` as far as the front end reads it: mission.rdr's `UiVars` and
+    /// `Valves` (CValve::Create(name, value, type): the value set even on a valve that is there),
+    /// the custom character types out of `UiVehicles` and vehicles.rdr, `DBNAME`. Not modelled:
+    /// the loading screen's assets, the extra string tables, the mission's own settings (Read), the
+    /// map visibilities, the zooms, the reverbs -- none of them a valve or a UI variable.
+    fn pre_open(&mut self, z: &mut Zanim, db: &[u8]) {
+        if db.is_empty() {
+            return;
+        }
+        let Some(rdr) = self.mission_rdr.as_mut().and_then(|f| f(db, b"mission.rdr")) else {
+            z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(db)));
+            return;
+        };
+        if let Some(vars) = gamez::rdr::findtag(&rdr, b"UiVars").and_then(|f| f.value()) {
+            self.uivars.add_specs(vars);
+        }
+        if let Some(vs) = gamez::rdr::findtag(&rdr, b"Valves").and_then(|f| f.value()) {
+            for v in vs.items() {
+                let name = crate::design::findstring(v, b"NAME").unwrap_or_default().to_vec();
+                let has = |tag: &[u8]| gamez::rdr::findtag(v, tag).is_some();
+                let ty = if has(b"PERSIST") { 3 } else if has(b"PERM") { 1 } else { 2 };
+                let mut value = [0i32];
+                gamez::rdr::find_int(v, b"VALUE", &mut value);
+                let i = z.valve_create(&name, ty);
+                z.set_valve(i, value[0]);
+            }
+        }
+        // CloseVehicleRdr / OpenVehicleRdr, then CreateCustomCharTypes(m_vehicle_rdr, rdr)
+        let vehicles = self.mission_rdr.as_mut().and_then(|f| f(db, b"vehicles.rdr"));
+        if self.weapons.list.is_empty() {
+            z.refused.get_or_insert("the custom character types with no weapon list (zweapon.rdr)".into());
+        }
+        if let Err(e) = self.loadouts.create_custom(&rdr, vehicles.as_ref(), &*self.char_weapons, &self.weapons, &mut self.uivars) {
+            z.refused.get_or_insert(e);
+        }
+        self.uivars.set_str(b"DBNAME", db, crate::equip::UIVL_TEMPORARY);
+    }
+}
+
 /// `atof`'s prefix.
 fn atof(s: &[u8]) -> f32 {
     let t: String = s
@@ -407,7 +595,7 @@ fn atof(s: &[u8]) -> f32 {
 impl Frontend {
     pub fn new(
         zar: Vec<SetData>,
-        designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+        designs: Box<dyn FnMut(&[u8], &crate::equip::UiVars) -> Option<Design>>,
         models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
     ) -> Frontend {
         let mut menu = Menu::new();
@@ -420,7 +608,7 @@ impl Frontend {
                 design: Design::default(),
                 world,
                 stack: MenuStack::new(),
-                card: Card { dirs: vec![], changed_slot: None },
+                card: Card { dirs: vec![], port: 0, inserted: [true, false], changed_slot: None },
                 fade_steps: -1,
                 reader: vec![],
                 suspend: 0.0,
@@ -429,6 +617,15 @@ impl Frontend {
                 film: (false, false, false),
                 mission: None,
                 mission_rdr: None,
+                uivars: crate::equip::UiVars::default(),
+                weapons: crate::equip::Weapons::default(),
+                char_weapons: Box::new(|_| None),
+                loadouts: crate::equip::Loadouts::new(),
+                tables: crate::loc::Tables::default(),
+                fonts: Box::new(|_| None),
+                ttys: vec![],
+                tty_events: 0,
+                pad_connected: true,
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -443,6 +640,7 @@ impl Frontend {
             sets: vec![],
             screens: vec![],
             frame: 0,
+            outcome: None,
             designs,
             models,
             model_nodes: vec![],
@@ -461,7 +659,7 @@ impl Frontend {
     pub fn load(&mut self, name: &[u8]) {
         self.clear();
         self.s.fader_trans = 128.0;
-        let Some(d) = (self.designs)(name) else {
+        let Some(d) = (self.designs)(name, &self.s.uivars) else {
             self.z.refused.get_or_insert(format!("the design {:?}", String::from_utf8_lossy(name)));
             return;
         };
@@ -486,6 +684,23 @@ impl Frontend {
         }
         self.s.world = w;
         self.s.captions = vec![None; menu.objs.len()];
+        // the TELETYPEs (CTtySpec::CreateDisplayObj: LoadSpec, its font the spec's or the menu's)
+        self.s.ttys = vec![None; menu.objs.len()];
+        for (o, ob) in menu.objs.iter().enumerate() {
+            if ob.kind != Kind::Other("TELETYPE") {
+                continue;
+            }
+            let Some(name) = ob.obj.as_ref().map(|x| x.name.clone()) else { continue };
+            let Some((_, spec)) = d.ttys.iter().find(|t| t.0 == name) else { continue };
+            let face = spec.font.clone().unwrap_or(d.font.clone());
+            let Some(font) = (self.s.fonts)(&face) else {
+                self.z.refused.get_or_insert(format!("the teletype {:?}'s font {:?}", String::from_utf8_lossy(&name), String::from_utf8_lossy(&face)));
+                continue;
+            };
+            let s = &self.s;
+            let t = crate::tty::Tty::load(spec, &|x| s.translate(x));
+            self.s.ttys[o] = Some((t, font));
+        }
         // LoadFromDesign's focus ran inside load_from_design, after the scripts here: the
         // ONACTIVATE actions it set off wait until the scripts are up
         let early = std::mem::take(&mut menu.activated);
@@ -571,19 +786,62 @@ impl Frontend {
         let b = self.s.menu.back;
         self.s.menu.nodes[b].active = true;
         self.s.fade_steps = -1;
-        if matches!(name, b"LOAD_SCREEN" | b"POP_TO_MENU_STATE" | b"MENU_SCREEN" | b"SHUTDOWN" | b"REBOOT") {
+        if name == b"LOAD_SCREEN" {
             self.screens.push((self.frame, name.to_vec()));
-            self.z.refused.get_or_insert(format!("the game state {:?}", String::from_utf8_lossy(name)));
+            self.outcome = Some(self.deploy());
+            return;
+        }
+        if matches!(name, b"POP_TO_MENU_STATE" | b"MENU_SCREEN" | b"SHUTDOWN" | b"REBOOT") {
+            self.screens.push((self.frame, name.to_vec()));
+            self.outcome = Some(Outcome::State(name.to_vec()));
             return;
         }
         self.load(name);
     }
 
-    /// `CMenuState::Tick`'s menu part: `CGameMenu::Tick(dT)` with the pad read this frame.
-    pub fn tick(&mut self, dt: f32, pad: &Pad) {
+    /// `CMenuState::Tick`'s menu part: `CGameMenu::Tick(dT)` with the pad read this frame (each
+    /// button's KEY_STATE, [`pad`]), then the frame's UI walk as far as the scripts see it. `dt`
+    /// is the frame's time in seconds (the game measures it; 1/60 on a steady console). Once the
+    /// menus leave the front end every later call answers the same outcome and does nothing.
+    pub fn tick(&mut self, dt: f32, pad: &Pad) -> Outcome {
+        if let Some(o) = &self.outcome {
+            return o.clone();
+        }
         self.tick_menu(dt, pad);
         self.render();
         self.frame += 1;
+        if let Some(o) = &self.outcome {
+            return o.clone();
+        }
+        match &self.z.refused {
+            Some(r) => Outcome::Refused(r.clone()),
+            None => Outcome::Continue,
+        }
+    }
+
+    /// The outcome DEPLOY leaves: the mission and the custom types' weapons.
+    fn deploy(&self) -> Outcome {
+        let sel = self.s.loadouts.selected(&self.z, b"UiCharSet");
+        let loadout = self
+            .s
+            .loadouts
+            .custom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let w = c.as_ref()?;
+                Some(Loadout {
+                    index: i,
+                    base: self.s.loadouts.def_names[i].clone(),
+                    selected: sel.contains(&i),
+                    weapons: w
+                        .iter()
+                        .map(|x| (x.id, self.s.weapons.get(x.id).map_or(vec![], |w| w.name.clone())))
+                        .collect(),
+                })
+            })
+            .collect();
+        Outcome::Deploy { mission: self.s.mission.clone(), loadout }
     }
 
     /// The frame's UI walk (`RenderUiNode(backplane)`, `DrawForeplane`) as far as the scripts see
@@ -623,6 +881,10 @@ impl Frontend {
         }
         let dt = dt.min(0.05);
         self.z.sched_tick(&mut self.s, dt);
+        // a `finish` command's ON_TTY_DONE (the game runs it inside the command's tick)
+        for _ in 0..std::mem::take(&mut self.s.tty_events) {
+            self.run_event(21, None);
+        }
         self.run_activated();
         if self.s.fade_steps >= 0 {
             opacity += 2.0 * dt;
@@ -661,8 +923,17 @@ impl Frontend {
             }
             self.s.stack.handle();
         }
-        // the pop-up's tick, the objects' (m_6d4: not modelled) and the buttons' ticks: the
-        // pulses, the pressed state's end
+        // the pop-up's tick, the objects' (m_6d4: the teletypes' typing, each ON_TTY_DONE run
+        // as it is raised) and the buttons' ticks: the pulses, the pressed state's end
+        for o in 0..self.s.ttys.len() {
+            let mut n = 0;
+            if let Some(Some((t, f))) = self.s.ttys.get_mut(o) {
+                t.tick(dt, f, &mut || n += 1);
+            }
+            for _ in 0..n {
+                self.run_event(21, None);
+            }
+        }
         for o in self.s.menu.buttons.clone() {
             self.s.menu.tick_button(o, dt);
         }
@@ -765,8 +1036,10 @@ impl Frontend {
         eng.load_world(&mut files, "ui")??;
         let shared = std::rc::Rc::new(std::cell::RefCell::new((eng, files)));
         let sh = shared.clone();
-        let designs = Box::new(move |n: &[u8]| {
-            let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load(&r))?;
+        let designs = Box::new(move |n: &[u8], vars: &crate::equip::UiVars| {
+            // a library named through a UI variable: `Add(name, 0, UIVL_TEMPORARY)`'s string
+            let uivar = |v: &[u8]| Some(vars.string(v).map(<[u8]>::to_vec));
+            let d = arch.read(&String::from_utf8_lossy(n)).and_then(|r| Design::load_with(&r, &uivar))?;
             let (eng, files) = &mut *sh.borrow_mut();
             for l in &d.libraries {
                 eng.lib_ref(files, l);
@@ -780,16 +1053,72 @@ impl Frontend {
         let mut fe = Frontend::new(sets, designs, models);
         let mut files2 = open()?;
         let zdbs: Vec<String> = files2.disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
-        fe.s.mission_rdr = Some(Box::new(move |db: &[u8]| {
+        fe.s.mission_rdr = Some(Box::new(move |db: &[u8], name: &[u8]| {
             // the map's package mounted (CPackage), its readerm.zar's mission.rdr
             let db = String::from_utf8_lossy(db).to_ascii_lowercase();
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
             let game = zdbs.iter().find(|p| p.ends_with(&format!("/{db}.zdb")))?;
             files2.mount(Some(game))?;
             let z = gamez::zar::Zar::open(&files2.open(&format!("{dir}/{db}/readerm.zar"))?, 0, 1)?;
-            gamez::rdr::create(z.fetch(z.root.find(b"mission.rdr")?)?)
+            gamez::rdr::create(z.fetch(z.root.find(name)?)?)
         }));
+        // CZWeapon::Init's zweapon.rdr (RUN/ZWEAPON.ZAR) and CCharacterType::Open's character.rdr
+        let mut files3 = open()?;
+        let wz = gamez::zar::Zar::open(&files3.disc_file("run/zweapon.zar")?, 0, 1)?;
+        let weapons = crate::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr")?)?)?);
+        let chars = gamez::chars::Characters::open(
+            &gamez::chars::read_rdr(&mut files3, b"character.rdr")?,
+            &mut gamez::chars::BodyIds::default(),
+        );
+        let w2 = weapons.clone();
+        fe.s.char_weapons = Box::new(move |n: &[u8]| chars.find(n).map(|i| crate::equip::type_weapons(&chars.types[i], &w2)));
+        fe.s.weapons = weapons;
+        // CMission::Init's CValve::Open("global_valves.rdr", VALVE_PERM): each record's name, value
+        // and type (PERM, TEMP, PERSIST; else the caller's)
+        if let Some(g) = gamez::chars::read_rdr(&mut files3, b"global_valves.rdr") {
+            fe.open_valves(&g, 1);
+        }
+        // and the valves CMission::Init makes after it
+        for n in [&b"UiCharLocked"[..], b"mission_complete", b"mission_failure", b"mission_abort", b"mission_timeout", b"nofade"] {
+            fe.z.valve_create(n, 1);
+        }
+        // COurGame::StartEngine's two after theMission.Init
+        for (n, v) in [(&b"R_NAME_SIZE"[..], 31), (b"MAX_CHAT_TEXT_LENGTH", 99)] {
+            let i = fe.z.valve_create(n, 1);
+            fe.z.set_valve(i, v);
+        }
+        // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
+        fe.s.tables.load(&mut files3, "UIMn", 0);
+        let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
+        let libs = crate::assets::TexLibs::font_library(&mut files3);
+        let mut cache: Vec<(Vec<u8>, Option<std::rc::Rc<crate::font::Font>>)> = vec![];
+        fe.s.fonts = Box::new(move |n: &[u8]| {
+            if let Some(c) = cache.iter().find(|c| c.0 == n) {
+                return c.1.clone();
+            }
+            let f = crate::font::Font::load(&fonts_rdr, n, &|t| libs.font_tex(t)).map(std::rc::Rc::new);
+            cache.push((n.to_vec(), f.clone()));
+            f
+        });
         Some(fe)
+    }
+
+    /// `CValve::Parse(rdr, type)`: the file's `valves` list made into valves.
+    pub fn open_valves(&mut self, rdr: &gamez::rdr::Value, ty: u8) {
+        let Some(list) = gamez::rdr::findtag(rdr, b"valves").and_then(|f| f.value()) else { return };
+        for it in list.items() {
+            let name = crate::design::findstring(it, b"name").unwrap_or_default().to_vec();
+            let mut v = [0i32];
+            gamez::rdr::find_int(it, b"value", &mut v);
+            let t = match crate::design::findstring(it, b"type") {
+                Some(t) if t.eq_ignore_ascii_case(b"PERM") => 1,
+                Some(t) if t.eq_ignore_ascii_case(b"TEMP") => 2,
+                Some(t) if t.eq_ignore_ascii_case(b"PERSIST") => 3,
+                _ => ty,
+            };
+            let i = self.z.valve_create(&name, t);
+            self.z.set_valve(i, v[0]);
+        }
     }
 
     /// The menu as the frame draws it: each object's caption a script set written into its spec

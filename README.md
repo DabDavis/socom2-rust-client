@@ -108,7 +108,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 24 design | CGameDlgDesign::LoadFromRdr of a dialog | **agrees**: 101 of the 103 dlg*.rdr in the front end's reader archives (3,541 controls and objects, 1,447 actions); 2 refused (dlg_equipment_main/_mp: a library named through a UI variable, the manager's run-time value) |
 | front end, recorded | the port's own run (`tools/fe_record.sh`: title, the main menu's navigation, New Game, rank, controller screens, the first briefing; `PLAT_PAD_FIELDS=1 PLAT_VU1=1`), its GS recorded over ten 3-field windows | through `gs` (`examples/fe_frames.rs`): 30 of 30 fields 100% of pixels within 8 of the port's frames. This side's string packets (a TEXT object at its design place, the spec's scale, colour, justification and font) found word for word in the fields' PATH2 data: 25 of 27 distinct TEXT objects on six screens; the two not found are text the screens' scripts set (`DescriptionText`) |
 | front end, menu walk | `ui::menu` built from each recorded screen's design and walked (backplane, then foreplane): each 2D packet looked for in the field's PATH2 data in the walk's order (`examples/fe_frames.rs`); `tests/menu.rs` every dialog's tree | dlgSelectRank 15 of 18 packets in order (translucent images through the opacity stack, the buttons' backgrounds and captions), controller presets 20 of 21 and 11 of 12, the main menu 3 of 15 (its buttons are the 3D roller's); every miss a script's doing (the fader faded to 0, arrows at 86, a focus moved by ActivateButton, captions set) -- none out of order. 101 dialogs' trees: 3,583 nodes, 1,645 under another object |
-| front end, executor | `ui::exec` + `ui::fe` against the port's `PLAT_ZANIM_TRACE=4` record (`ZANIM_TRACE=4 tools/fe_record.sh`): from dlgMenu's load on, each frame run with the port's frame time and pad (`examples/fe_replay.rs`), every CmdTick (anim, sequence, place, type, result) in order, the valves changed, the screens loaded | **agrees**: 2,305 frames, 6,051 commands -- the main menu's navigation, New Game, Select Rank, both controller screens and their memory-card pop-ups, the Albania cinematic, the briefing's first frames; stops refusing `DoAllSelCharsHaveLockedEquip1` (the equipment handlers). On its own (`fe_nav`, 1/60 s frames, no record) the same path reaches the briefing with SetMission m51 |
+| front end, executor | `ui::exec` + `ui::fe` against the port's `PLAT_ZANIM_TRACE=4` record (`ZANIM_TRACE=4 tools/fe_record.sh`): from the run's FIRST screen (dlgIntroScreen: CMenuState::Init's load, ticked in its frame; global_valves.rdr and CMission::Init's valves; the memory cards by port -- a formatted, empty card in port 0, none in 1, as fe_record.sh runs it), each frame run with the port's frame time and pad (`examples/fe_replay.rs REC dlgIntroScreen.rdr`), every CmdTick (anim, sequence, place, type, result) in order, the valves changed, the screens loaded -- frame by frame, not by field (the card's thread moves the fields) | **agrees**, rec3 to its end: 4,443 frames, 14,417 of 14,417 commands -- the intro and its memory-card scripts, the main menu's navigation, New Game, Select Rank, both controller screens and their pop-ups, the Albania cinematic, the briefing with its padlocks (DoAllSelCharsHaveLockedEquip1-3 over PreOpen's custom character types), its teletypes (ON_TTY_DONE) and tabs. rec5 (test/fe.pad: on through ARMORY, the equipment screen's buttons walked, DEPLOY; the port reaches dlgLoad at frame 5,316 of 5,308 menu frames): 5,044 frames agree from boot (into the equipment screen: its UIVAR library, UpdateSelItemValves, DoAllSelCharsHaveWeapon, CompareValues), then the Dimone button's first CompareValues (UIVAR Seal3ButtonCap against "_60884_WARDOG_MSG") answers true here and false in the port -- the variable's value there is not yet known. Not written: the equipment choice chain (ChoosePrimary/Secondary/Equip1-3: ReleaseSlotItem, ChooseSlotForCharacter, PutInSlot, NextPick; rec4's weapon choice stops there). `fe_nav` (1/60 s, no record) reaches DEPLOY: `Outcome::Deploy` with m51 and the four SEALs' loadouts |
 | front end, scripts drawn | `fe_frames` with `FE_EXEC=1`: the executor's menu at each recorded field walked, its packets looked for in the field's PATH2 data | every modelled packet found, in order: main menu 12 (VERSION's UI variable not modelled), Select Rank 18, controller presets 21 and 12 (the pop-up's Draw not modelled); before the executor 3/15, 15/18, 20/21, 11/12 |
 | front end, scripts | `ui::zanim`: RUN/UIZANIM.ZAR's sets, anims, sequences and commands (`examples/fe_zanim.rs`) | 95 sets, 1,525 anims, 1,935 sequences and 26,418 commands tiling; the 124 UI commands of the port's recorded run (`PLAT_ZANIM_TRACE`) all found in their anims, verb and argument |
 | GS | what | state |
@@ -242,7 +242,29 @@ The executor against the port's record (made by socom-port's `ZANIM_TRACE=4 tool
 cargo run --release -p ui --example fe_replay -- ~/.cache/socom-fe/rec3 [SCREEN] [FRAMES]   # FE_VERBOSE=1
 FE_EXEC=1 cargo run --release -p ui --example fe_frames -- ~/.cache/socom-fe/rec3 ~/.cache/socom-fe/shots3
 cargo run --release -p ui --example fe_nav [-- "wait 3 tap down ... tap cross"]               # no record
+cargo run --release -p ui --example fe_replay -- ~/.cache/socom-fe/rec4 dlgIntroScreen.rdr     # from boot
+cargo run --release -p ui --example fe_verbs -- common_brief | @AnimName                      # who calls what
 ```
+
+The front end for a viewer (`ui::fe`):
+
+```rust
+let mut fe = ui::fe::Frontend::from_disc(&|| open_disc())?;   // the sets, dialogs, weapons, types, valves
+fe.load(b"dlgIntroScreen.rdr");                                // the run's first screen (or dlgMenu.rdr)
+loop {
+    match fe.tick(dt, &pad) {          // pad: a KEY_STATE per button (ui::fe::pad), dt in seconds
+        Outcome::Continue => {}        // fe.s.menu is the screen to draw (fe.drawn_menu(&tables))
+        Outcome::Deploy { mission, loadout } => break,   // m51 ...; each UiCharType's weapons
+        Outcome::State(s) | Outcome::Refused(s) => break,
+    }
+}
+```
+
+What the menus reach offline from a fresh card: New Game -> the rank -> the controller screens
+-> the Albania cinematic -> M51's briefing -> ARMORY / DEPLOY. Online and LAN both go to
+dlgMPswitch -> dlgNetLogin (the network's configuration: not modelled); the campaign's mission
+selection (dlgMISSIONSELECTION) only through a saved game (Load Game) or a mission's debriefing
+(GoToNextMission) -- its debug shortcut `CallMissionSelection` is called by nothing.
 
 ### The GS
 

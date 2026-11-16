@@ -63,7 +63,7 @@ fn main() {
     let mut files = gamez::files::Files::new(disc);
     let arch = RdrArchives::front_end(&mut files);
     for n in std::env::args().skip(1) {
-        let d = arch.read(&n).and_then(|r| Design::load(&r)).expect("design");
+        let d = arch.read(&n).and_then(|r| Design::load_with(&r, &|_| Some(Some(b"UIVAR?".to_vec())))).expect("design");
         println!(
             "== {n}: bg {:?} type {} font {:?} scripts {:?} models {}",
             String::from_utf8_lossy(&d.background),
