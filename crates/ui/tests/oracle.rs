@@ -355,3 +355,201 @@ fn string_packets_negative() {
     assert!(opaque > 0, "the PRIM word's alpha blending went unseen");
     eprintln!("negative controls: a pixel right differs in {moved} words, no blending in {opaque}");
 }
+
+fn read_action(r: &mut oracle::Reader) -> ui::design::Action {
+    let ty = r.i();
+    let animation = r.bytes();
+    let argument = r.bytes();
+    let b = r.take(2).to_vec();
+    ui::design::Action {
+        event: ty == 1,
+        animation,
+        argument,
+        state: b[0],
+        code: b[1],
+    }
+}
+
+fn read_state(r: &mut oracle::Reader) -> ui::design::ButtonState {
+    let image = r.bytes().unwrap_or_default();
+    let glow = [r.f(), r.f()];
+    let glowy = r.take(1)[0] != 0;
+    let (pulse, glow_time) = (r.f(), r.f());
+    let color = [r.f(), r.f(), r.f()];
+    let scale = r.f();
+    ui::design::ButtonState {
+        image,
+        glow,
+        glowy,
+        pulse,
+        glow_time,
+        color,
+        scale,
+    }
+}
+
+/// An object of op 24's response held to this side's: its header, its spec by type, its children.
+fn same_obj(o: &ui::design::Obj, r: &mut oracle::Reader, at: &str) {
+    use ui::design::Spec;
+    let name = r.bytes().unwrap_or_default();
+    let child_of = r.bytes().unwrap_or_default();
+    let ty = r.bytes().unwrap_or_default();
+    let (x, y, op) = (r.i(), r.i(), r.f());
+    let uivar = r.take(1)[0] != 0;
+    assert_eq!(
+        (&o.name, &o.child_of, o.type_name().as_bytes(), o.x, o.y, o.opacity, o.uivar),
+        (&name, &child_of, &ty[..], x, y, op, uivar),
+        "{at}"
+    );
+    let spec = match &ty[..] {
+        b"TEXT" => {
+            let caption = r.bytes().unwrap_or_default();
+            let scale = r.f();
+            let b = r.take(3).to_vec();
+            let font = r.bytes().unwrap_or_default();
+            let color = [r.f(), r.f(), r.f()];
+            Some(Spec::Text {
+                caption,
+                scale,
+                font: (b[0] != 0).then_some(font),
+                hcentered: b[1] != 0,
+                right: b[2] != 0,
+                color,
+            })
+        }
+        b"BUTTON" | b"HANDLERBUTTON" => {
+            let size = [r.i(), r.i()];
+            let offset = [r.i(), r.i()];
+            let scale = r.f();
+            let caption = r.bytes().unwrap_or_default();
+            let b = r.take(2).to_vec();
+            let font = r.bytes().unwrap_or_default();
+            let states = Box::new([read_state(r), read_state(r), read_state(r), read_state(r)]);
+            let n = r.u();
+            let actions = (0..n).map(|_| read_action(r)).collect();
+            Some(Spec::Button {
+                handler: &ty[..] == b"HANDLERBUTTON",
+                size,
+                offset,
+                scale,
+                caption,
+                hcentered: b[0] != 0,
+                font: (b[1] != 0).then_some(font),
+                states,
+                actions,
+            })
+        }
+        _ => None,
+    };
+    if let Some(spec) = spec {
+        assert_eq!(o.spec, spec, "{at} {:?}", String::from_utf8_lossy(&name));
+    }
+    let n = r.u() as usize;
+    assert_eq!(o.children.len(), n, "{at} {:?}: children", String::from_utf8_lossy(&name));
+    for c in &o.children {
+        same_obj(c, r, at);
+    }
+}
+
+#[test]
+fn every_dialog_design() {
+    let Some((mut o, mut files)) = setup() else { return };
+    let a = RdrArchives::front_end(&mut files);
+    let mut names = vec![];
+    for (_, z) in &a.archives {
+        if let Some(z) = z {
+            for k in &z.root.children {
+                if let Some(n) = &k.name
+                    && n.len() > 7
+                    && n[..3].eq_ignore_ascii_case(b"dlg")
+                    && n.to_ascii_lowercase().ends_with(b".rdr")
+                    && !names.contains(n)
+                {
+                    names.push(n.clone());
+                }
+            }
+        }
+    }
+    assert!(!names.is_empty());
+    let (mut n, mut refused, mut objs, mut actions) = (0, 0, 0, 0);
+    for name in &names {
+        let at = String::from_utf8_lossy(name).to_string();
+        let mine = a.read(&at).and_then(|r| ui::design::Design::load(&r));
+        let (_, mut r) = o.call(24, &s(name));
+        assert_eq!(r.i(), 1, "{at}: read");
+        let Some(d) = mine else {
+            refused += 1;
+            eprintln!("refused: {at}");
+            continue;
+        };
+        let libs: Vec<Vec<u8>> = (0..r.u()).map(|_| r.bytes().unwrap_or_default()).collect();
+        assert_eq!(libs, d.libraries, "{at}");
+        assert_eq!(
+            (r.bytes().unwrap_or_default(), r.bytes().unwrap_or_default()),
+            (d.font.clone(), d.background.clone()),
+            "{at}"
+        );
+        assert_eq!(
+            r.take(3).to_vec(),
+            vec![d.background_type, d.font_lib as u8, d.uses_memcard as u8],
+            "{at}"
+        );
+        let scripts: Vec<Vec<u8>> = (0..r.u()).map(|_| r.bytes().unwrap_or_default()).collect();
+        assert_eq!(scripts, d.scripts, "{at}");
+        let na = r.u() as usize;
+        assert_eq!(na, d.actions.len(), "{at}: actions");
+        for act in &d.actions {
+            assert_eq!(read_action(&mut r), *act, "{at}");
+        }
+        for list in [&d.controls, &d.objects] {
+            let k = r.u() as usize;
+            assert_eq!(k, list.len(), "{at}: objects");
+            for ob in list {
+                same_obj(ob, &mut r, &at);
+            }
+            objs += k;
+        }
+        let nm = r.u() as usize;
+        assert_eq!(nm, d.models.len(), "{at}: models");
+        for m in &d.models {
+            let got = (
+                r.bytes().unwrap_or_default(),
+                r.bytes().unwrap_or_default(),
+                r.f(),
+                r.f(),
+                r.f(),
+                r.f(),
+                r.take(1)[0] != 0,
+            );
+            assert_eq!(
+                got,
+                (
+                    m.name.clone(),
+                    m.model.clone(),
+                    m.azimuth,
+                    m.elev,
+                    m.distance,
+                    m.rot_x,
+                    m.use_model_uivar
+                ),
+                "{at}"
+            );
+        }
+        n += 1;
+        actions += na
+            + d.controls
+                .iter()
+                .map(|c| {
+                    if let ui::design::Spec::Button { actions, .. } = &c.spec {
+                        actions.len()
+                    } else {
+                        0
+                    }
+                })
+                .sum::<usize>();
+    }
+    eprintln!(
+        "op 24: {n} of {} designs agree ({objs} controls and objects, {actions} actions); {refused} refused",
+        names.len()
+    );
+}
