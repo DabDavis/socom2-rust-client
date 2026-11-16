@@ -359,9 +359,10 @@ impl Seal {
     /// biceps and shoulder weights, and the slots past the script's `m_nBodyObjects`: from the
     /// part's node) -- then AnimPop onto the parts. The raw (interpolating) readers: the
     /// SEAL's `m_interpolate_animations`, which CEntity's constructor sets.
-    /// With `orient`, OrientParts: every part's node placed and turned (only the moved parts'
+    /// With `root_xz`, the root's x and z zeroed as CZSealBody::Tick_0 does after a pose (op 26's
+    /// flag 4). With `orient`, OrientParts: every part's node placed and turned (only the moved parts'
     /// are known here: [`Part::known`]).
-    pub fn pose(&mut self, c: &Common, t: f32, orient: bool) -> Option<Posed> {
+    pub fn pose(&mut self, c: &Common, t: f32, orient: bool, root_xz: bool) -> Option<Posed> {
         let (frame, ffrac) = set_frac(c, t);
         let next = frame + 1;
         let keep: Vec<i32> = [&b"skel_root"[..], b"hips", b"lbicep", b"rbicep", b"lshoulder_wgt", b"rshoulder_wgt"]
@@ -390,6 +391,18 @@ impl Seal {
             p.rot = rot;
             p.known = true;
             moved.push(j as i32);
+        }
+        // CZSealBody::Tick_0 after posing: the root's travel is the movement's (its x and z
+        // zeroed), its height drawn
+        if root_xz
+            && let Some(p) = self
+                .parts
+                .iter_mut()
+                .flatten()
+                .find(|p| p.name.as_deref() == Some(b"skel_root".as_slice()))
+        {
+            p.pos[0] = 0.0;
+            p.pos[2] = 0.0;
         }
         if orient {
             for p in self.parts.iter().flatten() {

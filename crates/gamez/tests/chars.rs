@@ -290,14 +290,15 @@ fn every_character() {
             // the pose: op 26 with OrientParts and BuildMatrixPalette
             let anim = anims[(k * 37) % anims.len()];
             for t in [0.3f32, 0.8] {
-                let tp = o.pose(theirs.index, anim, t, 3).expect("op 26");
+                let flags = if t == 0.3 { 3 } else { 7 };
+                let tp = o.pose(theirs.index, anim, t, flags).expect("op 26");
                 let (a, c) = cast.motion.as_ref().unwrap().find(anim).unwrap();
                 let common = if a == 0 {
                     &cast.motion.as_ref().unwrap().common.commons[c]
                 } else {
                     &cast.motion.as_ref().unwrap().map.as_ref().unwrap().commons[c]
                 };
-                let posed = mine.pose(common, t, true).expect("posed");
+                let posed = mine.pose(common, t, true, flags & 4 != 0).expect("posed");
                 if (tp.frame, tp.ffrac, tp.frames) != (posed.frame, posed.ffrac, posed.frames as i32) {
                     out.push(format!("pose {t}: frame {} {} {} vs {posed:?}", tp.frame, tp.ffrac, tp.frames));
                 }
