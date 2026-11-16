@@ -475,7 +475,9 @@ pub mod hw {
         let mut x = f4(a);
         if shift != 0 {
             // SAFETY: SSE2
-            x = op!("mulps", x, unsafe { _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32)) });
+            x = op!("mulps", x, unsafe {
+                _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32))
+            });
         }
         // SAFETY: SSE2; 16 plain bytes either way
         unsafe {
@@ -499,7 +501,9 @@ pub mod hw {
         };
         if shift != 0 {
             // SAFETY: SSE2
-            x = op!("divps", x, unsafe { _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32)) });
+            x = op!("divps", x, unsafe {
+                _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32))
+            });
         }
         out(x)
     }

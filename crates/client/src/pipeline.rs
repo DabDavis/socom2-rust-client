@@ -187,10 +187,13 @@ pub struct FrameStats {
     pub t_gs: f64,
 }
 
+/// Work run with the GS where the frames sent so far end ([`Pipeline::after_gs`]).
+pub type GsCall = Box<dyn FnOnce(&mut Gs) + Send>;
+
 /// The GS thread's work, in order ([`Pipeline::set_threaded`]).
 enum Msg {
     Cmds(Vec<GsCmd>),
-    Call(AssertSend<Box<dyn FnOnce(&mut Gs) + Send>>),
+    Call(GsCall),
     /// A frame's last command: counted (`Worker::state`), the GS time with it.
     EndFrame,
 }
@@ -246,6 +249,9 @@ enum Sink<'a> {
     Queue(&'a mut Vec<GsCmd>),
 }
 
+/// XGKICK packets kept: each with its quadword address.
+type Kicks = Vec<(u32, Vec<[u32; 4]>)>;
+
 /// The GS moved to the GS thread and back. `Gs` is not `Send` only through its kick hook's type
 /// (a boxed `FnMut` without the bound): [`Pipeline::set_threaded`]'s contract is that what the
 /// hook captures may be used from that thread.
@@ -257,7 +263,7 @@ unsafe impl<T> Send for AssertSend<T> {}
 /// happen; optionally the packets kept too.
 struct ToGs<'a> {
     gs: Sink<'a>,
-    keep: Option<&'a mut Vec<(u32, Vec<[u32; 4]>)>>,
+    keep: Option<&'a mut Kicks>,
     st: &'a mut FrameStats,
     t_gs: f64,
 }
@@ -620,7 +626,7 @@ impl Pipeline {
                             }
                             t_gs += t.elapsed().as_secs_f64();
                         }
-                        Msg::Call(f) => (f.0)(&mut gs.0),
+                        Msg::Call(f) => f(&mut gs.0),
                         Msg::EndFrame => {
                             if dbg {
                                 eprintln!(
@@ -668,10 +674,10 @@ impl Pipeline {
     /// `f` run with the GS where the frames sent so far end: on the GS thread after them in a
     /// threaded pipeline (a presenter shows the frame there while this thread builds the next),
     /// at once otherwise.
-    pub fn after_gs(&mut self, f: Box<dyn FnOnce(&mut Gs) + Send>) {
+    pub fn after_gs(&mut self, f: GsCall) {
         match &self.worker {
             Some(w) => {
-                let _ = w.tx.send(Msg::Call(AssertSend(f)));
+                let _ = w.tx.send(Msg::Call(f));
             }
             None => f(&mut self.gs),
         }

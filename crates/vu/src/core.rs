@@ -2110,7 +2110,7 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
                 kind,
                 a: o.ufs,
                 b: o.uop,
-                c: o.uparam as u8,
+                c: o.uparam,
                 e: o.ud,
                 f: o.uwhere,
                 g: o.ureg,

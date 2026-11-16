@@ -48,7 +48,9 @@ fn threaded_and_skipping_frames_leave_the_gs_as_one_thread_does() {
             })
             .collect();
         let k = pts.len().max(1) as f32;
-        let c = pts.iter().fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
+        let c = pts
+            .iter()
+            .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
         let mut cam = Fly::looking([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c);
         let mk = || {
             let mut p = Pipeline::new(&ovl).unwrap();
@@ -65,8 +67,8 @@ fn threaded_and_skipping_frames_leave_the_gs_as_one_thread_does() {
         for fr in 0..frames {
             // in towards the centre, turning
             let fw = cam.forward();
-            for j in 0..3 {
-                cam.eye[j] += fw[j] * 10.0;
+            for (e, f) in cam.eye.iter_mut().zip(fw) {
+                *e += f * 10.0;
             }
             cam.yaw += 15.0;
             let m = cam.matrix();
@@ -119,5 +121,8 @@ fn threaded_and_skipping_frames_leave_the_gs_as_one_thread_does() {
     }
     assert!(fails.is_empty(), "the threaded, skipping frame differs");
     assert!(maps.is_empty() || skipped > 0, "no transfer was skipped: the check checks nothing");
-    assert!(maps.is_empty() || control_caught * 2 >= maps.len(), "the negative control was not caught");
+    assert!(
+        maps.is_empty() || control_caught * 2 >= maps.len(),
+        "the negative control was not caught"
+    );
 }

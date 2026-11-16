@@ -354,8 +354,14 @@ fn main() {
         // the last frame is synced and read out (the window's path: the GPU keeps the frames).
         let seq: Option<u32> = pos("--seq").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
         if let Some(n) = seq {
-            let spin: f32 = pos("--spin").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(3.0);
-            let step: f32 = pos("--step").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+            let spin: f32 = pos("--spin")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3.0);
+            let step: f32 = pos("--step")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2.0);
             let nosync = args.iter().any(|a| a == "--nosync");
             let stem = out.trim_end_matches(".png");
             let mut log = String::new();
@@ -363,8 +369,8 @@ fn main() {
                 if k > 0 {
                     cam.yaw += spin;
                     let f = cam.forward();
-                    for j in 0..3 {
-                        cam.eye[j] += f[j] * step;
+                    for (e, d) in cam.eye.iter_mut().zip(f) {
+                        *e += d * step;
                     }
                 }
                 if nosync && k + 1 < n {
@@ -372,9 +378,13 @@ fn main() {
                     continue;
                 }
                 let (_, w, h, rgba) = s.frame(&cam, &mut t);
-                let hash = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-                    (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
-                });
+                let hash = s
+                    .pipe
+                    .gs
+                    .mem
+                    .bytes
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
                 let p = format!("{stem}_{k}.png");
                 save_png(std::path::Path::new(&p), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
                 log += &format!("{k} {hash:016x}\n");
@@ -453,7 +463,10 @@ fn main() {
         s.pipe.settle();
         print_times(&t, w0.elapsed().as_secs_f64());
         let g = &s.pipe.gs;
-        eprintln!("GS: transfers skipped (memory already as they leave it) {} ({} bytes)", g.xfers_skipped, g.xfers_skipped_bytes);
+        eprintln!(
+            "GS: transfers skipped (memory already as they leave it) {} ({} bytes)",
+            g.xfers_skipped, g.xfers_skipped_bytes
+        );
         return;
     }
     window::run(iso_path, map, grey, texmgr);
