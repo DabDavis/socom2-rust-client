@@ -10,6 +10,7 @@ publish.workspace = true
 gamez.workspace = true
 iso.workspace = true
 overlay.workspace = true
+pkt.workspace = true
 vu.workspace = true
 
 [dev-dependencies]

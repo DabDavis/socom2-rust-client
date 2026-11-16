@@ -1,0 +1,79 @@
+//! The mission's materials (int_material.cpp's `CMaterialExArray`, lane S3): what the SEAL's step
+//! reads of a hit polygon's material -- VOLUMETRIC and LIQUID (`PassThrough`, the camera's flag),
+//! FOOT_STEP_OFFSET (the slide's and the altitude's ground raise). `ReadMaterials` over
+//! materials.rdr's SOILS after `CreateDefaultMaterials`' two (UNKNOWN, PARTICLE_SYSTEM), each listed
+//! under its name; `SetDefaultMaterial` (CMission::Open: the world's `DefaultMaterial`, its index by
+//! name, 0 for none) copies the default over entry 0.
+//!
+//! The archive: `zrdr_read` -> `CRdrArchive::FindRdr`, the archives in the order they were added --
+//! the run's readerc first, the map's readerm (UpdateMissionArchive) after.
+
+use gamez::files::Files;
+use gamez::rdr::{self, Value};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Material {
+    pub name: Vec<u8>,
+    pub volumetric: bool,
+    pub liquid: bool,
+    /// `m_foot_step_offset` (0x38).
+    pub foot_step_offset: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Materials {
+    pub list: Vec<Material>,
+    /// `m_defaultMaterial`.
+    pub default: usize,
+}
+
+impl Materials {
+    /// `ReadMaterials` then `SetDefaultMaterial(ResolveMaterialIndex(default_name))`.
+    pub fn read(rdr: &Value, default_name: Option<&[u8]>) -> Option<Materials> {
+        let soils = rdr::findtag(rdr, b"SOILS")?.value()?;
+        let mut list = vec![
+            Material { name: b"UNKNOWN".to_vec(), ..Default::default() },
+            Material { name: b"PARTICLE_SYSTEM".to_vec(), volumetric: true, ..Default::default() },
+        ];
+        for item in soils.items() {
+            let Some(Some(name)) = rdr::find_string(item, b"NAME") else { continue };
+            let mut m = Material { name: name.to_vec(), ..Default::default() };
+            let mut v = [0f32];
+            if rdr::find_real(item, b"FOOT_STEP_OFFSET", &mut v) {
+                m.foot_step_offset = v[0];
+            }
+            m.volumetric = rdr::findtag(item, b"VOLUMETRIC").is_some();
+            m.liquid = rdr::findtag(item, b"LIQUID").is_some();
+            list.push(m);
+        }
+        // the map keeps the LAST index a name was listed under (Add's map[name] = size)
+        let index = |n: &[u8]| list.iter().rposition(|m| m.name == n).unwrap_or(0);
+        let default = default_name.map_or(0, index);
+        if default != 0 {
+            list[0] = list[default].clone();
+        }
+        Some(Materials { list, default })
+    }
+
+    /// materials.rdr from the reader archives (the run's, then the map's).
+    pub fn load(files: &mut Files, db: &str, default_name: Option<&[u8]>) -> Option<Materials> {
+        let rdr = gamez::chars::read_rdr(files, b"materials.rdr").or_else(|| {
+            let db = db.to_ascii_lowercase();
+            let dir = if db.starts_with("mp") { "mp/" } else if db.starts_with('m') { "sp/" } else { "" };
+            let z = gamez::zar::Zar::open(&files.open(&format!("run/{dir}{db}/readerm.zar"))?, 0, 1)?;
+            let k = z.root.find(b"materials.rdr")?;
+            rdr::create(z.fetch(k)?)
+        })?;
+        Materials::read(&rdr, default_name)
+    }
+
+    /// `IntersectStruct::GetMaterial` for a polygon's material byte: 0 is the default's index.
+    pub fn of_poly(&self, material: u32) -> usize {
+        if material == 0 { self.default } else { material as usize }
+    }
+
+    /// `MaterialEx(i)`: the entry, the first for an index past the list.
+    pub fn ex(&self, i: usize) -> &Material {
+        self.list.get(i).unwrap_or(&self.list[0])
+    }
+}
