@@ -9,6 +9,7 @@
 //! | [`pipeline`] | (op 15's walk, the DMAC, VIF1, VU1, the GIF) | a world's frame: pkt, the VIF1 stream, VU1's XGKICKs, `gs::Gs` |
 
 pub mod camera;
+pub mod front;
 pub mod pipeline;
 pub mod seals;
 pub mod textures;

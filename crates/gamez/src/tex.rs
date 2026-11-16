@@ -57,6 +57,11 @@ pub struct Texture {
     pub mip1: Option<u64>,
     pub mip2: Option<u64>,
     pub pixels: Vec<u8>,
+    /// The 16 bytes after the pixels in the archive's buffer as the loader leaves it (the second
+    /// gap's, or the select's head: zero but `m_ver2`): what a load of 512 KB or more sends last
+    /// (MakeChain's second piece starts 0x80000 into the pixels, 16 bytes past the first's end).
+    /// `None` past the archive's data.
+    pub past: Option<[u8; 16]>,
     /// `select_qwc` quadwords; the tag's last word (the game's `this`) 0.
     pub select: Vec<u8>,
 }
@@ -144,14 +149,18 @@ pub fn read_texture(zar: &Zar, key: &Key) -> Option<Texture> {
     // (the head's flag bit is not modelled: a read that lands on it is refused below)
     let mut end = [0u8; 16];
     end[3] = 0x15;
+    // the head: zeroed, then TEXSELECT_HEAD's m_ver2 (bit 1 of word 3) set
+    let mut hq = [0u8; 16];
+    hq[12] = 2;
     let v = View {
         data,
-        patches: [(head, [0; 16]), (gs + 16 * n, end)],
+        patches: [(head, hq), (gs + 16 * n, end)],
     };
     if v.overlaps(pix, size as usize) || v.overlaps(gs, 16 * n) {
         return None;
     }
     let pixels = v.bytes(pix, size as usize)?;
+    let past = v.bytes(pix + size as usize, 16).and_then(|b| b.try_into().ok());
     let mut select = v.bytes(gs, 16 * n)?;
     if n > 0 {
         select[12..16].fill(0); // m_gifSelect->u32[3] = this
@@ -203,6 +212,7 @@ pub fn read_texture(zar: &Zar, key: &Key) -> Option<Texture> {
         mip1,
         mip2,
         pixels,
+        past,
         select,
     })
 }

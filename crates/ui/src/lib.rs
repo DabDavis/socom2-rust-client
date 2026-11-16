@@ -13,6 +13,7 @@
 pub mod assets;
 pub mod bitmap;
 pub mod design;
+pub mod draw;
 pub mod equip;
 pub mod exec;
 pub mod fe;
@@ -22,4 +23,5 @@ pub mod menu;
 pub mod replay;
 pub mod string;
 pub mod tty;
+pub mod uivar;
 pub mod zanim;

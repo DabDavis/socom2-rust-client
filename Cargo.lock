@@ -265,6 +265,7 @@ dependencies = [
  "png",
  "render",
  "texmgr",
+ "ui",
  "vu",
 ]
 
@@ -2036,6 +2037,7 @@ dependencies = [
  "png",
  "pollster",
  "render",
+ "ui",
  "wgpu",
  "winit",
 ]

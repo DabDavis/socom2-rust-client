@@ -15,6 +15,7 @@ vu = { path = "../vu" }
 gs.workspace = true
 render = { path = "../render" }
 texmgr.workspace = true
+ui = { path = "../ui" }
 
 [dev-dependencies]
 oracle.workspace = true

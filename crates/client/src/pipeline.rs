@@ -409,6 +409,11 @@ pub struct Pipeline {
     reads: pkt::vif::Reads,
     /// The SEALs' state across frames.
     pub chars: CharState,
+    /// `CPipe::m_doUI`: the front end's (translucent visuals drawn at once; [`pkt::frame::Frame::do_ui`]).
+    pub do_ui: bool,
+    /// `CCamera::m_landmark_far_plane` as `GetLandmarkFarPlane` left it (`None`: the constructor's
+    /// 300, which RenderWorld's frames otherwise keep).
+    pub landmark_far: Option<f32>,
     /// The frame's palette matrices for the VIF walk.
     palettes: pkt::vif::Palettes,
 }
@@ -444,6 +449,8 @@ impl Pipeline {
             worker: None,
             reads: Default::default(),
             chars: CharState::default(),
+            do_ui: false,
+            landmark_far: None,
             palettes: Default::default(),
         };
         let w = p.zvid.swap(false, true);
@@ -711,6 +718,62 @@ impl Pipeline {
     }
 
     fn world_frame_on(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
+        let mut st = self.render_world_on(world, assets, matrix, hfov, regions);
+        let t = std::time::Instant::now();
+        let mut t_gs = 0.0;
+        if let Some(b) = self.textures.phase_buf(0, 0) {
+            t_gs += self.fifo(TexCmd::Load(b), assets, &mut st, true);
+        }
+        let w = self.zvid.swap(true, true);
+        t_gs += self.feed(&w, &mut st);
+        st.t_vu += t.elapsed().as_secs_f64() - t_gs;
+        st.t_gs += t_gs;
+        st
+    }
+
+    /// `CPipe::RenderWorld` alone (no tick's load after it, no swap), on this thread: the frame's
+    /// kicks with their FIFO texture commands at their markers. The front end's frame
+    /// (`CMenuState::Tick`) puts its own around it: [`Pipeline::fifo_load_phase0`] before, the
+    /// 2D walks ([`Pipeline::feed_vif`], [`Pipeline::feed_path3`]) and [`Pipeline::swap`].
+    pub fn render_world(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
+        self.settle();
+        self.render_world_on(world, assets, matrix, hfov, regions)
+    }
+
+    /// `thePipe.FIFO_Load(TexPhase[0] buffer)`: its packet through VIF1, the chain on PATH3.
+    pub fn fifo_load_phase0(&mut self, assets: &Assets) -> FrameStats {
+        self.settle();
+        let mut st = FrameStats::default();
+        if let Some(b) = self.textures.phase_buf(0, 0) {
+            self.fifo(TexCmd::Load(b), assets, &mut st, true);
+        }
+        st
+    }
+
+    /// Words into VIF1 (a 2D kick's DMA tags' upper halves and their quadwords), on this thread.
+    pub fn feed_vif(&mut self, words: &[u32]) -> FrameStats {
+        self.settle();
+        let mut st = FrameStats::default();
+        st.vif_words = words.len() as u64;
+        self.feed(words, &mut st);
+        st
+    }
+
+    /// A load's GIF quadwords on PATH3 (`sceDmaSend` on the GIF channel), on this thread.
+    pub fn feed_path3(&mut self, q: Vec<[u32; 4]>) {
+        self.settle();
+        self.path3(q);
+    }
+
+    /// `zVid_Swap(flip, restore)`: the privileged registers and the restore's packets.
+    pub fn swap(&mut self, flip: bool, restore: bool) {
+        self.settle();
+        let w = self.zvid.swap(flip, restore);
+        let mut st = FrameStats::default();
+        self.feed(&w, &mut st);
+    }
+
+    fn render_world_on(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
         let mut st = FrameStats::default();
         self.kicks.clear();
         self.group_marks.clear();
@@ -730,6 +793,13 @@ impl Pipeline {
             }
         };
         fr.selects = sel.as_deref();
+        fr.do_ui = self.do_ui;
+        if let Some(f) = self.landmark_far {
+            // the camera's GetLandmarkFarPlane (the menu's start-up): Update again with it
+            fr.cam.landmark_far = f;
+            fr.cam.update();
+            fr.cam.set_camera_regions(regions);
+        }
         fr.in_view = std::mem::take(&mut self.chars.in_view);
         fr.palettes = std::mem::take(&mut self.chars.palettes);
         fr.lods = std::mem::take(&mut self.chars.lods);
@@ -802,11 +872,6 @@ impl Pipeline {
                 t_gs += t.elapsed().as_secs_f64();
             }
         }
-        if let Some(b) = p0 {
-            t_gs += self.fifo(TexCmd::Load(b), assets, &mut st, true);
-        }
-        let w = self.zvid.swap(true, true);
-        t_gs += self.feed(&w, &mut st);
         st.t_vu = t2.elapsed().as_secs_f64() - t_gs;
         st.t_gs += t_gs;
         st
