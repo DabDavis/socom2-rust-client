@@ -24,6 +24,7 @@ pub mod blend;
 pub mod body;
 pub mod collide;
 pub mod ctrl;
+pub mod kit;
 pub mod machine;
 pub mod material;
 pub mod mreplay;

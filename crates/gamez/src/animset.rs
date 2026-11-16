@@ -38,6 +38,8 @@ struct Rec {
     base: i32,
     groups: Option<Vec<Group>>,
     state: u32,
+    /// `m_bit1` (DefineFPAnims' SetTypeBit1: the types a pistol plays its own variant of).
+    bit1: bool,
 }
 
 impl Rec {
@@ -73,6 +75,11 @@ struct Set {
     /// Indices into [`AnimSets::recs`] (shared between sets as Inherit shares the pointers).
     types: Vec<Option<usize>>,
     ready: bool,
+    /// The set's own records before the includes (DefineFPAnims runs on them, ahead of Inherit).
+    own: Vec<Option<usize>>,
+    /// `CAnimsByFP`'s groups by rifle type: the pistol, first-person rifle and first-person pistol
+    /// types (-1 none).
+    fp: HashMap<i32, [i32; 3]>,
 }
 
 /// Every set animset.rdr holds, as `AnimSet::Load(false)` leaves them (`list`'s order).
@@ -84,6 +91,8 @@ pub struct AnimSets {
     anims: HashMap<Vec<u8>, i32>,
     /// Every type's name to its number (the engine's then the sets' new ones).
     type_names: HashMap<Vec<u8>, i32>,
+    /// DefineFPAnims run ([`AnimSets::define_fp_anims`]): the pistol's and first-person variants known.
+    fp_defined: bool,
 }
 
 fn s(v: Option<&Value>) -> Option<&[u8]> {
@@ -144,6 +153,7 @@ impl AnimSets {
                             base: ty as i32,
                             groups: None,
                             state: 0,
+                            bit1: false,
                         });
                         set.types[ty] = Some(a.recs.len() - 1);
                     };
@@ -227,7 +237,11 @@ impl AnimSets {
                 }
             }
         }
-        // the includes resolved, in list order
+        // the includes resolved, in list order (each set's own records kept for DefineFPAnims, which
+        // the game runs between Register and the includes: `define_fp_anims` resolves again)
+        for set in a.sets.iter_mut() {
+            set.own = set.types.clone();
+        }
         for k in 0..a.sets.len() {
             a.resolve(k, 0);
         }
@@ -265,6 +279,16 @@ impl AnimSets {
                     self.sets[k].types.push(None);
                 }
                 self.sets[k].types[i] = Some(r);
+            }
+        }
+        // the other's anims by the item in hand copied over where set (each of the three)
+        let groups: Vec<(i32, [i32; 3])> = self.sets[b].fp.iter().map(|(k, v)| (*k, *v)).collect();
+        for (rifle, g) in groups {
+            let e = self.sets[k].fp.entry(rifle).or_insert([-1; 3]);
+            for j in 0..3 {
+                if g[j] > -1 {
+                    e[j] = g[j];
+                }
             }
         }
         self.sets[k].ready = true;
@@ -499,6 +523,188 @@ pub fn builtin_names(at: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Option<Vec<V
             Some(b[..b.iter().position(|&c| c == 0)?].to_vec())
         })
         .collect()
+}
+
+/// `InitializeAnimNames` (r0001 OVL2 0x5E1DF0): the `AnimTypes` statics set by name, each a
+/// `LookupAnimType(name)` stored to an OVL1 short.
+pub const INIT_ANIM_NAMES: u32 = 0x005E_1DF0;
+
+/// The statics `InitializeAnimNames` sets, (OVL1 address, name), read off its code: each
+/// `lui a0,hi; jal LookupAnimType; addiu a0,a0,lo` then `lui at,hi; sh v0,lo(at)` -- the strings
+/// read through `at`. `None` if the code is not of that shape (a decoder that cannot fail lies).
+pub fn anim_type_vars(at: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Option<Vec<(u32, Vec<u8>)>> {
+    let mut out = vec![];
+    let mut hi = [0u32; 32];
+    let mut name: Option<u32> = None;
+    let mut pc = INIT_ANIM_NAMES;
+    for _ in 0..4096 {
+        let w = u32::from_le_bytes(at(pc, 4)?.try_into().ok()?);
+        pc += 4;
+        let op = w >> 26;
+        let rs = ((w >> 21) & 31) as usize;
+        let rt = ((w >> 16) & 31) as usize;
+        let imm = (w & 0xFFFF) as i16 as i32;
+        match op {
+            0x0F => hi[rt] = (w & 0xFFFF) << 16,
+            0x09 if rt == 4 && rs == 4 => name = Some(hi[4].wrapping_add(imm as u32)),
+            0x29 if rt == 2 => {
+                let var = hi[rs].wrapping_add(imm as u32);
+                let p = name.take()?;
+                let b = at(p, 64)?;
+                out.push((var, b[..b.iter().position(|&c| c == 0)?].to_vec()));
+            }
+            0x03 | 0x2B => {}
+            0x23 | 0x37 | 0x3F if rs == 29 => {}
+            0x09 if rs == 29 => {}
+            0 if w == 0x03E0_0008 => return (!out.is_empty()).then_some(out),
+            0 if w & 0x3F == 0x25 || w == 0 => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+impl AnimSets {
+    /// `AnimSet::DefineFPAnims` over every set (the game's order: after Register, before the
+    /// includes -- so the includes are resolved again here, now carrying the variants), with the
+    /// `AnimTypes` statics by OVL1 address (`vars`, [`anim_type_vars`], each looked up by name).
+    /// Err when a static the definitions name is not among `vars`.
+    pub fn define_fp_anims(&mut self, vars: &[(u32, Vec<u8>)]) -> Result<(), &'static str> {
+        let v = |a: u32| -> Result<i32, &'static str> {
+            let (_, n) = vars.iter().find(|x| x.0 == a).ok_or("an AnimTypes static InitializeAnimNames does not set")?;
+            Ok(self.type_names.get(n).copied().unwrap_or(-1))
+        };
+        // (DefineFPAnims' three lists; an address is an AnimTypes static, else the type itself)
+        enum T {
+            N(i32),
+            V(u32),
+        }
+        use T::*;
+        let pistol: &[(T, T)] = &[
+            (N(1), N(83)), (N(18), N(84)), (N(26), N(85)), (N(34), N(86)), (N(45), N(87)), (N(39), N(115)),
+            (N(2), N(88)), (N(3), N(89)), (N(4), N(90)), (N(5), N(91)), (N(6), N(92)), (N(7), N(93)),
+            (N(12), N(94)), (N(13), N(95)), (N(14), N(94)), (N(15), N(95)), (N(16), N(98)), (N(17), N(99)),
+            (N(19), N(100)), (N(20), N(101)), (N(21), N(102)), (N(22), N(103)), (N(23), N(103)),
+            (V(0x3DECB0), V(0x3DECB8)), (N(24), N(104)), (N(27), N(105)), (N(29), N(106)), (N(30), N(107)),
+            (N(31), N(108)), (N(32), N(109)), (V(0x3DEB00), V(0x3DEB10)), (V(0x3DEB08), V(0x3DEB18)),
+            (V(0x3DEB20), V(0x3DEB28)), (V(0x3DEB30), V(0x3DEB38)), (N(33), N(110)), (N(35), N(111)),
+            (N(36), N(112)), (N(37), N(113)), (N(38), N(114)), (N(40), N(116)), (N(41), N(117)),
+            (N(42), N(118)), (N(43), N(119)), (N(44), N(120)), (N(46), N(121)), (N(47), N(122)),
+            (N(48), N(123)), (N(49), N(124)), (N(56), N(126)), (N(57), N(127)), (N(58), N(128)),
+            (N(59), N(129)), (N(61), N(130)), (N(62), N(131)), (N(63), N(132)), (N(64), N(133)),
+            (N(65), N(134)), (N(66), N(135)), (N(67), N(136)), (V(0x3DEBC8), V(0x3DEBD0)),
+            (V(0x3DEBB8), V(0x3DEBC0)), (V(0x3DEBA8), V(0x3DEBB0)), (V(0x3DEBE8), V(0x3DEBF0)),
+            (V(0x3DEBB8), V(0x3DEBC0)), (V(0x3DEBD8), V(0x3DEBE0)), (V(0x3DEC18), V(0x3DEC20)),
+            (V(0x3DEC28), V(0x3DEC30)), (V(0x3DEC38), V(0x3DEC40)), (V(0x3DEC48), V(0x3DEC50)),
+            (V(0x3DEC58), V(0x3DEC60)), (V(0x3DECF0), V(0x3DECF8)), (V(0x3DED00), V(0x3DED08)),
+            (V(0x3DED10), V(0x3DED18)), (V(0x3DED20), V(0x3DED28)), (V(0x3DED30), V(0x3DED38)),
+            (V(0x3DED40), V(0x3DED48)), (V(0x3DED50), V(0x3DED58)), (V(0x3DED60), V(0x3DED68)),
+            (V(0x3DED70), V(0x3DED78)), (V(0x3DED80), V(0x3DED88)), (V(0x3DED90), V(0x3DED98)),
+            (V(0x3DEDA0), V(0x3DEDA8)), (V(0x3DEE08), V(0x3DEE10)), (V(0x3DEE20), V(0x3DEE28)),
+            (V(0x3DEB48), V(0x3DEB50)), (V(0x3DEB60), V(0x3DEB58)), (V(0x3DEB80), V(0x3DEB78)),
+            (V(0x3DEB90), V(0x3DEB88)), (V(0x3DEBA0), V(0x3DEB98)), (V(0x3DECC0), V(0x3DECC8)),
+            (V(0x3DECD0), V(0x3DECD8)), (V(0x3DECE0), V(0x3DECE8)), (V(0x3DEC80), V(0x3DEC88)),
+            (V(0x3DEC90), V(0x3DEC98)), (V(0x3DECA0), V(0x3DECA8)), (V(0x3DEE68), V(0x3DEE70)),
+            (V(0x3DEE88), V(0x3DEE90)), (V(0x3DEEA0), V(0x3DEEA8)), (V(0x3DEEB8), V(0x3DEEC0)),
+            (V(0x3DEF10), V(0x3DEF18)), (V(0x3DEF20), V(0x3DEF28)), (V(0x3DEF30), V(0x3DEF38)),
+        ];
+        let rifle_fp: &[(T, T)] = &[
+            (N(1), V(0x3DEA10)), (N(18), V(0x3DEA18)), (N(26), V(0x3DEA20)), (N(2), V(0x3DEA30)),
+            (N(3), V(0x3DEA38)), (N(4), V(0x3DEA40)), (N(5), V(0x3DEA48)), (N(6), V(0x3DEA50)),
+            (N(16), V(0x3DEA60)), (N(20), V(0x3DEA28)), (N(24), V(0x3DEA58)), (N(21), V(0x3DEAC8)),
+        ];
+        let pistol_fp: &[(T, T)] = &[
+            (N(1), V(0x3DEA68)), (N(18), V(0x3DEA70)), (N(26), V(0x3DEA78)), (N(2), V(0x3DEA88)),
+            (N(3), V(0x3DEA90)), (N(4), V(0x3DEA98)), (N(5), V(0x3DEAA0)), (N(6), V(0x3DEAA8)),
+            (N(16), V(0x3DEAB8)), (N(20), V(0x3DEA80)), (N(24), V(0x3DEAB0)), (N(21), V(0x3DEAD0)),
+            (N(12), N(94)), (N(13), N(95)), (N(14), N(94)), (N(15), N(95)), (N(66), N(135)), (N(67), N(136)),
+        ];
+        let bit1: &[T] = &[
+            N(1), N(18), N(26), N(34), N(16), N(45), N(39), N(33), N(35), V(0x3DEB60), V(0x3DEB80),
+            V(0x3DEB90), V(0x3DEBA0), V(0x3DEE08), V(0x3DEE20), V(0x3DEE48), V(0x3DEE68), V(0x3DEE88),
+            V(0x3DEEA0), V(0x3DEEB8), V(0x3DEB20), V(0x3DEB30), V(0x3DEF40), V(0x3DEF50), V(0x3DEF60),
+            V(0x3DEF10), V(0x3DEF20), V(0x3DEF30),
+        ];
+        let ty = |t: &T| -> Result<i32, &'static str> {
+            match *t {
+                N(n) => Ok(n),
+                V(a) => v(a),
+            }
+        };
+        let lists: Vec<Vec<(i32, i32)>> = [pistol, rifle_fp, pistol_fp]
+            .iter()
+            .map(|l| l.iter().map(|(a, b)| Ok((ty(a)?, ty(b)?))).collect::<Result<Vec<_>, _>>())
+            .collect::<Result<_, _>>()?;
+        let bits: Vec<i32> = bit1.iter().map(ty).collect::<Result<_, _>>()?;
+        // (CAnimsByFP holds MAX_TYPES groups: a type out of range is ignored by its accessors)
+        for k in 0..self.sets.len() {
+            let own = self.sets[k].own.clone();
+            let id = |t: i32| -> i32 {
+                usize::try_from(t).ok().and_then(|t| *own.get(t)?).map_or(-1, |r| self.recs[r].id)
+            };
+            let mut fp: HashMap<i32, [i32; 3]> = HashMap::new();
+            let mut bases = vec![];
+            for (j, l) in lists.iter().enumerate() {
+                for &(rifle, var) in l {
+                    if id(rifle) > -1 && id(var) > -1 {
+                        fp.entry(rifle).or_insert([-1; 3])[j] = var;
+                        bases.push((var, rifle));
+                    }
+                }
+            }
+            for (var, rifle) in bases {
+                if let Some(r) = own[var as usize] {
+                    self.recs[r].base = rifle;
+                }
+            }
+            for &t in &bits {
+                if let Some(r) = usize::try_from(t).ok().and_then(|t| *own.get(t)?) {
+                    self.recs[r].bit1 = true;
+                }
+            }
+            self.sets[k].fp = fp;
+        }
+        for set in self.sets.iter_mut() {
+            set.types = set.own.clone();
+            set.ready = false;
+        }
+        for k in 0..self.sets.len() {
+            self.resolve(k, 0);
+        }
+        self.fp_defined = true;
+        Ok(())
+    }
+
+    fn fp(&self, set: usize, ty: i32, j: usize) -> Result<i32, &'static str> {
+        if !self.fp_defined {
+            return Err("the anim sets' item variants (DefineFPAnims: AnimSets::define_fp_anims) not defined");
+        }
+        // (CAnimsByFP::MAX_TYPES bounds the groups: a group never set reads -1)
+        Ok(self.sets.get(set).and_then(|s| s.fp.get(&ty)).map_or(-1, |g| g[j]))
+    }
+
+    /// `CAnimsByFP::PistolAnim(type)`.
+    pub fn pistol_anim(&self, set: usize, ty: i32) -> Result<i32, &'static str> {
+        self.fp(set, ty, 0)
+    }
+
+    /// `CAnimsByFP::RifleFPAnim(type)`.
+    pub fn rifle_fp_anim(&self, set: usize, ty: i32) -> Result<i32, &'static str> {
+        self.fp(set, ty, 1)
+    }
+
+    /// `CAnimsByFP::PistolFPAnim(type)`.
+    pub fn pistol_fp_anim(&self, set: usize, ty: i32) -> Result<i32, &'static str> {
+        self.fp(set, ty, 2)
+    }
+
+    /// `AnimSet::TypeBit1(type)`.
+    pub fn type_bit1(&self, set: usize, ty: i32) -> Result<bool, &'static str> {
+        if !self.fp_defined {
+            return Err("the anim sets' item variants (DefineFPAnims: AnimSets::define_fp_anims) not defined");
+        }
+        Ok(self.rec(set, ty).is_some_and(|r| r.bit1))
+    }
 }
 
 impl AnimSets {
