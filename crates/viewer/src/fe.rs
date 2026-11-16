@@ -30,7 +30,7 @@ pub struct FrontEnd {
 }
 
 impl FrontEnd {
-    /// The front end over the disc at `iso`, the first screen loaded and drawn once.
+    /// The front end over the disc at `iso`, the first screen loaded (CMenuState::Init's frame).
     pub fn new(iso: &std::path::Path) -> Result<FrontEnd, String> {
         let open = || iso::Iso::open(iso).ok().map(gamez::files::Files::new);
         let mut disc = iso::Iso::open(iso).map_err(|e| format!("the disc at {}: {e}", iso.display()))?;
@@ -49,9 +49,12 @@ impl FrontEnd {
             t: 0.0,
         };
         let start = std::env::var("FE_START").unwrap_or_else(|_| "dlgIntroScreen.rdr".into());
+        // CMenuState::Init's frame: the screen loaded and its scripts ticked in the same frame,
+        // nothing drawn and no swap (CGame::Tick runs the queued switch's Init, not the state's
+        // Tick) -- the double buffer's parity then follows the port's from boot
         s.fe.load(start.as_bytes());
         s.fe.render();
-        s.draw();
+        s.outcome = s.fe.tick(1.0 / 60.0, &[0; 16]);
         Ok(s)
     }
 
@@ -87,7 +90,7 @@ impl FrontEnd {
         }
         let menu = self.fe.drawn_menu(&self.front.tables);
         self.front.sync_models(&menu, &self.fe.model_nodes);
-        self.front.frame(&menu, &self.fe.s.design, true, &mut self.pipe);
+        self.front.frame(&menu, &self.fe.s.design, &client::front::Live::of(&self.fe), true, &mut self.pipe);
     }
 
     /// The displayed picture: the buffer this frame drew (the next swap shows it), as RGB.
@@ -107,7 +110,8 @@ impl FrontEnd {
 /// A scripted run, headless: `wait SECONDS`, `tap BUTTON` (cross circle triangle square up down
 /// left right start), `shot` (a PNG of the frame now); frames of 1/60 s, a tap held 12 frames (as
 /// the port's fe.pad). Every PNG goes to `out` (`fe_NNNNN_<screen>.png`); one more at the end.
-pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<(), String> {
+/// The outcome the run ended in (DEPLOY: the caller hands off to the map).
+pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<Outcome, String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut s = FrontEnd::new(iso)?;
     // the frames between shots go unrasterised (each frame clears and draws its buffer whole, and
@@ -118,6 +122,10 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
     let mut frame = 0u32;
     let save = |s: &mut FrontEnd, frame: u32| -> Result<(), String> {
         s.pipe.gs.rasterize = true;
+        // the frame drawn again into the same buffer: the redraw's swap undone first, so a shot
+        // leaves the double buffer's parity as the run had it
+        let z = &mut s.pipe.zvid;
+        std::mem::swap(&mut z.render_buf, &mut z.display_buf);
         s.draw();
         s.pipe.gs.rasterize = false;
         let (r, rgb) = s.picture().ok_or("no display")?;
@@ -168,7 +176,8 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
             }
         }
     }
-    save(&mut s, frame)
+    save(&mut s, frame)?;
+    Ok(s.outcome.clone())
 }
 
 /// A script's button name.

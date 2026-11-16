@@ -156,6 +156,8 @@ pub struct Popup {
     pub yes_width: i32,
     pub no_width: i32,
     pub text: Caption,
+    /// What its Draw reads (`ui::popup`: the command's looks, the buttons' states).
+    pub look: crate::popup::Look,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,7 +275,14 @@ impl Host for Scene {
                 None
             };
             let cap = h(0x12);
+            let mut look = std::mem::take(&mut self.popup.look);
+            {
+                let nm = |i: u8| z.name(a, i as usize).map(<[u8]>::to_vec);
+                let tables = &self.tables;
+                look.command(rec, &nm, &|id| tables.string(id as i32).to_vec(), &self.design.font);
+            }
             self.popup = Popup {
+                look,
                 valve,
                 choice: 1,
                 cancellable: rec.get(0x50).copied().unwrap_or(0) != 0,
@@ -363,6 +372,14 @@ impl Host for Scene {
                     let mut n = 0;
                     t.finish(f, &mut || n += 1);
                     self.tty_events += n;
+                }
+                None
+            }
+            // the scrolls (CTeleType's cases 2 and 3, not taken): a line on while the typed-out
+            // text outgrows the window, a line back while any is scrolled past
+            (Kind::Other("TELETYPE"), 5 | 6) => {
+                if let Some(Some((t, _))) = self.ttys.get_mut(o) {
+                    t.scroll_cmd(rel == 5);
                 }
                 None
             }
@@ -683,6 +700,7 @@ impl Frontend {
                     yes_width: 0,
                     no_width: 0,
                     text: Caption::Text(vec![]),
+                    look: Default::default(),
                 },
             },
             zar,
@@ -707,6 +725,9 @@ impl Frontend {
     /// `LoadFromDesign`: the nodes, the models, the scripts started, ONSTART run, the focus).
     pub fn load(&mut self, name: &[u8]) {
         self.clear();
+        // CGameMenu::Clear's CleanPopup: the dialog deleted, GetPopUp makes a fresh one (its
+        // text white, its buttons unshown)
+        self.s.popup.look = Default::default();
         self.s.fader_trans = 128.0;
         let Some(d) = (self.designs)(name, &self.s.uivars) else {
             self.z.refused.get_or_insert(format!("the design {:?}", String::from_utf8_lossy(name)));
@@ -1004,6 +1025,9 @@ impl Frontend {
         for o in self.s.menu.buttons.clone() {
             self.s.menu.tick_button(o, dt);
         }
+        // GetMenuStack()->GetPopUp()->Tick(dT): its buttons (ticked first in the game; nothing
+        // the objects' ticks read)
+        self.s.popup.look.tick(dt);
     }
 
     /// `HandlePad`.
@@ -1016,6 +1040,7 @@ impl Frontend {
                 if pad[pad::CROSS] == 1 {
                     if let Some(v) = pu.valve {
                         self.z.set_valve(v, pu.choice as i32);
+                        pu.look.buttons[if pu.choice == 1 { 0 } else { 1 }].press();
                     }
                     kill = !pu.keep;
                 }
@@ -1029,9 +1054,13 @@ impl Frontend {
                     if pu.choice == 1 {
                         if pu.no_width > 0 {
                             pu.choice = 2;
+                            pu.look.buttons[0].set_normal();
+                            pu.look.buttons[1].set_active();
                         }
                     } else if pu.yes_width > 0 {
                         pu.choice = 1;
+                        pu.look.buttons[0].set_active();
+                        pu.look.buttons[1].set_normal();
                     }
                 }
                 if kill {
@@ -1166,7 +1195,10 @@ impl Frontend {
         // CZNetwork's constructor's 1, written by nothing the run reaches before the menu
         let i = fe.z.valve_create(b"NETCNF_REQUIRED", 2);
         fe.z.set_valve(i, 1);
-        // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
+        // CMission::Init's HudC table (start-up's, never unloaded: the equipment screen's character
+        // names, _60884_WARDOG_MSG ...), CMenuState::Init's UIMn; the faces out of fonts.rdr over
+        // the font library
+        fe.s.tables.load(&mut files3, "HudC", 0);
         fe.s.tables.load(&mut files3, "UIMn", 0);
         let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
         let libs = crate::assets::TexLibs::font_library(&mut files3);

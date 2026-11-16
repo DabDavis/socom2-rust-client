@@ -20,6 +20,7 @@ pub mod fe;
 pub mod font;
 pub mod loc;
 pub mod menu;
+pub mod popup;
 pub mod replay;
 pub mod string;
 pub mod tty;

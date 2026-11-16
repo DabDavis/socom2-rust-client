@@ -154,6 +154,35 @@ fn pre_get(reloc: &mut Reloc, tm: &mut TexManager, assets: &Assets, t: Option<Te
                         }
                         Self::kicks(&mut self.spr, tm, assets, Some(&font), out, &mut self.faults);
                     }
+                    Packet::Tty { mut s, font, cursor } => {
+                        let (reloc, faults) = (&mut self.reloc, &mut self.faults);
+                        let mut pre = |spr: &mut Spr, i: usize| {
+                            Self::kicks(spr, tm, assets, Some(&font), out, faults);
+                            let t = font.texture(i as i32).and_then(|f| tm.handle(&f.name));
+                            Self::pre_get(reloc, tm, assets, t, out, faults);
+                        };
+                        let r = string::make_packet_reloc(&mut s, &font, &paint.scr, &mut self.st, &mut self.spr, 0, &mut pre);
+                        if let Err(e) = r {
+                            self.faults.refused.push(format!("a string: {e:?}"));
+                        }
+                        Self::kicks(&mut self.spr, tm, assets, Some(&font), out, &mut self.faults);
+                        if let Some(c) = cursor {
+                            // m_cursor (CPlainBmp, LoadSpec's SetHasTexture(false)) loaded from
+                            // the pen's last place and drawn with no matrix
+                            let x = s.short_length.unwrap_or(0);
+                            let mut b = crate::bitmap::Bitmap::default();
+                            b.prim &= !0x10;
+                            b.load((x + 2) as f32, c.y1, c.width + (x + 2) as f32, c.y2, None);
+                            b.set_trans(c.trans);
+                            Self::pre_get(&mut self.reloc, tm, assets, None, out, &mut self.faults);
+                            b.make_packet_m(&mut self.spr, &paint.scr, crate::menu::MAX_Z, Some(&pkt::vu0::IDENTITY), None);
+                            Self::kicks(&mut self.spr, tm, assets, None, out, &mut self.faults);
+                        }
+                    }
+                    Packet::Scissor([x0, y0, x1, y1]) => {
+                        scissor(&mut self.spr, x0, y0, x1, y1);
+                        Self::kicks(&mut self.spr, tm, assets, None, out, &mut self.faults);
+                    }
                     Packet::Bitmap { b, m, texture } => {
                         let t = texture.as_deref().and_then(|n| tm.handle(n));
                         let mut b = b;
@@ -167,4 +196,15 @@ fn pre_get(reloc: &mut Reloc, tm: &mut TexManager, assets: &Assets, t: Option<Te
             }
         }
     }
+}
+
+/// `zVid_Scissor(x0, y0, x1, y1)` (zvid_init.cpp; NTSC's aspect 1): a cnt of two (FLUSH, DIRECT
+/// 2), an A+D GIF tag, SCISSOR_1 = x0, x1 - 1, y0, y1 - 1 -- kicked.
+pub fn scissor(spr: &mut Spr, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let p = spr.get_packet(false);
+    spr.set(p, pkt::spr::q([0x1000_0002, 0, 0x1100_0000, 0x5000_0002]));
+    spr.set(p + 1, pkt::spr::q([0x0000_8001, 0x1000_0000, 0xE, 0]));
+    let v = (x0 as u32 as u64 & 0x7FF) | ((x1 - 1) as u32 as u64 & 0x7FF) << 16 | (y0 as u32 as u64 & 0x7FF) << 32 | ((y1 - 1) as u32 as u64 & 0x7FF) << 48;
+    spr.set(p + 2, pkt::spr::q([v as u32, (v >> 32) as u32, 0x40, 0]));
+    spr.fifo_kick(p, 3);
 }

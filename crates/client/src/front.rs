@@ -43,6 +43,25 @@ pub const SCREEN: Screen = Screen {
     yoffset: [0.0; 2],
 };
 
+/// What the front end's run holds that the draws read besides the menu: the UI variables, the
+/// teletypes' typing, the pop-up's looks (`ui::fe`'s; [`Live::of`]).
+#[derive(Clone, Copy, Default)]
+pub struct Live<'a> {
+    pub vars: Option<&'a ui::equip::UiVars>,
+    pub ttys: &'a [Option<(ui::tty::Tty, std::rc::Rc<Font>)>],
+    pub popup: Option<&'a ui::popup::Look>,
+}
+
+impl<'a> Live<'a> {
+    pub fn of(fe: &'a ui::fe::Frontend) -> Live<'a> {
+        Live {
+            vars: Some(&fe.s.uivars),
+            ttys: &fe.s.ttys,
+            popup: Some(&fe.s.popup.look),
+        }
+    }
+}
+
 /// The front end's drawing state.
 pub struct Front {
     pub eng: Engine,
@@ -56,10 +75,10 @@ pub struct Front {
     pub camera: [f32; 16],
     /// `theUIVarManager`.
     pub vars: std::cell::RefCell<UiVars>,
-    /// Draw the TEXTs that show a UI variable. Off by default: main.cpp sets VERSION_STRING
-    /// before the first menu and dlgMenu's VERSION text watches it, yet the port's recorded main
-    /// menu draws no such string (fields 960-1162) -- which side differs is not settled (an oracle
-    /// op reading the TEXT's string would), so the text is refused, as the walk's other unknowns.
+    /// Draw dlgMenu's VERSION text (on; off it is refused). It shows
+    /// VERSION_STRING (main.cpp): the port drew none until its zui_2d.cpp CUIVariable view was
+    /// fixed (decomp 0dd7c36b; its oracle op 31 reads the TEXT's string at the main menu) -- a
+    /// recording made before that fix (rec3) differs there; off reproduces it.
     pub draw_uivars: bool,
     /// The world's children PrepModels added for the screen (`m_modelNodes`), by index.
     pub models: Vec<usize>,
@@ -104,6 +123,8 @@ impl Front {
         let arch = RdrArchives::front_end(&mut files);
         let fonts = arch.read("fonts.rdr").ok_or("fonts.rdr")?;
         let mut tables = Tables::default();
+        // CMission::Init's HudC (at start-up, for good), then CMenuState::Init's UIMn
+        tables.load(&mut files, "HudC", 0);
         tables.load(&mut files, "UIMn", 0);
         let mut camera = pkt::vu0::IDENTITY;
         camera[12] = 320.0;
@@ -118,7 +139,7 @@ impl Front {
             screens: vec![],
             camera,
             vars: std::cell::RefCell::new(vars),
-            draw_uivars: false,
+            draw_uivars: true,
             models: vec![],
             font_cache: Default::default(),
         })
@@ -212,7 +233,7 @@ impl Front {
 
     /// One root's walk (`RenderUiNode`) then `m_buffer[0]->Load(true)` and `ClearSaved`: what
     /// reaches the GS, in order.
-    pub fn walk(&mut self, menu: &Menu, root: usize, d: &Design, ticked: bool, pipe: &mut Pipeline) -> Vec<Out> {
+    pub fn walk(&mut self, menu: &Menu, root: usize, d: &Design, live: &Live, ticked: bool, pipe: &mut Pipeline) -> Vec<Out> {
         let mut out = vec![];
         let assets = &self.eng.assets;
         let tmr: &mut texmgr::TexManager = pipe.textures.texmgr().expect("texmgr");
@@ -222,8 +243,27 @@ impl Front {
         let vars = &self.vars;
         let draw_uivars = self.draw_uivars;
         let uivar = |v: &ui::design::UiVarSpec| {
-            if !draw_uivars {
+            if !draw_uivars && v.name.eq_ignore_ascii_case(b"VERSION_STRING") {
                 return None;
+            }
+            // theUIVarManager: the front end's variables (ui::fe's: mission.rdr's UiVars, the
+            // equipment's, DBNAME ...) first, then the engine's (VERSION_STRING). The spec's
+            // `Add(name, value, UIVL_TEMPORARY)`: a value replaces a temporary variable's
+            if let Some(fv) = live.vars
+                && let Some((_, val, lg)) = fv.vars.iter().find(|x| x.0.eq_ignore_ascii_case(&v.name))
+            {
+                if let Some(sv) = &v.value
+                    && *lg == ui::equip::UIVL_TEMPORARY
+                {
+                    return ui::uivar::format(Some(sv));
+                }
+                return match val {
+                    ui::equip::UiValue::None => Some(vec![]),
+                    ui::equip::UiValue::Int(i) => Some(i.to_string().into_bytes()),
+                    // %f: the host's printf
+                    ui::equip::UiValue::Real(_) => None,
+                    ui::equip::UiValue::Str(s) => Some(s.clone()),
+                };
             }
             let mut m = vars.borrow_mut();
             let i = m.add(&v.name, v.value.as_ref(), Longevity::Temporary);
@@ -236,6 +276,8 @@ impl Front {
             menu_font: d.font.clone(),
             has_texture: &has,
             uivar: &uivar,
+            ttys: live.ttys,
+            popup: live.popup,
             ticked,
         };
         self.draw.render_ui_node(menu, root, &paint, tmr, assets, &mut out);
@@ -259,14 +301,14 @@ impl Front {
     /// registers and the restore: this frame's buffer set up and cleared), then `CMenuState::Tick`'s
     /// drawing after the menu's tick -- the backplane, the ui world, the foreplane. `ticked`: the
     /// menu's looks are the executor's.
-    pub fn frame(&mut self, menu: &Menu, d: &Design, ticked: bool, pipe: &mut Pipeline) -> FrameStats {
+    pub fn frame(&mut self, menu: &Menu, d: &Design, live: &Live, ticked: bool, pipe: &mut Pipeline) -> FrameStats {
         pipe.swap(true, true);
         self.draw.faults = Default::default();
-        let back = self.walk(menu, menu.back, d, ticked, pipe);
+        let back = self.walk(menu, menu.back, d, live, ticked, pipe);
         feed(pipe, back);
         pipe.fifo_load_phase0(&self.eng.assets);
         let st = pipe.render_world(&self.world, &self.eng.assets, &self.camera, 0.0, 0);
-        let fore = self.walk(menu, menu.fore, d, ticked, pipe);
+        let fore = self.walk(menu, menu.fore, d, live, ticked, pipe);
         feed(pipe, fore);
         st
     }

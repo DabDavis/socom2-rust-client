@@ -587,6 +587,22 @@ pub enum Packet {
     /// `C2DBitmap::Draw(m, mgr)`: the bitmap through the matrix; its texture by name (`None`:
     /// untextured, the fader).
     Bitmap { b: Bitmap, m: M44, texture: Option<Vec<u8>> },
+    /// `CTeleType::Draw`: its string at depth 0, then its cursor (when shown and the text does not
+    /// start with a space) -- an untextured bitmap from the pen's last place (`m_shortLength`,
+    /// which the string's MakePacket leaves) -- with no matrix.
+    Tty { s: Str, font: Font, cursor: Option<TtyCursor> },
+    /// `zVid_Scissor(x0, y0, x1, y1)` (NTSC: the aspect 1): a SCISSOR_1 packet of its own.
+    Scissor([i32; 4]),
+}
+
+/// A teletype's cursor as its Draw loads it (`m_cursor.Load(x + 2, y1, width + (x + 2), y2, 0)`,
+/// x the pen's last place), its alpha the Tick's.
+#[derive(Clone, Copy, Debug)]
+pub struct TtyCursor {
+    pub y1: f32,
+    pub y2: f32,
+    pub width: f32,
+    pub trans: f32,
 }
 
 /// What the packets read besides the menu: the screen, the string tables, the faces (fonts.rdr
@@ -601,6 +617,10 @@ pub struct Paint<'a> {
     /// A UI variable's text as the string watching it gets it (`Add` then `Format`); `None`: not
     /// known.
     pub uivar: &'a dyn Fn(&crate::design::UiVarSpec) -> Option<Vec<u8>>,
+    /// The teletypes' typing by object (`ui::fe`'s `ttys`) and the pop-up's looks: what their
+    /// Draws read (`None` / empty: not known, refused).
+    pub ttys: &'a [Option<(crate::tty::Tty, std::rc::Rc<Font>)>],
+    pub popup: Option<&'a crate::popup::Look>,
     /// The objects' looks were ticked ([`crate::fe`] ran the frames): a glowing caption and a
     /// pulsing background draw at [`Obj2d::looks`]' alphas (refused otherwise).
     pub ticked: bool,
@@ -621,6 +641,16 @@ impl Menu {
     /// text offset, `(int)` each, at its depth); any other object's one [`Menu::packet`].
     pub fn packets(&self, d: &Draw, p: &Paint) -> Result<Vec<Packet>, String> {
         let o = &self.objs[d.obj];
+        if o.kind == Kind::Popup {
+            return self.popup_packets(d, p);
+        }
+        if o.kind == Kind::Other("TELETYPE") {
+            let mut out: Vec<Packet> = self.packet(d, p)?.into_iter().collect();
+            if !out.is_empty() {
+                out.push(Packet::Scissor([0, 0, 640, 448]));
+            }
+            return Ok(out);
+        }
         let Kind::Button = o.kind else {
             return self.packet(d, p).map(|x| x.into_iter().collect());
         };
@@ -739,10 +769,14 @@ impl Menu {
                 }))
             }
             (Kind::Image, Some(Spec::Image { filename, size, pulse })) => {
-                if obj.unwrap().uivar {
-                    return Err("an IMAGE naming its texture through a UI variable".into());
-                }
-                let name = filename.clone().unwrap_or_default();
+                // CImageSpec::CreateDisplayObj: the texture its UI variable names (String() of
+                // Add(name, value)), else FILENAME; CPlainBmp::Draw loads the variable's again only
+                // when it names another (it does not change here)
+                let name = match (obj.unwrap().uivar, &obj.unwrap().var) {
+                    (false, _) => filename.clone().unwrap_or_default(),
+                    (true, Some(v)) => (p.uivar)(v).ok_or("an IMAGE naming its texture through a UI variable this side does not know")?,
+                    (true, None) => return Err("a UIVAR without a NAME".into()),
+                };
                 if !(p.has_texture)(&name) {
                     return Ok(None);
                 }
@@ -762,6 +796,11 @@ impl Menu {
                 }))
             }
             (Kind::Background { texture }, _) => {
+                // LoadFromDesign adds the node only when PrepTexture finds the texture (a menu
+                // built without the test holds it anyway: dlgIntroScreen's " ")
+                if !(p.has_texture)(texture) {
+                    return Ok(None);
+                }
                 let mut b = Bitmap::default();
                 b.load(0.0, 0.0, 640.0, 448.0, None);
                 if let Some(t) = d.trans {
@@ -785,7 +824,168 @@ impl Menu {
                 }
                 Ok(Some(Packet::Bitmap { b, m: d.m, texture: None }))
             }
+            (Kind::Other("TELETYPE"), _) => self.tty_packet(d, p),
             (k, _) => Err(format!("{k:?}'s Draw")),
         }
+    }
+
+    /// `CTeleType::Draw`: the string at the matrix's point (`SetPos` of the ints, UpdatePos), its
+    /// first lines skipped (`m_firstCharPos`) until the rest fit a window shorter than the text,
+    /// at depth 0; the cursor after it (`TtyCursor`); `zVid_Scissor(0, 0, 640, 448)`. A window
+    /// scrolled (`m_1a8`) scissors the string first: refused.
+    fn tty_packet(&self, d: &Draw, p: &Paint) -> Result<Option<Packet>, String> {
+        let Some(Some((t, font))) = p.ttys.get(d.obj) else {
+            return Err("a TELETYPE whose typing this side does not hold".into());
+        };
+        if t.scroll != 0 {
+            return Err("a scrolled TELETYPE (its window scissored)".into());
+        }
+        let font: &Font = font;
+        let at = transform(&d.m, [0.0; 3]);
+        let mut s = t.shown.clone();
+        // the alpha: SetFont(the menu's font) at its making (128 times its opacity), the spec's
+        // own font through LoadSpec's SetFont only while that left 128
+        let menu = (p.font)(&p.menu_font).ok_or("the menu's font")?;
+        let mut a = 128.0f32;
+        if a == 128.0 {
+            a = 128.0 * menu.opacity;
+        }
+        if t.own_font && a == 128.0 {
+            a = 128.0 * font.opacity;
+        }
+        s.color[3] = a;
+        if let Some(tr) = d.trans {
+            s.color[3] = tr;
+        }
+        let scale = s.scale * font.scale_factor;
+        let height = (font.display_bottom - font.display_top) as f32 * scale;
+        let width = 8.0 * scale;
+        s.posx = at[0] as i32 as f32;
+        s.posy = at[1] as i32 as f32;
+        s.update_pos(font);
+        let nl = s.num_lines.unwrap_or(0);
+        let total = (nl as f32 * s.spacing) as i32;
+        let mut lines = nl - t.scroll;
+        if t.window > 0 && t.window < total {
+            let mut skip = 0usize;
+            let mut i = 0usize;
+            while lines as f32 * s.spacing > t.window as f32 {
+                loop {
+                    skip += 1;
+                    let c = s.text.get(i).copied().unwrap_or(b'\n');
+                    i += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+                lines -= 1;
+            }
+            s.first_char = skip;
+        } else {
+            s.first_char = 0;
+        }
+        if s.text.is_empty() {
+            return Ok(None);
+        }
+        let cursor = (t.show_cursor && s.text[0] != b' ').then(|| {
+            let base = at[1] + (lines + t.scroll) as f32 * s.spacing;
+            TtyCursor {
+                y1: -5.0 + (1.0 + base),
+                y2: -5.0 + (base - height),
+                width,
+                trans: t.cursor_trans,
+            }
+        });
+        Ok(Some(Packet::Tty { s, font: font.clone(), cursor }))
+    }
+
+    /// `CPopUpDialog::Draw`: the bitmap (its background at its size, through the matrix), with a
+    /// valve the YES and NO buttons at their offsets from the matrix's point (C3StateButton::Draw:
+    /// the background, the caption at its offset), the text's lines at its offset
+    /// (`CWrappedText::Draw`: no window, each line at `y + lines * 20 - 3`, drawn while on the
+    /// screen), `zVid_Scissor(0, 0, 640, 448)`.
+    pub fn popup_packets(&self, d: &Draw, p: &Paint) -> Result<Vec<Packet>, String> {
+        let l = p.popup.ok_or("the pop-up's looks are not known")?;
+        if let Some(r) = &l.refused {
+            return Err(r.clone());
+        }
+        if !l.set {
+            return Err("a pop-up no command set up".into());
+        }
+        let mut out = vec![];
+        let at = transform(&d.m, [0.0; 3]);
+        if !(p.has_texture)(&l.background) {
+            return Err("a pop-up without its background's texture".into());
+        }
+        let mut b = Bitmap::default();
+        b.load(0.0, 0.0, l.size[0] as f32, l.size[1] as f32, None);
+        if let Some(t) = d.trans {
+            b.set_trans(t);
+        }
+        out.push(Packet::Bitmap {
+            b,
+            m: d.m,
+            texture: Some(l.background.clone()),
+        });
+        let face = (p.font)(&p.menu_font).ok_or("the menu's font")?;
+        let place = |x: f32, y: f32| {
+            let mut m = vu0::IDENTITY;
+            m[12] = x;
+            m[13] = y;
+            m[14] = at[2];
+            m
+        };
+        if l.yesno {
+            for bt in &l.buttons {
+                let look = bt.shown.ok_or("a pop-up button no look was shown in")?;
+                let m = place(at[0] + bt.pos[0] as f32, at[1] + bt.pos[1] as f32);
+                let tex = &bt.tex[look];
+                if !tex.is_empty() && (p.has_texture)(tex) {
+                    let mut b = Bitmap::default();
+                    b.load(0.0, 0.0, bt.size[0], bt.size[1], None);
+                    if bt.centered {
+                        let w = b.w;
+                        b.x = -(w / 2);
+                        b.y = 0;
+                        b.w = (bt.size[0] / 2.0) as i32 - b.x;
+                        b.h = bt.size[1] as i32;
+                    }
+                    out.push(Packet::Bitmap { b, m, texture: Some(tex.clone()) });
+                }
+                if let Some(c) = &bt.caption {
+                    let q = transform(&m, [0.0; 3]);
+                    let mut s = Str::load(
+                        bt.scale,
+                        &translate(p.tables, c),
+                        &face,
+                        (q[0] + bt.text[0] as f32) as i32 as f32,
+                        (q[1] + bt.text[1] as f32) as i32 as f32,
+                    );
+                    s.centered = bt.centered;
+                    s.color = [bt.color[look][0], bt.color[look][1], bt.color[look][2], bt.cap_trans];
+                    s.update_pos(&face);
+                    if !s.text.is_empty() {
+                        out.push(Packet::Text { s, font: face.clone(), depth: q[2] as i32 });
+                    }
+                }
+            }
+        }
+        // the text (CWrappedText: its spacing CRenderableString's height, 20 from Load)
+        let lf = (p.font)(&l.face).ok_or("the pop-up text's font")?;
+        let spacing = 20.0f32;
+        let (x, y) = (at[0] + l.text_off[0] as f32, at[1] + l.text_off[1] as f32);
+        let mut lines = 0;
+        for mut s in crate::popup::wrap(&l.text, &lf, l.scale, l.width, spacing, l.line_color) {
+            s.posx = x as i32 as f32;
+            s.posy = (y + lines as f32 * spacing - 3.0) as i32 as f32;
+            let yy = (s.posy + s.off[1]) as i32;
+            let n = s.num_lines.unwrap_or(0);
+            if yy > 0 && (yy as u32) < 448 {
+                out.push(Packet::Text { s, font: lf.clone(), depth: at[2] as i32 });
+            }
+            lines += if n > 0 { n } else { 1 };
+        }
+        out.push(Packet::Scissor([0, 0, 640, 448]));
+        Ok(out)
     }
 }

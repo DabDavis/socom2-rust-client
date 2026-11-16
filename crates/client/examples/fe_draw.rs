@@ -6,7 +6,9 @@
 //! (the buffer the field drew, shown at F + 1) within 8 levels; port | rust | diff x4 PNGs.
 //!   cargo run --release -p client --example fe_draw -- REC_DIR OUT_DIR
 //! From the run's first screen (FE_FROM=dlgMenu.rdr: from that screen's load).
-//! Env: FE_SHIFT (field = the record frame's + shift; default 0), FE_VERBOSE (the refusals and
+//! Env: FE_SHIFT (field = the record frame's + shift; default 0), FE_PARITY=record (the double
+//! buffer's parity from the field, not modelled), FE_UIVARS=0 (dlgMenu's VERSION refused: a record
+//! made before decomp 0dd7c36b), FE_VERBOSE (the refusals and
 //! the streams' differences), FE_ONLY=F (that field alone), FE_DUMP=DIR (each path's lines).
 //! Game-derived output: keep OUT_DIR outside every repository (~/.cache/socom-fe/rust).
 use client::front::Front;
@@ -29,11 +31,15 @@ fn main() {
     let ovl = overlay::overlays(&mut disc).expect("the overlays");
     let mut pipe = Pipeline::new(&ovl).unwrap();
     let mut front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl).expect("the front end's state");
+    // FE_UIVARS=0: no UI variable shown (a record made before the port's CUIVariable fix)
+    front.draw_uivars = std::env::var("FE_UIVARS").map_or(true, |v| v != "0");
     let mut fe = ui::fe::Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end");
     let mut seen = 0;
     let mut totals = (0usize, 0usize, 0usize);
     let start = std::env::var("FE_FROM").ok();
+    let mut n = 0usize;
     from_record(&mut fe, &frames, start.as_deref(), |fe, f| {
+        n += 1;
         while seen < fe.screens.len() {
             let name = fe.screens[seen].1.clone();
             if let Err(e) = front.screen(&name, &fe.s.design, &mut pipe) {
@@ -43,13 +49,18 @@ fn main() {
         }
         let menu = fe.drawn_menu(&front.tables);
         front.sync_models(&menu, &fe.model_nodes);
+        // from boot, the run's first frame is CMenuState::Init's (CGame::Tick runs the queued
+        // switch's Init, not the state's Tick): its scripts tick, nothing is drawn, no swap
+        if n == 1 && start.is_none() {
+            return fe.z.refused.is_none();
+        }
         let at = (f.field as i64 + shift) as u32;
         let screen = String::from_utf8_lossy(fe.screens.last().map_or(&b"?"[..], |s| &s.1)).trim_end_matches(".rdr").to_string();
         if !fields.contains(&at) || only.is_some_and(|o| o != at) {
             // the whole frame (the relocator's, the scratchpad's, zVid's and VU1's state carried),
             // the GS not rasterising
             pipe.gs.rasterize = false;
-            front.frame(&menu, &fe.s.design, true, &mut pipe);
+            front.frame(&menu, &fe.s.design, &client::front::Live::of(fe), true, &mut pipe);
             return fe.z.refused.is_none();
         }
         draw_field(&rec, at, &mut pipe, &mut front, &menu, fe, &screen, &out, verbose, &mut totals)
@@ -104,16 +115,22 @@ fn draw_field(
     port.feed_log = Some(vec![]);
     pipe.gs.feed_log = Some(vec![]);
     replay(&mut port, &field, &mut pr);
-    // the double buffer's parity as the port's run left it: from boot the intro's films and state
-    // pops swap in ways this side does not model (CMPEG's display, m_skip_swap), so the buffer the
-    // field's restore names (FRAME_1's FBP in its first PATH2 packet) is taken from the record
+    // the double buffer's parity: modelled from boot (CMenuState::Init's frame draws and swaps
+    // nothing; every menu frame flips; the films write DISPFB themselves, not zVid's buffers;
+    // OnPop's m_skip_swap is not reached by the records). The field's restore (FRAME_1's FBP in
+    // its first PATH2 packet) is checked against it; FE_PARITY=record takes it from there instead
+    // (a run started at FE_FROM, mid-way)
+    let from_record = std::env::var("FE_PARITY").is_ok_and(|v| v == "record");
     if let Some(fbp) = restore_fbp(&field) {
         if pipe.zvid.display_buf != fbp {
-            std::mem::swap(&mut pipe.zvid.render_buf, &mut pipe.zvid.display_buf);
+            println!("field {at}: parity: this side displays {} before the swap, the port {fbp}", pipe.zvid.display_buf);
+            if from_record {
+                std::mem::swap(&mut pipe.zvid.render_buf, &mut pipe.zvid.display_buf);
+            }
         }
     }
     // this side's: the last frame's swap, then the frame
-    let ws = front.frame(menu, &fe.s.design, true, pipe);
+    let ws = front.frame(menu, &fe.s.design, &client::front::Live::of(fe), true, pipe);
     pipe.settle();
     if verbose {
         stream_diff(port.feed_log.take().unwrap(), pipe.gs.feed_log.take().unwrap());

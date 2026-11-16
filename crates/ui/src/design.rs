@@ -665,6 +665,10 @@ pub struct TtySpec {
     pub max_length: f32,
     pub no_cursor: bool,
     pub fade_cursor: bool,
+    /// CTextSpec's (the base): HCENTERED / RIGHT_JUSTIFIED, COLOR.
+    pub hcentered: bool,
+    pub right: bool,
+    pub color: [f32; 3],
 }
 
 /// The TELETYPEs of a list (`CONTROLS` or `OBJECTS`): each item's SPEC read as `CTtySpec(rdr)`.
@@ -677,6 +681,7 @@ fn tty_specs(rdr: &Value, tag: &[u8], out: &mut Vec<(Vec<u8>, TtySpec)>) {
         let Some(sp) = rdr::findtag(item, b"SPEC").and_then(|f| f.value()) else { continue };
         let mut h = [-1i32];
         rdr::find_int(sp, b"MAXHEIGHT", &mut h);
+        let Spec::Text { hcentered, right, color, .. } = text_spec(sp) else { unreachable!() };
         out.push((
             set_name(findstring(item, b"NAME")),
             TtySpec {
@@ -690,6 +695,9 @@ fn tty_specs(rdr: &Value, tag: &[u8], out: &mut Vec<(Vec<u8>, TtySpec)>) {
                 max_length: find_real(sp, b"MAXLENGTH", 0.0),
                 no_cursor: has(sp, b"NOCURSOR"),
                 fade_cursor: has(sp, b"FADECURSOR"),
+                hcentered,
+                right,
+                color,
             },
         ));
     }

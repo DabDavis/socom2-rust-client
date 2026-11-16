@@ -98,6 +98,8 @@ fn probe_menu(menu: &Menu, paint: &Paint, path2: &[u32], verbose: bool) -> [usiz
                             })
                             .collect::<Vec<_>>()
                     }
+                    // (ui::draw's: the teletype and the scissor need the drawing's state)
+                    Packet::Tty { .. } | Packet::Scissor(_) => continue,
                 });
             }
             let mut ordered = true;
@@ -280,6 +282,8 @@ fn main() {
                 menu_font: d.font.clone(),
                 has_texture: &has,
                 uivar: &|_| None,
+                ttys: &[],
+                popup: None,
                 ticked: exec_menus.contains_key(&f),
             };
             let verbose = !shown.contains(screen);

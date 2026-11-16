@@ -348,9 +348,28 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
-        if let Err(e) = fe::script(&iso_path, script, &out) {
+        let outcome = fe::script(&iso_path, script, &out).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
+        });
+        // DEPLOY: the hand-off to the mission's map (LoadState's world, as the window does), its
+        // first frames drawn from the map's default camera -- the mission's own opening camera
+        // (its insertion cutscene) is not modelled. Two frames, as `--shot`: the first on the
+        // start-up's black clear, the second on the fog colour's
+        if let ui::fe::Outcome::Deploy { mission, loadout } = outcome {
+            let map = mission.map(|m| String::from_utf8_lossy(&m).to_ascii_uppercase()).unwrap_or_else(|| "MP1".into());
+            eprintln!("[fe] DEPLOY {map}: {} loadouts; loading the map", loadout.len());
+            let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
+            let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+            let cam = s.load(&map).unwrap_or_else(|e| panic!("{map}: {e}"));
+            let mut t = Times::default();
+            for k in 0..2 {
+                let (st, w, h, rgba) = s.frame(&cam, &mut t);
+                let p = out.join(format!("mission_{map}_{k}.png"));
+                save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
+                eprintln!("[fe] {map} frame {k}: {} visuals, {} XGKICKs, refused {:?} -> {}", st.visuals, st.xgkicks, st.refused, p.display());
+            }
+            eprintln!("[fe] camera {}", cam_json(&cam, s.regions));
         }
         return;
     }

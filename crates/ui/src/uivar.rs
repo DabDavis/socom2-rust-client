@@ -8,13 +8,13 @@
 
 use gamez::rdr::{self, Value};
 
-/// `UIVAR_LONGEVITY`: dormant (a free slot) 0, temporary, persistent, permanent.
+/// `UIVAR_LONGEVITY` (zui.h): dormant (a free slot) 0, temporary 1, permanent 2, persistent 3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Longevity {
     Dormant = 0,
     Temporary = 1,
-    Persistent = 2,
-    Permanent = 3,
+    Permanent = 2,
+    Persistent = 3,
 }
 
 /// A `CUIVariable`: the name, the value (`None`: made with none), the longevity.
