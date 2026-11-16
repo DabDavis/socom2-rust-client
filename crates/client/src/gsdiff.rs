@@ -160,3 +160,33 @@ pub fn compare(port: &gs::Gs, mine: &gs::Gs, zvid: &crate::zvid::ZVid) -> (usize
     }
     (diff, close as f64 / (w * h).max(1) as f64, (img, (w * 3) as u32, h as u32))
 }
+
+/// Where two paths' line lists first part: the first line that differs, and the first that
+/// differs once the texture-address registers are set aside (TEX0_1/2, MIPTBP1/2, TEX2_1/2,
+/// BITBLTBUF: where the texture manager put a texture, not what is drawn with it). Per path 1-3:
+/// (port lines, this side's, first difference, first difference past the addresses), each with
+/// the two lines there.
+pub fn divergence(port: &[(u8, Vec<u32>)], mine: &[(u8, Vec<u32>)]) -> Vec<String> {
+    const ADDR: [&str; 7] = ["  AD 06", "  AD 07", "  AD 34", "  AD 35", "  AD 16", "  AD 17", "  AD 50"];
+    let first = |a: &[String], b: &[String]| (0..a.len().max(b.len())).find(|&k| a.get(k) != b.get(k));
+    let mut out = vec![];
+    for p in 1..4u8 {
+        let a: Vec<u32> = port.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
+        let b: Vec<u32> = mine.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
+        let (la, lb) = (gif_lines(&a), gif_lines(&b));
+        let keep = |l: &Vec<String>| l.iter().filter(|x| !ADDR.iter().any(|r| x.starts_with(r))).cloned().collect::<Vec<_>>();
+        let (na, nb) = (keep(&la), keep(&lb));
+        let show = |a: &[String], b: &[String], k: Option<usize>| match k {
+            None => "none".to_string(),
+            Some(k) => format!("{k} ({:?} | {:?})", a.get(k).map_or("-", |s| s.trim()), b.get(k).map_or("-", |s| s.trim())),
+        };
+        out.push(format!(
+            "P{p}: port {} lines, rust {}; first difference {}; past the texture addresses {}",
+            la.len(),
+            lb.len(),
+            show(&la, &lb, first(&la, &lb)),
+            show(&na, &nb, first(&na, &nb))
+        ));
+    }
+    out
+}

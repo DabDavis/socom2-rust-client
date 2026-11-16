@@ -378,6 +378,12 @@ impl Scene {
             }
             if k > 0 {
                 self.mission_pose(f);
+                // a frame number the record skips: a frame that swapped without RenderWorld
+                // (zVid.frameNumber counts zVid_Swap's flips: CCoreState::Init's own frame)
+                for _ in rec[k - 1].frame_number + 1..f.frame_number {
+                    self.pipe.gs.rasterize = false;
+                    self.pipe.swap(true, true);
+                }
             }
             let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
@@ -417,8 +423,12 @@ impl Scene {
             }
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.pipe.settle();
+            let (pl, ml) = (port.feed_log.take().unwrap(), self.pipe.gs.feed_log.take().unwrap());
+            for l in client::gsdiff::divergence(&pl, &ml) {
+                println!("    {l}");
+            }
             if verbose {
-                client::gsdiff::stream_diff(port.feed_log.take().unwrap(), self.pipe.gs.feed_log.take().unwrap());
+                client::gsdiff::stream_diff(pl, ml);
             }
             self.pipe.gs.feed_log = None;
             let (diff, close, (img, w, h)) = client::gsdiff::compare(&port, &self.pipe.gs, &self.pipe.zvid);
