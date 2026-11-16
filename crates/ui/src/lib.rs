@@ -16,3 +16,4 @@ pub mod font;
 pub mod loc;
 pub mod menu;
 pub mod string;
+pub mod zanim;
