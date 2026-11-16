@@ -19,7 +19,12 @@ fn ai_brain_drive() {
         println!("SKIP: no disc");
         return;
     };
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let rate = sim::body::turn_max_rate(&mut files).expect("dynamics.rdr");
@@ -29,7 +34,12 @@ fn ai_brain_drive() {
     let brain = ai::Brain {
         maps: &maps,
         ladder_anims: ai::Brain::ladder_anims(&ovl.ftscore).expect("the climb's anims"),
-        repel: std::env::var("AI_REPEL").map_or(true, |v| v != "0").then(|| ai::Brain::repel(&ovl.zsealetc).expect("the repel")),
+        repel: std::env::var("AI_REPEL")
+            .map_or(true, |v| v != "0")
+            .then(|| ai::Brain::repel(&ovl.zsealetc).expect("the repel")),
+        meet: std::env::var("AI_COLLIDE")
+            .map_or(true, |v| v != "0")
+            .then(|| sim::players::meet_consts(&ovl.zsealetc).expect("0x64FCC0").0),
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -46,16 +56,48 @@ fn ai_brain_drive() {
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
-                "{dir} seal {id}: frames {} thr {} quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} teleport {}/{} | first thr {:?} pos {:?} leg {:?}",
-                d.frames, d.thr_same, d.quat_same, d.pos_same, d.goals_ours, old.goals_ours, d.goals_record, d.pft,
-                d.pft_legs_same, d.pft_legs_same + d.pft_legs_differ, d.pft_stops, d.pft_refused, d.repelled, d.quat_set_ours, d.quat_set, d.thr_first_diff, d.pos_first_diff, d.pft_leg_first_diff
+                "{dir} seal {id}: frames {} thr {} quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} teleport {}/{} | collide {}/{} (in {}, cut {}, refused {}) first {:?} | first thr {:?} pos {:?} leg {:?}",
+                d.frames,
+                d.thr_same,
+                d.quat_same,
+                d.pos_same,
+                d.goals_ours,
+                old.goals_ours,
+                d.goals_record,
+                d.pft,
+                d.pft_legs_same,
+                d.pft_legs_same + d.pft_legs_differ,
+                d.pft_stops,
+                d.pft_refused,
+                d.repelled,
+                d.quat_set_ours,
+                d.quat_set,
+                d.coll_same,
+                d.coll_calls,
+                d.coll_in_same,
+                d.coll_moved,
+                d.coll_refused,
+                d.coll_first_diff,
+                d.thr_first_diff,
+                d.pos_first_diff,
+                d.pft_leg_first_diff
             );
             // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();
             m2.first.min[0] += 0.01;
-            let b2 = ai::Brain { maps: &m2, ladder_anims: brain.ladder_anims, repel: brain.repel };
+            let b2 = ai::Brain {
+                maps: &m2,
+                ladder_anims: brain.ladder_anims,
+                repel: brain.repel,
+                meet: brain.meet,
+            };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
-            println!("{dir} seal {id} negative control (the map's min.x + 0.01): legs {}/{} thr {}", n.pft_legs_same, n.pft_legs_same + n.pft_legs_differ, n.thr_same);
+            println!(
+                "{dir} seal {id} negative control (the map's min.x + 0.01): legs {}/{} thr {}",
+                n.pft_legs_same,
+                n.pft_legs_same + n.pft_legs_differ,
+                n.thr_same
+            );
             assert_eq!(d.pft_legs_differ, 0, "{dir} seal {id}: the legs set");
             assert_eq!(d.thr_same, d.frames, "{dir} seal {id}: the throttles");
             assert_eq!(d.quat_same, d.frames, "{dir} seal {id}: the quaternion");

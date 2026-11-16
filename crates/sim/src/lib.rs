@@ -29,6 +29,7 @@ pub mod material;
 pub mod mreplay;
 pub mod mrun;
 pub mod pad;
+pub mod players;
 pub mod pose;
 pub mod ppt;
 pub mod record;

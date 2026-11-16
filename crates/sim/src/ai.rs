@@ -341,7 +341,11 @@ pub fn dist_to_vector(p: V3, a: V3, b: V3) -> (bool, Option<V3>, f32) {
         return (false, None, dot(ap, ap).sqrt());
     }
     let outer = |v1: V3, v2: V3| -> V3 {
-        [v1[1] * v2[2] - v2[1] * v1[2], v1[2] * v2[0] - v2[2] * v1[0], v1[0] * v2[1] - v2[0] * v1[1]]
+        [
+            v1[1] * v2[2] - v2[1] * v1[2],
+            v1[2] * v2[0] - v2[2] * v1[0],
+            v1[0] * v2[1] - v2[0] * v1[1],
+        ]
     };
     let c = outer(ap, ba);
     let n = outer(ba, c);
@@ -582,7 +586,11 @@ pub struct TickIn<'a> {
 pub enum TickOut {
     /// the leg walked: its goals, and the legs RouteLegBack set on the way (the last one's
     /// from, to and length; leg_done and the strafe's time start again)
-    Leg { out: LegOut, popped: usize, leg: Option<(V3, V3, f32)> },
+    Leg {
+        out: LegOut,
+        popped: usize,
+        leg: Option<(V3, V3, f32)>,
+    },
     /// StopThrottles(keep): the goals zero, the throttles too unless kept; `mode1` the path ran out
     /// (SetAiMode(1))
     Stop { keep: bool, mode1: bool, popped: usize },
@@ -598,7 +606,9 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
     if to.map != from.map {
         return Ok(None);
     }
-    let Some(map) = t.maps.map(from.map) else { return Err("the line walk on a map after the first") };
+    let Some(map) = t.maps.map(from.map) else {
+        return Err("the line walk on a map after the first");
+    };
     // the follow state offline carries the SEAL's restraint into the walk (theNetwork.m_9 taken 0:
     // the single-player mission); a restrained walk's extra marks are not written
     if t.ai_state == 9 {
@@ -691,9 +701,15 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
     }
     loop {
         if len == 0 {
-            return Ok(TickOut::Stop { keep: false, mode1: true, popped });
+            return Ok(TickOut::Stop {
+                keep: false,
+                mode1: true,
+                popped,
+            });
         }
-        let Some(Some(cur)) = tail.first().copied() else { return Err("a point past the record's last two") };
+        let Some(Some(cur)) = tail.first().copied() else {
+            return Err("a point past the record's last two");
+        };
         let cur_loc = Loc::from_word(cur.0);
         let next = if len >= 2 { tail.get(1).copied().flatten() } else { None };
         let last = len == 1;
@@ -705,37 +721,43 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
         }
         let delta = cur_loc.x.abs_diff(t.here.x) + cur_loc.y.abs_diff(t.here.y);
         if cell & 0x80 != 0 && !last {
-            let Some(a) = t.maps.first.action(cur_loc) else { return Err("an action bit with no action") };
+            let Some(a) = t.maps.first.action(cur_loc) else {
+                return Err("an action bit with no action");
+            };
             match a.kind {
                 1 | 4 | 7 => return Err("the point's action (kind 1, 4 or 7)"),
                 _ => {}
             }
         }
-        let route_back = |leg: &mut LegIn, tail: &mut Vec<Option<(u32, u8, u8)>>, len: &mut usize| -> Result<Option<(V3, V3, f32)>, &'static str> {
-            // RouteLegBack: the last point popped (func_0056C080 from it to the new last)
-            let to = tail.remove(0).map(|p| Loc::from_word(p.0)).ok_or("a point past the record's last two")?;
-            tail.push(None);
-            *len -= 1;
-            leg.strafe_time = 0.0;
-            if *len == 0 {
-                return Ok(None);
-            }
-            let back = tail.first().copied().flatten().ok_or("a point past the record's last two")?;
-            let (Some(f), Some(b)) = (t.maps.cell_center(to), t.maps.cell_center(Loc::from_word(back.0))) else {
-                return Err("a leg's centre off the first map");
+        let route_back =
+            |leg: &mut LegIn, tail: &mut Vec<Option<(u32, u8, u8)>>, len: &mut usize| -> Result<Option<(V3, V3, f32)>, &'static str> {
+                // RouteLegBack: the last point popped (func_0056C080 from it to the new last)
+                let to = tail
+                    .remove(0)
+                    .map(|p| Loc::from_word(p.0))
+                    .ok_or("a point past the record's last two")?;
+                tail.push(None);
+                *len -= 1;
+                leg.strafe_time = 0.0;
+                if *len == 0 {
+                    return Ok(None);
+                }
+                let back = tail.first().copied().flatten().ok_or("a point past the record's last two")?;
+                let (Some(f), Some(b)) = (t.maps.cell_center(to), t.maps.cell_center(Loc::from_word(back.0))) else {
+                    return Err("a leg's centre off the first map");
+                };
+                let (f, b) = ([f[0], 0.0, f[2]], [b[0], 0.0, b[2]]);
+                let d = [b[0] - f[0], 0.0, b[2] - f[2]];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                leg.leg_from = f;
+                leg.leg_to = b;
+                leg.leg_len = l;
+                leg.leg_done = 0.0;
+                leg.last = *len == 1;
+                leg.cur_width = back.1;
+                leg.cur_flags = back.2;
+                Ok(Some((f, b, l)))
             };
-            let (f, b) = ([f[0], 0.0, f[2]], [b[0], 0.0, b[2]]);
-            let d = [b[0] - f[0], 0.0, b[2] - f[2]];
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            leg.leg_from = f;
-            leg.leg_to = b;
-            leg.leg_len = l;
-            leg.leg_done = 0.0;
-            leg.last = *len == 1;
-            leg.cur_width = back.1;
-            leg.cur_flags = back.2;
-            Ok(Some((f, b, l)))
-        };
         if delta == 0 {
             popped += 1;
             if let Some(x) = route_back(&mut leg, &mut tail, &mut len)? {
@@ -748,9 +770,15 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
         }
         // AlertHeld (m_c == 0, m_level == 1) with m_amount under 1: StopThrottles(true)
         if leg.stamp != 0 {
-            let Some((amount, cnt)) = t.alert_rec else { return Err("the alert (m_stamp) held") };
+            let Some((amount, cnt)) = t.alert_rec else {
+                return Err("the alert (m_stamp) held");
+            };
             if cnt == 0 && leg.stamp & 0xff == 1 && amount < 1.0 {
-                return Ok(TickOut::Stop { keep: true, mode1: false, popped });
+                return Ok(TickOut::Stop {
+                    keep: true,
+                    mode1: false,
+                    popped,
+                });
             }
         }
         leg.last = last;
@@ -924,7 +952,9 @@ fn group(t: &[&str]) -> Option<Group> {
         stamp: hex(at("stamp")?.first()?)?,
         ss: hex(at("ss")?.first()?)?,
         leg_len: at("ll").and_then(|v| hexf(v.first()?)),
-        fudge_vel_m: at("fv").and_then(|v| Some([hexf(v.first()?)?, hexf(v.get(1)?)?, hexf(v.get(2)?)?])).unwrap_or_default(),
+        fudge_vel_m: at("fv")
+            .and_then(|v| Some([hexf(v.first()?)?, hexf(v.get(1)?)?, hexf(v.get(2)?)?]))
+            .unwrap_or_default(),
         dot_limit: at("gx").and_then(|v| hexf(v.first()?)).unwrap_or(0.0),
         strafe_switch: at("gx").and_then(|v| v.get(1).copied()) == Some("1"),
         col: (|| {
@@ -958,6 +988,8 @@ pub struct SealFrame {
     pub ai_creeps: usize,
     /// func_0056A760's answers inside the controller's PreTick (`[ai] <id> v <tell> <id>`), in order
     pub veh: Vec<(bool, u32)>,
+    /// lane S9: CollidePlayers' call this frame (`[ai] C`/`D`, the `A 1` alerts inside it)
+    pub collide: Option<crate::players::Call>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -983,7 +1015,41 @@ pub struct AiRecord {
 pub fn parse(log: &str) -> AiRecord {
     let mut r = AiRecord::default();
     let mut occ: std::collections::BTreeMap<u32, bool> = Default::default();
+    let mut open_c: Option<(crate::players::Me, Vec<crate::players::Target>, Vec<(u32, u32)>)> = None;
     for line in log.lines() {
+        // lane S9: CollidePlayers' calls
+        if let Some(rest) = line.strip_prefix("[ai] C ") {
+            open_c = crate::players::parse_c(rest).map(|(m, t)| (m, t, Vec::new()));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[ai] A 1 ") {
+            if let Some(o) = open_c.as_mut() {
+                let t: Vec<&str> = rest.split_whitespace().collect();
+                if let (Some(a), Some(b)) = (t.first().and_then(|x| x.parse().ok()), t.get(1).and_then(|x| x.parse().ok())) {
+                    o.2.push((a, b));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[ai] D ") {
+            if let (Some((me, targets, alerts)), Some((id, mut out)), Some(f)) =
+                (open_c.take(), crate::players::parse_d(rest), r.frames.last_mut())
+                && id == me.id
+            {
+                out.alerts = alerts;
+                let n = f.n;
+                f.seals.entry(id).or_default().collide = Some(crate::players::Call {
+                    frame: n,
+                    me,
+                    targets,
+                    out,
+                });
+            }
+            continue;
+        }
+        if line.starts_with("[ai] A ") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("[ai] o ") {
             // <id> <from> <to> <the from cell's bit after>
             let t: Vec<&str> = rest.split_whitespace().collect();
@@ -1136,6 +1202,10 @@ pub struct SealReport {
     pub leg_changed: usize,
 }
 
+fn bits3(v: &[f32; 3]) -> [u32; 3] {
+    v.map(f32::to_bits)
+}
+
 fn bits4(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
@@ -1259,7 +1329,13 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
                 if same {
                     r.creep_same += 1;
                 } else if r.creep_first_diff.is_none() {
-                    r.creep_first_diff = Some((f.n, format!("{i:?} -> {o:?}; the port's thg {:?} pos_valid {} dir_valid {}", g.thg, g.pos_valid, g.dir_valid)));
+                    r.creep_first_diff = Some((
+                        f.n,
+                        format!(
+                            "{i:?} -> {o:?}; the port's thg {:?} pos_valid {} dir_valid {}",
+                            g.thg, g.pos_valid, g.dir_valid
+                        ),
+                    ));
                 }
             } else if sf.creep_base.is_none() && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !has_k {
                 let i = CreepIn {
@@ -1412,6 +1488,16 @@ pub struct DriveReport {
     pub pft_refused: std::collections::BTreeMap<&'static str, usize>,
     /// the AI map's repel (GetCellRepelParams from m_mapLocValid) on the step: frames it pushed
     pub repelled: usize,
+    /// lane S9: CollidePlayers on this side's motion and place (the targets, their places and the
+    /// rest of the SEAL's fields the record's `C` line): calls, those whose motion this side gave
+    /// as the record's `D` (bit for bit), the calls that cut the motion, the first difference;
+    /// frames whose motion went in as the record's `C` f44 (this side's ComputeNextPosition agrees)
+    pub coll_calls: usize,
+    pub coll_same: usize,
+    pub coll_moved: usize,
+    pub coll_in_same: usize,
+    pub coll_first_diff: Option<(usize, String)>,
+    pub coll_refused: usize,
 }
 
 /// What the brain reads beyond the record: the AI map, the climb's anim types (OVL1
@@ -1422,6 +1508,9 @@ pub struct Brain<'a> {
     /// data_0064FD18 / 0064FD20 (OVL2): the AI map's repel range and its push's cap
     /// (ComputeNextPosition's tail under m_do_aimap_collide); None leaves the step unpushed
     pub repel: Option<[f32; 2]>,
+    /// lane S9: CollidePlayers (`crate::players`) on the step with OVL2 data 0x64FCC0 (two AIs'
+    /// share of their radii), on the frames the record has its call; None leaves the step uncut
+    pub meet: Option<f32>,
 }
 
 impl Brain<'_> {
@@ -1442,15 +1531,7 @@ impl Brain<'_> {
 /// record, as the player's path takes them: the anims (the blend machine, lane S4) and with them
 /// velM, the cut group, the body's state; the collision (the record does not tell the grid's
 /// queries apart by SEAL).
-pub fn drive(
-    rec: &AiRecord,
-    srec: &Record,
-    id: u32,
-    c: &Consts,
-    turn_rate: f32,
-    vu0: &mut crate::body::Vu0,
-    goals: bool,
-) -> DriveReport {
+pub fn drive(rec: &AiRecord, srec: &Record, id: u32, c: &Consts, turn_rate: f32, vu0: &mut crate::body::Vu0, goals: bool) -> DriveReport {
     drive_with(rec, srec, id, c, turn_rate, vu0, goals, None)
 }
 
@@ -1477,8 +1558,12 @@ pub fn drive_with(
     let mut last_e_pos: Option<[f32; 3]> = None;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
     for f in &srec.frames {
-        let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else { continue };
-        let Some(sf) = by_n.get(&f.n).and_then(|af| af.seals.get(&id)) else { continue };
+        let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else {
+            continue;
+        };
+        let Some(sf) = by_n.get(&f.n).and_then(|af| af.seals.get(&id)) else {
+            continue;
+        };
         let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
         let (Some(cut), Some(top_a), Some(gate), Some(rthr)) = (&a.cut, &a.top, &a.gate, a.thr) else {
             r.refused.get_or_insert((f.n, "an a line without the cut/top/gate/thr groups"));
@@ -1509,7 +1594,13 @@ pub fn drive_with(
                 .filter_map(|l| br.maps.first.cell_index(l))
                 .collect();
             let isocc = |i: usize| occ.contains(&i);
-            let vq = std::cell::RefCell::new(sf.veh.iter().filter(|v| !v.0).map(|v| v.1).collect::<std::collections::VecDeque<u32>>());
+            let vq = std::cell::RefCell::new(
+                sf.veh
+                    .iter()
+                    .filter(|v| !v.0)
+                    .map(|v| v.1)
+                    .collect::<std::collections::VecDeque<u32>>(),
+            );
             let ti = TickIn {
                 leg: leg_in_of(p, sf, [prev[0], prev[1]]),
                 path_len: p.path_len,
@@ -1541,7 +1632,13 @@ pub fn drive_with(
                             r.pft_legs_same += 1;
                         } else {
                             r.pft_legs_differ += 1;
-                            r.pft_leg_first_diff.get_or_insert((f.n, format!("ours {lf:?} -> {lt:?} {ll}, the port's {:?} -> {:?} {:?}", g.leg_from, g.leg_to, g.leg_len)));
+                            r.pft_leg_first_diff.get_or_insert((
+                                f.n,
+                                format!(
+                                    "ours {lf:?} -> {lt:?} {ll}, the port's {:?} -> {:?} {:?}",
+                                    g.leg_from, g.leg_to, g.leg_len
+                                ),
+                            ));
                         }
                     }
                 }
@@ -1673,7 +1770,9 @@ pub fn drive_with(
         } else if r.cut_first_diff.is_none() {
             r.cut_first_diff = Some((f.n, format!("{cuts:?}, the port's {:?}", a.sthr)));
         }
-        let (Some(top_b), Some(cut_b), Some(mv)) = (&b.top, &b.cut, &b.mv) else { continue };
+        let (Some(top_b), Some(cut_b), Some(mv)) = (&b.top, &b.cut, &b.mv) else {
+            continue;
+        };
         let t23c = body::tick_turn_cut(cuts[0], top_b.anim_type, b.st, top_b.state, cut_b.blend_46);
         if t23c.to_bits() == b.sthr[0].to_bits() {
             r.tick_same += 1;
@@ -1703,7 +1802,10 @@ pub fn drive_with(
             if t.bits()[..] == bits4(&a.quat)[..] {
                 r.quat_set_ours += 1;
             } else if std::env::var("AI_DEBUG_SET").is_ok() {
-                eprintln!("seal {id} f{}: set {:?}, TeleportTo's {:?}, the last {:?}", f.n, a.quat, t.0, last_e);
+                eprintln!(
+                    "seal {id} f{}: set {:?}, TeleportTo's {:?}, the last {:?}",
+                    f.n, a.quat, t.0, last_e
+                );
             }
             q0 = Quat(a.quat);
         }
@@ -1722,7 +1824,8 @@ pub fn drive_with(
             && (le[0].to_bits() != a.pos[0].to_bits() || le[2].to_bits() != a.pos[2].to_bits())
         {
             r.pos_set += 1;
-            r.pos_set_first.get_or_insert((f.n, format!("e ({}, {}) -> a ({}, {})", le[0], le[2], a.pos[0], a.pos[2])));
+            r.pos_set_first
+                .get_or_insert((f.n, format!("e ({}, {}) -> a ({}, {})", le[0], le[2], a.pos[0], a.pos[2])));
             here = a.pos;
         }
         last_e_pos = Some(e.pos);
@@ -1744,6 +1847,38 @@ pub fn drive_with(
             let f44 = nv.map(|x| x * f.dt);
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
+            }
+            let mut f44 = f44;
+            // CollidePlayers ("body_collide_tick", lane S9): this side's motion and place into the
+            // record's call -- the targets' places and distances, the SEAL's other fields the record's
+            if let (Some(meet), Some(call)) = (brain.and_then(|b| b.meet), sf.collide.as_ref()) {
+                r.coll_calls += 1;
+                let mut me = call.me.clone();
+                if bits3(&me.f44) == bits3(&f44) {
+                    r.coll_in_same += 1;
+                }
+                me.f44 = f44;
+                me.pos = [here[0], me.pos[1], here[2]];
+                match crate::players::collide_players(&me, &call.targets, meet) {
+                    Ok(o) => {
+                        if o.moved {
+                            r.coll_moved += 1;
+                        }
+                        if bits3(&o.f44) == bits3(&call.out.f44) {
+                            r.coll_same += 1;
+                        } else if r.coll_first_diff.is_none() {
+                            r.coll_first_diff = Some((
+                                f.n,
+                                format!(
+                                    "ours {:?} (in {:?}), the port's {:?} (in {:?})",
+                                    o.f44, f44, call.out.f44, call.me.f44
+                                ),
+                            ));
+                        }
+                        f44 = o.f44;
+                    }
+                    Err(_) => r.coll_refused += 1,
+                }
             }
             let mut np = [here[0] + f44[0], e.pos[1], here[2] + f44[2]];
             // ComputeNextPosition's tail with m_do_aimap_collide (lane S7): the AI map's repel from
