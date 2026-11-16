@@ -41,6 +41,7 @@
 
 mod chars;
 mod fe;
+mod mission;
 mod pad;
 
 use client::camera::Fly;
@@ -236,12 +237,59 @@ impl Scene {
 
     /// One frame; the displayed picture as RGBA (frames.c's read-out of GS memory).
     fn frame(&mut self, cam: &Fly, t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
+        self.frame_m(&cam.matrix(), t)
+    }
+
+    /// The mission's start as CCoreState::Init leaves the renderer (GetLandmarkFarPlane), then
+    /// the record's camera (its parameters as the mission's ZAnim left them) and SEALs: each made
+    /// as LoadVehicles does (the first the player's: its shadow), posed by the record's nodes.
+    /// The camera matrix to draw from.
+    fn mission_start(&mut self, f: &mission::Frame) -> [f32; 16] {
+        let world = self.world.as_mut().unwrap();
+        match client::front::landmark_far_plane(world) {
+            Ok(v) => self.pipe.landmark_far = Some(v),
+            Err(e) => eprintln!("[ms] GetLandmarkFarPlane: {e}"),
+        }
+        world.camera = Some(Ok(f.params));
+        let Some(ch) = self.chars.as_mut() else {
+            eprintln!("[ms] no characters in this world");
+            return f.matrix;
+        };
+        for (i, r) in f.seals.iter().enumerate() {
+            let Some(ty) = ch.type_by_model(&r.model) else {
+                eprintln!("[ms] {}: no type of model {}", r.name, r.model);
+                continue;
+            };
+            let ctl = if i == 0 { gamez::chars::Control::Player } else { gamez::chars::Control::Ai };
+            self.pipe.settle();
+            match ch.spawn_at(&mut self.engine.assets, world, &mut self.pipe, ty, &r.name, ctl, &r.matrix) {
+                Ok(child) => {
+                    let p = ch.seals.last_mut().unwrap();
+                    match mission::apply_tree(&mut p.0.seal.node, &r.tree) {
+                        Ok((n, mine_only, rec_only)) => {
+                            world.tree.children[child] = p.0.seal.node.clone();
+                            for (k, m) in p.0.seal.palette().into_iter().enumerate() {
+                                self.pipe.chars.palettes.insert((child, k as u32), m);
+                            }
+                            eprintln!("[ms] {} ({}, {:?}): {n} nodes posed by the record; {mine_only} not in it, {rec_only} of its not made here", r.name, r.model, ctl);
+                        }
+                        Err(e) => eprintln!("[ms] {} ({}): its pose not taken: {e}", r.name, r.model),
+                    }
+                }
+                Err(e) => eprintln!("[ms] {}: not made: {e}", r.name),
+            }
+        }
+        f.matrix
+    }
+
+    /// One frame from a camera matrix.
+    fn frame_m(&mut self, m: &[f32; 16], t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
         let st = if std::env::var_os("VIEW_OP15").is_some() {
             self.pipe
-                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
         } else {
             self.pipe
-                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
         };
         if let Some(why) = &st.refused {
             eprintln!("the frame stopped: {why}");
@@ -362,9 +410,26 @@ fn main() {
             let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
             let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
             let cam = s.load(&map).unwrap_or_else(|e| panic!("{map}: {e}"));
+            // SOCOM_MSTART_REC: the port's run.log of the same pad (`[ms]` lines): the mission's
+            // camera and SEALs from its first world frames (mission.rs)
+            let rec = std::env::var_os("SOCOM_MSTART_REC")
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|t| mission::read(&String::from_utf8_lossy(&t)))
+                .unwrap_or_default();
+            let mut m = cam.matrix();
+            if let Some(f) = rec.first() {
+                m = s.mission_start(f);
+                eprintln!("[ms] the record's first mission frame {} ({} SEALs)", f.frame_number, f.seals.len());
+            } else {
+                eprintln!("[ms] no record (SOCOM_MSTART_REC): the map's default camera, no SEAL");
+            }
             let mut t = Times::default();
-            for k in 0..2 {
-                let (st, w, h, rgba) = s.frame(&cam, &mut t);
+            let nframes: usize = std::env::var("MSTART_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+            for k in 0..nframes {
+                if let Some(f) = rec.get(k) {
+                    m = f.matrix;
+                }
+                let (st, w, h, rgba) = s.frame_m(&m, &mut t);
                 let p = out.join(format!("mission_{map}_{k}.png"));
                 save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
                 eprintln!("[fe] {map} frame {k}: {} visuals, {} XGKICKs, refused {:?} -> {}", st.visuals, st.xgkicks, st.refused, p.display());
