@@ -549,6 +549,10 @@ pub struct TickIn<'a> {
     /// m_mapLocValid (PathFollowTick's `here`; the line walk starts from m_mapLoc, the same cell on
     /// traversable ground)
     pub here: crate::aimap::Loc,
+    /// m_mapLoc (the line walk's start), where the record has it (`ml`); else `here`
+    pub map_loc: Option<crate::aimap::Loc>,
+    /// the SEAL's m_restrained where the record has it (the follow's line walk reads it)
+    pub restrained: Option<bool>,
     /// the AI state's kind (GetJumpFlag), the body's m_state and its top blend's state and anim type
     pub ai_state: i32,
     pub body_state: i32,
@@ -559,6 +563,11 @@ pub struct TickIn<'a> {
     pub maps: &'a crate::aimap::AiMaps,
     /// the first map's occupied cells by index (`[ai] o`: CAiMaps::SetOccupied)
     pub occupied: &'a dyn Fn(usize) -> bool,
+    /// func_0056A760's answers the record carries for this PreTick (`[ai] v`, tell false: the line
+    /// walk's), consumed in order; None for a record without them
+    pub vehicles: Option<&'a std::cell::RefCell<std::collections::VecDeque<u32>>>,
+    /// w->m_ai is set (always, from func_0056A130)
+    pub ai_present: bool,
 }
 
 /// What `PathFollowTick` ended in.
@@ -578,19 +587,26 @@ pub enum TickOut {
 /// on a turn onto an action or soil 6; a restrained follower).
 pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<Option<crate::aimap::Loc>, &'static str> {
     use crate::aimap::Loc;
-    if to.map != t.here.map {
+    let from = t.map_loc.unwrap_or(t.here);
+    if to.map != from.map {
         return Ok(None);
     }
-    let Some(map) = t.maps.map(t.here.map) else { return Err("the line walk on a map after the first") };
+    let Some(map) = t.maps.map(from.map) else { return Err("the line walk on a map after the first") };
+    // the follow state offline carries the SEAL's restraint into the walk (theNetwork.m_9 taken 0:
+    // the single-player mission); a restrained walk's extra marks are not written
     if t.ai_state == 9 {
-        return Err("the line walk of a follower (m_restrained, not recorded)");
+        match t.restrained {
+            None => return Err("the line walk of a follower (m_restrained, not recorded)"),
+            Some(true) => return Err("the line walk of a restrained follower"),
+            Some(false) => {}
+        }
     }
     let back = [t.leg.face[0], t.leg.face[1]];
     let mut scale = 1.0f32;
     let mut met: Option<Loc> = None;
     let mut blocked: Option<Loc> = None;
     let mut refused: Option<&'static str> = None;
-    map.walk_line(t.here, Ok(to), 0.2, t.maps.action_offset, &mut |s| {
+    map.walk_line(from, Ok(to), 0.2, t.maps.action_offset, &mut |s| {
         if s.loc == s.start {
             // back.y unknown: dir.y is the centres' height apart -- kept apart below
             scale = back[0] * s.dir[0] + back[1] * s.dir[2];
@@ -615,9 +631,20 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
             met = Some(s.loc);
             return false;
         }
-        if soil == 3 {
-            refused = Some("the line walk over soil 3 (a vehicle's cell: func_0056A760)");
-            return false;
+        if soil == 3 && t.ai_present {
+            // MetVehicle: the record's answer (its point is MAP_LINEWALK_STRUCT::m_pos, which
+            // CAiMap::WalkLine never writes)
+            match t.vehicles.and_then(|q| q.borrow_mut().pop_front()) {
+                None => {
+                    refused = Some("the line walk over soil 3 (a vehicle's cell: func_0056A760)");
+                    return false;
+                }
+                Some(id) if id != u32::MAX => {
+                    met = Some(s.loc);
+                    return false;
+                }
+                Some(_) => {}
+            }
         }
         if trav {
             let turn = s.cell & 0x80 != 0 || six;
@@ -824,6 +851,11 @@ pub struct Group {
     pub fudge_vel_m: [f32; 3],
     pub dot_limit: f32,
     pub strafe_switch: bool,
+    /// lane S7's `col` group: m_do_aimap_collide, m_bit16, m_mapLoc's word, data_0066AFE8 (None in
+    /// older records)
+    pub col: Option<(bool, bool, u32, i32)>,
+    /// the SEAL's m_restrained (`rs`, after `col`)
+    pub restrained: Option<bool>,
 }
 
 fn group(t: &[&str]) -> Option<Group> {
@@ -882,6 +914,13 @@ fn group(t: &[&str]) -> Option<Group> {
         fudge_vel_m: at("fv").and_then(|v| Some([hexf(v.first()?)?, hexf(v.get(1)?)?, hexf(v.get(2)?)?])).unwrap_or_default(),
         dot_limit: at("gx").and_then(|v| hexf(v.first()?)).unwrap_or(0.0),
         strafe_switch: at("gx").and_then(|v| v.get(1).copied()) == Some("1"),
+        col: (|| {
+            let c = at("col")?;
+            let ml = at("ml")?;
+            let veh = at("veh")?;
+            Some((c.first()? == &"1", c.get(1)? == &"1", hex(ml.first()?)?, int(veh.first()?)? as i32))
+        })(),
+        restrained: at("rs").and_then(|v| v.first()).map(|v| *v == "1"),
     })
 }
 
@@ -900,6 +939,8 @@ pub struct SealFrame {
     pub creeps: usize,
     /// the AI map's occupied cells (their loc words) as the `p` line found them (`[ai] o`)
     pub occ: Vec<u32>,
+    /// func_0056A760's answers inside the controller's PreTick (`[ai] <id> v <tell> <id>`), in order
+    pub veh: Vec<(bool, u32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -976,6 +1017,11 @@ pub fn parse(log: &str) -> AiRecord {
                     sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
                 }
                 "g" => sf.g = group(&t[2..]),
+                "v" => {
+                    if let (Some(tl), Some(v)) = (t.get(2), t.get(3).and_then(|x| u32::from_str_radix(x, 16).ok())) {
+                        sf.veh.push((*tl == "1", v));
+                    }
+                }
                 "K" => {
                     sf.creeps += 1;
                     if sf.creep_base.is_none() {
@@ -1442,11 +1488,14 @@ pub fn drive_with(
                 .filter_map(|l| br.maps.first.cell_index(l))
                 .collect();
             let isocc = |i: usize| occ.contains(&i);
+            let vq = std::cell::RefCell::new(sf.veh.iter().filter(|v| !v.0).map(|v| v.1).collect::<std::collections::VecDeque<u32>>());
             let ti = TickIn {
                 leg: leg_in_of(p, sf, [prev[0], prev[1]]),
                 path_len: p.path_len,
                 tail: p.path_tail.clone(),
                 here: crate::aimap::Loc::from_word(p.here),
+                map_loc: p.col.map(|c| crate::aimap::Loc::from_word(c.2)),
+                restrained: p.restrained,
                 ai_state: p.state,
                 body_state: sf.st_a.unwrap_or(0),
                 top_state: top_a.state,
@@ -1454,6 +1503,8 @@ pub fn drive_with(
                 ladder_anims: br.ladder_anims,
                 maps: br.maps,
                 occupied: &isocc,
+                vehicles: if p.col.is_some() { Some(&vq) } else { None },
+                ai_present: true,
             };
             match path_follow_tick(c, &ti, f.dt) {
                 Ok(TickOut::Leg { out, leg, .. }) => {
@@ -1668,10 +1719,13 @@ pub fn drive_with(
             // ComputeNextPosition's tail with m_do_aimap_collide (lane S7): the AI map's repel from
             // the SEAL's cell, an AI pushed only while its stamp's bit 0 is clear (func_00558030's
             // alert raised then: the record's), the push capped
+            // (records before lane S7's lack the bits and m_mapLoc: taken on, from m_mapLocValid)
+            let collide = g.col.is_none_or(|c| c.0 && !c.1);
             if let Some((br, [range, cap])) = brain.and_then(|b| b.repel.map(|r| (b, r)))
+                && collide
                 && g.stamp & 1 == 0
                 && let Some((mut d, l, _)) = br.maps.first.cell_repel(
-                    crate::aimap::Loc::from_word(p.here),
+                    crate::aimap::Loc::from_word(g.col.map_or(p.here, |c| c.2)),
                     [np[0], here[1] + f44[1], np[2]],
                     range,
                     br.maps.action_offset,
