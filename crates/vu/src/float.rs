@@ -307,17 +307,15 @@ mod x4 {
         unsafe { st(_mm_castps_si128(product(operand(a, false), operand(b, false)))) }
     }
 
-    /// A four-lane mask (lane c at bit c) with lane c at bit 3 - c.
-    const REV: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
-
     #[inline(always)]
     pub fn mac(v: [u32; 4]) -> u32 {
         unsafe {
-            let x = ld(v);
+            // the lanes reversed (x at the top): the masks come out in MAC's order
+            let x = _mm_shuffle_epi32::<0x1B>(ld(v));
             let zero = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFF_FFFF)), _mm_setzero_si128());
-            let z = _mm_movemask_ps(_mm_castsi128_ps(zero)) as usize;
-            let s = _mm_movemask_ps(_mm_castsi128_ps(x)) as usize;
-            REV[z & 15] as u32 | (REV[s & 15] as u32) << 4
+            let z = _mm_movemask_ps(_mm_castsi128_ps(zero)) as u32;
+            let s = _mm_movemask_ps(_mm_castsi128_ps(x)) as u32;
+            z | s << 4
         }
     }
 

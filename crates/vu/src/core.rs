@@ -752,7 +752,7 @@ struct Branch {
 }
 
 /// The condition on VI values (each read as its low 16 bits, signed).
-#[inline]
+#[inline(always)]
 fn cond_eval(b: &Branch, vi: &[u32; 16]) -> bool {
     let v = |r: usize| vi[r] as u16 as i16 as i32;
     match b.name {
@@ -1380,14 +1380,24 @@ fn step<const NEAR: bool>(
 /// `a` where the lanes are set, else `b`.
 #[inline(always)]
 fn sel4(lanes: &[u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
-    // written out: array::from_fn is not always inlined here
-    let l = lanes;
-    [
-        (a[0] & l[0]) | (b[0] & !l[0]),
-        (a[1] & l[1]) | (b[1] & !l[1]),
-        (a[2] & l[2]) | (b[2] & !l[2]),
-        (a[3] & l[3]) | (b[3] & !l[3]),
-    ]
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 (x86-64's baseline) on 16 plain bytes
+    unsafe {
+        use std::arch::x86_64::*;
+        let t = |v: [u32; 4]| std::mem::transmute::<[u32; 4], __m128i>(v);
+        let l = t(*lanes);
+        std::mem::transmute::<__m128i, [u32; 4]>(_mm_or_si128(_mm_and_si128(l, t(a)), _mm_andnot_si128(l, t(b))))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let l = lanes;
+        [
+            (a[0] & l[0]) | (b[0] & !l[0]),
+            (a[1] & l[1]) | (b[1] & !l[1]),
+            (a[2] & l[2]) | (b[2] & !l[2]),
+            (a[3] & l[3]) | (b[3] & !l[3]),
+        ]
+    }
 }
 
 /// MAC from four results, the dest's lanes: zero (bits 3..0, x first) and sign (bits 7..4).
@@ -1929,6 +1939,32 @@ const M_JALR: u8 = 54;
 // (`branch_vi_delay`, settled when planned: the block's history is its own), 255 none
 const M_IB: u8 = 55;
 
+/// A lower Mop that writes a VI (its `viw!`).
+fn writes_vi(kind: u8) -> bool {
+    matches!(
+        kind,
+        M_LQI
+            | M_SQI
+            | M_ILW
+            | M_ILWR
+            | M_IADDIU
+            | M_ISUBIU
+            | M_IADDI
+            | M_IADD
+            | M_ISUB
+            | M_IAND
+            | M_IOR
+            | M_MTIR
+            | M_FMAND
+            | M_FMOR
+            | M_FMEQ
+            | M_FCGET
+            | M_FCAND
+            | M_FCEQ
+            | M_FCOR
+    )
+}
+
 /// The pair at `pc` (decoded `o`, planned `pp`) as Mops, appended to `out`.
 fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     // Q's and P's visibility first, whatever the pair becomes
@@ -2043,6 +2079,7 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
         L_IBEQ | L_IBNE | L_IBLTZ | L_IBGTZ | L_IBLEZ | L_IBGEZ => Some((
             Some(Mop {
                 d: (o.lkind == LK_IB2) as u8,
+                e: 0, // the history, until the plan finds its slots
                 f: 255,
                 g: 255,
                 stall: pp.stall,
@@ -2144,6 +2181,9 @@ fn run_mops(
     let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
     // a deferred upper op's result, and whether it makes MAC flags
     let mut pend = ([0u32; 4], false);
+    // the VI values a conditional branch may read instead of the current ones (`M_IB`), by its
+    // history entry + 1, modulo 4
+    let mut saved = [0u16; 4];
     for m in mops {
         let (a, b, c) = (m.a as usize, m.b as usize, m.c as usize);
         macro_rules! viw {
@@ -2153,6 +2193,9 @@ fn run_mops(
                 if k != 0 {
                     before = st.vi[k] as u16;
                     st.vi[k] = v & 0xFFFF;
+                    if m.g != 0 {
+                        saved[m.g as usize & 3] = before;
+                    }
                 }
             }};
         }
@@ -2335,7 +2378,11 @@ fn run_mops(
                     }
                     for (k, &j) in [m.f, m.g].iter().enumerate().take(n) {
                         if j != 255 {
-                            vals[regs[k]] = r.hist(j as usize).before() as u32;
+                            vals[regs[k]] = if m.e != 0 {
+                                saved[(j as usize + 1) & 3]
+                            } else {
+                                r.hist(j as usize).before()
+                            } as u32;
                         }
                     }
                     cond_eval(&br, &vals)
@@ -2600,10 +2647,14 @@ impl Plans {
             exit.n -= 1;
         }
         let moff = self.mops.len() as u32;
+        // each pair's first Mop (and the end)
+        let mut pm = Vec::with_capacity(len + 1);
         for k in 0..len {
             let q = (start + k) & (MICROP - 1);
+            pm.push(self.mops.len());
             compile_pair(&dec[q], &self.pool[off as usize + k], q, &mut self.mops);
         }
+        pm.push(self.mops.len());
         // a conditional branch's delayed VI reads (`branch_vi_delay`), from the block's own history:
         // the pairs before it flagged EV_HIST, most recent first, each with its VI written,
         // whether it read flags and its stall -- all the plan's
@@ -2647,6 +2698,29 @@ impl Plans {
                     }
                 }
                 (m.f, m.g) = (js[0], js[1]);
+                // the history itself is read only here: when every pair of it is made of Mops, the
+                // VI-writing one keeps its old value in a slot (`g`: entry + 1) and the entries go
+                let window = &hist[..nhist];
+                let whole = window.iter().any(|&k| self.mops[pm[k]..pm[k + 1]].iter().any(|m| m.kind == M_PAIR));
+                if !whole && nhist > 0 {
+                    for (i, &k) in window.iter().enumerate() {
+                        for m in &mut self.mops[pm[k]..pm[k + 1]] {
+                            if writes_vi(m.kind) {
+                                m.g = i as u8 + 1;
+                            }
+                        }
+                    }
+                    if let Some(m) = self.mops[moff as usize..].iter_mut().find(|m| m.kind == M_IB) {
+                        m.e = 1; // read the slots
+                    }
+                    let (lo, hi) = (pm[window[nhist - 1]], pm[window[0] + 1]);
+                    let mut k = 0;
+                    self.mops.retain(|m| {
+                        let keep = !(k >= lo && k < hi && m.kind == M_HIST);
+                        k += 1;
+                        keep
+                    });
+                }
             }
         }
         let mlen = self.mops.len() as u32 - moff;
