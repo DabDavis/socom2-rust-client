@@ -15,6 +15,7 @@
 //! record's), the player's wall step. `replay`, `mreplay` and `step` compare only what is, and say
 //! which frames they could not take.
 
+pub mod ai;
 pub mod body;
 pub mod collide;
 pub mod ctrl;
