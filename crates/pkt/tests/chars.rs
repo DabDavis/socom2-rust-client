@@ -125,6 +125,7 @@ fn every_character_frame() {
     };
     let image: pkt::vif::Image = &img;
     let rdr = gamez::chars::read_rdr(&mut f, b"character.rdr").expect("character.rdr");
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("the anim type names");
     let per_map: usize = std::env::var("CHARS_N").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut n = Counts::default();
     let (mut nseals, mut nmesh, mut ndelayed, mut nchain, mut npal) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -147,6 +148,7 @@ fn every_character_frame() {
         let mut tm = TexManager::new(&e.assets, bound).expect("the texture manager");
         let mut cast = gamez::chars::Cast::open(&rdr);
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
+        cast.animsets = gamez::animset::AnimSets::load(&mut f, &builtin, cast.motion.as_ref().unwrap());
         let anims: Vec<Vec<u8>> = {
             let m = cast.motion.as_ref().unwrap();
             let mut v: Vec<_> = m.common.commons.iter().filter(|c| c.frames > 1).map(|c| c.name.clone()).collect();
@@ -187,16 +189,23 @@ fn every_character_frame() {
             let control = gamez::chars::Control::Ai;
             let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), control as u32, &m).expect("op 25");
             let mut mine = cast.make(&mut e.assets, &w, ty, name.as_bytes(), control, &m).expect("made");
-            let anim = &anims[(k * 37 + 11) % anims.len()];
-            let t = 0.3 + 0.1 * k as f32;
-            o.pose(theirs.index, anim, t, 7).expect("op 26");
-            let (a, ci) = cast.motion.as_ref().unwrap().find(anim).unwrap();
-            let common = if a == 0 {
-                cast.motion.as_ref().unwrap().common.commons[ci].clone()
+            // the first SEAL stands in its creation pose (the bind, oriented as a tick does); the
+            // others posed by a script over it
+            if k == 0 {
+                o.pose(theirs.index, b"", 0.0, 7).expect("op 26");
+                mine.orient_bind(cast.motion.as_ref().unwrap(), true).expect("the bind");
             } else {
-                cast.motion.as_ref().unwrap().map.as_ref().unwrap().commons[ci].clone()
-            };
-            mine.pose(&common, t, true, true).expect("posed");
+                let anim = &anims[(k * 37 + 11) % anims.len()];
+                let t = 0.3 + 0.1 * k as f32;
+                o.pose(theirs.index, anim, t, 7).expect("op 26");
+                let (a, ci) = cast.motion.as_ref().unwrap().find(anim).unwrap();
+                let common = if a == 0 {
+                    cast.motion.as_ref().unwrap().common.commons[ci].clone()
+                } else {
+                    cast.motion.as_ref().unwrap().map.as_ref().unwrap().commons[ci].clone()
+                };
+                mine.pose(&common, t, true, true).expect("posed");
+            }
             let tex = mine.mesh_textures(&w).expect("FindMeshTextures");
             let i = mine.enter_world(&mut w);
             tm.add_texture_asset_character(&e.assets, &mut w, clib, i, &tex, mine.mesh.as_ref().map(|m| m.textures.as_slice())).expect("AddTextureAssetCharacter");
@@ -220,12 +229,12 @@ fn every_character_frame() {
             if sets != tsets {
                 fails.push(format!("{db}: the character sets {tsets:?}\n   vs {sets:?}"));
             }
-            seals.push((i, mine, common, t));
+            seals.push((i, mine));
             nseals += 1;
         }
         // the palettes as BuildMatrixPalette left them after each pose
         let mut pal0 = pkt::vif::Palettes::new();
-        for (i, s, _, _) in &seals {
+        for (i, s) in &seals {
             for (k, p) in s.palette().into_iter().enumerate() {
                 pal0.insert((*i, k as u32), p);
             }

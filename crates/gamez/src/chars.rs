@@ -404,6 +404,9 @@ pub struct Seal {
     /// `m_body_parts`, by id (`BODY_OBJECTS` slots).
     pub parts: Vec<Option<Part>>,
     pub aux: Vec<Part>,
+    /// The creation pose's script (archive 0 the common, 1 the map's; the common), or why it is
+    /// not known; `None` without the anim sets.
+    pub bind: Option<Result<(usize, usize), String>>,
 }
 
 /// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
@@ -416,6 +419,9 @@ pub struct Cast {
     pub gear_models: HashMap<usize, (usize, usize)>,
     /// The scripts the SEALs' bodies add (`func_0058C600`), when loaded.
     pub motion: Option<crate::motion::Motion>,
+    /// animset.rdr's sets (the creation pose's), when loaded: without them a made SEAL's parts
+    /// are not known ([`Part::known`]).
+    pub animsets: Option<crate::animset::AnimSets>,
 }
 
 // the quaternion helpers as zmath_main.cpp and the port's vu0.c compute them
@@ -540,6 +546,7 @@ impl Cast {
             chars,
             gear_models: HashMap::new(),
             motion: None,
+            animsets: None,
         }
     }
 
@@ -719,14 +726,25 @@ impl Cast {
         }
         // TeleportTo(m): the node's matrix
         node.set_matrix(m);
-        Some(Seal {
+        let mut seal = Seal {
             ty,
             control,
             node,
             mesh,
             parts,
             aux,
-        })
+            bind: None,
+        };
+        // func_0058C600's bind: the type's first anim set standing, the top blend's first anim
+        // posing the parts at frame 0 (the nodes keep theirs until a tick's OrientParts)
+        if let (Some(sets), Some(motion)) = (&self.animsets, &self.motion) {
+            seal.bind = Some(sets.creation_script(&t.anim_sets, motion).map_err(|e| e.to_string()));
+            if let Some(Ok((a, c))) = &seal.bind {
+                let common = if *a == 0 { &motion.common.commons[*c] } else { &motion.map.as_ref()?.commons[*c] };
+                seal.pose_at(common, 0, 0.0, false, false)?;
+            }
+        }
+        Some(seal)
     }
 
     /// `CBody::BodySetup`: a part for each node whose name has a part id, filed by it; a node
