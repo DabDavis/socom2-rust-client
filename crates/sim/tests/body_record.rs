@@ -1,13 +1,13 @@
 //! The body past the controller (lane S2, `sim::mreplay`) held to the port's mission records:
 //! PreTick's throttle cuts, Tick's turn cut, velR and the quaternion run free. SOCOM_SIM_RECS as
-//! sim_record.rs, default ~/.cache/socom-sim/{walk1,walk2,turn1,turn2,move1,move2}.
+//! sim_record.rs, default ~/.cache/socom-sim/{walk,turn,move,stance}{1,2}.
 use sim::{body, mreplay, record};
 
 #[test]
 fn body_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_SIM_RECS").unwrap_or_else(|_| {
-        ["walk1", "walk2", "turn1", "turn2", "move1", "move2"]
+        ["walk1", "walk2", "turn1", "turn2", "move1", "move2", "stance1", "stance2"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -35,6 +35,14 @@ fn body_records() {
         assert_eq!(r.tick_same, r.frames, "{dir}: tick turn");
         assert_eq!(r.velr_same, r.frames, "{dir}: velR");
         assert_eq!(r.quat_same, r.frames, "{dir}: quat");
+        assert_eq!(r.scripts_same, r.scripts, "{dir}: the scripts' frames and times");
+        assert!(
+            r.stance_first_diff.is_none() && r.stance_refused.is_none(),
+            "{dir}: the stance button"
+        );
+        // velocity, step and position are reported, not asserted: the opening camera's first frame
+        // (Tick returned before the anim step with m_doPostTick set -- m_f40 would say) and the step
+        // and wall probes (Hit1100/Hit1120, func_005483D0: not written) differ
         // negative control: the turn rate off by one ulp moves the quaternion
         let n = mreplay::run(&rec, f32::from_bits(rate.to_bits() + 1));
         if r.turning > 0 {

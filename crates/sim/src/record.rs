@@ -42,6 +42,8 @@ pub struct PadRead {
     pub state: Vec<u8>,
     pub sticks: [f32; 4],
     pub raw: [u8; 4],
+    /// `ms`: the player's controller's menu state after the frame (-1 without a player).
+    pub menustate: Option<i32>,
 }
 
 /// What ThrottlesPreTick and TickAimPitch read besides the pad (the controller's menu state and
@@ -420,8 +422,14 @@ pub fn parse(log: &str) -> Record {
                         let b = |k: usize| t.get(i + 1 + k)?.parse::<u8>().ok();
                         Some([b(0)?, b(1)?, b(2)?, b(3)?])
                     })();
+                    let menustate = t.iter().position(|x| *x == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
                     if let (Some(state), Some(sticks), Some(raw)) = (state, sticks, raw) {
-                        f.pad = Some(PadRead { state, sticks, raw });
+                        f.pad = Some(PadRead {
+                            state,
+                            sticks,
+                            raw,
+                            menustate,
+                        });
                     }
                 }
             }

@@ -29,6 +29,8 @@ pub struct Report {
     pub refused: Option<(usize, &'static str)>,
     /// frames whose throttles were not all zero (that the comparison saw movement at all)
     pub ctrl_moving: usize,
+    /// frames the pause menu flushed the pad (StopRumbler)
+    pub pad_flushes: usize,
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -62,13 +64,25 @@ pub fn run(rec: &Record, layouts: &[Layout], aim: &AimLimits) -> Result<Report, 
     }
     let mut ctrl: Option<Ctrl> = None;
     let mut prone = false;
+    let mut last_ms = None;
     for f in &rec.frames {
         let Some(p) = &f.pad else { break };
         let s = pad.tick(p.raw, f.dt);
-        if bits(&s) == bits(&p.sticks) {
+        // what the record's I line shows (after the frame); the controller read `s` before
+        let mut shown = s;
+        // the pause menu opened this frame (hud_pausemenu.cpp: CSealCtrl::StopRumbler, then
+        // SetMenuState(statePauseTestMenu) -- the HELP pop-ups): StopRumbler ticks the pad at dT 0
+        // and CInput::Flush's CPad::Flush leaves m_220[0..3] = m_220[3] for the frame's record
+        if p.menustate == Some(3) && last_ms.is_some_and(|m| m != 3) {
+            let t = pad.tick(p.raw, 0.0);
+            shown = [t[3]; 4];
+            r.pad_flushes += 1;
+        }
+        last_ms = p.menustate;
+        if bits(&shown) == bits(&p.sticks) {
             r.pad_same += 1;
         } else if r.pad_first_diff.is_none() {
-            r.pad_first_diff = Some((f.n, format!("m_220 {:?}, the port's {:?} (raw {:?})", s, p.sticks, p.raw)));
+            r.pad_first_diff = Some((f.n, format!("m_220 {:?}, the port's {:?} (raw {:?})", shown, p.sticks, p.raw)));
         }
         if let Some(a) = &f.phases[0] {
             let (Some(thr), Some(am), Some(g)) = (a.thr, a.aim, &a.gate) else {
