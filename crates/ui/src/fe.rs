@@ -105,6 +105,26 @@ pub struct Scene {
     pub captions: Vec<Option<Caption>>,
     /// The film background: `m_has_mpeg_background`, `m_movierunning`, `m_loopMPEG`.
     pub film: (bool, bool, bool),
+    /// The pop-up (`CMenuStack::GetPopUp()`: one for the whole front end).
+    pub popup: Popup,
+    /// `SetMission`'s database (the map DEPLOY loads).
+    pub mission: Option<Vec<u8>>,
+    /// The mission's mission.rdr, by database (its readerm.zar's).
+    pub mission_rdr: Option<Box<dyn FnMut(&[u8]) -> Option<gamez::rdr::Value>>>,
+}
+
+/// `CPopUpDialog`'s state the scripts reach: its answer's valve (`m_330`), the choice, whether
+/// TRIANGLE cancels (`m_339`) and the dialog stays up (`m_keep`), the YES and NO buttons' widths
+/// (`_fWidth`: a button of width 0 is not there), its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Popup {
+    pub valve: Option<usize>,
+    pub choice: u8,
+    pub cancellable: bool,
+    pub keep: bool,
+    pub yes_width: i32,
+    pub no_width: i32,
+    pub text: Caption,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,8 +188,40 @@ impl Host for Scene {
     fn has_c2d(&self, n: NodeId) -> bool {
         self.menu.nodes[n].visual.is_some()
     }
-    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, ty: u8, arg: u16, string_id: u16) -> Option<bool> {
+    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, rec: &[u8]) -> Option<bool> {
         let o = self.menu.nodes[n].visual?;
+        let h = |o: usize| rec.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let w = |o: usize| rec.get(o..o + 4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
+        let (ty, arg, string_id) = (rec.get(6).copied().unwrap_or(0), h(8), h(0xC));
+        if self.menu.objs[o].kind == Kind::Popup {
+            // CPopUpDialog::TickZAnimCmd: the dialog set up from the record (CPopUpAnimCmd)
+            let a = z.cur_anim?;
+            if self.menu.nodes[n].name == b"POPUP" {
+                self.menu.set_position(n, w(0x18) as f32, w(0x1C) as f32, 0.0);
+            }
+            let yesno = rec.get(0x52).copied().unwrap_or(0) != 0;
+            let valve = if yesno {
+                let nm = z.name(a, rec.get(0x53).copied().unwrap_or(0) as usize).map(<[u8]>::to_vec).unwrap_or_default();
+                Some(z.valve_create(&nm, 2))
+            } else {
+                None
+            };
+            let cap = h(0x12);
+            self.popup = Popup {
+                valve,
+                choice: 1,
+                cancellable: rec.get(0x50).copied().unwrap_or(0) != 0,
+                keep: rec.get(0x51).copied().unwrap_or(0) != 0,
+                yes_width: if yesno { w(0x54 + 0xC) } else { self.popup.yes_width },
+                no_width: if yesno { w(0xA0 + 0xC) } else { self.popup.no_width },
+                text: if cap != 0 {
+                    Caption::Id(cap)
+                } else {
+                    Caption::Text(z.name(a, rec.get(0x10).copied().unwrap_or(0) as usize).unwrap_or_default().to_vec())
+                },
+            };
+            return Some(true);
+        }
         // C2D::GetZAnimCmdType(0): GetUICommandType(0), the count of types (232)
         let rel = ty as i32 - 232;
         let a = z.cur_anim?;
@@ -203,6 +255,22 @@ impl Host for Scene {
                 }
                 Some(true)
             }
+            // CTeleType: Continue (236) taken; the scrolls and Finish (the typing, which only its
+            // Tick runs) fall through to CRenderableString's, which takes Caption and Valve
+            (Kind::Other("TELETYPE"), 1) => {
+                self.captions[o] = Some(if string_id != 0 {
+                    Caption::Id(string_id)
+                } else {
+                    Caption::Text(name(z).unwrap_or_default())
+                });
+                Some(true)
+            }
+            (Kind::Other("TELETYPE"), 2) => {
+                self.captions[o] = Some(Caption::Text(valve_text(z)));
+                Some(true)
+            }
+            (Kind::Other("TELETYPE"), 4) => Some(true),
+            (Kind::Other("TELETYPE"), _) => None,
             (Kind::Text | Kind::Button | Kind::Image | Kind::Background { .. } | Kind::Fader, _) => None,
             (k, _) => {
                 let k = format!("{k:?}");
@@ -271,12 +339,50 @@ impl Host for Scene {
                 false
             }
             b"MC_EXISTS" => t == b".." || self.card.dirs.contains(&t),
-            b"MC_CHDIR" | b"MC_CHPORT" => true,
+            b"MC_CHDIR" | b"MC_CHPORT" | b"MC_CHSLOT" | b"MC_CREATEICONFILES" | b"SAVECONFIG" => true,
+            b"ISMEMCARDSAVEOK" => {
+                // GetCardStatus: 0 on the card the port writes
+                let v = z.valve_create(b"memcard_error_code", 2);
+                z.set_valve(v, 0);
+                true
+            }
+            b"SETMISSION" => {
+                // strcpy(database, name) and theMission.PreOpen: the map chosen, and its
+                // mission.rdr's Valves made (CValve::Create(name, value, type): the value set
+                // even on a valve that is there); its UiVars are not modelled
+                self.mission = Some(t.clone());
+                let rdr = self.mission_rdr.as_mut().and_then(|f| f(&t));
+                if let Some(rdr) = rdr {
+                    if let Some(vs) = gamez::rdr::findtag(&rdr, b"Valves").and_then(|f| f.value()) {
+                        for v in vs.items() {
+                            let name = crate::design::findstring(v, b"NAME").unwrap_or_default().to_vec();
+                            let has = |tag: &[u8]| gamez::rdr::findtag(v, tag).is_some();
+                            let ty = if has(b"PERSIST") { 3 } else if has(b"PERM") { 1 } else { 2 };
+                            let mut value = [0i32];
+                            gamez::rdr::find_int(v, b"VALUE", &mut value);
+                            let i = z.valve_create(&name, ty);
+                            z.set_valve(i, value[0]);
+                        }
+                    }
+                } else {
+                    z.refused.get_or_insert(format!("the mission.rdr of {:?}", String::from_utf8_lossy(&t)));
+                }
+                true
+            }
             b"MC_MKDIR" => {
                 self.card.dirs.push(t);
                 true
             }
             b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" | b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"POPUPDIALOG" => {
+                // CMenuStack::PopUpDialog: an entry 3, the POPUP node up
+                self.stack.push(3, &t);
+                let top = self.menu.top;
+                if let Some(p) = self.menu.find_child(top, b"POPUP", true) {
+                    self.menu.nodes[p].active = true;
+                }
+                true
+            }
             b"KILLPOPUP" => {
                 if let Some(p) = self.menu.popup {
                     self.menu.nodes[p].active = false;
@@ -321,6 +427,17 @@ impl Frontend {
                 fader_trans: 128.0,
                 captions: vec![],
                 film: (false, false, false),
+                mission: None,
+                mission_rdr: None,
+                popup: Popup {
+                    valve: None,
+                    choice: 0,
+                    cancellable: false,
+                    keep: false,
+                    yes_width: 0,
+                    no_width: 0,
+                    text: Caption::Text(vec![]),
+                },
             },
             zar,
             sets: vec![],
@@ -552,8 +669,35 @@ impl Frontend {
     fn handle_pad(&mut self, pad: &Pad) {
         if let Some(p) = self.s.menu.popup {
             if self.s.menu.nodes[p].active {
-                if pad.iter().any(|&s| s != 0) {
-                    self.z.refused.get_or_insert("the pop-up's input".into());
+                // CPopUpDialog::HandlePad
+                let pu = &mut self.s.popup;
+                let mut kill = false;
+                if pad[pad::CROSS] == 1 {
+                    if let Some(v) = pu.valve {
+                        self.z.set_valve(v, pu.choice as i32);
+                    }
+                    kill = !pu.keep;
+                }
+                if pu.cancellable && pad[pad::TRIANGLE] == 1 {
+                    if let Some(v) = pu.valve {
+                        self.z.set_valve(v, 66);
+                    }
+                    kill |= !pu.keep;
+                }
+                if pad[pad::LEFT] == 1 || pad[pad::RIGHT] == 1 {
+                    if pu.choice == 1 {
+                        if pu.no_width > 0 {
+                            pu.choice = 2;
+                        }
+                    } else if pu.yes_width > 0 {
+                        pu.choice = 1;
+                    }
+                }
+                if kill {
+                    let top = self.s.menu.top;
+                    if let Some(n) = self.s.menu.find_child(top, b"POPUP", true) {
+                        self.s.menu.nodes[n].active = false;
+                    }
                 }
                 return;
             }

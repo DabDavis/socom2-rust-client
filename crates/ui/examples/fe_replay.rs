@@ -95,6 +95,18 @@ fn main() {
         eng.assets.find_model(n).map(|(l, m)| eng.assets.libs[l].models[m].node.clone())
     });
     let mut fe = Frontend::new(sets, designs, models);
+    let disc2 = oracle::disc().expect("the disc");
+    let zdbs: Vec<String> = disc2.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
+    let mut files2 = gamez::files::Files::new(disc2);
+    fe.s.mission_rdr = Some(Box::new(move |db: &[u8]| {
+        let db = String::from_utf8_lossy(db).to_ascii_lowercase();
+        let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+        // the map's package mounted (CPackage), its readerm.zar's mission.rdr
+        let game = zdbs.iter().find(|p| p.ends_with(&format!("/{db}.zdb")))?;
+        files2.mount(Some(game))?;
+        let z = gamez::zar::Zar::open(&files2.open(&format!("{dir}/{db}/readerm.zar"))?, 0, 1)?;
+        gamez::rdr::create(z.fetch(z.root.find(b"mission.rdr")?)?)
+    }));
     // the valves as they stood before the screen's frame
     let mut port_valves: BTreeMap<String, u16> = BTreeMap::new();
     for f in &frames[..k] {

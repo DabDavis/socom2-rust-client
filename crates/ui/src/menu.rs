@@ -220,7 +220,12 @@ impl Menu {
         let node = self.create(b"Add2dNode");
         // a TEXT's LoadSpec clears it, and CPlainBmp's constructor (an IMAGE, the fader, the
         // background)
-        let text = matches!(kind, Kind::Text | Kind::Image | Kind::Fader | Kind::Background { .. });
+        // (and the classes built on either: CTeleType, CWrappedText, CSecureText, CHProgressBar)
+        let text = match &kind {
+            Kind::Text | Kind::Image | Kind::Fader | Kind::Background { .. } => true,
+            Kind::Other(t) => t.contains("TEXT") || t.contains("TELETYPE") || t.contains("PROGRESS"),
+            _ => false,
+        };
         self.objs.push(Obj2d {
             kind,
             obj,

@@ -35,7 +35,8 @@ pub trait Host {
     /// Whether the node's first visual is a 2D object (`GetCommandC2D`).
     fn has_c2d(&self, n: NodeId) -> bool;
     /// `c2d->TickZAnimCmd(cmd, dT, &done)`: `Some(done)` when the object took the command.
-    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, ty: u8, arg: u16, string_id: u16) -> Option<bool>;
+    /// The command's record is given whole (`rec`: the pop-up's reads its own layout).
+    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, rec: &[u8]) -> Option<bool>;
     /// `RunUICommand`: the handler the command's name registers; its result (done), or `None` to
     /// refuse a handler not modelled.
     fn ui_command(&mut self, z: &mut Zanim, verb: Option<&[u8]>, arg: Option<&[u8]>) -> Option<bool>;
@@ -1496,13 +1497,13 @@ impl Zanim {
         let b = &self.anims[a].seq;
         let node_ref = rd16(b, pc + 4) as usize;
         let (verb, arg) = (b[pc + 6], rd16(b, pc + 8));
-        let string_id = rd16(b, pc + 0xC);
+        let rec = b[pc..pc + (rd32(b, pc) >> 18) as usize].to_vec();
         if node_ref != 0 {
             // GetCommandC2D: the anim refreshed, its node's 2D object
             self.refresh(host, a);
             if let Some(n) = self.get_node(host, a, node_ref, false) {
                 if host.has_c2d(n) {
-                    if let Some(done) = host.c2d_command(self, n, verb, arg, string_id) {
+                    if let Some(done) = host.c2d_command(self, n, &rec) {
                         return done;
                     }
                 }
