@@ -12,7 +12,12 @@
 //!
 //! Each map from a fresh oracle (`PLAT_VU1=1 PLAT_GS=1`) and a fresh pipeline in step: the
 //! prelude (the world buffer's load, zVid_Swap(false, true)) once, then per camera two frames (the
-//! second on the clear in the fog colour the first set). `IMG_MAPS` ("mp1,m51,m62,mp9" by
+//! second on the clear in the fog colour the first set). The port's MFIFO drains live (op 19 flag
+//! 2: every FIFO signal serviced before the EE builds on, as this side's pipeline orders them);
+//! `IMG_LIVE=0` feeds the port's kicks after each frame is built instead (the GS a frame behind:
+//! selects the EE copies -- the detail layers' -- are then the last frame's, MP2's floor). Each map
+//! loads as a mission does (op 20: readerm.zar's dyntex.rdr; `IMG_MISSION=0` op 14's bare
+//! environment). `IMG_CAMERA=n` one camera. `IMG_MAPS` ("mp1,m51,m62,mp9" by
 //! default, or "all"), `IMG_GPU=0` the CPU model alone. Side-by-side PNGs (port | CPU model | GPU |
 //! |port - GPU| x 4) to `$SOCOM_IMG_OUT` (default `~/.cache/socom-view/imgcheck`): game-derived,
 //! never in a repository.
@@ -123,9 +128,9 @@ fn out_dir() -> PathBuf {
     d
 }
 
-fn pipeline(ovl: &overlay::Overlays, assets: &gamez::world::Assets) -> Pipeline {
+fn pipeline(ovl: &overlay::Overlays, assets: &gamez::world::Assets, boundary: Option<f32>) -> Pipeline {
     let mut p = Pipeline::new(ovl).unwrap();
-    let t = client::textures::TexMgr::new(assets).expect("the texture manager");
+    let t = client::textures::TexMgr::new(assets, boundary).expect("the texture manager");
     p.set_textures(Box::new(t), assets);
     p
 }
@@ -181,6 +186,14 @@ fn world_images_agree_with_the_ports_gs() {
         .unwrap();
         f.mount(Some(game)).unwrap();
         o.package(game);
+        // as a mission's load: the map's readerm.zar registered (UpdateMissionArchive), so
+        // doSetupBuffers reads its dyntex.rdr (a fresh oracle: no earlier map's TexBufParams)
+        let boundary = if std::env::var("IMG_MISSION").as_deref() == Ok("0") {
+            None
+        } else {
+            o.mission_zar(&db);
+            gamez::world::dyntex_boundary(&mut f, &db)
+        };
         let (ok, _) = o.world(&db).unwrap();
         if !ok {
             continue;
@@ -189,10 +202,10 @@ fn world_images_agree_with_the_ports_gs() {
         let Some(Some(w)) = e.load_world(&mut f, &db) else {
             panic!("{db}: refused")
         };
-        let mut cpu = pipeline(&ovl, &e.assets);
+        let mut cpu = pipeline(&ovl, &e.assets, boundary);
         cpu.gs.rasterize = true;
         let mut gp = gpu.as_ref().map(|g| {
-            let mut p = pipeline(&ovl, &e.assets);
+            let mut p = pipeline(&ovl, &e.assets, boundary);
             g.borrow_mut().reset();
             let g = g.clone();
             p.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
@@ -296,6 +309,17 @@ fn world_images_agree_with_the_ports_gs() {
                 gw * 100.0,
                 png.display()
             );
+            // held: with the port's MFIFO live, the CPU model's GS memory equal byte for byte; the GPU
+            // within 8 levels on 99% of the displayed pixels (frames.rs' bar is 95%)
+            if live && bytes != 0 {
+                fails.push(format!("{db} camera {ci}: {bytes} bytes of GS memory differ from the port's"));
+            }
+            if gw < 0.99 {
+                fails.push(format!(
+                    "{db} camera {ci}: the GPU's picture within 8 of the port's on {:.2}%",
+                    gw * 100.0
+                ));
+            }
             rows.push((format!("{db} {ci}"), ce, gw, bytes));
         }
     }

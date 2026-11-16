@@ -65,14 +65,65 @@ fn main() {
         ),
         (look([c[0] + 200.0, c[1] + 400.0, c[2] + 10.0], [c[0], c[1], c[2]]), u32::MAX),
     ];
-    let (cam, regions) = cams[ci];
+    let (mut cam, mut regions) = cams[ci];
+    // PROBE_DOWN=y: straight down from the camera's x, z at height y (the outdoors and every region)
+    if let Some(y) = std::env::var("PROBE_DOWN").ok().and_then(|v| v.parse::<f32>().ok()) {
+        let (x, z) = (cam[12], cam[14]);
+        cam = look([x, y, z], [x, y - 100.0, z + 1.0]);
+        regions = u32::MAX;
+    }
+    {
+        // where the camera stands on the world's grid: its cell and that cell's atoms
+        let g = &w.cells;
+        let (ix, iz) = (
+            ((cam[12] - g.origin[0]) / g.dim).floor() as i32,
+            ((cam[14] - g.origin[2]) / g.dim).floor() as i32,
+        );
+        let at = (ix >= 0 && iz >= 0 && ix < g.cx && iz < g.cy).then(|| &g.cells[(iz * g.cx + ix) as usize]);
+        let used = g.cells.iter().filter(|c| !c.atoms.is_empty()).count();
+        println!(
+            "eye {:?}; atoms' centre {c:?}; grid origin {:?} cell {} x {} by {}, {used} with atoms; the eye in cell ({ix},{iz}): {:?} atoms",
+            &cam[12..15],
+            g.origin,
+            g.dim,
+            g.cx,
+            g.cy,
+            at.map(|c| c.atoms.len())
+        );
+        if let Ok(fr) = pkt::frame::Frame::new(&w, &e.assets, &cam, 0.0, regions) {
+            let p = &fr.cam.p;
+            println!(
+                "camera: near {} mid {} far {}; fog colour {:?} near {} far {} mid {} A {} B {} density {} top {} bottom {}; flags {:#010x}",
+                p[10],
+                p[11],
+                p[12],
+                &p[4..8],
+                p[25],
+                p[26],
+                p[27],
+                p[28],
+                p[29],
+                p[30],
+                p[31],
+                p[32],
+                p[35].to_bits()
+            );
+        }
+        println!("dyntex.rdr boundary {:?}", gamez::world::dyntex_boundary(&mut f, &map));
+        if std::env::var_os("PROBE_EYE_ONLY").is_some() {
+            return;
+        }
+    }
     let trace = oracle::Oracle::open().and_then(|mut o| {
         o.package(&game);
         o.world(&map).filter(|r| r.0)?;
         o.render_world(&cam, 0.0, 0, regions, 1).map(|t| t.trace)
     });
     let mut p = Pipeline::new(&ovl).unwrap();
-    p.set_textures(Box::new(client::textures::TexMgr::new(&e.assets).unwrap()), &e.assets);
+    p.set_textures(
+        Box::new(client::textures::TexMgr::new(&e.assets, gamez::world::dyntex_boundary(&mut f, &map)).unwrap()),
+        &e.assets,
+    );
     p.gs.rasterize = true;
     p.world_frame(&w, &e.assets, &cam, 0.0, regions);
     let cur = Rc::new(Cell::new(usize::MAX));
@@ -158,7 +209,7 @@ fn main() {
         .ok()
         .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
     {
-        let mut m = texmgr::TexManager::new(&e.assets, None).unwrap();
+        let mut m = texmgr::TexManager::new(&e.assets, gamez::world::dyntex_boundary(&mut f, &map)).unwrap();
         let b = m.phase_buf(0, 0);
         m.load(b);
         m.update_selects(b).unwrap();
