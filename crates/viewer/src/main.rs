@@ -240,11 +240,28 @@ impl Scene {
         self.frame_m(&cam.matrix(), t)
     }
 
+    /// The kit's weapons (zweapon.rdr: CZWeapon::Init's list) and who crews the mission's vehicle
+    /// entries (`mission::crew`: the custom types from DEPLOY's loadout).
+    fn crew(&mut self, db: &str, loadout: &[ui::fe::Loadout]) -> std::collections::HashMap<Vec<u8>, usize> {
+        let Some(ch) = self.chars.as_mut() else { return Default::default() };
+        let w = self
+            .files
+            .disc_file("run/zweapon.zar")
+            .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+            .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+            .map(|r| ui::equip::Weapons::read(&r));
+        match w {
+            Some(w) => ch.cast.weapons = w.list.iter().map(|x| (x.name.clone(), x.id, x.model.clone())).collect(),
+            None => eprintln!("[ms] no zweapon.rdr: the kit's models not made"),
+        }
+        mission::crew(&mut self.files, db, loadout, &mut ch.cast)
+    }
+
     /// The mission's start as CCoreState::Init leaves the renderer (GetLandmarkFarPlane), then
     /// the record's camera (its parameters as the mission's ZAnim left them) and SEALs: each made
     /// as LoadVehicles does (the first the player's: its shadow), posed by the record's nodes.
     /// The camera matrix to draw from.
-    fn mission_start(&mut self, f: &mission::Frame) -> [f32; 16] {
+    fn mission_start(&mut self, f: &mission::Frame, crew: &std::collections::HashMap<Vec<u8>, usize>) -> [f32; 16] {
         let world = self.world.as_mut().unwrap();
         match client::front::landmark_far_plane(world) {
             Ok(v) => self.pipe.landmark_far = Some(v),
@@ -256,7 +273,8 @@ impl Scene {
             return f.matrix;
         };
         for (i, r) in f.seals.iter().enumerate() {
-            let Some(ty) = ch.type_by_model(&r.model) else {
+            // the entry's crew (custom types from DEPLOY's loadout), else the first type of the model
+            let Some(ty) = crew.get(r.name.as_bytes()).copied().or_else(|| ch.type_by_model(&r.model)) else {
                 eprintln!("[ms] {}: no type of model {}", r.name, r.model);
                 continue;
             };
@@ -265,13 +283,22 @@ impl Scene {
             match ch.spawn_at(&mut self.engine.assets, world, &mut self.pipe, ty, &r.name, ctl, &r.matrix) {
                 Ok(child) => {
                     let p = ch.seals.last_mut().unwrap();
+                    let kit = p.0.seal.kit.clone();
+                    let (hung, unhung) = mission::hang_kit(&mut p.0.seal.node, &kit, &r.tree);
                     match mission::apply_tree(&mut p.0.seal.node, &r.tree) {
                         Ok((n, mine_only, rec_only)) => {
                             world.tree.children[child] = p.0.seal.node.clone();
                             for (k, m) in p.0.seal.palette().into_iter().enumerate() {
                                 self.pipe.chars.palettes.insert((child, k as u32), m);
                             }
-                            eprintln!("[ms] {} ({}, {:?}): {n} nodes posed by the record; {mine_only} not in it, {rec_only} of its not made here", r.name, r.model, ctl);
+                            eprintln!(
+                                "[ms] {} ({}, {}, {:?}): kit {} items, {hung} hung where the record has them ({unhung} not); {n} nodes posed by the record; {mine_only} not in it, {rec_only} of its not made here",
+                                r.name,
+                                r.model,
+                                String::from_utf8_lossy(&ch.cast.chars.types[ty].name),
+                                ctl,
+                                kit.iter().flatten().count()
+                            );
                         }
                         Err(e) => eprintln!("[ms] {} ({}): its pose not taken: {e}", r.name, r.model),
                     }
@@ -418,7 +445,8 @@ fn main() {
                 .unwrap_or_default();
             let mut m = cam.matrix();
             if let Some(f) = rec.first() {
-                m = s.mission_start(f);
+                let crew = s.crew(&map.to_ascii_lowercase(), &loadout);
+                m = s.mission_start(f, &crew);
                 eprintln!("[ms] the record's first mission frame {} ({} SEALs)", f.frame_number, f.seals.len());
             } else {
                 eprintln!("[ms] no record (SOCOM_MSTART_REC): the map's default camera, no SEAL");

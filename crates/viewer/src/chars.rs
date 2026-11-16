@@ -12,7 +12,7 @@ use client::pipeline::Pipeline;
 use client::seals::Placed;
 
 pub struct Chars {
-    cast: gamez::chars::Cast,
+    pub cast: gamez::chars::Cast,
     /// The types the world holds a model of.
     held: Vec<usize>,
     ty: usize,
