@@ -325,7 +325,7 @@ pub fn dynamics(files: &mut gamez::files::Files) -> Option<([f32; 4], [f32; 2])>
 }
 
 impl Ctx<'_> {
-    fn t(&self, name: &str) -> i32 {
+    pub(crate) fn t(&self, name: &str) -> i32 {
         self.types.get(name).copied().unwrap_or(-2)
     }
     fn base(&self, ty: i32) -> i32 {
@@ -356,7 +356,7 @@ impl Ctx<'_> {
         }
         self.sets.pick_variant(self.set, ty, kind)
     }
-    fn common(&self, s: ScriptRef) -> R<&gamez::motion::Common> {
+    pub(crate) fn common(&self, s: ScriptRef) -> R<&gamez::motion::Common> {
         s.get(self.motion).ok_or("a script the archives lack")
     }
 }

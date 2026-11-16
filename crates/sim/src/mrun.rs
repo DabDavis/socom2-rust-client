@@ -52,6 +52,95 @@ pub struct Report {
     pub root_from_ray: usize,
     /// This side's `m_velM` after Tick, by frame (the step's input: `step::run_chain_vel`).
     pub vel: BTreeMap<usize, [f32; 3]>,
+    /// Lane S6, the pose run alongside ([`run_posed`]): frames posed, and each stage's lines equal
+    /// (q after func_00577EA0, r after Tick_0, b after the smoothing, d after PrePostTick), the
+    /// first differences, the pose's refusals; InStateCrouch's root tests answered from this side's
+    /// parts and how many agree with the record's ray.
+    pub posed: usize,
+    pub pose_n: [usize; 4],
+    pub pose_same: [usize; 4],
+    pub first_pose_diff: [Option<(usize, String)>; 4],
+    pub pose_refused: BTreeMap<&'static str, usize>,
+    pub root_tests: usize,
+    pub root_tests_agree: usize,
+    /// The parts after each frame's PrePostTick (PostPreTick's probes and the next frames read them).
+    pub parts: BTreeMap<usize, crate::pose::Parts>,
+}
+
+/// The pose's state across frames (lane S6): the parts and the blender.
+pub struct PoseState {
+    pub parts: crate::pose::Parts,
+    pub bl: crate::pose::Blender,
+    /// The record's part names (for a fresh start).
+    pub names: Vec<(i32, i32, String)>,
+}
+
+/// An [`Env`] whose root is this side's pose: `root_pos` poses the top blend (func_00577EA0) on the
+/// parts, `root_below` reads the parts' root (the last frame's smoothed pose) -- and asks the inner
+/// environment too, to count agreement.
+struct PoseEnv<'a, 'p> {
+    inner: Box<dyn Env + 'a>,
+    ps: &'p mut PoseState,
+    motion: &'a gamez::motion::Motion,
+    interpolate: bool,
+    posed: bool,
+    err: Option<&'static str>,
+    root_tests: usize,
+    root_agree: usize,
+}
+
+impl PoseEnv<'_, '_> {
+    fn pose(&mut self, b: &Body, top: &Blend) -> R<()> {
+        let cx = crate::pose::Ctx {
+            motion: self.motion,
+            interpolate: self.interpolate,
+            item: b.item as u8,
+            changing: false,
+        };
+        if b.item != 1 {
+            return Err("the pose with an item other than the rifle: not written");
+        }
+        crate::pose::pose(&mut self.ps.bl, &cx, &mut self.ps.parts, top, b.overlay, b.animset & 8 != 0)
+    }
+    fn root(&self) -> R<[f32; 3]> {
+        let i = crate::pose::named(&self.ps.parts, "skel_root").ok_or("no root")?;
+        Ok(self.ps.parts.parts[i].as_ref().ok_or("no root")?.pos)
+    }
+}
+
+impl Env for PoseEnv<'_, '_> {
+    fn ok_to_stand(&mut self, b: &Body, state: i32) -> R<bool> {
+        self.inner.ok_to_stand(b, state)
+    }
+    fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool> {
+        self.inner.probe_54d620(b, back, a, h)
+    }
+    fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
+        self.inner.slope(b, z, x)
+    }
+    fn root_pos(&mut self, b: &Body, top: &Blend) -> R<[f32; 3]> {
+        if !self.posed {
+            self.posed = true;
+            if let Err(e) = self.pose(b, top) {
+                self.err = Some(e);
+            }
+        }
+        if let Some(e) = self.err {
+            return Err(e);
+        }
+        self.root()
+    }
+    fn root_below(&mut self, b: &Body, y: f32) -> R<bool> {
+        let mine = self.root()?[1] < y;
+        self.root_tests += 1;
+        if self.inner.root_below(b, y) == Ok(mine) {
+            self.root_agree += 1;
+        }
+        Ok(mine)
+    }
+    fn stats(&self) -> [usize; 3] {
+        self.inner.stats()
+    }
 }
 
 /// The record as the world the machine asks: the slope from the altitude's normal and the body's
@@ -342,6 +431,7 @@ fn frame(
     a: &Phase,
     b: &Phase,
     r: &mut Report,
+    mut ps: Option<&mut PoseState>,
 ) -> R<Option<String>> {
     let (Some(ka), Some(kb)) = (&f.machine[0], &f.machine[1]) else {
         return Err("a frame without its k lines");
@@ -394,10 +484,33 @@ fn frame(
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
-        let mut env = env_for(cx, a, f, 0, world);
-        let out = s.update_stance(cx, &mut *env);
-        let st = env.stats();
-        drop(env);
+        let saved0 = s.stack.saved;
+        let inner = env_for(cx, a, f, 0, world);
+        let out;
+        let st;
+        if let Some(ps) = ps.as_deref_mut() {
+            let mut env = PoseEnv {
+                inner,
+                ps,
+                motion: cx.motion,
+                interpolate: true,
+                posed: true,
+                err: None,
+                root_tests: 0,
+                root_agree: 0,
+            };
+            out = s.update_stance(cx, &mut env);
+            st = env.stats();
+            r.root_tests += env.root_tests;
+            r.root_tests_agree += env.root_agree;
+            if s.stack.saved != saved0 {
+                env.ps.parts.save();
+            }
+        } else {
+            let mut env = inner;
+            out = s.update_stance(cx, &mut *env);
+            st = env.stats();
+        }
         r.rays += st[0];
         r.ray_diff += st[1];
         r.root_from_ray += st[2];
@@ -435,18 +548,107 @@ fn frame(
         *cx.picks.borrow_mut() = picks(kb);
         s.action_jump = kb.action_jump;
         s.airborne = kb.airborne;
-        let mut env = env_for(cx, a, f, 1, world);
-        s.tick_anim(cx, &mut *env)?;
-        // Tick_0: the eased throttles kept, then the step
-        s.prevx = s.m_244;
-        s.prevz = s.m_240;
-        s.tick0(cx, &mut *env)?;
-        let st = env.stats();
-        drop(env);
+        let saved0 = s.stack.saved;
+        let inner = env_for(cx, a, f, 1, world);
+        let st;
+        if let Some(ps) = ps.as_deref_mut() {
+            let interpolate = f.pose('q').is_none_or(|q| q.interpolate);
+            let mut env = PoseEnv {
+                inner,
+                ps,
+                motion: cx.motion,
+                interpolate,
+                posed: true,
+                err: None,
+                root_tests: 0,
+                root_agree: 0,
+            };
+            s.tick_anim(cx, &mut env)?;
+            if s.stack.saved != saved0 {
+                env.ps.parts.save();
+            }
+            s.prevx = s.m_244;
+            s.prevz = s.m_240;
+            env.posed = false;
+            s.tick0(cx, &mut env)?;
+            if !env.posed {
+                env.posed = true;
+                let top = s.stack.top().ok_or("an empty stack")?.clone();
+                env.pose(s, &top)?;
+            }
+            if let Some(e) = env.err {
+                return Err(e);
+            }
+            st = env.stats();
+            r.root_tests += env.root_tests;
+            r.root_tests_agree += env.root_agree;
+        } else {
+            let mut env = inner;
+            s.tick_anim(cx, &mut *env)?;
+            // Tick_0: the eased throttles kept, then the step
+            s.prevx = s.m_244;
+            s.prevz = s.m_240;
+            s.tick0(cx, &mut *env)?;
+            st = env.stats();
+        }
         r.rays += st[0];
         r.ray_diff += st[1];
         r.root_from_ray += st[2];
+        if let Some(ps) = ps.as_deref_mut() {
+            r.posed += 1;
+            pose_note(r, 0, f.n, f.pose('q'), &ps.parts);
+            let top = s.stack.top().ok_or("an empty stack")?;
+            let q = f.pose('q').ok_or("a ticked frame without its pose lines")?;
+            let after = crate::pose::After {
+                eae0: s.is_current(cx, cx.t("EAE0")),
+                animate_me: q.animate_me,
+                top_state: top.state as i32,
+                wep_weight: b.ws.as_ref().map_or(0.0, |w| w.wep_weight),
+                state: s.stack.state,
+                blend_26: s.is_current(cx, 26),
+                look_dir: q.look_dir,
+                look_done: q.looks[0].done,
+                lean: q.lean,
+                airborne: s.airborne,
+                vel_r_y: b.mv.as_ref().map_or(0.0, |m| m.vel_r[1]),
+                vel_m_z: s.vel_m[2],
+                recoil_on: q.recoil_on,
+                recoil: q.recoil,
+                can_head_look: None,
+            };
+            crate::pose::after_pose(&mut ps.parts, &after)?;
+            pose_note(r, 1, f.n, f.pose('r'), &ps.parts);
+        }
+        let before = (s.stack.interp1, s.m_10d0);
         s.interp_rundown();
+        if let Some(ps) = ps.as_deref_mut() {
+            crate::pose::smooth(&mut ps.parts, before, (s.stack.interp1, s.m_10d0), s.stack.interp2)?;
+            pose_note(r, 2, f.n, f.pose('b'), &ps.parts);
+            // PrePostTick (the step's quaternion and ground the record's: crate::step's)
+            if let (Some(dd), Some(vu0)) = (&f.phases[3], world.as_mut().map(|w| &mut *w.1)) {
+                let up = ps.parts.root_up().ok_or("the root's node")?;
+                if !(s.stack.interp1 > 0.0) {
+                    ps.parts.save();
+                }
+                ps.parts.orient();
+                let top = s.stack.top().ok_or("an empty stack")?;
+                let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+                let t = crate::pose::Tilt {
+                    airborne: s.airborne,
+                    top_state: top.state as i32,
+                    tfrac: top.tfrac,
+                    marks: c.tune.normalize,
+                    ef08: s.is_current(cx, cx.t("EF08")),
+                    blend_19_25: s.is_current(cx, 19) || s.is_current(cx, 25),
+                    prone: dd.st == 2,
+                    norm: dd.alt_norm,
+                    quat: dd.quat,
+                };
+                crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
+                pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
+                r.parts.insert(f.n, ps.parts.clone());
+            }
+        }
         s.cnp_vel(cx)?;
         if dump {
             eprintln!("frame {} after tick: {s:#?}", f.n);
@@ -476,6 +678,17 @@ fn frame(
     Ok(diff)
 }
 
+fn pose_note(r: &mut Report, k: usize, n: usize, line: Option<&crate::record::PoseLine>, parts: &crate::pose::Parts) {
+    let Some(line) = line else { return };
+    r.pose_n[k] += 1;
+    match parts.diff(line) {
+        None => r.pose_same[k] += 1,
+        Some(d) => {
+            r.first_pose_diff[k].get_or_insert((n, d));
+        }
+    }
+}
+
 /// The record's state at a frame's end, as the machine's (ke, the e line's velM, the stance's
 /// statics).
 fn take(f: &Frame, motion: &gamez::motion::Motion) -> Option<(Body, crate::stance::Button)> {
@@ -489,12 +702,24 @@ fn take(f: &Frame, motion: &gamez::motion::Motion) -> Option<(Body, crate::stanc
 }
 
 /// The machine over a record (see the module's doc).
-pub fn run(rec: &Record, cx: &Ctx, resync: bool, mut world: World) -> Report {
+pub fn run(rec: &Record, cx: &Ctx, resync: bool, world: World) -> Report {
+    run_with(rec, cx, resync, world, false)
+}
+
+/// [`run`] with the pose run alongside from the record's first parts (lane S6, `crate::pose`): the
+/// machine's root (the turn in place's travel, InStateCrouch's height test) this side's posed parts.
+/// `cx.motion` must have had the body added (`Motion::add_body_named`).
+pub fn run_posed(rec: &Record, cx: &Ctx, world: World) -> Report {
+    run_with(rec, cx, false, world, true)
+}
+
+fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool) -> Report {
     SLACK.with(|s| *s.borrow_mut() = cx.slack);
     let mut r = Report::default();
     let mut state: Option<(Body, crate::stance::Button)> = None;
     let mut stretch: Option<(usize, usize)> = None;
     let mut prev: Option<&Frame> = None;
+    let mut ps: Option<PoseState> = None;
     for f in &rec.frames {
         let (Some(a), Some(b)) = (&f.phases[0], &f.phases[1]) else {
             prev = None;
@@ -512,11 +737,26 @@ pub fn run(rec: &Record, cx: &Ctx, resync: bool, mut world: World) -> Report {
             if state.is_some() {
                 stretch = Some((f.n, 0));
             }
+            if posed && let Some(st) = &mut state {
+                // the parts as the record's last frame left them
+                let d = prev.and_then(|p| p.pose('d'));
+                ps = d.and_then(|d| {
+                    Some(PoseState {
+                        parts: crate::pose::Parts::from_record(&rec.parts, d)?,
+                        bl: Default::default(),
+                        names: rec.parts.clone(),
+                    })
+                });
+                if let Some(ps) = &ps {
+                    let i = crate::pose::named(&ps.parts, "skel_root");
+                    st.0.root_prev = i.and_then(|i| ps.parts.parts[i].as_ref()).map(|p| p.pos);
+                }
+            }
         }
         prev = Some(f);
         let Some((s, btn)) = &mut state else { continue };
         r.frames += 1;
-        let out = frame(&mut world, s, btn, cx, f, a, b, &mut r);
+        let out = frame(&mut world, s, btn, cx, f, a, b, &mut r, ps.as_mut());
         let ended = match out {
             Ok(None) => false,
             Ok(Some(_)) => true,

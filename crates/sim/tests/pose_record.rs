@@ -9,6 +9,11 @@ use sim::pose::{self, Blender, Parts};
 use sim::record;
 
 pub fn motion_for(files: &mut gamez::files::Files, rec: &record::Record) -> gamez::motion::Motion {
+    motion_with(files, rec, true)
+}
+
+/// `weapons` false: the negative control -- the weapon's and pistol's parts not filed for BodyAddAnim.
+pub fn motion_with(files: &mut gamez::files::Files, rec: &record::Record, weapons: bool) -> gamez::motion::Motion {
     let mut motion = gamez::motion::Motion::load(files, "m51").expect("the motion archives");
     // the body's parts as the record names them, the ids handed out as Seal::make does
     let mut ids = gamez::chars::BodyIds::default();
@@ -22,7 +27,7 @@ pub fn motion_for(files: &mut gamez::files::Files, rec: &record::Record) -> game
     // part filed with its node made under its name
     for n in [&b"rifle"[..], b"pistol", b"launcher", b"weapon"] {
         let id = ids.part(n);
-        if n != b"launcher" && !named.iter().any(|(i, _)| *i == id) {
+        if weapons && n != b"launcher" && !named.iter().any(|(i, _)| *i == id) {
             named.push((id, n.to_vec()));
         }
     }
@@ -200,5 +205,116 @@ fn pose_records() {
                 println!("  stage {}: first diff frame {fr}: {d}", ["q", "r", "b", "d"][k]);
             }
         }
+    }
+}
+
+/// The machine and the pose run free together from each record's first frame (`mrun::run_posed`):
+/// the machine's root (the turn in place's travel, InStateCrouch's root height) this side's pose.
+#[test]
+fn pose_free() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
+        ["s6-walk1", "s6-turn1", "s6-stance1"]
+            .map(|r| format!("{home}/.cache/socom-sim/{r}"))
+            .join(":")
+    });
+    let Some(disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game)).expect("the package");
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
+    let mut d2 = oracle::disc().unwrap();
+    let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
+    let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
+    let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
+    let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
+    let mut all_ok = true;
+    for dir in recs.split(':') {
+        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+            println!("SKIP: {dir}");
+            continue;
+        };
+        let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        if rec.parts.is_empty() {
+            println!("SKIP: {dir} has no pose lines");
+            continue;
+        }
+        let motion = motion_for(&mut files, &rec);
+        let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+        let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
+        let csl = rec.types["CrouchStrafeLeft"];
+        let cx = sim::machine::Ctx {
+            motion: &motion,
+            sets: &sets,
+            set,
+            moves: sets.move_blends(set, &motion, csl),
+            types: rec.types.clone(),
+            slack,
+            slack_t,
+            ease,
+            water,
+            step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
+            picks: Default::default(),
+        };
+        let mut col = sim::collide::Collide::new(&world, &eng.assets);
+        col.materials = Some(&mats);
+        let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+        let r = sim::mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir} free with the pose: frames {} ticked {} (after Tick {} same, velM {}); posed {}: stages q r b d {:?} of {:?}; root tests {} (the ray's answer {}); stretches {:?}; refused {:?} first {:?}",
+            r.frames,
+            r.ticked,
+            r.b_same,
+            r.vel_same,
+            r.posed,
+            r.pose_same,
+            r.pose_n,
+            r.root_tests,
+            r.root_tests_agree,
+            r.stretches,
+            r.refused,
+            r.first_refused
+        );
+        for (k, d) in r.first_pose_diff.iter().enumerate() {
+            if let Some((n, d)) = d {
+                println!("  stage {}: first diff frame {n}: {d}", ["q", "r", "b", "d"][k]);
+            }
+        }
+        for k in [&r.first_a_diff, &r.first_b_diff, &r.first_vel_diff] {
+            if let Some((n, d)) = k {
+                println!("  machine: first diff frame {n}: {d}");
+            }
+        }
+        all_ok &= r.refused.is_empty() && r.pose_same == r.pose_n && r.vel_same == r.ticked;
+        // negative control: the weapon's part not filed for BodyAddAnim -- the rifle misses the
+        // weapon object's turn
+        let m2 = motion_with(&mut files, &rec, false);
+        let cx2 = sim::machine::Ctx {
+            motion: &m2,
+            moves: sets.move_blends(set, &m2, csl),
+            types: rec.types.clone(),
+            picks: Default::default(),
+            ..cx
+        };
+        let n = sim::mrun::run_posed(&rec, &cx2, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir}: negative control (the weapon's part unfiled): stage q {} of {}, first {:?}",
+            n.pose_same[0], n.pose_n[0], n.first_pose_diff[0]
+        );
+        all_ok &= n.pose_same[0] < n.pose_n[0];
+    }
+    if std::env::var("POSE_ASSERT").as_deref() != Ok("0") {
+        assert!(all_ok, "the free run with the pose differs");
     }
 }
