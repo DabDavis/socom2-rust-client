@@ -2,7 +2,7 @@
 //! `bone_archive.cpp` (CScriptArchive::LoadAll, ReadMotionRdr), `si_script.cpp` (CZSIScript::
 //! CreateAndReadIt / ReadLIP), `si_object.cpp` (CZSIObject's LIP read and its frame readers),
 //! `body.cpp` (CBody::BodyAddAnim's object slots, ACTIVE_ANIM::SetFrac, CZBodyPart::Orient) and
-//! `zseal/seal_anim.cpp`'s blender (func_00577DF0: AnimPush, AnimPop) -- oracle op 22.
+//! `zseal/seal_anim.cpp`'s blender (func_00577DF0: AnimPush, AnimPop) -- oracle op 26.
 
 use crate::chars::{BODY_OBJECTS, BodyIds, Part, Seal};
 use crate::files::Files;
@@ -159,7 +159,7 @@ impl Motion {
         Some(Motion { common, map })
     }
 
-    /// The archive (0 the common, 1 the map's) and the common of a name, as op 22 looks it up.
+    /// The archive (0 the common, 1 the map's) and the common of a name, as op 26 looks it up.
     pub fn find(&self, name: &[u8]) -> Option<(usize, usize)> {
         if let Some(i) = self.common.find(name) {
             return Some((0, i));
@@ -354,7 +354,7 @@ pub struct Posed {
 
 impl Seal {
     /// `func_00577DF0` with an ACTIVE_ANIM of the script at weight 1 placed by `SetFrac(t)`
-    /// (op 22): AnimPush -- each slot with a part, its node and the script's object: the rotation
+    /// (op 26): AnimPush -- each slot with a part, its node and the script's object: the rotation
     /// at the nearer frame, the position too unless the slot keeps its own (the root, hips, both
     /// biceps and shoulder weights, and the slots past the script's `m_nBodyObjects`: from the
     /// part's node) -- then AnimPop onto the parts. The raw (interpolating) readers: the

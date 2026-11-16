@@ -1,4 +1,4 @@
-//! The port's own picture of a character (oracle ops 21, 22, 19): the reference the Rust frame
+//! The port's own picture of a character (oracle ops 25, 26, 19): the reference the Rust frame
 //! with characters is to be held to. A SEAL made as a mission makes one, posed, drawn by the
 //! port's RenderWorld through its VU1 and gs.c, written to `~/.cache/socom-chars/` (game-derived:
 //! never in a repository).
@@ -41,8 +41,8 @@ fn main() {
     m[8] = 1.0;
     m[10] = 0.0;
     m[12..15].copy_from_slice(&at);
-    let c = o.character(ty.as_bytes(), b"charpic", control, &m).expect("op 21 made nothing");
-    let p = o.pose(c.index, anim.as_bytes(), t, 3).expect("op 22 refused");
+    let c = o.character(ty.as_bytes(), b"charpic", control, &m).expect("op 25 made nothing");
+    let p = o.pose(c.index, anim.as_bytes(), t, 3).expect("op 26 refused");
     eprintln!(
         "{ty} on {db} at {at:?}: {} parts, {anim} frame {} of {}",
         c.parts.iter().flatten().count(),

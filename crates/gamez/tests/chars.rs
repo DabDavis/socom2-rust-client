@@ -1,4 +1,4 @@
-//! The characters against the oracle's ops 21 and 22, a fresh oracle per map (op 14 does not
+//! The characters against the oracle's ops 25 and 26, a fresh oracle per map (op 14 does not
 //! unload a world a SEAL was made in): character.rdr's types, and every type whose model the
 //! map's world holds made as a mission makes it and posed. `CHARS_MAPS` ("all", or "m51,mp1",
 //! the default). SKIPs without the oracle or the disc.
@@ -45,7 +45,7 @@ fn every_character_type() {
         assert!(o.world(&db).unwrap().0, "{db}: the oracle's world");
         let w = e.load_world(&mut f, &db).unwrap().unwrap();
         assert!(w.loaded);
-        let theirs = o.character_types().expect("op 21's types");
+        let theirs = o.character_types().expect("op 25's types");
         assert_eq!(theirs.len(), chars.types.len(), "{db}: the type count");
         for (t, m) in theirs.iter().zip(&chars.types) {
             assert_eq!(t.name.as_deref(), Some(m.name.as_slice()), "{db}: a type's name");
@@ -235,7 +235,7 @@ fn every_character() {
             }
             v
         };
-        assert_eq!(o.anims().expect("op 22's scripts"), motion_list, "{db}: the motion scripts");
+        assert_eq!(o.anims().expect("op 26's scripts"), motion_list, "{db}: the motion scripts");
         nanims += motion_list.len();
         let anims: Vec<&Vec<u8>> = motion_list.iter().filter(|a| a.1 > 1).map(|a| &a.0).collect();
         let held: Vec<usize> = (0..cast.chars.types.len())
@@ -257,7 +257,7 @@ fn every_character() {
             };
             let theirs = o
                 .character(&cast.chars.types[ty].name, name.as_bytes(), control as u32, &m)
-                .expect("op 21");
+                .expect("op 25");
             let mut mine = cast.make(&mut e.assets, &w, ty, name.as_bytes(), control, &m).expect("made");
             let mut out = vec![];
             cnode_diff(&theirs.node, &mine.node, mine.mesh.as_ref(), "", &mut out);
@@ -287,10 +287,10 @@ fn every_character() {
                 out.push(format!("aux {:?}\n   vs {:?}", ta, ma));
             }
             let _ = part_diff;
-            // the pose: op 22 with OrientParts and BuildMatrixPalette
+            // the pose: op 26 with OrientParts and BuildMatrixPalette
             let anim = anims[(k * 37) % anims.len()];
             for t in [0.3f32, 0.8] {
-                let tp = o.pose(theirs.index, anim, t, 3).expect("op 22");
+                let tp = o.pose(theirs.index, anim, t, 3).expect("op 26");
                 let (a, c) = cast.motion.as_ref().unwrap().find(anim).unwrap();
                 let common = if a == 0 {
                     &cast.motion.as_ref().unwrap().common.commons[c]
@@ -359,9 +359,9 @@ fn every_character() {
         }
         nmaps += 1;
     }
-    eprintln!("characters (op 21): {nmaps} maps, {nseals} SEALs ({nnodes} nodes), {bad} differ");
+    eprintln!("characters (op 25): {nmaps} maps, {nseals} SEALs ({nnodes} nodes), {bad} differ");
     eprintln!(
-        "poses (op 22): {nanims} scripts listed; {nparts} parts moved, {nmat} node matrices equal ({nunknown} on the creation pose, not known here), {npal} palette matrices equal ({npal_unknown} not known); a later time moved {nmoved} of {nseals} palettes"
+        "poses (op 26): {nanims} scripts listed; {nparts} parts moved, {nmat} node matrices equal ({nunknown} on the creation pose, not known here), {npal} palette matrices equal ({npal_unknown} not known); a later time moved {nmoved} of {nseals} palettes"
     );
     assert!(nseals == 0 || nmoved > 0, "negative control: a later time never moved a pose");
     assert_eq!(bad, 0);

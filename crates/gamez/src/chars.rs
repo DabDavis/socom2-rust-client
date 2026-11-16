@@ -2,7 +2,7 @@
 //! constructor from a base), `zseal/seal_cfg.cpp`'s body-part ids (`func_0058CC30`, `func_0058CB30`,
 //! `func_0058CA60`) and the gear list -- what CMission::Init reads at the engine's start-up
 //! (`CCharacterType::Open("character.rdr")`) and a mission's SEALs and AIs are made from (oracle
-//! op 21).
+//! op 25).
 //!
 //! The ids are handed out in the order the game asks for them, so a [`BodyIds`] is one per
 //! engine run: the motion archive's read, character.rdr's body items, gear nodes and gears, then
@@ -384,7 +384,7 @@ pub struct MeshLods {
     pub matrices: u32,
 }
 
-/// A SEAL as op 21 sees it.
+/// A SEAL as op 25 sees it.
 #[derive(Clone, Debug)]
 pub struct Seal {
     pub ty: usize,
@@ -534,7 +534,7 @@ impl Cast {
 
     /// `ftsCreateSeal(type, name, control)` then LoadVehicle's `SetName` and `TeleportTo(m)`:
     /// the SEAL's node tree, mesh levels and parts. `None` where the game makes none (no type
-    /// model in the world). Not modelled (none of it reaches the tree op 21 reports): the AI, the
+    /// model in the world). Not modelled (none of it reaches the tree op 25 reports): the AI, the
     /// kit's item models, the DIs' boxes and materials (only the has-DI bit), the shadow.
     pub fn make(&mut self, assets: &mut Assets, world: &World, ty: usize, name: &[u8], control: Control, m: &[f32; 16]) -> Option<Seal> {
         let t = self.chars.types[ty].clone();

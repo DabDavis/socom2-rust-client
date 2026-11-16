@@ -589,7 +589,7 @@ impl Oracle {
         st == 1 && r.i() != 0
     }
 
-    /// Op 21 with no type: character.rdr's types as CCharacterType::Open read them, each (name,
+    /// Op 25 with no type: character.rdr's types as CCharacterType::Open read them, each (name,
     /// model, texture asset, whether the loaded world holds the model).
     pub fn character_types(&mut self) -> Option<Vec<OracleCharType>> {
         let mut p = s(b"");
@@ -598,7 +598,7 @@ impl Oracle {
         for v in IDENTITY {
             p.extend(v.to_le_bytes());
         }
-        let (st, mut r) = self.call(21, &p);
+        let (st, mut r) = self.call(25, &p);
         if st != 1 {
             return None;
         }
@@ -614,7 +614,7 @@ impl Oracle {
         )
     }
 
-    /// Op 21: `ftsCreateSeal(type, name, control)` in the loaded world, then `TeleportTo(matrix)`.
+    /// Op 25: `ftsCreateSeal(type, name, control)` in the loaded world, then `TeleportTo(matrix)`.
     pub fn character(&mut self, ty: &[u8], name: &[u8], control: u32, matrix: &[f32; 16]) -> Option<OracleCharacter> {
         let mut p = s(ty);
         p.extend(s(name));
@@ -622,7 +622,7 @@ impl Oracle {
         for v in matrix {
             p.extend(v.to_le_bytes());
         }
-        let (st, mut r) = self.call(21, &p);
+        let (st, mut r) = self.call(25, &p);
         if st != 1 {
             return None;
         }
@@ -657,14 +657,14 @@ impl Oracle {
         })
     }
 
-    /// Op 22 with SEAL -1: the motion scripts both archives read, each (name, frames, looped,
+    /// Op 26 with SEAL -1: the motion scripts both archives read, each (name, frames, looped,
     /// archive: 1 the common, 2 the map's).
     pub fn anims(&mut self) -> Option<Vec<OracleScript>> {
         let mut p = (-1i32).to_le_bytes().to_vec();
         p.extend(s(b""));
         p.extend(0f32.to_le_bytes());
         p.extend(0u32.to_le_bytes());
-        let (st, mut r) = self.call(22, &p);
+        let (st, mut r) = self.call(26, &p);
         if st != 1 {
             return None;
         }
@@ -675,14 +675,14 @@ impl Oracle {
         )
     }
 
-    /// Op 22: the SEAL op 21 made posed by one motion script at a fraction (`func_00577DF0`;
+    /// Op 26: the SEAL op 25 made posed by one motion script at a fraction (`func_00577DF0`;
     /// flag 1 OrientParts after, 2 BuildMatrixPalette).
     pub fn pose(&mut self, index: i32, anim: &[u8], t: f32, flags: u32) -> Option<OraclePose> {
         let mut p = index.to_le_bytes().to_vec();
         p.extend(s(anim));
         p.extend(t.to_le_bytes());
         p.extend(flags.to_le_bytes());
-        let (st, mut r) = self.call(22, &p);
+        let (st, mut r) = self.call(26, &p);
         if st != 1 {
             return None;
         }
@@ -866,9 +866,9 @@ pub struct OracleWorldFrame {
 }
 
 /// Op 18's grid.
-/// A motion script op 22 lists: (name, frames, looped, archive).
+/// A motion script op 26 lists: (name, frames, looped, archive).
 pub type OracleScript = (Vec<u8>, i32, bool, i32);
-/// Op 21's visual: (type, flags, a sub-mesh's (matrix index, mesh)).
+/// Op 25's visual: (type, flags, a sub-mesh's (matrix index, mesh)).
 pub type OracleCVisual = (i32, u32, Option<(i32, i32)>);
 
 pub const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
@@ -881,7 +881,7 @@ pub struct OracleCharType {
     pub held: bool,
 }
 
-/// Op 21's node.
+/// Op 25's node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OracleCNode {
     pub name: Option<Vec<u8>>,

@@ -140,8 +140,31 @@ that cannot fail will lie).
     CPipe::Flush left both indices) and `PLAT_VSYNC_HZ=0` (zVid_Swap waits a VBlank).
   - zVid_Swap's zSysFifoEnable spins while VIF1's channel runs: the tick's zSysFifoEnd (its END tag)
     stops it -- call it first, as CCoreState::Tick does.
-- `chars` / `motion` (ops 21, 22: characters). Their traps:
-  - **Op 14 does not unload a world op 21 made a SEAL in** (refused: status 0): one oracle per map.
+- **The front end** (`ui`, ops 21-24; README's rows). Its traps:
+  - The disc ships one locale, STATES; the port's `GetLanguage()` answers it (0). The tables'
+    `m_last` caches cross tables (CStringTables::Find(id) answers the last entry found when the id
+    matches, whatever its table): harmless while the tables' ids do not overlap (UIMn 1-1441, UIMPX
+    2100+, UIX 2201+, HUDC 60000+).
+  - C2DString's packet writer leaves words unwritten (UV's upper pair, the first corner's Z and
+    ADC, the halves above X and Y, the cnt tag's address): the scratchpad's history -- build in a
+    `pkt::spr::Spr` shared with everything else the frame kicks, never in fresh memory.
+  - `s_prim` is c2dstring.cpp's static: the first transparent string's flush ORs alpha blending in
+    FOR GOOD (`string::Statics`); the constructor makes every string transparent, so 0x15E is the
+    steady state, 0x11E only before the first.
+  - `C2DString::GetSpacing` (a newline's step) and the HUD's two row offsets (`s_yoffset0/1`, 0 in
+    the front end; the HUD sets and resets them) are not in the decomp: strings with a newline are
+    refused, the offsets passed in `Screen`.
+  - The oracle's start-up does not run CMission::Init: op 22 registers its reader archives
+    (run/ui and run's readerc.zar) before reading fonts.rdr. A face's texture no loaded library
+    holds is a null handle with height 0 (font_titlebar_01's texture lives in the ui libraries).
+  - The port's front end is NOT field-deterministic before the main menu (the memory card's
+    thread: dlgMenu at field 752, 756 or 757 across runs); after it, on `PLAT_PAD_FIELDS=1`, the
+    screens arrive at the same fields. Record windows inside a screen's steady state.
+  - A top-level TEXT object's string is drawn at its design XPOS/YPOS (the probe finds the packets
+    verbatim); a child's place is its parent node's, and a script can replace a caption
+    (`DescriptionText`): neither is modelled yet.
+- `chars` / `motion` (ops 25, 26: characters). Their traps:
+  - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance
     list holding a freed node); the rest of Close is not run and which part matters is not known.
   - Body-part ids are handed out in the game's order for the whole run (`BodyIds`: skel_root 0,
@@ -152,7 +175,7 @@ that cannot fail will lie).
   - `Acquire` sets mode 2 (bits 16-17 of word 0x58) on the type's and each gear's LIBRARY model:
     InitNodeParams copies those bits into every later instance.
   - A cloned mesh's levels carry host pointers (SetMeshBuffer: the buffer, each palette matrix,
-    each data select's address): op 21 sends them made symbolic again, which is exactly the source
+    each data select's address): op 25 sends them made symbolic again, which is exactly the source
     model's head as hookupMesh left it; a resolved texture select (5) is compared by kind.
   - RenderMesh and BuildMatrixPalette write the palette through the uncached mirror (`| 0x20000000`):
     the port's heap has none (decomp `Z_UNCACHED`). The palette is `sceVu0MulMatrix(top, parent,
@@ -165,7 +188,7 @@ that cannot fail will lie).
   - A made SEAL's parts already hold the anim set's bind pose (`func_0058C600`: BindAnimSet, the top
     blend's first anim -- animset.rdr, not written): a part no script has moved is not known here
     (`Part::known`, `Node::unknown`), and its node after OrientParts is not compared.
-  - The port draws characters (`client --example charpic`: ops 21, 22, 19 into
+  - The port draws characters (`client --example charpic`: ops 25, 26, 19 into
     `~/.cache/socom-chars/`); the Rust frame does not yet (`pkt` refuses RenderMesh).
 - **Speed** (the viewer's frame; README's table). Its traps:
   - `perf` is not allowed here (perf_event_paranoid 3) and the box is shared: wall-clock numbers
