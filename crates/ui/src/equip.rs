@@ -222,17 +222,17 @@ pub enum UiValue {
     Str(Vec<u8>),
 }
 
-/// `CUIVarManager`: the variables by name, each with its longevity (TEMPORARY 0, PERSISTENT,
-/// PERMANENT above it: `Add` only raises it, and a value is not set over either of the two).
+/// `CUIVarManager`: the variables by name, each with its longevity (zui.h's UIVAR_LONGEVITY:
+/// `Add` only raises it, and a value is not set over a PERSISTENT or PERMANENT one).
 #[derive(Clone, Debug, Default)]
 pub struct UiVars {
     pub vars: Vec<(Vec<u8>, UiValue, u8)>,
 }
 
-/// `UIVL_TEMPORARY`, `UIVL_PERSISTENT`, `UIVL_PERMANENT`.
-pub const UIVL_TEMPORARY: u8 = 0;
-pub const UIVL_PERSISTENT: u8 = 1;
+/// zui.h's `UIVL_TEMPORARY`, `UIVL_PERMANENT`, `UIVL_PERSISTENT` (`UIVL_DORMANT` 0).
+pub const UIVL_TEMPORARY: u8 = 1;
 pub const UIVL_PERMANENT: u8 = 2;
+pub const UIVL_PERSISTENT: u8 = 3;
 
 impl UiVars {
     pub fn find(&self, name: &[u8]) -> Option<&UiValue> {
