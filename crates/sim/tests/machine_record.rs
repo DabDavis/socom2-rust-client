@@ -1,14 +1,15 @@
 //! The blend machine (lane S4, `sim::machine`, `sim::mrun`) held to the port's records made with the
 //! machine's lines (socom-port `tools/sim_record.sh` after its lane S4 commit: `[sim] k<phase>`,
-//! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s4-{walk,turn,move,stance,slope}1 and
-//! s4-wall2-1.
+//! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s8-{walk,turn,move,stance,slope,wall2}-1
+//! (lane S8: re-recorded on the port's newlib rand with PickVariant bracketed -- its weighted picks
+//! made here from the record's draws).
 use sim::{machine, mrun, record};
 
 #[test]
 fn machine_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_MACHINE_RECS").unwrap_or_else(|_| {
-        ["s4-walk1", "s4-turn1", "s4-move1", "s4-stance1", "s4-slope1", "s4-wall2-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-move-1", "s8-stance-1", "s8-slope-1", "s8-wall2-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -68,6 +69,7 @@ fn machine_records() {
             water,
             step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
             picks: Default::default(),
+            draws: Default::default(),
         };
         println!("{dir}: set {set} {:?}", String::from_utf8_lossy(sets.names()[set]));
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
@@ -104,7 +106,11 @@ fn machine_records() {
         let mut vel = free.vel.clone();
         let last = free.stretches.last().map_or(0, |s| s.0 + s.1);
         // (and the record's last frame, cut off by the run's end: no pad line, the machine stops)
-        for f in rec.frames.iter().filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty())) {
+        for f in rec
+            .frames
+            .iter()
+            .filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty()))
+        {
             if let Some(b) = &f.phases[1] {
                 vel.insert(f.n, b.vel_m);
             }
@@ -127,7 +133,21 @@ fn machine_records() {
             c.pos_first_diff
         );
         let all = std::env::var("MACHINE_ASSERT").as_deref() != Ok("0");
+        println!(
+            "{dir} PickVariant: bracketed {} -- picks made from the port's draws {}, equal {}, the port's not made {}; first {:?}",
+            free.variant_lines, free.draws, free.draws_same, free.draws_left, free.first_draw_diff
+        );
         if all {
+            assert!(
+                free.variant_lines,
+                "{dir}: a record without PickVariant's brackets (made before lane S8)"
+            );
+            assert_eq!(
+                (free.draws_same, free.draws_left),
+                (free.draws, 0),
+                "{dir}: PickVariant's picks {:?}",
+                free.first_draw_diff
+            );
             assert!(free.refused.is_empty(), "{dir}: refused {:?}", free.first_refused);
             assert_eq!(free.a_same, free.frames, "{dir}: after PreTick");
             assert_eq!(free.b_same, free.ticked, "{dir}: after Tick");
@@ -145,6 +165,7 @@ fn machine_records() {
             moves: cx.moves,
             types: cx.types.clone(),
             picks: Default::default(),
+            draws: Default::default(),
             ..cx
         };
         let n = mrun::run(&rec, &cx2, false, Some((&mut col, &mut vu0)));
@@ -156,6 +177,35 @@ fn machine_records() {
             assert!(
                 n.first_vel_diff.is_some() || n.first_b_diff.is_some(),
                 "{dir}: the easing made no difference"
+            );
+        }
+        // negative control (lane S8): every PickVariant draw moved half the generator's range -- the
+        // picks made from them differ from the port's
+        let mut rec3 = rec.clone();
+        for f in &mut rec3.frames {
+            for v in &mut f.variants {
+                for r in &mut v.rand {
+                    *r = ((*r as u32 + 0x4000_0000) & 0x7FFF_FFFF) as i32;
+                }
+            }
+        }
+        let cx3 = machine::Ctx {
+            ease,
+            moves: cx2.moves,
+            types: cx2.types.clone(),
+            picks: Default::default(),
+            draws: Default::default(),
+            ..cx2
+        };
+        let n3 = mrun::run(&rec3, &cx3, false, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir}: negative control (the draws moved): picks {} of {} equal, first {:?}",
+            n3.draws_same, n3.draws, n3.first_draw_diff
+        );
+        if all && free.draws > 0 {
+            assert!(
+                n3.draws_same < n3.draws || n3.first_draw_diff.is_some(),
+                "{dir}: the draws made no difference"
             );
         }
     }

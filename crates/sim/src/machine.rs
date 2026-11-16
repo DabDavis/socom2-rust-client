@@ -303,6 +303,58 @@ pub struct Ctx<'a> {
     /// the scripts the record's blends hold, by anim id -- set per phase by the caller; a draw with
     /// no pick is refused.
     pub picks: std::cell::RefCell<Vec<(i16, ScriptRef)>>,
+    /// Lane S8: PickVariant's draws -- when set, every weighted pick is made here from the
+    /// record's `rand()` draw (the `[rand]` line inside the port's PickVariant) in place of
+    /// [`Ctx::picks`]; the record's answer is checked.
+    pub draws: std::cell::RefCell<Option<Draws>>,
+}
+
+/// The record's weighted PickVariant draws for a phase, consumed in order ([`Ctx::draws`]).
+#[derive(Clone, Debug, Default)]
+pub struct Draws {
+    /// (kind, the draw, the port's pick)
+    pub queue: std::collections::VecDeque<(i32, i32, i32)>,
+    /// Picks made here, equal to the port's, the first that is not.
+    pub made: usize,
+    pub same: usize,
+    pub first_diff: Option<String>,
+    /// The port's pick of the draw last taken.
+    expect: i32,
+    /// The record's frame (for the report).
+    pub frame: usize,
+}
+
+impl Draws {
+    /// The weighted draws of the record's PickVariant calls of a phase.
+    pub fn of(vs: &[crate::record::Variant], phase: usize) -> Draws {
+        Draws {
+            queue: vs
+                .iter()
+                .filter(|v| v.phase == phase && !v.rand.is_empty())
+                .map(|v| (v.kind, v.rand[0], v.result))
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn take(&mut self, kind: i32) -> R<i32> {
+        let (k, r, e) = self
+            .queue
+            .pop_front()
+            .ok_or("a weighted draw the port's PickVariant did not make")?;
+        if k != kind {
+            return Err("a weighted draw of another kind than the port's");
+        }
+        self.expect = e;
+        Ok(r)
+    }
+    fn check(&mut self, got: i32) {
+        self.made += 1;
+        if got == self.expect {
+            self.same += 1;
+        } else if self.first_diff.is_none() {
+            self.first_diff = Some(format!("picked {got}, the port's {}", self.expect));
+        }
+    }
 }
 
 /// dynamics.rdr's values the machine reads, over the constructor's (fts_ovl2statics.cpp): the
@@ -335,6 +387,16 @@ impl Ctx<'_> {
     }
     /// `GetScript(type, kind)`; a weighted draw from [`Ctx::picks`].
     fn script(&self, ty: i32, kind: i32) -> R<Option<ScriptRef>> {
+        if self.draws.borrow().is_some() && self.sets.weighted(self.set, ty, kind) {
+            let mut d = self.draws.borrow_mut();
+            let d = d.as_mut().unwrap();
+            let s = self.sets.get_script_drawn(self.set, ty, kind, &mut || d.take(kind))?;
+            d.check(s.map_or(-1, |s| s.1 as i32));
+            return Ok(s.map(|(st, rdr)| ScriptRef {
+                arch: st as u8,
+                rdr: rdr as u16,
+            }));
+        }
         if self.sets.weighted(self.set, ty, kind) {
             return self.pick(ty).map(Some);
         }
@@ -353,6 +415,13 @@ impl Ctx<'_> {
     }
     /// `PickVariant(type, kind)`; a weighted draw from [`Ctx::picks`].
     fn pick_variant(&self, ty: i32, kind: i32) -> R<i32> {
+        if self.draws.borrow().is_some() && self.sets.weighted(self.set, ty, kind) {
+            let mut d = self.draws.borrow_mut();
+            let d = d.as_mut().unwrap();
+            let v = self.sets.pick_variant_drawn(self.set, ty, kind, &mut || d.take(kind))?;
+            d.check(v);
+            return Ok(v);
+        }
         if self.sets.weighted(self.set, ty, kind) {
             return Ok(self.pick(ty)?.rdr as i32);
         }
@@ -579,7 +648,9 @@ impl Body {
             }
             // a weighted draw the record shows no outcome of (the blend popped again within the
             // phase: ClearStack's walk down): the script left unknown -- any later read refuses
-            Err(_) if cx.sets.weighted(cx.set, rep.id as i32, self.weapon_id) => self.top_mut()?.anims[0].script = None,
+            Err(_) if cx.draws.borrow().is_none() && cx.sets.weighted(cx.set, rep.id as i32, self.weapon_id) => {
+                self.top_mut()?.anims[0].script = None
+            }
             Err(e) => return Err(e),
         }
         let special = [

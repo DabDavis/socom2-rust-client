@@ -27,6 +27,14 @@ type R<T> = Result<T, &'static str>;
 #[derive(Debug, Default)]
 pub struct Report {
     pub frames: usize,
+    /// Lane S8: the record brackets PickVariant (its draws are taken from it, not the stacks);
+    /// weighted picks made here from the port's draws, equal to the port's, the port's draws not
+    /// made here; the first difference.
+    pub variant_lines: bool,
+    pub draws: usize,
+    pub draws_same: usize,
+    pub draws_left: usize,
+    pub first_draw_diff: Option<(usize, String)>,
     /// Frames the body's PreTick ran (UpdateStance) and Tick's anim step ran.
     pub pre: usize,
     pub ticked: usize,
@@ -433,6 +441,34 @@ fn env_for<'a, 'w>(cx: &'a Ctx, a: &Phase, f: &Frame, seen: usize, world: &'a mu
     }
 }
 
+/// Lane S8: the phase's weighted PickVariant draws from the record (when it brackets them), the last
+/// phase's tallied first: picks made and equal, the port's draws this side did not make.
+fn set_draws(cx: &Ctx, f: &Frame, phase: usize, r: &mut Report) {
+    tally_draws(cx, f.n, r);
+    if r.variant_lines {
+        let mut d = crate::machine::Draws::of(&f.variants, phase);
+        d.frame = f.n;
+        *cx.draws.borrow_mut() = Some(d);
+    }
+}
+
+/// The last phase's draws into the report.
+pub fn tally_draws(cx: &Ctx, _n: usize, r: &mut Report) {
+    if let Some(d) = cx.draws.borrow_mut().take() {
+        let n = d.frame;
+        r.draws += d.made;
+        r.draws_same += d.same;
+        r.draws_left += d.queue.len();
+        if let Some(e) = d.first_diff {
+            note(&mut r.first_draw_diff, n, || e);
+        } else if !d.queue.is_empty() {
+            note(&mut r.first_draw_diff, n, || {
+                format!("{} draws of the port's not made", d.queue.len())
+            });
+        }
+    }
+}
+
 fn frame(
     world: &mut World,
     s: &mut Body,
@@ -492,6 +528,7 @@ fn frame(
             .collect()
     };
     *cx.picks.borrow_mut() = picks(ka);
+    set_draws(cx, f, 0, r);
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
@@ -557,6 +594,7 @@ fn frame(
     if tick {
         r.ticked += 1;
         *cx.picks.borrow_mut() = picks(kb);
+        set_draws(cx, f, 1, r);
         s.action_jump = kb.action_jump;
         s.airborne = kb.airborne;
         let saved0 = s.stack.saved;
@@ -757,7 +795,10 @@ pub fn run_posed(rec: &Record, cx: &Ctx, world: World, along: Option<f32>) -> Re
 
 fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool, along: Option<f32>) -> Report {
     SLACK.with(|s| *s.borrow_mut() = cx.slack);
-    let mut r = Report::default();
+    let mut r = Report {
+        variant_lines: rec.variant_lines,
+        ..Default::default()
+    };
     let mut state: Option<(Body, crate::stance::Button)> = None;
     let mut stretch: Option<(usize, usize)> = None;
     let mut prev: Option<&Frame> = None;
@@ -830,6 +871,7 @@ fn run_with(rec: &Record, cx: &Ctx, resync: bool, mut world: World, posed: bool,
     if let Some(st) = stretch {
         r.stretches.push(st);
     }
+    tally_draws(cx, rec.frames.last().map_or(0, |f| f.n), &mut r);
     let _ = flag::LOOPED;
     r
 }

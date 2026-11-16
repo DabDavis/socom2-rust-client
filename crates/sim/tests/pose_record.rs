@@ -1,6 +1,6 @@
 //! The pose (lane S6, `sim::pose`) held to the port's records made with the pose's lines
 //! (socom-port `PLAT_POSE_TRACE=1 tools/sim_record.sh`: `[sim] PN`, `P<q|r|b|d>`). SOCOM_POSE_RECS,
-//! default ~/.cache/socom-sim/s6-{walk,turn,stance,move,slope}1.
+//! default ~/.cache/socom-sim/s8-{walk,turn,stance,move,slope}-1 (lane S8: the newlib rand).
 //!
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
@@ -39,7 +39,7 @@ pub fn motion_with(files: &mut gamez::files::Files, rec: &record::Record, weapon
 fn pose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -214,7 +214,7 @@ fn pose_records() {
 fn pose_free() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s6-walk1", "s6-turn1", "s6-stance1", "s6-move1", "s6-slope1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -266,6 +266,7 @@ fn pose_free() {
             water,
             step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
             picks: Default::default(),
+            draws: Default::default(),
         };
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
@@ -291,6 +292,11 @@ fn pose_free() {
             r.pins_same, r.pins, r.first_pin_diff
         );
         all_ok &= r.pins_same == r.pins;
+        println!(
+            "{dir}: PickVariant from the port's draws: bracketed {}, made {}, equal {}, not made {}; first {:?}",
+            r.variant_lines, r.draws, r.draws_same, r.draws_left, r.first_draw_diff
+        );
+        all_ok &= r.variant_lines && r.draws_same == r.draws && r.draws_left == 0;
         for (k, d) in r.first_pose_diff.iter().enumerate() {
             if let Some((n, d)) = d {
                 println!("  stage {}: first diff frame {n}: {d}", ["q", "r", "b", "d"][k]);
@@ -426,6 +432,7 @@ fn pose_free() {
             moves: sets.move_blends(set, &m2, csl),
             types: rec.types.clone(),
             picks: Default::default(),
+            draws: Default::default(),
             ..cx
         };
         let n = sim::mrun::run_posed(&rec, &cx2, Some((&mut col, &mut vu0)), Some(rd(0x3F3430)));

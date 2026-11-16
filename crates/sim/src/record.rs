@@ -278,6 +278,21 @@ pub struct Frame {
     /// Lane S6's `P<tag>` lines (PLAT_POSE_TRACE): the player's parts after func_00577EA0 (`q`),
     /// Tick_0 (`r`), Tick (`b`) and PrePostTick (`d`).
     pub pose: Vec<(char, PoseLine)>,
+    /// Lane S8's `V` lines (the port's CAnimTypeRec::PickVariant bracketed under the player's
+    /// entity ticks): every call, in order, with the `[rand]` draw made inside it (PLAT_RAND_TRACE).
+    pub variants: Vec<Variant>,
+}
+
+/// One PickVariant call of the player's tick (`[sim] Vb`, its `[rand]` lines, `[sim] V <kind>
+/// <result>`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Variant {
+    /// The phase lines (a..e) printed before it this frame: 0 in PreTick, 1 in Tick, ...
+    pub phase: usize,
+    /// The draws made inside it: none for a group of fewer than two anims, one for a weighted one.
+    pub rand: Vec<i32>,
+    pub kind: i32,
+    pub result: i32,
 }
 
 impl Frame {
@@ -424,6 +439,9 @@ pub struct Record {
     /// its character type's name and model when the line has them.
     pub parts: Vec<(i32, i32, String)>,
     pub char_type: Option<(String, String)>,
+    /// Lane S8: the record brackets PickVariant (`Vb`/`V` lines) and traces rand (`[rand]`).
+    pub variant_lines: bool,
+    pub rand_lines: bool,
 }
 
 fn f3(t: &[&str]) -> Option<[f32; 3]> {
@@ -628,7 +646,20 @@ fn phase(t: &[&str]) -> Option<Phase> {
 /// ignored; a frame cut short by the run's end is kept as far as it got).
 pub fn parse(log: &str) -> Record {
     let mut r = Record::default();
+    // an open `Vb` bracket's draws; the phase lines seen this frame
+    let mut vb: Option<Vec<i32>> = None;
+    let mut seen = 0;
     for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[rand] ") {
+            r.rand_lines = true;
+            if let Some(d) = vb.as_mut()
+                && let Some(v) = rest.split(' ').nth(1).and_then(|v| v.parse().ok())
+                && !rest.starts_with("seed ")
+            {
+                d.push(v);
+            }
+            continue;
+        }
         let Some(rest) = line.strip_prefix("[sim] ") else { continue };
         let t: Vec<&str> = rest.split_whitespace().collect();
         let Some((&kind, t)) = t.split_first() else { continue };
@@ -673,8 +704,25 @@ pub fn parse(log: &str) -> Record {
                     f.mfc = t.get(6).and_then(|x| x.parse().ok()).unwrap_or(-1);
                 }
                 r.frames.push(f);
+                seen = 0;
+            }
+            "Vb" => {
+                r.variant_lines = true;
+                vb = Some(vec![]);
+            }
+            "V" => {
+                let g = |i: usize| t.get(i).and_then(|x| x.parse().ok());
+                if let (Some(f), Some(rand), Some(kind), Some(result)) = (r.frames.last_mut(), vb.take(), g(0), g(1)) {
+                    f.variants.push(Variant {
+                        phase: seen,
+                        rand,
+                        kind,
+                        result,
+                    });
+                }
             }
             "a" | "b" | "c" | "d" | "e" => {
+                seen += 1;
                 let i = (kind.as_bytes()[0] - b'a') as usize;
                 if let Some(f) = r.frames.last_mut() {
                     f.phases[i] = phase(t);
