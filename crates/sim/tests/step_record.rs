@@ -1,13 +1,13 @@
 //! The step after the move (lane S3, `sim::step`: func_005483D0) held to the port's records made with
 //! PLAT_DI_TRACE=1 (socom-port `tools/sim_record.sh`). SOCOM_STEP_RECS, default
-//! ~/.cache/socom-sim/fix-{walk,turn,move,stance}1.
+//! ~/.cache/socom-sim/fix-{walk,turn,move,stance,slope}1 and fix-wall2-1.
 use sim::{body, collide, material, record, step};
 
 #[test]
 fn step_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STEP_RECS").unwrap_or_else(|_| {
-        ["fix-walk1", "fix-turn1", "fix-move1", "fix-stance1"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
+        ["fix-walk1", "fix-turn1", "fix-move1", "fix-stance1", "fix-slope1", "fix-wall2-1"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
     });
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
