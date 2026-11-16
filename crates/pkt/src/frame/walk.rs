@@ -435,9 +435,6 @@ impl<'a> Frame<'a> {
         let mut visible = vec![];
         if std::env::var_os("MSTART_SETS").is_some() {
             eprintln!("[sets] fov mask {}", self.cam.fov_mask);
-            if let Some(m) = std::env::var("MSTART_FOVMASK").ok().and_then(|v| v.parse().ok()) {
-                self.cam.fov_mask = m;
-            }
         }
         let (found, common) = self.sets_test_fov(&mut visible)?;
         if std::env::var_os("MSTART_SETS").is_some() {
