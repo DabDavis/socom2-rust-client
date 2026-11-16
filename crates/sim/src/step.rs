@@ -453,24 +453,182 @@ pub struct CnpIn {
     pub m_2e0: f32,
     /// `m_last_altitude`: its polygon's flag word (0: none), its normal.
     pub alt_flags: u32,
+    pub alt_pos: P,
     pub alt_norm: P,
     /// `m_1100` (the ground hit held: `None` when its node is clear).
     pub hit_1100: Option<(P, P)>,
     /// `m_1120`'s node set.
     pub hit_1120: bool,
     pub animset_44d410: bool,
+    /// `m_velW` and `m_1344` (the slide's ground normal) as the frame began.
+    pub vel_w: P,
+    pub m_1344: P,
+}
+
+/// `CZSealBody::SealGetAltitude` (seal_env.cpp) and `SealProcessAltitude`'s choice: every ground hit
+/// under the point (`CWorld::GetAltitudes`: type 2, no characters, no node ignored), volumetric ones
+/// skipped, the highest no more than `f` over the point -- else the lowest -- and none over 20 above
+/// the node. A liquid's hit (HandleWater) is refused; the SEALs underfoot are not in this world.
+pub fn seal_get_altitude(
+    pos: &P,
+    f: f32,
+    node_y: f32,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+) -> Result<Option<Hit>, &'static str> {
+    let mut s = Set { word0: 2, tail: *pos, tip: *pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+    col.altitude(vu0, &mut s, std::ptr::null());
+    let top = pos[1] + f;
+    let mut best: Option<&Hit> = None;
+    let mut lowest: Option<&Hit> = None;
+    for h in &s.hits {
+        let mat = m.ex(m.of_poly(h.material()));
+        if mat.volumetric {
+            continue;
+        }
+        if mat.liquid {
+            return Err("a liquid underfoot (HandleWater)");
+        }
+        let y = h.pos[1];
+        if y <= top && best.is_none_or(|b| !(y < b.pos[1])) {
+            best = Some(h);
+        }
+        if lowest.is_none_or(|l| !(l.pos[1] < y)) {
+            lowest = Some(h);
+        }
+    }
+    let best = best.or(lowest);
+    Ok(best.filter(|b| b.pos[1] <= 20.0 + node_y).cloned())
+}
+
+/// HandleSliding's slide (OVL2 0x54EDF0): begun (`m_1340` 0) from the velocity across the ground
+/// along the slope, grown by gravity as the slope falls; the step down the slope, the ground found
+/// below each of the steps from 1 to 10 by 0.1 and the step's y taken to it (its material's
+/// FOOT_STEP_OFFSET over it). The slide's anim push (past a quarter of gravity) changes no step here.
+fn slide(
+    i: &CnpIn,
+    mut f44: P,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+) -> Result<P, &'static str> {
+    let g = d.gravity;
+    let mut m1340 = i.m_1340;
+    if m1340 == 0.0 {
+        let mut v = i.vel_w;
+        v[1] = 0.0;
+        let speed = normalize(&mut v);
+        let n = i.m_1344;
+        let mut side = [0f32; 3];
+        if n[0] != 0.0 && n[2] != 0.0 {
+            side[0] = 1.0;
+            side[2] = -n[0] / n[2];
+            normalize(&mut side);
+        } else if n[0] != 0.0 {
+            side[2] = 1.0;
+        } else {
+            side[0] = 1.0;
+        }
+        // sceVu0OuterProduct(c, side, n)
+        let mut c = [
+            side[1] * n[2] - n[1] * side[2],
+            side[2] * n[0] - n[2] * side[0],
+            side[0] * n[1] - n[0] * side[1],
+        ];
+        if !(c[1] <= 0.0) {
+            c = [-c[0], -c[1], -c[2]];
+        }
+        m1340 = speed * dot(&v, &c);
+    }
+    m1340 += (1.0 - i.m_1344[1]) * (g * i.dt);
+    let fall = m1340 * i.dt;
+    let k = fall * i.m_1344[1];
+    f44[0] = k * i.m_1344[0];
+    f44[2] = k * i.m_1344[2];
+    let pos = i.pos;
+    let mut step = 1.0f32;
+    let mut hit = None;
+    while hit.is_none() && step < 10.0 {
+        let p = add(&pos, &scale(&f44, step));
+        let mut q = p;
+        q[1] -= fall;
+        hit = seal_get_altitude(&q, fall.abs(), pos[1], m, col, vu0)?;
+        step += 0.1;
+    }
+    if let Some(h) = hit {
+        let y = h.pos[1] + m.ex(m.of_poly(h.material())).foot_step_offset;
+        f44[1] = y - pos[1];
+    }
+    Ok(f44)
+}
+
+/// `intersect2d` (int_shapes.cpp): where the vertical through `p` crosses the edge a-b in x and z.
+fn intersect2d(p: &P, a: &P, b: &P) -> Option<P> {
+    let e = sub(b, a);
+    let dd = sub(p, a);
+    let s = e[0] * dd[0] + e[2] * dd[2];
+    if s < -1e-5 || s <= 0.0 {
+        return None;
+    }
+    let d2 = sub(p, b);
+    let t = -(e[0] * d2[0] + e[2] * d2[2]);
+    if t < -1e-5 || t <= 0.0 {
+        return None;
+    }
+    Some(add(a, &scale(&sub(b, a), s / (t + s))))
+}
+
+/// `IntersectStruct::GetIntersectedEdgePoints`: the hit taken into its node's frame (BuildMTW's
+/// inverse), the polygon's edges the vertical through it crosses (`CDI::GetEdgeIntersects`: the
+/// highest and the lowest), back to the world. `None` where BuildMTW answers none or no edge is
+/// crossed.
+pub fn edge_points(h: &Hit) -> Option<(P, P)> {
+    let mtw = h.mtw?;
+    let inv = pkt::vu0::inverse_uniform_scale(&mtw);
+    let p = pkt::vu0::transform3(&inv, &h.pos);
+    let n = h.points.len();
+    if n < 3 {
+        return None;
+    }
+    let pt = |k: usize| [h.points[k][0], h.points[k][1], h.points[k][2]];
+    let mut pts = vec![];
+    let mut prev = n - 1;
+    for i in 0..n {
+        if let Some(q) = intersect2d(&p, &pt(prev), &pt(i)) {
+            pts.push(q);
+        }
+        prev = i;
+    }
+    let (mut hi, mut lo) = (*pts.first()?, *pts.first()?);
+    for q in &pts[1..] {
+        if q[1] > hi[1] {
+            hi = *q;
+        }
+        if q[1] < lo[1] {
+            lo = *q;
+        }
+    }
+    Some((pkt::vu0::transform3(&mtw, &hi), pkt::vu0::transform3(&mtw, &lo)))
 }
 
 /// `func_0054F330`: whether a ground hit stops the SEAL (its kind `m_bits28`, 4 with no polygon;
-/// kind 1 never; too steep: unless its edge drops under 4 for a SEAL not prone -- the edge points
-/// are not written: refused).
-fn ground_stops(flags: u32, norm: &P, d: &Dyn) -> Result<bool, &'static str> {
+/// kind 1 never; too steep: unless its edge drops under 4 for a SEAL not prone).
+fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: &Dyn) -> Result<bool, &'static str> {
     let kind = if flags == 0 { 4 } else { (flags >> 28) & 7 };
     if kind == 1 {
         return Ok(false);
     }
     if norm[1] < d.max_slope_cos {
-        return Err("a ground too steep (GetIntersectedEdgePoints)");
+        let Some(h) = hit else { return Err("a ground too steep, its polygon not found") };
+        if let Some((a, b)) = edge_points(h)
+            && st != 2
+            && a[1] - b[1] < 4.0
+        {
+            return Ok(false);
+        }
+        return Ok(true);
     }
     Ok(kind == 0)
 }
@@ -479,7 +637,13 @@ fn ground_stops(flags: u32, norm: &P, d: &Dyn) -> Result<bool, &'static str> {
 /// (airborne, held by a landing anim, 0x3DEF08 or 0x587F10), HandleSliding off a slide (the slide
 /// itself refused), the ground hit's push (`func_0054A6D0` on `m_1100`, 6 a standing SEAL's step).
 /// The step `m_f44` after them, or why not.
-pub fn cnp_tail(i: &CnpIn, d: &Dyn) -> Result<P, &'static str> {
+pub fn cnp_tail(
+    i: &CnpIn,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+) -> Result<P, &'static str> {
     let mut f44 = i.f44;
     let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
     if i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0 {
@@ -491,14 +655,20 @@ pub fn cnp_tail(i: &CnpIn, d: &Dyn) -> Result<P, &'static str> {
     }
     if i.ib & ib::CLIMB_OVER == 0 && !i.airborne {
         if i.alt_flags != 0 || i.alt_norm != [0.0; 3] {
-            if ground_stops(i.alt_flags, &i.alt_norm, d)? {
-                return Err("a slide (HandleSliding: SealGetAltitude)");
+            // the altitude's hit found again (the vertical through it, the hit at its point)
+            let mut q = Set { word0: 2, tail: i.alt_pos, tip: i.alt_pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+            col.altitude(vu0, &mut q, std::ptr::null());
+            let found = q.hits.iter().find(|h| bits(&h.pos) == bits(&i.alt_pos) && h.flags == i.alt_flags);
+            if ground_stops(i.alt_flags, &i.alt_norm, found, i.st, d)? {
+                f44 = slide(i, f44, d, m, col, vu0)?;
+            } else if i.ib & ib::EAD8 != 0 {
+                return Err("the slide's anim popped");
+            } else if i.m_1340 != 0.0 {
+                return Err("a landing off a slide (m_1340)");
             }
-        }
-        if i.ib & ib::EAD8 != 0 {
+        } else if i.ib & ib::EAD8 != 0 {
             return Err("the slide's anim popped");
-        }
-        if i.m_1340 != 0.0 {
+        } else if i.m_1340 != 0.0 {
             return Err("a landing off a slide (m_1340)");
         }
     } else if i.ib & ib::CLIMB_OVER == 0 && i.ib & ib::EAD8 != 0 {
@@ -624,12 +794,15 @@ pub fn run_chain(
             m_1350: a.mv.as_ref().map_or([0.0; 3], |v| v.m_1350),
             m_2e0: bmv.m_2e0,
             alt_flags: apq.alt_flags,
+            alt_pos: a.alt_pos,
             alt_norm: a.alt_norm,
             hit_1100: a.pp.as_ref().filter(|p| p.held[0]).map(|_| (apq.m_1100_pos, apq.m_1100_norm)),
             hit_1120: a.pp.as_ref().is_some_and(|p| p.held[1]),
             animset_44d410: bpp.animset_44d410,
+            vel_w: a.vel_w,
+            m_1344: apq.m_1344,
         };
-        let f44 = match cnp_tail(&ci, d) {
+        let f44 = match cnp_tail(&ci, d, m, col, vu0) {
             Ok(v) => v,
             Err(why) => {
                 refuse(&mut r, f.n, why);

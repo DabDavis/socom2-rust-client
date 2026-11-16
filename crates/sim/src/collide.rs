@@ -35,6 +35,12 @@ pub struct Hit {
     pub node: Vec<u8>,
     /// The node itself (for the caller's own tests: its matrix chain is not kept).
     pub node_ptr: *const Node,
+    /// `CNode::BuildMTW` of the hit node (its matrices up to the world's child, leaf first: `m =
+    /// node * m` from the unit matrix); `None` for a prop's model node (its parents never reach the
+    /// world: BuildMTW answers none).
+    pub mtw: Option<M44>,
+    /// The polygon's points (its node's frame).
+    pub points: Vec<[f32; 4]>,
 }
 
 impl Hit {
@@ -178,9 +184,23 @@ pub struct Collide<'w> {
     /// Polygons the camera's flag passed without the material's VOLUMETRIC test (not read here).
     pub camera_material: std::cell::Cell<usize>,
     pub refused: Option<Refused>,
+    /// The node matrices from the world's child down to the node being walked (none for a prop).
+    chain: Vec<M44>,
+    in_world: bool,
 }
 
 impl<'w> Collide<'w> {
+    fn mtw(&self) -> Option<M44> {
+        if !self.in_world {
+            return None;
+        }
+        let mut mm = m::IDENTITY;
+        for x in self.chain.iter().rev() {
+            mm = m::mul(x, &mm);
+        }
+        Some(mm)
+    }
+
     pub fn new(world: &'w World, assets: &'w Assets) -> Collide<'w> {
         Collide {
             world,
@@ -191,6 +211,8 @@ impl<'w> Collide<'w> {
             materials: None,
             camera_material: Default::default(),
             refused: None,
+            chain: vec![],
+            in_world: false,
         }
     }
 
@@ -501,6 +523,7 @@ impl<'w> Collide<'w> {
             return;
         }
         let mx = node.matrix();
+        self.chain.push(mx);
         let identity = is_identity(&mx);
         if !identity {
             self.push_mul(&mx);
@@ -535,7 +558,17 @@ impl<'w> Collide<'w> {
                 {
                     done = true;
                     let (pos, nrm) = Self::to_world(vu, self.top(), is, norm);
-                    s.hits.push(Hit { pos, norm: nrm, flags, index: i, node: node.name.clone(), node_ptr: node });
+                    let mtw = self.mtw();
+                    s.hits.push(Hit {
+                        pos,
+                        norm: nrm,
+                        flags,
+                        index: i,
+                        node: node.name.clone(),
+                        node_ptr: node,
+                        mtw,
+                        points: d.points.clone(),
+                    });
                 }
             }
         }
@@ -547,6 +580,7 @@ impl<'w> Collide<'w> {
         if !identity {
             self.stack.pop();
         }
+        self.chain.pop();
     }
 
     /// The cells' walk shared by `GetIntersect` and `GetAltitude`.
@@ -555,6 +589,7 @@ impl<'w> Collide<'w> {
         for (c, a) in self.walk() {
             let root = &self.world.tree.children[a];
             if a == c {
+                self.in_world = false;
                 for (pn, pm) in self.cell_props(c) {
                     if !is_identity(&pm) {
                         self.push_mul(&pm);
@@ -565,6 +600,7 @@ impl<'w> Collide<'w> {
                     }
                 }
             }
+            self.in_world = true;
             self.node_get(vu, root, root, s, ignore);
         }
     }
@@ -653,6 +689,7 @@ impl<'w> Collide<'w> {
                     }
                     done.iter_mut().for_each(|d| *d = None);
                     if a == c {
+                        self.in_world = false;
                         for (pn, pm) in self.cell_props(c) {
                             if !is_identity(&pm) {
                                 self.push_mul(&pm);
@@ -663,6 +700,7 @@ impl<'w> Collide<'w> {
                             }
                         }
                     }
+                    self.in_world = true;
                     self.node_batch(vu, ent, ent, sets, ignore, &mut done);
                 }
             }
@@ -698,6 +736,7 @@ impl<'w> Collide<'w> {
         }
         if !skip {
             let mx = node.matrix();
+            self.chain.push(mx);
             let identity = is_identity(&mx);
             if !identity {
                 self.push_mul(&mx);
@@ -756,7 +795,17 @@ impl<'w> Collide<'w> {
                     {
                         hit = true;
                         let (pos, nrm) = Self::to_world(vu, self.top(), is, norm);
-                        s.hits.push(Hit { pos, norm: nrm, flags, index: i, node: node.name.clone(), node_ptr: node });
+                        let mtw = self.mtw();
+                    s.hits.push(Hit {
+                        pos,
+                        norm: nrm,
+                        flags,
+                        index: i,
+                        node: node.name.clone(),
+                        node_ptr: node,
+                        mtw,
+                        points: d.points.clone(),
+                    });
                     }
                 }
             }
@@ -766,6 +815,7 @@ impl<'w> Collide<'w> {
             if !identity {
                 self.stack.pop();
             }
+            self.chain.pop();
         }
         for d in done.iter_mut() {
             if *d == Some(me) {
@@ -820,6 +870,8 @@ pub fn parse_di(line: &str, old: bool) -> Option<DiLine> {
             index: t.get(i + 8)?.parse::<i64>().ok()? as usize,
             node: t.get(i + 9)?.as_bytes().to_vec(),
             node_ptr: std::ptr::null(),
+            mtw: None,
+            points: vec![],
         });
         i += 10;
     }
