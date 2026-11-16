@@ -239,6 +239,8 @@ pub struct Phase {
     pub pp: Option<Pp>,
     pub pq: Option<Pq>,
     pub ib: Option<u32>,
+    /// `sw`: the controllers' switch (seal_control.cpp's data_003DF1B0, CSealCtrl::SetEnabled).
+    pub switch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -422,7 +424,9 @@ fn phase(t: &[&str]) -> Option<Phase> {
         })
     });
     let ib = at("ib").and_then(|c| u32::from_str_radix(c.first()?, 16).ok());
+    let switch = at("sw").and_then(|c| c.first().map(|x| b1(x)));
     Some(Phase {
+        switch,
         pp,
         pq,
         ib,

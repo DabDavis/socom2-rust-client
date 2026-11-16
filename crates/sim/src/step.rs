@@ -437,3 +437,253 @@ pub fn run(
     }
     r
 }
+
+/// What ComputeNextPosition reads after its step is made (`m_f44 = m_next_velw * dT`).
+#[derive(Clone, Debug)]
+pub struct CnpIn {
+    pub pos: P,
+    pub f44: P,
+    pub dt: f32,
+    pub st: i32,
+    pub ib: u32,
+    pub airborne: bool,
+    pub m_1340: f32,
+    pub m_1350: P,
+    /// `m_2e0` (the frame's time the push's run-down scales by).
+    pub m_2e0: f32,
+    /// `m_last_altitude`: its polygon's flag word (0: none), its normal.
+    pub alt_flags: u32,
+    pub alt_norm: P,
+    /// `m_1100` (the ground hit held: `None` when its node is clear).
+    pub hit_1100: Option<(P, P)>,
+    /// `m_1120`'s node set.
+    pub hit_1120: bool,
+    pub animset_44d410: bool,
+}
+
+/// `func_0054F330`: whether a ground hit stops the SEAL (its kind `m_bits28`, 4 with no polygon;
+/// kind 1 never; too steep: unless its edge drops under 4 for a SEAL not prone -- the edge points
+/// are not written: refused).
+fn ground_stops(flags: u32, norm: &P, d: &Dyn) -> Result<bool, &'static str> {
+    let kind = if flags == 0 { 4 } else { (flags >> 28) & 7 };
+    if kind == 1 {
+        return Ok(false);
+    }
+    if norm[1] < d.max_slope_cos {
+        return Err("a ground too steep (GetIntersectedEdgePoints)");
+    }
+    Ok(kind == 0)
+}
+
+/// ComputeNextPosition after the step is made, up to the player's wall step: the push `m_1350`
+/// (airborne, held by a landing anim, 0x3DEF08 or 0x587F10), HandleSliding off a slide (the slide
+/// itself refused), the ground hit's push (`func_0054A6D0` on `m_1100`, 6 a standing SEAL's step).
+/// The step `m_f44` after them, or why not.
+pub fn cnp_tail(i: &CnpIn, d: &Dyn) -> Result<P, &'static str> {
+    let mut f44 = i.f44;
+    let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
+    if i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0 {
+        if i.m_1350 != [0.0; 3] {
+            return Err("the push m_1350");
+        }
+        f44[0] += i.m_1350[0] * i.dt;
+        f44[2] += i.m_1350[2] * i.dt;
+    }
+    if i.ib & ib::CLIMB_OVER == 0 && !i.airborne {
+        if i.alt_flags != 0 || i.alt_norm != [0.0; 3] {
+            if ground_stops(i.alt_flags, &i.alt_norm, d)? {
+                return Err("a slide (HandleSliding: SealGetAltitude)");
+            }
+        }
+        if i.ib & ib::EAD8 != 0 {
+            return Err("the slide's anim popped");
+        }
+        if i.m_1340 != 0.0 {
+            return Err("a landing off a slide (m_1340)");
+        }
+    } else if i.ib & ib::CLIMB_OVER == 0 && i.ib & ib::EAD8 != 0 {
+        return Err("the slide's anim popped");
+    }
+    if let Some((hp, hn)) = i.hit_1100 {
+        if i.st == 2 {
+            return Err("the prone's ground push (the node's matrix)");
+        }
+        let p = add(&i.pos, &f44);
+        let r = 6.0f32;
+        let n = scale(&hn, -r);
+        let mut q = add(&p, &n);
+        q[1] = p[1];
+        // LineIntersectPlane(PlaneConstant(n, hit), n, p, q)
+        let dc = -(hn[0] * hp[0] + hn[1] * hp[1] + hn[2] * hp[2]);
+        let t = (-dc - (hn[0] * p[0] + hn[1] * p[1] + hn[2] * p[2]))
+            / (hn[0] * (q[0] - p[0]) + hn[1] * (q[1] - p[1]) + hn[2] * (q[2] - p[2]));
+        if t < 1.0 {
+            let push = scale(&hn, 0.7 * (r * (1.0 - t)));
+            for k in [0, 2] {
+                let v = push[k];
+                if v >= 0.0 {
+                    if f44[k] < v {
+                        f44[k] = v;
+                    }
+                } else if v < 0.0 && f44[k] > v {
+                    f44[k] = v;
+                }
+            }
+        }
+    }
+    if i.hit_1120 {
+        return Err("the held wall m_1120 (func_0054A3D0)");
+    }
+    Ok(f44)
+}
+
+/// The move chained (lane S3): on each frame the body ticked, the step `m_next_velw * dT` (the
+/// record's velM through the next quaternion on the VU0 program) through ComputeNextPosition's tail
+/// ([`cnp_tail`], against the `b` line's `m_f44`), then PrePostTick's step ([`step`], this side's
+/// collision over the frame's batch) onto the node -- against the `d` line's `m_gunner_pos` x and z.
+/// Tick's gate: the controllers' switch off (`sw` 0: a mission camera playing), CSealCtrl::Tick
+/// answers false and the body's Tick returns before its anim step, `m_f40` clear: PrePostTick does
+/// nothing (the position held).
+#[derive(Debug, Default)]
+pub struct ChainReport {
+    pub frames: usize,
+    /// frames the body's Tick returned at the controllers' switch (`m_f40` predicted clear)
+    pub switch_off: usize,
+    pub f40_same: usize,
+    pub f40_first_diff: Option<(usize, String)>,
+    pub cnp_same: usize,
+    pub cnp_first_diff: Option<(usize, String)>,
+    pub pos_same: usize,
+    pub pos_first_diff: Option<(usize, String)>,
+    pub held_same: usize,
+    pub refused: std::collections::BTreeMap<&'static str, usize>,
+    pub first_refused: Option<(usize, &'static str)>,
+}
+
+pub fn run_chain(
+    rec: &crate::record::Record,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+) -> ChainReport {
+    let mut r = ChainReport::default();
+    let refuse = |r: &mut ChainReport, n: usize, why: &'static str| {
+        *r.refused.entry(why).or_default() += 1;
+        r.first_refused.get_or_insert((n, why));
+    };
+    for f in &rec.frames {
+        let (Some(a), Some(b), Some(c), Some(dl)) = (&f.phases[0], &f.phases[1], &f.phases[2], &f.phases[3]) else {
+            continue;
+        };
+        let (Some(bpp), Some(cpp), Some(dpp), Some(cpq), Some(bmv), Some(cmv), Some(bq), Some(ibits), Some(sw)) =
+            (&b.pp, &c.pp, &dl.pp, &c.pq, &b.mv, &c.mv, &b.quad, b.ib, b.switch)
+        else {
+            continue;
+        };
+        r.frames += 1;
+        // Tick's gates before its anim step: m_doPostTick, the controller, its switch, a dead SEAL
+        let ticked = b.do_post_tick == Some(true) && sw && b.st != 8;
+        if !ticked && b.do_post_tick == Some(true) && !sw {
+            r.switch_off += 1;
+        }
+        if ticked == bpp.f40 {
+            r.f40_same += 1;
+        } else if r.f40_first_diff.is_none() {
+            r.f40_first_diff = Some((f.n, format!("ticked {ticked}, the port's m_f40 {} (st {})", bpp.f40, b.st)));
+        }
+        if !bpp.f40 {
+            // PrePostTick did nothing: the place held
+            if bits(&dpp.gunner_pos) == bits(&a.pp.as_ref().map_or([0.0; 3], |p| p.gunner_pos)) {
+                r.held_same += 1;
+            }
+            continue;
+        }
+        if bq.skip_move {
+            refuse(&mut r, f.n, "ComputeNextPosition skipped (m_1060_bit11)");
+            continue;
+        }
+        let Some(nv) = vu0.apply(&crate::body::Quat(bmv.next_quat), b.vel_m) else {
+            refuse(&mut r, f.n, "the VU0 program did not run");
+            continue;
+        };
+        if bits(&nv) != bits(&bmv.next_velw) {
+            refuse(&mut r, f.n, "m_next_velw not the record's (a fudge, a hold, the push)");
+            continue;
+        }
+        let f44 = nv.map(|x| x * f.dt);
+        let Some(apq) = &a.pq else { continue };
+        let ci = CnpIn {
+            pos: a.pos,
+            f44,
+            dt: f.dt,
+            st: b.st,
+            ib: ibits,
+            airborne: apq.airborne,
+            m_1340: a.pp.as_ref().map_or(0.0, |p| p.m_1340),
+            m_1350: a.mv.as_ref().map_or([0.0; 3], |v| v.m_1350),
+            m_2e0: bmv.m_2e0,
+            alt_flags: apq.alt_flags,
+            alt_norm: a.alt_norm,
+            hit_1100: a.pp.as_ref().filter(|p| p.held[0]).map(|_| (apq.m_1100_pos, apq.m_1100_norm)),
+            hit_1120: a.pp.as_ref().is_some_and(|p| p.held[1]),
+            animset_44d410: bpp.animset_44d410,
+        };
+        let f44 = match cnp_tail(&ci, d) {
+            Ok(v) => v,
+            Err(why) => {
+                refuse(&mut r, f.n, why);
+                continue;
+            }
+        };
+        if bits(&f44) == bits(&bmv.f44) {
+            r.cnp_same += 1;
+        } else if r.cnp_first_diff.is_none() {
+            r.cnp_first_diff = Some((f.n, format!("f44 {f44:?}, the port's {:?} (vu {:?})", bmv.f44, nv.map(|x| x * f.dt))));
+        }
+        // PostPreTick may halt the step (m_f44 zeroed): its c line's f44 taken when it differs
+        let f44 = if bits(&cmv.f44) != bits(&bmv.f44) { cmv.f44 } else { f44 };
+        let lines: Vec<crate::collide::DiLine> = f
+            .di
+            .iter()
+            .filter(|(seen, _)| *seen == 3)
+            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+            .filter(|x| x.kind == b'B')
+            .collect();
+        let mut sets: Vec<Set> = lines.iter().map(|x| x.set.clone()).collect();
+        let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
+        col.batch(vu0, &mut sets, &ign);
+        let probes: Vec<Set> = sets
+            .into_iter()
+            .filter(|s| s.ty() == 2 && s.ignore.as_deref() == Some(b"player".as_slice()))
+            .collect();
+        let i = StepIn {
+            node_pos: c.pos,
+            f44,
+            m_23c: c.sthr[0],
+            st: c.st,
+            ib: c.ib.unwrap_or(ibits),
+            animset_44d410: cpp.animset_44d410,
+            m_1340: cpp.m_1340,
+            m_1350: cmv.m_1350,
+            firepos: cpq.firepos,
+            bit_21c_2: cpq.bit_21c_2,
+            quat: c.quat,
+            next_quat: cmv.next_quat,
+            skip: false,
+            probes,
+        };
+        if let Some(why) = i.refused() {
+            refuse(&mut r, f.n, why);
+            continue;
+        }
+        let o = step(&i, d, m, col, vu0);
+        if o.gunner_xz.is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]])) {
+            r.pos_same += 1;
+        } else if r.pos_first_diff.is_none() {
+            r.pos_first_diff =
+                Some((f.n, format!("gunner {:?}, the port's {:?} (f44 {:?} -> {:?})", o.gunner_xz, dpp.gunner_pos, f44, o.f44)));
+        }
+    }
+    r
+}

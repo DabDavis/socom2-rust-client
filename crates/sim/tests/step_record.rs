@@ -39,5 +39,7 @@ fn step_records() {
         col.materials = Some(&mats);
         let r = step::run(&rec, &dy, &mats, &mut col, &mut vu0, std::env::var("STEP_HITS").as_deref() == Ok("record"));
         println!("{dir}: {r:#?}");
+        let c = step::run_chain(&rec, &dy, &mats, &mut col, &mut vu0);
+        println!("{dir} chained: {c:#?}");
     }
 }
