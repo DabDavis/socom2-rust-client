@@ -78,6 +78,36 @@ pub struct Body {
     pub firepos: [f32; 3],
     /// TurnSetup calls (lane S6: the foot pin's latches cleared), counted.
     pub turn_setups: u32,
+    /// Lane S8: the jump's and the fall's state (the record's `fl` and `pq` groups; the tick's
+    /// inputs until the fall is written here).
+    pub fall: Fall,
+}
+
+/// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fall {
+    pub m_133c: f32,
+    /// The wait before another jump (func_0057E1B0 sets 0.4).
+    pub m_135c: f32,
+    pub m_1360: f32,
+    pub m_1364: f32,
+    /// The velocity kept as a jump starts.
+    pub m_1350: [f32; 3],
+    pub bit9: bool,
+    pub bit10: bool,
+    pub bit14: bool,
+    /// `m_1344.y`: the ground's normal's height (the jump's slope test against max_slope's cosine).
+    pub m_1344_y: f32,
+    /// `m_1090`'s node set (a held hit: the jump in place).
+    pub held_1090: bool,
+    /// `m_velW` (the velocity the jump keeps).
+    pub vel_w: [f32; 3],
+    /// theCharacterDynamics' `m_maxSlopeCos`, `m_jumpFactor`, `m_gravity`.
+    pub max_slope_cos: f32,
+    pub jump_factor: f32,
+    pub gravity: f32,
+    /// A body carried (`m_carry`).
+    pub carry: bool,
 }
 
 impl Body {
@@ -445,6 +475,11 @@ pub trait Env {
     /// `m_root->m_pos.y < y` as Tick finds it (the last frame's pose, smoothed: InStateCrouch's run
     /// test before OKToStand).
     fn root_below(&mut self, b: &Body, y: f32) -> R<bool>;
+    /// `func_0057F150`: room over the head -- a camera-flagged ray 20 up from 1 over the head, on
+    /// the SEAL's axis (lane S8; refused where the env has no rays).
+    fn head_room(&mut self, _b: &Body) -> R<bool> {
+        Err("func_0057F150 (room over the head: PartInSpace and a camera-flagged ray): not written")
+    }
     /// What the world answered (rays cast, rays whose hits differ from a reference's, root tests
     /// taken from a reference): for the reports.
     fn stats(&self) -> [usize; 3] {
@@ -505,6 +540,94 @@ impl Body {
         }
         let b = cx.base(ty);
         Ok(if b >= 0 { b } else { ty })
+    }
+
+    /// `func_005B4340(seal, kind)` for the jump's kind 11: alive, out of state 8, no dead-carry blend
+    /// (func_00588030 / func_00587FE0: refused when they would answer), not in 0x3DEAE0 nor 0x3DEF08,
+    /// no ladder state; the kind's own tests (kind 11 has none past the common ones).
+    fn can_act_11(&self, cx: &Ctx) -> R<bool> {
+        if !self.alive || self.stack.state == 8 {
+            return Ok(false);
+        }
+        for n in ["EED0", "EED8", "EEE8", "EEF0", "EF00", "EEF8"] {
+            if self.is_current(cx, cx.t(n)) {
+                return Err("func_005B4340's dead and carry anims (func_00588030 / func_00587FE0): not written");
+            }
+        }
+        if self.is_current(cx, cx.t("EAE0")) {
+            return Ok(false);
+        }
+        if self.stack.state == 5 || self.top()?.state == 5 {
+            return Ok(false);
+        }
+        if self.is_current(cx, cx.t("EF08")) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `func_0054F6E0(seal, 1, 1, 1)`: on a ladder -- by its state, the top blend's, anim 46 or the
+    /// three ladder anims 0x3DEF50, 0x3DEF60, 0x3DEF40.
+    fn on_ladder(&self, cx: &Ctx) -> R<bool> {
+        Ok(self.stack.state == 5
+            || self.top()?.state == 5
+            || self.is_current(cx, 46)
+            || self.is_current(cx, cx.t("EF50"))
+            || self.is_current(cx, cx.t("EF60"))
+            || self.is_current(cx, cx.t("EF40")))
+    }
+
+    /// `func_0057E1B0`: the jump asked (lane S8). Not in the air nor within the last jump's wait, nor
+    /// on a slope steeper than max_slope, room over the head, kind 11 allowed, no body carried and out
+    /// of states 9 and 10, free to go on, off ladders; with the top blend's flag 0x40, slow (the
+    /// speed squared under 225) or on a held hit: the blends cleared to the base and the jump's anim
+    /// 0x3DEAE8 pushed in the state, the velocity kept; else anim 8 pushed in state 6 with the
+    /// jump's waits and speed (m_1360 0.1, m_135c 0.4, m_1364 = jump_factor * -0.4 * gravity), bits 9
+    /// set and 10 cleared, the velocity kept, bit 14 whether a blend came back.
+    pub fn jump(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        if self.airborne || !(self.fall.m_135c <= 0.0) {
+            return Ok(());
+        }
+        if self.fall.m_1344_y < self.fall.max_slope_cos {
+            return Ok(());
+        }
+        if !env.head_room(self)? {
+            return Ok(());
+        }
+        if !self.can_act_11(cx)? {
+            return Ok(());
+        }
+        if self.fall.carry || self.stack.state == 9 || self.stack.state == 10 {
+            return Ok(());
+        }
+        if !self.can_go_on(cx)? {
+            return Ok(());
+        }
+        if self.on_ladder(cx)? {
+            return Ok(());
+        }
+        if self.top()?.flags & 64 == 0 {
+            return Ok(());
+        }
+        let v = self.vel_m;
+        if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 225.0 || self.fall.held_1090 {
+            self.clear_to_base(cx, false)?;
+            let st = self.stack.state;
+            self.push(cx, cx.t("EAE8"), st, false)?;
+            self.fall.m_1350 = self.fall.vel_w;
+        } else {
+            let pushed = self.push(cx, 8, 6, false)?;
+            self.fall.m_1360 = 0.1;
+            self.fall.m_135c = 0.4;
+            self.fall.m_1364 = self.fall.jump_factor * (-0.4 * self.fall.gravity);
+            self.fall.bit9 = true;
+            self.fall.bit10 = false;
+            self.fall.m_1350 = self.fall.vel_w;
+            // (func_00588BC0 answers the top blend when it refuses, null only when PushBlend fails)
+            let _ = pushed;
+            self.fall.bit14 = true;
+        }
+        Ok(())
     }
 
     /// `func_00589900`: whether the SEAL may go on (offline: the network's bit clear).
@@ -1831,8 +1954,18 @@ impl Body {
         if self.overlay {
             return Err("the body's overlay (a reload's or the swap's): not written");
         }
+        // (Tick reads the top blend's type before the jump: a jump's push skips the anim step's
+        // end tests below)
+        let ty0 = self.top()?.anim_type;
         if self.action_jump {
-            return Err("the jump (func_0057E1B0): not written");
+            // Tick: under a top blend with flag 0x40, in a state other than the ladder's or the
+            // hang's, the jump taken (func_0057E1B0); else (the action held) refused
+            let st = self.stack.state;
+            if self.top()?.flags & 0x40 == 0 || st == 5 || st == 4 {
+                return Err("the jump asked off a looping top blend or on a ladder or a hang: not written");
+            }
+            self.action_jump = false;
+            self.jump(cx, env)?;
         }
         if self.airborne {
             return Err("airborne (PostCheckDIDown's cut and the fall): not written");
@@ -1841,7 +1974,7 @@ impl Body {
             return Err("the 0x3DEF08 anim's landing: not written");
         }
         self.fc80 = 1.0;
-        let ty = self.top()?.anim_type;
+        let ty = ty0;
         let looped = self.top()?.flags & flag::LOOPED != 0;
         if !looped {
             if ty == self.top()?.anim_type {
@@ -1926,7 +2059,14 @@ impl Body {
                     self.f6c = -99.0;
                 }
                 if self.is_current(cx, cx.t("EAE8")) {
-                    return Err("the 0x3DEAE8 anim's throttle velocity: not written");
+                    // the jump's anim: with the throttles still (each within data_003F3428 of 0)
+                    // the anim's own velocity kept; moving, the eased throttles times the move's
+                    // reach (GetMaxXMotion / GetMaxZMotion) -- not written
+                    let xs = blend::close_enough(self.m_244, 0.0, cx.slack);
+                    let zs = blend::close_enough(self.m_240, 0.0, cx.slack);
+                    if !xs || !zs {
+                        return Err("the 0x3DEAE8 anim's throttle velocity (GetMaxXMotion, GetMaxZMotion): not written");
+                    }
                 }
                 let k = self.fc80;
                 self.vel_m = v.map(|x| x * k);

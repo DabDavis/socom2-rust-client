@@ -183,6 +183,24 @@ pub struct Pq {
     pub airborne: bool,
 }
 
+/// Lane S8's `fl` group: `m_133c`, `m_135c`, `m_1360`, `m_1364`, `m_1350`, `m_fac`, bits 9, 10 and
+/// 8 (landed), `m_jumped`, `m_used_vel_y`, `m_alt`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fl {
+    pub m_133c: f32,
+    pub m_135c: f32,
+    pub m_1360: f32,
+    pub m_1364: f32,
+    pub m_1350: [f32; 3],
+    pub m_fac: f32,
+    pub bit9: bool,
+    pub bit10: bool,
+    pub landed: bool,
+    pub jumped: bool,
+    pub used_vel_y: bool,
+    pub alt: f32,
+}
+
 /// `ib` bits: IsCurrentBlend 1, 8, 9, 19, 26, 27, 28, 36, 46, ProneRStrafe, ProneLStrafe, ClimbOver,
 /// 0x3DEF08, 0x3DEAD8, 0x3DEC58 (bits 0-14); func_0057B510, 0x587FE0, 0x587F10, 0x587F50, 0x588030
 /// (bits 15-19).
@@ -252,6 +270,8 @@ pub struct Phase {
     pub anims: Vec<Anim>,
     pub pp: Option<Pp>,
     pub pq: Option<Pq>,
+    /// Lane S8's `fl` group: the jump's and the fall's state.
+    pub fl: Option<Fl>,
     pub ib: Option<u32>,
     pub ws: Option<Ws>,
     /// `sw`: the controllers' switch (seal_control.cpp's data_003DF1B0, CSealCtrl::SetEnabled).
@@ -598,6 +618,23 @@ fn phase(t: &[&str]) -> Option<Phase> {
             airborne: b1(c.get(15)?),
         })
     });
+    let fl = at("fl").and_then(|c| {
+        let f = |i: usize| hexf(c.get(i)?);
+        Some(Fl {
+            m_133c: f(0)?,
+            m_135c: f(1)?,
+            m_1360: f(2)?,
+            m_1364: f(3)?,
+            m_1350: [f(4)?, f(5)?, f(6)?],
+            m_fac: f(7)?,
+            bit9: b1(c.get(8)?),
+            bit10: b1(c.get(9)?),
+            landed: b1(c.get(10)?),
+            jumped: b1(c.get(11)?),
+            used_vel_y: b1(c.get(12)?),
+            alt: f(13)?,
+        })
+    });
     let ib = at("ib").and_then(|c| u32::from_str_radix(c.first()?, 16).ok());
     let switch = at("sw").and_then(|c| c.first().map(|x| b1(x)));
     let ws = at("ws").and_then(|c| {
@@ -619,6 +656,7 @@ fn phase(t: &[&str]) -> Option<Phase> {
         switch,
         pp,
         pq,
+        fl,
         ib,
         pos,
         vel_w,

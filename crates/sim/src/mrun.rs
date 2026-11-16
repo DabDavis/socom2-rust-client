@@ -149,6 +149,9 @@ impl Env for PoseEnv<'_, '_> {
     fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool> {
         self.inner.probe_54d620(b, back, a, h)
     }
+    fn head_room(&mut self, b: &Body) -> R<bool> {
+        self.inner.head_room(b)
+    }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
         self.inner.slope(b, z, x)
     }
@@ -239,6 +242,35 @@ impl DiEnv<'_, '_> {
 }
 
 impl Env for DiEnv<'_, '_> {
+    /// func_0057F150's ray: the record's camera-flagged `I` line straight up 20 (its tail 1 over
+    /// the head on the SEAL's axis -- PartInSpace of the head: the record's), its hits this side's;
+    /// clear unless the nearest polygon's camera type is other than 1.
+    fn head_room(&mut self, _b: &Body) -> R<bool> {
+        let i = self
+            .lines
+            .iter()
+            .position(|l| {
+                l.kind == b'I'
+                    && l.cam == Some(true)
+                    && l.set.tail[0].to_bits() == l.set.tip[0].to_bits()
+                    && l.set.tail[2].to_bits() == l.set.tip[2].to_bits()
+                    && (l.set.tail[1] + 20.0).to_bits() == l.set.tip[1].to_bits()
+            })
+            .ok_or("func_0057F150's ray not in the record's grid queries")?;
+        let l = self.lines.remove(i);
+        let mut s = l.set.clone();
+        self.col.camera_flag = true;
+        self.col.intersect(self.vu0, &mut s, std::ptr::null());
+        self.col.camera_flag = false;
+        self.rays += 1;
+        if s.hits.len() != l.hits.len() {
+            self.ray_diff += 1;
+        }
+        Ok(match s.nearest() {
+            Some(hit) => (hit.flags >> 18) & 3 == 1,
+            None => true,
+        })
+    }
     fn ok_to_stand(&mut self, _b: &Body, state: i32) -> R<bool> {
         let h = if state == 1 { 12.0 } else { 19.0 };
         let i = self.ray(h).ok_or("OKToStand's ray not in the record's grid queries")?;
@@ -388,6 +420,13 @@ pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], z: &mut f32
 
 thread_local! {
     static SLACK: std::cell::RefCell<f32> = const { std::cell::RefCell::new(0.03) };
+    static FALL_DYN: std::cell::Cell<Option<(f32, f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S8: theCharacterDynamics' `m_maxSlopeCos`, `m_jumpFactor` and `m_gravity` for the jump
+/// (func_0057E1B0) -- without them a jump asked is refused.
+pub fn set_fall_dynamics(max_slope_cos: f32, jump_factor: f32, gravity: f32) {
+    FALL_DYN.with(|d| d.set(Some((max_slope_cos, jump_factor, gravity))));
 }
 
 /// `CQuat::ToMatrix`'s three rows (x, y, z, w as the record prints the quaternion).
@@ -610,8 +649,34 @@ fn frame(
         r.ticked += 1;
         *cx.picks.borrow_mut() = picks(kb);
         set_draws(cx, f, 1, r);
-        s.action_jump = kb.action_jump;
-        s.airborne = kb.airborne;
+        // (the jump asked: the controller's PreTick sets it, Tick takes it -- the record's after
+        // PreTick; and the fall's state Tick starts from, the record's until the fall is written)
+        s.action_jump = ka.action_jump;
+        if s.action_jump {
+            let (Some(fl), Some(pq), Some(pp)) = (&a.fl, &a.pq, &a.pp) else {
+                return Err("a jump asked in a record without the fall's lines (fl: lane S8)");
+            };
+            let (max_slope_cos, jump_factor, gravity) =
+                FALL_DYN.with(|d| d.get()).ok_or("a jump asked without the dynamics (mrun::set_fall_dynamics)")?;
+            s.fall = crate::machine::Fall {
+                m_133c: fl.m_133c,
+                m_135c: fl.m_135c,
+                m_1360: fl.m_1360,
+                m_1364: fl.m_1364,
+                m_1350: fl.m_1350,
+                bit9: fl.bit9,
+                bit10: fl.bit10,
+                bit14: s.fall.bit14,
+                m_1344_y: pq.m_1344[1],
+                held_1090: pp.held[3],
+                vel_w: a.vel_w,
+                max_slope_cos,
+                jump_factor,
+                gravity,
+                carry: cut.carry,
+            };
+        }
+        s.airborne = if s.action_jump { ka.airborne } else { kb.airborne };
         let saved0 = s.stack.saved;
         let turns0 = s.turn_setups;
         let inner = env_for(cx, a, f, 1, world);

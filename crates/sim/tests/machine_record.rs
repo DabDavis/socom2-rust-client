@@ -57,6 +57,14 @@ fn machine_records() {
             Some(ease.map(f32::to_bits)),
             "{dir}: the easing rates"
         );
+        // (lane S8: the jump's dynamics -- max_slope's cosine, jump_factor, gravity)
+        {
+            let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+            let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+            let mut jf = [0f32];
+            assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
+            sim::mrun::set_fall_dynamics(dy.max_slope_cos, jf[0], dy.gravity);
+        }
         let cx = machine::Ctx {
             motion: &motion,
             sets: &sets,
