@@ -30,7 +30,7 @@ pub struct FrontEnd {
 }
 
 impl FrontEnd {
-    /// The front end over the disc at `iso`, the first screen loaded and drawn once.
+    /// The front end over the disc at `iso`, the first screen loaded (CMenuState::Init's frame).
     pub fn new(iso: &std::path::Path) -> Result<FrontEnd, String> {
         let open = || iso::Iso::open(iso).ok().map(gamez::files::Files::new);
         let mut disc = iso::Iso::open(iso).map_err(|e| format!("the disc at {}: {e}", iso.display()))?;
@@ -49,9 +49,12 @@ impl FrontEnd {
             t: 0.0,
         };
         let start = std::env::var("FE_START").unwrap_or_else(|_| "dlgIntroScreen.rdr".into());
+        // CMenuState::Init's frame: the screen loaded and its scripts ticked in the same frame,
+        // nothing drawn and no swap (CGame::Tick runs the queued switch's Init, not the state's
+        // Tick) -- the double buffer's parity then follows the port's from boot
         s.fe.load(start.as_bytes());
         s.fe.render();
-        s.draw();
+        s.outcome = s.fe.tick(1.0 / 60.0, &[0; 16]);
         Ok(s)
     }
 
@@ -118,6 +121,10 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
     let mut frame = 0u32;
     let save = |s: &mut FrontEnd, frame: u32| -> Result<(), String> {
         s.pipe.gs.rasterize = true;
+        // the frame drawn again into the same buffer: the redraw's swap undone first, so a shot
+        // leaves the double buffer's parity as the run had it
+        let z = &mut s.pipe.zvid;
+        std::mem::swap(&mut z.render_buf, &mut z.display_buf);
         s.draw();
         s.pipe.gs.rasterize = false;
         let (r, rgb) = s.picture().ok_or("no display")?;

@@ -263,9 +263,13 @@ that cannot fail will lie).
     tested it.
   - The 2D packets' first corner Z (and other unwritten scratchpad words) differ from the port's
     (its scratchpad history is RenderWorld's too); the GS reads the sprite's second Z: harmless.
-  - From boot the double buffer's parity differs (the intro films' and state pops' swaps are not
-    modelled): fe_draw takes it from the field's restore. A fresh `Gs` per field: the last
-    field's caches made fields after the first differ.
+  - The double buffer's parity from boot: the run's first frame is CMenuState::Init's (CGame::Tick
+    runs the queued switch's Init and not the state's Tick: its scripts tick, nothing is drawn, no
+    swap); every later menu frame flips (TickMPEG's and playPss's films write DISPFB themselves, not
+    zVid's buffers). Drawing that first frame put this side one flip off for the whole run. Not
+    reached by the records: OnPop's `m_skip_swap = 2` (a state popped back to the menu). fe_draw
+    checks the model against each field's restore (`FE_PARITY=record` takes it from there). A
+    fresh `Gs` per field: the last field's caches made fields after the first differ.
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance
