@@ -401,6 +401,8 @@ pub struct Pipeline {
     image: Rc<overlay::Overlay>,
     /// With `keep_kicks`, RenderWorld frames: each kick's first XGKICK in `kicks`.
     pub kick_marks: Vec<usize>,
+    /// With `keep_kicks`, the last RenderWorld's op 17 trace (kind, kick, name).
+    pub last_trace: Vec<(u8, usize, Option<Vec<u8>>)>,
     /// Told the index of each RenderWorld kick before it is fed (a probe: which kick -- and by op
     /// 17's trace which node -- draws a pixel).
     pub kick_probe: Option<Box<dyn FnMut(usize)>>,
@@ -454,6 +456,7 @@ impl Pipeline {
             tex_refused: 0,
             image: Rc::new(ovl.ftscore.clone()),
             kick_marks: Vec::new(),
+            last_trace: Vec::new(),
             kick_probe: None,
             threaded: false,
             queue: Vec::new(),
@@ -843,6 +846,9 @@ impl Pipeline {
         st.t_pkt = t0.elapsed().as_secs_f64();
         st.refused = wf.refused.clone();
         st.world_result = wf.result;
+        if self.keep_kicks {
+            self.last_trace = wf.trace.clone();
+        }
         st.visuals = wf.trace.iter().filter(|e| e.0 == 6).count() as u32;
         st.alpha = wf.trace.iter().filter(|e| e.0 == 7).count() as u32 - st.visuals;
         // the next restore's clear colour: RenderWorld's fog colour

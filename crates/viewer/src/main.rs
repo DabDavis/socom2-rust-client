@@ -41,6 +41,7 @@
 
 mod chars;
 mod fe;
+mod hud;
 mod mission;
 mod pad;
 
@@ -79,6 +80,8 @@ struct Scene {
     rec_frame: Option<mission::Frame>,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
     chars: Option<chars::Chars>,
+    /// The HUD's draws from the record's `[hd]` leaves (`hud.rs`).
+    hud: hud::Hud,
 }
 
 /// Seconds spent in each stage of a frame.
@@ -125,6 +128,7 @@ impl Scene {
             boundary: None,
             from_menus: false,
             rec_frame: None,
+            hud: hud::Hud::default(),
             chars: None,
         };
         s.hook();
@@ -412,6 +416,16 @@ impl Scene {
                 eprintln!("[ms] frame {}: {}: {e}", f.frame_number, r.name);
                 continue;
             }
+            // the shade the tick's ground test left (tick state: the record's; MSTART_SHADE=name:v
+            // overrides one SEAL's)
+            p.0.seal.node.shade = r.shade.unwrap_or(-1);
+            if let Ok(o) = std::env::var("MSTART_SHADE")
+                && let Some((n, v)) = o.split_once(':')
+                && n == r.name
+                && let Ok(v) = v.parse::<i8>()
+            {
+                p.0.seal.node.shade = v;
+            }
             let child = p.0.child;
             world.tree.children[child] = p.0.seal.node.clone();
             for (k, m) in p.0.seal.palette().into_iter().enumerate() {
@@ -517,9 +531,27 @@ impl Scene {
         self.pipe.fifo_phase(a, 13, par, false);
         self.pipe.fifo_load_phase0(&self.engine.assets);
         self.pipe.fifo_phase(&self.engine.assets, 14, 0, false);
-        // the HUD's phase 14 as far as this side draws it: the letterbox (CLetterBox::Draw, its
-        // slide the record's)
-        if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
+        // the HUD's leaves as the record has them (`[hd]`: lane M6) -- else the letterbox alone
+        // (CLetterBox::Draw, its slide the record's)
+        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone());
+        if let Some(leaves) = leaves
+            && std::env::var("MSTART_HUD").map_or(true, |v| v != "0")
+        {
+            self.pipe.settle();
+            let mut words: Vec<Vec<u32>> = vec![];
+            let d = {
+                let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
+                self.hud.draw(&leaves, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
+            };
+            for w in words {
+                self.pipe.feed_vif(&w);
+            }
+            if !d.refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
+                let mut r = d.refused.clone();
+                r.dedup();
+                eprintln!("[hud] {} leaves, {} kicks; refused {}: {:?}", d.leaves, d.kicks, d.refused.len(), &r[..r.len().min(8)]);
+            }
+        } else if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
             let mut spr = pkt::spr::Spr::new();
             for (k, on) in [(0, on0), (1, on1)] {
                 if !on {
@@ -643,8 +675,32 @@ impl Scene {
                     std::mem::swap(&mut z.render_buf, &mut z.display_buf);
                 }
             }
+            // MSTART_LINE=N: which kick (and by op 17's trace which node) this side's PATH1 line N
+            // is in
+            let probe_line: Option<usize> = std::env::var("MSTART_LINE").ok().and_then(|s| s.parse().ok());
+            self.pipe.keep_kicks = probe_line.is_some();
+            self.pipe.kicks.clear();
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.pipe.settle();
+            if let Some(n) = probe_line {
+                let mut lines = 0usize;
+                let mut xg = None;
+                for (j, (_, q)) in self.pipe.kicks.iter().enumerate() {
+                    let w: Vec<u32> = q.iter().flatten().copied().collect();
+                    lines += client::gsdiff::gif_lines(&w).len();
+                    if lines > n {
+                        xg = Some(j);
+                        break;
+                    }
+                }
+                if let Some(j) = xg {
+                    let k = self.pipe.kick_marks.iter().rposition(|&m| m <= j).unwrap_or(0);
+                    println!("    line {n}: XGKICK {j}, RenderWorld kick {k}");
+                    for e in self.pipe.last_trace.iter().filter(|e| e.1 + 40 >= k && e.1 <= k + 2) {
+                        println!("      trace kind {} kick {} {}", e.0, e.1, e.2.as_ref().map_or(String::new(), |n| String::from_utf8_lossy(n).into_owned()));
+                    }
+                }
+            }
             // the alpha buffer's list against the record's
             if let (Some((name, want)), Some(tm)) = (f.alpha.as_ref(), self.pipe.textures.texmgr())
                 && let Some(b) = tm.buffers.iter().position(|x| &x.name == name)

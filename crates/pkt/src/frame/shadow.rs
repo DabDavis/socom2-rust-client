@@ -274,7 +274,7 @@ impl<'a> Frame<'a> {
         };
         if !node.visuals.is_empty() {
             let atom = &self.world.tree.children[child];
-            self.node_setup(atom.flags(), -1, node, &m);
+            self.node_setup(atom.flags(), atom.shade, node, &m);
             self.lights_packet(node, 1, 1.0)?;
             for vr in &node.visuals {
                 let v = vr.borrow();
@@ -345,7 +345,7 @@ impl<'a> Frame<'a> {
         }
         if own {
             let atom = &self.world.tree.children[child];
-            self.node_setup(atom.flags(), -1, node, &m);
+            self.node_setup(atom.flags(), atom.shade, node, &m);
             self.lights_packet(node, 1, 1.0)?;
             // SetLOD(0u, 1u): the second level, clamped to the last
             let n = self.world.clones[&child].lods.len();

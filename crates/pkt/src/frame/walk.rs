@@ -881,7 +881,7 @@ impl<'a> Frame<'a> {
             self.st.fog_enable = d.fog;
             self.st.add_color = d.add_color;
             self.st.vids.push(d.vid);
-            self.node_setup(d.atom.flags(), -1, &d.node, &d.m);
+            self.node_setup(d.atom.flags(), d.atom.shade, &d.node, &d.m);
             if self.st.apply_local_lights {
                 self.local_lights(&d.node, &d.bbox)?;
             }

@@ -2049,6 +2049,7 @@ dependencies = [
  "png",
  "pollster",
  "render",
+ "texmgr",
  "ui",
  "wgpu",
  "winit",
