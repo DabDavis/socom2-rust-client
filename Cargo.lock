@@ -2037,6 +2037,7 @@ dependencies = [
  "png",
  "pollster",
  "render",
+ "ui",
  "wgpu",
  "winit",
 ]
