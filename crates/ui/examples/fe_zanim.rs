@@ -58,4 +58,45 @@ fn main() {
         }
     }
     println!("the recorded run's UI commands: {found} of {tried} found in their anims");
+    // FE_SHOW=anim,anim: the anims' sequences listed command by command
+    for want in std::env::var("FE_SHOW").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        for s in &sets {
+            for a in s.anims.iter().filter(|a| s.anim_name(a) == Some(want.as_bytes())) {
+                println!(
+                    "{} / {want}: names {:?}",
+                    String::from_utf8_lossy(&s.name),
+                    (0..a.name_index.len())
+                        .map(|i| String::from_utf8_lossy(s.name(a, i).unwrap_or(b"?")).to_string())
+                        .collect::<Vec<_>>()
+                );
+                for (k, q) in a.seqs.iter().enumerate() {
+                    println!(
+                        "  seq {k} name {:?} flags {:08x}",
+                        s.name(a, q.name_index as usize).map(String::from_utf8_lossy),
+                        q.flags
+                    );
+                    for c in &q.cmds {
+                        let n = zanim::cmd_name(c.ty).map(str::to_string).unwrap_or(format!("{:#x}", c.ty));
+                        let ui = c
+                            .ui()
+                            .map(|u| {
+                                format!(
+                                    " {}({})",
+                                    String::from_utf8_lossy(s.name(a, u.command as usize).unwrap_or(b"?")),
+                                    String::from_utf8_lossy(s.name(a, u.argument as usize).unwrap_or(b""))
+                                )
+                            })
+                            .unwrap_or_default();
+                        let words: Vec<String> = c
+                            .data
+                            .chunks(4)
+                            .skip(1)
+                            .map(|w| w.iter().rev().map(|b| format!("{b:02x}")).collect())
+                            .collect();
+                        println!("    {n}{ui} [{}]", words.join(" "));
+                    }
+                }
+            }
+        }
+    }
 }
