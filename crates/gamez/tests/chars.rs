@@ -211,6 +211,7 @@ fn every_character() {
     let (mut nmaps, mut nseals, mut nnodes, mut bad) = (0, 0, 0, 0);
     let (mut nanims, mut nparts, mut nmat, mut nunknown, mut npal, mut npal_unknown, mut nmoved) = (0, 0, 0, 0, 0, 0, 0);
     let mut first_pal: Vec<[f32; 16]> = vec![];
+    let mut ngrid = 0;
     for game in maps(&f) {
         let Some(mut o) = oracle::Oracle::open() else { return };
         let mut e = gamez::world::Engine::new();
@@ -220,7 +221,7 @@ fn every_character() {
         o.package(&game);
         o.mission_zar(&db);
         assert!(o.world(&db).unwrap().0);
-        let w = e.load_world(&mut f, &db).unwrap().unwrap();
+        let mut w = e.load_world(&mut f, &db).unwrap().unwrap();
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
         let motion_list: Vec<oracle::OracleScript> = {
             let m = cast.motion.as_ref().expect("the motion archives");
@@ -345,6 +346,7 @@ fn every_character() {
                 }
             }
             mine.node.walk(&mut |_| nnodes += 1);
+            mine.enter_world(&mut w);
             if !out.is_empty() {
                 bad += 1;
                 if bad <= 6 {
@@ -358,8 +360,21 @@ fn every_character() {
             }
             nseals += 1;
         }
+        // the grid with every SEAL in it (op 18)
+        let g = o.grid().expect("op 18");
+        for (ci, (tc, mc)) in g.cells.iter().zip(&w.cells.cells).enumerate() {
+            let mine: Vec<i32> = mc.atoms.iter().map(|&a| a as i32).collect();
+            let theirs: Vec<i32> = tc.atoms.iter().map(|a| a.0).collect();
+            if mine != theirs {
+                bad += 1;
+                eprintln!("{db}: cell {ci}: atoms {theirs:?} vs {mine:?}");
+                break;
+            }
+        }
+        ngrid += 1;
         nmaps += 1;
     }
+    eprintln!("the grid (op 18) with the SEALs in it: {ngrid} maps equal");
     eprintln!("characters (op 25): {nmaps} maps, {nseals} SEALs ({nnodes} nodes), {bad} differ");
     eprintln!(
         "poses (op 26): {nanims} scripts listed; {nparts} parts moved, {nmat} node matrices equal ({nunknown} on the creation pose, not known here), {npal} palette matrices equal ({npal_unknown} not known); a later time moved {nmoved} of {nseals} palettes"
