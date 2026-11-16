@@ -219,8 +219,27 @@ that cannot fail will lie).
   - The run's first screen is CMenuState::Init's load: its scripts tick in the SAME frame (a
     SwitchMenu's load does not). Its first record frame lists every valve made since start-up:
     global_valves.rdr, CMission::Init's (UiCharLocked, mission_*, nofade), StartEngine's
-    R_NAME_SIZE/MAX_CHAT_TEXT_LENGTH are made here; lodLevel (a tuner's 100, then zVid_Init's 1),
-    NETCNF_REQUIRED (theNetwork) and NumMultiMissions (missionlist.rdr) are copied from the record.
+    R_NAME_SIZE/MAX_CHAT_TEXT_LENGTH are made here, and so are NumMultiMissions (missionlist.rdr's
+    newest multiplayer missions: `num_multi_missions`, 22) and NETCNF_REQUIRED (CZNetwork's
+    constructor's 1). **lodLevel is not a tuner's**: zVid_Swap's SetDynamicLOD rates every frame's
+    `zVid.procTime` (host wall-clock in the port) into it -- rate >= 40/38/36/34 fps gives 1/25/50/75,
+    else 100 (the image's tables). The record prints procTime on each `[fe] F` line; the change
+    shows in the NEXT frame's valves (`Frontend::dynamic_lod`); only the boot frame's value (the
+    swaps before the menu) is taken from the record. No script reads it.
+  - **rec5's Seal3Name divergence was two port layout bugs, not front-end logic** (Rust was right):
+    (1) a restated CUIVariable (`: _zrdr` alone) read its value 8 bytes off -- zui.h's is `: _zrdr,
+    UIVarMixin` and Itanium puts the polymorphic mixin first (decomp `Z_UIVAR_BASES`, d44124c5, seven
+    restatements); (2) Itanium reused UIParsedCmd's tail padding, so UICompareValuesCmd's fields sat at
+    0xe, not MW's 0x10, and read the disc's compiled record two bytes early (decomp e387becc names the
+    padding under Z_PORT). Port records made before both commits are wrong from that compare on.
+  - **The equipment choosers** (`equip::Choose`, ChoosePrimary/Secondary/Equip1-3): the callers'
+    NextPickBesides passes a PICK as the list index (EQUIP_NONE 255 starts the walk at 0) -- written
+    as the game has it. `ChooseSlotForCharacter` reads `weapons[slot]` before testing slot -1, and
+    the walks loop forever with no candidate: refused. SetupCharacterWeapon on an item the list does
+    not know (EQUIP_NONE/END) keeps the old ammunition and counts. data_003DD060 (the saved picks,
+    `.a`/`.b`) starts EQUIP_NONE.
+  - **Records are shared: name yours** (`~/.cache/socom-fe/<lane>-recN`). fe_record.sh truncates
+    OUT/run.log and deletes OUT/mc: two lanes on one name corrupt each other's run (it happened).
   - The memory cards are by port (`MC_ChPort`): fe_record.sh gives port 0 a fresh card and port 1
     none; `find_a_memcard` tries both. A card handler past the presence tests on an empty port is
     refused.

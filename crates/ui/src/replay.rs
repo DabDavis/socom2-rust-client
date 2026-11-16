@@ -80,8 +80,16 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
     for f in &frames[..k] {
         take_vars(&f.uivars, &mut slots, &mut port_vars);
     }
+    // lodLevel: zVid_Swap's SetDynamicLOD after each frame, from that frame's procTime (the record's
+    // [fe] F procTime; the change shows in the next frame's valves). The first frame's value is
+    // the swaps' before the front end (the boot's): taken from the record there, and wherever a
+    // record has no procTime
+    let modelled = |i: usize| i > k && frames[i - 1].proc_time.is_some();
     for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
         let n0 = fe.screens.len();
+        if modelled(i) {
+            fe.dynamic_lod(frames[i - 1].proc_time.unwrap());
+        }
         if i == k {
             fe.load(screen.as_bytes());
             fe.render();
@@ -134,14 +142,14 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
             fe.z.valves[i].value = *v;
             before.insert("mc_changed_slot".into(), *v);
         }
-        // lodLevel: the video's (zVid_Init's Create("lodLevel", 1) after a tuner's 100 on the
-        // port's first frames), copied like the card's slot
-        if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "lodLevel") {
-            let i = fe.z.valve_create(b"lodLevel", 1);
-            fe.z.valves[i].value = *v;
-            before.insert("lodLevel".into(), *v);
+        if !modelled(i) {
+            if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "lodLevel") {
+                let x = fe.z.valve_create(b"lodLevel", 1);
+                fe.z.valves[x].value = *v;
+                before.insert("lodLevel".into(), *v);
+            }
         }
-        let unread = |n: &str| n == "mc_changed_slot" || n == "lodLevel";
+        let unread = |n: &str| n == "mc_changed_slot" || (n == "lodLevel" && !modelled(i));
         vch.retain(|(n, _)| !unread(n));
         let mut pv: Vec<_> = f.valves.iter().filter(|(n, _)| !unread(n)).cloned().collect();
         pv.sort();

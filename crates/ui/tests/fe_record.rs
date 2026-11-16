@@ -2,7 +2,7 @@
 //! valves and screens, the UI variables' strings, and the Deploy outcome against the port's load.
 //! The records are game-derived and live outside every repository: SOCOM_FE_RECS (a `:` list of
 //! socom-port `ZANIM_TRACE=4 tools/fe_record.sh` directories), default ~/.cache/socom-fe/rec3
-//! (boot to the briefing), rec7 (test/fe.pad to DEPLOY) and rec8 (test/fe_equip.pad: the loadout
+//! (boot to the briefing), felogic-rec7 (test/fe.pad to DEPLOY) and felogic-rec8 (test/fe_equip.pad: the loadout
 //! changed, to DEPLOY) -- each one missing prints SKIP.
 use ui::fe::Frontend;
 use ui::fe::record::parse;
@@ -11,7 +11,7 @@ use ui::fe::record::parse;
 fn records_from_boot() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_FE_RECS")
-        .unwrap_or_else(|_| ["rec3", "rec7", "rec8"].map(|r| format!("{home}/.cache/socom-fe/{r}")).join(":"));
+        .unwrap_or_else(|_| ["rec3", "felogic-rec7", "felogic-rec8"].map(|r| format!("{home}/.cache/socom-fe/{r}")).join(":"));
     let Some(_) = oracle::disc() else {
         println!("SKIP: no disc");
         return;

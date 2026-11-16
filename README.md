@@ -272,7 +272,18 @@ What the menus reach offline from a fresh card: New Game -> the rank -> the cont
 -> the Albania cinematic -> M51's briefing -> ARMORY / DEPLOY. Online and LAN both go to
 dlgMPswitch -> dlgNetLogin (the network's configuration: not modelled); the campaign's mission
 selection (dlgMISSIONSELECTION) only through a saved game (Load Game) or a mission's debriefing
-(GoToNextMission) -- its debug shortcut `CallMissionSelection` is called by nothing.
+(GoToNextMission) -- its debug shortcut `CallMissionSelection` is called by nothing, and neither
+is dlgMenu's `MissionShortcutSKB` (a text box whose MISSION_SHORTCUT goes to SetMission): no script
+names either anim and no code string does (OVL1). What blocks Load Game -> dlgMISSIONSELECTION
+offline, precisely:
+- a card with a save: the port writes SaveGame0-6 on New Game, but two runs' saves differ (219 of
+  1,952 bytes) -- at least the RTC (sceCdReadClock, the host's time): socom-port's PLAT_CLOCK pins
+  it; whether that makes the saves identical is not yet measured;
+- the handlers dlgMenu's load chain runs, none modelled: GetNumSavedGames over real SaveGame<n>
+  (answered 0 now), DoesSlotHaveGame, LoadSavedGame (`theMemCard.LoadGame`: the save's UI
+  variables and valves read back -- CUIVarManager::UnSerialize, the persistent valves) and the list
+  box (LoadGameOnListBox);
+- a port record of that path (a pad script from a card holding the save) to hold them to.
 
 ### The GS
 
