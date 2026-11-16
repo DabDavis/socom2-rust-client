@@ -184,7 +184,7 @@ that cannot fail will lie).
     100 (SetCaptionStyle); a glowing one and a pulsing image ride their Tick (refused unticked).
   - ZAnim command ids are `(set << 8) | place`: AddCmd splits "ui::UI_COMMAND" at `::` into the ui
     set, so the UI command is 0x101 (0x102 the app's), not core 0x3B; core ids from 0x3B are other
-    systems' (0x3D the valves'). A condition's UI command sits inside its IF's EXPRESSION, and a
+    systems' (0x3D, which names the scripts' valves -- MenuButtonChanged -- unread). A condition's UI command sits inside its IF's EXPRESSION, and a
     parsed UI command's verb index names nothing (the trace prints `?`).
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
