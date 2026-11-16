@@ -82,6 +82,8 @@ pub struct AnimSets {
     recs: Vec<Rec>,
     /// motion.rdr's anim names by index (`data_0044C440`'s map).
     anims: HashMap<Vec<u8>, i32>,
+    /// Every type's name to its number (the engine's then the sets' new ones).
+    type_names: HashMap<Vec<u8>, i32>,
 }
 
 fn s(v: Option<&Value>) -> Option<&[u8]> {
@@ -229,6 +231,7 @@ impl AnimSets {
         for k in 0..a.sets.len() {
             a.resolve(k, 0);
         }
+        a.type_names = types;
         Some(a)
     }
 
@@ -339,6 +342,112 @@ impl AnimSets {
         let arch = if state == 1 { Some(&motion.common) } else { motion.map.as_ref() };
         let c = arch.and_then(|a| *a.by_rdr.get(id)?).ok_or("a script its archive does not hold (m_byRdr null)")?;
         Ok(((state - 1) as usize, c))
+    }
+}
+
+/// A move blend's slot (anim.cpp's `BLENDABLE_ANIM`): the type and its two speeds (motion.rdr's
+/// transition speeds times ten).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlendableAnim {
+    pub ty: i32,
+    pub t0: f32,
+    pub t1: f32,
+}
+
+/// `CBlendable`: four slots, the first unused one's type -1.
+pub type Blendable = [BlendableAnim; 4];
+
+/// A set's eight move blends in AnimSet's order: move, moveback, strafeL, strafeR, crouchmove,
+/// crouchmoveback, crouchstrafeL, crouchstrafeR.
+pub type MoveBlends = [Blendable; 8];
+
+impl AnimSets {
+    /// The sets' names, in list order.
+    pub fn names(&self) -> Vec<&[u8]> {
+        self.sets.iter().map(|s| s.name.as_slice()).collect()
+    }
+
+    /// A type's number by its name (`AnimTypes::*` statics are set by name at the load).
+    pub fn type_named(&self, name: &[u8]) -> Option<i32> {
+        self.type_names.get(name).copied()
+    }
+
+    /// Whether `GetScript(type, kind)` / `PickVariant` would draw among weighted variants (rand()).
+    pub fn weighted(&self, set: usize, ty: i32, kind: i32) -> bool {
+        let Some(r) = self.rec(set, ty) else { return false };
+        let Some(gs) = &r.groups else { return false };
+        gs.iter().find(|g| g.kind == kind).is_some_and(|g| !g.unread && g.pairs.len() >= 2)
+    }
+
+    /// `AnimId(type)`: the type's record's anim, -1 without one.
+    pub fn anim_id(&self, set: usize, ty: i32) -> i32 {
+        self.rec(set, ty).map_or(-1, |r| r.id)
+    }
+
+    /// `PickVariant(type, kind)`: the record's own anim with no groups, the kind's group's one anim,
+    /// -1 for no group of the kind; a weighted draw refused.
+    pub fn pick_variant(&self, set: usize, ty: i32, kind: i32) -> Result<i32, &'static str> {
+        let Some(r) = self.rec(set, ty) else { return Ok(-1) };
+        let Some(gs) = &r.groups else { return Ok(r.id) };
+        for g in gs {
+            if g.kind == kind {
+                if g.unread {
+                    return Err("a variant group the loader read past an empty array for");
+                }
+                if g.pairs.len() >= 2 {
+                    return Err("a weighted variant (PickVariant draws with rand())");
+                }
+                return Ok(if g.pairs.is_empty() { g.anim } else { g.pairs[0].0 });
+            }
+        }
+        Ok(-1)
+    }
+
+    /// The set's move blends as the load leaves them: for each script of the common archive
+    /// motion.rdr gives transition speeds (`m_transitions`, ReadMotionRdr's order),
+    /// `AnimSet::AddBlendable(index, A, B)` -- the first type whose record plays that anim, its
+    /// speeds times ten put in the blend its type belongs to (`crouch_strafe_left` is the type of
+    /// `AnimTypes::CrouchStrafeLeft`).
+    pub fn move_blends(&self, set: usize, motion: &Motion, crouch_strafe_left: i32) -> MoveBlends {
+        let none = BlendableAnim { ty: -1, t0: 0.0, t1: 0.0 };
+        let mut mb: MoveBlends = [[none; 4]; 8];
+        let Some(s) = self.sets.get(set) else { return mb };
+        let arch = &motion.common;
+        for (i, c) in arch.by_rdr.iter().enumerate() {
+            let Some(c) = c.and_then(|c| arch.commons.get(c)) else { continue };
+            let (a, b) = (c.tune.speed_a, c.tune.speed_b);
+            if a == 0.0 && b == 0.0 {
+                continue;
+            }
+            let Some(ty) = s.types.iter().position(|r| r.is_some_and(|r| self.recs[r].id as i16 == i as i16)) else {
+                continue;
+            };
+            let ty = ty as i32;
+            let (t0, t1) = (a * 10.0, b * 10.0);
+            let k = match ty {
+                2 | 3 | 4 => 0,
+                5 | 6 => 1,
+                13 | 15 | 67 => 2,
+                12 | 14 | 66 => 3,
+                20 => 4,
+                24 => 5,
+                22 | 23 => 7,
+                _ if ty == crouch_strafe_left => 6,
+                _ => continue,
+            };
+            for slot in mb[k].iter_mut() {
+                if slot.ty == ty as i16 as i32 {
+                    slot.t0 = t0;
+                    slot.t1 = t1;
+                    break;
+                }
+                if slot.ty == -1 {
+                    *slot = BlendableAnim { ty, t0, t1 };
+                    break;
+                }
+            }
+        }
+        mb
     }
 }
 

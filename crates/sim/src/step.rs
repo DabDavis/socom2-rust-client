@@ -252,7 +252,15 @@ pub fn step(i: &StepIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut cra
                     let mut end = add(&from, &dir);
                     from[1] += d.step_height;
                     end[1] += d.step_height;
-                    let mut ray = Set { word0: 0, tail: from, tip: end, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                    let mut ray = Set {
+                        word0: 0,
+                        tail: from,
+                        tip: end,
+                        buf: 256,
+                        mask: u32::MAX,
+                        ignore: None,
+                        hits: vec![],
+                    };
                     col.intersect(vu0, &mut ray, std::ptr::null());
                     o.probes_ahead += 1;
                     if let Some(h) = ray.nearest()
@@ -275,7 +283,15 @@ pub fn step(i: &StepIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut cra
                                 end = scale(&end, 2.0 / (end[0] * end[0] + end[1] * end[1] + end[2] * end[2]).sqrt());
                             }
                             let end = add(&end, &from);
-                            let mut ray = Set { word0: 0, tail: from, tip: end, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                            let mut ray = Set {
+                                word0: 0,
+                                tail: from,
+                                tip: end,
+                                buf: 256,
+                                mask: u32::MAX,
+                                ignore: None,
+                                hits: vec![],
+                            };
                             col.intersect(vu0, &mut ray, std::ptr::null());
                             o.probes_ahead += 1;
                             if let Some(h) = ray.nearest()
@@ -341,7 +357,9 @@ pub fn run(
 ) -> Report {
     let mut r = Report::default();
     for f in &rec.frames {
-        let (Some(c), Some(dl)) = (&f.phases[2], &f.phases[3]) else { continue };
+        let (Some(c), Some(dl)) = (&f.phases[2], &f.phases[3]) else {
+            continue;
+        };
         r.frames += 1;
         let (Some(pp), Some(pq), Some(ibits), Some(mv), Some(quad), Some(dpp), Some(dmv)) =
             (&c.pp, &c.pq, c.ib, &c.mv, &c.quad, &dl.pp, &dl.mv)
@@ -354,13 +372,12 @@ pub fn run(
         }
         r.ran += 1;
         // the frame's batch after PostPreTick: every set, the player's picked out
-        let lines: Vec<crate::collide::DiLine> = f
-            .di
-            .iter()
-            .filter(|(seen, _)| *seen == 3)
-            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
-            .filter(|x| x.kind == b'B')
-            .collect();
+        let lines: Vec<crate::collide::DiLine> =
+            f.di.iter()
+                .filter(|(seen, _)| *seen == 3)
+                .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                .filter(|x| x.kind == b'B')
+                .collect();
         let mut sets: Vec<Set> = lines.iter().map(|x| x.set.clone()).collect();
         if !hits_from_record {
             let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
@@ -368,7 +385,10 @@ pub fn run(
         }
         for (s, x) in sets.iter_mut().zip(&lines) {
             let same = s.hits.len() == x.hits.len()
-                && s.hits.iter().zip(&x.hits).all(|(a, b)| bits(&a.pos) == bits(&b.pos) && a.flags == b.flags);
+                && s.hits
+                    .iter()
+                    .zip(&x.hits)
+                    .all(|(a, b)| bits(&a.pos) == bits(&b.pos) && a.flags == b.flags);
             if hits_from_record {
                 s.hits = x.hits.clone();
             } else if same {
@@ -412,7 +432,9 @@ pub fn run(
         let o = step(&i, d, m, col, vu0);
         r.probes_ahead += o.probes_ahead;
         let f44_ok = bits(&o.f44) == bits(&dmv.f44);
-        let gunner_ok = o.gunner_xz.is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]]));
+        let gunner_ok = o
+            .gunner_xz
+            .is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]]));
         let changed = bits(&mv.f44) != bits(&dmv.f44);
         r.f44_same += f44_ok as usize;
         r.gunner_same += gunner_ok as usize;
@@ -490,7 +512,15 @@ pub fn seal_get_altitude(
     col: &mut Collide,
     vu0: &mut crate::body::Vu0,
 ) -> Result<Option<Hit>, &'static str> {
-    let mut s = Set { word0: 2, tail: *pos, tip: *pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+    let mut s = Set {
+        word0: 2,
+        tail: *pos,
+        tip: *pos,
+        buf: 256,
+        mask: u32::MAX,
+        ignore: None,
+        hits: vec![],
+    };
     col.altitude(vu0, &mut s, std::ptr::null());
     process_altitude(&s.hits, pos, f, node_y, m)
 }
@@ -524,14 +554,7 @@ pub fn process_altitude(hits: &[Hit], pos: &P, f: f32, node_y: f32, m: &Material
 /// along the slope, grown by gravity as the slope falls; the step down the slope, the ground found
 /// below each of the steps from 1 to 10 by 0.1 and the step's y taken to it (its material's
 /// FOOT_STEP_OFFSET over it). The slide's anim push (past a quarter of gravity) changes no step here.
-fn slide(
-    i: &CnpIn,
-    mut f44: P,
-    d: &Dyn,
-    m: &Materials,
-    col: &mut Collide,
-    vu0: &mut crate::body::Vu0,
-) -> Result<P, &'static str> {
+fn slide(i: &CnpIn, mut f44: P, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<P, &'static str> {
     let g = d.gravity;
     let mut m1340 = i.m_1340;
     if m1340 == 0.0 {
@@ -639,7 +662,9 @@ fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: &Dyn) -> Re
         return Ok(false);
     }
     if norm[1] < d.max_slope_cos {
-        let Some(h) = hit else { return Err("a ground too steep, its polygon not found") };
+        let Some(h) = hit else {
+            return Err("a ground too steep, its polygon not found");
+        };
         if let Some((a, b)) = edge_points(h)
             && st != 2
             && a[1] - b[1] < 4.0
@@ -655,13 +680,7 @@ fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: &Dyn) -> Re
 /// (airborne, held by a landing anim, 0x3DEF08 or 0x587F10), HandleSliding off a slide (the slide
 /// itself refused), the ground hit's push (`func_0054A6D0` on `m_1100`, 6 a standing SEAL's step).
 /// The step `m_f44` after them, or why not.
-pub fn cnp_tail(
-    i: &CnpIn,
-    d: &Dyn,
-    m: &Materials,
-    col: &mut Collide,
-    vu0: &mut crate::body::Vu0,
-) -> Result<P, &'static str> {
+pub fn cnp_tail(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<P, &'static str> {
     let mut f44 = i.f44;
     let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
     if i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0 {
@@ -674,7 +693,15 @@ pub fn cnp_tail(
     if i.ib & ib::CLIMB_OVER == 0 && !i.airborne {
         if i.alt_flags != 0 || i.alt_norm != [0.0; 3] {
             // the altitude's hit found again (the vertical through it, the hit at its point)
-            let mut q = Set { word0: 2, tail: i.alt_pos, tip: i.alt_pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+            let mut q = Set {
+                word0: 2,
+                tail: i.alt_pos,
+                tip: i.alt_pos,
+                buf: 256,
+                mask: u32::MAX,
+                ignore: None,
+                hits: vec![],
+            };
             col.altitude(vu0, &mut q, std::ptr::null());
             let found = q.hits.iter().find(|h| bits(&h.pos) == bits(&i.alt_pos) && h.flags == i.alt_flags);
             if ground_stops(i.alt_flags, &i.alt_norm, found, i.st, d)? {
@@ -703,8 +730,8 @@ pub fn cnp_tail(
         q[1] = p[1];
         // LineIntersectPlane(PlaneConstant(n, hit), n, p, q)
         let dc = -(hn[0] * hp[0] + hn[1] * hp[1] + hn[2] * hp[2]);
-        let t = (-dc - (hn[0] * p[0] + hn[1] * p[1] + hn[2] * p[2]))
-            / (hn[0] * (q[0] - p[0]) + hn[1] * (q[1] - p[1]) + hn[2] * (q[2] - p[2]));
+        let t =
+            (-dc - (hn[0] * p[0] + hn[1] * p[1] + hn[2] * p[2])) / (hn[0] * (q[0] - p[0]) + hn[1] * (q[1] - p[1]) + hn[2] * (q[2] - p[2]));
         if t < 1.0 {
             let push = scale(&hn, 0.7 * (r * (1.0 - t)));
             for k in [0, 2] {
@@ -723,7 +750,8 @@ pub fn cnp_tail(
         return Err("the held wall m_1120 (func_0054A3D0)");
     }
     // the player's step against the nearest solid wall across the item's line
-    if i.m_1340 == 0.0 && !i.animset_44d410
+    if i.m_1340 == 0.0
+        && !i.animset_44d410
         && let Some(hits) = &i.wall_ray
     {
         let best = nearest_solid(hits, &i.wall_tail, m);
@@ -882,6 +910,20 @@ pub fn run_chain(
     vu0: &mut crate::body::Vu0,
     drop_hits: bool,
 ) -> ChainReport {
+    run_chain_vel(rec, d, m, col, vu0, drop_hits, None)
+}
+
+/// [`run_chain`] with `m_velM` given by frame (lane S4: the blend machine's, `crate::mrun`) in
+/// place of the record's; a ticked frame without one is refused.
+pub fn run_chain_vel(
+    rec: &crate::record::Record,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+    drop_hits: bool,
+    vel: Option<&std::collections::BTreeMap<usize, [f32; 3]>>,
+) -> ChainReport {
     let mut r = ChainReport::default();
     let refuse = |r: &mut ChainReport, n: usize, why: &'static str| {
         *r.refused.entry(why).or_default() += 1;
@@ -918,7 +960,17 @@ pub fn run_chain(
             refuse(&mut r, f.n, "ComputeNextPosition skipped (m_1060_bit11)");
             continue;
         }
-        let Some(nv) = vu0.apply(&crate::body::Quat(bmv.next_quat), b.vel_m) else {
+        let vel_m = match vel {
+            None => b.vel_m,
+            Some(v) => match v.get(&f.n) {
+                Some(x) => *x,
+                None => {
+                    refuse(&mut r, f.n, "no velM from the machine (a frame it refused)");
+                    continue;
+                }
+            },
+        };
+        let Some(nv) = vu0.apply(&crate::body::Quat(bmv.next_quat), vel_m) else {
             refuse(&mut r, f.n, "the VU0 program did not run");
             continue;
         };
@@ -954,12 +1006,11 @@ pub fn run_chain(
         };
         let mut ci = ci;
         // the wall step's ray: the I line ComputeNextPosition asked (after the a line), its hits ours
-        if let Some(x) = f
-            .di
-            .iter()
-            .filter(|(seen, _)| *seen == 1)
-            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
-            .find(|x| x.kind == b'I')
+        if let Some(x) =
+            f.di.iter()
+                .filter(|(seen, _)| *seen == 1)
+                .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                .find(|x| x.kind == b'I')
         {
             let mut s = x.set.clone();
             col.intersect(vu0, &mut s, std::ptr::null());
@@ -998,19 +1049,21 @@ pub fn run_chain(
             bmv.f44
         } else {
             if r.cnp_first_diff.is_none() {
-                r.cnp_first_diff = Some((f.n, format!("f44 {f44:?}, the port's {:?} (vu {:?})", bmv.f44, nv.map(|x| x * f.dt))));
+                r.cnp_first_diff = Some((
+                    f.n,
+                    format!("f44 {f44:?}, the port's {:?} (vu {:?})", bmv.f44, nv.map(|x| x * f.dt)),
+                ));
             }
             f44
         };
         // PostPreTick may halt the step (m_f44 zeroed): its c line's f44 taken when it differs
         let f44 = if bits(&cmv.f44) != bits(&bmv.f44) { cmv.f44 } else { f44 };
-        let lines: Vec<crate::collide::DiLine> = f
-            .di
-            .iter()
-            .filter(|(seen, _)| *seen == 3)
-            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
-            .filter(|x| x.kind == b'B')
-            .collect();
+        let lines: Vec<crate::collide::DiLine> =
+            f.di.iter()
+                .filter(|(seen, _)| *seen == 3)
+                .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                .filter(|x| x.kind == b'B')
+                .collect();
         let mut sets: Vec<Set> = lines.iter().map(|x| x.set.clone()).collect();
         let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut sets, &ign);
@@ -1054,13 +1107,12 @@ pub fn run_chain(
         let (Some(e), Some(dpq)) = (&f.phases[4], &dl.pq) else { continue };
         let (Some(epp), Some(epq)) = (&e.pp, &e.pq) else { continue };
         // the down probes' batch runs after PrePostTick (its [di] B lines after the d line)
-        let dlines: Vec<crate::collide::DiLine> = f
-            .di
-            .iter()
-            .filter(|(seen, _)| *seen == 4)
-            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
-            .filter(|x| x.kind == b'B')
-            .collect();
+        let dlines: Vec<crate::collide::DiLine> =
+            f.di.iter()
+                .filter(|(seen, _)| *seen == 4)
+                .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                .filter(|x| x.kind == b'B')
+                .collect();
         let mut dsets: Vec<Set> = dlines.iter().map(|x| x.set.clone()).collect();
         let dign: Vec<*const gamez::node::Node> = dsets.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut dsets, &dign);
@@ -1086,16 +1138,26 @@ pub fn run_chain(
                 } else if r.held_1100_first_diff.is_none() {
                     r.held_1100_first_diff = Some((
                         f.n,
-                        format!("m_1100 {:?}, the port's {} {:?} {:?}", h1100.0, epp.held[0], epq.m_1100_pos, epq.m_1100_norm),
+                        format!(
+                            "m_1100 {:?}, the port's {} {:?} {:?}",
+                            h1100.0, epp.held[0], epq.m_1100_pos, epq.m_1100_norm
+                        ),
                     ));
                 }
             }
         }
-        if o.gunner_xz.is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]])) {
+        if o.gunner_xz
+            .is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]]))
+        {
             r.pos_same += 1;
         } else if r.pos_first_diff.is_none() {
-            r.pos_first_diff =
-                Some((f.n, format!("gunner {:?}, the port's {:?} (f44 {:?} -> {:?})", o.gunner_xz, dpp.gunner_pos, f44, o.f44)));
+            r.pos_first_diff = Some((
+                f.n,
+                format!(
+                    "gunner {:?}, the port's {:?} (f44 {:?} -> {:?})",
+                    o.gunner_xz, dpp.gunner_pos, f44, o.f44
+                ),
+            ));
         }
     }
     r
@@ -1124,7 +1186,9 @@ fn ground_answer(
     if dl.quad.as_ref().is_some_and(|q| q.skip_move) {
         return Err("the ground answer skipped (m_1060_bit11)");
     }
-    let Some(down) = down else { return Err("no down probe (m_down_di)") };
+    let Some(down) = down else {
+        return Err("no down probe (m_down_di)");
+    };
     let node_y = dpp.gunner_pos[1];
     // no ground found (the probe's region mask -- its last ground polygon's region word -- can leave
     // every node out): m_alt and m_1100 kept (the lost ground's alert is an AI's)
@@ -1157,7 +1221,15 @@ fn ground_answer(
                 from = add(&from, &dir);
                 let dir = scale(&dir, -1.5);
                 let to = add(&from, &dir);
-                let mut ray = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                let mut ray = Set {
+                    word0: 0,
+                    tail: from,
+                    tip: to,
+                    buf: 256,
+                    mask: u32::MAX,
+                    ignore: None,
+                    hits: vec![],
+                };
                 col.intersect(vu0, &mut ray, std::ptr::null());
                 if let Some(h) = ray.nearest() {
                     h1100 = Some((h.pos, h.norm));

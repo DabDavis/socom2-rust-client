@@ -47,6 +47,80 @@ pub struct Common {
     pub turn: bool,
     /// `m_root`: the object named skel_root (GetVelocity's), if any.
     pub root: Option<usize>,
+    /// What the blend machine reads besides (lane S4): ReadMotionRdr's rates and times.
+    pub tune: Tuning,
+}
+
+/// A script's motion.rdr tuning (bone_archive.cpp's ReadMotionRdr, si_script.cpp's CalcDistance and
+/// CalcRate) -- what the body's blends read: `m_14` (SetPlayback's rate), `m_18`, `m_1c`, `m_20`
+/// (the blend-in time PushBlend and PopBlend set the interpolation to), `m_30` (NoInterrupt:
+/// CanInterrupt's cut-in point), the flags and the transition speeds (AnimSet::AddBlendable's).
+/// A script motion.rdr does not name keeps SetDefaults' (`rdr_id` -1).
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// `m_id`: the script's index in motion.rdr's animations.
+    pub rdr_id: i32,
+    pub rate: f32,
+    pub dist: f32,
+    pub scale: f32,
+    pub blend_time: f32,
+    pub no_interrupt: f32,
+    pub flag7: bool,
+    pub vertical: bool,
+    pub speed_a: f32,
+    pub speed_b: f32,
+    /// Any `zanim_callback` (`GetCallbackIndex(0) > 0`: PushBlend's and SetBlendAnims' flag 1).
+    pub callbacks: bool,
+    /// `m_4a_4`: motion.rdr's `UseVelY` (ComputeNextPosition keeps the velocity's y).
+    pub use_vel_y: bool,
+    /// A tag this tuning reads was the animation's last item (the game reads past the array).
+    pub past_end: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning {
+            rdr_id: -1,
+            rate: 1.0,
+            dist: -1.0,
+            scale: 1.0,
+            blend_time: -1.0,
+            no_interrupt: -1.0,
+            flag7: false,
+            vertical: false,
+            speed_a: 0.0,
+            speed_b: 0.0,
+            callbacks: false,
+            use_vel_y: false,
+            past_end: false,
+        }
+    }
+}
+
+impl Common {
+    /// `TrueLoopTime`: all of a looped script, else up to its last frame.
+    pub fn true_loop_time(&self) -> f32 {
+        if self.looped {
+            1.0
+        } else if self.frames > 1 {
+            let n = self.frames as f32;
+            (n - 1.0) / n
+        } else {
+            1.0
+        }
+    }
+    /// `LoopTime`: `m_10 * TrueLoopTime()`.
+    pub fn loop_time(&self) -> f32 {
+        self.time * self.true_loop_time()
+    }
+    /// `DistanceScale`.
+    pub fn distance_scale(&self) -> f32 {
+        if self.looped {
+            if self.tune.flag7 { 1.0 } else { 100.0 }
+        } else {
+            1.0
+        }
+    }
 }
 
 /// An archive of scripts (CScriptArchive): its commons as read, motion.rdr's order.
@@ -150,6 +224,7 @@ impl Archive {
                         let c = &mut a.commons[i];
                         c.time = if c.looped && !(maxv < 0.0) { c.time / playback } else { playback };
                         c.turn = rdr::findtag(anim, b"NoTurn").is_none();
+                        c.tune = tuning(anim, c, a.by_rdr.len() as i32 - 1, maxv, &real);
                     }
                 }
             }
@@ -323,6 +398,77 @@ pub fn slerp(a: &[f32; 4], b: &[f32; 4], t: f32) -> [f32; 4] {
     }
 }
 
+/// ReadMotionRdr's tuning of one animation (after its `m_10`), then CalcDistance and CalcRate.
+fn tuning(anim: &Value, c: &Common, id: i32, maxv: f32, real: &dyn Fn(&[u8]) -> f32) -> Tuning {
+    let mut t = Tuning { rdr_id: id, ..Default::default() };
+    t.flag7 = maxv < 0.0;
+    let maxv = if maxv < 0.0 { 0.0 } else { maxv };
+    t.scale = if c.looped {
+        let s = 10.0f32 * maxv / 100.0;
+        if s == 0.0 { 1.0 } else { s }
+    } else {
+        1.0
+    };
+    t.speed_a = real(b"transition_speed_A");
+    t.speed_b = real(b"transition_speed_B");
+    t.callbacks = rdr::findtag(anim, b"zanim_callback").is_some();
+    t.vertical = rdr::findtag(anim, b"VerticalMotion").is_some();
+    t.use_vel_y = rdr::findtag(anim, b"UseVelY").is_some();
+    // a tag's first item: (found, count > 0, Real of item 0)
+    let mut past_end = false;
+    let mut first = |tag: &[u8]| -> Option<Option<f32>> {
+        match rdr::findtag(anim, tag)? {
+            rdr::Found::PastEnd => {
+                past_end = true;
+                Some(None)
+            }
+            rdr::Found::Value(v) => Some(if v.count() > 0 { Some(v.item(0).map_or(0.0, |x| x.real())) } else { None }),
+        }
+    };
+    t.no_interrupt = match first(b"NoInterrupt") {
+        Some(Some(r)) => r,
+        Some(None) => 1.0,
+        None => 0.0,
+    };
+    t.blend_time = match first(b"BlendTime") {
+        Some(Some(r)) => r,
+        _ => 0.4,
+    };
+    t.past_end = past_end;
+    // CalcDistance: the root's run from the first frame to the last
+    t.dist = match c.root.and_then(|r| c.objects.get(r)) {
+        Some(o) => {
+            let at = |f: usize| -> Option<[f32; 3]> {
+                let f = if o.const_pos { 0 } else { f };
+                Some(pos_of(o.pos.get(3 * f..3 * f + 3)?))
+            };
+            match (at(0), at(c.frames.saturating_sub(1) as usize)) {
+                (Some(p0), Some(p1)) => {
+                    let mut d: [f32; 3] = std::array::from_fn(|k| p1[k] - p0[k]);
+                    if c.looped && c.frames > 1 {
+                        let n = c.frames as f32;
+                        let k = n / (n - 1.0);
+                        d = d.map(|v| v * k);
+                    }
+                    let len = (d[0] * d[0] + d[2] * d[2]).sqrt();
+                    if t.vertical { d[1] } else { len }
+                }
+                _ => -1.0,
+            }
+        }
+        None => 0.0,
+    };
+    // CalcRate
+    t.rate = if !c.looped {
+        1.0
+    } else if !(t.dist <= 0.2) {
+        if t.flag7 { c.time / t.dist } else { 100.0 * c.time / t.dist }
+    } else {
+        1.0
+    };
+    t
+}
+
 impl Object {
     /// `CZSIObject::GetVelRaw(script, f0, f1)`: the positions' difference over the script's frame
     /// time (`nFrames / m_10`); zero for a constant position, the pair moved back one when f1 runs
@@ -347,7 +493,7 @@ impl Object {
     }
 
     /// `GetPosRaw`: both frames converted, interpolated by t (VU0's d = b - a, d *= t, d + a).
-    fn pos_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
+    pub fn pos_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
         if self.const_pos {
             return Some(pos_of(self.pos.get(0..3)?));
         }

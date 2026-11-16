@@ -1,0 +1,162 @@
+//! The blend machine (lane S4, `sim::machine`, `sim::mrun`) held to the port's records made with the
+//! machine's lines (socom-port `tools/sim_record.sh` after its lane S4 commit: `[sim] k<phase>`,
+//! `[sim] T`). SOCOM_MACHINE_RECS, default ~/.cache/socom-sim/s4-{walk,turn,move,stance,slope}1 and
+//! s4-wall2-1.
+use sim::{machine, mrun, record};
+
+#[test]
+fn machine_records() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("SOCOM_MACHINE_RECS").unwrap_or_else(|_| {
+        ["s4-walk1", "s4-turn1", "s4-move1", "s4-stance1", "s4-slope1", "s4-wall2-1"]
+            .map(|r| format!("{home}/.cache/socom-sim/{r}"))
+            .join(":")
+    });
+    let Some(disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game)).expect("the package");
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
+    let motion = gamez::motion::Motion::load(&mut files, "m51").expect("the motion archives");
+    let mut d2 = oracle::disc().unwrap();
+    let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
+    let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+    let (ease, water) = machine::dynamics(&mut files).expect("dynamics.rdr");
+    // the slacks: OVL1 data 0x3F3428 and 0x3F3420
+    let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
+    let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
+    println!("ease {ease:?} water {water:?} slack {slack} {slack_t}");
+    for dir in recs.split(':') {
+        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+            println!("SKIP: {dir}");
+            continue;
+        };
+        let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        // the player's set (character.rdr's SEAL types: "Seal anim set" first)
+        let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
+        let csl = rec.types["CrouchStrafeLeft"];
+        assert_eq!(
+            rec.slack.map(|s| (s.0.to_bits(), s.1.to_bits())),
+            Some((slack.to_bits(), slack_t.to_bits())),
+            "{dir}: the slacks"
+        );
+        assert_eq!(
+            rec.ease.map(|e| e.map(f32::to_bits)),
+            Some(ease.map(f32::to_bits)),
+            "{dir}: the easing rates"
+        );
+        let cx = machine::Ctx {
+            motion: &motion,
+            sets: &sets,
+            set,
+            moves: sets.move_blends(set, &motion, csl),
+            types: rec.types.clone(),
+            slack,
+            slack_t,
+            ease,
+            water,
+            step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
+            picks: Default::default(),
+        };
+        println!("{dir}: set {set} {:?}", String::from_utf8_lossy(sets.names()[set]));
+        let mut col = sim::collide::Collide::new(&world, &eng.assets);
+        col.materials = Some(&mats);
+        let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+        let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+        let st: Vec<_> = free.stretches.iter().collect();
+        println!(
+            "{dir} free: frames {} (PreTick {}, ticked {}), after PreTick {} same, after Tick {} same, velM {} same, cuts {}, frame ends {}; stance changes {}; rays {} (hits differing {}), root from the ray {}; stretches {st:?}; first diffs a {:?} b {:?} velM {:?} cut {:?}; refused {:?} first {:?}",
+            free.frames,
+            free.pre,
+            free.ticked,
+            free.a_same,
+            free.b_same,
+            free.vel_same,
+            free.cuts_same,
+            free.e_same,
+            free.stance_changes,
+            free.rays,
+            free.ray_diff,
+            free.root_from_ray,
+            free.first_a_diff,
+            free.first_b_diff,
+            free.first_vel_diff,
+            free.first_cut_diff,
+            free.refused,
+            free.first_refused
+        );
+        // the step after it, on the machine's velM
+        let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+        // (the frames before the machine's first -- it starts from the record's state at the end of
+        // the record's first frame -- take the record's velM)
+        let first = free.stretches.first().map_or(usize::MAX, |s| s.0);
+        let mut vel = free.vel.clone();
+        let last = free.stretches.last().map_or(0, |s| s.0 + s.1);
+        // (and the record's last frame, cut off by the run's end: no pad line, the machine stops)
+        for f in rec.frames.iter().filter(|f| f.n < first || (f.n >= last && f.pad.is_none() && free.refused.is_empty())) {
+            if let Some(b) = &f.phases[1] {
+                vel.insert(f.n, b.vel_m);
+            }
+        }
+        let c = sim::step::run_chain_vel(&rec, &dy, &mats, &mut col, &mut vu0, false, Some(&vel));
+        let ticked = c.frames - c.held_same;
+        println!(
+            "{dir} step on the machine's velM: frames {} ticked {ticked}: f44 {} (+{} pinned), onto the node {}, y {} (+{} other), m_alt {}, m_1100 {}; refused {:?} first {:?}; first diffs cnp {:?} pos {:?}",
+            c.frames,
+            c.cnp_same,
+            c.foot_pins,
+            c.pos_same,
+            c.y_same,
+            c.y_other_path,
+            c.alt_same,
+            c.held_1100_same,
+            c.refused,
+            c.first_refused,
+            c.cnp_first_diff,
+            c.pos_first_diff
+        );
+        let all = std::env::var("MACHINE_ASSERT").as_deref() != Ok("0");
+        if all {
+            assert!(free.refused.is_empty(), "{dir}: refused {:?}", free.first_refused);
+            assert_eq!(free.a_same, free.frames, "{dir}: after PreTick");
+            assert_eq!(free.b_same, free.ticked, "{dir}: after Tick");
+            assert_eq!(free.vel_same, free.ticked, "{dir}: velM");
+            assert_eq!(free.cuts_same, free.pre, "{dir}: PreTick's cuts");
+            assert_eq!(free.ray_diff, 0, "{dir}: the probes' hits");
+            assert!(c.refused.is_empty(), "{dir}: the step refused {:?}", c.first_refused);
+            assert_eq!(c.cnp_same + c.foot_pins, ticked, "{dir}: m_f44");
+            assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
+            assert_eq!(c.alt_same, ticked, "{dir}: m_alt");
+        }
+        // negative control: SmoothXZThrottles' easing rates one ulp up -- the machine's run differs
+        let cx2 = machine::Ctx {
+            ease: ease.map(|e| f32::from_bits(e.to_bits() + 1)),
+            moves: cx.moves,
+            types: cx.types.clone(),
+            picks: Default::default(),
+            ..cx
+        };
+        let n = mrun::run(&rec, &cx2, false, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir}: negative control (easing rates + 1 ulp): velM {} of {} ticked, first diff {:?}",
+            n.vel_same, n.ticked, n.first_vel_diff
+        );
+        if all && free.vel.values().any(|v| v[0] != 0.0 || v[2] != 0.0) {
+            assert!(
+                n.first_vel_diff.is_some() || n.first_b_diff.is_some(),
+                "{dir}: the easing made no difference"
+            );
+        }
+    }
+}
