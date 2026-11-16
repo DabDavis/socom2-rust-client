@@ -382,12 +382,23 @@ pub struct MeshLods {
     /// type-9 select's index.
     pub palette: u32,
     pub matrices: u32,
+    /// Each level's select block where its source model's hookup left it: (the archive's id, the
+    /// head's position, the `MESH_` block's position -- `SetMeshBuffer`'s base). The clone's copy
+    /// is these quadwords with each matrix select (9) pointed at the clone's palette matrix and each
+    /// data select (7, 10-12) at the block.
+    pub src: Vec<(usize, usize, usize)>,
+    /// The clone's `m_dynTexList`: the source's (Clone's `Add`), then each level's (AddLOD's), each
+    /// texture once (texture ids).
+    pub textures: Vec<u32>,
 }
 
 /// A SEAL as op 25 sees it.
 #[derive(Clone, Debug)]
 pub struct Seal {
     pub ty: usize,
+    /// The controller it was made with: a player's SEAL gets a shadow (PostCreateSeal's
+    /// `AddShadow`: a render map, a light map in the world's list).
+    pub control: Control,
     pub node: Node,
     pub mesh: Option<MeshLods>,
     /// `m_body_parts`, by id (`BODY_OBJECTS` slots).
@@ -710,6 +721,7 @@ impl Cast {
         node.set_matrix(m);
         Some(Seal {
             ty,
+            control,
             node,
             mesh,
             parts,
@@ -747,15 +759,26 @@ impl Cast {
     /// The clone's levels: Clone's (the source's first, at 1e12), then CreateLODs' AddLOD for
     /// each LOD model with one mesh visual, the level before it given the distance squared.
     fn mesh_lods(&self, assets: &Assets, world: &World, node: &Node, t: &CharType) -> Option<MeshLods> {
-        let head_of = |n: &Node| -> Option<Vec<u8>> {
+        let head_of = |n: &Node| -> Option<(Vec<u8>, (usize, usize, usize))> {
             let h = n.mesh.as_ref()?;
             let mdl = n.visuals.first()?.borrow().mdl?;
             let m = world.mdls.iter().find(|m| m.id == mdl)?;
             let mut b = m.head(h.head)?.to_vec();
             b[8..12].copy_from_slice(&[0; 4]);
-            Some(b)
+            Some((b, (mdl, h.head, h.block)))
         };
-        let mut lods = vec![(1e12f32, head_of(node)?)];
+        let (h0, s0) = head_of(node)?;
+        let mut lods = vec![(1e12f32, h0)];
+        let mut src = vec![s0];
+        let mut textures: Vec<u32> = vec![];
+        let add = |textures: &mut Vec<u32>, n: &Node| {
+            for &x in &n.visuals[0].borrow().textures {
+                if !textures.contains(&x) {
+                    textures.push(x);
+                }
+            }
+        };
+        add(&mut textures, node);
         let matrices = node.mesh.as_ref()?.matrices;
         let mut palette = matrices;
         let grow = |h: &[u8], p: &mut u32| {
@@ -771,18 +794,70 @@ impl Cast {
             let Some((ml, mm)) = assets.find_model(&l.file) else { continue };
             let lm = &assets.libs[ml].models[mm].node;
             if lm.visuals.len() == 1 && node.visuals.len() == 1 && lm.is_mesh() && node.is_mesh() {
-                let h = head_of(lm)?;
+                let (h, s) = head_of(lm)?;
                 grow(&h, &mut palette);
+                add(&mut textures, lm);
                 let k = lods.len();
                 lods.push((1e12, h));
+                src.push(s);
                 lods[k - 1].0 = l.dist * l.dist;
             }
         }
-        Some(MeshLods { lods, palette, matrices })
+        Some(MeshLods {
+            lods,
+            palette,
+            matrices,
+            src,
+            textures,
+        })
     }
 }
 
 impl Seal {
+    /// What `CWorld::AddTextureAssetCharacter("clib", n)` (PreCreateSeal: before the body, the gear
+    /// and the eyes) gathers with `FindMeshTextures(n, false, &list)`: every visual's
+    /// `m_dynTexList` -- the clone's for the mesh -- and after each, a visual's resolved specular
+    /// material's texture (the world's specular map when the band has none), down the tree in
+    /// preorder; the gear the constructor adds later left out. Texture ids in the order they are
+    /// added (each list's `Add` keeps a texture once: the caller's list does). `None` where the
+    /// game reads a null handle (a material past the table, a band wanting a specular map the world
+    /// has none of).
+    pub fn mesh_textures(&self, world: &World) -> Option<Vec<u32>> {
+        let gear: Vec<&Vec<usize>> = self.aux.iter().filter_map(|p| p.node.as_ref()).collect();
+        let mut out = vec![];
+        fn walk(n: &Node, path: &mut Vec<usize>, root_mesh: Option<&[u32]>, gear: &[&Vec<usize>], world: &World, out: &mut Vec<u32>) -> Option<()> {
+            if gear.iter().any(|g| g.as_slice() == path.as_slice()) {
+                return Some(());
+            }
+            for (i, v) in n.visuals.iter().enumerate() {
+                let v = v.borrow();
+                match (i, path.is_empty(), root_mesh) {
+                    (0, true, Some(t)) if v.ty == 1 => out.extend_from_slice(t),
+                    _ => out.extend_from_slice(&v.textures),
+                }
+                let mat = v.vparams.map_or(0, |p| p[7]);
+                if mat != 0 {
+                    let m = world.materials.get(mat as usize - 1)?;
+                    if m.ty() == 2 {
+                        out.push(match m.tex {
+                            Some(t) => t,
+                            None => world.spec_map_texture?,
+                        });
+                    }
+                }
+            }
+            for (k, c) in n.children.iter().enumerate() {
+                path.push(k);
+                walk(c, path, root_mesh, gear, world, out)?;
+                path.pop();
+            }
+            Some(())
+        }
+        let mesh = self.mesh.as_ref().map(|m| m.textures.as_slice());
+        walk(&self.node, &mut vec![], mesh, &gear, world, &mut out)?;
+        Some(out)
+    }
+
     /// The SEAL's node a child of the world (`CWorld::AddChild`: appended, `m_grid.Insert`) and
     /// moved in the grid by TeleportTo's `SetMatrix` (`UpdateGrid`: removed, added again from its
     /// matrix and its own box) -- the grid as op 18 sees it after op 25. Its index among the
@@ -790,6 +865,12 @@ impl Seal {
     pub fn enter_world(&self, world: &mut World) -> usize {
         let i = world.tree.children.len();
         world.tree.children.push(self.node.clone());
+        if let Some(m) = &self.mesh {
+            world.clones.insert(i, m.clone());
+        }
+        if self.control == Control::Player {
+            world.shadows += 1;
+        }
         world.cells.remove(i);
         world.cells.insert(i, &self.node.matrix(), &self.node.bbox());
         i

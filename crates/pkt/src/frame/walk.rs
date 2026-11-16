@@ -7,17 +7,22 @@
 //! drawn again -- the landmarks, the texture commands (the common, alpha and HUD buffers' loads, the
 //! alpha buffer's signal) and the alpha pass in `CAlpha::Insert`'s depth order.
 //!
-//! **Refused** (the frame ends there, [`WorldFrame::refused`]): what RenderWorld does that the
-//! disc's worlds never reach and this side has not written -- a mesh (`RenderMesh`: an atom, a
-//! child or a prop), a character set or common character (`TestFOV` over the sets), a cell with
-//! visuals of its own, a prop in the rotation form (`ClutterTick` / `GetMatrix`'s quaternions),
-//! the ordered walk overrunning its 1600 entries (the game writes past the array).
+//! The characters (`chars.rs`): the grid's walk marks a bump-mapped node in view and goes on
+//! (`m_drawCharacters` off); the sets are tested (`TestFOV`), the first one's buffer loaded after
+//! the three nearest rings; after the landmarks each set in view draws in its own buffer while the
+//! next one's loads, the common buffer last, then the delayed nodes (the gear and the eyes) under
+//! the common buffer's signal.
+//!
+//! **Refused** (the frame ends there, [`WorldFrame::refused`]): what RenderWorld does that this
+//! side has not written -- a shadow map (a player's SEAL: the shadow pass, its light map), a cell
+//! with visuals of its own, a prop in the rotation form (`ClutterTick` / `GetMatrix`'s quaternions),
+//! a clutter mesh or a mesh child of a plain node, the ordered walk overrunning its 1600 entries (the
+//! game writes past the array), and `chars.rs`'s.
 //!
 //! **Not modelled, because the world has none** (op 17 counts them): light maps (the light and
-//! shadow lists stay empty), shadow maps (`m_shadows`: the shadow pass), the projected maps (the
-//! one caster on the disc, M61's, is listed only for a node with `m_socom2_a1` bit 6, which no load
-//! sets), particles (`Particle::Render` and the alpha pass's ranges draw nothing), delayed nodes
-//! (only a mesh saves one).
+//! shadow lists stay empty), the projected maps (the one caster on the disc, M61's, is listed only
+//! for a node with `m_socom2_a1` bit 6, which no load sets), particles (`Particle::Render` and the
+//! alpha pass's ranges draw nothing).
 
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +33,18 @@ use std::collections::{HashMap, HashSet};
 pub enum TexCmd {
     Load(usize, usize),
     Signal(usize, usize),
+    /// A character set's own buffer (the texture manager's index) set up, then loaded: `Setup(0,
+    /// TexBufParams[0])` (0), `Setup(TexBufParams[0], TexBufParams[1])` (1), `Setup(TexBufParams[1],
+    /// 1)` (2).
+    LoadSet(usize, u8),
+    SignalSet(usize),
+}
+
+/// A buffer the character pass names (`m_assetCharacter[i]`): a set's own or a phase's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharBuf {
+    Own(usize),
+    Phase(usize, usize),
 }
 
 /// RenderWorld's frame.
@@ -45,6 +62,14 @@ pub struct WorldFrame {
     pub cells_drawn: u32,
     pub clutter_drawn: u32,
     pub refused: Option<String>,
+    /// RenderWorld's answer (the buffer set in use) and `m_delayedNodeNum`.
+    pub result: i32,
+    pub delayed: u32,
+    /// The state the frame leaves for the next: each SEAL's in-view bit, each clone's palette and
+    /// level of detail ([`Frame::in_view`], [`Frame::palettes`], [`Frame::lods`]).
+    pub in_view: HashMap<usize, bool>,
+    pub palettes: crate::vif::Palettes,
+    pub lods: HashMap<usize, usize>,
 }
 
 /// A translucent visual's part of the alpha pass's list: its `m_dynTexList`'s handles -- its views'
@@ -287,7 +312,7 @@ impl<'a> Frame<'a> {
     /// `FIFO_Load` / `FIFO_Signal`: the command queued, its packet (marker 0x44444444 or
     /// 0x55555555) kicked.
     fn fifo(&mut self, c: TexCmd, cmds: &mut Vec<(TexCmd, usize)>) {
-        let mark = if matches!(c, TexCmd::Load(..)) { 0x4444_4444 } else { 0x5555_5555 };
+        let mark = if matches!(c, TexCmd::Load(..) | TexCmd::LoadSet(..)) { 0x4444_4444 } else { 0x5555_5555 };
         cmds.push((c, self.kick_at()));
         self.packet(&[
             [0x1000_0002, mark, 0x1100_0000, 0x5000_0001],
@@ -308,14 +333,35 @@ impl<'a> Frame<'a> {
         self.take();
         out.kicks = std::mem::take(&mut self.all);
         out.trace = std::mem::take(&mut self.trace);
+        out.in_view = self.in_view.clone();
+        out.palettes = self.palettes.clone();
+        out.lods = self.lods.clone();
         out
     }
 
+    fn fifo_char(&mut self, b: CharBuf, setup: u8, load: bool, cmds: &mut Vec<(TexCmd, usize)>) {
+        let c = match (b, load) {
+            (CharBuf::Own(x), true) => TexCmd::LoadSet(x, setup),
+            (CharBuf::Own(x), false) => TexCmd::SignalSet(x),
+            (CharBuf::Phase(p, s), true) => TexCmd::Load(p, s),
+            (CharBuf::Phase(p, s), false) => TexCmd::Signal(p, s),
+        };
+        self.fifo(c, cmds);
+    }
+
+    /// A set's buffer for slot `slot` (its own, or `TexPhase[phase][slot]`).
+    fn set_buf(&self, k: usize, slot: usize) -> R<CharBuf> {
+        let set = &self.world.char_sets[k];
+        Ok(match set.buffer {
+            Some(b) => CharBuf::Own(b),
+            None => CharBuf::Phase(usize::try_from(set.phase).map_err(|_| "a set's phase unread")?, slot),
+        })
+    }
+
     fn world_walk(&mut self, out: &mut WorldFrame) -> R<()> {
-        let mut chars = false;
-        self.world.tree.walk(&mut |n: &Node| chars |= n.character);
-        if chars {
-            return Err("a character set (TestFOV over the sets): not written".into());
+        // (RemoveEmptyTextureAssetCharacters: the empty sets count nothing below)
+        if self.world.shadows != 0 {
+            return Err("a shadow map (a player's SEAL: the shadow pass and its light map): not written".into());
         }
         // the fog's colour, through the lens scale, as FOGCOL (SetGSReg 61)
         let fog = self.cam.fog_color();
@@ -343,7 +389,10 @@ impl<'a> Frame<'a> {
         self.spr.fifo_kick(crate::spr::FRAME_AT, crate::camera::FRAME_QWC as u32);
         // AlphaEnable(false), UpdateLightTints (the tint switch down: the lens scale only)
         self.ztest_set(true);
+        self.draw_chars = true;
         self.fifo(TexCmd::Signal(0, 0), &mut out.cmds);
+        self.draw_chars = false;
+        self.delayed.clear();
 
         // the grid's ordered walk over the frustum's hull
         let far = self.cam.p[crate::camera::p::FAR];
@@ -371,10 +420,20 @@ impl<'a> Frame<'a> {
                 Atom::Node(a) => {
                     // (m_applyShadow by the node's dynamic lighting: read by no list the world has)
                     let node = &self.world.tree.children[a];
+                    self.atom_child = Some(a);
                     self.render_atom(node)?;
                 }
             }
             k += 1;
+        }
+        // the character sets in view: the first one's buffer loaded
+        let mut visible = vec![];
+        let (found, common) = self.sets_test_fov(&mut visible)?;
+        let mut cur: Option<CharBuf> = None;
+        if let Some(k) = found {
+            let b = self.set_buf(k, 2)?;
+            self.fifo_char(b, 0, true, &mut out.cmds);
+            cur = Some(b);
         }
         let midplane = self.world.no_far_clip != 0 && far != self.cam.p[crate::camera::p::MID];
         let mid = self.cam.p[crate::camera::p::MID];
@@ -390,6 +449,7 @@ impl<'a> Frame<'a> {
                 Atom::Node(a) => {
                     let node = &self.world.tree.children[a];
                     if !midplane || self.inside_mid_plane(node) || node.flags() & F_APPLY_CLIP == 0 {
+                        self.atom_child = Some(a);
                         self.render_atom(node)?;
                     }
                 }
@@ -425,15 +485,72 @@ impl<'a> Frame<'a> {
             self.cam.fov_mask = 16191;
             self.landmark_enable(false);
         }
-        // no character set: the common buffer loaded, frame 1; the alpha buffer with the frame's
-        // list, loaded; the HUD's first; the alpha buffer signalled
-        self.fifo(TexCmd::Load(2, 0), &mut out.cmds);
+        // the characters: each set in view in its buffer (the next one's loaded while this one
+        // draws), then the common buffer
+        self.draw_chars = true;
+        let mut frame = 0usize;
+        let mut common_buf: Option<(usize, usize)> = None;
+        if let Some(mut it) = found {
+            let n = self.world.char_sets.len();
+            let mut cur0 = cur.unwrap();
+            let mut cur1 = cur0;
+            while it != n {
+                let nodes = self.world.char_sets[it].nodes.clone();
+                loop {
+                    it += 1;
+                    if it == n || visible[it] != 0 {
+                        break;
+                    }
+                }
+                if it != n {
+                    cur1 = self.set_buf(it, frame)?;
+                    self.fifo_char(cur1, 1 + frame as u8, true, &mut out.cmds);
+                } else {
+                    common_buf = Some((2, frame));
+                    self.fifo(TexCmd::Load(2, frame), &mut out.cmds);
+                }
+                self.fifo_char(cur0, 0, false, &mut out.cmds);
+                for c in nodes {
+                    let node = &self.world.tree.children[c];
+                    if self.in_view.get(&c).copied().unwrap_or(false) && node.flags() & F_ACTIVE != 0 {
+                        self.atom_child = Some(c);
+                        self.render_atom(node)?;
+                    }
+                }
+                cur0 = cur1;
+                frame ^= 1;
+            }
+            self.st.global_light_scale = 1.0;
+        } else {
+            common_buf = Some((2, 0));
+            self.fifo(TexCmd::Load(2, 0), &mut out.cmds);
+            frame ^= 1;
+        }
+        // the alpha buffer with the frame's list, loaded
         out.alpha_textures = self.alpha_list();
-        self.fifo(TexCmd::Load(11, 1), &mut out.cmds);
-        self.fifo(TexCmd::Load(12, 0), &mut out.cmds);
-        self.fifo(TexCmd::Signal(11, 1), &mut out.cmds);
+        self.fifo(TexCmd::Load(11, frame), &mut out.cmds);
+        out.delayed = self.delayed.len() as u32;
+        if let Some((p, s)) = common_buf
+            && (common.is_some() || !self.delayed.is_empty())
+        {
+            self.fifo(TexCmd::Signal(p, s), &mut out.cmds);
+            if let Some(k) = common {
+                for c in self.world.char_sets[k].nodes.clone() {
+                    self.atom_child = Some(c);
+                    self.render_atom(&self.world.tree.children[c])?;
+                }
+            }
+            self.st.apply_local_lights = true;
+            self.render_delayed()?;
+            self.st.apply_local_lights = false;
+            self.st.global_light_scale = 1.0;
+        }
+        self.atom_child = None;
+        self.fifo(TexCmd::Load(12, frame ^ 1), &mut out.cmds);
+        self.fifo(TexCmd::Signal(11, frame), &mut out.cmds);
         self.tr(8, None);
         self.alpha_render()?;
+        out.result = frame as i32;
         Ok(())
     }
 
@@ -451,6 +568,7 @@ impl<'a> Frame<'a> {
     /// `CPipe::RenderAtom(node)` and `PrepareAtom` for a world entity.
     fn render_atom(&mut self, node: &'a Node) -> R<()> {
         self.tr(1, Some(&node.name));
+        // (m_Opacity: the constructor's 1.0 on every node here)
         let f = node.flags();
         self.atom_flags = f;
         self.atom_opacity = 1.0;
@@ -462,7 +580,7 @@ impl<'a> Frame<'a> {
         }
         self.cam.fov_mask = if f & F_APPLY_CLIP != 0 { 16191 } else { 16175 };
         self.do_fog = false;
-        if f & F_BUMPMAP == 0 {
+        if f & F_BUMPMAP == 0 || self.draw_chars {
             let pos = [node.matrix()[12], node.matrix()[13], node.matrix()[14]];
             if f & gamez::node::F_LANDMARK != 0 {
                 self.cam.fov_mask = 16175;
@@ -474,8 +592,8 @@ impl<'a> Frame<'a> {
             }
         }
         if f & F_HAS_MESH != 0 {
-            self.tr(4, Some(&node.name));
-            return Err("RenderMesh (a mesh atom): not written".into());
+            let child = self.atom_child.ok_or("RenderMesh of an atom that is no world child")?;
+            return self.render_mesh(child, node, Some(self.world.tree.bbox()), vu0::IDENTITY, 0);
         }
         self.node(node, node, None, 0, 0)
     }
@@ -693,7 +811,18 @@ impl<'a> Frame<'a> {
             });
         }
         let mut out = vec![];
-        for k in &self.alpha {
+        let mut extra = self.alpha_extra.iter().peekable();
+        for (ki, k) in self.alpha.iter().enumerate() {
+            while let Some((at, t)) = extra.peek()
+                && *at <= ki
+            {
+                out.push(AlphaTex {
+                    textures: t.clone(),
+                    searched: false,
+                    material: None,
+                });
+                extra.next();
+            }
             let v = k.vis.borrow();
             let h = head_of(&v);
             let mut textures = v.textures.clone();
@@ -707,6 +836,13 @@ impl<'a> Frame<'a> {
                 textures,
                 searched: searched.contains(&(std::rc::Rc::as_ptr(&k.vis) as usize)),
                 material,
+            });
+        }
+        for (_, t) in extra {
+            out.push(AlphaTex {
+                textures: t.clone(),
+                searched: false,
+                material: None,
             });
         }
         out

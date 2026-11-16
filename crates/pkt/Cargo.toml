@@ -14,3 +14,4 @@ oracle.workspace = true
 iso.workspace = true
 vu = { path = "../vu" }
 overlay.workspace = true
+texmgr.workspace = true
