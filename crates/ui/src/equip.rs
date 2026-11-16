@@ -108,6 +108,13 @@ pub fn is_launcher(item: u8) -> bool {
     id_type(item) == 145
 }
 
+/// `CZWeapon::GetMenuValue`: an item's place in the weapon menus (what `UiWeapon` and the
+/// selection valves hold), -1 for none.
+pub fn menu_value(item: u8) -> i32 {
+    const VALUES: &[(u8, i32)] = &[(4, 80), (5, 81), (6, 77), (7, 82), (8, 78), (11, 83), (12, 84), (13, 85), (14, 79), (15, 75), (16, 76), (31, 3), (33, 2), (34, 23), (37, 9), (38, 32), (51, 1), (52, 24), (54, 18), (57, 8), (58, 4), (59, 5), (60, 7), (61, 19), (62, 20), (63, 33), (64, 30), (65, 29), (66, 31), (67, 65), (68, 28), (81, 26), (83, 25), (84, 27), (91, 11), (92, 12), (101, 15), (102, 10), (103, 17), (104, 34), (105, 14), (106, 13), (121, 36), (122, 49), (123, 39), (126, 37), (127, 53), (128, 58), (141, 252), (142, 22), (143, 21), (145, 50), (146, 51), (151, 42), (152, 54), (153, 41), (158, 38), (171, 43), (173, 44), (175, 45), (176, 48), (178, 47), (179, 46), (181, 55), (182, 56), (183, 57), (185, 254), (186, 40), (194, 35), (195, 52), (254, 255), (255, 0)];
+    VALUES.iter().find(|v| v.0 == item).map_or(-1, |v| v.1)
+}
+
 /// `CZWeapon::GetEnableValve`'s names, by item (the rest have none).
 const ENABLE_VALVES: &[(u8, &str)] = &[
     (4, "Enable_fiveseven"),
@@ -445,6 +452,58 @@ impl Loadouts {
         }
         z.set_valve(set, mask as i32);
         Some(self.any_slot_locked(z, slot, NONE))
+    }
+
+    /// `UpdateSelItemValves`: from the first selected character, its weapons padded to five
+    /// (`SetupCharacterWeapon(EQUIP_NONE)`), each slot's item's menu value into `primsel`, `secsel`,
+    /// `equip1sel`-`equip3sel` (made TEMP when missing); false with nothing selected. A sixth slot
+    /// would set through a null valve (none on the disc's types: refused).
+    pub fn update_sel_item_valves(&mut self, z: &mut Zanim) -> Result<bool, String> {
+        let Some(&c) = self.selected(z, b"UiCharSet").first() else { return Ok(false) };
+        let w = self.custom[c].as_mut().unwrap();
+        while w.len() < 5 {
+            w.push(CharWeap::none());
+        }
+        if w.len() > 5 {
+            return Err(format!("UpdateSelItemValves over {} weapons (a null valve past the fifth)", w.len()));
+        }
+        const NAMES: [&[u8]; 5] = [b"primsel", b"secsel", b"equip1sel", b"equip2sel", b"equip3sel"];
+        for (i, x) in w.iter().enumerate() {
+            let v = z.valve_by_name(NAMES[i]).unwrap_or_else(|| z.valve_create(NAMES[i], 2));
+            z.set_valve(v, menu_value(x.id));
+        }
+        Ok(true)
+    }
+
+    /// `UIDoAllSelCharsHaveWeapon`: whether every selected character carries one of the items
+    /// the argument lists, anywhere in its weapons.
+    pub fn sel_chars_have_weapon(&self, z: &Zanim, arg: &[u8], weapons: &Weapons) -> bool {
+        let items = word_list(arg).into_iter().map(|w| weapons.id(Some(&w))).collect::<Vec<_>>();
+        self.selected(z, b"UiCharSet")
+            .into_iter()
+            .all(|c| self.custom[c].as_deref().unwrap_or(&[]).iter().any(|w| items.contains(&w.id)))
+    }
+
+    /// `CanTakeItem(item, character)`.
+    pub fn can_take_item(&self, c: usize, item: u8) -> bool {
+        let primary = self.slot_item(c, 0);
+        let m203 = primary == 52 || primary == 61; // CZFTSWeapon::IsM203Weapon
+        !((id_type(primary) != 101 && item == 195)
+            || (item == 186 && self.find_item_slot(c, 146, -1) == -1)
+            || (item == 146 && self.find_item_slot(c, 146, -1) != -1)
+            || (item == 145 && self.find_item_slot(c, 145, -1) != -1)
+            || (!m203 && primary != 142 && matches!(item, 171 | 173 | 175))
+            || (primary != 143 && matches!(item, 176 | 178 | 179))
+            || (primary != 63 && matches!(item, 181 | 182 | 183)))
+    }
+
+    /// `UICanCharactersSelectUIWeapon`: the first item below EQUIP_END whose menu value `UiWeapon`
+    /// holds (254 past them: the loop's last), and whether every selected character may take it.
+    pub fn can_characters_select_ui_weapon(&self, z: &Zanim) -> bool {
+        let Some(v) = z.valve_by_name(b"UiWeapon") else { return false };
+        let want = z.valves[v].value as i32;
+        let item = (0..254u8).find(|&i| menu_value(i) == want).unwrap_or(253);
+        self.selected(z, b"UiCharSet").into_iter().all(|c| self.can_take_item(c, item))
     }
 
     /// `SelCharsHaveEquip(equip)`: whether every selected character's slot `equip + 2` holds one

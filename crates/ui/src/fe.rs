@@ -484,6 +484,15 @@ impl Host for Scene {
                 let port = atof(&t) as i32;
                 port == 0 && self.pad_connected
             }
+            b"DOALLSELCHARSHAVEWEAPON" => self.loadouts.sel_chars_have_weapon(z, &t, &self.weapons),
+            b"CANCHARACTERSSELECTUIWEAPON" => self.loadouts.can_characters_select_ui_weapon(z),
+            b"UPDATESELITEMVALVES" => match self.loadouts.update_sel_item_valves(z) {
+                Ok(r) => r,
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    true
+                }
+            },
             b"POPUPDIALOG" => {
                 // CMenuStack::PopUpDialog: an entry 3, the POPUP node up
                 self.stack.push(3, &t);
