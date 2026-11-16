@@ -300,7 +300,7 @@ fn string_packets() {
             }
         }
     }
-    eprintln!("op 23: {n} strings agree ({kicks} kicks, {quads} VIF quadwords); {refused} refused (a newline: GetSpacing unwritten)");
+    eprintln!("op 23: {n} strings agree ({kicks} kicks, {quads} VIF quadwords); {refused} refused");
 }
 
 /// Negative controls: the string a pixel to the right, and the PRIM word without the alpha

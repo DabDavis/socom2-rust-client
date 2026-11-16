@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 gamez.workspace = true
 pkt.workspace = true
+texmgr.workspace = true
 iso.workspace = true
 
 [dev-dependencies]

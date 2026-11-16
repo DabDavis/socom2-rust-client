@@ -628,6 +628,13 @@ impl Engine {
         Some(())
     }
 
+    /// `CAssetMgr::GetLoadedLibRef(name)` after the start-up: a library listed by its name, or one
+    /// loaded (the front end's: the menu's design libraries, the soft keyboard's).
+    pub fn lib_ref(&mut self, files: &mut Files, name: &[u8]) -> Option<usize> {
+        self.start(files)?;
+        self.assets.lib_ref(files, name)
+    }
+
     /// `UnloadTheWorld` (a world loaded): every library let go of.
     pub fn unload(&mut self) {
         if self.loaded {

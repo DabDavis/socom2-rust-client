@@ -57,6 +57,10 @@ pub struct Str {
     /// `m_socom2_8c`: starts bright.
     pub bright: bool,
     pub first_char: usize,
+    /// What the string's `GetSpacing` slot answers -- a newline's step down: C2DString's own is
+    /// 0.0 (OVL1 0x1FE1A0, the decomp's automatched draft); CRenderableString overrides it with its
+    /// height (+0xBC, the UI's strings).
+    pub spacing: f32,
     /// `m_length`, `m_numLines`, `m_shortLength`, `m_charwidth` as the calls leave them (`None`:
     /// the constructor leaves them unset).
     pub length: Option<f32>,
@@ -81,6 +85,7 @@ impl Default for Str {
             trans: true,
             bright: false,
             first_char: 0,
+            spacing: 0.0,
             length: None,
             num_lines: None,
             short_length: None,
@@ -182,13 +187,10 @@ impl Str {
     }
 }
 
-/// Why a string's packets are not made here.
+/// Why a string's packets are not made here (nothing refuses yet: a newline steps by
+/// [`Str::spacing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    /// A newline: the cursor moves down by `GetSpacing()`, C2DString's own slot, which the decomp
-    /// has not written.
-    Newline,
-}
+pub enum Refused {}
 
 struct Cursor<'a> {
     font: &'a Font,
@@ -240,7 +242,14 @@ impl<'a> Cursor<'a> {
     fn seek(&mut self, s: &Str) -> Result<(), Refused> {
         while self.at(s, self.p) != 0 {
             if self.at(s, self.p) == b'\n' {
-                return Err(Refused::Newline);
+                self.x = (s.posx + s.off[0]) as i32 as f32;
+                let spacing = s.spacing as i32;
+                self.y += spacing as f32;
+                self.p += 1;
+                if self.at(s, self.p) == b' ' {
+                    self.p += 1;
+                }
+                continue;
             }
             while self.at(s, self.p) == b'#' && self.at(s, self.p + 1) == b'B' {
                 self.p += 2;
