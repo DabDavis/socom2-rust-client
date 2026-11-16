@@ -4,7 +4,7 @@
 //! and the displayed buffer -- DISPFB2/DISPLAY2 as zVid_Swap leaves them -- shown in a window.
 //!
 //! ```text
-//! cargo run --release -p viewer                        # the front end (the main menu) in a window
+//! cargo run --release -p viewer                        # the front end (from the boot screen) in a window
 //! cargo run --release -p viewer -- --fe-script "wait 3 tap down shot tap cross wait 4" [--out DIR]
 //!                                                       # headless: the menus driven, PNGs written
 //! cargo run --release -p viewer -- MP1                  # a map in a window
@@ -25,7 +25,7 @@
 //! plays it. `--seal TYPE[:ANIM[:T]]` (with `--shot`) spawns one before the frames.
 //!
 //! The front end (`fe.rs`): the menus as `ui::fe` runs them and `client::front` draws them, from
-//! the main menu; the arrows the d-pad, Enter / X cross, Backspace / T triangle, C circle, S
+//! the boot screen (dlgIntroScreen; `FE_START=dlgMenu.rdr` the main menu); the arrows the d-pad, Enter / X cross, Backspace / T triangle, C circle, S
 //! square, F1 start; a gamepad by position (`pad.rs`). DEPLOY hands its mission's map to the map
 //! mode. `--fe-script` writes its PNGs to `~/.cache/socom-fe/rust/` (or `--out DIR`).
 //!

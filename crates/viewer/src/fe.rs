@@ -1,5 +1,6 @@
-//! The viewer's front-end mode: the menus as `ui::fe` runs them (from dlgMenu, the main menu --
-//! the intro screens before it need the start-up state a record supplies) and as `client::front`
+//! The viewer's front-end mode: the menus as `ui::fe` runs them (from the boot screen,
+//! dlgIntroScreen -- the memory card prompts, the cinematics, the main menu; `$FE_START` another
+//! screen, e.g. dlgMenu.rdr) and as `client::front`
 //! draws them (the CMenuState::Tick frame: the backplane, the ui world with the 3D roller, the
 //! foreplane, held to the port's recorded fields by `client/examples/fe_draw`). The GS is the CPU
 //! model (`gs.rasterize`): the picture is GS memory's read-out of the displayed buffer.
@@ -29,7 +30,7 @@ pub struct FrontEnd {
 }
 
 impl FrontEnd {
-    /// The front end over the disc at `iso`, dlgMenu loaded and drawn once.
+    /// The front end over the disc at `iso`, the first screen loaded and drawn once.
     pub fn new(iso: &std::path::Path) -> Result<FrontEnd, String> {
         let open = || iso::Iso::open(iso).ok().map(gamez::files::Files::new);
         let mut disc = iso::Iso::open(iso).map_err(|e| format!("the disc at {}: {e}", iso.display()))?;
@@ -47,7 +48,8 @@ impl FrontEnd {
             outcome: Outcome::Continue,
             t: 0.0,
         };
-        s.fe.load(b"dlgMenu.rdr");
+        let start = std::env::var("FE_START").unwrap_or_else(|_| "dlgIntroScreen.rdr".into());
+        s.fe.load(start.as_bytes());
         s.fe.render();
         s.draw();
         Ok(s)
