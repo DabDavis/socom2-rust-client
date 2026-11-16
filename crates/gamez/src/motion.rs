@@ -1,0 +1,462 @@
+//! The motion scripts and a SEAL posed by one: `zbody/bone_init.cpp` (zBoneLoad, zBoneLoadMap),
+//! `bone_archive.cpp` (CScriptArchive::LoadAll, ReadMotionRdr), `si_script.cpp` (CZSIScript::
+//! CreateAndReadIt / ReadLIP), `si_object.cpp` (CZSIObject's LIP read and its frame readers),
+//! `body.cpp` (CBody::BodyAddAnim's object slots, ACTIVE_ANIM::SetFrac, CZBodyPart::Orient) and
+//! `zseal/seal_anim.cpp`'s blender (func_00577DF0: AnimPush, AnimPop) -- oracle op 22.
+
+use crate::chars::{BODY_OBJECTS, BodyIds, Part, Seal};
+use crate::files::Files;
+use crate::rdr::{self, Value};
+use crate::zar::Zar;
+
+/// One object's track (CZSIObject over its LIP block).
+#[derive(Clone, Debug, Default)]
+pub struct Object {
+    pub name: Vec<u8>,
+    pub const_pos: bool,
+    pub const_rot: bool,
+    /// Three 8.8 shorts a frame (one when constant).
+    pub pos: Vec<i16>,
+    /// Four 1.15 shorts a frame (one when constant).
+    pub rot: Vec<i16>,
+    pub in_use: bool,
+    pub body_part_id: u8,
+}
+
+/// A script's shared data (CZSIScriptCommon): what the pose reads.
+#[derive(Clone, Debug, Default)]
+pub struct Common {
+    pub name: Vec<u8>,
+    /// `m_nFrames` (ten bits).
+    pub frames: u32,
+    pub looped: bool,
+    pub objects: Vec<Object>,
+    /// `m_objects_for_body`: the object each body slot plays, once the first body added it.
+    pub for_body: Vec<Option<usize>>,
+    /// `m_nBodyObjects`: the slots the pose takes positions from (`siNumBodyObjects` until a
+    /// body adds it, then lowered by each extra object).
+    pub body_objects: u32,
+    pub ready: bool,
+}
+
+/// An archive of scripts (CScriptArchive): its commons as read, motion.rdr's order.
+#[derive(Clone, Debug, Default)]
+pub struct Archive {
+    pub commons: Vec<Common>,
+    pub by_rdr: Vec<Option<usize>>,
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn shorts(b: &[u8], at: usize, n: usize) -> Option<Vec<i16>> {
+    let s = b.get(at..at + 2 * n)?;
+    Some(s.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+impl Archive {
+    /// `CScriptArchive::FindCommon`.
+    pub fn find(&self, name: &[u8]) -> Option<usize> {
+        self.commons.iter().position(|c| c.name == name)
+    }
+
+    /// zBoneLoad's / zBoneLoadMap's read: every key of the ZAR's root through CreateAndReadIt
+    /// (the common of the key's name shared or made, the LIP block read over it), then
+    /// ReadMotionRdr's settings. `None` where the block does not hold what ReadLIP reads.
+    pub fn read(file: &[u8], motion: Option<&Value>) -> Option<Archive> {
+        let z = Zar::open(file, 0, 1)?;
+        let mut a = Archive::default();
+        for k in &z.root.children {
+            let Some(name) = &k.name else { continue };
+            let data = z.fetch(k)?;
+            let at = match a.find(name) {
+                Some(i) => i,
+                None => {
+                    a.commons.push(Common {
+                        name: name.clone(),
+                        body_objects: BODY_OBJECTS,
+                        ..Default::default()
+                    });
+                    a.commons.len() - 1
+                }
+            };
+            let c = &mut a.commons[at];
+            c.frames = u32_at(data, 8)? & 0x3FF;
+            let n = u32_at(data, 12)? as usize & 0xFF;
+            let mut names = u32_at(data, 0x18)? as usize;
+            let mut track = u32_at(data, 0x1C)? as usize;
+            c.objects.clear();
+            for _ in 0..n {
+                let end = data.get(names..)?.iter().position(|&b| b == 0)?;
+                let oname = data[names..names + end].to_vec();
+                let len = end + 1;
+                let pad = (len + 4) & 3;
+                names += len + if pad != 0 { 4 - pad } else { 0 };
+                let flags = u32_at(data, track)?;
+                let (cp, cr) = (flags & 0x20 != 0, flags & 0x10 != 0);
+                let mut t = track + 4;
+                let np = if cp { 1 } else { c.frames as usize + 1 };
+                let pos = shorts(data, t, 3 * np)?;
+                t += 6 * np;
+                // the rotations from the next word boundary (the block is quadword aligned)
+                if t & 3 != 0 {
+                    t += 4 - (t & 3);
+                }
+                let nr = if cr { 1 } else { c.frames as usize + 1 };
+                let rot = shorts(data, t, 4 * nr)?;
+                t += 8 * nr;
+                track = t;
+                c.objects.push(Object {
+                    name: oname,
+                    const_pos: cp,
+                    const_rot: cr,
+                    pos,
+                    rot,
+                    in_use: false,
+                    body_part_id: 255,
+                });
+            }
+        }
+        if let Some(m) = motion
+            && let Some(anims) = rdr::findtag(m, b"animations").and_then(|f| f.value())
+        {
+            for anim in anims.items() {
+                let name = rdr::find_string(anim, b"anim_name").flatten().unwrap_or_default();
+                match a.find(name) {
+                    None => a.by_rdr.push(None),
+                    Some(i) => {
+                        a.by_rdr.push(Some(i));
+                        a.commons[i].looped = rdr::find_bool(anim, b"looped").unwrap_or(false);
+                    }
+                }
+            }
+        }
+        Some(a)
+    }
+}
+
+/// The two archives a world's SEALs pose from, as zBoneLoad and LoadWorld's zBoneLoadMap read
+/// them, with motion.rdr (read once by CMission::Init, kept for the map's).
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    pub common: Archive,
+    pub map: Option<Archive>,
+}
+
+impl Motion {
+    /// `run/motion_p.zar` (else `run/motion.zar`), and the map's `run/<mp|sp>/<db>/motion_s.zar`
+    /// through the mounted package.
+    pub fn load(files: &mut Files, db: &str) -> Option<Motion> {
+        let rdr = crate::chars::read_rdr(files, b"motion.rdr");
+        let file = files.open("run/motion_p.zar").or_else(|| files.open("run/motion.zar"))?;
+        let common = Archive::read(&file, rdr.as_ref())?;
+        let dir = if db.starts_with("mp") { "mp/" } else { "sp/" };
+        let map = files
+            .open(&format!("run/{dir}{db}/motion_s.zar"))
+            .and_then(|f| Archive::read(&f, rdr.as_ref()))
+            .filter(|a| !a.commons.is_empty());
+        Some(Motion { common, map })
+    }
+
+    /// The archive (0 the common, 1 the map's) and the common of a name, as op 22 looks it up.
+    pub fn find(&self, name: &[u8]) -> Option<(usize, usize)> {
+        if let Some(i) = self.common.find(name) {
+            return Some((0, i));
+        }
+        self.map.as_ref()?.find(name).map(|i| (1, i))
+    }
+
+    fn archive_mut(&mut self, a: usize) -> &mut Archive {
+        if a == 0 { &mut self.common } else { self.map.as_mut().unwrap() }
+    }
+
+    /// `func_0058C600`'s first half, as the SEAL's constructor runs it: every script of both
+    /// archives (motion.rdr's order, from the second) added to the body -- `CBody::BodyAddAnim`:
+    /// the first body to add a script fixes its slots, each part's object found by its node's
+    /// name, every unused object but "do_not_use" given an id (and a slot from the top down when
+    /// the id is past the parts').
+    pub fn add_body(&mut self, tree: &crate::node::Node, parts: &[Option<Part>], ids: &mut BodyIds) {
+        for a in 0..2 {
+            if a == 1 && self.map.is_none() {
+                continue;
+            }
+            let by = self.archive_mut(a).by_rdr.clone();
+            for (index, c) in by.iter().enumerate() {
+                if index == 0 {
+                    continue;
+                }
+                let Some(ci) = *c else { continue };
+                let c = &mut self.archive_mut(a).commons[ci];
+                if c.ready {
+                    continue;
+                }
+                c.for_body = vec![None; BODY_OBJECTS as usize];
+                for p in parts.iter() {
+                    let Some(p) = p else { continue };
+                    let slot = p.id as usize;
+                    if slot < c.for_body.len() && c.for_body[slot].is_some() {
+                        continue;
+                    }
+                    let name = part_node_name(tree, p).unwrap_or_default();
+                    if let Some(o) = c.objects.iter().position(|o| o.name.eq_ignore_ascii_case(&name)) {
+                        c.objects[o].in_use = true;
+                        c.objects[o].body_part_id = p.id as u8;
+                        if (p.id as usize) < c.for_body.len() {
+                            c.for_body[p.id as usize] = Some(o);
+                        }
+                    }
+                }
+                c.body_objects = BODY_OBJECTS - 4;
+                for o in 0..c.objects.len() {
+                    if !c.objects[o].in_use && c.objects[o].name != b"do_not_use" {
+                        let id = ids.part(&c.objects[o].name) as u32;
+                        if id >= BODY_OBJECTS {
+                            c.objects[o].body_part_id = id as u8;
+                            c.body_objects -= 1;
+                            c.for_body[c.body_objects as usize] = Some(o);
+                        }
+                    }
+                }
+                c.ready = true;
+            }
+        }
+    }
+}
+
+fn part_node_name(tree: &crate::node::Node, p: &Part) -> Option<Vec<u8>> {
+    let mut n = tree;
+    for &i in p.node.as_ref()? {
+        n = &n.children[i];
+    }
+    Some(n.name.clone())
+}
+
+/// `ACTIVE_ANIM::SetFrac(t)`: (frame, the fraction past it).
+pub fn set_frac(c: &Common, mut t: f32) -> (i32, f32) {
+    while t > 1.0 {
+        t -= 1.0;
+    }
+    while t < 0.0 {
+        t += 1.0;
+    }
+    let n = c.frames as i32;
+    let mut ffrac = t * n as f32;
+    let f = ffrac.floor();
+    let mut frame = f as i32;
+    ffrac -= f;
+    if !c.looped && frame + 1 >= n {
+        frame = n - 1;
+        ffrac = 0.0;
+    }
+    (frame, ffrac)
+}
+
+/// vitof15 of four shorts.
+fn rot_of(r: &[i16]) -> [f32; 4] {
+    std::array::from_fn(|k| r[k] as f32 * (1.0 / 32768.0))
+}
+
+/// vitof0 of three shorts, times 1/256.
+fn pos_of(p: &[i16]) -> [f32; 3] {
+    std::array::from_fn(|k| p[k] as f32 * 0.00390625)
+}
+
+/// `CQuat::Normalize`: scaled by 1 / sqrt(w*w + xyz.xyz).
+fn quat_normalize(q: &mut [f32; 4]) {
+    let ww = q[3];
+    let dot = (q[0] * q[0] + q[1] * q[1]) + q[2] * q[2];
+    let s = 1.0f32 / (ww * ww + dot).sqrt();
+    for v in q.iter_mut() {
+        *v *= s;
+    }
+}
+
+/// `CQuat::Slerp(this a, b, t)`.
+pub fn slerp(a: &[f32; 4], b: &[f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0 {
+        return *a;
+    }
+    if t >= 1.0 {
+        return *b;
+    }
+    let bw = b[3];
+    let mut cosom = bw * a[3] + ((a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]);
+    let to = if cosom < 0.0 {
+        cosom = -cosom;
+        [-b[0], -b[1], -b[2], -bw]
+    } else {
+        *b
+    };
+    if cosom > 0.95 {
+        let (s0, s1) = (1.0f32 - t, t);
+        let mut o: [f32; 4] = std::array::from_fn(|i| a[i] * s0 + to[i] * s1);
+        quat_normalize(&mut o);
+        o
+    } else {
+        let omega = cosom.acos();
+        let sinom = 1.0f32 / omega.sin();
+        let (s0, s1) = (sinom * ((1.0f32 - t) * omega).sin(), sinom * (t * omega).sin());
+        std::array::from_fn(|i| a[i] * s0 + to[i] * s1)
+    }
+}
+
+impl Object {
+    /// `GetPosRaw`: both frames converted, interpolated by t (VU0's d = b - a, d *= t, d + a).
+    fn pos_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
+        if self.const_pos {
+            return Some(pos_of(self.pos.get(0..3)?));
+        }
+        let a = pos_of(self.pos.get(3 * f0 as usize..3 * f0 as usize + 3)?);
+        let b = pos_of(self.pos.get(3 * f1 as usize..3 * f1 as usize + 3)?);
+        Some(std::array::from_fn(|k| (b[k] - a[k]) * t + a[k]))
+    }
+    /// `GetRotRaw`: the nearer frame close to either, else the two slerped.
+    fn rot_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
+        if !(0.01..=0.99).contains(&t) {
+            return self.rot_fast(f0, f1, t);
+        }
+        let r = |f: i32| {
+            let f = if self.const_rot { 0 } else { f as usize };
+            self.rot.get(4 * f..4 * f + 4).map(rot_of)
+        };
+        Some(slerp(&r(f0)?, &r(f1)?, t))
+    }
+    /// `GetPosFast`: the nearer frame's.
+    #[allow(dead_code)]
+    fn pos_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
+        let i = if self.const_pos {
+            0
+        } else if t < 0.5 {
+            3 * f0 as usize
+        } else {
+            3 * f1 as usize
+        };
+        Some(pos_of(self.pos.get(i..i + 3)?))
+    }
+    /// `GetRotFast`: `GetRot` of the nearer frame (frame 0 when constant).
+    fn rot_fast(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 4]> {
+        let f = if t < 0.5 { f0 } else { f1 };
+        let f = if self.const_rot { 0 } else { f as usize };
+        Some(rot_of(self.rot.get(4 * f..4 * f + 4)?))
+    }
+}
+
+/// A pose's result: each part the script moved (its id), and which parts it did.
+#[derive(Clone, Debug, Default)]
+pub struct Posed {
+    pub frame: i32,
+    pub ffrac: f32,
+    pub frames: u32,
+    /// The ids AnimPop wrote.
+    pub moved: Vec<i32>,
+}
+
+impl Seal {
+    /// `func_00577DF0` with an ACTIVE_ANIM of the script at weight 1 placed by `SetFrac(t)`
+    /// (op 22): AnimPush -- each slot with a part, its node and the script's object: the rotation
+    /// at the nearer frame, the position too unless the slot keeps its own (the root, hips, both
+    /// biceps and shoulder weights, and the slots past the script's `m_nBodyObjects`: from the
+    /// part's node) -- then AnimPop onto the parts. The raw (interpolating) readers: the
+    /// SEAL's `m_interpolate_animations`, which CEntity's constructor sets.
+    /// With `orient`, OrientParts: every part's node placed and turned (only the moved parts'
+    /// are known here: [`Part::known`]).
+    pub fn pose(&mut self, c: &Common, t: f32, orient: bool) -> Option<Posed> {
+        let (frame, ffrac) = set_frac(c, t);
+        let next = frame + 1;
+        let keep: Vec<i32> = [&b"skel_root"[..], b"hips", b"lbicep", b"rbicep", b"lshoulder_wgt", b"rshoulder_wgt"]
+            .iter()
+            .filter_map(|n| self.parts.iter().flatten().find(|p| p.name.as_deref() == Some(*n)).map(|p| p.id))
+            .collect();
+        let mut moved = vec![];
+        let mut recs = vec![];
+        for j in 0..BODY_OBJECTS as usize {
+            let Some(Some(part)) = self.parts.get(j) else { continue };
+            let Some(path) = &part.node else { continue };
+            let Some(Some(o)) = c.for_body.get(j) else { continue };
+            let o = &c.objects[*o];
+            let nopos = !(keep.contains(&(j as i32)) || j as u32 >= c.body_objects);
+            let pos = if nopos {
+                let m = node_at(&self.node, path).matrix();
+                [m[12], m[13], m[14]]
+            } else {
+                o.pos_raw(frame, next, ffrac)?
+            };
+            recs.push((j, pos, o.rot_raw(frame, next, ffrac)?));
+        }
+        for (j, pos, rot) in recs {
+            let p = self.parts[j].as_mut().unwrap();
+            p.pos = pos;
+            p.rot = rot;
+            p.known = true;
+            moved.push(j as i32);
+        }
+        if orient {
+            for p in self.parts.iter().flatten() {
+                let Some(path) = &p.node else { continue };
+                let n = node_at_mut(&mut self.node, path);
+                let mut m = n.matrix();
+                m[12..15].copy_from_slice(&p.pos);
+                crate::chars::quat_to_matrix(&p.rot, &mut m);
+                n.set_matrix(&m);
+                n.unknown = !p.known;
+            }
+        }
+        Some(Posed {
+            frame,
+            ffrac,
+            frames: c.frames,
+            moved,
+        })
+    }
+
+    /// The palette as `CNode::BuildMatrixPalette` builds it: each sub-mesh node's matrix composed
+    /// down from the mesh's node (the unit matrix there), into its index; `None` for a matrix
+    /// some node on its way does not know.
+    pub fn palette(&self) -> Vec<Option<[f32; 16]>> {
+        let n = self.mesh.as_ref().map_or(0, |m| m.palette as usize);
+        let mut out = vec![Some(crate::chars::IDENTITY); n];
+        fn walk(n: &crate::node::Node, acc: Option<[f32; 16]>, out: &mut Vec<Option<[f32; 16]>>) {
+            if n.flags() & crate::node::F_ACTIVE == 0 {
+                return;
+            }
+            let acc = acc.and_then(|a| (!n.unknown).then(|| crate::chars::mul_rows(&a, &n.matrix())));
+            if let Some(v) = n.visuals.first() {
+                let v = v.borrow();
+                if v.ty == 2
+                    && let Some(i) = v.matrix_id
+                    && (i as usize) < out.len()
+                {
+                    out[i as usize] = acc;
+                }
+            }
+            for c in &n.children {
+                let first = c.visuals.first().map(|v| v.borrow().ty);
+                if matches!(first, Some(1 | 2)) {
+                    walk(c, acc, out);
+                }
+            }
+        }
+        for c in &self.node.children {
+            let first = c.visuals.first().map(|v| v.borrow().ty);
+            if matches!(first, Some(1 | 2)) {
+                walk(c, Some(crate::chars::IDENTITY), &mut out);
+            }
+        }
+        out
+    }
+}
+
+fn node_at<'a>(mut n: &'a crate::node::Node, path: &[usize]) -> &'a crate::node::Node {
+    for &i in path {
+        n = &n.children[i];
+    }
+    n
+}
+
+fn node_at_mut<'a>(mut n: &'a mut crate::node::Node, path: &[usize]) -> &'a mut crate::node::Node {
+    for &i in path {
+        n = &mut n.children[i];
+    }
+    n
+}

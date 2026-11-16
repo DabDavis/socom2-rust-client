@@ -328,3 +328,453 @@ pub fn read_rdr(files: &mut crate::files::Files, name: &[u8]) -> Option<Value> {
     }
     None
 }
+
+// ---- a SEAL made: CZSealBody::Create (seal_create.cpp) and what it calls ----------------------
+
+use crate::node::{self as nd, F_ACTIVE, F_BUMPMAP, F_DYNAMIC_LIGHT, F_DYNAMIC_MOTION, F_HAS_DI, F_HAS_VISUALS, Node};
+use crate::world::{Assets, World};
+
+/// `m_use_parent_bbox` (bit 30 of the flags word).
+pub const F_USE_PARENT_BBOX: u32 = 1 << 30;
+
+/// The controller a SEAL is made with (fts_player.cpp's SEAL_CONTROL_TYPE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Player = 0,
+    Ai = 1,
+}
+
+/// A body part (CZBodyPart): its node as a path of child indices from the SEAL's node (none for a
+/// part whose node was taken away or never had one), its parent's id, the live bit, the pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    pub id: i32,
+    pub node: Option<Vec<usize>>,
+    /// The name of the node it was made for (the nodes the constructor makes outside the tree --
+    /// rifle, pistol, launcher, weapon -- keep theirs here).
+    pub name: Option<Vec<u8>>,
+    pub parent: i32,
+    pub live: bool,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    /// Whether pos/rot are known here: set by a pose that moved the part. Made, a part's pose is
+    /// the anim set's bind (`func_0058C600`: the set's first blend's first anim), not modelled.
+    pub known: bool,
+}
+
+/// The unit matrix.
+pub const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// `CStack::Multiply(m)`'s product: `sceVu0MulMatrix(top, parent, child)` (the port's vu0.c's
+/// sums in its order) -- row vectors, the child's applied first.
+pub fn mul_rows(parent: &[f32; 16], child: &[f32; 16]) -> [f32; 16] {
+    crate::world::vu0_mul(parent, child)
+}
+
+/// A cloned mesh's levels: (m_dist, the source model's head as hookupMesh left it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshLods {
+    pub lods: Vec<(f32, Vec<u8>)>,
+    /// `m_palette.size()`: InitMatrices' `m_numMatrices`, grown by SetMeshBuffer to reach every
+    /// type-9 select's index.
+    pub palette: u32,
+    pub matrices: u32,
+}
+
+/// A SEAL as op 21 sees it.
+#[derive(Clone, Debug)]
+pub struct Seal {
+    pub ty: usize,
+    pub node: Node,
+    pub mesh: Option<MeshLods>,
+    /// `m_body_parts`, by id (`BODY_OBJECTS` slots).
+    pub parts: Vec<Option<Part>>,
+    pub aux: Vec<Part>,
+}
+
+/// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
+/// (CCharacterGear::m_model, the model cache), the models whose mode tree was set.
+#[derive(Clone, Debug, Default)]
+pub struct Cast {
+    pub ids: BodyIds,
+    pub chars: Characters,
+    /// Each gear's model once `Acquire` found it.
+    pub gear_models: HashMap<usize, (usize, usize)>,
+    /// The scripts the SEALs' bodies add (`func_0058C600`), when loaded.
+    pub motion: Option<crate::motion::Motion>,
+}
+
+// the quaternion helpers as zmath_main.cpp and the port's vu0.c compute them
+
+/// `CQuat::Mul` (sceVu0OuterProduct, ScaleVector, AddVector, InnerProduct in their order).
+fn quat_mul(a: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    let mut o = [
+        a[1] * b[2] - b[1] * a[2],
+        a[2] * b[0] - b[2] * a[0],
+        a[0] * b[1] - b[0] * a[1],
+        0.0f32,
+    ];
+    let t: [f32; 4] = std::array::from_fn(|i| a[i] * b[3]);
+    for i in 0..4 {
+        o[i] += t[i];
+    }
+    let t: [f32; 4] = std::array::from_fn(|i| b[i] * a[3]);
+    for i in 0..4 {
+        o[i] += t[i];
+    }
+    let dot = {
+        let (x, y, z) = (a[0] * b[0], a[1] * b[1], a[2] * b[2]);
+        (x + y) + z
+    };
+    o[3] -= t[3] + dot;
+    o
+}
+
+/// `QFromRot`: z, then y, then x.
+pub fn quat_from_rot(r: &[f32; 3]) -> [f32; 4] {
+    let half = |a: f32| 0.5f32 * a;
+    let qx = [half(r[0]).sin(), 0.0, 0.0, half(r[0]).cos()];
+    let qy = [0.0, half(r[1]).sin(), 0.0, half(r[1]).cos()];
+    let qz = [0.0, 0.0, half(r[2]).sin(), half(r[2]).cos()];
+    let t = quat_mul(&qz, &qy);
+    quat_mul(&t, &qx)
+}
+
+/// `CQuat::ToMatrix`: the 3x3 part of `m` only.
+pub fn quat_to_matrix(q: &[f32; 4], m: &mut [f32; 16]) {
+    let v2 = [q[0] + q[0], q[1] + q[1], q[2] + q[2]];
+    let (xx, yy, xy, zz) = (q[0] * v2[0], q[1] * v2[1], q[0] * v2[1], q[2] * v2[2]);
+    let (wx, yz, xz, wy, wz) = (q[3] * v2[0], q[1] * v2[2], q[2] * v2[0], q[3] * v2[1], q[3] * v2[2]);
+    m[0] = 1.0 - yy - zz;
+    m[1] = xy + wz;
+    m[2] = xz - wy;
+    m[4] = xy - wz;
+    m[5] = 1.0 - zz - xx;
+    m[6] = yz + wx;
+    m[8] = xz + wy;
+    m[9] = yz - wx;
+    m[10] = 1.0 - xx - yy;
+}
+
+fn set_bbox(n: &mut Node, b: [f32; 6]) {
+    for (i, x) in b.iter().enumerate() {
+        n.params[0x40 + 4 * i..0x44 + 4 * i].copy_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn set_mode_tree(n: &mut Node, mode: u32) {
+    n.walk_mut(&mut |n| {
+        let w = u32::from_le_bytes(n.params[0x58..0x5C].try_into().unwrap());
+        let w = (w & !(3 << 16)) | (mode & 3) << 16;
+        n.params[0x58..0x5C].copy_from_slice(&w.to_le_bytes());
+    });
+}
+
+fn or_flags_tree(n: &mut Node, on: u32) {
+    n.walk_mut(&mut |n| n.set_flags(n.flags() | on));
+}
+
+/// `SetDescendantDI(true)` / `SetDescendantVisuals(true)`: each node's bit from its own and below.
+fn descend(n: &mut Node, bit: u32, own: &dyn Fn(&Node) -> bool) -> bool {
+    let mut any = false;
+    for c in &mut n.children {
+        any |= descend(c, bit, own);
+    }
+    let on = own(n) || any;
+    n.set_flags(if on { n.flags() | bit } else { n.flags() & !bit });
+    on
+}
+
+fn at<'a>(mut n: &'a mut Node, path: &[usize]) -> &'a mut Node {
+    for &i in path {
+        n = &mut n.children[i];
+    }
+    n
+}
+
+fn at_ref<'a>(mut n: &'a Node, path: &[usize]) -> &'a Node {
+    for &i in path {
+        n = &n.children[i];
+    }
+    n
+}
+
+/// `CNode::FindChild(name, true)` as a path.
+fn find_child(n: &Node, name: &[u8], path: &mut Vec<usize>) -> bool {
+    if let Some(i) = n.children.iter().position(|c| c.name == name) {
+        path.push(i);
+        return true;
+    }
+    for (i, c) in n.children.iter().enumerate() {
+        path.push(i);
+        if find_child(c, name, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+impl Cast {
+    /// The run's start-up: the ids as the motion archive's read leaves them (skel_root, already
+    /// filed), then character.rdr's.
+    pub fn open(rdr: &Value) -> Cast {
+        let mut ids = BodyIds::default();
+        let chars = Characters::open(rdr, &mut ids);
+        Cast {
+            ids,
+            chars,
+            gear_models: HashMap::new(),
+            motion: None,
+        }
+    }
+
+    /// `ftsCreateSeal(type, name, control)` then LoadVehicle's `SetName` and `TeleportTo(m)`:
+    /// the SEAL's node tree, mesh levels and parts. `None` where the game makes none (no type
+    /// model in the world). Not modelled (none of it reaches the tree op 21 reports): the AI, the
+    /// kit's item models, the DIs' boxes and materials (only the has-DI bit), the shadow.
+    pub fn make(&mut self, assets: &mut Assets, world: &World, ty: usize, name: &[u8], control: Control, m: &[f32; 16]) -> Option<Seal> {
+        let t = self.chars.types[ty].clone();
+        // Acquire: the type's model, each gear's (cache, else the world), mode tree 2
+        let model_at = assets.find_model(t.model_name.as_deref()?)?;
+        for &g in &t.gear {
+            if !self.gear_models.contains_key(&g)
+                && let Some(gm) = assets.find_model(&self.chars.gears[g].model_name)
+            {
+                set_mode_tree(&mut assets.libs[gm.0].models[gm.1].node, 2);
+                self.gear_models.insert(g, gm);
+            }
+        }
+        set_mode_tree(&mut assets.libs[model_at.0].models[model_at.1].node, 2);
+        // PreCreateSeal: the instance, named; dynamic; its LODs; the world's child; bump-mapped
+        let mut node = assets.instance_of(model_at)?;
+        node.name = name.to_vec();
+        or_flags_tree(&mut node, F_DYNAMIC_MOTION | F_DYNAMIC_LIGHT);
+        let mesh = self.mesh_lods(assets, world, &node, &t);
+        node.set_flags(node.flags() | F_BUMPMAP);
+        // the constructor's body on skel_root
+        let mut root = vec![];
+        if !find_child(&node, b"skel_root", &mut root) {
+            return None; // exit(-1)
+        }
+        let mut parts: Vec<Option<Part>> = vec![None; BODY_OBJECTS as usize];
+        self.body_setup(&node, &root, -1, &mut parts);
+        let find = |parts: &[Option<Part>], n: &[u8]| parts.iter().flatten().find(|p| p.name.as_deref() == Some(n)).map(|p| p.id);
+        let (rhand, hips) = (find(&parts, b"rhand"), find(&parts, b"hips"));
+        let file = |ids: &mut BodyIds, parts: &mut Vec<Option<Part>>, n: &[u8], parent: Option<i32>, filed: bool| -> i32 {
+            let id = ids.part(n);
+            if id >= 0 && filed && (id as usize) < parts.len() {
+                parts[id as usize] = Some(Part {
+                    id,
+                    node: None,
+                    name: Some(n.to_vec()),
+                    parent: parent.unwrap_or(-2),
+                    live: true,
+                    pos: [0.0; 3],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    known: false,
+                });
+            }
+            id
+        };
+        file(&mut self.ids, &mut parts, b"rifle", rhand, true); // AddWeapon(1): m_item 1, in hand
+        file(&mut self.ids, &mut parts, b"pistol", hips, true); // AddWeapon(2): holstered
+        file(&mut self.ids, &mut parts, b"launcher", None, false); // NewBodyPart: not filed
+        file(&mut self.ids, &mut parts, b"weapon", None, true);
+        let mut aux = vec![];
+        // AddItem("rifle_out"): a bare part, aux, its name's id, not live
+        let id = self.ids.name(b"rifle_out");
+        aux.push(Part {
+            id,
+            node: None,
+            name: None,
+            parent: -2,
+            live: false,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            known: false,
+        });
+        // func_0058C600: every script added to the body (the first body fixes their slots)
+        if let Some(m) = self.motion.as_mut() {
+            m.add_body(&node, &parts, &mut self.ids);
+        }
+        // AddDIPolys: a box DI on every bone's node (the slots but the last four)
+        for p in parts.iter().flatten() {
+            if (p.id as u32) < BODY_OBJECTS - 4
+                && let Some(path) = &p.node
+            {
+                let n = at(&mut node, path);
+                n.set_flags(n.flags() | F_HAS_DI);
+                n.dis.push(nd::Di {
+                    head: [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0],
+                    points: vec![],
+                });
+            }
+        }
+        // the upper spine's box capped at 3.01 across
+        if let Some(p) = parts.iter().flatten().find(|p| p.name.as_deref() == Some(b"spinehi".as_slice()))
+            && let Some(path) = p.node.clone()
+        {
+            let n = at(&mut node, &path);
+            if f32::from_le_bytes(n.params[0x4C..0x50].try_into().unwrap()) > 3.01 {
+                n.params[0x4C..0x50].copy_from_slice(&3.01f32.to_le_bytes());
+            }
+        }
+        // skel_root's tree borrows its parent's box; the parent not; that box the body's
+        {
+            let r = at(&mut node, &root);
+            r.walk_mut(&mut |n| n.set_flags(n.flags() | F_USE_PARENT_BBOX));
+        }
+        let rp = &root[..root.len() - 1];
+        {
+            let p = at(&mut node, rp);
+            p.set_flags(p.flags() & !F_USE_PARENT_BBOX);
+            set_bbox(p, [-12.0, 0.0, -14.0, 12.0, 20.0, 14.0]);
+        }
+        descend(&mut node, F_HAS_DI, &|n| !n.dis.is_empty());
+        descend(&mut node, F_HAS_VISUALS, &|n| !n.visuals.is_empty());
+        // the constructor's end: the five items' parts lose their nodes (rifle, pistol, launcher)
+        for p in parts.iter_mut().flatten() {
+            if p.id == (BODY_OBJECTS - 4) as i32 || p.id == (BODY_OBJECTS - 3) as i32 {
+                p.name = None;
+            }
+        }
+        // PostCreateSeal: the box again, the gear, the satchel put away, the eyes
+        set_bbox(&mut node, [-12.0, 0.0, -14.0, 12.0, 20.0, 14.0]);
+        for &g in &t.gear {
+            let gear = self.chars.gears[g].clone();
+            let Some(&gm) = self.gear_models.get(&g) else { continue };
+            let Some(mut inst) = assets.instance_of(gm) else { continue };
+            inst.name = gear.name.clone();
+            let pid = gear.partid;
+            let Some(parent) = (pid >= 0).then(|| parts.get(pid as usize).cloned().flatten()).flatten() else {
+                continue; // no part: the instance is made and left
+            };
+            let Some(ppath) = parent.node.clone() else { continue };
+            let q = quat_from_rot(&gear.rotation);
+            let mut mm = inst.matrix();
+            mm[12..15].copy_from_slice(&gear.offset);
+            quat_to_matrix(&q, &mut mm);
+            inst.set_matrix(&mm);
+            let pn = at(&mut node, &ppath);
+            nd::add_child(pn, inst);
+            let mut path = ppath.clone();
+            path.push(pn.children.len() - 1);
+            // SetParentHasVisuals: the mark carried up from the parent
+            if at_ref(&node, &path).flags() & F_HAS_VISUALS != 0 {
+                for k in 0..ppath.len() {
+                    let a = at(&mut node, &ppath[..k]);
+                    a.set_flags(a.flags() | F_HAS_VISUALS);
+                }
+            }
+            let id = self.ids.name(&gear.name);
+            aux.push(Part {
+                id,
+                node: Some(path),
+                name: Some(gear.name.clone()),
+                parent: parent.id,
+                live: false,
+                pos: gear.offset,
+                rot: q,
+                known: true,
+            });
+        }
+        // EnableMPBombGear(false): the aux node "Satchel" inactive
+        if let Some(p) = aux.iter().find(|p| p.name.as_deref() == Some(b"Satchel".as_slice())) {
+            let n = at(&mut node, p.node.as_ref().unwrap());
+            n.set_flags(n.flags() & !F_ACTIVE);
+        }
+        // SetupEyes: each found under an aux node gets its name's id
+        for e in [b"right_eyeball".as_slice(), b"left_eyeball", b"right_lid", b"left_lid"] {
+            let found = aux.iter().any(|p| {
+                p.node.as_ref().is_some_and(|path| {
+                    let mut q = vec![];
+                    find_child(at_ref(&node, path), e, &mut q)
+                })
+            });
+            if found {
+                self.ids.name(e);
+            }
+        }
+        // Create: a player's camera-effects node
+        if control == Control::Player {
+            let mut fx = Node::new(nd::Kind::Node, b"camera_effects".to_vec(), nd::default_params());
+            fx.set_flags(fx.flags() & !(F_HAS_DI | F_HAS_VISUALS));
+            fx.unset = crate::world::F_MTX_IS_IDENTITY; // a node the game makes: as allocated
+            nd::add_child(&mut node, fx);
+        }
+        // TeleportTo(m): the node's matrix
+        node.set_matrix(m);
+        Some(Seal {
+            ty,
+            node,
+            mesh,
+            parts,
+            aux,
+        })
+    }
+
+    /// `CBody::BodySetup`: a part for each node whose name has a part id, filed by it; a node
+    /// without one ends its branch. The pose read back (`ReadParts`) is not kept here.
+    fn body_setup(&mut self, tree: &Node, path: &[usize], parent: i32, parts: &mut [Option<Part>]) {
+        let n = at_ref(tree, path);
+        let id = self.ids.part(&n.name);
+        if id < 0 {
+            return;
+        }
+        if (id as usize) < parts.len() {
+            parts[id as usize] = Some(Part {
+                id,
+                node: Some(path.to_vec()),
+                name: Some(n.name.clone()),
+                parent: if parent < 0 { -2 } else { parent },
+                live: true,
+                pos: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                known: false,
+            });
+        }
+        for i in 0..n.children.len() {
+            let mut p = path.to_vec();
+            p.push(i);
+            self.body_setup(tree, &p, id, parts);
+        }
+    }
+
+    /// The clone's levels: Clone's (the source's first, at 1e12), then CreateLODs' AddLOD for
+    /// each LOD model with one mesh visual, the level before it given the distance squared.
+    fn mesh_lods(&self, assets: &Assets, world: &World, node: &Node, t: &CharType) -> Option<MeshLods> {
+        let head_of = |n: &Node| -> Option<Vec<u8>> {
+            let h = n.mesh.as_ref()?;
+            let mdl = n.visuals.first()?.borrow().mdl?;
+            let m = world.mdls.iter().find(|m| m.id == mdl)?;
+            let mut b = m.head(h.head)?.to_vec();
+            b[8..12].copy_from_slice(&[0; 4]);
+            Some(b)
+        };
+        let mut lods = vec![(1e12f32, head_of(node)?)];
+        let matrices = node.mesh.as_ref()?.matrices;
+        let mut palette = matrices;
+        let grow = |h: &[u8], p: &mut u32| {
+            for q in h.chunks(16).skip(1) {
+                if q[2] == 9 {
+                    let idx = u32::from_le_bytes(q[4..8].try_into().unwrap());
+                    *p = (*p).max(idx + 1);
+                }
+            }
+        };
+        grow(&lods[0].1, &mut palette);
+        for l in &t.lods {
+            let Some((ml, mm)) = assets.find_model(&l.file) else { continue };
+            let lm = &assets.libs[ml].models[mm].node;
+            if lm.visuals.len() == 1 && node.visuals.len() == 1 && lm.is_mesh() && node.is_mesh() {
+                let h = head_of(lm)?;
+                grow(&h, &mut palette);
+                let k = lods.len();
+                lods.push((1e12, h));
+                lods[k - 1].0 = l.dist * l.dist;
+            }
+        }
+        Some(MeshLods { lods, palette, matrices })
+    }
+}

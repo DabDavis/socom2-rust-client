@@ -159,6 +159,9 @@ pub struct Node {
     /// A light's `CLight::Read` (and `CLight::_Copy`'s): its colour (none: the `diffuse`
     /// key missing, the read's stack leftovers), its minimum range, its squared maximum.
     pub light: Option<LightData>,
+    /// A matrix this side does not know (a SEAL's bone posed from the creation pose, which the
+    /// anim set's bind sets and this side does not model: `chars`/`motion`).
+    pub unknown: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,6 +191,7 @@ impl Node {
             caster: false,
             unset: 0,
             light: None,
+            unknown: false,
         }
     }
     pub fn ty(&self) -> u16 {

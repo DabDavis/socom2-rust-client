@@ -892,8 +892,9 @@ pub struct OracleCNode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OracleCMesh {
-    /// (m_dist, the head's offset in its buffer, the head's quadwords)
-    pub lods: Vec<(f32, i32, Option<Vec<u8>>)>,
+    /// (m_dist, the head's quadwords made symbolic again: the source model's head as hookupMesh
+    /// left it, if the copy is right)
+    pub lods: Vec<(f32, Option<Vec<u8>>)>,
     pub palette: u32,
     pub matrices: u32,
 }
@@ -1356,7 +1357,7 @@ impl Reader {
             })
             .collect();
         let mesh = (self.i() != 0).then(|| {
-            let lods = (0..self.u()).map(|_| (self.f(), self.i(), self.bytes())).collect();
+            let lods = (0..self.u()).map(|_| (self.f(), self.bytes())).collect();
             OracleCMesh {
                 lods,
                 palette: self.u(),
