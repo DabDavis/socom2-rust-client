@@ -66,6 +66,7 @@ fn machine_records() {
             slack_t,
             ease,
             water,
+            step_height: sim::step::dynamics(&mut files).expect("dynamics.rdr").step_height,
             picks: Default::default(),
         };
         println!("{dir}: set {set} {:?}", String::from_utf8_lossy(sets.names()[set]));
@@ -73,24 +74,87 @@ fn machine_records() {
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
         let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
-        println!("{dir} free: {free:?}");
-        let rs = mrun::run(&rec, &cx, true, Some((&mut col, &mut vu0)));
+        let st: Vec<_> = free.stretches.iter().collect();
         println!(
-            "{dir} resynced: {:?}",
-            (
-                rs.frames,
-                rs.ticked,
-                rs.a_same,
-                rs.b_same,
-                rs.vel_same,
-                rs.cuts_same,
-                rs.resyncs,
-                &rs.refused,
-                &rs.first_a_diff,
-                &rs.first_b_diff,
-                &rs.first_vel_diff,
-                rs.stretches.iter().filter(|s| s.1 > 0).collect::<Vec<_>>()
-            )
+            "{dir} free: frames {} (PreTick {}, ticked {}), after PreTick {} same, after Tick {} same, velM {} same, cuts {}, frame ends {}; stance changes {}; rays {} (hits differing {}), root from the ray {}; stretches {st:?}; first diffs a {:?} b {:?} velM {:?} cut {:?}; refused {:?} first {:?}",
+            free.frames,
+            free.pre,
+            free.ticked,
+            free.a_same,
+            free.b_same,
+            free.vel_same,
+            free.cuts_same,
+            free.e_same,
+            free.stance_changes,
+            free.rays,
+            free.ray_diff,
+            free.root_from_ray,
+            free.first_a_diff,
+            free.first_b_diff,
+            free.first_vel_diff,
+            free.first_cut_diff,
+            free.refused,
+            free.first_refused
         );
+        // the step after it, on the machine's velM
+        let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+        // (the frames before the machine's first -- it starts from the record's state at the end of
+        // the record's first frame -- take the record's velM)
+        let first = free.stretches.first().map_or(usize::MAX, |s| s.0);
+        let mut vel = free.vel.clone();
+        for f in rec.frames.iter().filter(|f| f.n < first) {
+            if let Some(b) = &f.phases[1] {
+                vel.insert(f.n, b.vel_m);
+            }
+        }
+        let c = sim::step::run_chain_vel(&rec, &dy, &mats, &mut col, &mut vu0, false, Some(&vel));
+        let ticked = c.frames - c.held_same;
+        println!(
+            "{dir} step on the machine's velM: frames {} ticked {ticked}: f44 {} (+{} pinned), onto the node {}, y {} (+{} other), m_alt {}, m_1100 {}; refused {:?} first {:?}; first diffs cnp {:?} pos {:?}",
+            c.frames,
+            c.cnp_same,
+            c.foot_pins,
+            c.pos_same,
+            c.y_same,
+            c.y_other_path,
+            c.alt_same,
+            c.held_1100_same,
+            c.refused,
+            c.first_refused,
+            c.cnp_first_diff,
+            c.pos_first_diff
+        );
+        let all = std::env::var("MACHINE_ASSERT").as_deref() != Ok("0");
+        if all {
+            assert!(free.refused.is_empty(), "{dir}: refused {:?}", free.first_refused);
+            assert_eq!(free.a_same, free.frames, "{dir}: after PreTick");
+            assert_eq!(free.b_same, free.ticked, "{dir}: after Tick");
+            assert_eq!(free.vel_same, free.ticked, "{dir}: velM");
+            assert_eq!(free.cuts_same, free.pre, "{dir}: PreTick's cuts");
+            assert_eq!(free.ray_diff, 0, "{dir}: the probes' hits");
+            assert!(c.refused.is_empty(), "{dir}: the step refused {:?}", c.first_refused);
+            assert_eq!(c.cnp_same + c.foot_pins, ticked, "{dir}: m_f44");
+            assert_eq!(c.pos_same, ticked, "{dir}: the step onto the node");
+            assert_eq!(c.alt_same, ticked, "{dir}: m_alt");
+        }
+        // negative control: SmoothXZThrottles' easing rates one ulp up -- the machine's run differs
+        let cx2 = machine::Ctx {
+            ease: ease.map(|e| f32::from_bits(e.to_bits() + 1)),
+            moves: cx.moves,
+            types: cx.types.clone(),
+            picks: Default::default(),
+            ..cx
+        };
+        let n = mrun::run(&rec, &cx2, false, Some((&mut col, &mut vu0)));
+        println!(
+            "{dir}: negative control (easing rates + 1 ulp): velM {} of {} ticked, first diff {:?}",
+            n.vel_same, n.ticked, n.first_vel_diff
+        );
+        if all && free.vel.values().any(|v| v[0] != 0.0 || v[2] != 0.0) {
+            assert!(
+                n.first_vel_diff.is_some() || n.first_b_diff.is_some(),
+                "{dir}: the easing made no difference"
+            );
+        }
     }
 }

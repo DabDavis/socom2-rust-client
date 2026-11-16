@@ -45,6 +45,13 @@ pub struct Report {
     /// Resynced runs: (first frame, frames run) of each stretch the machine ran on its own.
     pub stretches: Vec<(usize, usize)>,
     pub resyncs: usize,
+    /// OKToStand's and func_0054D620's rays cast this side (their hits against the port's: differing),
+    /// and InStateCrouch's root height taken from whether the port cast OKToStand's ray.
+    pub rays: usize,
+    pub ray_diff: usize,
+    pub root_from_ray: usize,
+    /// This side's `m_velM` after Tick, by frame (the step's input: `step::run_chain_vel`).
+    pub vel: BTreeMap<usize, [f32; 3]>,
 }
 
 /// The record as the world the machine asks: the slope from the altitude's normal and the body's
@@ -126,14 +133,48 @@ impl Env for DiEnv<'_, '_> {
             None => true,
         })
     }
-    fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool> {
-        self.rec.probe_54d620(b, back, a, h)
+    fn probe_54d620(&mut self, _b: &Body, _back: f32, _a: f32, h: f32) -> R<bool> {
+        // the batch of two type-2 sets from the SEAL's place risen by h (the record's tips: the
+        // facing tilted onto the ground by CQuat::Align, not written here)
+        let tail = [self.pos[0], self.pos[1] + h, self.pos[2]];
+        let same = |a: &[f32; 3], b: &[f32; 3]| a.map(f32::to_bits) == b.map(f32::to_bits);
+        let i = (0..self.lines.len().saturating_sub(1))
+            .find(|&i| {
+                let (l0, l1) = (&self.lines[i], &self.lines[i + 1]);
+                l0.kind == b'B'
+                    && l1.kind == b'B'
+                    && l0.set.ty() == 2
+                    && l1.set.ty() == 2
+                    && same(&l0.set.tail, &tail)
+                    && same(&l1.set.tail, &tail)
+            })
+            .ok_or("func_0054D620's rays not in the record's grid queries")?;
+        let lines: Vec<_> = self.lines.drain(i..i + 2).collect();
+        let mut sets: Vec<crate::collide::Set> = lines.iter().map(|l| l.set.clone()).collect();
+        self.col.batch(self.vu0, &mut sets, &[std::ptr::null(), std::ptr::null()]);
+        self.rays += 2;
+        for (s, l) in sets.iter().zip(&lines) {
+            if s.hits.len() != l.hits.len() {
+                self.ray_diff += 1;
+            }
+        }
+        let m = self.col.materials.ok_or("the materials")?;
+        let any = sets.iter().any(|s| {
+            s.hits.iter().any(|h| {
+                let mat = m.ex(m.of_poly(h.material()));
+                !(mat.volumetric || mat.liquid || (mat.penetration == 1.0 && !mat.pickup))
+            })
+        });
+        Ok(any)
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
         self.rec.slope(b, z, x)
     }
     fn root_pos(&mut self, b: &Body, top: &Blend) -> R<[f32; 3]> {
         self.rec.root_pos(b, top)
+    }
+    fn stats(&self) -> [usize; 3] {
+        [self.rays, self.ray_diff, self.root_from_ray]
     }
     fn root_below(&mut self, _b: &Body, y: f32) -> R<bool> {
         if y != 9.0 {
@@ -325,6 +366,8 @@ fn frame(
     s.animset = ka.animset;
     s.overlay = ka.overlay;
     s.stunned = cut.stunned;
+    // (m_curr_firepos as PreTick leaves it: the aim's, set at the last frame's end)
+    s.firepos = a.pq.as_ref().map_or([0.0; 3], |q| q.firepos);
     let mut diff = None;
     // the stance button (the controller's PreTick)
     let sb = crate::stance::Body {
@@ -351,7 +394,14 @@ fn frame(
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
-        s.update_stance(cx, &mut *env_for(cx, a, f, 0, world))?;
+        let mut env = env_for(cx, a, f, 0, world);
+        let out = s.update_stance(cx, &mut *env);
+        let st = env.stats();
+        drop(env);
+        r.rays += st[0];
+        r.ray_diff += st[1];
+        r.root_from_ray += st[2];
+        out?;
         s.desired_stance = sa.desired_stance;
         s.peek_step()?;
         // PreTick's cuts over this side's stack
@@ -391,12 +441,17 @@ fn frame(
         s.prevx = s.m_244;
         s.prevz = s.m_240;
         s.tick0(cx, &mut *env)?;
+        let st = env.stats();
         drop(env);
+        r.rays += st[0];
+        r.ray_diff += st[1];
+        r.root_from_ray += st[2];
         s.interp_rundown();
         s.cnp_vel(cx)?;
         if dump {
             eprintln!("frame {} after tick: {s:#?}", f.n);
         }
+        r.vel.insert(f.n, s.vel_m);
         if s.vel_m.map(f32::to_bits) == b.vel_m.map(f32::to_bits) {
             r.vel_same += 1;
         } else {

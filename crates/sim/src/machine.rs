@@ -74,6 +74,8 @@ pub struct Body {
     /// The root's place the tick before (Tick_0's `RootPrev`), when this side posed it.
     pub root_prev: Option<[f32; 3]>,
     pub stunned: bool,
+    /// `m_curr_firepos` (func_00552EC0's crouch probe's reach).
+    pub firepos: [f32; 3],
 }
 
 impl Body {
@@ -293,6 +295,8 @@ pub struct Ctx<'a> {
     pub ease: [f32; 4],
     /// theCharacterDynamics' `m_minWaterFactor`, `m_waterFactorSlope`.
     pub water: [f32; 2],
+    /// dynamics.rdr's `step_height`.
+    pub step_height: f32,
     /// The weighted variants' picks (PickVariant's `rand()` draw, which no model here can make):
     /// the scripts the record's blends hold, by anim id -- set per phase by the caller; a draw with
     /// no pick is refused.
@@ -370,6 +374,11 @@ pub trait Env {
     /// `m_root->m_pos.y < y` as Tick finds it (the last frame's pose, smoothed: InStateCrouch's run
     /// test before OKToStand).
     fn root_below(&mut self, b: &Body, y: f32) -> R<bool>;
+    /// What the world answered (rays cast, rays whose hits differ from a reference's, root tests
+    /// taken from a reference): for the reports.
+    fn stats(&self) -> [usize; 3] {
+        [0; 3]
+    }
 }
 
 const STAND: i32 = 0;
@@ -812,7 +821,12 @@ impl Body {
                     return Ok(false);
                 }
                 if self.stack.state == STAND || self.stack.state == PRONE {
-                    return Err("a crouch from standing or prone asks func_0054D620's probes: not written");
+                    let (x, z) = (self.firepos[0], self.firepos[2]);
+                    let len = (x * x + 0.0 * 0.0 + z * z).sqrt();
+                    let back = if self.stack.state == PRONE { 0.5 + len } else { 1.2 * len };
+                    if env.probe_54d620(self, back, 7.0, 1.2 * cx.step_height)? {
+                        return Ok(false);
+                    }
                 }
                 if !self.can_crouch(cx) {
                     return Ok(false);
@@ -820,13 +834,20 @@ impl Body {
                 if self.stack.state == STAND {
                     return Ok(true);
                 }
+                if self.stack.state == PRONE {
+                    if env.ok_to_stand(self, CROUCH)? {
+                        return Ok(true);
+                    }
+                    self.desired_state = self.stack.state;
+                }
             }
             PRONE => {
                 if self.is_current(cx, 17) {
                     return Ok(false);
                 }
-                if self.stack.state != PRONE {
-                    return Err("a prone asks func_0054D620's probes: not written");
+                if self.stack.state != PRONE && env.probe_54d620(self, 11.2, 8.0, 0.5 * cx.step_height)? {
+                    // func_005B0BB0(seal, 0): m_1120 let go (the step's, not the machine's)
+                    return Ok(false);
                 }
                 if !self.can_prone() {
                     return Ok(false);

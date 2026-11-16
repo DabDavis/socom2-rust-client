@@ -18,6 +18,10 @@ pub struct Material {
     pub liquid: bool,
     /// `m_foot_step_offset` (0x38).
     pub foot_step_offset: f32,
+    /// `m_penetration` (PENETRATION; PARTICLE_SYSTEM's 1).
+    pub penetration: f32,
+    /// PICKUP.
+    pub pickup: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,16 +36,33 @@ impl Materials {
     pub fn read(rdr: &Value, default_name: Option<&[u8]>) -> Option<Materials> {
         let soils = rdr::findtag(rdr, b"SOILS")?.value()?;
         let mut list = vec![
-            Material { name: b"UNKNOWN".to_vec(), ..Default::default() },
-            Material { name: b"PARTICLE_SYSTEM".to_vec(), volumetric: true, ..Default::default() },
+            Material {
+                name: b"UNKNOWN".to_vec(),
+                ..Default::default()
+            },
+            Material {
+                name: b"PARTICLE_SYSTEM".to_vec(),
+                volumetric: true,
+                penetration: 1.0,
+                ..Default::default()
+            },
         ];
         for item in soils.items() {
-            let Some(Some(name)) = rdr::find_string(item, b"NAME") else { continue };
-            let mut m = Material { name: name.to_vec(), ..Default::default() };
+            let Some(Some(name)) = rdr::find_string(item, b"NAME") else {
+                continue;
+            };
+            let mut m = Material {
+                name: name.to_vec(),
+                ..Default::default()
+            };
             let mut v = [0f32];
             if rdr::find_real(item, b"FOOT_STEP_OFFSET", &mut v) {
                 m.foot_step_offset = v[0];
             }
+            if rdr::find_real(item, b"PENETRATION", &mut v) {
+                m.penetration = v[0];
+            }
+            m.pickup = rdr::findtag(item, b"PICKUP").is_some();
             m.volumetric = rdr::findtag(item, b"VOLUMETRIC").is_some();
             m.liquid = rdr::findtag(item, b"LIQUID").is_some();
             list.push(m);
@@ -59,7 +80,13 @@ impl Materials {
     pub fn load(files: &mut Files, db: &str, default_name: Option<&[u8]>) -> Option<Materials> {
         let rdr = gamez::chars::read_rdr(files, b"materials.rdr").or_else(|| {
             let db = db.to_ascii_lowercase();
-            let dir = if db.starts_with("mp") { "mp/" } else if db.starts_with('m') { "sp/" } else { "" };
+            let dir = if db.starts_with("mp") {
+                "mp/"
+            } else if db.starts_with('m') {
+                "sp/"
+            } else {
+                ""
+            };
             let z = gamez::zar::Zar::open(&files.open(&format!("run/{dir}{db}/readerm.zar"))?, 0, 1)?;
             let k = z.root.find(b"materials.rdr")?;
             rdr::create(z.fetch(k)?)
