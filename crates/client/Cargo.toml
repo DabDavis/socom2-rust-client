@@ -18,3 +18,4 @@ texmgr.workspace = true
 
 [dev-dependencies]
 oracle.workspace = true
+png = "0.18.1"

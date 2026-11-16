@@ -262,6 +262,7 @@ dependencies = [
  "oracle",
  "overlay",
  "pkt",
+ "png",
  "render",
  "texmgr",
  "vu",

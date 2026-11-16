@@ -75,10 +75,11 @@ that cannot fail will lie).
     phase-11 libraries' Add and Hookup leave only their side effects.
   - The shadow texture (`ShadowX_0`, CWorld's constructor, LoadGS with no pixels) has gsWords 0 (LoadGS
     returns the count, nothing stores it) and an unset `m_size`; its TEX0 is SetupSpecialTextures'.
-  - dyntex.rdr is in each map's READERM.ZAR (MP1 `boundaries` 0.25, M51 0.24), which op 14's
-    environment never registers: there TexBufParams stay the constructor's (0.2, 0.6, 0.4, 0.8). The
-    game's own load has the archive: `TexManager::new(.., Some(x))` takes the boundary -- that path is
-    NOT yet held to the oracle.
+  - dyntex.rdr is in each map's READERM.ZAR (MP1 `boundaries` 0.25, M51 0.24), which op 14's bare
+    environment never registers: there TexBufParams stay the constructor's (0.2, 0.6, 0.4, 0.8). Op 20
+    registers it as UpdateMissionArchive does (after the package); `gamez::world::dyntex_boundary`
+    reads it, and `TEXMGR_MISSION=1` holds that path to the oracle: 34 maps, every buffer, chain and
+    handle, op 17's 102 frames of loads. The viewer and the image test load as missions.
   - The oracle names a ref's data by the item whose buffer CONTAINS the pointer first: a second piece's
     `data + 0x80000` equals another texture's start in the same archive buffer.
   - The GS check must model the game's layout: odd-TBW indexed textures fold onto themselves, and
@@ -109,6 +110,36 @@ that cannot fail will lie).
   - The window shows the GPU's colour buffer in place (`GpuGs::drawn_color`, rounded as a
     write-back); `--shot` syncs and reads memory out as frames.c does. MP1 is a night map in heavy
     fog (FOGCOL ~0x20/0x23/0x28): a dark frame there is the map, not a bug -- check M51/MP2/M62.
+- The picture (op 19, `client/tests/image.rs`) -- the port's own GS drawing the same frames. Its traps:
+  - **Where the port and the viewer draw the same odd thing, ask the data before calling it a bug or
+    fog.** M62's grey vertical slabs are `landmark_trees` (a landmark: its visual takes treeshrub,
+    treeline, rockbed, ground, ground_grass) drawn with `ground.tif` under the landmark fog; MP9's flat
+    green is the clear in MP9's fog colour (0.416, 0.435, 0.294 -> 0x6a/0x6f/0x4b; fog near 20, far
+    900): straight down from the default camera's x, z nothing is drawn at any height -- that camera
+    (the atoms' centre less 300, 300) stands where MP9 has no ground; over the centre the ground draws.
+    Both are the game's output for those cameras (the port agrees byte for byte), not a defect.
+    `examples/probe.rs` names the kick and node behind a pixel.
+  - **Selects the EE COPIES race the GS** (`CopyTextureSelect`: the detail layers, the specular map):
+    a texture in two buffers (the world buffer and the alpha buffer's frame list) has its select
+    rewritten by each buffer's signal, and the copy takes whichever ran last. Op 19 can feed the port's
+    kicks after the frame is built (the GS a frame behind: the frame-start signal unserviced when the
+    EE copies -- MP2's deck detail sampled the alpha buffer's place, 0x3902, overwritten by then: a
+    speckled floor, 37% exact) or drain its MFIFO live (flag 2: every signal before the EE builds on --
+    this side's order, exact on all 34 maps). The console sits between; zVid_Swap's sceGsSyncPath
+    drains the last frame first and the GS reaches the frame-start signal after the camera block, so
+    live is the likely picture. The test runs live.
+  - **The oracle's boot skipped the loader's `sceGsResetGraph(0, 1, 2, 0)`**: libgraph's static kept
+    frame mode, so zVid_Swap's DISPLAY2 had DH 895, not 447 (fixed in the port's main.c).
+  - **TexBufParams is a static**: doSetupBuffers overwrites it only from a dyntex.rdr with `boundaries`
+    (most MP maps 0.25, the SP maps and MP5/MP12/MP61/MP64/MP82 0.24, MP11 0.205; M81 has none), so
+    a map without one keeps the LAST map's (M81 after M73 took 0.24 on the oracle: this side's `None`
+    differed until texmgr's `TEXMGR_MISSION=1` run carried it, as the viewer does). A fresh oracle per
+    map keeps the constructor's.
+  - `PLAT_GS=1` in a standing oracle draws everything from the start-up on; op 19 wants a freshly
+    loaded world (its prelude queues the world buffer's load at command index 0, where LoadWorld's
+    CPipe::Flush left both indices) and `PLAT_VSYNC_HZ=0` (zVid_Swap waits a VBlank).
+  - zVid_Swap's zSysFifoEnable spins while VIF1's channel runs: the tick's zSysFifoEnd (its END tag)
+    stops it -- call it first, as CCoreState::Tick does.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

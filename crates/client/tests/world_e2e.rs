@@ -207,9 +207,11 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
         pc.world_frame(&w, &e.assets, &m, 0.0, regions);
         if let Some(theirs) = &first {
             let same = pc.kicks.len() == theirs.len()
-                && pc.kicks.iter().zip(theirs).all(|((q, a), (q2, d))| {
-                    q == q2 && a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() == *d
-                });
+                && pc
+                    .kicks
+                    .iter()
+                    .zip(theirs)
+                    .all(|((q, a), (q2, d))| q == q2 && a.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>() == *d);
             controls += !same as u32;
         }
         eprintln!("{db}: {} frames, {} XGKICKs so far", n.frames, n.packets);
@@ -222,7 +224,10 @@ fn world_frames_through_this_sides_vu1_agree_with_the_ports() {
     for x in fails.iter().take(20) {
         eprintln!("FAIL {x}");
     }
-    eprintln!("negative control: the camera moved 0.01 changed the XGKICKs on {controls} of {} maps", maps.len());
+    eprintln!(
+        "negative control: the camera moved 0.01 changed the XGKICKs on {controls} of {} maps",
+        maps.len()
+    );
     assert!(fails.is_empty(), "{} frames differ", fails.len());
     assert!(n.frames == 0 || controls > 0, "the negative control never differed");
 }

@@ -4,9 +4,10 @@
 //! rewritten: TEX0's TBP0/CBP and MIPTBP at the textures' new places), each select then read by
 //! `TexManager::select` for the packets (`pkt::frame::Selects`, by `lib << 16 | index`).
 //!
-//! TexBufParams: `TexManager::new(.., None)`, the constructor's (0.2, 0.6, 0.4, 0.8), as op 16
-//! holds it. The game's own load reads dyntex.rdr's `boundaries` from the map's READERM.ZAR
-//! (MP1 0.25), a path texmgr has not yet held to the oracle: not taken here.
+//! TexBufParams: a mission's load reads dyntex.rdr's `boundaries` out of the map's READERM.ZAR
+//! (`gamez::world::dyntex_boundary`: MP1 0.25, M51 0.24), held to the oracle by texmgr's tests
+//! with `TEXMGR_MISSION=1` (op 20 registers the archive as UpdateMissionArchive does); `None` the
+//! constructor's (0.2, 0.6, 0.4, 0.8) -- or, in a running game, the last map's (a static).
 
 use crate::pipeline::TextureSource;
 use gamez::world::Assets;
@@ -24,9 +25,10 @@ pub struct TexMgr {
 }
 
 impl TexMgr {
-    pub fn new(assets: &Assets) -> Result<TexMgr, Refused> {
+    /// The manager as LoadWorld leaves it; `boundary` dyntex.rdr's (see the module's header).
+    pub fn new(assets: &Assets, boundary: Option<f32>) -> Result<TexMgr, Refused> {
         Ok(TexMgr {
-            m: TexManager::new(assets, None)?,
+            m: TexManager::new(assets, boundary)?,
             selects: Rc::new(Selects::new()),
             refused: vec![],
             bad_chains: 0,

@@ -53,6 +53,8 @@ struct Scene {
     grey: bool,
     texmgr: bool,
     regions: u32,
+    /// TexBufParams' boundary as the last map's load left it
+    boundary: Option<f32>,
 }
 
 /// Seconds spent in each stage of a frame.
@@ -96,6 +98,7 @@ impl Scene {
             grey,
             texmgr,
             regions: u32::MAX,
+            boundary: None,
         };
         s.hook();
         Ok(s)
@@ -153,7 +156,10 @@ impl Scene {
             self.pipe.walk_flags = 2;
         }
         if self.texmgr {
-            match client::textures::TexMgr::new(&self.engine.assets) {
+            // dyntex.rdr's boundary, as a mission's load reads it; TexBufParams is a static, so a
+            // map without one keeps the last map's
+            self.boundary = gamez::world::dyntex_boundary(&mut self.files, &db).or(self.boundary);
+            match client::textures::TexMgr::new(&self.engine.assets, self.boundary) {
                 Ok(t) => self.pipe.set_textures(Box::new(t), &self.engine.assets),
                 Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
             }

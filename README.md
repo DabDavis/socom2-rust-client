@@ -80,6 +80,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | GS | what | state |
 |---|---|---|
 | `gs` | 54 recorded fields (front end: main menu 1000-1011, briefing 2700-2711; M51's opening cutscene 4300-4319 and 5100-5109) and a gsreplay field, each replayed from gs.c's state | **exact** with gs.c's sampler inputs: tags, counters, all 4 MiB, registers, CLUT, queue, paths, displayed frame; with its own decode every texture gs.c read agrees but those the field drew into, which gs.c samples stale |
+| 19 world_image | the viewer's PICTURE: the same frames drawn by the port's own code end to end (RenderWorld with its FIFO texture commands serviced by InterruptFromVIF1, CCoreState::Tick's world-buffer load, zSysFifoEnd, zVid_Swap's registers and restore) through its VU1 into gs.c, against `Pipeline::world_frame` into the CPU GS model and the GPU; each map loaded as a mission (op 20: readerm.zar's dyntex.rdr) | **exact**: 34 maps x 3 cameras, 2 frames each -- the CPU model's 4 MiB of GS memory byte for byte, the display registers equal; the GPU 100% of displayed pixels within 8 (54-inf dB, worst MP2 camera 1). With the port's kicks fed a frame late (`IMG_LIVE=0`) MP2 differs: see the traps |
 | `render` | the same fields on the GPU (RX 580 Vulkan; lavapipe on a sample) | every frame-buffer the fields draw 100% of pixels within 8 of gs.c's and of the port's frames (front end 60-90 dB PSNR, M51 45-55 dB); M51's half-size post-effect buffer agrees with the model's own render (51-62 dB), not with gs.c's stale sampling |
 
 ## Testing
@@ -115,6 +116,12 @@ game-derived: never in a repository.
 
 The texture manager (`cargo test --release -p texmgr --test oracle -- --nocapture`, ~4 min for all
 34 maps; `TEXMGR_MAPS=mp1,m51` for some; `every_frame_texture_commands`: op 17's loads).
+
+The picture (op 19): `IMG_MAPS=all cargo test --release -p client --test image -- --nocapture`
+(~4 min; the port's oracle with `PLAT_VU1=1 PLAT_GS=1`): side-by-side PNGs (port | CPU model | GPU |
+difference x4) to `~/.cache/socom-view/imgcheck/`. Which node draws a pixel:
+`cargo run --release -p client --example probe -- MAP CAMERA X Y` (op 17's trace names the kick's
+node; `PROBE_DOWN=y` looks straight down, `PROBE_NODE=name` lists a node's textures).
 
 RenderWorld whole (op 17): `WORLD_MAPS=all cargo test --release -p pkt --test world -- --nocapture`
 (~11 s), through VU1 `E2E_MAPS=all cargo test --release -p client --test world_e2e -- --nocapture`
