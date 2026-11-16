@@ -229,7 +229,7 @@ impl Assets {
     }
 
     /// `CAssetList::GetTexHandle(name)`: the first library's of that name, any case.
-    fn find_texture(&self, name: &[u8]) -> Option<u32> {
+    pub fn find_texture(&self, name: &[u8]) -> Option<u32> {
         self.libs.iter().enumerate().find_map(|(l, lib)| {
             lib.textures
                 .iter()
