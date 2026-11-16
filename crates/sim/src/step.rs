@@ -466,6 +466,15 @@ pub struct CnpIn {
     /// `m_velW` and `m_1344` (the slide's ground normal) as the frame began.
     pub vel_w: P,
     pub m_1344: P,
+    /// The player's wall step: its ray's hits (the record's GetIntersects between `a` and `b`: the
+    /// ray is func_0054E8F0's, off the item's box -- this side's hits over it), `None` when the
+    /// ray was not asked; the weapon's points and sequence (`ws`), `m_curr_firepos`.
+    pub wall_ray: Option<Vec<Hit>>,
+    pub wall_tail: P,
+    /// The top blend's flags.
+    pub top_flags: u32,
+    pub ws: Option<crate::record::Ws>,
+    pub firepos: P,
 }
 
 /// `CZSealBody::SealGetAltitude` (seal_env.cpp) and `SealProcessAltitude`'s choice: every ground hit
@@ -713,7 +722,117 @@ pub fn cnp_tail(
     if i.hit_1120 {
         return Err("the held wall m_1120 (func_0054A3D0)");
     }
+    // the player's step against the nearest solid wall across the item's line
+    if i.m_1340 == 0.0 && !i.animset_44d410
+        && let Some(hits) = &i.wall_ray
+    {
+        let best = nearest_solid(hits, &i.wall_tail, m);
+        // a record without the ws group (made before it was traced) cannot say the wall step's
+        // gates: the step is left as it is (a wall step that moved it shows as a difference)
+        if let (Some(h), Some(ws)) = (best, i.ws.as_ref()) {
+            let p = add(&i.pos, &f44);
+            wall_step_f30(i, ws, &p, &h, &mut f44, d);
+            let p = add(&i.pos, &f44);
+            wall_step_c30(i, ws, &p, &h, &mut f44, d);
+        }
+    }
     Ok(f44)
+}
+
+/// GetIntersects' hits nearest the ray's tail that are no volumetric or liquid material's.
+fn nearest_solid(hits: &[Hit], tail: &P, m: &Materials) -> Option<Hit> {
+    let mut best: Option<&Hit> = None;
+    let mut bestd = 10000000.0f32;
+    for h in hits {
+        let mat = m.ex(m.of_poly(h.material()));
+        if !(mat.volumetric || mat.liquid) {
+            let v = sub(&h.pos, tail);
+            let dd = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if dd < bestd {
+                bestd = dd;
+                best = Some(h);
+            }
+        }
+    }
+    best.cloned()
+}
+
+fn close_enough(a: f32, b: f32, eps: f32) -> bool {
+    let dd = a - b;
+    dd >= -eps && dd <= eps
+}
+
+/// `func_00549F30`: the line from the aim to the fire point, moved to the step, cut by the wall's plane.
+fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut P, d: &Dyn) {
+    if !close_enough(dot(&h.norm, &h.norm), 1.0, 0.0001) || !ws.aimpt || !ws.firept || !(ws.interp1 <= 0.0) {
+        return;
+    }
+    let push = h.norm[1] <= d.max_slope_cos;
+    if i.top_flags & 0x40 == 0 && i.ib & ib::EF08 == 0 {
+        return;
+    }
+    if i.st == 5 || i.st == 4 {
+        return;
+    }
+    let aim = add(&ws.aimpos, pos);
+    let fire = add(&i.firepos, pos);
+    let mut dir = sub(&fire, &aim);
+    let len = normalize(&mut dir);
+    let da = sub(&aim, &h.pos);
+    let df = sub(&fire, &h.pos);
+    if dot(&h.norm, &da) > 0.29999998 && dot(&h.norm, &df) > 0.29999998 {
+        return;
+    }
+    let n = h.norm;
+    let dc = -(n[0] * h.pos[0] + n[1] * h.pos[1] + n[2] * h.pos[2]);
+    let t = (-dc - (n[0] * aim[0] + n[1] * aim[1] + n[2] * aim[2]))
+        / (n[0] * (fire[0] - aim[0]) + n[1] * (fire[1] - aim[1]) + n[2] * (fire[2] - aim[2]));
+    let lim = 1.0 + 0.29999998 / len;
+    let cut = t < lim && i.ib & ib::EC58 == 0;
+    if cut {
+        if i.st == 2 && t < 0.0 && push {
+            *f44 = [0.0; 3];
+        } else {
+            if i.st == 2 && ws.wep_weight < 1.0 && !push {
+                return;
+            }
+            if ws.wep_weight < 0.5 && i.ib & ib::EF08 == 0 {
+                return;
+            }
+            if push {
+                let v = scale(&dir, len * (lim - t));
+                let dd = dot(&v, &n);
+                if dd < 0.0 {
+                    *f44 = add(f44, &scale(&n, 0.85 * -dd));
+                }
+            }
+        }
+    }
+}
+
+/// `func_00549C30`: the fire and aim points, moved to the step, pushed back out of the wall.
+fn wall_step_c30(i: &CnpIn, ws: &crate::record::Ws, off: &P, h: &Hit, f44: &mut P, d: &Dyn) {
+    if !close_enough(dot(&h.norm, &h.norm), 1.0, 0.0001) || !ws.aimpt || !ws.firept {
+        return;
+    }
+    let push = h.norm[1] <= d.max_slope_cos;
+    if i.top_flags & 0x40 == 0 || i.st == 2 || i.st == 5 || i.st == 4 {
+        return;
+    }
+    let aim = add(&ws.aimpos, off);
+    let fire = add(&i.firepos, off);
+    if ws.wep_weight < 0.5 {
+        return;
+    }
+    for p in [fire, aim] {
+        let dd = dot(&sub(&p, &h.pos), &h.norm);
+        if !(dd < 0.0) {
+            return;
+        }
+        if push {
+            *f44 = add(f44, &scale(&h.norm, 0.85 * -dd));
+        }
+    }
 }
 
 /// The move chained (lane S3): on each frame the body ticked, the step `m_next_velw * dT` (the
@@ -827,7 +946,26 @@ pub fn run_chain(
             animset_44d410: bpp.animset_44d410,
             vel_w: a.vel_w,
             m_1344: apq.m_1344,
+            wall_ray: None,
+            wall_tail: [0.0; 3],
+            top_flags: b.top.as_ref().map_or(0, |t| t.flags),
+            ws: b.ws.clone(),
+            firepos: b.pq.as_ref().map_or([0.0; 3], |q| q.firepos),
         };
+        let mut ci = ci;
+        // the wall step's ray: the I line ComputeNextPosition asked (after the a line), its hits ours
+        if let Some(x) = f
+            .di
+            .iter()
+            .filter(|(seen, _)| *seen == 1)
+            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+            .find(|x| x.kind == b'I')
+        {
+            let mut s = x.set.clone();
+            col.intersect(vu0, &mut s, std::ptr::null());
+            ci.wall_tail = s.tail;
+            ci.wall_ray = Some(s.hits);
+        }
         let f44 = match cnp_tail(&ci, d, m, col, vu0) {
             Ok(v) => v,
             Err(why) => {
@@ -840,7 +978,18 @@ pub fn run_chain(
         // (PartInSpace off the posed skeleton: not written). Its gate's other terms are not traced:
         // a frame whose step differs on that gate's visible terms is counted as the pin, and the
         // record's step taken on
-        let pin_gate = b.st == 0 && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0) && b.sthr[0] != 0.0;
+        let pin_gate = match &b.ws {
+            // the gate itself (m_lfoot and m_rfoot are a SEAL's own)
+            Some(w) => {
+                w.animate_footsteps
+                    && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0)
+                    && w.is_turning
+                    && b.st == 0
+                    && w.weapon_id == 0
+                    && w.wep_linear_weight == 0.0
+            }
+            None => b.st == 0 && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0) && b.sthr[0] != 0.0,
+        };
         let f44 = if bits(&f44) == bits(&bmv.f44) {
             r.cnp_same += 1;
             f44

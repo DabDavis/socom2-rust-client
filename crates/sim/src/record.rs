@@ -209,6 +209,20 @@ pub mod ib {
     pub const F588030: u32 = 1 << 19;
 }
 
+/// Lane S3's `ws` group: the player's wall step and the foot pin's gate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ws {
+    pub aimpt: bool,
+    pub firept: bool,
+    pub interp1: f32,
+    pub aimpos: [f32; 3],
+    pub wep_weight: f32,
+    pub wep_linear_weight: f32,
+    pub animate_footsteps: bool,
+    pub is_turning: bool,
+    pub weapon_id: i32,
+}
+
 /// The player SEAL after one of its entity ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phase {
@@ -239,6 +253,7 @@ pub struct Phase {
     pub pp: Option<Pp>,
     pub pq: Option<Pq>,
     pub ib: Option<u32>,
+    pub ws: Option<Ws>,
     /// `sw`: the controllers' switch (seal_control.cpp's data_003DF1B0, CSealCtrl::SetEnabled).
     pub switch: Option<bool>,
 }
@@ -425,7 +440,22 @@ fn phase(t: &[&str]) -> Option<Phase> {
     });
     let ib = at("ib").and_then(|c| u32::from_str_radix(c.first()?, 16).ok());
     let switch = at("sw").and_then(|c| c.first().map(|x| b1(x)));
+    let ws = at("ws").and_then(|c| {
+        let f = |i: usize| hexf(c.get(i)?);
+        Some(Ws {
+            aimpt: b1(c.first()?),
+            firept: b1(c.get(1)?),
+            interp1: f(2)?,
+            aimpos: [f(3)?, f(4)?, f(5)?],
+            wep_weight: f(6)?,
+            wep_linear_weight: f(7)?,
+            animate_footsteps: b1(c.get(8)?),
+            is_turning: b1(c.get(9)?),
+            weapon_id: c.get(10)?.parse().ok()?,
+        })
+    });
     Some(Phase {
+        ws,
         switch,
         pp,
         pq,
