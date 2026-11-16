@@ -43,6 +43,41 @@ pub struct Frame {
     /// `[ms] Z` (the line after the frame's): the overlay texture's pixels as this frame's
     /// RandomizeOverlay left them (the host's rand, tick state) -- what its alpha load sends.
     pub noise: Option<Vec<u8>>,
+    /// `[ms] E` (lane M4): CCoreState::Tick's post effect as func_0033B5B0 / func_0033B570 found
+    /// it -- zVid's renderBuf and displayBuf, then the pipe's words 0x6D0-0x71F (the effect's
+    /// colour: the kick count, the RGBAQ word, the ALPHA word; m_color0 the same; m_color1; the
+    /// overlay's). Tick state: the effect's level is the brightness the video thread reads back.
+    pub post: Option<(u32, u32, [u32; 20])>,
+    /// `[ms] V` (lane M4): each character set's TestFOV -- its buffer's name, the count it
+    /// returned, and per node (name, active, GetBBox's min/max, its matrix).
+    pub sets: Vec<SetTest>,
+    /// `[ms] Pb` / `[ms] Pe` (lane M4): the particle buffer Particle::Render filled, in buffer order.
+    pub pbuf: Option<Vec<Particle>>,
+}
+
+/// One character set's view test as the port's record has it.
+#[derive(Clone, Debug)]
+pub struct SetTest {
+    pub buffer: String,
+    pub visible: i32,
+    pub nodes: Vec<(String, bool, [f32; 6], [f32; 16])>,
+}
+
+/// One particle buffer element (zparticle.h's BufferElement and what its draw reads of its
+/// instance and source).
+#[derive(Clone, Debug)]
+pub struct Particle {
+    pub draw_type: i32,
+    pub tint: i32,
+    pub texture: Option<String>,
+    pub color: [f32; 4],
+    pub scale: f32,
+    pub depth: f32,
+    /// The instance's m_10 (a streak's start, a rotated one's angle and spin) and m_pos.
+    pub m10: [f32; 4],
+    pub pos: [f32; 4],
+    /// The source's m_streakLen and m_streakFade (records before them: `None`).
+    pub streak: Option<[f32; 2]>,
 }
 
 /// A world child with a mesh of its own (a SEAL), its tree in preorder.
@@ -103,6 +138,9 @@ pub fn read(log: &str) -> Vec<Frame> {
                     overlay: None,
                     particles: vec![],
                     noise: None,
+                    post: None,
+                    sets: vec![],
+                    pbuf: None,
                 });
             }
             (Some("[ms]"), Some("X")) => {
@@ -136,6 +174,64 @@ pub fn read(log: &str) -> Vec<Frame> {
                 let _n = it.next();
                 if let Some(f) = out.last_mut() {
                     f.particles = it.map(String::from).collect();
+                }
+            }
+            (Some("[ms]"), Some("E")) => {
+                let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+                if let (Some(f), true) = (out.last_mut(), w.len() >= 22) {
+                    let mut p = [0u32; 20];
+                    p.copy_from_slice(&w[2..22]);
+                    f.post = Some((w[0], w[1], p));
+                }
+            }
+            (Some("[ms]"), Some("V")) => {
+                let (Some(buffer), Some(vis), Some(n)) = (it.next(), it.next().and_then(|x| x.parse().ok()), it.next().and_then(|x| x.parse::<usize>().ok())) else {
+                    continue;
+                };
+                let mut nodes = vec![];
+                for _ in 0..n {
+                    let (Some(name), Some(a)) = (it.next(), it.next()) else { break };
+                    let Some(w) = words(&mut it, 22) else { break };
+                    let mut b = [0f32; 6];
+                    for k in 0..6 {
+                        b[k] = f32::from_bits(w[k]);
+                    }
+                    nodes.push((name.to_string(), a == "1", b, m16(&w[6..])));
+                }
+                if let Some(f) = out.last_mut() {
+                    f.sets.push(SetTest { buffer: buffer.into(), visible: vis, nodes });
+                }
+            }
+            (Some("[ms]"), Some("Pb")) => {
+                if let Some(f) = out.last_mut() {
+                    f.pbuf = Some(vec![]);
+                }
+            }
+            (Some("[ms]"), Some("Pe")) => {
+                let _i = it.next();
+                let (Some(ty), Some(tint), Some(tex)) = (it.next().and_then(|x| x.parse::<i32>().ok()), it.next().and_then(|x| x.parse::<i32>().ok()), it.next()) else {
+                    continue;
+                };
+                let w = words(&mut it, 6).unwrap_or_default();
+                let rest = words(&mut it, 8).unwrap_or_else(|| vec![0; 8]);
+                let streak = words(&mut it, 2).map(|w| [f32::from_bits(w[0]), f32::from_bits(w[1])]);
+                if w.len() < 6 {
+                    continue;
+                }
+                let fl = |x: &[u32]| -> [f32; 4] { [f32::from_bits(x[0]), f32::from_bits(x[1]), f32::from_bits(x[2]), f32::from_bits(x[3])] };
+                if let Some(v) = out.last_mut().and_then(|f| f.pbuf.as_mut()) {
+                    v.push(Particle {
+                        // the host's PARTICLE_TYPE is a byte (-fshort-enums): rec9 printed the word
+                        draw_type: ty & 0xFF,
+                        streak,
+                        tint,
+                        texture: (tex != "-").then(|| tex.to_string()),
+                        color: fl(&w[0..4]),
+                        scale: f32::from_bits(w[4]),
+                        depth: f32::from_bits(w[5]),
+                        m10: fl(&rest[0..4]),
+                        pos: fl(&rest[4..8]),
+                    });
                 }
             }
             (Some("[ms]"), Some("L")) => {

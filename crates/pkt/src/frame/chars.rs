@@ -110,6 +110,14 @@ impl<'a> Frame<'a> {
                 let cs = corners(&b).map(|p| vu0::transform4(&m, &p));
                 let (v, _) = self.cam.test_fov(&mut self.clip, &cs);
                 let seen = v != 2;
+                if std::env::var_os("MSTART_SETS").is_some() {
+                    eprintln!(
+                        "[sets] set {k} node {} box {:?} at {:?} verdict {v}",
+                        String::from_utf8_lossy(&node.name),
+                        b,
+                        &m[12..15]
+                    );
+                }
                 self.in_view.insert(c, seen);
                 n += seen as u32;
             }

@@ -37,6 +37,10 @@ pub const FRAMECODE: u32 = 0x003E_0980;
 pub const FRAME_FBP: u32 = 0x003E_09B0;
 pub const FRAME_OFY: u32 = 0x003E_09C4;
 pub const CLEAR_COLOR: u32 = 0x003E_0A30;
+/// r0001 OVL1 `data_003E0C40`: the post effect's 31-quadword packet (func_003B0D70's): a GIF tag
+/// of 30 A+D pairs -- the frame copied as a texture into a half-size buffer at FBP 0x118 (the Z
+/// buffer's pages), then that buffer drawn back over the frame through the ALPHA word.
+pub const POSTCODE: u32 = 0x003E_0C40;
 
 /// zVid's state as zVid_Init leaves it and zVid_Swap moves it.
 #[derive(Clone, Debug)]
@@ -47,6 +51,8 @@ pub struct ZVid {
     /// `framecode` as it stands (patched in place, as the game patches it uncached).
     pub framecode: Vec<[u32; 4]>,
     pub initcode: Vec<[u32; 4]>,
+    /// `data_003E0C40` as it stands (func_003B0E50 / 0E30 / 0D70 patch it uncached).
+    pub postcode: Vec<[u32; 4]>,
     pub privr: Priv,
 }
 
@@ -87,6 +93,7 @@ impl ZVid {
             frame_psm: 0,
             framecode: read_qws(&g, FRAMECODE, 15)?,
             initcode: read_qws(&g, INITCODE, 16)?,
+            postcode: read_qws(&g, POSTCODE, 31)?,
             privr,
         })
     }
@@ -127,6 +134,35 @@ impl ZVid {
                 out.extend([0x1300_0000, 0x5000_0000 | n]);
                 out.extend(self.framecode[from..from + n as usize].iter().flatten());
             }
+        }
+        out
+    }
+}
+
+impl ZVid {
+    /// func_0033B5B0 / func_0033B570's body for one of the pipe's colours (mode `n`, `rgba`,
+    /// the ALPHA word `reg`): func_003B0E50(rgba) into quadword 25 (RGBAQ), func_003B0E30(reg)
+    /// into 23 (ALPHA), then func_003B0D70(n): quadword 10 the frame as a texture (TEX0: TBP
+    /// renderBuf << 5, TBW 10, PSM 0, TW/TH 10/9, TCC, TFX decal), 18 the FRAME back (renderBuf, FBW
+    /// 10), and the packet sent n times through `zvid_KickPacket(.., fifo, copy)`: each a `cnt`
+    /// with FLUSHA, DIRECT 31. Nothing when n is 0 (the caller's test).
+    pub fn post_effect(&mut self, n: u32, rgba: u32, reg: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if n == 0 {
+            return out;
+        }
+        let set = |code: &mut Vec<[u32; 4]>, q: usize, v: u64| {
+            code[q][0] = v as u32;
+            code[q][1] = (v >> 32) as u32;
+        };
+        set(&mut self.postcode, 25, rgba as u64);
+        set(&mut self.postcode, 23, reg);
+        let tex0 = ((self.render_buf as u64) << 5) | (0xA802u64 << 16 | 0x8000 | 6 << 32);
+        set(&mut self.postcode, 10, tex0);
+        set(&mut self.postcode, 18, self.render_buf as u64 | 0xA0000);
+        for _ in 0..n {
+            out.extend([0x1300_0000, 0x5000_0000 | 31]);
+            out.extend(self.postcode.iter().flatten());
         }
         out
     }
