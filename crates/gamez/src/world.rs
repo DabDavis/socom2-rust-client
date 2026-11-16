@@ -534,6 +534,9 @@ pub struct World {
     pub shadow_vector: [f32; 3],
     /// `m_shadow_weight`: `ShadowWeight`, else 0.25.
     pub shadow_weight: f32,
+    /// `m_default_soiltype_name`: `DefaultMaterial` (CZAR::Fetch's string: the key's bytes to the
+    /// first NUL), the material CMission::Open makes the default (`SetDefaultMaterial`).
+    pub default_material: Option<Vec<u8>>,
 }
 
 /// `zVid_Init`'s `textureBaseAddr` (GS blocks of 64 words): the shadow texture's place (the world's
@@ -838,6 +841,10 @@ impl Engine {
         {
             shadow_weight = f32::from_le_bytes(b[0..4].try_into().unwrap());
         }
+        let default_material = z.root.find(b"DefaultMaterial").and_then(|k| {
+            let b = z.fetch(k)?;
+            (!b.is_empty()).then(|| b.iter().take_while(|&&c| c != 0).copied().collect())
+        });
         let camera = z
             .root
             .find(b"cameras")
@@ -1163,6 +1170,7 @@ impl Engine {
             render_maps: vec![],
             shadow_vector,
             shadow_weight,
+            default_material,
         }))
     }
 }

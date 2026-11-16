@@ -150,6 +150,65 @@ pub struct Anim {
     pub id: i32,
 }
 
+/// Lane S3's `pp` group: what PrePostTick and its step read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pp {
+    /// `m_f40`: PrePostTick's gate.
+    pub f40: bool,
+    /// `m_animset == data_0044D410`.
+    pub animset_44d410: bool,
+    pub curblend: i32,
+    pub alt: f32,
+    pub m_1340: f32,
+    pub ef4: i32,
+    pub ef8: i32,
+    /// The held hits' nodes set: m_1100, m_1120, m_1140, m_1090.
+    pub held: [bool; 4],
+    pub gunner_pos: [f32; 3],
+    pub bit9: bool,
+    pub fix_skel_y: bool,
+}
+
+/// Lane S3's `pq` group: the step's other inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pq {
+    pub firepos: [f32; 3],
+    pub bit_21c_2: bool,
+    pub m_1100_pos: [f32; 3],
+    pub m_1100_norm: [f32; 3],
+    pub m_1344: [f32; 3],
+    /// The altitude's polygon flag word (0 for none).
+    pub alt_flags: u32,
+    pub landed: bool,
+    pub airborne: bool,
+}
+
+/// `ib` bits: IsCurrentBlend 1, 8, 9, 19, 26, 27, 28, 36, 46, ProneRStrafe, ProneLStrafe, ClimbOver,
+/// 0x3DEF08, 0x3DEAD8, 0x3DEC58 (bits 0-14); func_0057B510, 0x587FE0, 0x587F10, 0x587F50, 0x588030
+/// (bits 15-19).
+pub mod ib {
+    pub const B1: u32 = 1 << 0;
+    pub const B8: u32 = 1 << 1;
+    pub const B9: u32 = 1 << 2;
+    pub const B19: u32 = 1 << 3;
+    pub const B26: u32 = 1 << 4;
+    pub const B27: u32 = 1 << 5;
+    pub const B28: u32 = 1 << 6;
+    pub const B36: u32 = 1 << 7;
+    pub const B46: u32 = 1 << 8;
+    pub const PRONE_R_STRAFE: u32 = 1 << 9;
+    pub const PRONE_L_STRAFE: u32 = 1 << 10;
+    pub const CLIMB_OVER: u32 = 1 << 11;
+    pub const EF08: u32 = 1 << 12;
+    pub const EAD8: u32 = 1 << 13;
+    pub const EC58: u32 = 1 << 14;
+    pub const F57B510: u32 = 1 << 15;
+    pub const F587FE0: u32 = 1 << 16;
+    pub const F587F10: u32 = 1 << 17;
+    pub const F587F50: u32 = 1 << 18;
+    pub const F588030: u32 = 1 << 19;
+}
+
 /// The player SEAL after one of its entity ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phase {
@@ -177,6 +236,9 @@ pub struct Phase {
     /// `tick` group: `m_doPostTick` (the controller's PreTick asked for the body's tick)
     pub do_post_tick: Option<bool>,
     pub anims: Vec<Anim>,
+    pub pp: Option<Pp>,
+    pub pq: Option<Pq>,
+    pub ib: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -191,6 +253,9 @@ pub struct Frame {
     pub phases: [Option<Phase>; 5],
     pub hash: Option<(u32, usize)>,
     pub pad: Option<PadRead>,
+    /// The frame's `[di]` lines (PLAT_DI_TRACE: the grid's queries), each with the count of phase
+    /// lines seen before it this frame.
+    pub di: Vec<(usize, String)>,
 }
 
 /// The record: the controller layout's bytes (`K`) and the frames.
@@ -325,7 +390,42 @@ fn phase(t: &[&str]) -> Option<Phase> {
             })
         })
         .collect();
+    let b1 = |x: &str| x == "1";
+    let pp = at("pp").and_then(|c| {
+        let f = |i: usize| hexf(c.get(i)?);
+        let held = c.get(7)?.as_bytes();
+        Some(Pp {
+            f40: b1(c.first()?),
+            animset_44d410: b1(c.get(1)?),
+            curblend: c.get(2)?.parse().ok()?,
+            alt: f(3)?,
+            m_1340: f(4)?,
+            ef4: c.get(5)?.parse().ok()?,
+            ef8: c.get(6)?.parse().ok()?,
+            held: [held.first()? == &b'1', held.get(1)? == &b'1', held.get(2)? == &b'1', held.get(3)? == &b'1'],
+            gunner_pos: [f(8)?, f(9)?, f(10)?],
+            bit9: b1(c.get(11)?),
+            fix_skel_y: b1(c.get(12)?),
+        })
+    });
+    let pq = at("pq").and_then(|c| {
+        let f = |i: usize| hexf(c.get(i)?);
+        Some(Pq {
+            firepos: [f(0)?, f(1)?, f(2)?],
+            bit_21c_2: b1(c.get(3)?),
+            m_1100_pos: [f(4)?, f(5)?, f(6)?],
+            m_1100_norm: [f(7)?, f(8)?, f(9)?],
+            m_1344: [f(10)?, f(11)?, f(12)?],
+            alt_flags: u32::from_str_radix(c.get(13)?, 16).ok()?,
+            landed: b1(c.get(14)?),
+            airborne: b1(c.get(15)?),
+        })
+    });
+    let ib = at("ib").and_then(|c| u32::from_str_radix(c.first()?, 16).ok());
     Some(Phase {
+        pp,
+        pq,
+        ib,
         pos,
         vel_w,
         vel_m,
@@ -434,6 +534,30 @@ pub fn parse(log: &str) -> Record {
                 }
             }
             _ => {}
+        }
+    }
+    r
+}
+
+/// [`parse`] with the `[di]` lines kept on their frames.
+pub fn parse_with_di(log: &str) -> Record {
+    let mut r = parse(log);
+    let mut fi: Option<usize> = None;
+    let mut seen = 0;
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[sim] ") {
+            match rest.split(' ').next() {
+                Some("F") => {
+                    fi = Some(fi.map_or(0, |i| i + 1));
+                    seen = 0;
+                }
+                Some("a" | "b" | "c" | "d" | "e") => seen += 1,
+                _ => {}
+            }
+        } else if line.starts_with("[di] ")
+            && let Some(f) = fi.and_then(|i| r.frames.get_mut(i))
+        {
+            f.di.push((seen, line.to_string()));
         }
     }
     r

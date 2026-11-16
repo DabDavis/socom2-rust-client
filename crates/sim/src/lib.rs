@@ -15,8 +15,10 @@
 pub mod body;
 pub mod collide;
 pub mod ctrl;
+pub mod material;
 pub mod mreplay;
 pub mod pad;
 pub mod record;
 pub mod replay;
 pub mod stance;
+pub mod step;

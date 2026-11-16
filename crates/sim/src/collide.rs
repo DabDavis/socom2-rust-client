@@ -13,8 +13,8 @@
 //!
 //! **Refused** ([`Refused`]): a prop in the rotation form (`CClutter::GetMatrix`'s quaternion: not
 //! written), a sphere set (type 4), a character's box. Under the camera's collision flag
-//! (`cameraCollideFlagRequired`) a polygon's material is not tested for VOLUMETRIC (the mission's
-//! materials rdr is not read here): such polygons are counted (`camera_material`).
+//! (`cameraCollideFlagRequired`) a polygon's material is tested for VOLUMETRIC through
+//! [`crate::material`] when given (counted in `camera_material` when not).
 
 use crate::body::Vu0;
 use gamez::node::Node;
@@ -172,6 +172,9 @@ pub struct Collide<'w> {
     t: Trav,
     /// `cameraCollideFlagRequired`.
     pub camera_flag: bool,
+    /// The mission's materials (the camera's flag tests VOLUMETRIC): without them such polygons
+    /// are counted in `camera_material`.
+    pub materials: Option<&'w crate::material::Materials>,
     /// Polygons the camera's flag passed without the material's VOLUMETRIC test (not read here).
     pub camera_material: std::cell::Cell<usize>,
     pub refused: Option<Refused>,
@@ -185,6 +188,7 @@ impl<'w> Collide<'w> {
             stack: vec![],
             t: Trav::default(),
             camera_flag: false,
+            materials: None,
             camera_material: Default::default(),
             refused: None,
         }
@@ -459,11 +463,17 @@ impl<'w> Collide<'w> {
     fn poly_collides(&self, flags: u32) -> bool {
         let cam = (flags >> 18) & 3;
         if self.camera_flag {
-            // the material's VOLUMETRIC (the mission's materials rdr) is not read here: counted
-            if cam & 2 == 0 {
-                self.camera_material.set(self.camera_material.get() + 1);
+            if cam & 2 != 0 {
+                return false;
             }
-            cam & 2 == 0
+            // GetMaterialEx(m_material): the raw index (0 is the default's copy)
+            match self.materials {
+                Some(m) => !m.ex(((flags >> 10) & 0xFF) as usize).volumetric,
+                None => {
+                    self.camera_material.set(self.camera_material.get() + 1);
+                    true
+                }
+            }
         } else {
             cam & 1 == 0
         }
@@ -765,3 +775,59 @@ impl<'w> Collide<'w> {
     }
 }
 
+
+/// One `[di]` line of the port's record (socom-port `PLAT_DI_TRACE=1`): the query's kind (`I` a
+/// ray, `A` an altitude, `B` a batch set), the set as it was asked, the port's hits, the camera's
+/// collision flag (`None`: a record from before the flag was traced).
+#[derive(Clone, Debug)]
+pub struct DiLine {
+    pub kind: u8,
+    pub set: Set,
+    pub hits: Vec<Hit>,
+    pub cam: Option<bool>,
+}
+
+/// A `[di]` line. `old`: the first records' form (the type and the ray's character bit in place of
+/// the first word and the buffer count -- 256 taken).
+pub fn parse_di(line: &str, old: bool) -> Option<DiLine> {
+    let r = line.strip_prefix("[di] ")?;
+    let t: Vec<&str> = r.split(' ').collect();
+    let hx = |i: usize| crate::record::hexf(t.get(i)?);
+    let f3 = |i: usize| Some([hx(i)?, hx(i + 1)?, hx(i + 2)?]);
+    let (word0, buf) = if old {
+        let ty: u32 = t.get(1)?.parse().ok()?;
+        let ch: u32 = t.get(2)?.parse().ok()?;
+        (ty | ch << 16 | ch << 17, 256)
+    } else {
+        (u32::from_str_radix(t.get(1)?, 16).ok()?, t.get(2)?.parse().ok()?)
+    };
+    let ignore = (*t.get(3)? != "-").then(|| t[3].as_bytes().to_vec());
+    let tail = f3(5)?;
+    let tip = f3(9)?;
+    let mask = u32::from_str_radix(t.get(13)?, 16).ok()?;
+    let n: usize = t.get(15)?.parse().ok()?;
+    let mut hits = vec![];
+    let mut i = 16;
+    for _ in 0..n {
+        if *t.get(i)? != "h" {
+            return None;
+        }
+        let flags = if *t.get(i + 7)? == "-" { 0 } else { u32::from_str_radix(t[i + 7], 16).ok()? };
+        hits.push(Hit {
+            pos: f3(i + 1)?,
+            norm: f3(i + 4)?,
+            flags,
+            index: t.get(i + 8)?.parse::<i64>().ok()? as usize,
+            node: t.get(i + 9)?.as_bytes().to_vec(),
+            node_ptr: std::ptr::null(),
+        });
+        i += 10;
+    }
+    let cam = (t.get(i) == Some(&"cam")).then(|| t.get(i + 1) == Some(&"1"));
+    Some(DiLine {
+        kind: t.first()?.as_bytes()[0],
+        set: Set { word0, tail, tip, buf, mask, ignore, hits: vec![] },
+        hits,
+        cam,
+    })
+}

@@ -12,10 +12,6 @@ struct Q {
     want: Vec<collide::Hit>,
 }
 
-fn hx(s: &str) -> f32 {
-    sim::record::hexf(s).unwrap_or_else(|| panic!("bad float {s}"))
-}
-
 fn parse(log: &str) -> Vec<Q> {
     let old = std::env::var("DI_FMT").as_deref() == Ok("old");
     let mut out = vec![];
@@ -25,43 +21,11 @@ fn parse(log: &str) -> Vec<Q> {
             frame = r.split(' ').next().unwrap().parse().unwrap();
             continue;
         }
-        let Some(r) = l.strip_prefix("[di] ") else { continue };
-        let t: Vec<&str> = r.split(' ').collect();
-        let f3 = |i: usize| [hx(t[i]), hx(t[i + 1]), hx(t[i + 2])];
-        // the first records (DI_FMT=old) printed the type and the ray's character bit, no buffer
-        let (word0, buf) = if old {
-            let ty: u32 = t[1].parse().unwrap();
-            let ch: u32 = t[2].parse().unwrap();
-            (ty | ch << 16 | ch << 17, 256)
-        } else {
-            (u32::from_str_radix(t[1], 16).unwrap(), t[2].parse().unwrap())
-        };
-        let ignore = (t[3] != "-").then(|| t[3].as_bytes().to_vec());
-        assert_eq!(t[4], "tail");
-        let tail = f3(5);
-        let tip = f3(9);
-        let mask = u32::from_str_radix(t[13], 16).unwrap();
-        let n: usize = t[15].parse().unwrap();
-        let mut want = vec![];
-        let mut i = 16;
-        for _ in 0..n {
-            assert_eq!(t[i], "h");
-            let pos = f3(i + 1);
-            let norm = f3(i + 4);
-            let flags = if t[i + 7] == "-" { 0 } else { u32::from_str_radix(t[i + 7], 16).unwrap() };
-            let index = t[i + 8].parse::<i64>().unwrap() as usize;
-            let node = t[i + 9].as_bytes().to_vec();
-            want.push(collide::Hit { pos, norm, flags, index, node, node_ptr: std::ptr::null() });
-            i += 10;
+        if !l.starts_with("[di] ") {
+            continue;
         }
-        let cam = t.get(i) == Some(&"cam") && t.get(i + 1) == Some(&"1");
-        out.push(Q {
-            frame,
-            cam,
-            kind: t[0].as_bytes()[0],
-            set: collide::Set { word0, tail, tip, buf, mask, ignore, hits: vec![] },
-            want,
-        });
+        let d = collide::parse_di(l, old).unwrap_or_else(|| panic!("bad line {l}"));
+        out.push(Q { frame, cam: d.cam == Some(true), kind: d.kind, set: d.set, want: d.hits });
     }
     out
 }
@@ -99,6 +63,14 @@ fn collision_records() {
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
     let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials.rdr");
+    println!(
+        "materials: {} (default {} {:?}), volumetric {:?}",
+        mats.list.len(),
+        mats.default,
+        world.default_material.as_deref().map(String::from_utf8_lossy),
+        mats.list.iter().filter(|m| m.volumetric).map(|m| String::from_utf8_lossy(&m.name).into_owned()).collect::<Vec<_>>()
+    );
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let mut vu0 = body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
@@ -124,6 +96,7 @@ fn collision_records() {
         };
         let qs = parse(&String::from_utf8_lossy(&log));
         let mut col = collide::Collide::new(&world, &eng.assets);
+        col.materials = Some(&mats);
         let (mut same_n, mut diff, mut foreign, mut shown) = (0, 0, 0, 0);
         let mut by_kind = std::collections::BTreeMap::<u8, (usize, usize)>::new();
         let mut i = 0;
