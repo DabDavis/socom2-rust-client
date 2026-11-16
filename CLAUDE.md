@@ -109,6 +109,30 @@ that cannot fail will lie).
   - The window shows the GPU's colour buffer in place (`GpuGs::drawn_color`, rounded as a
     write-back); `--shot` syncs and reads memory out as frames.c does. MP1 is a night map in heavy
     fog (FOGCOL ~0x20/0x23/0x28): a dark frame there is the map, not a bug -- check M51/MP2/M62.
+- **Speed** (the viewer's frame; README's table). Its traps:
+  - `perf` is not allowed here (perf_event_paranoid 3) and the box is shared: wall-clock numbers
+    swing 2x with the other lanes' load. Compare builds interleaved (`crates/viewer/tools/
+    identity.sh bench`), and count instructions with valgrind's callgrind, which is deterministic
+    (`vu --example bench` with `--toggle-collect='*Vu1*run_as*'`; client's `frame` example with
+    `WORLD=1` for the whole pipeline without a GPU); a sampling profile is gdb attached in a loop.
+  - Every speed-up is held byte for byte: `identity.sh check` against master's build (references
+    in `~/.cache/socom-view/perf-ref/`, never in the repository) and `client/tests/threaded.rs`.
+  - The GS thread (`Pipeline::set_threaded`): `Gs` moves there and back, `self.gs` is a stand-in
+    while it runs -- `settle()` before touching `gs` (or what the kick hook shares) outside
+    `after_gs`. The kick hook runs on that thread: the viewer's GpuGs is `Arc<Mutex>`, not
+    `Rc<RefCell>`. One frame in flight at most.
+  - The transfer skip (`Gs::image`): a whole transfer is skipped only when every block it last
+    wrote still has the generation it left and none is held by a GPU buffer (`watch_fb`: a write
+    there makes `render` re-read memory over its draws). Whole loads never repeat (the buffers
+    overlap: the common buffer overwrites part of the world's every frame), single transfers do.
+  - `float::hw`: the arithmetic in inline assembly, not intrinsics -- LLVM assumes the default
+    MXCSR and may move an intrinsic's add across the `ldmxcsr`; non-`pure` asm stays between the
+    guard's load and restore. Everything a run computes in floats must be the hardware's then (the
+    software `div`/`sqrt`/`rtz` assume round-to-nearest f64): the round-to-nearest control keeps the
+    software forms and the host's MXCSR.
+  - Mops: `lo()` fills `e` with the lower op's dest bits; a Mop kind that reads `e` for something
+    else must clear it (M_IB read random dests as "use the slots" until the fuzz caught it). The
+    fuzz (`VU_FUZZ_N`) catches what the replay's 3 programs never reach: run it after any Mop change.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies
