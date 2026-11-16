@@ -1385,8 +1385,10 @@ pub struct DriveReport {
     pub pos_same: usize,
     pub pos_first_diff: Option<(usize, String)>,
     pub body_idle: usize,
-    /// frames whose quaternion was set outside the body's tick (taken from the record)
+    /// frames whose quaternion was set outside the body's tick (taken from the record), and those
+    /// whose set this side's TeleportTo (ToQuat of the node's matrix, normalized) gives bit for bit
     pub quat_set: usize,
+    pub quat_set_ours: usize,
     /// frames whose place was set between the frames (taken from the record), the first
     pub pos_set: usize,
     pub pos_set_first: Option<(usize, String)>,
@@ -1690,6 +1692,14 @@ pub fn drive_with(
             && bits4(&last_e) != bits4(&a.quat)
         {
             r.quat_set += 1;
+            // CEntity::TeleportTo(matrix) (the mission's start: OnMissionStart): the quaternion again
+            // from the node's matrix -- ToMatrix of the last one -- and normalized
+            let t = Quat::from_matrix(&crate::mrun::to_matrix(last_e)).normalize();
+            if t.bits()[..] == bits4(&a.quat)[..] {
+                r.quat_set_ours += 1;
+            } else if std::env::var("AI_DEBUG_SET").is_ok() {
+                eprintln!("seal {id} f{}: set {:?}, TeleportTo's {:?}, the last {:?}", f.n, a.quat, t.0, last_e);
+            }
             q0 = Quat(a.quat);
         }
         last_e_quat = Some(e.quat);

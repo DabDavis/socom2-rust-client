@@ -46,9 +46,9 @@ fn ai_brain_drive() {
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
-                "{dir} seal {id}: frames {} thr {} quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} | first thr {:?} pos {:?} leg {:?}",
+                "{dir} seal {id}: frames {} thr {} quat {} pos {} | goals ours {} (leg walk alone {}) record {} | pft {} legs {}/{} stops {} refused {:?} repelled {} teleport {}/{} | first thr {:?} pos {:?} leg {:?}",
                 d.frames, d.thr_same, d.quat_same, d.pos_same, d.goals_ours, old.goals_ours, d.goals_record, d.pft,
-                d.pft_legs_same, d.pft_legs_same + d.pft_legs_differ, d.pft_stops, d.pft_refused, d.repelled, d.thr_first_diff, d.pos_first_diff, d.pft_leg_first_diff
+                d.pft_legs_same, d.pft_legs_same + d.pft_legs_differ, d.pft_stops, d.pft_refused, d.repelled, d.quat_set_ours, d.quat_set, d.thr_first_diff, d.pos_first_diff, d.pft_leg_first_diff
             );
             // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();

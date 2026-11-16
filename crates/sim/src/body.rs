@@ -141,6 +141,39 @@ impl Quat {
         Quat(std::array::from_fn(|i| q[i] * s))
     }
 
+    /// `CMatrix::ToQuat` (zmath_matrix.cpp) over a 3x3 rotation (rows as `CQuat::ToMatrix` writes
+    /// them): the trace's branch, else the largest diagonal's.
+    pub fn from_matrix(m: &[[f32; 3]; 3]) -> Quat {
+        let tr = m[0][0] + m[1][1] + m[2][2];
+        let mut q = [0.0f32; 4];
+        if tr > 0.0 {
+            let s = (tr + 1.0).sqrt();
+            q[3] = 0.5 * s;
+            let s = 0.5 / s;
+            q[0] = s * (m[1][2] - m[2][1]);
+            q[1] = s * (m[2][0] - m[0][2]);
+            q[2] = s * (m[0][1] - m[1][0]);
+        } else {
+            const NEXT: [usize; 3] = [1, 2, 0];
+            let mut i = 0;
+            if m[1][1] > m[0][0] {
+                i = 1;
+            }
+            if m[2][2] > m[i][i] {
+                i = 2;
+            }
+            let j = NEXT[i];
+            let k = NEXT[j];
+            let s = (m[i][i] + 1.0 - m[j][j] - m[k][k]).sqrt();
+            q[i] = 0.5 * s;
+            let s = 0.5 / s;
+            q[j] = s * (m[j][i] + m[i][j]);
+            q[k] = s * (m[k][i] + m[i][k]);
+            q[3] = s * (m[j][k] - m[k][j]);
+        }
+        Quat(q)
+    }
+
     pub fn bits(&self) -> [u32; 4] {
         self.0.map(f32::to_bits)
     }
