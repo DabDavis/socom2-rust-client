@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 gamez.workspace = true
 iso.workspace = true
+overlay.workspace = true
+vu.workspace = true
 
 [dev-dependencies]
 oracle.workspace = true

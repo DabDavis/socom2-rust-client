@@ -39,6 +39,14 @@ pub struct Common {
     pub ready: bool,
     /// motion.rdr's `BlendOverlay` (`SetBlendOverlay`: PushBlend's overlay path).
     pub blend_overlay: bool,
+    /// `m_10`: the LIP header's time, then ReadMotionRdr's (a looped script's divided by its
+    /// `playback` unless `max_velocity` is negative, which sets it to `playback`; any other script
+    /// takes `playback`, 0 without the tag).
+    pub time: f32,
+    /// `m_4a_7`: motion.rdr has no `NoTurn` (CanTurn).
+    pub turn: bool,
+    /// `m_root`: the object named skel_root (GetVelocity's), if any.
+    pub root: Option<usize>,
 }
 
 /// An archive of scripts (CScriptArchive): its commons as read, motion.rdr's order.
@@ -85,6 +93,7 @@ impl Archive {
             };
             let c = &mut a.commons[at];
             c.frames = u32_at(data, 8)? & 0x3FF;
+            c.time = f32::from_bits(u32_at(data, 4)?);
             let n = u32_at(data, 12)? as usize & 0xFF;
             let mut names = u32_at(data, 0x18)? as usize;
             let mut track = u32_at(data, 0x1C)? as usize;
@@ -119,6 +128,7 @@ impl Archive {
                     body_part_id: 255,
                 });
             }
+            c.root = c.objects.iter().position(|o| o.name == b"skel_root");
         }
         if let Some(m) = motion
             && let Some(anims) = rdr::findtag(m, b"animations").and_then(|f| f.value())
@@ -131,6 +141,15 @@ impl Archive {
                         a.by_rdr.push(Some(i));
                         a.commons[i].looped = rdr::find_bool(anim, b"looped").unwrap_or(false);
                         a.commons[i].blend_overlay = rdr::findtag(anim, b"BlendOverlay").is_some();
+                        let real = |t: &[u8]| {
+                            let mut v = [0.0f32];
+                            rdr::find_real(anim, t, &mut v);
+                            v[0]
+                        };
+                        let (maxv, playback) = (real(b"max_velocity"), real(b"playback"));
+                        let c = &mut a.commons[i];
+                        c.time = if c.looped && !(maxv < 0.0) { c.time / playback } else { playback };
+                        c.turn = rdr::findtag(anim, b"NoTurn").is_none();
                     }
                 }
             }
@@ -305,6 +324,28 @@ pub fn slerp(a: &[f32; 4], b: &[f32; 4], t: f32) -> [f32; 4] {
 }
 
 impl Object {
+    /// `CZSIObject::GetVelRaw(script, f0, f1)`: the positions' difference over the script's frame
+    /// time (`nFrames / m_10`); zero for a constant position, the pair moved back one when f1 runs
+    /// off the last frame.
+    pub fn vel_raw(&self, c: &Common, mut f0: i32, mut f1: i32) -> Option<[f32; 3]> {
+        if self.const_pos {
+            return Some([0.0; 3]);
+        }
+        if f1 as u32 == c.frames {
+            if f0 > 0 {
+                f0 -= 1;
+            }
+            f1 -= 1;
+        }
+        let at = |f: i32| -> Option<[f32; 3]> {
+            let f = usize::try_from(f).ok()?;
+            Some(pos_of(self.pos.get(3 * f..3 * f + 3)?))
+        };
+        let (p1, p0) = (at(f1)?, at(f0)?);
+        let k = c.frames as f32 / c.time;
+        Some(std::array::from_fn(|i| (p1[i] - p0[i]) * k))
+    }
+
     /// `GetPosRaw`: both frames converted, interpolated by t (VU0's d = b - a, d *= t, d + a).
     fn pos_raw(&self, f0: i32, f1: i32, t: f32) -> Option<[f32; 3]> {
         if self.const_pos {

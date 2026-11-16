@@ -7,6 +7,7 @@
 //! [sim] P <stick> <CStickType's fields>   (first frame only: the sticks as the front end left them)
 //! [sim] F <frame> <field> <dT> <frameNumber> m <m_18> <m_fc>
 //! [sim] a|b|c|d|e pos .. velW .. velM .. quat .. st .. top .. thr .. sthr .. aim .. alt .. gate ..
+//!                  cut .. stance .. mv .. an .. an ..   (lane S2's groups, when the record has them)
 //! [sim] N <count> <id>:<type>:<index> ...      (the entity list, when it changes)
 //! [sim] H <frame> <hash> <entities>
 //! [sim] I <pad> <lx> <ly> <rx> <ry> raw <b0> <b1> <b2> <b3>   (the pad as this frame read it)
@@ -41,6 +42,8 @@ pub struct PadRead {
     pub state: Vec<u8>,
     pub sticks: [f32; 4],
     pub raw: [u8; 4],
+    /// `ms`: the player's controller's menu state after the frame (-1 without a player).
+    pub menustate: Option<i32>,
 }
 
 /// What ThrottlesPreTick and TickAimPitch read besides the pad (the controller's menu state and
@@ -68,6 +71,85 @@ pub struct Top {
     pub blends: i32,
 }
 
+/// What PreTick's throttle cuts read (lane S2's `cut` group): `m_1368`, `m_f7c`, the stunned and
+/// airborne bits, a carried body, the top blend being AnimType 0x3DEAE0 / BuddyCarryPickup /
+/// BuddyCarriedPickup / 46 / 0x3DEF08, the port's `CanTurn()` and the ladder index (0xFFFF none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    pub m_1368: f32,
+    pub m_f7c: f32,
+    pub stunned: bool,
+    pub airborne: bool,
+    pub carry: bool,
+    pub blend_eae0: bool,
+    pub buddy_carry_pickup: bool,
+    pub buddy_carried_pickup: bool,
+    pub blend_46: bool,
+    pub blend_ef08: bool,
+    pub can_turn: bool,
+    pub ladder: u32,
+}
+
+/// The stance (`stance` group): `m_desiredState`, `m_desiredStance`, the stance button's pressure
+/// (`CPad::m_held[6]`) and seal_control.cpp's statics (the press's peak `data_0066B410`, the
+/// press-ended latch `data_0066B408`, the armed latch `data_00650658`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stance {
+    pub desired_state: i32,
+    pub desired_stance: i32,
+    pub held: f32,
+    pub peak: f32,
+    pub ended: bool,
+    pub armed: bool,
+    /// `water` group: `m_inwater`, `m_waterdepth`
+    pub inwater: bool,
+    pub waterdepth: f32,
+}
+
+/// The move (`mv` group): `m_velR`, `m_f44`, `m_next_velw`, `m_f50`, `m_1350`, `m_133c`,
+/// `m_next_quat`, `m_2e0` (the frame's dT as PreTick kept it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Move {
+    pub vel_r: [f32; 3],
+    pub f44: [f32; 3],
+    pub next_velw: [f32; 3],
+    pub f50: f32,
+    pub m_1350: [f32; 3],
+    pub m_133c: f32,
+    pub next_quat: [f32; 4],
+    pub m_2e0: f32,
+}
+
+/// Tick_0's quadrant hold and Tick's ComputeNextPosition skip (`quad` group): `m_1060_bit11`,
+/// `m_f68`, `m_f6c`, `m_f60`, `m_f64`, `m_quadrant`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quad {
+    pub skip_move: bool,
+    pub f68: f32,
+    pub f6c: f32,
+    pub f60: f32,
+    pub f64: f32,
+    pub quadrant: i32,
+}
+
+/// One of the top blend's anims (`an` group, ACTIVE_ANIM): its script's id and frame count and time
+/// `m_10`, the weight, the offset `m_dfrac`, the script weight, the frame and its fraction, the
+/// playback rate, the script's turn bit (`m_4a_7`, motion.rdr's NoTurn cleared) and the anim's id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anim {
+    pub script: u32,
+    pub frames: u32,
+    pub time: f32,
+    pub wt: f32,
+    pub dfrac: f32,
+    pub script_wt: f32,
+    pub frame: i32,
+    pub ffrac: f32,
+    pub playback: f32,
+    pub turn: bool,
+    pub id: i32,
+}
+
 /// The player SEAL after one of its entity ticks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phase {
@@ -88,6 +170,13 @@ pub struct Phase {
     pub alt_poly: bool,
     pub alt_norm: [f32; 3],
     pub gate: Option<Gate>,
+    pub cut: Option<Cut>,
+    pub stance: Option<Stance>,
+    pub mv: Option<Move>,
+    pub quad: Option<Quad>,
+    /// `tick` group: `m_doPostTick` (the controller's PreTick asked for the body's tick)
+    pub do_post_tick: Option<bool>,
+    pub anims: Vec<Anim>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,6 +252,79 @@ fn phase(t: &[&str]) -> Option<Phase> {
         }),
         _ => None,
     };
+    let b1 = |x: &str| x == "1";
+    let cut = at("cut").and_then(|c| {
+        Some(Cut {
+            m_1368: hexf(c.first()?)?,
+            m_f7c: hexf(c.get(1)?)?,
+            stunned: b1(c.get(2)?),
+            airborne: b1(c.get(3)?),
+            carry: b1(c.get(4)?),
+            blend_eae0: b1(c.get(5)?),
+            buddy_carry_pickup: b1(c.get(6)?),
+            buddy_carried_pickup: b1(c.get(7)?),
+            blend_46: b1(c.get(8)?),
+            blend_ef08: b1(c.get(9)?),
+            can_turn: b1(c.get(10)?),
+            ladder: c.get(11)?.parse().ok()?,
+        })
+    });
+    let stance = at("stance").and_then(|c| {
+        Some(Stance {
+            desired_state: c.first()?.parse().ok()?,
+            desired_stance: c.get(1)?.parse().ok()?,
+            held: hexf(c.get(2)?)?,
+            peak: hexf(c.get(3)?)?,
+            ended: b1(c.get(4)?),
+            armed: b1(c.get(5)?),
+            inwater: at("water").and_then(|w| w.first().copied()).is_some_and(b1),
+            waterdepth: at("water").and_then(|w| hexf(w.get(1)?)).unwrap_or(0.0),
+        })
+    });
+    let mv = at("mv").and_then(|c| {
+        let f = |i: usize| hexf(c.get(i)?);
+        Some(Move {
+            vel_r: [f(0)?, f(1)?, f(2)?],
+            f44: [f(3)?, f(4)?, f(5)?],
+            next_velw: [f(6)?, f(7)?, f(8)?],
+            f50: f(9)?,
+            m_1350: [f(10)?, f(11)?, f(12)?],
+            m_133c: f(13)?,
+            next_quat: [f(14)?, f(15)?, f(16)?, f(17)?],
+            m_2e0: f(18)?,
+        })
+    });
+    let quad = at("quad").and_then(|c| {
+        Some(Quad {
+            skip_move: b1(c.first()?),
+            f68: hexf(c.get(1)?)?,
+            f6c: hexf(c.get(2)?)?,
+            f60: hexf(c.get(3)?)?,
+            f64: hexf(c.get(4)?)?,
+            quadrant: c.get(5)?.parse().ok()?,
+        })
+    });
+    let anims = t
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| **x == "an")
+        .filter_map(|(i, _)| {
+            let c = &t[i + 1..];
+            Some(Anim {
+                script: c.first()?.parse().ok()?,
+                frames: c.get(1)?.parse().ok()?,
+                time: hexf(c.get(2)?)?,
+                wt: hexf(c.get(3)?)?,
+                dfrac: hexf(c.get(4)?)?,
+                script_wt: hexf(c.get(5)?)?,
+                frame: c.get(6)?.parse().ok()?,
+                ffrac: hexf(c.get(7)?)?,
+                playback: hexf(c.get(8)?)?,
+                turn: b1(c.get(9)?),
+                id: c.get(10)?.parse().ok()?,
+            })
+        })
+        .collect();
     Some(Phase {
         pos,
         vel_w,
@@ -177,6 +339,12 @@ fn phase(t: &[&str]) -> Option<Phase> {
         alt_poly,
         alt_norm,
         gate,
+        cut,
+        stance,
+        mv,
+        quad,
+        do_post_tick: at("tick").and_then(|c| c.first().map(|x| b1(x))),
+        anims,
     })
 }
 
@@ -254,8 +422,14 @@ pub fn parse(log: &str) -> Record {
                         let b = |k: usize| t.get(i + 1 + k)?.parse::<u8>().ok();
                         Some([b(0)?, b(1)?, b(2)?, b(3)?])
                     })();
+                    let menustate = t.iter().position(|x| *x == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
                     if let (Some(state), Some(sticks), Some(raw)) = (state, sticks, raw) {
-                        f.pad = Some(PadRead { state, sticks, raw });
+                        f.pad = Some(PadRead {
+                            state,
+                            sticks,
+                            raw,
+                            menustate,
+                        });
                     }
                 }
             }
