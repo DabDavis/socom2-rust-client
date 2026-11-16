@@ -173,6 +173,18 @@ pub struct TexManager {
     pub light_map: Option<TexId>,
     /// `CVisual::m_specMapTexture` as LoadWorld added it with the light map (none without one).
     pub spec_map: Option<TexId>,
+    /// `CWorld::m_TextureCharacterCommon` past LoadWorld's light and specular maps: what
+    /// `AddTextureAssetCharacterAll` added since (OpenDecals: the "PERSON" decals' textures).
+    pub char_common: Vec<TexId>,
+    /// `CWorld::m_TextureDecals` (`AddTextureAssetDecals`: OpenDecals' other materials' textures,
+    /// each once).
+    pub decals: Vec<TexId>,
+    /// The pipe's overlay (`CPipe::m_overlay`) as RenderWorld's frame finds it: tick state, set by
+    /// the caller (the record's `[ms] O`).
+    pub overlay: Option<TexId>,
+    /// The particles' texture list (`func_00324A60`, Particle::AddDynTexture's): tick state, set by
+    /// the caller (the record's `[ms] P`).
+    pub particles: Vec<TexId>,
 }
 
 /// One texture command (what op 16 and the render pipe issue).
@@ -227,6 +239,10 @@ impl TexManager {
             lib_pal: vec![],
             light_map: None,
             spec_map: None,
+            char_common: vec![],
+            decals: vec![],
+            overlay: None,
+            particles: vec![],
         };
         for (l, lib) in assets.libs.iter().enumerate() {
             m.lib_tex.push(m.tex.len());
@@ -1095,9 +1111,6 @@ impl TexManager {
         mesh: Option<&[u32]>,
     ) -> Result<(), Refused> {
         let phase = assets.libs.get(lib).ok_or(Refused("no such library"))?.phase;
-        if phase == CHARSETCUSTOMCHARS {
-            return Err(Refused("the custom characters' set (the decals' list, runtime state): not written"));
-        }
         if world.char_sets.is_empty() {
             let common = assets
                 .find_lib_phase(CHARSETCOMMON)
@@ -1121,8 +1134,14 @@ impl TexManager {
                 self.list_add(&mut l, t);
             }
             if !landmark {
-                for t in [self.light_map, self.spec_map].into_iter().flatten() {
+                let common: Vec<TexId> = [self.light_map, self.spec_map].into_iter().flatten().chain(self.char_common.iter().copied()).collect();
+                for t in common {
                     self.list_add(&mut l, t);
+                }
+                if phase == CHARSETCUSTOMCHARS {
+                    for t in self.decals.clone() {
+                        self.list_add(&mut l, t);
+                    }
                 }
                 // AddMipLevels(list, phase)
                 let mut i = 0;
@@ -1144,6 +1163,12 @@ impl TexManager {
         } else {
             None
         };
+        if std::env::var_os("TEXMGR_SETS").is_some()
+            && let Some(l) = &dyn_list
+        {
+            let names: Vec<String> = l.0.iter().map(|&t| format!("{}{}", String::from_utf8_lossy(&self.tex[t].name), if self.tex[t].mip1.is_some() { "+m" } else { "" })).collect();
+            eprintln!("[tm] set {} phase {phase}: {}", String::from_utf8_lossy(&world.tree.children[child].name), names.join(" "));
+        }
         let want: Option<Vec<u32>> = dyn_list
             .as_ref()
             .map(|l| l.0.iter().map(|&t| self.id_of(t).unwrap_or(u32::MAX)).collect());
@@ -1189,6 +1214,111 @@ impl TexManager {
         Ok(())
     }
 
+    /// `CWorld::AddChild`'s common characters, as LoadWorld added them: each world child that is a
+    /// common character's (`m_char_common`: made dynamic, `m_socom2_a1` bit 2, bump-mapped) put on
+    /// the common set (`AddTextureAssetCharacter(FindLib(CHARSETCOMMON), node)`), in the world's
+    /// order. The children taken, by index.
+    pub fn add_common_children(&mut self, assets: &Assets, world: &mut gamez::world::World) -> Result<Vec<usize>, Refused> {
+        let kids: Vec<usize> = (0..world.tree.children.len())
+            .filter(|&i| world.tree.children[i].flags() & gamez::node::F_CHAR_COMMON != 0)
+            .collect();
+        if kids.is_empty() {
+            return Ok(kids);
+        }
+        let lib = assets.find_lib_phase(CHARSETCOMMON).ok_or(Refused("no CHARSETCOMMON library (FindLib answers null)"))?;
+        for &c in &kids {
+            self.add_texture_asset_character(assets, world, lib, c, &[], None)?;
+        }
+        Ok(kids)
+    }
+
+    /// `CWorld::AddCustomCharacters` (CMission::Open, after LoadVehicles and CZWeapon::Open):
+    /// `FindCustomCharacters` down the world's tree -- a node of type 10 skipped with what is under
+    /// it; a bump-mapped node (`m_bumpmap`, bit 11) that is no common character's (`m_socom2_a1` bit
+    /// 2) taken and not walked into: a landmark kept for after the walk, any other given the custom
+    /// characters' set at once -- then the kept landmarks', each with
+    /// `AddTextureAssetCharacter(FindLib(CHARSETCUSTOMCHARS), node)`; its textures gathered as
+    /// `FindMeshTextures(node, false, list)` gathers them ([`node_textures`]). The nodes found, by
+    /// name. Refused: a found node below a world child (the sets here hold world children).
+    pub fn add_custom_characters(&mut self, assets: &Assets, world: &mut gamez::world::World) -> Result<Vec<String>, Refused> {
+        use gamez::node::{F_BUMPMAP, F_LANDMARK, Node};
+        let lib = assets.find_lib_phase(CHARSETCUSTOMCHARS).ok_or(Refused("no CHARSETCUSTOMCHARS library (FindLib answers null)"))?;
+        fn find(n: &Node, path: &mut Vec<usize>, now: &mut Vec<Vec<usize>>, later: &mut Vec<Vec<usize>>) {
+            if n.ty() == 10 {
+                return;
+            }
+            if n.flags() & F_BUMPMAP != 0 && !n.character {
+                if n.flags() & F_LANDMARK != 0 {
+                    later.push(path.clone());
+                } else {
+                    now.push(path.clone());
+                }
+                return;
+            }
+            for (k, c) in n.children.iter().enumerate() {
+                path.push(k);
+                find(c, path, now, later);
+                path.pop();
+            }
+        }
+        let (mut now, mut later) = (vec![], vec![]);
+        find(&world.tree, &mut vec![], &mut now, &mut later);
+        let mut out = vec![];
+        for p in now.into_iter().chain(later) {
+            let [child] = p[..] else {
+                return Err(Refused("a custom character below a world child (the sets hold world children)"));
+            };
+            let node = &world.tree.children[child];
+            out.push(String::from_utf8_lossy(&node.name).into_owned());
+            let tex = node_textures(node, world).ok_or(Refused("FindMeshTextures reads a null handle"))?;
+            self.add_texture_asset_character(assets, world, lib, child, &tex, None)?;
+        }
+        Ok(out)
+    }
+
+    /// `CMission::Open`'s `CZWeapon::OpenDecals()` as it reaches the character sets: each decal set of
+    /// decals.rdr's `DECAL_SETS` (CMission::Init's `m_decalsRdr`), each entry's `ReadDecalEntry` --
+    /// a SETNAME or PERMENANT entry ends there; one with a MATERIALNAME and a TEXTURENAME has its
+    /// texture (`CWorld::GetTexHandle`: the asset manager's, by name) put with every character's
+    /// (`AddTextureAssetCharacterAll`) for "PERSON", with the decals (`AddTextureAssetDecals`, once)
+    /// for any other material. Refused: a texture the libraries do not hold (the null handle).
+    pub fn open_decals(&mut self, decals: &gamez::rdr::Value) -> Result<(), Refused> {
+        use gamez::rdr;
+        let Some(sets) = rdr::findtag(decals, b"DECAL_SETS").and_then(|f| f.value()) else { return Ok(()) };
+        for set in sets.items() {
+            for e in set.items() {
+                if rdr::find_string(e, b"SETNAME").flatten().is_some() || rdr::find_string(e, b"PERMENANT").flatten().is_some() {
+                    continue;
+                }
+                let Some(material) = rdr::find_string(e, b"MATERIALNAME").flatten() else { continue };
+                let Some(texture) = rdr::find_string(e, b"TEXTURENAME").flatten() else { continue };
+                let t = self.handle(texture).ok_or(Refused("a decal texture the libraries do not hold (GetTexHandle: null)"))?;
+                if material == b"PERSON" {
+                    self.char_common.push(t);
+                } else if !self.decals.contains(&t) {
+                    self.decals.push(t);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `CZWeapon::m_pMarklist->Init()` (CMission::Open, right after OpenDecals) as it reaches the
+    /// decals: ReadDecalNames' `ReadBloodDecals`, each `BLOOD_DECALS` entry with a TEXTURENAME its
+    /// texture given to `AddTextureAssetDecals` (once). Refused: a texture the libraries do not hold.
+    pub fn blood_decals(&mut self, decals: &gamez::rdr::Value) -> Result<(), Refused> {
+        use gamez::rdr;
+        let Some(list) = rdr::findtag(decals, b"BLOOD_DECALS").and_then(|f| f.value()) else { return Ok(()) };
+        for e in list.items() {
+            let Some(texture) = rdr::find_string(e, b"TEXTURENAME").flatten() else { continue };
+            let t = self.handle(texture).ok_or(Refused("a blood decal texture the libraries do not hold (GetTexHandle: null)"))?;
+            if !self.decals.contains(&t) {
+                self.decals.push(t);
+            }
+        }
+        Ok(())
+    }
+
     /// `CWorld::RemoveEmptyTextureAssetCharacters` (RenderWorld's start): every set no node is drawn
     /// with taken off the list (its buffer given back: `doDelBuffer`, which moves the later buffers
     /// down -- refused for a set with a buffer, which nothing here deletes yet).
@@ -1199,4 +1329,34 @@ impl TexManager {
         world.char_sets.retain(|s| !s.nodes.is_empty());
         Ok(())
     }
+}
+
+/// `FindMeshTextures(node, false, list)` for a node of the world: each visual's own list, then the
+/// texture of its material when that is of type 2 (the world's specular map when it has none), down
+/// the tree in preorder. Texture ids in the order they are added. `None` where the game reads a
+/// null handle.
+pub fn node_textures(n: &gamez::node::Node, world: &gamez::world::World) -> Option<Vec<u32>> {
+    fn walk(n: &gamez::node::Node, world: &gamez::world::World, out: &mut Vec<u32>) -> Option<()> {
+        for v in &n.visuals {
+            let v = v.borrow();
+            out.extend_from_slice(&v.textures);
+            let mat = v.vparams.map_or(0, |p| p[7]);
+            if mat != 0 {
+                let m = world.materials.get(mat as usize - 1)?;
+                if m.ty() == 2 {
+                    out.push(match m.tex {
+                        Some(t) => t,
+                        None => world.spec_map_texture?,
+                    });
+                }
+            }
+        }
+        for c in &n.children {
+            walk(c, world, out)?;
+        }
+        Some(())
+    }
+    let mut out = vec![];
+    walk(n, world, &mut out)?;
+    Some(out)
 }

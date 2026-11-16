@@ -651,6 +651,8 @@ impl Cast {
         or_flags_tree(&mut node, F_DYNAMIC_MOTION | F_DYNAMIC_LIGHT);
         let mesh = self.mesh_lods(assets, world, &node, &t);
         node.set_flags(node.flags() | F_BUMPMAP);
+        // m_socom2_a1's bit 2 (AddCustomCharacters passes it by)
+        node.character = true;
         // the constructor's body on skel_root
         let mut root = vec![];
         if !find_child(&node, b"skel_root", &mut root) {

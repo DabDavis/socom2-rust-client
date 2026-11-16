@@ -28,6 +28,7 @@ pub mod node;
 pub mod package;
 pub mod rdr;
 pub mod tex;
+pub mod texfx;
 pub mod vis;
 pub mod world;
 pub mod zar;

@@ -496,6 +496,8 @@ pub struct World {
     pub landmarks: Vec<Node>,
     /// Each hookup's archive, as the hookups left it ([`crate::node::Visual::mdl`] indexes it).
     pub mdls: Vec<Mdl>,
+    /// `theTextureFXManager`: the scrolling textures' effects (LoadWorld's bands).
+    pub texfx: crate::texfx::Manager,
     /// `cameras`/`camera`: the 0x90 bytes of tag_CAMERA_PARAMS `CSaveLoad::Load` reads
     /// over the camera's defaults (`None`: no such key; `Some(Err)`: a key shorter than
     /// the read).
@@ -942,6 +944,17 @@ impl Engine {
                 materials.push(m);
             }
         }
+        // CScrollingTexture_Object::Read: the scrolling textures' bands (model, node, du, dv)
+        let mut scroll_bands: Vec<(Vec<u8>, Vec<u8>, f32, f32)> = vec![];
+        if let Some(k) = z.root.find(b"TextureScroll_Object")
+            && let Fetched::Read(b) = z.fetch_size(k, k.size as usize)
+        {
+            let cstr = |s: &[u8]| s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())].to_vec();
+            for r in b.chunks_exact(0x208) {
+                let f = |o: usize| f32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+                scroll_bands.push((cstr(&r[..0x100]), cstr(&r[0x100..0x200]), f(0x200), f(0x204)));
+            }
+        }
         // the lights, then the world's tree
         for list in [&b"light_list"[..], b"world_tree"] {
             if let Some(l) = z.root.find(list) {
@@ -1036,6 +1049,29 @@ impl Engine {
                     z.id = mdls.len();
                     hookup(a, &mut z, l, m, &mut world, &serials)?;
                     mdls.push(z);
+                }
+            }
+        }
+
+        // the bands' effects (LoadWorld, its models loaded): the band's model's node, each
+        // instance of the model starting it again (Add finds the visual's: the same effect); with
+        // no such node, the world model's
+        let mut texfx = crate::texfx::Manager::default();
+        for (model, node, du, dv) in &scroll_bands {
+            let at = a.find_model(model);
+            let n = at.and_then(|(l, m)| crate::texfx::find_node(&a.libs[l].models[m].node, node));
+            match (n, at) {
+                (Some(n), Some((l, m))) => {
+                    for _ in 0..a.libs[l].models[m].list.len() {
+                        texfx.scroll_node(n, *du, *dv, true, -1);
+                    }
+                }
+                _ => {
+                    if let Some((l, m)) = a.find_model(b"worldmodel")
+                        && let Some(f) = crate::texfx::find_node(&a.libs[l].models[m].node, node)
+                    {
+                        texfx.scroll_node(f, *du, *dv, true, -1);
+                    }
                 }
             }
         }
@@ -1156,6 +1192,7 @@ impl Engine {
             tree: world,
             landmarks,
             mdls,
+            texfx,
             camera,
             global_light,
             lod,

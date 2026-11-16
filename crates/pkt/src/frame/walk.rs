@@ -434,6 +434,10 @@ impl<'a> Frame<'a> {
         // the character sets in view: the first one's buffer loaded
         let mut visible = vec![];
         let (found, common) = self.sets_test_fov(&mut visible)?;
+        if std::env::var_os("MSTART_SETS").is_some() {
+            let n: Vec<usize> = self.world.char_sets.iter().map(|s| s.nodes.len()).collect();
+            eprintln!("[sets] visible {:?} nodes {n:?} found {found:?} common {common:?}", visible);
+        }
         let mut cur: Option<CharBuf> = None;
         if let Some(k) = found {
             let b = self.set_buf(k, 2)?;

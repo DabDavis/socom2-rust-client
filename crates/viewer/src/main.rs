@@ -75,6 +75,8 @@ struct Scene {
     boundary: Option<f32>,
     /// The next load is the mission's from the front end (DEPLOY): dyntex.rdr not read.
     from_menus: bool,
+    /// The record's frame being drawn (`mission_fields`): its tick state.
+    rec_frame: Option<mission::Frame>,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
     chars: Option<chars::Chars>,
 }
@@ -122,6 +124,7 @@ impl Scene {
             regions: u32::MAX,
             boundary: None,
             from_menus: false,
+            rec_frame: None,
             chars: None,
         };
         s.hook();
@@ -278,6 +281,29 @@ impl Scene {
             Err(e) => eprintln!("[ms] GetLandmarkFarPlane: {e}"),
         }
         world.camera = Some(Ok(f.params));
+        for e in &world.texfx.effects {
+            eprintln!("[ms] texture effect {}: u {} v {} type {} stopped {} view {}", e.id, e.u, e.v, e.ty, e.stopped, e.view);
+        }
+        // LoadWorld's AddChild: the world's common characters on the common set
+        if let Some(tm) = self.pipe.textures.texmgr() {
+            match tm.add_common_children(&self.engine.assets, world) {
+                Ok(k) => eprintln!("[ms] the common set: {} world children", k.len()),
+                Err(e) => eprintln!("[ms] the common set: {}", e.0),
+            }
+        }
+        // CMission::Open's CZWeapon::OpenDecals and the mark list's Init (before LoadVehicles): the
+        // PERSON decal's texture with every character's, the others' and the blood decals' with
+        // the decals
+        let decals = gamez::chars::read_rdr(&mut self.files, b"decals.rdr");
+        if let (Some(d), Some(tm)) = (decals.as_ref(), self.pipe.textures.texmgr())
+            && let Err(e) = tm.open_decals(d).and_then(|_| tm.blood_decals(d))
+        {
+            eprintln!("[ms] OpenDecals / the mark list's decals: {}", e.0);
+        }
+        // the mark list's Init: 40 instances of bullet_mark made the world's children (not written)
+        if self.engine.assets.find_model(b"bullet_mark").is_some() {
+            eprintln!("[ms] CZMarkList::Init: the world has a bullet_mark model -- its 40 world children are not made here");
+        }
         let Some(ch) = self.chars.as_mut() else {
             eprintln!("[ms] no characters in this world");
             return f.matrix;
@@ -316,6 +342,14 @@ impl Scene {
                 Err(e) => eprintln!("[ms] {}: not made: {e}", r.name),
             }
         }
+        // CMission::Open after LoadVehicles and CZWeapon::Open: the world's custom characters
+        self.pipe.settle();
+        if let Some(tm) = self.pipe.textures.texmgr() {
+            match tm.add_custom_characters(&self.engine.assets, world) {
+                Ok(n) => eprintln!("[ms] AddCustomCharacters: {}", n.join(" ")),
+                Err(e) => eprintln!("[ms] AddCustomCharacters: {}", e.0),
+            }
+        }
         f.matrix
     }
 
@@ -346,10 +380,51 @@ impl Scene {
     /// RenderWorld, then (no HUD) `FIFO_Load(TexPhase[0])`.
     fn mission_frame(&mut self, m: &[f32; 16], see: Option<u32>) -> client::pipeline::FrameStats {
         self.pipe.swap(true, true);
+        // the frame's tick state the alpha buffer takes: the overlay and the particles' textures
+        if let (Some(f), Some(tm)) = (self.rec_frame.as_ref(), self.pipe.textures.texmgr()) {
+            tm.overlay = f.overlay.as_deref().and_then(|n| tm.handle(n.as_bytes()));
+            tm.particles = f.particles.iter().filter_map(|n| tm.handle(n.as_bytes())).collect();
+            // the overlay's pixels as RandomizeOverlay left them (the record's)
+            if let (Some(px), Some(o)) = (f.noise.as_ref(), tm.overlay)
+                && let Some((l, i)) = tm.tex[o].lib
+                && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
+            {
+                let n = px.len().min(t.pixels.len());
+                t.pixels[..n].copy_from_slice(&px[..n]);
+            }
+        }
         // the camera's m_SeeRegions as the record has it (MSTART_REGIONS overrides; else all)
         let regions = std::env::var("MSTART_REGIONS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).or(see).unwrap_or(self.regions);
         let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, -1.0, regions);
         self.pipe.fifo_load_phase0(&self.engine.assets);
+        // the HUD's phase 14 as far as this side draws it: the letterbox (CLetterBox::Draw, its
+        // slide the record's)
+        if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
+            let mut spr = pkt::spr::Spr::new();
+            for (k, on) in [(0, on0), (1, on1)] {
+                if !on {
+                    continue;
+                }
+                let mut b = ui::bitmap::Bitmap::default();
+                b.prim &= !0x10; // SetHasTexture(false)
+                b.set_color(0.0, 0.0, 0.0);
+                b.set_trans(127.0);
+                if k == 0 {
+                    b.load(0.0, 0.0, 640.0, pos, None);
+                } else {
+                    b.load(0.0, 448.0, 640.0, 448.0 - pos, None);
+                }
+                b.make_packet(&mut spr, &client::front::SCREEN, ui::menu::MAX_Z, None);
+            }
+            for k in spr.take() {
+                match ui::draw::kick_words(&k, &|_| None) {
+                    Ok(w) => {
+                        self.pipe.feed_vif(&w);
+                    }
+                    Err(e) => eprintln!("[ms] the letterbox: {e}"),
+                }
+            }
+        }
         st
     }
 
@@ -395,6 +470,20 @@ impl Scene {
                     self.pipe.swap(true, true);
                 }
             }
+            self.rec_frame = Some(f.clone());
+
+            // the texture effects' ticks since the last frame (the record's dt)
+            if !f.ticks.is_empty() {
+                let w = self.world.as_mut().unwrap();
+                for &(n, dt) in &f.ticks {
+                    let (_, refused) = w.texfx.tick(&mut w.mdls, dt, n);
+                    if refused > 0 {
+                        eprintln!("[ms] frame {}: {refused} texture effects refused", f.frame_number);
+                    }
+                }
+                self.pipe.settle();
+                self.pipe.forget_reads();
+            }
             let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
             let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
@@ -436,6 +525,18 @@ impl Scene {
             }
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.pipe.settle();
+            // the alpha buffer's list against the record's
+            if let (Some((name, want)), Some(tm)) = (f.alpha.as_ref(), self.pipe.textures.texmgr())
+                && let Some(b) = tm.buffers.iter().position(|x| &x.name == name)
+            {
+                let mine: Vec<String> = tm.buffers[b].texs.iter().map(|&t| String::from_utf8_lossy(&tm.tex[t].name).into_owned()).collect();
+                if &mine != want {
+                    let k = mine.iter().zip(want).take_while(|(a, b)| a == b).count();
+                    println!("    alpha list: port {} textures, this side {}; first difference {k}: {:?} | {:?}", want.len(), mine.len(), want.get(k), mine.get(k));
+                } else {
+                    println!("    alpha list: {} textures, the port's", mine.len());
+                }
+            }
             let (pl, ml) = (port.feed_log.take().unwrap(), self.pipe.gs.feed_log.take().unwrap());
             for l in client::gsdiff::divergence(&pl, &ml) {
                 println!("    {l}");
@@ -989,10 +1090,14 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     eprintln!("[fe] DEPLOY: {map}");
                     self.fe = None;
                     let s = self.scene.as_mut().unwrap();
+                    // as the headless DEPLOY: LoadThreadEntry's doSetupBuffers reads no dyntex.rdr
+                    s.from_menus = true;
                     match s.load(&map) {
                         Ok(c) => self.cam = c,
                         Err(e) => eprintln!("{map}: {e}"),
                     }
+                    // (a map picked later is loaded as a mission's own)
+                    s.from_menus = false;
                     let t = self.title();
                     self.window.as_ref().unwrap().set_title(&t);
                 }
