@@ -27,7 +27,9 @@ use crate::vu0::{self, Clip, M44};
 use gamez::node::{Details, Node, Visual};
 use gamez::vis::Mdl;
 use gamez::world::{Assets, World};
+use std::collections::HashMap;
 
+mod chars;
 mod walk;
 pub use walk::{AlphaTex, TexCmd, WorldFrame};
 
@@ -349,6 +351,25 @@ pub struct Frame<'a> {
     draw_list: Vec<usize>,
     last_insert: usize,
     first_alpha_add: bool,
+    /// `CPipe::m_drawCharacters`: off for the grid's walk, where a bump-mapped node is only marked
+    /// in view (`m_socom2_a1` bit 4); on for the character sets, the delayed nodes, the alpha pass.
+    pub draw_chars: bool,
+    /// Each SEAL's in-view bit (`m_socom2_a1` bit 4, by world child), as the last frame left it.
+    pub in_view: HashMap<usize, bool>,
+    /// Each cloned mesh's palette matrices (`m_palette`, by world child and index) as they stand:
+    /// RenderMesh rewrites those it reaches; `None` for one not known here.
+    pub palettes: crate::vif::Palettes,
+    /// Each cloned mesh's level of detail in use (`m_lodMesh[0]`, by world child): SetLOD's.
+    pub lods: HashMap<usize, usize>,
+    /// `m_DelayedNodes` up to `m_delayedNodeNum`.
+    delayed: Vec<chars::Delayed<'a>>,
+    /// The world child `RenderAtom` is drawing (`m_node`), when it is one.
+    atom_child: Option<usize>,
+    /// The cloned mesh a mesh visual draws (RenderMesh's own: by its world child).
+    mesh_child: Option<usize>,
+    /// `AddAlphaTextures`' adds to the alpha pass's list (a translucent delayed node's visuals):
+    /// each with the count of kept visuals before it, for the list's order.
+    alpha_extra: Vec<(usize, Vec<u32>)>,
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
@@ -459,6 +480,14 @@ impl<'a> Frame<'a> {
             draw_list: vec![],
             last_insert: 0,
             first_alpha_add: true,
+            draw_chars: false,
+            in_view: HashMap::new(),
+            palettes: HashMap::new(),
+            lods: HashMap::new(),
+            delayed: vec![],
+            atom_child: None,
+            mesh_child: None,
+            alpha_extra: vec![],
         })
     }
 
@@ -883,6 +912,18 @@ impl<'a> Frame<'a> {
         self.spr.kick(p, true)
     }
 
+    /// The chain's quadwords from a position: a cloned mesh's copy (`pre`: its first select's
+    /// position and its quadwords) or the archive's.
+    fn chain_pre(&self, pre: &Option<(usize, Vec<Q>)>, mdl: &Mdl, pos: usize, n: u32) -> R<Vec<Q>> {
+        match pre {
+            Some((at, c)) => {
+                let i = pos.checked_sub(*at).ok_or("a chain before its copy")? / 16;
+                c.get(i..i + n as usize).map(|s| s.to_vec()).ok_or_else(|| "a chain past its copy".to_string())
+            }
+            None => self.chain_q(mdl, pos, n),
+        }
+    }
+
     /// The chain's quadwords from a position.
     fn chain_q(&self, mdl: &Mdl, pos: usize, n: u32) -> R<Vec<Q>> {
         (0..n as usize)
@@ -896,19 +937,31 @@ impl<'a> Frame<'a> {
             return Ok(());
         }
         let h = head_of(v);
-        if h.utype == 1 {
-            return Err("a mesh visual on a plain node (VuUpdate's mesh decals)".into());
-        }
+        let mut pre: Option<(usize, Vec<Q>)> = None;
+        let (at, mdl) = if h.utype == 1 {
+            // a cloned mesh: m_lodMesh[vid] is the level SetLOD chose, its selects pointed at the
+            // clone's palette and the archive's block (SetMeshBuffer)
+            let child = self.mesh_child.ok_or("a mesh visual on a plain node (no clone)")?;
+            let vid = *self.st.vids.last().ok_or("the view stack empty (a break)")?;
+            if vid != 0 {
+                return Err("a mesh's m_lodMesh[vid] past its one view".into());
+            }
+            let lod = self.lods.get(&child).copied().unwrap_or(0);
+            let (mdl, at, chain) = self.clone_chain(child, lod)?;
+            pre = Some((at + 16, chain));
+            (at, mdl)
+        } else {
+            let vid = *self.st.vids.last().ok_or("the view stack empty (a break)")?;
+            let at = usize::try_from(vid)
+                .ok()
+                .and_then(|i| v.views.get(i))
+                .ok_or("m_lodMesh[vid] past its views")?
+                .ok_or("a view with no buffer (null)")?;
+            (at, self.mdl(v.mdl.ok_or("a view with no archive")?)?)
+        };
         let ls = layers(v)?;
         self.st.saved_n = 0;
         // GetChainData
-        let vid = *self.st.vids.last().ok_or("the view stack empty (a break)")?;
-        let at = usize::try_from(vid)
-            .ok()
-            .and_then(|i| v.views.get(i))
-            .ok_or("m_lodMesh[vid] past its views")?
-            .ok_or("a view with no buffer (null)")?;
-        let mdl = self.mdl(v.mdl.ok_or("a view with no archive")?)?;
         let hb = mdl.data.get(at..at + 16).ok_or("a head past its archive")?;
         self.st.chain = at + 16;
         self.st.chain_qwc = u16::from_le_bytes([hb[0], hb[1]]) as u32;
@@ -964,7 +1017,7 @@ impl<'a> Frame<'a> {
         let draw: &[Layer] = if self.st.details_draw { &ls } else { &[] };
         let n = self.st.chain_qwc;
         if n != 0 {
-            let src = self.chain_q(mdl, self.st.chain, n)?;
+            let src = self.chain_pre(&pre, mdl, self.st.chain, n)?;
             let b = self.begin();
             let b = self.batch_program(b, &h, multipass, None)?;
             p = self.spr_send(b, &src);
@@ -977,7 +1030,7 @@ impl<'a> Frame<'a> {
                 split = true;
                 break;
             }
-            let src = self.chain_q(mdl, self.st.chain + 16 * d.count8 as usize, d.a)?;
+            let src = self.chain_pre(&pre, mdl, self.st.chain + 16 * d.count8 as usize, d.a)?;
             let b = self.begin();
             let b = self.batch_program(b, &h, multipass, Some(d))?;
             p = self.spr_send(b, &src);
@@ -985,7 +1038,7 @@ impl<'a> Frame<'a> {
         }
         let n = self.st.sub_qwc;
         if n != 0 {
-            let src = self.chain_q(mdl, self.st.sub.unwrap_or(0), n)?;
+            let src = self.chain_pre(&pre, mdl, self.st.sub.unwrap_or(0), n)?;
             let b = self.begin();
             let b = self.batch_program(b, &h, multipass, None)?;
             p = self.spr_send(b, &src);
@@ -993,7 +1046,7 @@ impl<'a> Frame<'a> {
         if split {
             while i < draw.len() {
                 let d = &draw[i];
-                let src = self.chain_q(mdl, self.st.chain + 16 * d.count8 as usize, d.a)?;
+                let src = self.chain_pre(&pre, mdl, self.st.chain + 16 * d.count8 as usize, d.a)?;
                 let b = self.begin();
                 let b = self.batch_program(b, &h, multipass, Some(d))?;
                 p = self.spr_send(b, &src);
@@ -1369,7 +1422,13 @@ impl<'a> Frame<'a> {
                 return Ok(());
             }
         }
-        if f & F_BUMPMAP != 0 {
+        if f & F_BUMPMAP != 0 && !self.draw_chars {
+            if self.world_mode
+                && std::ptr::eq(node, atom)
+                && let Some(c) = self.atom_child
+            {
+                self.in_view.insert(c, true);
+            }
             push(self, rec(4, -1, 0, [0.0; 16], 0.0));
             if !identity {
                 self.stack.pop();

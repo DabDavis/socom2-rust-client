@@ -545,6 +545,7 @@ version = "0.1.0"
 dependencies = [
  "iso",
  "oracle",
+ "overlay",
 ]
 
 [[package]]
@@ -1393,6 +1394,7 @@ dependencies = [
  "iso",
  "oracle",
  "overlay",
+ "texmgr",
  "vu",
 ]
 

@@ -233,11 +233,29 @@ that cannot fail will lie).
     included (the run's root ~21 units along its path: the first run picture drew the SEAL out of
     place, looking raised). `CZSealBody::Tick_0` zeroes the root's x and z after posing (the travel
     is the movement's) and keeps its height: op 26's flag 4, `Seal::pose(.., root_xz)`; draw with it.
-  - A made SEAL's parts already hold the anim set's bind pose (`func_0058C600`: BindAnimSet, the top
-    blend's first anim -- animset.rdr, not written): a part no script has moved is not known here
-    (`Part::known`, `Node::unknown`), and its node after OrientParts is not compared.
-  - The port draws characters (`client --example charpic`: ops 25, 26, 19 into
-    `~/.cache/socom-chars/`); the Rust frame does not yet (`pkt` refuses RenderMesh).
+  - A made SEAL's parts hold the anim set's bind pose (`func_0058C600`: BindAnimSet(type's first set,
+    Stand, standing), the top blend's first anim as ACTIVE_ANIM::Clear left it -- frame 0, no
+    fraction -- posing the PARTS only; the nodes keep the model's matrices until a tick's
+    OrientParts): `gamez::animset`, `Cast::animsets`, `Seal::bind` / `orient_bind`. The anim type
+    names are the engine's table (`data_00661060`, OVL2: 137 pointers) read out of the decrypted
+    image, the sets' own types numbered after; `include`s are inherited AFTER every set is read and
+    OVERRIDE a set's own records; a script's archive is whichever `Register` (common 1, then the
+    map's 2) last marked its motion.rdr index. Still not known: the item slots with no node.
+  - **The SEALs' `clib` is CHARSETCUSTOM (16)**: AddTextureAssetCharacter's FindMeshTextures takes
+    the FIND arm -- the clone's own `m_dynTexList` (the source's and each LOD's) -- not the tree's
+    walk; the set gets a buffer of its own named after the node, appended to the manager's buffers
+    (`TexCmd::LoadSet`: `Setup` at TexBufParams then Load). The common set (CHARSETCOMMON's library,
+    no node, no buffer) is made first and is empty, so RemoveEmptyTextureAssetCharacters drops it at
+    the next RenderWorld.
+  - **A player's SEAL casts a shadow** (PostCreateSeal: `AddShadow`, a render map and a light map in
+    the world's list): op 17's lists go [1, 0, 1] and RenderWorld runs the shadow pass first. Not
+    written: the frame refuses a world with one (`World::shadows`); the tests make AIs.
+  - The walk with `m_drawCharacters` off still calls RenderMesh for a SEAL: it tests the FOV (the
+    clip register takes it), marks the in-view bit and returns; the sets' TestFOV then rewrites the
+    bits, and the far rings' walk may again. The character pass draws a set's nodes by that bit.
+  - RenderDelayedNodes switches the camera's altitude fog per node by the SEAL's first visual's bit
+    19 (most MP maps have it on); RenderMesh's own RenderVisual must see the mesh node's box as the
+    node box (a stale one picked other maps' local lights).
 - **Speed** (the viewer's frame; README's table). Its traps:
   - `perf` is not allowed here (perf_event_paranoid 3) and the box is shared: wall-clock numbers
     swing 2x with the other lanes' load. Compare builds interleaved (`crates/viewer/tools/

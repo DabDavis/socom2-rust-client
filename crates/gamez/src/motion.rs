@@ -37,6 +37,8 @@ pub struct Common {
     /// body adds it, then lowered by each extra object).
     pub body_objects: u32,
     pub ready: bool,
+    /// motion.rdr's `BlendOverlay` (`SetBlendOverlay`: PushBlend's overlay path).
+    pub blend_overlay: bool,
 }
 
 /// An archive of scripts (CScriptArchive): its commons as read, motion.rdr's order.
@@ -128,6 +130,7 @@ impl Archive {
                     Some(i) => {
                         a.by_rdr.push(Some(i));
                         a.commons[i].looped = rdr::find_bool(anim, b"looped").unwrap_or(false);
+                        a.commons[i].blend_overlay = rdr::findtag(anim, b"BlendOverlay").is_some();
                     }
                 }
             }
@@ -364,6 +367,11 @@ impl Seal {
     /// are known here: [`Part::known`]).
     pub fn pose(&mut self, c: &Common, t: f32, orient: bool, root_xz: bool) -> Option<Posed> {
         let (frame, ffrac) = set_frac(c, t);
+        self.pose_at(c, frame, ffrac, orient, root_xz)
+    }
+
+    /// [`Seal::pose`] at a frame and a fraction past it (an ACTIVE_ANIM as Clear leaves it: 0, 0).
+    pub fn pose_at(&mut self, c: &Common, frame: i32, ffrac: f32, orient: bool, root_xz: bool) -> Option<Posed> {
         let next = frame + 1;
         let keep: Vec<i32> = [&b"skel_root"[..], b"hips", b"lbicep", b"rbicep", b"lshoulder_wgt", b"rshoulder_wgt"]
             .iter()

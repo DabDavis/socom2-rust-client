@@ -171,6 +171,8 @@ pub struct TexManager {
     /// `CVisual::m_lightMapTexture`: LoadWorld's last autoloaded texture named "*light_map*"
     /// (RenderWorld adds it to the alpha buffer each frame).
     pub light_map: Option<TexId>,
+    /// `CVisual::m_specMapTexture` as LoadWorld added it with the light map (none without one).
+    pub spec_map: Option<TexId>,
 }
 
 /// One texture command (what op 16 and the render pipe issue).
@@ -224,6 +226,7 @@ impl TexManager {
             lib_tex: vec![],
             lib_pal: vec![],
             light_map: None,
+            spec_map: None,
         };
         for (l, lib) in assets.libs.iter().enumerate() {
             m.lib_tex.push(m.tex.len());
@@ -368,6 +371,7 @@ impl TexManager {
         m.light_map = light;
         if let Some(light) = light {
             let spec = spec.ok_or(Refused("a light map with no specular map: LoadWorld adds the null handle"))?;
+            m.spec_map = Some(spec);
             for t in [light, spec] {
                 for i in 0..2 {
                     let b = m.phase_buf(2, i);
@@ -496,7 +500,7 @@ impl TexManager {
 
     /// `CGSTexBuffer::Setup(float, float)`: the buffer between two fractions of the texture memory
     /// (the port's single-precision arithmetic, truncated).
-    fn setup(&mut self, b: usize, start: f32, end: f32) -> u32 {
+    pub fn setup(&mut self, b: usize, start: f32, end: f32) -> u32 {
         let size = self.end.wrapping_sub(self.base);
         let s = (self.base as f32 + start * size as f32) as u32;
         let e = (self.base as f32 + end * size as f32 - 1.0f32) as u32;
@@ -1005,5 +1009,175 @@ fn load_image(c: &mut Chain, dbp: u32, psm: u32, data: Data, size: u32, w: u32, 
             offset: 0x80000,
         });
         c.raw.push([rest | 0x3000_0000, 0, 0, 0]);
+    }
+}
+
+// ---- the character texture sets (node_world.cpp) ---------------------------------------------
+
+/// CHARSETCOMMON, CHARSETCUSTOM, CHARSETCUSTOMCHARS (`_RenderPhase`).
+const CHARSETCOMMON: i32 = 2;
+const CHARSETCUSTOM: i32 = 16;
+const CHARSETCUSTOMCHARS: i32 = 17;
+
+impl TexManager {
+    /// A texture id (`lib << 16 | index`) as a [`TexId`].
+    pub fn tex_id(&self, id: u32) -> Option<TexId> {
+        self.texture((id >> 16) as usize, (id & 0xFFFF) as usize)
+    }
+
+    /// The texture id (`lib << 16 | index`) of a [`TexId`].
+    pub fn id_of(&self, t: TexId) -> Option<u32> {
+        let (l, i) = self.tex.get(t)?.lib?;
+        Some((l as u32) << 16 | i as u32)
+    }
+
+    /// `CDynTexList::Add(tex, true)` into a list of its own: the handle once, its palette after it.
+    fn list_add(&self, l: &mut (Vec<TexId>, Vec<PalId>), t: TexId) {
+        if l.0.contains(&t) {
+            return;
+        }
+        l.0.push(t);
+        if let Some(p) = self.tex[t].palette
+            && !l.1.contains(&p)
+        {
+            l.1.push(p);
+        }
+    }
+
+    /// `CAssetList::FindMipLevel(phase, t)`: the first texture of a library of the phase (any for
+    /// 19) whose mip parents list `t`.
+    fn find_mip_level_phase(&self, assets: &Assets, phase: i32, t: TexId) -> Option<TexId> {
+        (0..self.tex.len()).find(|&x| {
+            self.tex[x]
+                .lib
+                .is_some_and(|(l, _)| phase == 19 || assets.libs.get(l).is_some_and(|lib| lib.phase == phase))
+                && self.tex[x].reverse.contains(&t)
+        })
+    }
+
+    /// `CWorld::AddTextureAssetCharacter(lib, node)` for the world child `child`: the common set
+    /// made first when there is none (CHARSETCOMMON's library, no node, no buffer); unless the
+    /// library is the common phase, the node's mesh textures (FindMeshTextures: for CHARSETCUSTOM
+    /// -- the SEALs' `clib` -- the first visual's own list when it is a mesh, `mesh`: the clone's
+    /// [`gamez::chars::MeshLods::textures`]; else `textures`, [`gamez::chars::Seal::mesh_textures`],
+    /// the tree's adds in order) with the textures every character shares
+    /// (`m_TextureCharacterCommon`: the light and specular maps LoadWorld added) and their mip
+    /// levels of the library's phase (`AddMipLevels`); the node put on every set of the library's
+    /// phase whose buffer holds them all (`TexListHolds`), or on a new set with a buffer of its own
+    /// named after the node (`doAddBuffer` at TexBufParams[0..2], `SetDynTexList`). Refused: the
+    /// custom characters' phase (the decals' list -- runtime state).
+    pub fn add_texture_asset_character(
+        &mut self,
+        assets: &Assets,
+        world: &mut gamez::world::World,
+        lib: usize,
+        child: usize,
+        textures: &[u32],
+        mesh: Option<&[u32]>,
+    ) -> Result<(), Refused> {
+        let phase = assets.libs.get(lib).ok_or(Refused("no such library"))?.phase;
+        if phase == CHARSETCUSTOMCHARS {
+            return Err(Refused("the custom characters' set (the decals' list, runtime state): not written"));
+        }
+        if world.char_sets.is_empty() {
+            let common = assets
+                .find_lib_phase(CHARSETCOMMON)
+                .ok_or(Refused("no CHARSETCOMMON library (FindLib answers null)"))?;
+            world.char_sets.push(gamez::world::CharSet {
+                lib: common,
+                phase: CHARSETCOMMON,
+                ..Default::default()
+            });
+        }
+        let node = world.tree.children.get(child).ok_or(Refused("no such world child"))?;
+        let landmark = node.flags() & gamez::node::F_LANDMARK != 0;
+        let name = String::from_utf8_lossy(&node.name).into_owned();
+        // FindMeshTextures: the custom phase finds the first visual's own list when it is a mesh
+        // (none otherwise), any other gathers the tree's
+        let gathered = if phase == CHARSETCUSTOM { mesh } else { Some(textures) };
+        let dyn_list = if phase != CHARSETCOMMON && let Some(textures) = gathered {
+            let mut l = (vec![], vec![]);
+            for &id in textures {
+                let t = self.tex_id(id).ok_or(Refused("a mesh texture not in the manager"))?;
+                self.list_add(&mut l, t);
+            }
+            if !landmark {
+                for t in [self.light_map, self.spec_map].into_iter().flatten() {
+                    self.list_add(&mut l, t);
+                }
+                // AddMipLevels(list, phase)
+                let mut i = 0;
+                while i < l.0.len() {
+                    let mut h = l.0[i];
+                    while self.tex[h].mip1.is_some() {
+                        match self.find_mip_level_phase(assets, phase, h) {
+                            Some(x) => {
+                                self.list_add(&mut l, x);
+                                h = x;
+                            }
+                            None => break,
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            Some(l)
+        } else {
+            None
+        };
+        let want: Option<Vec<u32>> = dyn_list
+            .as_ref()
+            .map(|l| l.0.iter().map(|&t| self.id_of(t).unwrap_or(u32::MAX)).collect());
+        let mut added = false;
+        for set in world.char_sets.iter_mut() {
+            if set.phase != phase {
+                continue;
+            }
+            let holds = match &want {
+                None => true,
+                Some(w) => {
+                    if set.buffer.is_none() {
+                        return Err(Refused("TexListHolds on a set with no buffer (null)"));
+                    }
+                    !set.textures.is_empty() && w.len() <= set.textures.len() && w.iter().all(|t| set.textures.contains(t))
+                }
+            };
+            if holds {
+                set.nodes.push(child);
+                added = true;
+            }
+        }
+        if !added {
+            let (p0, p1) = (self.params[0], self.params[1]);
+            let bname = match &dyn_list {
+                Some(_) => name,
+                None => String::from_utf8_lossy(assets.libs[lib].root_name()).into_owned(),
+            };
+            let b = self.add_buffer(bname, p0, p1) as usize;
+            match &dyn_list {
+                Some((t, p)) => self.set_dyn_list(b, t, p),
+                None => self.buffer_add_lib(b, lib),
+            }
+            let textures = self.buffers[b].texs.iter().map(|&t| self.id_of(t).unwrap_or(u32::MAX)).collect();
+            world.char_sets.push(gamez::world::CharSet {
+                lib,
+                phase,
+                nodes: vec![child],
+                buffer: Some(b),
+                textures,
+            });
+        }
+        Ok(())
+    }
+
+    /// `CWorld::RemoveEmptyTextureAssetCharacters` (RenderWorld's start): every set no node is drawn
+    /// with taken off the list (its buffer given back: `doDelBuffer`, which moves the later buffers
+    /// down -- refused for a set with a buffer, which nothing here deletes yet).
+    pub fn remove_empty_char_sets(&mut self, world: &mut gamez::world::World) -> Result<(), Refused> {
+        if world.char_sets.iter().any(|s| s.nodes.is_empty() && s.buffer.is_some()) {
+            return Err(Refused("an empty character set with a buffer of its own (doDelBuffer): not written"));
+        }
+        world.char_sets.retain(|s| !s.nodes.is_empty());
+        Ok(())
     }
 }

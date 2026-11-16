@@ -212,6 +212,7 @@ fn every_character() {
     let (mut nanims, mut nparts, mut nmat, mut nunknown, mut npal, mut npal_unknown, mut nmoved) = (0, 0, 0, 0, 0, 0, 0);
     let mut first_pal: Vec<[f32; 16]> = vec![];
     let mut ngrid = 0;
+    let builtin = builtin();
     for game in maps(&f) {
         let Some(mut o) = oracle::Oracle::open() else { return };
         let mut e = gamez::world::Engine::new();
@@ -223,6 +224,7 @@ fn every_character() {
         assert!(o.world(&db).unwrap().0);
         let mut w = e.load_world(&mut f, &db).unwrap().unwrap();
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
+        cast.animsets = gamez::animset::AnimSets::load(&mut f, &builtin, cast.motion.as_ref().unwrap());
         let motion_list: Vec<oracle::OracleScript> = {
             let m = cast.motion.as_ref().expect("the motion archives");
             let mut v: Vec<_> = m
@@ -381,4 +383,132 @@ fn every_character() {
     );
     assert!(nseals == 0 || nmoved > 0, "negative control: a later time never moved a pose");
     assert_eq!(bad, 0);
+}
+
+/// The engine's anim type names out of the decrypted OVL2 image.
+fn builtin() -> Vec<Vec<u8>> {
+    let mut d = oracle::disc().unwrap();
+    let ovl = overlay::overlays_cached(&mut d, overlay::cache_dir().as_deref()).expect("the overlays");
+    gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("the anim type names")
+}
+
+/// The creation pose (step 3): every held type made, its parts as func_0058C600's bind left them
+/// against op 26 with no script (the parts, then OrientParts' node matrices and BuildMatrixPalette's
+/// palette). Negative control: the bind at the script's second frame differs.
+#[test]
+fn creation_pose() {
+    let Some(disc) = oracle::disc() else { return };
+    if oracle::Oracle::open().is_none() {
+        return;
+    }
+    let mut f = Files::new(disc);
+    let rdr = gamez::chars::read_rdr(&mut f, b"character.rdr").expect("character.rdr");
+    let builtin = builtin();
+    let (mut nseals, mut nparts, mut nmat, mut npal, mut unknown, mut refused, mut control) = (0, 0, 0, 0, 0, 0, 0);
+    let mut bad = vec![];
+    for game in maps(&f) {
+        let Some(mut o) = oracle::Oracle::open() else { return };
+        let mut e = gamez::world::Engine::new();
+        let mut cast = gamez::chars::Cast::open(&rdr);
+        let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
+        f.mount(Some(&game)).unwrap();
+        o.package(&game);
+        o.mission_zar(&db);
+        assert!(o.world(&db).unwrap().0);
+        let w = e.load_world(&mut f, &db).unwrap().unwrap();
+        cast.motion = gamez::motion::Motion::load(&mut f, &db);
+        cast.animsets = gamez::animset::AnimSets::load(&mut f, &builtin, cast.motion.as_ref().unwrap());
+        assert!(cast.animsets.is_some(), "{db}: animset.rdr");
+        let held: Vec<usize> = (0..cast.chars.types.len())
+            .filter(|&i| cast.chars.types[i].model_name.as_deref().is_some_and(|n| e.assets.find_model(n).is_some()))
+            .collect();
+        for (k, &ty) in held.iter().enumerate().take(120) {
+            let mut m = oracle::IDENTITY;
+            m[12] = 100.0 * k as f32;
+            let name = format!("cp_{k}");
+            let tname = String::from_utf8_lossy(&cast.chars.types[ty].name).to_string();
+            let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), 1, &m).expect("op 25");
+            let mut mine = cast.make(&mut e.assets, &w, ty, name.as_bytes(), gamez::chars::Control::Ai, &m).expect("made");
+            nseals += 1;
+            match &mine.bind {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => {
+                    refused += 1;
+                    eprintln!("{db}:{tname}: the bind refused: {why}");
+                    continue;
+                }
+                None => panic!("no anim sets"),
+            }
+            let tp = o.pose(theirs.index, b"", 0.0, 3).expect("op 26");
+            let mut out = vec![];
+            for (j, (a, b)) in tp.parts.iter().zip(&mine.parts).enumerate() {
+                if let (Some(a), Some(b)) = (a, b) {
+                    if !b.known {
+                        unknown += 1;
+                        if std::env::var("CP_DEBUG").is_ok() {
+                            eprintln!("unknown part {j} {:?}", b.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string()));
+                        }
+                    } else if (a.pos, a.rot) != (b.pos, b.rot) {
+                        out.push(format!("part {j}: {:?} {:?} vs {:?} {:?}", a.pos, a.rot, b.pos, b.rot));
+                    } else {
+                        nparts += 1;
+                    }
+                }
+            }
+            // OrientParts and the palette, as op 26's flags 1 and 2 (this side's pose at frame 0
+            // again, with OrientParts)
+            let mut again = mine.clone();
+            let (a, c) = mine.bind.clone().unwrap().unwrap();
+            let common = {
+                let mo = cast.motion.as_ref().unwrap();
+                if a == 0 { mo.common.commons[c].clone() } else { mo.map.as_ref().unwrap().commons[c].clone() }
+            };
+            again.pose_at(&common, 0, 0.0, true, false).unwrap();
+            let mut mm = vec![];
+            again.node.walk(&mut |n| mm.push((n.name.clone(), n.matrix(), n.unknown)));
+            for ((tn, tmx), (mn, mmx, u)) in tp.matrices.iter().zip(&mm) {
+                if tn != mn {
+                    out.push("node order".into());
+                    break;
+                }
+                if *u {
+                    unknown += 1;
+                } else if tmx != mmx {
+                    out.push(format!("{}: {:?} vs {:?}", String::from_utf8_lossy(mn), tmx, mmx));
+                } else {
+                    nmat += 1;
+                }
+            }
+            let pal = again.palette();
+            for (i, (a, b)) in tp.palette.clone().unwrap_or_default().iter().zip(&pal).enumerate() {
+                match b {
+                    Some(b) if a != b => out.push(format!("palette {i}")),
+                    Some(_) => npal += 1,
+                    None => unknown += 1,
+                }
+            }
+            // negative control: the second frame
+            if common.frames > 1 {
+                let mut c2 = mine.clone();
+                c2.pose_at(&common, 1, 0.0, true, false).unwrap();
+                let mut m2 = vec![];
+                c2.node.walk(&mut |n| m2.push(n.matrix()));
+                control += (tp.matrices.iter().zip(&m2).any(|(a, b)| a.1 != *b)) as u32;
+            } else {
+                control += 1;
+            }
+            let _ = &mut mine;
+            if !out.is_empty() {
+                bad.push(format!("{db}:{tname}: {}", out.iter().take(4).cloned().collect::<Vec<_>>().join("; ")));
+            }
+        }
+    }
+    eprintln!(
+        "the creation pose (op 26, no script): {nseals} SEALs ({refused} refused), {nparts} parts, {nmat} node matrices and {npal} palette matrices equal, {unknown} not known; the second frame differed on {control}"
+    );
+    for b in bad.iter().take(10) {
+        eprintln!("FAIL {b}");
+    }
+    assert!(bad.is_empty(), "{} SEALs differ", bad.len());
+    assert_eq!(control as usize, nseals - refused, "negative control");
 }

@@ -17,7 +17,9 @@
 //! cull (op 15's flags 2, as the end-to-end test walks). Controls: W/S forward/back, A/D left/right,
 //! Space/C up/down (Shift: 4x faster), the mouse with the left button held (or the arrow keys)
 //! turns, `[` / `]` the previous / next map, P prints the camera as `--shot` JSON, F12 saves a
-//! PNG to `~/.cache/socom-view/`, Esc quits.
+//! PNG to `~/.cache/socom-view/`, Esc quits. The SEALs (`chars.rs`): N spawns one ahead, T /
+//! Shift+T cycles its type, M / Shift+M the last one's animation, `,` / `.` scrubs its time, K
+//! plays it. `--seal TYPE[:ANIM[:T]]` (with `--shot`) spawns one before the frames.
 //!
 //! `cam.json`: `{"eye": [x, y, z], "yaw": degrees, "pitch": degrees, "regions": n}` (yaw 0
 //! looks along +z, pitch up; regions the bit mask the camera may see, default all; any key may
@@ -28,6 +30,8 @@
 //! as RenderWorld's FIFO commands do. `--untextured` draws every primitive with TME off (its
 //! vertex colour, Gouraud, fog and blend as the GS has them); `--no-texmgr` runs without the
 //! manager (a draw samples GS memory as it stands where Read's TEX0 points: mostly nothing).
+
+mod chars;
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
@@ -58,6 +62,8 @@ struct Scene {
     regions: u32,
     /// TexBufParams' boundary as the last map's load left it
     boundary: Option<f32>,
+    /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
+    chars: Option<chars::Chars>,
 }
 
 /// Seconds spent in each stage of a frame.
@@ -102,6 +108,7 @@ impl Scene {
             texmgr,
             regions: u32::MAX,
             boundary: None,
+            chars: None,
         };
         s.hook();
         Ok(s)
@@ -171,6 +178,7 @@ impl Scene {
                 Err(r) => eprintln!("{name}: the texture manager refused ({r:?}): untextured"),
             }
         }
+        self.chars = chars::Chars::new(&mut self.files, &self.ovl, &self.engine.assets, &db);
         self.gpu.lock().unwrap().reset();
         self.hook();
         Ok(self.default_camera())
@@ -349,6 +357,17 @@ fn main() {
         }
         if let Some(r) = json_nums(&text, "regions").and_then(|v| v.first().copied()) {
             s.regions = r as u32;
+        }
+        // `--seal TYPE[:ANIM[:T]]` (repeatable): SEALs spawned ahead of the camera before the frames
+        for (i, a) in args.iter().enumerate() {
+            if a == "--seal"
+                && let Some(spec) = args.get(i + 1)
+            {
+                let s = &mut s;
+                if let (Some(c), Some(w)) = (s.chars.as_mut(), s.world.as_mut()) {
+                    c.spawn_named(spec, &mut s.engine.assets, w, &mut s.pipe, &cam);
+                }
+            }
         }
         // two frames: the first is drawn on the start-up's black clear, the second on the
         // clear in the fog colour RenderWorld set during the first (zVid_Swap's restore)
@@ -614,6 +633,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             self.last = now;
             self.step(dt);
             let scene = self.scene.as_mut().unwrap();
+            if let (Some(c), Some(w)) = (scene.chars.as_mut(), scene.world.as_mut())
+                && c.playing
+            {
+                c.scrub(30.0 * dt, w, &mut scene.pipe);
+            }
             scene.frame_only(&self.cam, &mut self.times);
             let window = self.window.clone().unwrap();
             if let Some(r) = scene.pipe.display() {
@@ -878,6 +902,21 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                                 KeyCode::BracketLeft => self.switch(-1),
                                 KeyCode::BracketRight => self.switch(1),
                                 KeyCode::KeyP => println!("{}", cam_json(&self.cam, self.scene.as_ref().unwrap().regions)),
+                                KeyCode::KeyN | KeyCode::KeyT | KeyCode::KeyM | KeyCode::KeyK | KeyCode::Comma | KeyCode::Period => {
+                                    let back = self.held.contains(&KeyCode::ShiftLeft) || self.held.contains(&KeyCode::ShiftRight);
+                                    let d = if back { -1 } else { 1 };
+                                    let s = self.scene.as_mut().unwrap();
+                                    if let (Some(c), Some(w)) = (s.chars.as_mut(), s.world.as_mut()) {
+                                        match k {
+                                            KeyCode::KeyN => c.spawn(&mut s.engine.assets, w, &mut s.pipe, &self.cam),
+                                            KeyCode::KeyT => c.cycle_type(d),
+                                            KeyCode::KeyM => c.cycle_anim(d, w, &mut s.pipe),
+                                            KeyCode::KeyK => c.playing = !c.playing,
+                                            KeyCode::Comma => c.scrub(-1.0, w, &mut s.pipe),
+                                            _ => c.scrub(1.0, w, &mut s.pipe),
+                                        }
+                                    }
+                                }
                                 KeyCode::F12 => {
                                     let s = self.scene.as_mut().unwrap();
                                     s.pipe.settle();

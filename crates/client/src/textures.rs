@@ -76,6 +76,20 @@ impl TextureSource for TexMgr {
         Some(self.selects.clone())
     }
 
+    fn setup_set(&mut self, buf: usize, slot: u8) {
+        let p = self.m.params;
+        let (s, e) = match slot {
+            0 => (0.0, p[0]),
+            1 => (p[0], p[1]),
+            _ => (p[1], 1.0),
+        };
+        self.m.setup(buf, s, e);
+    }
+
+    fn texmgr(&mut self) -> Option<&mut TexManager> {
+        Some(&mut self.m)
+    }
+
     fn frame_alpha(&mut self, _assets: &Assets, buf: usize, list: &[pkt::frame::AlphaTex]) {
         let m = &self.m;
         let tid = |id: u32| m.texture((id >> 16) as usize, (id & 0xFFFF) as usize);

@@ -81,6 +81,7 @@ impl Reloc {
             Ptr::Blend { mdl, pos } => ((3, (mdl as u32) << 24 | pos), 0),
             Ptr::Saved(off) => ((4, 0), off),
             Ptr::Image(a) => ((5, 0), a),
+            Ptr::Palette { seal, idx } => ((6, (seal as u32) << 16 | idx as u32), 0),
         }
     }
     fn word(&mut self, mine: Word, theirs: u32) -> Result<(), String> {
@@ -98,7 +99,7 @@ impl Reloc {
                 if have != b {
                     return Err(format!("{p:?}: the oracle's {theirs:#010x}, its base {have:#010x} elsewhere"));
                 }
-                if k.0 == 2 || k.0 == 3 {
+                if k.0 == 2 || k.0 == 3 || k.0 == 6 {
                     let other = *self.value.entry(theirs).or_insert(k);
                     if other != k {
                         return Err(format!("{p:?}: the oracle's {theirs:#010x} is {other:?}'s too"));

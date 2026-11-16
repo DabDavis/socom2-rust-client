@@ -26,6 +26,9 @@ pub enum Ptr {
     /// An address in the engine's image (static data: the z-write packets): the port maps the
     /// image at the console's addresses, so the value is the address itself.
     Image(u32),
+    /// A cloned mesh's palette matrix (`m_palette[idx]`, `new CMatrix` each: one value per
+    /// matrix), by the SEAL's world child and the index.
+    Palette { seal: u16, idx: u16 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
