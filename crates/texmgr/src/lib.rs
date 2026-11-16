@@ -903,8 +903,9 @@ impl TexManager {
 
     /// The GIF quadwords a chain sends to PATH3 (the GIF channel walks it: a cnt's data after it, a
     /// ref's at its address, the end tag's data, then stop; the tags themselves are not sent), ready
-    /// for `gs::Gs::gif_feed(3, ..)`. None where a ref reads past its item's data (a piece past
-    /// 0x7FFF quadwords reads from 0x80000 bytes in: 16 more than the first piece sent).
+    /// for `gs::Gs::gif_feed(3, ..)`. A piece past 0x7FFF quadwords reads from 0x80000 bytes in, 16
+    /// more than the first piece sent: its last quadword is the archive's 16 bytes after the
+    /// pixels (`Texture::past`). None where a ref reads further, or that is not known.
     pub fn gif(&self, chain: &Chain, assets: &Assets) -> Option<Vec<[u32; 4]>> {
         let mut out = vec![];
         let mut i = 0;
@@ -924,7 +925,25 @@ impl TexManager {
                     let r = refs.next()?;
                     let d = self.data(assets, r.data)?;
                     let at = r.offset as usize;
-                    let bytes = d.get(at..at + 16 * qwc)?;
+                    let end = at + 16 * qwc;
+                    let owned;
+                    let bytes = match d.get(at..end) {
+                        Some(b) => b,
+                        None => {
+                            // up to 16 bytes past a texture's pixels: the archive's bytes after
+                            // them as the loader left them (gamez's `Texture::past`)
+                            let Data::Texture(t) = r.data else { return None };
+                            let (l, i) = self.tex[t].lib?;
+                            let past = assets.libs.get(l)?.texdata.get(i)?.past?;
+                            if end > d.len() + 16 || at > d.len() {
+                                return None;
+                            }
+                            let mut v = d[at..].to_vec();
+                            v.extend_from_slice(&past[..end - d.len()]);
+                            owned = v;
+                            &owned[..]
+                        }
+                    };
                     for q in bytes.as_chunks::<16>().0 {
                         let mut v = [0u32; 4];
                         for (k, x) in v.iter_mut().enumerate() {

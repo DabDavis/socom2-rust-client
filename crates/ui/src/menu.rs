@@ -548,6 +548,9 @@ pub struct Paint<'a> {
     pub menu_font: Vec<u8>,
     /// `PrepTexture`'s test: a handle with a texture.
     pub has_texture: &'a dyn Fn(&[u8]) -> bool,
+    /// A UI variable's text as the string watching it gets it (`Add` then `Format`); `None`: not
+    /// known.
+    pub uivar: &'a dyn Fn(&crate::design::UiVarSpec) -> Option<Vec<u8>>,
     /// The objects' looks were ticked ([`crate::fe`] ran the frames): a glowing caption and a
     /// pulsing background draw at [`Obj2d::looks`]' alphas (refused otherwise).
     pub ticked: bool,
@@ -657,12 +660,18 @@ impl Menu {
                     color,
                 }),
             ) => {
-                if obj.unwrap().uivar {
-                    return Err("a TEXT showing a UI variable (its value is a runtime state)".into());
-                }
                 let f = (p.font)(font.as_deref().unwrap_or(&p.menu_font)).ok_or("the text's font")?;
                 let at = transform(&d.m, [0.0; 3]);
-                let text = translate(p.tables, caption);
+                // LoadSpec: SetString(caption, true), then WatchUIVar's UpdateUIVar: Format(the
+                // variable's value)
+                let text = match (obj.unwrap().uivar, &obj.unwrap().var) {
+                    (false, _) => translate(p.tables, caption),
+                    (true, Some(v)) => {
+                        let s = (p.uivar)(v).ok_or("a TEXT showing a UI variable this side does not know")?;
+                        translate(p.tables, &crate::uivar::dollar(&s))
+                    }
+                    (true, None) => return Err("a UIVAR without a NAME".into()),
+                };
                 let mut s = Str::load(*scale, &text, &f, at[0] as i32 as f32, at[1] as i32 as f32);
                 s.centered = *hcentered;
                 s.right = *right;

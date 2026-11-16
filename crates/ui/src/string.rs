@@ -347,7 +347,7 @@ impl Packet {
     }
 
     /// `C2DStringPacket::Write`.
-    fn write(&mut self, spr: &mut Spr, st: &mut Statics, c: &Cursor, s: &Str, scr: &Screen) {
+    fn write(&mut self, spr: &mut Spr, st: &mut Statics, c: &Cursor, s: &Str, scr: &Screen, pre: &mut dyn FnMut(&mut Spr, usize)) {
         let g = c.glyph.unwrap();
         let font = c.font;
         if self.start.is_some() && self.texture != g.tex as i32 {
@@ -357,6 +357,8 @@ impl Packet {
             let mut tex = None;
             if self.texture != g.tex as i32 {
                 let Some(t) = font.texture(g.tex as i32) else { return };
+                // m_mgr->PreGetSprPacket(tex)
+                pre(spr, g.tex as usize);
                 tex = Some(t);
             }
             let start = spr.get_packet(true);
@@ -435,6 +437,22 @@ impl Packet {
 /// `MakePacket(mgr, depth)` with a relocator whose `PreGetSprPacket` does nothing (the font
 /// textures' selects as the texture manager left them): the kicks go to `spr`.
 pub fn make_packet(s: &mut Str, font: &Font, scr: &Screen, st: &mut Statics, spr: &mut Spr, depth: i32) -> Result<(), Refused> {
+    make_packet_reloc(s, font, scr, st, spr, depth, &mut |_, _| {})
+}
+
+/// `MakePacket(mgr, depth)` with the relocator's `PreGetSprPacket` as `pre` (told the font
+/// texture's index each time a packet begins on a texture other than the last: a string's first
+/// packet, and each change of texture -- after the last packet's flush, so the kicks in `spr` so
+/// far are the ones before the load).
+pub fn make_packet_reloc(
+    s: &mut Str,
+    font: &Font,
+    scr: &Screen,
+    st: &mut Statics,
+    spr: &mut Spr,
+    depth: i32,
+    pre: &mut dyn FnMut(&mut Spr, usize),
+) -> Result<(), Refused> {
     if s.text.is_empty() || s.text[0] == 0 {
         return Ok(());
     }
@@ -474,7 +492,7 @@ pub fn make_packet(s: &mut Str, font: &Font, scr: &Screen, st: &mut Statics, spr
         c.string_color(s);
     }
     while c.at(s, c.p) != 0 {
-        packet.write(spr, st, &c, s, scr);
+        packet.write(spr, st, &c, s, scr, pre);
         c.advance(s)?;
     }
     s.short_length = Some(c.x as i32);
