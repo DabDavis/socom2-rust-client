@@ -279,6 +279,7 @@ fn main() {
                 font: &font,
                 menu_font: d.font.clone(),
                 has_texture: &has,
+                uivar: &|_| None,
                 ticked: exec_menus.contains_key(&f),
             };
             let verbose = !shown.contains(screen);

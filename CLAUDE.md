@@ -226,6 +226,30 @@ that cannot fail will lie).
     refused.
   - A design's `LIBRARIES UIVAR name` is the UI variable's string (mission.rdr's `UiVars`:
     EQUIPMENT_LIBRARY for dlg_equipment_main): `Design::load_with`; op 24 has no UI variables.
+- **The front end drawn** (`ui::draw`, `client::front`, `fe_draw`; README's row). Its traps:
+  - The relocator loads at once (`sceDmaSend` on the GIF channel) and `zSysFifoSetSync(true)`
+    makes each FIFO kick reach VIF1 before the next is built: program order is the GS's. A
+    string calls `PreGetSprPacket` at EVERY packet that starts on a new texture (each string's
+    first: `ClearSaved` after each walk empties the cache), so the font reloads per frame.
+  - A font's textures are `GetTexHandle` over every loaded library: font_titlebar_01's is a ui
+    library's, not the font library's (a string with no texture draws nothing, silently).
+  - A texture of 512 KB or more: MakeChain's second piece sends the 16 bytes AFTER the pixels
+    (`Texture::past`: the select's head, zero but `m_ver2`, word 3 = 2) -- the port's stream has it.
+  - `thePipe.m_714` is `m_doUI`: in the menus RenderVisual draws translucent visuals at once (no
+    alpha pass, no alpha buffer loads) -- the roller's textures stay at the world buffer's places.
+  - CMenuState::Init's `GetLandmarkFarPlane` sets the camera's maxZ (the grid's diagonal, 4x the
+    far plane...): with the constructor's 300 the roller's Z differed (memory still equal).
+  - The roller's nodes ARE the menu's nodes in the game: the scripts' OBJECT_MOTION_FROM_TO turns
+    (CQuat slerp) and positions are copied into the world's instance each frame (`sync_models`),
+    and PrepModels' SetRotation takes the design's angles -- all three ROTZ's, as LoadFromRdr reads.
+  - dlgMenu's VERSION text watches VERSION_STRING, which main.cpp sets before the first menu
+    (OVL1 0x3E17E0) -- yet the port draws no version string. Not settled which side differs:
+    `Front::draw_uivars` is off (refused, the field then exact).
+  - The 2D packets' first corner Z (and other unwritten scratchpad words) differ from the port's
+    (its scratchpad history is RenderWorld's too); the GS reads the sprite's second Z: harmless.
+  - From boot the double buffer's parity differs (the intro films' and state pops' swaps are not
+    modelled): fe_draw takes it from the field's restore. A fresh `Gs` per field: the last
+    field's caches made fields after the first differ.
 - `chars` / `motion` (ops 25, 26: characters). Their traps:
   - **Op 14 does not unload a world op 25 made a SEAL in** (refused: status 0): one oracle per map.
     CMission::Close's character teardown then UnloadTheWorld faulted in ~CModel (a model's instance

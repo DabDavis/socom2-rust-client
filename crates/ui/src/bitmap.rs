@@ -183,8 +183,9 @@ impl Bitmap {
             ),
             None => ([a[0], a[1], max_z], [b[0], b[1], max_z]),
         };
+        // one `v` for both corners: its z is set from a's alone (b's stays a's)
         for (c, k) in [a, b].iter().zip(0..2) {
-            let v = [scr.topx + c[0] * scr.xpixel, scr.topy + c[1] * scr.ypixel, c[2], 1.0];
+            let v = [scr.topx + c[0] * scr.xpixel, scr.topy + c[1] * scr.ypixel, a[2], 1.0];
             spr.set(p, pkt::spr::qf(self.uv[k]));
             spr.set(p + 1, self.rgb[k].map(|x| Word::V(ftoi(x) as u32)));
             spr.set(p + 2, v.map(|x| Word::V(ftoi(x * 16.0) as u32)));

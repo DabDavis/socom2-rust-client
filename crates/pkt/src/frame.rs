@@ -354,6 +354,9 @@ pub struct Frame<'a> {
     /// `CPipe::m_drawCharacters`: off for the grid's walk, where a bump-mapped node is only marked
     /// in view (`m_socom2_a1` bit 4); on for the character sets, the delayed nodes, the alpha pass.
     pub draw_chars: bool,
+    /// `CPipe::m_doUI` (0x714; CMenuState::Init sets it, UnInit clears it): RenderVisual draws a
+    /// translucent visual at once instead of adding it to the alpha pass.
+    pub do_ui: bool,
     /// Each SEAL's in-view bit (`m_socom2_a1` bit 4, by world child), as the last frame left it.
     pub in_view: HashMap<usize, bool>,
     /// Each cloned mesh's palette matrices (`m_palette`, by world child and index) as they stand:
@@ -481,6 +484,7 @@ impl<'a> Frame<'a> {
             last_insert: 0,
             first_alpha_add: true,
             draw_chars: false,
+            do_ui: false,
             in_view: HashMap::new(),
             palettes: HashMap::new(),
             lods: HashMap::new(),
@@ -1521,7 +1525,9 @@ impl<'a> Frame<'a> {
                 range = d;
                 self.st.apply_detail = ls.iter().any(|l| d <= l.range_sq);
             }
-            let alpha = self.atom_flags & F_HAS_MESH == 0 && ((h.flags & 1 != 0 && h.flags & 0x100 == 0) || op < 1.0);
+            let alpha = self.atom_flags & F_HAS_MESH == 0
+                && !self.do_ui
+                && ((h.flags & 1 != 0 && h.flags & 0x100 == 0) || op < 1.0);
             if alpha {
                 let faint = op <= 1.0 / 128.0;
                 self.recs.push(Rec::Visual {

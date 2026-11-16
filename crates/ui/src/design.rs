@@ -233,6 +233,30 @@ pub enum Spec {
     Other(&'static str),
 }
 
+/// A `CUIVariableSpec` (zui_cleanup.cpp): the NAME, the VALUE (an array of one taken as its item).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiVarSpec {
+    pub name: Vec<u8>,
+    pub value: Option<rdr::Value>,
+}
+
+/// `CDlgObjSpec`'s UI variable, if the spec declares one.
+pub fn ui_var_spec(spec: &Value) -> Option<UiVarSpec> {
+    let b = rdr::findtag(spec, b"UIVAR")?.value()?;
+    let name = findstring(b, b"NAME")?.to_vec();
+    let mut value = rdr::findtag(b, b"VALUE").and_then(|f| f.value());
+    if let Some(v) = value
+        && v.ty == rdr::ARRAY
+        && v.count() == 1
+    {
+        value = v.item(0);
+    }
+    Some(UiVarSpec {
+        name,
+        value: value.cloned(),
+    })
+}
+
 /// A `CDesignDlgObj`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Obj {
@@ -243,6 +267,8 @@ pub struct Obj {
     pub opacity: f32,
     /// The spec declares a UIVAR.
     pub uivar: bool,
+    /// The UIVAR block (`CUIVariableSpec`): its NAME and VALUE.
+    pub var: Option<UiVarSpec>,
     pub spec: Spec,
     /// A handler button's SUBORDINATE.
     pub children: Vec<Obj>,
@@ -429,6 +455,7 @@ fn button_spec(rdr: &Value, handler: bool) -> Option<(Spec, Vec<Obj>)> {
                 y: yy[0],
                 opacity: 1.0,
                 uivar: has(spec_rdr, b"UIVAR"),
+                var: ui_var_spec(spec_rdr),
                 spec,
                 children: kids,
             });
@@ -477,6 +504,7 @@ fn radio_items(rdr: &Value) -> Option<Vec<Obj>> {
                 y: y[0],
                 opacity: 1.0,
                 uivar: has(spec_rdr, b"UIVAR"),
+                var: ui_var_spec(spec_rdr),
                 spec,
                 children,
             });
@@ -582,6 +610,7 @@ fn objects(rdr: &Value, tag: &[u8], control: bool) -> Option<Vec<Obj>> {
                 y: y[0],
                 opacity,
                 uivar: has(spec_rdr, b"UIVAR"),
+                var: ui_var_spec(spec_rdr),
                 spec,
                 children,
             });

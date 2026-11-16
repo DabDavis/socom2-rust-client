@@ -14,6 +14,7 @@ pkt.workspace = true
 gs.workspace = true
 render.workspace = true
 client.workspace = true
+ui = { path = "../ui" }
 wgpu = "30.0.1"
 winit = "0.30.13"
 pollster = "1.0.1"

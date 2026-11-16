@@ -4,7 +4,10 @@
 //! and the displayed buffer -- DISPFB2/DISPLAY2 as zVid_Swap leaves them -- shown in a window.
 //!
 //! ```text
-//! cargo run --release -p viewer -- MP1                  # a window
+//! cargo run --release -p viewer                        # the front end (from the boot screen) in a window
+//! cargo run --release -p viewer -- --fe-script "wait 3 tap down shot tap cross wait 4" [--out DIR]
+//!                                                       # headless: the menus driven, PNGs written
+//! cargo run --release -p viewer -- MP1                  # a map in a window
 //! cargo run --release -p viewer -- --list               # the maps on the disc
 //! cargo run --release -p viewer -- M51 --shot cam.json out.png   # headless: one frame to a PNG
 //! cargo run --release -p viewer -- MP1 --bench 60       # headless: 60 frames timed
@@ -21,6 +24,11 @@
 //! Shift+T cycles its type, M / Shift+M the last one's animation, `,` / `.` scrubs its time, K
 //! plays it. `--seal TYPE[:ANIM[:T]]` (with `--shot`) spawns one before the frames.
 //!
+//! The front end (`fe.rs`): the menus as `ui::fe` runs them and `client::front` draws them, from
+//! the boot screen (dlgIntroScreen; `FE_START=dlgMenu.rdr` the main menu); the arrows the d-pad, Enter / X cross, Backspace / T triangle, C circle, S
+//! square, F1 start; a gamepad by position (`pad.rs`). DEPLOY hands its mission's map to the map
+//! mode. `--fe-script` writes its PNGs to `~/.cache/socom-fe/rust/` (or `--out DIR`).
+//!
 //! `cam.json`: `{"eye": [x, y, z], "yaw": degrees, "pitch": degrees, "regions": n}` (yaw 0
 //! looks along +z, pitch up; regions the bit mask the camera may see, default all; any key may
 //! be left out: the map's default camera then supplies it).
@@ -32,6 +40,8 @@
 //! manager (a draw samples GS memory as it stands where Read's TEX0 points: mostly nothing).
 
 mod chars;
+mod fe;
+mod pad;
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
@@ -331,12 +341,33 @@ fn main() {
         println!("{}", v.join(" "));
         return;
     }
-    let map = args
-        .iter()
-        .find(|a| !a.starts_with("--") && !a.ends_with(".json") && !a.starts_with('-') && !a.ends_with(".png") && a.parse::<u32>().is_err())
-        .cloned()
-        .unwrap_or("MP1".into());
     let pos = |k: &str| args.iter().position(|a| a == k);
+    if let Some(i) = pos("--fe-script") {
+        let script = args.get(i + 1).expect("--fe-script SCRIPT");
+        let out = pos("--out")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
+        if let Err(e) = fe::script(&iso_path, script, &out) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let named = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| {
+            !a.starts_with("--")
+                && !a.ends_with(".json")
+                && !a.starts_with('-')
+                && !a.ends_with(".png")
+                && a.parse::<u32>().is_err()
+                && !(*i > 0 && matches!(args[i - 1].as_str(), "--seal" | "--out"))
+        })
+        .map(|(_, a)| a.clone());
+    let front_end = args.iter().any(|a| a == "--fe") || (named.is_none() && pos("--shot").is_none() && pos("--bench").is_none());
+    let map = named.unwrap_or("MP1".into());
     if let Some(i) = pos("--shot") {
         let (cj, out) = (
             args.get(i + 1).expect("--shot cam.json out.png"),
@@ -494,7 +525,7 @@ fn main() {
         );
         return;
     }
-    window::run(iso_path, map, grey, texmgr);
+    window::run(iso_path, map, grey, texmgr, front_end);
 }
 
 mod window {
@@ -554,10 +585,16 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         times: Times,
         since: std::time::Instant,
         frames: u32,
+        /// The front end, while it runs (DEPLOY ends it).
+        fe: Option<fe::FrontEnd>,
+        gamepad: pad::Gamepad,
     }
 
     impl App {
         fn title(&self) -> String {
+            if let Some(f) = &self.fe {
+                return format!("SOCOM II -- the front end: {}", f.screen_name());
+            }
             let s = self.scene.as_ref().unwrap();
             format!(
                 "SOCOM II {} -- {}{}",
@@ -627,10 +664,72 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             }
         }
 
+        /// The pad the menus read: the keys held and the gamepad's buttons.
+        fn pad_down(&self) -> [bool; 16] {
+            use ui::fe::pad;
+            let mut d = self.gamepad.down();
+            let k = |c: KeyCode| self.held.contains(&c);
+            d[pad::UP] |= k(KeyCode::ArrowUp);
+            d[pad::DOWN] |= k(KeyCode::ArrowDown);
+            d[pad::LEFT] |= k(KeyCode::ArrowLeft);
+            d[pad::RIGHT] |= k(KeyCode::ArrowRight);
+            d[pad::CROSS] |= k(KeyCode::Enter) || k(KeyCode::KeyX) || k(KeyCode::NumpadEnter);
+            d[pad::TRIANGLE] |= k(KeyCode::Backspace) || k(KeyCode::KeyT);
+            d[pad::CIRCLE] |= k(KeyCode::KeyC);
+            d[pad::SQUARE] |= k(KeyCode::KeyS);
+            d[pad::START] |= k(KeyCode::F1);
+            d
+        }
+
+        /// A front-end frame: the menu ticked on the pad, drawn, shown; DEPLOY loads its map.
+        fn redraw_fe(&mut self, dt: f32) {
+            let down = self.pad_down();
+            let f = self.fe.as_mut().unwrap();
+            let screens = f.fe.screens.len();
+            let out = f.step(dt.min(0.05), down).clone();
+            let changed = f.fe.screens.len() != screens;
+            if let Some((r, _)) = f.picture() {
+                let scene = self.scene.as_ref().unwrap();
+                present(&mut self.gfx.as_ref().unwrap().lock().unwrap(), &mut scene.gpu.lock().unwrap(), &f.pipe.gs.mem, r);
+            }
+            match out {
+                ui::fe::Outcome::Continue => {}
+                ui::fe::Outcome::Deploy { mission, .. } => {
+                    let map = mission.map(|m| String::from_utf8_lossy(&m).into_owned()).unwrap_or_else(|| self.map.clone());
+                    eprintln!("[fe] DEPLOY: {map}");
+                    self.fe = None;
+                    let s = self.scene.as_mut().unwrap();
+                    match s.load(&map) {
+                        Ok(c) => self.cam = c,
+                        Err(e) => eprintln!("{map}: {e}"),
+                    }
+                    let t = self.title();
+                    self.window.as_ref().unwrap().set_title(&t);
+                }
+                o => {
+                    eprintln!("[fe] the front end ended: {o:?}");
+                    self.fe = None;
+                    let s = self.scene.as_mut().unwrap();
+                    let map = self.map.clone();
+                    if let Ok(c) = s.load(&map) {
+                        self.cam = c;
+                    }
+                }
+            }
+            if changed && self.fe.is_some() {
+                let t = self.title();
+                self.window.as_ref().unwrap().set_title(&t);
+            }
+            self.window.as_ref().unwrap().request_redraw();
+        }
+
         fn redraw(&mut self) {
             let now = std::time::Instant::now();
             let dt = (now - self.last).as_secs_f32().min(0.25);
             self.last = now;
+            if self.fe.is_some() {
+                return self.redraw_fe(dt);
+            }
             self.step(dt);
             let scene = self.scene.as_mut().unwrap();
             if let (Some(c), Some(w)) = (scene.chars.as_mut(), scene.world.as_mut())
@@ -865,7 +964,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 mapped_at_creation: false,
             });
             let mut scene = Scene::new(&self.iso, gpu, self.grey, self.texmgr).unwrap_or_else(|e| panic!("{e}"));
-            self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
+            if self.fe.is_none() {
+                self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
+            }
+            if let Some(f) = self.fe.as_mut() {
+                // the front end's GS draws on the GPU back end, as the map's does (the present shows
+                // the GPU's buffer; memory's read-out where it holds none)
+                let g = scene.gpu.clone();
+                f.pipe.gs.rasterize = false;
+                f.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+                    g.lock().unwrap().kick(mem, clut, kind, ctx, v);
+                }));
+            }
             eprintln!("{} on {}", self.map, scene.gpu.lock().unwrap().adapter_name);
             self.scene = Some(scene);
             self.window = Some(window.clone());
@@ -899,6 +1009,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         if !event.repeat {
                             match k {
                                 KeyCode::Escape => el.exit(),
+                                _ if self.fe.is_some() => {}
                                 KeyCode::BracketLeft => self.switch(-1),
                                 KeyCode::BracketRight => self.switch(1),
                                 KeyCode::KeyP => println!("{}", cam_json(&self.cam, self.scene.as_ref().unwrap().regions)),
@@ -972,7 +1083,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
-    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool) {
+    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool, front_end: bool) {
+        let fe = front_end.then(|| fe::FrontEnd::new(&iso).unwrap_or_else(|e| panic!("the front end: {e}")));
         eprintln!("[viewer] connecting to the display");
         let el = EventLoop::new().expect("an event loop");
         el.set_control_flow(ControlFlow::Poll);
@@ -996,6 +1108,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             times: Times::default(),
             since: std::time::Instant::now(),
             frames: 0,
+            fe,
+            gamepad: pad::Gamepad::open(),
         };
         el.run_app(&mut app).expect("the event loop");
     }

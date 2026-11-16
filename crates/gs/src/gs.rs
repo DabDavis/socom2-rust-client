@@ -379,6 +379,8 @@ pub struct Gs {
     pub draws: Option<Vec<Draw>>,
     /// the tags the parser took, per path (for the recorder's TAG check)
     pub tag_log: Option<Vec<(u32, [u32; 4])>>,
+    /// every word fed, per call: (path, words) -- for a check of a stream built elsewhere
+    pub feed_log: Option<Vec<(u8, Vec<u32>)>>,
     pub kick_hook: Option<KickHook>,
     pub sampler_script: Option<SamplerScript>,
     pub stats: Stats,
@@ -419,6 +421,7 @@ impl Gs {
             rasterize: false,
             draws: None,
             tag_log: None,
+            feed_log: None,
             kick_hook: None,
             sampler_script: None,
             stats: Stats::default(),
@@ -1209,6 +1212,9 @@ impl Gs {
 
     /// Words on a GIF path (gif.c's gif_feed).
     pub fn gif_feed(&mut self, p: usize, w: &[u32]) {
+        if let Some(l) = self.feed_log.as_mut() {
+            l.push((p as u8, w.to_vec()));
+        }
         let mut i = 0;
         while i < w.len() {
             let g = &mut self.paths[p];

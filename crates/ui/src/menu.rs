@@ -523,6 +523,56 @@ impl Menu {
     }
 }
 
+/// `CMatrix::ToQuat` (Shoemake: from the trace when it is positive, else from the largest diagonal
+/// element), the quaternion as (x, y, z, w).
+pub fn to_quat(m: &M44) -> [f32; 4] {
+    let a = |r: usize, c: usize| m[4 * r + c];
+    let tr = (a(0, 0) + a(1, 1)) + a(2, 2);
+    let mut q = [0f32; 4];
+    if tr > 0.0 {
+        let s = (tr + 1.0).sqrt();
+        q[3] = 0.5 * s;
+        let s = 0.5 / s;
+        q[0] = s * (a(1, 2) - a(2, 1));
+        q[1] = s * (a(2, 0) - a(0, 2));
+        q[2] = s * (a(0, 1) - a(1, 0));
+    } else {
+        const NEXT: [usize; 3] = [1, 2, 0];
+        let mut i = 0;
+        if a(1, 1) > a(0, 0) {
+            i = 1;
+        }
+        if a(2, 2) > a(i, i) {
+            i = 2;
+        }
+        let j = NEXT[i];
+        let k = NEXT[j];
+        let s = (((a(i, i) + 1.0) - a(j, j)) - a(k, k)).sqrt();
+        q[i] = 0.5 * s;
+        let s = 0.5 / s;
+        q[j] = s * (a(j, i) + a(i, j));
+        q[k] = s * (a(k, i) + a(i, k));
+        q[3] = s * (a(j, k) - a(k, j));
+    }
+    q
+}
+
+/// `CMatrix::SetRotate(euler)`: the 3x3 part from angles (x, y, z).
+pub fn set_rotate(m: &mut M44, e: [f32; 3]) {
+    let (sx, cx) = (e[0].sin(), e[0].cos());
+    let (sy, cy) = (e[1].sin(), e[1].cos());
+    let (sz, cz) = (e[2].sin(), e[2].cos());
+    m[0] = cz * cy + sz * (sy * sx);
+    m[1] = sz * cx;
+    m[2] = -cz * sy + cy * sz * sx;
+    m[4] = -(cy * sz) + cz * (sy * sx);
+    m[5] = cz * cx;
+    m[6] = sz * sy + sx * (cz * cy);
+    m[8] = cx * sy;
+    m[9] = -sx;
+    m[10] = cx * cy;
+}
+
 /// `CMatrix::Transform` of a point (row 3 the translation).
 pub fn transform(m: &M44, p: [f32; 3]) -> [f32; 3] {
     vu0::transform3(m, &p)
@@ -548,6 +598,9 @@ pub struct Paint<'a> {
     pub menu_font: Vec<u8>,
     /// `PrepTexture`'s test: a handle with a texture.
     pub has_texture: &'a dyn Fn(&[u8]) -> bool,
+    /// A UI variable's text as the string watching it gets it (`Add` then `Format`); `None`: not
+    /// known.
+    pub uivar: &'a dyn Fn(&crate::design::UiVarSpec) -> Option<Vec<u8>>,
     /// The objects' looks were ticked ([`crate::fe`] ran the frames): a glowing caption and a
     /// pulsing background draw at [`Obj2d::looks`]' alphas (refused otherwise).
     pub ticked: bool,
@@ -657,12 +710,18 @@ impl Menu {
                     color,
                 }),
             ) => {
-                if obj.unwrap().uivar {
-                    return Err("a TEXT showing a UI variable (its value is a runtime state)".into());
-                }
                 let f = (p.font)(font.as_deref().unwrap_or(&p.menu_font)).ok_or("the text's font")?;
                 let at = transform(&d.m, [0.0; 3]);
-                let text = translate(p.tables, caption);
+                // LoadSpec: SetString(caption, true), then WatchUIVar's UpdateUIVar: Format(the
+                // variable's value)
+                let text = match (obj.unwrap().uivar, &obj.unwrap().var) {
+                    (false, _) => translate(p.tables, caption),
+                    (true, Some(v)) => {
+                        let s = (p.uivar)(v).ok_or("a TEXT showing a UI variable this side does not know")?;
+                        translate(p.tables, &crate::uivar::dollar(&s))
+                    }
+                    (true, None) => return Err("a UIVAR without a NAME".into()),
+                };
                 let mut s = Str::load(*scale, &text, &f, at[0] as i32 as f32, at[1] as i32 as f32);
                 s.centered = *hcentered;
                 s.right = *right;
