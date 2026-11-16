@@ -13,6 +13,47 @@ fn show(o: &Obj, d: usize) {
         o.opacity,
         o.uivar
     );
+    if let ui::design::Spec::Button {
+        size,
+        offset,
+        scale,
+        caption,
+        hcentered,
+        font,
+        states,
+        actions,
+        ..
+    } = &o.spec
+    {
+        println!(
+            "{}  size {size:?} offset {offset:?} scale {scale} caption {:?} hc {hcentered} font {:?}",
+            "  ".repeat(d),
+            String::from_utf8_lossy(caption),
+            font.as_ref().map(|f| String::from_utf8_lossy(f).to_string())
+        );
+        for s in states.iter() {
+            println!(
+                "{}    state img {:?} color {:?} scale {} pulse {} glow {:?}",
+                "  ".repeat(d),
+                String::from_utf8_lossy(&s.image),
+                s.color,
+                s.scale,
+                s.pulse,
+                s.glow
+            );
+        }
+        for a in actions {
+            println!(
+                "{}    action ev {} {:?} arg {:?} state {} code {}",
+                "  ".repeat(d),
+                a.event,
+                a.animation.as_ref().map(|x| String::from_utf8_lossy(x).to_string()),
+                a.argument.as_ref().map(|x| String::from_utf8_lossy(x).to_string()),
+                a.state,
+                a.code
+            );
+        }
+    }
     for c in &o.children {
         show(c, d + 1);
     }

@@ -59,9 +59,9 @@ fn probe_menu(menu: &Menu, paint: &Paint, path2: &[u32], verbose: bool) -> [usiz
                 .obj
                 .as_ref()
                 .map_or("-".to_string(), |o| String::from_utf8_lossy(&o.name).to_string());
-            let pk = match menu.packet(&d, paint) {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
+            let pks = match menu.packets(&d, paint) {
+                Ok(p) if p.is_empty() => continue,
+                Ok(p) => p,
                 Err(e) => {
                     n[3] += 1;
                     if verbose {
@@ -71,33 +71,35 @@ fn probe_menu(menu: &Menu, paint: &Paint, path2: &[u32], verbose: bool) -> [usiz
                 }
             };
             let mut spr = pkt::spr::Spr::new();
-            let parts: Vec<(Vec<u32>, Vec<(usize, u32)>)> = match pk {
-                Packet::Text { mut s, font, depth } => {
-                    if string::make_packet(&mut s, &font, &paint.scr, &mut st, &mut spr, depth).is_err() {
-                        n[3] += 1;
-                        continue;
+            let mut parts: Vec<(Vec<u32>, Vec<(usize, u32)>)> = vec![];
+            for pk in pks {
+                parts.extend(match pk {
+                    Packet::Text { mut s, font, depth } => {
+                        if string::make_packet(&mut s, &font, &paint.scr, &mut st, &mut spr, depth).is_err() {
+                            continue;
+                        }
+                        spr.take()
+                            .into_iter()
+                            .map(|k| {
+                                let at = if k[0][0].bits() >> 28 == 3 { 2 } else { 1 };
+                                let words: Vec<u32> = k[at..].iter().flat_map(|q| q.iter().map(|w| w.bits())).collect();
+                                (words, written(k.len() - at))
+                            })
+                            .collect::<Vec<_>>()
                     }
-                    spr.take()
-                        .into_iter()
-                        .map(|k| {
-                            let at = if k[0][0].bits() >> 28 == 3 { 2 } else { 1 };
-                            let words: Vec<u32> = k[at..].iter().flat_map(|q| q.iter().map(|w| w.bits())).collect();
-                            (words, written(k.len() - at))
-                        })
-                        .collect()
-                }
-                Packet::Bitmap { b, m, .. } => {
-                    b.make_packet_m(&mut spr, &paint.scr, ui::menu::MAX_Z, Some(&m), None);
-                    spr.take()
-                        .into_iter()
-                        .map(|k| {
-                            let words: Vec<u32> = k[1..].iter().flat_map(|q| q.iter().map(|w| w.bits())).collect();
-                            let want = (0..words.len()).map(|i| (i, !0)).collect();
-                            (words, want)
-                        })
-                        .collect()
-                }
-            };
+                    Packet::Bitmap { b, m, .. } => {
+                        b.make_packet_m(&mut spr, &paint.scr, ui::menu::MAX_Z, Some(&m), None);
+                        spr.take()
+                            .into_iter()
+                            .map(|k| {
+                                let words: Vec<u32> = k[1..].iter().flat_map(|q| q.iter().map(|w| w.bits())).collect();
+                                let want = (0..words.len()).map(|i| (i, !0)).collect();
+                                (words, want)
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                });
+            }
             let mut ordered = true;
             let mut all = true;
             for (words, want) in &parts {

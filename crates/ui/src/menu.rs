@@ -74,6 +74,8 @@ pub enum Kind {
     Text,
     /// An IMAGE object (`CPlainBmp`).
     Image,
+    /// A BUTTON (`C2DButton`, a C3StateButton): its background and caption in the state shown.
+    Button,
     /// The pop-up (`CPopUpDialog`).
     Popup,
     /// Another type: its control is made, its drawing is not modelled.
@@ -88,7 +90,16 @@ pub struct Obj2d {
     pub obj: Option<Obj>,
     /// The node its `Slot10` was told of.
     pub node: usize,
+    /// A button's state shown (`m_state`), an index into its spec's states: [`PRESSED`],
+    /// [`ACTIVE`] (the focus: the button's `m_pressed`), [`NORMAL`], [`DISABLED`].
+    pub state: usize,
 }
+
+/// The spec's states, as `Spec::Button::states` lists them.
+pub const PRESSED: usize = 0;
+pub const ACTIVE: usize = 1;
+pub const NORMAL: usize = 2;
+pub const DISABLED: usize = 3;
 
 /// A `CGameMenu`'s nodes.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +115,10 @@ pub struct Menu {
     pub popup: Option<usize>,
     /// `m_buttons`: the controls' objects in order.
     pub buttons: Vec<usize>,
+    /// `m_activeButton`: an index into `buttons`.
+    pub active_button: usize,
+    /// Each object's `CanHandleInput` (C2D's constructor sets it; a TEXT's LoadSpec clears it).
+    pub can_input: Vec<bool>,
 }
 
 impl Default for Menu {
@@ -134,6 +149,8 @@ impl Menu {
             fader: None,
             popup: None,
             buttons: vec![],
+            active_button: 0,
+            can_input: vec![],
         };
         m.back = m.create(b"CGameMenu backplane");
         m.fore = m.create(b"CGameMenu foreplane");
@@ -192,7 +209,14 @@ impl Menu {
     /// `AddNode(obj, mgr, parent)`: a node with the object's visual, under the parent.
     fn add_node(&mut self, kind: Kind, obj: Option<Obj>, parent: usize) -> usize {
         let node = self.create(b"Add2dNode");
-        self.objs.push(Obj2d { kind, obj, node });
+        let text = kind == Kind::Text;
+        self.objs.push(Obj2d {
+            kind,
+            obj,
+            node,
+            state: NORMAL,
+        });
+        self.can_input.push(!text);
         self.nodes[node].visual = Some(self.objs.len() - 1);
         self.add_child(parent, node);
         node
@@ -210,7 +234,7 @@ impl Menu {
         let kind = match &o.spec {
             Spec::Text { .. } => Kind::Text,
             Spec::Image { .. } => Kind::Image,
-            Spec::Button { handler: false, .. } => Kind::Other("BUTTON"),
+            Spec::Button { handler: false, .. } => Kind::Button,
             Spec::Button { handler: true, .. } => Kind::Other("HANDLERBUTTON"),
             Spec::Other(t) => Kind::Other(t),
         };
@@ -255,7 +279,86 @@ impl Menu {
         m.nodes[popup].name = b"POPUP".to_vec();
         m.nodes[popup].active = false;
         m.popup = Some(popup);
+        // (the script libraries loaded and started, ONSTART's actions run: the menu's scripts)
+        if !m.buttons.is_empty() {
+            m.active_button = 0;
+            let b = m.buttons[0];
+            if !m.can_input[b] {
+                m.make_next_button_active();
+            } else {
+                m.set_active(b);
+            }
+        }
         m
+    }
+
+    /// `C2DButton::SetActive` (another kind's is C2D's, nothing): the focus state shown. (Its
+    /// actions on event 2 -- scripts -- are the caller's to run.)
+    pub fn set_active(&mut self, o: usize) {
+        if self.objs[o].kind == Kind::Button && self.can_input[o] {
+            self.objs[o].state = ACTIVE;
+        }
+    }
+
+    /// `C2DButton::SetNormal`.
+    pub fn set_normal(&mut self, o: usize) {
+        if self.objs[o].kind == Kind::Button && self.can_input[o] {
+            self.objs[o].state = NORMAL;
+        }
+    }
+
+    /// `C2DButton::Slot27` (pressed: the PRESSED state for 0.2 s, which Tick then ends).
+    pub fn set_pressed(&mut self, o: usize) {
+        if self.objs[o].kind == Kind::Button && self.can_input[o] {
+            self.objs[o].state = PRESSED;
+        }
+    }
+
+    /// `MakeNextButtonActive`: the active one made normal, the next that takes input made active
+    /// (none taking input: the walk goes round once more and stops where it is). Whether it moved.
+    pub fn make_next_button_active(&mut self) -> bool {
+        self.step_button(1)
+    }
+
+    /// `MakePrevButtonActive`.
+    pub fn make_prev_button_active(&mut self) -> bool {
+        self.step_button(-1)
+    }
+
+    fn step_button(&mut self, dir: i32) -> bool {
+        let n = self.buttons.len();
+        if n == 0 {
+            return false;
+        }
+        let old = self.active_button;
+        self.set_normal(self.buttons[old]);
+        self.active_button = (old as i32 + dir).rem_euclid(n as i32) as usize;
+        let b = self.buttons[self.active_button];
+        if !self.can_input[b] {
+            if self.buttons.iter().any(|&b| self.can_input[b]) {
+                self.step_button(dir);
+            }
+        } else if self.active_button != old {
+            self.set_active(b);
+        }
+        self.active_button != old
+    }
+
+    /// `MakeButtonActive(name)`: the active one made normal, the node of that name's object made
+    /// active and, when it is one of the buttons, the active index.
+    pub fn make_button_active(&mut self, name: &[u8]) {
+        if self.buttons.is_empty() {
+            return;
+        }
+        self.set_normal(self.buttons[self.active_button]);
+        let Some(node) = self.find_child(self.top, name, true) else {
+            return;
+        };
+        let Some(o) = self.nodes[node].visual else { return };
+        self.set_active(o);
+        if let Some(i) = self.buttons.iter().position(|&b| b == o) {
+            self.active_button = i;
+        }
     }
 
     /// `CPipe::RenderUiNode(node)`: the 2D objects drawn, in order.
@@ -348,6 +451,83 @@ pub fn translate(tables: &Tables, caption: &[u8]) -> Vec<u8> {
 }
 
 impl Menu {
+    /// The packets a walk's draw makes, in order: a button's background then its caption
+    /// (`C3StateButton::Draw`: `DrawBackground`, then the caption at the matrix's point plus the
+    /// text offset, `(int)` each, at its depth); any other object's one [`Menu::packet`].
+    pub fn packets(&self, d: &Draw, p: &Paint) -> Result<Vec<Packet>, String> {
+        let o = &self.objs[d.obj];
+        let Kind::Button = o.kind else {
+            return self.packet(d, p).map(|x| x.into_iter().collect());
+        };
+        let Some(Spec::Button {
+            size,
+            offset,
+            caption,
+            hcentered,
+            font,
+            states,
+            ..
+        }) = o.obj.as_ref().map(|o| &o.spec)
+        else {
+            return Err("a button without its spec".into());
+        };
+        if d.trans.is_some() {
+            return Err("a translucent node's button (C2DButton's SetTrans)".into());
+        }
+        let st = &states[o.state];
+        let mut out = vec![];
+        // DrawBackground: the state's texture loaded at (0, 0, w, h); centred, placed about 0
+        let (fw, fh) = (size[0] as f32, size[1] as f32);
+        if !st.image.is_empty() && (p.has_texture)(&st.image) {
+            let mut b = Bitmap::default();
+            b.load(0.0, 0.0, fw, fh, None);
+            if *hcentered {
+                // SetPos(-(m_iWidth / 2), 0, (int)(w / 2), (int)h)
+                let w = b.w;
+                b.x = -(w / 2);
+                b.y = 0;
+                b.w = (fw / 2.0) as i32 - b.x;
+                b.h = fh as i32;
+            }
+            if st.pulse != 0.0 {
+                return Err("a pulsing button background (its alpha is the ticks')".into());
+            }
+            b.set_trans(128.0);
+            out.push(Packet::Bitmap {
+                b,
+                m: d.m,
+                texture: Some(st.image.clone()),
+            });
+        }
+        // the caption (InitButton: `_szCaption` the spec's caption, set and measured)
+        if !caption.is_empty() {
+            if st.glowy {
+                return Err("a glowing caption (its alpha is the ticks')".into());
+            }
+            let f = (p.font)(font.as_deref().unwrap_or(&p.menu_font)).ok_or("the caption's font")?;
+            let at = transform(&d.m, [0.0; 3]);
+            let text = translate(p.tables, caption);
+            let mut s = Str::load(
+                st.scale,
+                &text,
+                &f,
+                (at[0] + offset[0] as f32) as i32 as f32,
+                (at[1] + offset[1] as f32) as i32 as f32,
+            );
+            s.centered = *hcentered;
+            s.color = [st.color[0], st.color[1], st.color[2], 100.0];
+            s.update_pos(&f);
+            if !s.text.is_empty() {
+                out.push(Packet::Text {
+                    s,
+                    font: f,
+                    depth: at[2] as i32,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// The packet a walk's draw makes: `Ok(None)` when the object draws nothing (its texture
     /// missing, an empty string), `Err` naming what is not modelled.
     pub fn packet(&self, d: &Draw, p: &Paint) -> Result<Option<Packet>, String> {
