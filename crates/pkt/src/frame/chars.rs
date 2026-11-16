@@ -109,7 +109,25 @@ impl<'a> Frame<'a> {
                 let m = node.matrix();
                 let cs = corners(&b).map(|p| vu0::transform4(&m, &p));
                 let (v, _) = self.cam.test_fov(&mut self.clip, &cs);
-                let seen = v != 2;
+                let mut seen = v != 2;
+                // the record's count for the set where it settles every node: none, or all the
+                // active ones (`set_visible`: the port's TestFOV, tick-side state here)
+                if let Some(&want) = self.set_visible.as_ref().and_then(|w| w.get(k)) {
+                    let active = set.nodes.iter().filter(|&&c| self.world.tree.children[c].flags() & F_ACTIVE != 0).count() as i32;
+                    if want == 0 {
+                        seen = false;
+                    } else if want == active {
+                        seen = true;
+                    }
+                }
+                if std::env::var_os("MSTART_SETS").is_some() {
+                    eprintln!(
+                        "[sets] set {k} node {} box {:?} at {:?} verdict {v}",
+                        String::from_utf8_lossy(&node.name),
+                        b,
+                        &m[12..15]
+                    );
+                }
                 self.in_view.insert(c, seen);
                 n += seen as u32;
             }

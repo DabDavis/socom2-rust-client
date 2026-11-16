@@ -433,6 +433,9 @@ impl<'a> Frame<'a> {
         }
         // the character sets in view: the first one's buffer loaded
         let mut visible = vec![];
+        if std::env::var_os("MSTART_SETS").is_some() {
+            eprintln!("[sets] fov mask {}", self.cam.fov_mask);
+        }
         let (found, common) = self.sets_test_fov(&mut visible)?;
         if std::env::var_os("MSTART_SETS").is_some() {
             let n: Vec<usize> = self.world.char_sets.iter().map(|s| s.nodes.len()).collect();
@@ -868,8 +871,12 @@ impl<'a> Frame<'a> {
         self.landmark_enable(false);
         let order = std::mem::take(&mut self.draw_list);
         let kept = std::mem::take(&mut self.alpha);
+        let mut depth = if order.is_empty() { 0.0 } else { self.draw_prep() };
         for &i in &order {
             let d = &kept[i];
+            if !(depth <= d.range) {
+                depth = self.draw_range(depth, d.range)?;
+            }
             self.st.lighting = d.lighting;
             self.st.fog_enable = d.fog;
             self.st.add_color = d.add_color;
@@ -884,6 +891,12 @@ impl<'a> Frame<'a> {
             self.vu_update(&d.vis.borrow())?;
             self.take();
             self.st.vids.pop();
+        }
+        if order.is_empty() {
+            self.draw_all()?;
+        } else {
+            self.st.global_light_scale = 1.0;
+            self.draw_flush()?;
         }
         self.st.global_light_scale = 1.0;
         self.st.add_color = [0.0; 3];

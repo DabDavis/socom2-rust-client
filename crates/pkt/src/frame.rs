@@ -30,8 +30,10 @@ use gamez::world::{Assets, World};
 use std::collections::HashMap;
 
 mod chars;
+pub mod particles;
 pub mod shadow;
 mod walk;
+pub use particles::{FogProgram, PElem};
 pub use walk::{AlphaTex, TexCmd, WorldFrame};
 
 /// OVL1's `zon_writeon_dmaref` and `zon_writeoff_dmaref` point at these two-quadword packets
@@ -353,6 +355,18 @@ pub struct Frame<'a> {
     atom_opacity: f32,
     /// The alpha pass's draw list (`CAlpha::Insert`'s order): indices into `alpha`.
     draw_list: Vec<usize>,
+    /// The particle buffer Particle::Render filled (tick state: the caller's, from the record),
+    /// in buffer order; the sorted order (`bufferPtr`), the cursor (`pParticleBuf`, as an index
+    /// + 1) and `m_lastTexture`.
+    pub particles: Vec<PElem>,
+    porder: Vec<usize>,
+    pcursor: usize,
+    plast: Option<u32>,
+    /// The character sets' visible counts as the port's TestFOV left them (`[ms] V`, by set),
+    /// where they settle each node's in-view bit: none or all of the active nodes.
+    pub set_visible: Option<Vec<i32>>,
+    /// VU0's altitude-fog program for the particles (`vcallms 0x0`).
+    pub fog_prog: Option<Box<dyn FogProgram + Send>>,
     last_insert: usize,
     first_alpha_add: bool,
     /// `CPipe::m_drawCharacters`: off for the grid's walk, where a bump-mapped node is only marked
@@ -514,6 +528,12 @@ impl<'a> Frame<'a> {
             node_opacity: None,
             atom_opacity: 1.0,
             draw_list: vec![],
+            particles: vec![],
+            porder: vec![],
+            pcursor: 0,
+            plast: None,
+            fog_prog: None,
+            set_visible: None,
             last_insert: 0,
             first_alpha_add: true,
             draw_chars: false,

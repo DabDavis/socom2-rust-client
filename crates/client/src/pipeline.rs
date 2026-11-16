@@ -419,6 +419,12 @@ pub struct Pipeline {
     pub landmark_far: Option<f32>,
     /// The frame's palette matrices for the VIF walk.
     palettes: pkt::vif::Palettes,
+    /// The particle buffer the next RenderWorld draws (tick state: the caller's) and VU0's
+    /// altitude-fog program its sprites run.
+    pub particles: Vec<pkt::frame::PElem>,
+    pub fog_prog: Option<Box<dyn pkt::frame::FogProgram + Send>>,
+    /// The character sets' visible counts the next RenderWorld takes ([`pkt::frame::Frame::set_visible`]).
+    pub set_visible: Option<Vec<i32>>,
 }
 
 impl Pipeline {
@@ -455,6 +461,9 @@ impl Pipeline {
             do_ui: false,
             landmark_far: None,
             palettes: Default::default(),
+            particles: Vec::new(),
+            set_visible: None,
+            fog_prog: crate::vu0fog::Vu0Fog::new(ovl).map(|f| Box::new(f) as Box<dyn pkt::frame::FogProgram + Send>),
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -807,7 +816,11 @@ impl Pipeline {
         fr.palettes = std::mem::take(&mut self.chars.palettes);
         fr.lods = std::mem::take(&mut self.chars.lods);
         fr.st.clip_word = self.chars.clip_word;
+        fr.particles = std::mem::take(&mut self.particles);
+        fr.fog_prog = self.fog_prog.take();
+        fr.set_visible = self.set_visible.take();
         let wf = fr.render_world();
+        self.fog_prog = fr.fog_prog.take();
         self.chars.clip_word = wf.clip_word;
         self.chars.in_view = wf.in_view.clone();
         self.chars.palettes = wf.palettes.clone();

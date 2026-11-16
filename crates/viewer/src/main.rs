@@ -350,6 +350,50 @@ impl Scene {
                 Err(e) => eprintln!("[ms] AddCustomCharacters: {}", e.0),
             }
         }
+        // CMission::Open's last step, ftsFixupAiMap (single player): each AI map reader's PICKUP --
+        // a WEAPON's model instanced (CreateInstance, no world child) and an AMMO stash's
+        // `fiftycal_box` (AddChild) -- set down by aiMapPlaceItem (the ground under the cell's
+        // centre: ftsGetAltitudeApprox, a collision query; the place is taken from the record's
+        // [ms] V, the common set's nodes as its first TestFOV read them), lit (SetDynamicLight),
+        // marked a common character (bit 2) and bump-mapped, given the common set
+        // (AddTextureAssetCharacter(CHARSETCOMMON, node)). Here every one is a world child (the
+        // sets hold world children); a weapon's is kept out of the grid, as the game's is no child.
+        if let Some(common) = f.sets.iter().find(|s| s.buffer == "-") {
+            let mut made = vec![];
+            for (name, active, _b, m) in &common.nodes {
+                let Some(at) = self.engine.assets.find_model(name.as_bytes()) else {
+                    eprintln!("[ms] ftsFixupAiMap: no model {name}");
+                    continue;
+                };
+                let Some(mut n) = self.engine.assets.instance_of(at) else {
+                    eprintln!("[ms] ftsFixupAiMap: {name}: CreateInstance refused");
+                    continue;
+                };
+                n.set_matrix(m);
+                n.walk_mut(&mut |x| x.set_flags(x.flags() | gamez::node::F_DYNAMIC_LIGHT));
+                n.character = true;
+                n.set_flags(n.flags() | gamez::node::F_BUMPMAP);
+                if !active {
+                    n.set_flags(n.flags() & !gamez::node::F_ACTIVE);
+                }
+                let i = world.tree.children.len();
+                let (mm, bb) = (n.matrix(), n.bbox());
+                world.tree.children.push(n);
+                if name == "fiftycal_box" {
+                    world.cells.remove(i);
+                    world.cells.insert(i, &mm, &bb);
+                }
+                self.pipe.settle();
+                if let Some(tm) = self.pipe.textures.texmgr()
+                    && let Some(lib) = self.engine.assets.find_lib_phase(gamez::world::CHARSETCOMMON)
+                    && let Err(e) = tm.add_texture_asset_character(&self.engine.assets, world, lib, i, &[], None)
+                {
+                    eprintln!("[ms] ftsFixupAiMap: {name}: AddTextureAssetCharacter: {}", e.0);
+                }
+                made.push(name.clone());
+            }
+            eprintln!("[ms] ftsFixupAiMap: {} on the common set: {}", made.len(), made.join(" "));
+        }
         f.matrix
     }
 
@@ -379,11 +423,57 @@ impl Scene {
     /// CCoreState::Tick's frame as far as this side draws it: zVid_Swap(true, true), the camera's
     /// RenderWorld, then (no HUD) `FIFO_Load(TexPhase[0])`.
     fn mission_frame(&mut self, m: &[f32; 16], see: Option<u32>) -> client::pipeline::FrameStats {
+        // the double buffer's parity: the record's [ms] E has zVid's buffers after this swap
+        // (the load's frames swap a number of times the record does not hold)
+        if let Some((rb, db, _)) = self.rec_frame.as_ref().and_then(|f| f.post) {
+            let z = &mut self.pipe.zvid;
+            if z.display_buf != rb {
+                z.render_buf = db;
+                z.display_buf = rb;
+            }
+        }
         self.pipe.swap(true, true);
+        if std::env::var_os("MSTART_SETS").is_some()
+            && let Some(f) = self.rec_frame.as_ref()
+        {
+            eprintln!("[sets] frame {}", f.frame_number);
+        }
         // the frame's tick state the alpha buffer takes: the overlay and the particles' textures
         if let (Some(f), Some(tm)) = (self.rec_frame.as_ref(), self.pipe.textures.texmgr()) {
             tm.overlay = f.overlay.as_deref().and_then(|n| tm.handle(n.as_bytes()));
             tm.particles = f.particles.iter().filter_map(|n| tm.handle(n.as_bytes())).collect();
+            // the particle buffer Particle::Render filled (tick state: the record's [ms] Pe), each
+            // texture by its name in the manager's table
+            let mut missing = 0;
+            let elems: Vec<pkt::frame::PElem> = f
+                .pbuf
+                .iter()
+                .flatten()
+                .map(|e| pkt::frame::PElem {
+                    draw_type: e.draw_type,
+                    tint: e.tint,
+                    tex: e.texture.as_ref().and_then(|n| {
+                        let id = tm.handle(n.as_bytes()).and_then(|h| tm.tex[h].lib).map(|(l, i)| (l as u32) << 16 | i as u32);
+                        if id.is_none() {
+                            missing += 1;
+                        }
+                        id
+                    }),
+                    color: e.color,
+                    scale: e.scale,
+                    depth: e.depth,
+                    m10: e.m10,
+                    pos: e.pos,
+                    streak: e.streak,
+                })
+                .collect();
+            if missing > 0 {
+                eprintln!("[ms] frame {}: {missing} particles' textures not in the manager's table", f.frame_number);
+            }
+            self.pipe.particles = elems;
+            // the sets' visible counts (the port's TestFOV: MSTART_VISIBLE=0 computes them here)
+            self.pipe.set_visible = (!f.sets.is_empty() && std::env::var("MSTART_VISIBLE").map_or(true, |v| v != "0"))
+                .then(|| f.sets.iter().map(|s| s.visible).collect());
             // the overlay's pixels as RandomizeOverlay left them (the record's)
             if let (Some(px), Some(o)) = (f.noise.as_ref(), tm.overlay)
                 && let Some((l, i)) = tm.tex[o].lib
@@ -396,6 +486,25 @@ impl Scene {
         // the camera's m_SeeRegions as the record has it (MSTART_REGIONS overrides; else all)
         let regions = std::env::var("MSTART_REGIONS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).or(see).unwrap_or(self.regions);
         let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, -1.0, regions);
+        // CCoreState::Tick after RenderWorld: m_effect.Tick (the colour at 0x6D0 from the
+        // brightness the video thread read back: tick state, the record's [ms] E), then
+        // func_0033B5B0 (0x6D0) and func_0033B570 (0x6E0, m_color0): each its packet n times
+        // (only where the GS draws: its passes sample the frame buffer, which costs the GPU
+        // presenter a read-back per draw, and a field starts from the recording's memory)
+        if self.pipe.gs.rasterize
+            && let Some((rb, _db, p)) = self.rec_frame.as_ref().and_then(|f| f.post)
+        {
+            if rb != self.pipe.zvid.render_buf {
+                eprintln!("[ms] the post effect: the port's renderBuf {rb}, this side's {}", self.pipe.zvid.render_buf);
+            }
+            for k in [0usize, 4] {
+                let (n, rgba, reg) = (p[k], p[k + 1], p[k + 2] as u64 | (p[k + 3] as u64) << 32);
+                let w = self.pipe.zvid.post_effect(n, rgba, reg);
+                if !w.is_empty() {
+                    self.pipe.feed_vif(&w);
+                }
+            }
+        }
         self.pipe.fifo_load_phase0(&self.engine.assets);
         // the HUD's phase 14 as far as this side draws it: the letterbox (CLetterBox::Draw, its
         // slide the record's)

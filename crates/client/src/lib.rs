@@ -15,4 +15,5 @@ pub mod pipeline;
 pub mod seals;
 pub mod textures;
 pub mod vu1init;
+pub mod vu0fog;
 pub mod zvid;
