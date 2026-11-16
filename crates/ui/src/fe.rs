@@ -486,6 +486,35 @@ impl Host for Scene {
             }
             b"DOALLSELCHARSHAVEWEAPON" => self.loadouts.sel_chars_have_weapon(z, &t, &self.weapons),
             b"CANCHARACTERSSELECTUIWEAPON" => self.loadouts.can_characters_select_ui_weapon(z),
+            b"COMPAREVALUES" => {
+                // UICompareValues over its parsed record (UICompareValuesCmd: the two names'
+                // indices at 0x10/0x12, each a UI variable's when 0x11/0x13, case at 0x14, the
+                // formatting at 0x15)
+                let r = z.ui_rec.clone();
+                let b = |o: usize| r.get(o).copied().unwrap_or(0);
+                let val = |z: &Zanim, i: u8, uivar: u8, vars: &crate::equip::UiVars| -> Option<Vec<u8>> {
+                    let mut x = z.name(a, i as usize)?.to_vec();
+                    if x == b"INPUT_STRING" {
+                        x = z.arg_str(a)?.to_vec();
+                    }
+                    if uivar == 1 {
+                        if let Some(s) = vars.string(&x) {
+                            x = s.to_vec();
+                        }
+                    }
+                    Some(x)
+                };
+                // (Add(name, 0, UIVAR_SESSION) makes a variable that is not there: not kept here)
+                let (x, y) = (val(z, b(0x10), b(0x11), &self.uivars), val(z, b(0x12), b(0x13), &self.uivars));
+                if b(0x15) != 0 && x.is_some() && y.is_some() {
+                    z.refused.get_or_insert("CompareValues after formatting (C2DString::Format)".into());
+                }
+                match (x, y) {
+                    (Some(x), Some(y)) if b(0x14) != 0 => x.eq_ignore_ascii_case(&y),
+                    (Some(x), Some(y)) => x == y,
+                    _ => false,
+                }
+            }
             b"UPDATESELITEMVALVES" => match self.loadouts.update_sel_item_valves(z) {
                 Ok(r) => r,
                 Err(e) => {
