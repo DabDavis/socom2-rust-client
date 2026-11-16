@@ -388,6 +388,90 @@ impl TexManager {
         Ok(m)
     }
 
+    /// A library loaded after the manager was made (the front end's `GetLoadedLibRef`s): its
+    /// textures and palettes appended to the tables (after the shadow texture). `Refused` as `new`
+    /// for a palette whose Read failed.
+    pub fn add_lib(&mut self, assets: &Assets, l: usize) -> Result<(), Refused> {
+        if l != self.lib_tex.len() {
+            return Err(Refused("libraries are added in the asset list's order"));
+        }
+        let lib = &assets.libs[l];
+        self.lib_tex.push(self.tex.len());
+        for (i, (t, name)) in lib.texdata.iter().zip(&lib.textures).enumerate() {
+            self.tex.push(Tex {
+                lib: Some((l, i)),
+                name: name.clone(),
+                width: t.width,
+                height: t.height,
+                size: t.size,
+                format: t.format,
+                gs_words: t.gs_words as u32,
+                gsaddr: t.gsaddr,
+                tex0: t.tex0,
+                mip1: t.mip1,
+                mip2: t.mip2,
+                palettized: t.palettized,
+                mip_child: t.mip_child,
+                pal_id: t.pal_id as u32,
+                has_pixels: true,
+                palette: None,
+                reverse: vec![],
+                handle_gs: None,
+            });
+        }
+        self.lib_pal.push(self.pal.len());
+        for (i, p) in lib.paldata.iter().enumerate() {
+            let p = p
+                .as_ref()
+                .ok_or(Refused("a palette's Read failed: its id is the m_palId counter's"))?;
+            self.pal.push(Pal {
+                lib: (l, i),
+                gsaddr: p.gsaddr,
+                id: p.id,
+                size: p.size,
+                format: p.format,
+            });
+        }
+        Ok(())
+    }
+
+    /// zui.cpp's `HookupLib(lib)`: a buffer of its own on the stack -- the library's palettes, then its
+    /// handles (each with its linked palette) -- hooked up with no library, then dropped: the handles'
+    /// addresses and the palettes' links are what stays.
+    pub fn hookup_lib(&mut self, l: usize) -> Result<(), Refused> {
+        self.buffers.push(Buffer::new(String::new()));
+        let b = self.buffers.len() - 1;
+        let (p0, p1) = (self.lib_pal[l], self.lib_pal.get(l + 1).copied().unwrap_or(self.pal.len()));
+        for p in p0..p1 {
+            self.dyn_add_pal(b, p, true);
+        }
+        let (t0, t1) = (self.lib_tex[l], self.lib_tex.get(l + 1).copied().unwrap_or(self.tex.len()));
+        for t in t0..t1 {
+            if self.tex[t].lib != Some((l, t - t0)) {
+                break;
+            }
+            self.dyn_add_tex(b, t, true);
+        }
+        let r = self.hookup(b, None);
+        self.buffers.pop();
+        r
+    }
+
+    /// `CAssetList::GetTexHandle(name)`: the first library's texture of that name, any case.
+    pub fn handle(&self, name: &[u8]) -> Option<TexId> {
+        (0..self.lib_tex.len()).find_map(|l| {
+            let (t0, t1) = (self.lib_tex[l], self.lib_tex.get(l + 1).copied().unwrap_or(self.tex.len()));
+            (t0..t1).find(|&t| self.tex[t].lib.is_some_and(|x| x.0 == l) && self.tex[t].name.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// `CDynTexList::Clear` on a buffer, its chain dropped.
+    pub fn clear_list(&mut self, b: usize) {
+        self.buffers[b].texs.clear();
+        self.buffers[b].pals.clear();
+        self.buffers[b].chain = None;
+    }
+
     /// How many libraries the tables were made from.
     pub fn lib_count(&self) -> usize {
         self.lib_tex.len()
@@ -427,7 +511,8 @@ impl TexManager {
     }
 
     /// `doAddBuffer`.
-    fn add_buffer(&mut self, name: String, start: f32, end: f32) -> i32 {
+    /// `doAddBuffer(name, start, end)`: a buffer over the fractions of texture memory, its index.
+    pub fn add_buffer(&mut self, name: String, start: f32, end: f32) -> i32 {
         self.buffers.push(Buffer::new(name));
         let b = self.buffers.len() - 1;
         self.setup(b, start, end);

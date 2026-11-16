@@ -1994,6 +1994,7 @@ dependencies = [
  "oracle",
  "pkt",
  "png",
+ "texmgr",
 ]
 
 [[package]]

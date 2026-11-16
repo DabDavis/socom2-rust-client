@@ -160,6 +160,15 @@ that cannot fail will lie).
   - The port's front end is NOT field-deterministic before the main menu (the memory card's
     thread: dlgMenu at field 752, 756 or 757 across runs); after it, on `PLAT_PAD_FIELDS=1`, the
     screens arrive at the same fields. Record windows inside a screen's steady state.
+  - The menu's images (op 27): the relocator's `Load(true)` hooks up with NO library (its buffers'
+    `m_assetLib` is never set) and clears its list after the send; a texture bigger than texture
+    memory less 1 MB (278,528 bytes) goes to buffer 0/1 alternately, any other to buffer 2. A
+    texture of 512 KB or more makes MakeChain read 16 bytes past its pixels (the second ref at
+    +0x80000): the chain is compared, its GIF stream not. `SetTrans(128)` leaves an image blended
+    (its two tests: the second puts back what the first drops). Libraries the menu loads after
+    LoadWorld are added to `texmgr` with `add_lib` and `hookup_lib` (zui.cpp's HookupLib: a stack
+    buffer hooked up with no library, then dropped).
+  - Oracle op numbers 25 and 26 are the characters lane's: the front end's go on from 27.
   - A top-level TEXT object's string is drawn at its design XPOS/YPOS (the probe finds the packets
     verbatim); a child's place is its parent node's, and a script can replace a caption
     (`DescriptionText`): neither is modelled yet.

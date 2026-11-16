@@ -9,6 +9,7 @@
 //! | [`string`] | `ztwod/c2dstring.cpp` C2DString: Load, the layout cursor, MakePacket's writer | 23 |
 
 pub mod assets;
+pub mod bitmap;
 pub mod design;
 pub mod font;
 pub mod loc;
