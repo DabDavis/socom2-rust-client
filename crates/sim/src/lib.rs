@@ -18,8 +18,9 @@
 //! PartInSpace, the foot pin) and `ppt` (PostPreTick's probe rays off the posed parts), run with the
 //! machine by `mrun::run_posed`.
 
-pub mod blend;
 pub mod ai;
+pub mod aimap;
+pub mod blend;
 pub mod body;
 pub mod collide;
 pub mod ctrl;
