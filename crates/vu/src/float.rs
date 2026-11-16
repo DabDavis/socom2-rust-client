@@ -333,6 +333,196 @@ mod x4 {
     }
 }
 
+/// The same arithmetic done by the host's SSE unit itself under the port's MXCSR (round toward
+/// zero, FTZ, DAZ: [`hw::Rtz`] sets it for a run and restores it), as `vu_core.inc` does it: an
+/// exponent-255 operand clamped to +-FLT_MAX, then the instruction. Every result equals the
+/// software forms' above (`tests/float_hw.rs` holds those to this unit; the replay and the fuzz
+/// hold the interpreter run either way to the port and to its first form). The instructions are
+/// inline assembly without `pure`, so the compiler keeps them between the MXCSR's load and its
+/// restore. Only for a run with the guard alive: outside it they round to nearest.
+#[cfg(target_arch = "x86_64")]
+pub mod hw {
+    use super::{FMAX, SIGN, fzero};
+    use std::arch::asm;
+    use std::arch::x86_64::*;
+
+    /// The port's MXCSR for as long as it lives (RC toward zero, FTZ, DAZ; the exception masks
+    /// kept), the previous one restored when dropped (a panic included).
+    pub struct Rtz(u32);
+    impl Rtz {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Rtz {
+            let mut old = 0u32;
+            // SAFETY: stmxcsr/ldmxcsr read and write the 4 bytes given; the control bits set are
+            // the rounding mode, FTZ and DAZ (no exception is unmasked)
+            unsafe {
+                asm!("stmxcsr [{p}]", p = in(reg) &mut old, options(nostack, preserves_flags));
+                let new = (old & !0x6000) | 0x6000 | 0x8000 | 0x0040;
+                asm!("ldmxcsr [{p}]", p = in(reg) &new, options(nostack, preserves_flags, readonly));
+            }
+            Rtz(old)
+        }
+    }
+    impl Drop for Rtz {
+        fn drop(&mut self) {
+            // SAFETY: as above
+            unsafe { asm!("ldmxcsr [{p}]", p = in(reg) &self.0, options(nostack, preserves_flags, readonly)) };
+        }
+    }
+
+    macro_rules! op {
+        ($ins:literal, $a:expr, $b:expr) => {{
+            let mut x: __m128 = $a;
+            let y: __m128 = $b;
+            // SAFETY: an SSE arithmetic instruction on registers
+            unsafe {
+                asm!(concat!($ins, " {x}, {y}"), x = inout(xmm_reg) x, y = in(xmm_reg) y, options(nomem, nostack, preserves_flags))
+            };
+            x
+        }};
+    }
+
+    /// `F()` on four lanes: exponent 255 as +-FLT_MAX.
+    #[inline(always)]
+    fn f4(u: [u32; 4]) -> __m128 {
+        // SAFETY: SSE2 integer ops (x86-64's baseline); [u32; 4] and __m128i are 16 plain bytes
+        unsafe {
+            let u = std::mem::transmute::<[u32; 4], __m128i>(u);
+            let mag = _mm_and_si128(u, _mm_set1_epi32(0x7FFF_FFFF));
+            let big = _mm_cmpgt_epi32(mag, _mm_set1_epi32(FMAX as i32));
+            let fmax = _mm_or_si128(_mm_andnot_si128(mag, u), _mm_set1_epi32(FMAX as i32));
+            _mm_castsi128_ps(_mm_or_si128(_mm_andnot_si128(big, u), _mm_and_si128(big, fmax)))
+        }
+    }
+    #[inline(always)]
+    fn out(v: __m128) -> [u32; 4] {
+        // SAFETY: 16 plain bytes either way
+        unsafe { std::mem::transmute::<__m128, [u32; 4]>(v) }
+    }
+    #[inline(always)]
+    fn f1(u: u32) -> __m128 {
+        f4([super::clamp(u), 0, 0, 0])
+    }
+
+    #[inline(always)]
+    pub fn add4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        out(op!("addps", f4(a), f4(b)))
+    }
+    #[inline(always)]
+    pub fn sub4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        out(op!("subps", f4(a), f4(b)))
+    }
+    #[inline(always)]
+    pub fn mul4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        out(op!("mulps", f4(a), f4(b)))
+    }
+    /// `f_add(acc, f_mul(a, b))` lane by lane (the product, never exponent 255 toward zero, is
+    /// clamped as `F()` would leave it: unchanged).
+    #[inline(always)]
+    pub fn madd4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        out(op!("addps", f4(acc), op!("mulps", f4(a), f4(b))))
+    }
+    #[inline(always)]
+    pub fn msub4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        out(op!("subps", f4(acc), op!("mulps", f4(a), f4(b))))
+    }
+    #[inline(always)]
+    pub fn add(a: u32, b: u32) -> u32 {
+        out(op!("addss", f1(a), f1(b)))[0]
+    }
+    #[inline(always)]
+    pub fn sub(a: u32, b: u32) -> u32 {
+        out(op!("subss", f1(a), f1(b)))[0]
+    }
+    #[inline(always)]
+    pub fn mul(a: u32, b: u32) -> u32 {
+        out(op!("mulss", f1(a), f1(b)))[0]
+    }
+    /// `f_div`.
+    pub fn div(a: u32, b: u32) -> u32 {
+        if fzero(b) {
+            return ((a ^ b) & SIGN) | FMAX;
+        }
+        if fzero(a) {
+            return (a ^ b) & SIGN;
+        }
+        out(op!("divss", f1(a), f1(b)))[0]
+    }
+    /// `f_sqrt`.
+    pub fn sqrt(a: u32) -> u32 {
+        if fzero(a) {
+            return 0;
+        }
+        let x = f1(super::clamp(a) & 0x7FFF_FFFF);
+        out(op!("sqrtss", x, x))[0]
+    }
+    /// `ftoi`: the scaling multiply here, the rest (compares, truncation: no rounding) as the
+    /// software form.
+    pub fn ftoi(a: u32, shift: u32) -> u32 {
+        let mut x = super::clamp(a);
+        if shift != 0 {
+            x = mul(x, (127 + shift) << 23);
+        }
+        super::ftoi(x, 0)
+    }
+
+    /// `ftoi` on four lanes: `F()`, the scaling multiply (rounded), then CVTTPS2DQ (truncation:
+    /// no rounding; a denormal is 0 with DAZ or without), whose out-of-range answer 0x80000000
+    /// is the port's below -2^31, and 0x7FFFFFFF put where the value is at least 2^31.
+    #[inline(always)]
+    pub fn ftoi4(a: [u32; 4], shift: u32) -> [u32; 4] {
+        let mut x = f4(a);
+        if shift != 0 {
+            // SAFETY: SSE2
+            x = op!("mulps", x, unsafe { _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32)) });
+        }
+        // SAFETY: SSE2; 16 plain bytes either way
+        unsafe {
+            let r = _mm_cvttps_epi32(x);
+            let over = _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(2147483648.0)));
+            let r = _mm_or_si128(_mm_andnot_si128(over, r), _mm_and_si128(over, _mm_set1_epi32(0x7FFF_FFFF)));
+            std::mem::transmute::<__m128i, [u32; 4]>(r)
+        }
+    }
+
+    /// `itof` on four lanes: CVTDQ2PS (rounded: toward zero here), then the division by 2^shift
+    /// (exact).
+    #[inline(always)]
+    pub fn itof4(a: [u32; 4], shift: u32) -> [u32; 4] {
+        // SAFETY: an SSE2 conversion on registers; 16 plain bytes either way
+        let mut x: __m128 = unsafe {
+            let i = std::mem::transmute::<[u32; 4], __m128i>(a);
+            let mut x: __m128;
+            asm!("cvtdq2ps {x}, {i}", x = out(xmm_reg) x, i = in(xmm_reg) i, options(nomem, nostack, preserves_flags));
+            x
+        };
+        if shift != 0 {
+            // SAFETY: SSE2
+            x = op!("divps", x, unsafe { _mm_castsi128_ps(_mm_set1_epi32(((127 + shift) << 23) as i32)) });
+        }
+        out(x)
+    }
+}
+
+/// Elsewhere the software forms (the guard does nothing).
+#[cfg(not(target_arch = "x86_64"))]
+pub mod hw {
+    pub use super::{add, add4, div, ftoi, madd4, msub4, mul, mul4, sqrt, sub, sub4};
+    pub fn ftoi4(a: [u32; 4], shift: u32) -> [u32; 4] {
+        a.map(|v| super::ftoi(v, shift))
+    }
+    pub fn itof4(a: [u32; 4], shift: u32) -> [u32; 4] {
+        a.map(|v| super::itof(v, shift))
+    }
+    pub struct Rtz;
+    impl Rtz {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Rtz {
+            Rtz
+        }
+    }
+}
+
 /// The four-lane forms elsewhere: the scalar ones, lane by lane.
 #[cfg(not(target_arch = "x86_64"))]
 mod x4 {
