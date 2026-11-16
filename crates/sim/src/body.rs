@@ -194,6 +194,11 @@ impl Vu0 {
         (loaded > 0).then_some(Vu0 { vu })
     }
 
+    /// The interpreter itself (the collision's programs run on the same VU0 state).
+    pub fn vu(&mut self) -> &mut vu::Vu1 {
+        &mut self.vu
+    }
+
     /// `CQuat::Apply(in, out, 1)`: q into vf1, the point (w 0) into vf2, the program at 0x50, vf3.
     pub fn apply(&mut self, q: &Quat, p: [f32; 3]) -> Option<[f32; 3]> {
         let st = &mut self.vu.state;

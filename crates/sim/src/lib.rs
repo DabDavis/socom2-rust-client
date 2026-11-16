@@ -13,6 +13,7 @@
 //! `mreplay` compare only what is, and say which frames they could not take.
 
 pub mod body;
+pub mod collide;
 pub mod ctrl;
 pub mod mreplay;
 pub mod pad;
