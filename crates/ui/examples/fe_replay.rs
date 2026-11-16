@@ -44,11 +44,29 @@ fn main() {
     let mut before = snap(&fe);
     let (mut same, mut cmds_same, mut cmds) = (0, 0, 0);
     let mut first_diff = None;
+    // the run's first screen is CMenuState::Init's load: the same frame's Tick follows it
+    let boot = frames[..k].iter().all(|f| f.screens.is_empty());
+    if boot {
+        // the port's first frame lists every valve made since its start (global_valves.rdr's too)
+        before.clear();
+        // start-up state the front end does not make, taken from the record: lodLevel (a tuner's
+        // 100 over zVid's 1), NETCNF_REQUIRED (theNetwork's byte), NumMultiMissions
+        // (missionlist.rdr's newest versions, CMultiMissionList::Read)
+        for (n, v) in &frames[k].valves {
+            if matches!(n.as_str(), "NETCNF_REQUIRED" | "NumMultiMissions") {
+                let i = fe.z.valve_create(n.as_bytes(), 1);
+                fe.z.valves[i].value = *v;
+            }
+        }
+    }
     for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
         let n0 = fe.screens.len();
         if i == k {
             fe.load(screen.as_bytes());
             fe.render();
+            if boot {
+                fe.tick(f.dt, &f.pad);
+            }
         } else {
             fe.tick(f.dt, &f.pad);
         }
@@ -68,8 +86,16 @@ fn main() {
             fe.z.valves[i].value = *v;
             before.insert("mc_changed_slot".into(), *v);
         }
-        vch.retain(|(n, _)| n != "mc_changed_slot");
-        let mut pv: Vec<_> = f.valves.iter().filter(|(n, _)| n != "mc_changed_slot").cloned().collect();
+        // lodLevel: the video's (zVid_Init's Create("lodLevel", 1) after a tuner's 100 on the
+        // port's first frames), copied like the card's slot
+        if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "lodLevel") {
+            let i = fe.z.valve_create(b"lodLevel", 1);
+            fe.z.valves[i].value = *v;
+            before.insert("lodLevel".into(), *v);
+        }
+        let unread = |n: &str| n == "mc_changed_slot" || n == "lodLevel";
+        vch.retain(|(n, _)| !unread(n));
+        let mut pv: Vec<_> = f.valves.iter().filter(|(n, _)| !unread(n)).cloned().collect();
         pv.sort();
         vch.sort();
         // a valve the port lists new at 0 (made by a lookup) is not a change here

@@ -5,6 +5,7 @@
 //! the recorded field replayed from the same state: GS memory byte for byte, the displayed frame
 //! (the buffer the field drew, shown at F + 1) within 8 levels; port | rust | diff x4 PNGs.
 //!   cargo run --release -p client --example fe_draw -- REC_DIR OUT_DIR
+//! From the run's first screen (FE_FROM=dlgMenu.rdr: from that screen's load).
 //! Env: FE_SHIFT (field = the record frame's + shift; default 0), FE_VERBOSE (the refusals and
 //! the streams' differences), FE_ONLY=F (that field alone), FE_DUMP=DIR (each path's lines).
 //! Game-derived output: keep OUT_DIR outside every repository (~/.cache/socom-fe/rust).
@@ -31,7 +32,8 @@ fn main() {
     let mut fe = ui::fe::Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end");
     let mut seen = 0;
     let mut totals = (0usize, 0usize, 0usize);
-    ui::fe::record::replay(&mut fe, &frames, "dlgMenu.rdr", |fe, _, f| {
+    let start = std::env::var("FE_FROM").ok();
+    from_record(&mut fe, &frames, start.as_deref(), |fe, f| {
         while seen < fe.screens.len() {
             let name = fe.screens[seen].1.clone();
             if let Err(e) = front.screen(&name, &fe.s.design, &mut pipe) {
@@ -102,6 +104,14 @@ fn draw_field(
     port.feed_log = Some(vec![]);
     pipe.gs.feed_log = Some(vec![]);
     replay(&mut port, &field, &mut pr);
+    // the double buffer's parity as the port's run left it: from boot the intro's films and state
+    // pops swap in ways this side does not model (CMPEG's display, m_skip_swap), so the buffer the
+    // field's restore names (FRAME_1's FBP in its first PATH2 packet) is taken from the record
+    if let Some(fbp) = restore_fbp(&field) {
+        if pipe.zvid.display_buf != fbp {
+            std::mem::swap(&mut pipe.zvid.render_buf, &mut pipe.zvid.display_buf);
+        }
+    }
     // this side's: the last frame's swap, then the frame
     let ws = front.frame(menu, &fe.s.design, true, pipe);
     pipe.settle();
@@ -282,4 +292,68 @@ fn diff(a: &[String], b: &[String]) -> Vec<(char, String)> {
     out.extend(a[i..].iter().map(|l| ('-', l.clone())));
     out.extend(b[j..].iter().map(|l| ('+', l.clone())));
     out
+}
+
+/// The front end run on the record's frames from a screen's load (`None`: the run's first screen,
+/// CMenuState::Init's load, its scripts ticked in the same frame), as `ui`'s fe_replay runs it: the
+/// valves the record held before it, the card's unwritten slot and the start-up valves the front
+/// end does not make (NETCNF_REQUIRED, NumMultiMissions; lodLevel and mc_changed_slot each frame)
+/// taken from the record. `each` after every frame; false stops.
+fn from_record(fe: &mut ui::fe::Frontend, frames: &[ui::fe::record::Frame], screen: Option<&str>, mut each: impl FnMut(&mut ui::fe::Frontend, &ui::fe::record::Frame) -> bool) {
+    let k = match screen {
+        Some(s) => frames.iter().position(|f| f.screens.iter().any(|x| x == s)),
+        None => frames.iter().position(|f| !f.screens.is_empty()),
+    };
+    let Some(k) = k else { return };
+    let screen = frames[k].screens[0].clone();
+    for f in &frames[..k] {
+        for (n, v) in &f.valves {
+            let i = fe.z.valve_create(n.as_bytes(), 2);
+            fe.z.valves[i].value = *v;
+        }
+    }
+    fe.s.card.changed_slot = frames
+        .iter()
+        .flat_map(|f| &f.valves)
+        .find(|(n, v)| n == "mc_changed_slot" && *v != 0)
+        .map(|(_, v)| *v as i32);
+    let boot = frames[..k].iter().all(|f| f.screens.is_empty());
+    if boot {
+        for (n, v) in &frames[k].valves {
+            if matches!(n.as_str(), "NETCNF_REQUIRED" | "NumMultiMissions") {
+                let i = fe.z.valve_create(n.as_bytes(), 1);
+                fe.z.valves[i].value = *v;
+            }
+        }
+    }
+    fe.frame = k;
+    for (i, f) in frames.iter().enumerate().skip(k) {
+        if i == k {
+            fe.load(screen.as_bytes());
+            fe.render();
+            if boot {
+                fe.tick(f.dt, &f.pad);
+            }
+        } else {
+            fe.tick(f.dt, &f.pad);
+        }
+        for name in ["mc_changed_slot", "lodLevel"] {
+            if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == name) {
+                let x = fe.z.valve_create(name.as_bytes(), 1);
+                fe.z.valves[x].value = *v;
+            }
+        }
+        if !each(fe, f) {
+            break;
+        }
+    }
+}
+
+/// FRAME_1's FBP in the field's first PATH2 packet (the restore zVid_Swap sends), if it sets it.
+fn restore_fbp(field: &Field) -> Option<u32> {
+    let w = field.events.iter().find_map(|e| match e {
+        gs::record::Event::Data { path: 2, words } => Some(words),
+        _ => None,
+    })?;
+    w.chunks(4).skip(1).find(|q| q.len() == 4 && q[2] & 0xFF == 0x4C).map(|q| q[0] & 0x1FF)
 }

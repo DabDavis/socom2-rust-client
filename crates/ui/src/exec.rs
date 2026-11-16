@@ -207,6 +207,8 @@ pub struct Zanim {
     pub trace: Option<Vec<String>>,
     /// The first thing refused.
     pub refused: Option<String>,
+    /// The UI command being run's whole record (a parsed command's own fields: CompareValues').
+    pub ui_rec: Vec<u8>,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -1571,6 +1573,7 @@ impl Zanim {
             return true;
         };
         let g = self.name(a, arg as usize).map(<[u8]>::to_vec);
+        self.ui_rec = rec.clone();
         match host.ui_command(self, Some(handler.as_bytes()), g.as_deref()) {
             Some(d) => d,
             None => {

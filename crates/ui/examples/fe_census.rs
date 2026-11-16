@@ -15,7 +15,7 @@ fn main() {
     let mut last = String::new();
     let mut run = 0;
     let mut shown = 0;
-    let mut flush = |last: &str, run: usize, shown: &mut usize| {
+    let flush = |last: &str, run: usize, shown: &mut usize| {
         if !last.is_empty() && *shown < max {
             println!("{last}{}", if run > 1 { format!("  x{run}") } else { String::new() });
             *shown += 1;

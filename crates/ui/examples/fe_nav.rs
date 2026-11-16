@@ -78,9 +78,17 @@ fn main() {
         }
         prev = now;
         let n = fe.screens.len();
-        fe.tick(dt, &st);
+        let out = fe.tick(dt, &st);
         for s in &fe.screens[n..] {
             println!("{t:7.2} s: screen {}", String::from_utf8_lossy(&s.1));
+        }
+        if let ui::fe::Outcome::Deploy { mission, loadout } = &out {
+            println!("{t:7.2} s: DEPLOY {:?}", mission.as_deref().map(String::from_utf8_lossy));
+            for l in loadout {
+                let w: Vec<_> = l.weapons.iter().map(|w| String::from_utf8_lossy(&w.1).into_owned()).collect();
+                println!("  UiCharType{} ({}{}): {w:?}", l.index + 1, String::from_utf8_lossy(&l.base), if l.selected { ", selected" } else { "" });
+            }
+            break;
         }
         if let Some(r) = &fe.z.refused {
             println!("{t:7.2} s: refused: {r}");
