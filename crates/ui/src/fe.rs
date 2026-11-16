@@ -1,0 +1,626 @@
+//! The front end's frame: `CGameMenu` as `CMenuState::Tick` runs it (`zui/zui.cpp` Tick,
+//! HandlePad, SwitchMenu, LoadFromDesign's scripts, the focus; `zanim_menu.cpp` the menu stack
+//! and the UI command handlers the front end's path reaches; `ztwod/zui_2d.cpp` C2DButton's
+//! HandlePad and the 2D objects' commands).
+//!
+//! The pad is given as `CPad::m_state` (a KEY_STATE per button: up 0, falling 1, down 2,
+//! rising 3) and the frame's time as the game measured it; the sticks are taken as centred.
+//! What the front end reaches that is not modelled -- the pop-up's input, the soft keyboard, the
+//! film backgrounds' playing, handlers not written here -- is refused (`Zanim::refused`).
+
+use crate::design::{Action, Design, Spec};
+use crate::exec::{Arg, Host, NodeId, Zanim};
+use crate::menu::{Kind, Menu};
+use crate::zanim::Set as SetData;
+
+/// `PAD_BUTTON`s.
+pub mod pad {
+    pub const START: usize = 0;
+    pub const RIGHT: usize = 2;
+    pub const LEFT: usize = 3;
+    pub const UP: usize = 4;
+    pub const DOWN: usize = 5;
+    pub const TRIANGLE: usize = 6;
+    pub const CIRCLE: usize = 7;
+    pub const SQUARE: usize = 8;
+    pub const CROSS: usize = 9;
+}
+
+/// A KEY_STATE per button.
+pub type Pad = [u8; 16];
+
+/// `CMenuStack`'s entries (`m_entries`, `m_top`, `m_count`) and history.
+#[derive(Clone, Debug, Default)]
+pub struct MenuStack {
+    entries: Vec<(i32, Vec<u8>)>,
+    top: i32,
+    count: i32,
+    pub history: Vec<Vec<u8>>,
+}
+
+impl MenuStack {
+    fn new() -> MenuStack {
+        MenuStack {
+            entries: vec![(-1, vec![]); 40],
+            top: 0,
+            count: 0,
+            history: vec![],
+        }
+    }
+    fn push(&mut self, id: i32, arg: &[u8]) {
+        self.top += 1;
+        self.entries[self.top as usize] = (id, arg.to_vec());
+        self.count += 1;
+    }
+    fn top(&self) -> &(i32, Vec<u8>) {
+        &self.entries[self.top as usize]
+    }
+    /// `HandleCommand`.
+    fn handle(&mut self) {
+        let t = self.top as usize;
+        self.entries[t].1.clear();
+        match self.entries[t].0 {
+            -1 => {}
+            0 => self.entries[t].0 = -1,
+            1 => self.top -= 1,
+            _ => {
+                self.entries[t].0 = -1;
+                self.top -= 1;
+            }
+        }
+        self.count -= 1;
+    }
+    /// `Back`.
+    fn back(&mut self) {
+        if let Some(p) = self.history.pop() {
+            self.push(5, &p);
+        }
+    }
+}
+
+/// The memory card as the port's run finds it: inserted, formatted, empty at first.
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub dirs: Vec<Vec<u8>>,
+    /// What `HasChanged(1, &slot)` leaves in the slot for an unchanged card: the port's answer is
+    /// a value the call does not write (141 on its runs), not modelled -- given by the caller,
+    /// else the valve is made and left as it is.
+    pub changed_slot: Option<i32>,
+}
+
+/// The scene the scripts work on: the menu's tree, its world's model nodes (under `world`, a node
+/// outside the menu's walk), the stack, the fade.
+pub struct Scene {
+    pub menu: Menu,
+    pub design: Design,
+    pub world: NodeId,
+    pub stack: MenuStack,
+    pub card: Card,
+    /// `m_fadeSteps`, `m_ReaderName`, `m_900`, the fader's `GetTrans()`.
+    pub fade_steps: i32,
+    pub reader: Vec<u8>,
+    pub suspend: f32,
+    pub fader_trans: f32,
+    /// The text each 2D object was set to by a script (`SetString` / `SetStringId`).
+    pub captions: Vec<Option<Caption>>,
+    /// The film background: `m_has_mpeg_background`, `m_movierunning`, `m_loopMPEG`.
+    pub film: (bool, bool, bool),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Caption {
+    Text(Vec<u8>),
+    Id(u16),
+}
+
+/// The front end: the scripts and the scene.
+pub struct Frontend {
+    pub z: Zanim,
+    pub s: Scene,
+    pub zar: Vec<SetData>,
+    /// `m_904`: the script libraries loaded.
+    sets: Vec<Vec<u8>>,
+    /// The screens loaded, by the frame they were loaded in.
+    pub screens: Vec<(usize, Vec<u8>)>,
+    pub frame: usize,
+    /// The design reader: a dialog's name to its design (its libraries loaded).
+    pub designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+    /// `CNode::CreateInstance(name)`'s model: the library model's tree.
+    pub models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
+    /// Each world node's model node (the instance's tree as the library holds it), by menu node.
+    pub model_nodes: Vec<(NodeId, gamez::node::Node)>,
+}
+
+impl Host for Scene {
+    fn database_node(&mut self, name: &[u8], scope: u8) -> Option<NodeId> {
+        let m = &self.menu;
+        let mut node = None;
+        if scope == 3 || scope == 0 {
+            node = m.find_child(self.world, name, true);
+        }
+        if node.is_none() && scope == 4 {
+            node = m.find_child(m.top, name, true);
+        }
+        node
+    }
+    fn find_child(&mut self, parent: NodeId, name: &[u8]) -> Option<NodeId> {
+        self.menu.find_child(parent, name, true)
+    }
+    fn set_active(&mut self, n: NodeId, on: bool) {
+        self.menu.nodes[n].active = on;
+    }
+    fn active(&self, n: NodeId) -> bool {
+        self.menu.nodes[n].active
+    }
+    fn opacity(&self, n: NodeId) -> f32 {
+        self.menu.nodes[n].opacity
+    }
+    fn set_opacity(&mut self, n: NodeId, o: f32) {
+        self.menu.nodes[n].opacity = o;
+    }
+    fn position(&self, n: NodeId) -> [f32; 3] {
+        let m = &self.menu.nodes[n].matrix;
+        [m[12], m[13], m[14]]
+    }
+    fn set_position(&mut self, n: NodeId, p: [f32; 3]) {
+        self.menu.set_position(n, p[0], p[1], p[2]);
+    }
+    fn has_c2d(&self, n: NodeId) -> bool {
+        self.menu.nodes[n].visual.is_some()
+    }
+    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, ty: u8, arg: u16, string_id: u16) -> Option<bool> {
+        let o = self.menu.nodes[n].visual?;
+        // C2D::GetZAnimCmdType(0): GetUICommandType(0), the count of types (232)
+        let rel = ty as i32 - 232;
+        let a = z.cur_anim?;
+        let name = |z: &Zanim| z.name(a, arg as usize).map(<[u8]>::to_vec);
+        let valve_text = |z: &mut Zanim| {
+            let nm = z.name(a, arg as usize).map(<[u8]>::to_vec);
+            match nm.filter(|n| !n.is_empty()) {
+                Some(n) => {
+                    let v = z.valve_create(&n, 1);
+                    z.valves[v].value.to_string().into_bytes()
+                }
+                None => b"0".to_vec(),
+            }
+        };
+        match (&self.menu.objs[o].kind, rel) {
+            (Kind::Text, 1) => {
+                self.captions[o] = Some(if string_id != 0 {
+                    Caption::Id(string_id)
+                } else {
+                    Caption::Text(name(z).unwrap_or_default())
+                });
+                Some(true)
+            }
+            (Kind::Text, 2) | (Kind::Button, 2) => {
+                self.captions[o] = Some(Caption::Text(valve_text(z)));
+                Some(true)
+            }
+            (Kind::Button, 1) => {
+                if let Some(t) = name(z) {
+                    self.captions[o] = Some(Caption::Text(t));
+                }
+                Some(true)
+            }
+            (Kind::Text | Kind::Button | Kind::Image | Kind::Background { .. } | Kind::Fader, _) => None,
+            (k, _) => {
+                let k = format!("{k:?}");
+                z.refused.get_or_insert(format!("a 2D command {ty} to a {k}"));
+                Some(true)
+            }
+        }
+    }
+    fn ui_command(&mut self, z: &mut Zanim, verb: Option<&[u8]>, arg: Option<&[u8]>) -> Option<bool> {
+        let a = z.cur_anim?;
+        let Some(verb) = verb else { return None };
+        // ArgText: INPUT_STRING is the anim's string argument
+        let text: Option<Vec<u8>> = match arg {
+            Some(b"INPUT_STRING") => z.arg_str(a).map(<[u8]>::to_vec),
+            x => x.map(<[u8]>::to_vec),
+        };
+        let t = text.clone().unwrap_or_default();
+        let v = verb.to_ascii_uppercase();
+        Some(match &v[..] {
+            b"SUSPENDMENUINPUT" => {
+                self.suspend = atof(&t);
+                true
+            }
+            b"ACTIVATEBUTTON" => {
+                self.stack.push(6, &t);
+                true
+            }
+            b"ENABLEBUTTON" => {
+                self.stack.push(7, &t);
+                true
+            }
+            b"DISABLEBUTTON" => {
+                self.stack.push(8, &t);
+                true
+            }
+            b"SWITCHMENU" => {
+                if t == b"PREVIOUS_SCREEN" {
+                    self.stack.back();
+                } else if self.stack.history.last().is_some_and(|p| p.eq_ignore_ascii_case(&t)) {
+                    self.stack.back();
+                } else {
+                    self.stack.push(2, &t);
+                }
+                true
+            }
+            b"FLUSHMENUHISTORY" => {
+                self.stack.history.clear();
+                true
+            }
+            b"GETNUMSAVEDGAMES" => {
+                // no SaveGame<n> on the card
+                let v = z.valve_create(arg.unwrap_or_default(), 2);
+                z.set_valve(v, 0);
+                true
+            }
+            // state the front end's frames do not show (career stats, aim assist, streams,
+            // the mission's memory, the options' store)
+            b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
+            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" => true,
+            b"MC_CHANGED" => {
+                // HasChanged(1, &slot): an unchanged card
+                let v = z.valve_create(b"mc_changed_slot", 1);
+                if let Some(x) = self.card.changed_slot {
+                    z.set_valve(v, x);
+                }
+                false
+            }
+            b"MC_EXISTS" => t == b".." || self.card.dirs.contains(&t),
+            b"MC_CHDIR" | b"MC_CHPORT" => true,
+            b"MC_MKDIR" => {
+                self.card.dirs.push(t);
+                true
+            }
+            b"ISMEMCARDINSERTED" | b"ISMEMCARDFORMATTED" | b"ISSPACEFORSAVEGAMEFILE" => true,
+            b"KILLPOPUP" => {
+                if let Some(p) = self.menu.popup {
+                    self.menu.nodes[p].active = false;
+                }
+                true
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// `atof`'s prefix.
+fn atof(s: &[u8]) -> f32 {
+    let t: String = s
+        .iter()
+        .map(|&c| c as char)
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == '+')
+        .collect();
+    t.parse::<f64>().unwrap_or(0.0) as f32
+}
+
+impl Frontend {
+    pub fn new(
+        zar: Vec<SetData>,
+        designs: Box<dyn FnMut(&[u8]) -> Option<Design>>,
+        models: Box<dyn FnMut(&[u8]) -> Option<gamez::node::Node>>,
+    ) -> Frontend {
+        let mut menu = Menu::new();
+        menu.nodes.push(crate::menu::Node::new_named(b"ui"));
+        let world = menu.nodes.len() - 1;
+        Frontend {
+            z: Zanim::new(),
+            s: Scene {
+                menu,
+                design: Design::default(),
+                world,
+                stack: MenuStack::new(),
+                card: Card { dirs: vec![], changed_slot: None },
+                fade_steps: -1,
+                reader: vec![],
+                suspend: 0.0,
+                fader_trans: 128.0,
+                captions: vec![],
+                film: (false, false, false),
+            },
+            zar,
+            sets: vec![],
+            screens: vec![],
+            frame: 0,
+            designs,
+            models,
+            model_nodes: vec![],
+        }
+    }
+
+    /// `CGameMenu::Clear`'s scripts: the sets stopped and unloaded.
+    fn clear(&mut self) {
+        for n in std::mem::take(&mut self.sets) {
+            self.z.unload_set(&mut self.s, &n);
+        }
+    }
+
+    /// `SwitchMenu(name)` past its fade: the menu cleared and the design loaded (`LoadDesign`,
+    /// `LoadFromDesign`: the nodes, the models, the scripts started, ONSTART run, the focus).
+    pub fn load(&mut self, name: &[u8]) {
+        self.clear();
+        self.s.fader_trans = 128.0;
+        let Some(d) = (self.designs)(name) else {
+            self.z.refused.get_or_insert(format!("the design {:?}", String::from_utf8_lossy(name)));
+            return;
+        };
+        self.s.reader = name.to_vec();
+        self.screens.push((self.frame, name.to_vec()));
+        let world = self.s.world;
+        let mut menu = Menu::load_from_design(&d, &|_| true);
+        // the world's node (outside the walk) and the models PrepModels makes, by their names
+        menu.nodes.push(crate::menu::Node::new_named(b"ui"));
+        let w = menu.nodes.len() - 1;
+        let _ = world;
+        self.model_nodes.clear();
+        for m in &d.models {
+            if m.use_model_uivar {
+                self.z.refused.get_or_insert("a model named by a UI variable".into());
+                continue;
+            }
+            let Some(tree) = (self.models)(&m.model) else { continue };
+            let n = add_tree(&mut menu, w, &tree, &mut self.model_nodes);
+            menu.nodes[n].name = m.name.clone();
+            menu.set_position(n, 320.0 + m.azimuth, m.elev, 320.0 - m.distance);
+        }
+        self.s.world = w;
+        self.s.captions = vec![None; menu.objs.len()];
+        // LoadFromDesign's focus ran inside load_from_design, after the scripts here: the
+        // ONACTIVATE actions it set off wait until the scripts are up
+        let early = std::mem::take(&mut menu.activated);
+        self.s.menu = menu;
+        let has_anims = !d.actions.is_empty();
+        self.s.design = d;
+        if has_anims {
+            for lib in self.s.design.scripts.clone() {
+                self.z.load_set(&self.zar, &lib);
+                if let Some(si) = self.z.set_index(&lib, false) {
+                    self.sets.push(lib.clone());
+                    self.z.start_set(&mut self.s, si);
+                }
+            }
+            self.run_event(0, None);
+        } else {
+            self.s.fader_trans = 0.0;
+        }
+        self.s.menu.activated = early;
+        self.run_activated();
+        // the film background: CMPEG::Run opens it and answers 1; the port's libmpeg ends every
+        // film at once (sceMpegIsEnd), so TickMPEG finds it done on the next frame
+        let ty = self.s.design.background_type;
+        self.s.film = (false, false, false);
+        if ty == 1 || ty == 2 {
+            self.s.film = (true, true, ty == 2);
+        }
+        if self.s.film.0 && !self.s.film.1 {
+            self.run_event(3, None);
+        }
+    }
+
+    /// The ONACTIVATE actions of the buttons made active.
+    fn run_activated(&mut self) {
+        for o in std::mem::take(&mut self.s.menu.activated) {
+            let acts = button_actions(&self.s.menu, o);
+            for a in acts.iter().filter(|a| a.event && a.code == 2) {
+                self.run_action(a);
+            }
+        }
+    }
+
+    fn run_action(&mut self, a: &Action) {
+        let Some(name) = &a.animation else { return };
+        if let Some(an) = self.z.get_anim(name) {
+            let args = a.argument.as_ref().map(|s| vec![Arg::Str(s.clone())]);
+            self.z.activate(&mut self.s, an, args);
+        }
+    }
+
+    /// `RunEventAnim(event, arg)`.
+    pub fn run_event(&mut self, event: u8, arg: Option<&[u8]>) -> bool {
+        let mut ran = false;
+        for a in self.s.design.actions.clone().iter().filter(|a| a.event && a.code == event) {
+            let Some(name) = &a.animation else { continue };
+            if let Some(an) = self.z.get_anim(name) {
+                let args = arg
+                    .map(<[u8]>::to_vec)
+                    .or(a.argument.clone())
+                    .map(|s| vec![Arg::Str(s)]);
+                self.z.activate(&mut self.s, an, args);
+                ran = true;
+            }
+        }
+        ran
+    }
+
+    /// `SwitchMenu(name)`.
+    fn switch_menu(&mut self, name: &[u8]) {
+        if self.s.fade_steps <= -1 {
+            self.s.fade_steps = 3;
+            self.s.reader = name.to_vec();
+            return;
+        }
+        if self.s.fade_steps > 0 {
+            if self.s.fader_trans == 128.0 || name == b"REBOOT" {
+                let b = self.s.menu.back;
+                self.s.menu.nodes[b].active = false;
+                self.s.fade_steps -= 1;
+            }
+            return;
+        }
+        let b = self.s.menu.back;
+        self.s.menu.nodes[b].active = true;
+        self.s.fade_steps = -1;
+        if matches!(name, b"LOAD_SCREEN" | b"POP_TO_MENU_STATE" | b"MENU_SCREEN" | b"SHUTDOWN" | b"REBOOT") {
+            self.screens.push((self.frame, name.to_vec()));
+            self.z.refused.get_or_insert(format!("the game state {:?}", String::from_utf8_lossy(name)));
+            return;
+        }
+        self.load(name);
+    }
+
+    /// `CMenuState::Tick`'s menu part: `CGameMenu::Tick(dT)` with the pad read this frame.
+    pub fn tick(&mut self, dt: f32, pad: &Pad) {
+        self.tick_menu(dt, pad);
+        self.render();
+        self.frame += 1;
+    }
+
+    /// The frame's UI walk (`RenderUiNode(backplane)`, `DrawForeplane`) as far as the scripts see
+    /// it: each drawn object's transparency `C2DVisual::Render` sets (the fader's is what the fade
+    /// waits on).
+    pub fn render(&mut self) {
+        let m = &self.s.menu;
+        let mut draws = m.walk(m.back);
+        draws.extend(m.walk(m.fore));
+        let fader_obj = m.fader.and_then(|f| m.nodes[f].visual);
+        for d in draws {
+            if let Some(t) = d.trans {
+                if Some(d.obj) == fader_obj {
+                    self.s.fader_trans = t;
+                }
+            }
+        }
+    }
+
+    fn tick_menu(&mut self, dt: f32, pad: &Pad) {
+        // CGameMenu::TickMPEG (the port's films done at once): ONMPEGEND, then looped or ended
+        if self.s.film.0 && self.s.film.1 {
+            self.run_event(3, None);
+            self.s.film.1 = self.s.film.2;
+        }
+        let fader = self.s.menu.fader;
+        let mut opacity = fader.map_or(0.99, |f| self.s.menu.nodes[f].opacity);
+        if self.s.fade_steps >= 0 && self.s.fader_trans == 128.0 {
+            let r = self.s.reader.clone();
+            self.switch_menu(&r);
+            return;
+        }
+        if self.s.suspend > 0.0 {
+            self.s.suspend -= dt;
+        } else if self.s.fade_steps < 0 {
+            self.handle_pad(pad);
+        }
+        let dt = dt.min(0.05);
+        self.z.sched_tick(&mut self.s, dt);
+        self.run_activated();
+        if self.s.fade_steps >= 0 {
+            opacity += 2.0 * dt;
+            if !(opacity < 0.99) {
+                opacity = 0.99;
+                self.s.fader_trans = 128.0;
+            }
+            if let Some(f) = self.s.menu.fader {
+                self.s.menu.nodes[f].opacity = opacity;
+            }
+        }
+        while self.s.stack.count > 0 {
+            let (id, arg) = self.s.stack.top().clone();
+            match id {
+                2 => {
+                    let r = self.s.reader.clone();
+                    self.s.stack.history.push(r);
+                    self.switch_menu(&arg);
+                    self.s.stack.handle();
+                    return;
+                }
+                5 => self.switch_menu(&arg),
+                6 => {
+                    self.s.menu.make_button_active(&arg);
+                    self.run_activated();
+                }
+                7 | 8 => {
+                    let top = self.s.menu.top;
+                    if let Some(n) = self.s.menu.find_child(top, &arg, true) {
+                        if let Some(o) = self.s.menu.nodes[n].visual {
+                            self.s.menu.set_can_input(o, id == 7);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.s.stack.handle();
+        }
+        // the pop-up's tick, the objects' and buttons' ticks (pulses, the pressed state's end):
+        // their pictures, not the scripts'
+    }
+
+    /// `HandlePad`.
+    fn handle_pad(&mut self, pad: &Pad) {
+        if let Some(p) = self.s.menu.popup {
+            if self.s.menu.nodes[p].active {
+                if pad.iter().any(|&s| s != 0) {
+                    self.z.refused.get_or_insert("the pop-up's input".into());
+                }
+                return;
+            }
+        }
+        // m_buttons.HandlePad(pad, m_activeButton): the active control's
+        let m = &self.s.menu;
+        if let Some(&o) = m.buttons.get(m.active_button) {
+            if m.can_input[o] {
+                match &m.objs[o].kind {
+                    Kind::Button => {
+                        let acts = button_actions(m, o);
+                        if pad[pad::CROSS] == 1 {
+                            self.s.menu.set_pressed(o);
+                        }
+                        for a in acts.iter().filter(|a| !a.event) {
+                            if a.state == pad[a.code as usize & 15] {
+                                self.run_action(a);
+                                return;
+                            }
+                        }
+                    }
+                    Kind::Text | Kind::Image => {}
+                    k => {
+                        if pad.iter().any(|&s| s == 1) {
+                            let k = format!("{k:?}");
+                            self.z.refused.get_or_insert(format!("the input of a {k}"));
+                        }
+                    }
+                }
+            }
+        }
+        for a in self.s.design.actions.clone().iter().filter(|a| !a.event) {
+            if a.state == pad[a.code as usize & 15] {
+                let Some(name) = &a.animation else { return };
+                let Some(an) = self.z.get_anim(name) else { return };
+                let args = a.argument.as_ref().map(|s| vec![Arg::Str(s.clone())]);
+                self.z.activate(&mut self.s, an, args);
+                return;
+            }
+        }
+        if pad[pad::DOWN] == 1 {
+            self.s.menu.make_next_button_active();
+            self.run_activated();
+        } else if pad[pad::UP] == 1 {
+            self.s.menu.make_prev_button_active();
+            self.run_activated();
+        }
+    }
+}
+
+/// A model's tree as menu nodes (names; the instance's own matrices are the renderer's).
+fn add_tree(menu: &mut Menu, parent: NodeId, t: &gamez::node::Node, out: &mut Vec<(NodeId, gamez::node::Node)>) -> NodeId {
+    menu.nodes.push(crate::menu::Node::new_named(&t.name));
+    let n = menu.nodes.len() - 1;
+    menu.add_child(parent, n);
+    let mut plain = t.clone();
+    plain.children.clear();
+    out.push((n, plain));
+    for c in &t.children {
+        add_tree(menu, n, c, out);
+    }
+    n
+}
+
+fn button_actions(m: &Menu, o: usize) -> Vec<Action> {
+    match m.objs[o].obj.as_ref().map(|x| &x.spec) {
+        Some(Spec::Button { actions, .. }) => actions.clone(),
+        _ => vec![],
+    }
+}

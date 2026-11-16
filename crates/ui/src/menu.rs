@@ -50,6 +50,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// A node of that name (identity matrix, opaque, active, no visual).
+    pub fn new_named(name: &[u8]) -> Node {
+        Node::new(name)
+    }
+
     fn new(name: &[u8]) -> Node {
         Node {
             name: name.to_vec(),
@@ -119,6 +124,9 @@ pub struct Menu {
     pub active_button: usize,
     /// Each object's `CanHandleInput` (C2D's constructor sets it; a TEXT's LoadSpec clears it).
     pub can_input: Vec<bool>,
+    /// The buttons `SetActive` made active, in order: their ONACTIVATE actions (event 2) are the
+    /// caller's to run (`exec`), which drains this.
+    pub activated: Vec<usize>,
 }
 
 impl Default for Menu {
@@ -151,6 +159,7 @@ impl Menu {
             buttons: vec![],
             active_button: 0,
             can_input: vec![],
+            activated: vec![],
         };
         m.back = m.create(b"CGameMenu backplane");
         m.fore = m.create(b"CGameMenu foreplane");
@@ -209,7 +218,9 @@ impl Menu {
     /// `AddNode(obj, mgr, parent)`: a node with the object's visual, under the parent.
     fn add_node(&mut self, kind: Kind, obj: Option<Obj>, parent: usize) -> usize {
         let node = self.create(b"Add2dNode");
-        let text = kind == Kind::Text;
+        // a TEXT's LoadSpec clears it, and CPlainBmp's constructor (an IMAGE, the fader, the
+        // background)
+        let text = matches!(kind, Kind::Text | Kind::Image | Kind::Fader | Kind::Background { .. });
         self.objs.push(Obj2d {
             kind,
             obj,
@@ -297,6 +308,21 @@ impl Menu {
     pub fn set_active(&mut self, o: usize) {
         if self.objs[o].kind == Kind::Button && self.can_input[o] {
             self.objs[o].state = ACTIVE;
+            self.activated.push(o);
+        }
+    }
+
+    /// `SetCanHandleInput(val)`: a button's on shows NORMAL unless pressed or active, off DISABLED.
+    pub fn set_can_input(&mut self, o: usize, val: bool) {
+        self.can_input[o] = val;
+        if self.objs[o].kind == Kind::Button {
+            if val {
+                if self.objs[o].state != PRESSED && self.objs[o].state != ACTIVE {
+                    self.objs[o].state = NORMAL;
+                }
+            } else {
+                self.objs[o].state = DISABLED;
+            }
         }
     }
 

@@ -163,6 +163,9 @@ pub struct Anim {
     pub name_index: Vec<u16>,
     pub seq_data: Vec<u8>,
     pub seqs: Vec<Seq>,
+    /// `Node_Ref_List`: each `_zanim_node_ref`'s bit word (its node pointer, the second word, is
+    /// cleared at load).
+    pub node_refs: Vec<u32>,
 }
 
 /// A `CZAnimSet`: its names and anims.
@@ -288,11 +291,23 @@ pub fn load(files: &mut Files, path: &str) -> Option<Vec<Set>> {
                     vec![]
                 };
                 let seqs = sequences(&seq_data)?;
+                let nr = count(&z, a, b"Node_Ref_Count");
+                let node_refs = if nr > 0 {
+                    fetch(&z, a, b"Node_Ref_List")
+                        .unwrap_or_default()
+                        .chunks_exact(8)
+                        .take(nr as usize)
+                        .map(|c| u32::from_le_bytes(c[..4].try_into().unwrap()))
+                        .collect()
+                } else {
+                    vec![]
+                };
                 anims.push(Anim {
                     params,
                     name_index,
                     seq_data,
                     seqs,
+                    node_refs,
                 });
             }
         }

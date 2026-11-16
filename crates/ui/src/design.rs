@@ -604,7 +604,7 @@ pub struct Model {
 }
 
 /// A `CGameDlgDesign`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Design {
     pub libraries: Vec<Vec<u8>>,
     pub font: Vec<u8>,
