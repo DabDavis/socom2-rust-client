@@ -28,6 +28,8 @@ pub struct Dyn {
     pub max_slope_cos: f32,
     pub step_height: f32,
     pub gravity: f32,
+    /// `m_groundTouchDistance` (theCharacterDynamics + 0x14: func_0059AD30's air height).
+    pub ground_touch: f32,
 }
 
 /// dynamics.rdr's `max_slope`, `step_height`, `gravity`; `None` without the tags (the constructor's
@@ -41,6 +43,7 @@ pub fn dynamics(files: &mut gamez::files::Files) -> Option<Dyn> {
         max_slope_cos: (0.017453292f32 * slope).cos(),
         step_height: f(b"step_height")?,
         gravity: f(b"gravity")?,
+        ground_touch: f(b"ground_touch_distance")?,
     })
 }
 
@@ -468,7 +471,8 @@ pub struct CnpIn {
 /// `CZSealBody::SealGetAltitude` (seal_env.cpp) and `SealProcessAltitude`'s choice: every ground hit
 /// under the point (`CWorld::GetAltitudes`: type 2, no characters, no node ignored), volumetric ones
 /// skipped, the highest no more than `f` over the point -- else the lowest -- and none over 20 above
-/// the node. A liquid's hit (HandleWater) is refused; the SEALs underfoot are not in this world.
+/// the node. A liquid's hit goes to HandleWater (its state is not kept here); the SEALs underfoot are
+/// not in this world.
 pub fn seal_get_altitude(
     pos: &P,
     f: f32,
@@ -479,16 +483,21 @@ pub fn seal_get_altitude(
 ) -> Result<Option<Hit>, &'static str> {
     let mut s = Set { word0: 2, tail: *pos, tip: *pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
     col.altitude(vu0, &mut s, std::ptr::null());
+    process_altitude(&s.hits, pos, f, node_y, m)
+}
+
+/// `SealProcessAltitude`'s choice over a set's hits (the side effects -- smoke, gas, the region --
+/// change no place).
+pub fn process_altitude(hits: &[Hit], pos: &P, f: f32, node_y: f32, m: &Materials) -> Result<Option<Hit>, &'static str> {
     let top = pos[1] + f;
     let mut best: Option<&Hit> = None;
     let mut lowest: Option<&Hit> = None;
-    for h in &s.hits {
+    for h in hits {
         let mat = m.ex(m.of_poly(h.material()));
-        if mat.volumetric {
+        // a volumetric hit's smoke and gas, a liquid's water (HandleWater: m_inwater, the depth,
+        // the ripples) are kept by the game apart: neither is a ground
+        if mat.volumetric || mat.liquid {
             continue;
-        }
-        if mat.liquid {
-            return Err("a liquid underfoot (HandleWater)");
         }
         let y = h.pos[1];
         if y <= top && best.is_none_or(|b| !(y < b.pos[1])) {
@@ -726,6 +735,19 @@ pub struct ChainReport {
     pub pos_same: usize,
     pub pos_first_diff: Option<(usize, String)>,
     pub held_same: usize,
+    /// the height: `m_gunner_pos.y = func_0059AFD0` -- `m_alt` on the plain path (not 0x3DEF08, no
+    /// bit 9, not 0x57B510, no `m_fix_skel_y`); the record's `m_alt` as PostPreTick left it
+    pub y_same: usize,
+    pub y_other_path: usize,
+    pub y_first_diff: Option<(usize, String)>,
+    /// PostTick's ground answer (func_005B0420 on the player's down probe: SealProcessAltitude,
+    /// func_0059AD30's ground probe func_0054A8B0 into `m_1100`, the landed SEAL's `m_alt`) against
+    /// the `e` line's `m_alt` and `m_1100`
+    pub alt_same: usize,
+    pub alt_first_diff: Option<(usize, String)>,
+    pub held_1100_same: usize,
+    pub held_1100_first_diff: Option<(usize, String)>,
+    pub ground_probes: usize,
     pub refused: std::collections::BTreeMap<&'static str, usize>,
     pub first_refused: Option<(usize, &'static str)>,
 }
@@ -851,6 +873,55 @@ pub fn run_chain(
             continue;
         }
         let o = step(&i, d, m, col, vu0);
+        let plain = i.ib & (ib::EF08 | ib::F57B510) == 0 && !cpp.bit9 && !cpp.fix_skel_y;
+        if !plain {
+            r.y_other_path += 1;
+        } else if dpp.gunner_pos[1].to_bits() == cpp.alt.to_bits() {
+            r.y_same += 1;
+        } else if r.y_first_diff.is_none() {
+            r.y_first_diff = Some((f.n, format!("m_alt {}, the port's y {}", cpp.alt, dpp.gunner_pos[1])));
+        }
+        // PostTick's ground answer
+        let (Some(e), Some(dpq)) = (&f.phases[4], &dl.pq) else { continue };
+        let (Some(epp), Some(epq)) = (&e.pp, &e.pq) else { continue };
+        // the down probes' batch runs after PrePostTick (its [di] B lines after the d line)
+        let dlines: Vec<crate::collide::DiLine> = f
+            .di
+            .iter()
+            .filter(|(seen, _)| *seen == 4)
+            .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+            .filter(|x| x.kind == b'B')
+            .collect();
+        let mut dsets: Vec<Set> = dlines.iter().map(|x| x.set.clone()).collect();
+        let dign: Vec<*const gamez::node::Node> = dsets.iter().map(|_| std::ptr::null()).collect();
+        col.batch(vu0, &mut dsets, &dign);
+        let down: Vec<&Set> = dsets
+            .iter()
+            .filter(|s| s.ty() == 1 && s.ignore.as_deref() == Some(b"player".as_slice()))
+            .collect();
+        match ground_answer(down.first().copied(), dl, dpp, dpq, &i.ib, d, m, col, vu0) {
+            Err(why) => refuse(&mut r, f.n, why),
+            Ok((alt, h1100)) => {
+                if alt.to_bits() == epp.alt.to_bits() {
+                    r.alt_same += 1;
+                } else if r.alt_first_diff.is_none() {
+                    r.alt_first_diff = Some((f.n, format!("m_alt {alt}, the port's {}", epp.alt)));
+                }
+                r.ground_probes += h1100.1 as usize;
+                let ok = match h1100.0 {
+                    None => !epp.held[0],
+                    Some((p, n)) => epp.held[0] && bits(&p) == bits(&epq.m_1100_pos) && bits(&n) == bits(&epq.m_1100_norm),
+                };
+                if ok {
+                    r.held_1100_same += 1;
+                } else if r.held_1100_first_diff.is_none() {
+                    r.held_1100_first_diff = Some((
+                        f.n,
+                        format!("m_1100 {:?}, the port's {} {:?} {:?}", h1100.0, epp.held[0], epq.m_1100_pos, epq.m_1100_norm),
+                    ));
+                }
+            }
+        }
         if o.gunner_xz.is_some_and(|g| bits(&g) == bits(&[dpp.gunner_pos[0], dpp.gunner_pos[2]])) {
             r.pos_same += 1;
         } else if r.pos_first_diff.is_none() {
@@ -859,4 +930,77 @@ pub fn run_chain(
         }
     }
     r
+}
+
+/// PostTick's ground answer (`func_005B0420`) for the plain walk: the down probe's hit chosen
+/// (SealProcessAltitude at its tail, 1 over), `func_0059AD30` over it -- off the ground (`m_alt`
+/// under the hit by the touch distance) airborne, else the ground probe (`func_0054A8B0`) when the
+/// ground rises more than 5 (3 prone) -- and a landed SEAL's `m_alt` the hit's height and its
+/// material's FOOT_STEP_OFFSET (`m_1100` let go unless prone). The `m_alt` and `m_1100` after it, and
+/// whether the ground probe was asked.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ground_answer(
+    down: Option<&Set>,
+    dl: &crate::record::Phase,
+    dpp: &crate::record::Pp,
+    dpq: &crate::record::Pq,
+    ibits: &u32,
+    d: &Dyn,
+    m: &Materials,
+    col: &mut Collide,
+    vu0: &mut crate::body::Vu0,
+) -> Result<(f32, (Option<(P, P)>, bool)), &'static str> {
+    let mut alt = dpp.alt;
+    let mut h1100 = dpp.held[0].then_some((dpq.m_1100_pos, dpq.m_1100_norm));
+    if dl.quad.as_ref().is_some_and(|q| q.skip_move) {
+        return Err("the ground answer skipped (m_1060_bit11)");
+    }
+    let Some(down) = down else { return Err("no down probe (m_down_di)") };
+    let node_y = dpp.gunner_pos[1];
+    let Some(hit) = process_altitude(&down.hits, &down.tail, 1.0, node_y, m)? else {
+        return Err("no ground under the down probe");
+    };
+    if ibits & ib::EF08 != 0 || dpp.bit9 {
+        return Err("the fall's landing (0x3DEF08, bit 9)");
+    }
+    let mut landed = dpq.landed;
+    let mut probed = false;
+    if !dpq.airborne {
+        let pos = hit.pos;
+        if !(alt < pos[1] + d.ground_touch) {
+            return Err("off the ground (airborne)");
+        } else if ibits & ib::F57B510 == 0 {
+            let dd = if dl.st == 2 { 3.0 } else { 5.0 };
+            if !(alt <= pos[1] + dd) {
+                // func_0054A8B0: from 2.5 under the SEAL along its step flat (five long when all but
+                // none), 1.5 of it back
+                probed = true;
+                let mut from = dl.pos;
+                from[1] -= 2.5;
+                let mut dir = dl.mv.as_ref().ok_or("no step")?.f44;
+                dir[1] = 0.0;
+                if dir[0] * dir[0] + dir[2] * dir[2] < 0.099999994 {
+                    normalize(&mut dir);
+                    dir = scale(&dir, 5.0);
+                }
+                from = add(&from, &dir);
+                let dir = scale(&dir, -1.5);
+                let to = add(&from, &dir);
+                let mut ray = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                col.intersect(vu0, &mut ray, std::ptr::null());
+                if let Some(h) = ray.nearest() {
+                    h1100 = Some((h.pos, h.norm));
+                }
+            }
+        }
+    } else {
+        return Err("airborne");
+    }
+    if landed {
+        alt = hit.pos[1] + m.ex(m.of_poly(hit.material())).foot_step_offset;
+        if dl.st != 2 {
+            h1100 = None;
+        }
+    }
+    Ok((alt, (h1100, probed)))
 }
