@@ -49,15 +49,16 @@ fn main() {
     if boot {
         // the port's first frame lists every valve made since its start (global_valves.rdr's too)
         before.clear();
-        // start-up state the front end does not make, taken from the record: lodLevel (a tuner's
-        // 100 over zVid's 1), NETCNF_REQUIRED (theNetwork's byte), NumMultiMissions
-        // (missionlist.rdr's newest versions, CMultiMissionList::Read)
-        for (n, v) in &frames[k].valves {
-            if matches!(n.as_str(), "NETCNF_REQUIRED" | "NumMultiMissions") {
-                let i = fe.z.valve_create(n.as_bytes(), 1);
-                fe.z.valves[i].value = *v;
-            }
-        }
+        // (lodLevel is SetDynamicLOD's, from the frame's processing time: see below)
+    }
+    // the UI variables' strings ([fe] U lines, records from port_trace_uivar.cpp on): the port's
+    // by name, each Rust string variable the port holds as a string compared after every frame
+    let mut port_vars: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut slots: BTreeMap<String, String> = BTreeMap::new();
+    let (mut var_frames, mut var_same, mut var_diff) = (0, 0, None);
+    let mut deploy = None;
+    for f in &frames[..k] {
+        take_vars(&f.uivars, &mut slots, &mut port_vars);
     }
     for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
         let n0 = fe.screens.len();
@@ -69,6 +70,31 @@ fn main() {
             }
         } else {
             fe.tick(f.dt, &f.pad);
+        }
+        if let Some(ui::fe::Outcome::Deploy { mission, loadout }) = fe.outcome.clone() {
+            deploy.get_or_insert((i, mission, loadout));
+        }
+        take_vars(&f.uivars, &mut slots, &mut port_vars);
+        if !port_vars.is_empty() {
+            var_frames += 1;
+            let bad: Vec<String> = fe
+                .s
+                .uivars
+                .vars
+                .iter()
+                .filter_map(|(n, v, _)| {
+                    let ui::equip::UiValue::Str(x) = v else { return None };
+                    let n = String::from_utf8_lossy(n).into_owned();
+                    let (ty, pv) = port_vars.get(&n)?;
+                    let mine = port_text(x);
+                    (ty != "3" || *pv != mine).then(|| format!("{n}: here {mine:?}, port type {ty} {pv:?}"))
+                })
+                .collect();
+            if bad.is_empty() {
+                var_same += 1;
+            } else if var_diff.is_none() {
+                var_diff = Some((i, bad));
+            }
         }
         let mine = std::mem::take(fe.z.trace.as_mut().unwrap());
         let port: &[String] = if i == k { &f.cmds[f.after_screen..] } else { &f.cmds };
@@ -129,8 +155,64 @@ fn main() {
             break;
         }
     }
+    if var_frames > 0 {
+        println!("UI variables (strings): {var_same} of {var_frames} frames agree");
+        if let Some((i, b)) = var_diff {
+            println!("  first differs at frame {i}: {b:?}");
+        }
+    }
+    // the load's game state (CLoadState::Init's [fe] D / L lines) against the Deploy outcome
+    let load: Vec<&String> = frames.iter().flat_map(|f| &f.load).collect();
+    if !load.is_empty() || deploy.is_some() {
+        let here = deploy.as_ref().map(|(_, m, l)| deploy_lines(&fe, m.as_deref(), l)).unwrap_or_default();
+        let port: Vec<String> = load.iter().map(|s| s.to_string()).collect();
+        println!("DEPLOY {}: {}", if here == port { "agrees with the port's load" } else { "DIFFERS from the port's load" }, here.len());
+        for j in 0..here.len().max(port.len()) {
+            let (x, y) = (here.get(j).map_or("-", |s| s), port.get(j).map_or("-", |s| s));
+            println!("  {} {x:60} | {y}", if x == y { ' ' } else { '*' });
+        }
+    }
     println!(
         "{screen} from frame {k}: {same} frames agree; {cmds_same} of {cmds} commands; screens {:?}",
         fe.screens.iter().map(|s| (s.0, String::from_utf8_lossy(&s.1).into_owned())).collect::<Vec<_>>()
     );
+}
+
+/// The [fe] U lines folded in: each slot's text, the port's variables by name (type, value).
+fn take_vars(lines: &[String], slots: &mut BTreeMap<String, String>, vars: &mut BTreeMap<String, (String, String)>) {
+    for l in lines {
+        let (slot, rest) = l.split_once(' ').unwrap_or((l, ""));
+        if let Some(old) = slots.insert(slot.to_string(), rest.to_string()) {
+            if let Some(n) = old.splitn(3, ' ').nth(2).and_then(|x| x.split_once('=')).map(|x| x.0.to_string()) {
+                vars.remove(&n);
+            }
+        }
+        let w: Vec<&str> = rest.splitn(3, ' ').collect();
+        if w.len() == 3 {
+            if let Some((n, v)) = w[2].split_once('=') {
+                vars.insert(n.to_string(), (w[1].to_string(), v.to_string()));
+            }
+        }
+    }
+}
+
+/// A string as port_trace_uivar.cpp prints it: 120 bytes at most, control bytes `_`.
+fn port_text(s: &[u8]) -> String {
+    s.iter().take(120).map(|&c| if c < 0x20 { '_' } else { c as char }).collect()
+}
+
+/// The Deploy outcome as port_trace_load.cpp prints the load: `D <database> <UiCharSet>`, then
+/// `L <i> <item>/<ammo>/<count>/<mags> ...` for each custom type.
+fn deploy_lines(fe: &Frontend, mission: Option<&[u8]>, loadout: &[ui::fe::Loadout]) -> Vec<String> {
+    let set = fe.z.valve_by_name(b"UiCharSet").map_or(-1, |v| fe.z.valves[v].value as i32);
+    let mut out = vec![format!("D {} {set}", mission.map_or("-".into(), |m| String::from_utf8_lossy(m).into_owned()))];
+    for l in loadout {
+        let c = fe.s.loadouts.custom[l.index].as_ref().unwrap();
+        let mut s = format!("L {}", l.index);
+        for w in c {
+            s += &format!(" {}/{}/{}/{}", w.id, fe.s.weapons.ammo_id(w.ammo.as_deref()), w.ammo_count, w.mag_count);
+        }
+        out.push(s);
+    }
+    out
 }

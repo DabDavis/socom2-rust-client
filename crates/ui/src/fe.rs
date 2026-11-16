@@ -484,6 +484,21 @@ impl Host for Scene {
                 let port = atof(&t) as i32;
                 port == 0 && self.pad_connected
             }
+            b"CHOOSEPRIMARY" | b"CHOOSESECONDARY" | b"CHOOSEEQUIP1" | b"CHOOSEEQUIP2" | b"CHOOSEEQUIP3" => {
+                let what = match &v[..] {
+                    b"CHOOSEPRIMARY" => 0,
+                    b"CHOOSESECONDARY" => 1,
+                    x => (x[x.len() - 1] - b'1') as usize + 2,
+                };
+                let mut k = crate::equip::Choose { z: &mut *z, weapons: &self.weapons, vars: &mut self.uivars };
+                match self.loadouts.choose(&mut k, what, &t) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        z.refused.get_or_insert(e);
+                        true
+                    }
+                }
+            }
             b"DOALLSELCHARSHAVEWEAPON" => self.loadouts.sel_chars_have_weapon(z, &t, &self.weapons),
             b"CANCHARACTERSSELECTUIWEAPON" => self.loadouts.can_characters_select_ui_weapon(z),
             b"COMPAREVALUES" => {
@@ -580,6 +595,34 @@ impl Scene {
         }
         self.uivars.set_str(b"DBNAME", db, crate::equip::UIVL_TEMPORARY);
     }
+}
+
+/// `CMultiMissionList::Read(rdr)` over an empty list: the missions of the rdr's first item, the
+/// multiplayer ones (a `MULTIPLAYER` tag) that are their name's newest counted (`IsNewestVersion`:
+/// the mission `Find(name)` answers -- the first of the highest `VERSION`, names compared with
+/// strcmp). No rdr: 0.
+pub fn num_multi_missions(rdr: Option<&gamez::rdr::Value>) -> i32 {
+    let Some(list) = rdr.and_then(|r| r.item(0)) else { return 0 };
+    let ms: Vec<(Vec<u8>, i32, bool)> = list
+        .items()
+        .iter()
+        .map(|m| {
+            let name = gamez::rdr::find_string(m, b"NAME").flatten().unwrap_or(b"").to_vec();
+            let mut v = [0i32];
+            gamez::rdr::find_int(m, b"VERSION", &mut v);
+            (name, v[0], gamez::rdr::findtag(m, b"MULTIPLAYER").is_some())
+        })
+        .collect();
+    let newest = |name: &[u8]| {
+        let mut best: Option<usize> = None;
+        for (i, m) in ms.iter().enumerate() {
+            if m.0 == name && best.is_none_or(|b| m.1 > ms[b].1) {
+                best = Some(i);
+            }
+        }
+        best
+    };
+    ms.iter().enumerate().filter(|(i, m)| m.2 && newest(&m.0) == Some(*i)).count() as i32
 }
 
 /// `atof`'s prefix.
@@ -817,6 +860,22 @@ impl Frontend {
             Some(r) => Outcome::Refused(r.clone()),
             None => Outcome::Continue,
         }
+    }
+
+    /// `SetDynamicLOD((int)(1.0f / zVid.procTime))`, zVid_Swap's after every frame: the frame
+    /// rate against frameRateLimits (40, 38, 36, 34) picks lodLevel from lodLevelLimits (1, 25,
+    /// 50, 75, 100) -- the image's tables (OVL1 0x3E1380, 0x3E13A0). `proc_time` is the frame's
+    /// processing time in seconds (the host's measure: no script reads the valve, so a caller with
+    /// no clock may skip it). The particles' spawn and age factors it sets are not front-end state.
+    pub fn dynamic_lod(&mut self, proc_time: f32) {
+        const RATES: [i32; 4] = [40, 38, 36, 34];
+        const LODS: [i32; 5] = [1, 25, 50, 75, 100];
+        // (int)(1.0f / t): C's truncation; 1/0 is +inf, whose conversion MIPS's cvt.w.s saturates
+        let r = 1.0f32 / proc_time;
+        let rate = if r.is_nan() { i32::MAX } else { r as i32 };
+        let i = RATES.iter().position(|&x| rate >= x).unwrap_or(4);
+        let v = self.z.valve_create(b"lodLevel", 1);
+        self.z.set_valve(v, LODS[i]);
     }
 
     /// The outcome DEPLOY leaves: the mission and the custom types' weapons.
@@ -1073,6 +1132,10 @@ impl Frontend {
         let w2 = weapons.clone();
         fe.s.char_weapons = Box::new(move |n: &[u8]| chars.find(n).map(|i| crate::equip::type_weapons(&chars.types[i], &w2)));
         fe.s.weapons = weapons;
+        // zVid_Init's lodLevel (Create("lodLevel", 1, VALVE_PERM)), ahead of the mission's valves;
+        // every zVid_Swap rates it from the frame's time after (Frontend::dynamic_lod)
+        let i = fe.z.valve_create(b"lodLevel", 1);
+        fe.z.set_valve(i, 1);
         // CMission::Init's CValve::Open("global_valves.rdr", VALVE_PERM): each record's name, value
         // and type (PERM, TEMP, PERSIST; else the caller's)
         if let Some(g) = gamez::chars::read_rdr(&mut files3, b"global_valves.rdr") {
@@ -1082,11 +1145,19 @@ impl Frontend {
         for n in [&b"UiCharLocked"[..], b"mission_complete", b"mission_failure", b"mission_abort", b"mission_timeout", b"nofade"] {
             fe.z.valve_create(n, 1);
         }
+        // CMission::Init's missionlist.rdr (data_00441650.Read): NumMultiMissions
+        let missions = gamez::chars::read_rdr(&mut files3, b"missionlist.rdr");
+        let i = fe.z.valve_create(b"NumMultiMissions", 1);
+        fe.z.set_valve(i, num_multi_missions(missions.as_ref()));
         // COurGame::StartEngine's two after theMission.Init
         for (n, v) in [(&b"R_NAME_SIZE"[..], 31), (b"MAX_CHAT_TEXT_LENGTH", 99)] {
             let i = fe.z.valve_create(n, 1);
             fe.z.set_valve(i, v);
         }
+        // CMenuState::Init's last: NETCNF_REQUIRED (TEMP) from theNetwork's m_bNetCnfRequired --
+        // CZNetwork's constructor's 1, written by nothing the run reaches before the menu
+        let i = fe.z.valve_create(b"NETCNF_REQUIRED", 2);
+        fe.z.set_valve(i, 1);
         // CMenuState::Init's UIMn table; the faces out of fonts.rdr over the font library
         fe.s.tables.load(&mut files3, "UIMn", 0);
         let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
@@ -1157,6 +1228,13 @@ pub mod record {
         pub dt: f32,
         pub pad: [u8; 16],
         pub field: u32,
+        /// `zVid.procTime` at the frame's end (records from port_trace's procTime field on).
+        pub proc_time: Option<f32>,
+        /// `[fe] U slot longevity type name=value`: the UI variable slots that changed (as text).
+        pub uivars: Vec<String>,
+        /// `[fe] D database UiCharSet` and the `[fe] L` lines after it: the load's game state
+        /// (CLoadState::Init), as text.
+        pub load: Vec<String>,
     }
 
     /// C's `%a` of a double.
@@ -1231,6 +1309,10 @@ pub mod record {
                 if let Some((n, v)) = r.rsplit_once(' ') {
                     cur.valves.push((n.to_string(), v.parse::<i32>().unwrap_or(0) as u16));
                 }
+            } else if let Some(r) = l.strip_prefix("[fe] U ") {
+                cur.uivars.push(r.to_string());
+            } else if l.starts_with("[fe] D ") || l.starts_with("[fe] L ") {
+                cur.load.push(l[5..].to_string());
             } else if let Some(r) = l.strip_prefix("[ui] screen ") {
                 cur.screens.push(r.split(' ').next().unwrap_or("").to_string());
                 cur.after_screen = cur.cmds.len();
@@ -1244,8 +1326,13 @@ pub mod record {
                 for (i, c) in w[3].chars().enumerate().take(16) {
                     cur.pad[i] = c.to_digit(16).unwrap_or(0) as u8;
                 }
+                cur.proc_time = w.get(6).map(|x| hexf(x));
                 out.push(std::mem::take(&mut cur));
             }
+        }
+        // the load's lines follow the last menu frame: kept on it
+        if let Some(last) = out.last_mut() {
+            last.load.append(&mut cur.load);
         }
         out
     }

@@ -99,6 +99,21 @@ fn main() {
             wait -= dt;
         }
     }
+    // FE_LOADOUT=1: the custom types' weapons and the equipment's valves where the run stopped
+    if std::env::var("FE_LOADOUT").is_ok() {
+        for (i, c) in fe.s.loadouts.custom.iter().enumerate() {
+            if let Some(w) = c {
+                let w: Vec<_> = w.iter().map(|x| format!("{}:{}", x.id, fe.s.weapons.get(x.id).map_or(String::new(), |w| String::from_utf8_lossy(&w.name).into_owned()))).collect();
+                println!("  UiCharType{}: {w:?}", i + 1);
+            }
+        }
+        for n in ["UiCharSet", "UiWeapon", "primsel", "secsel", "equip1sel", "equip2sel", "equip3sel", "UiCharLocked"] {
+            if let Some(v) = fe.z.valve_by_name(n.as_bytes()) {
+                print!(" {n}={}", fe.z.valves[v].value);
+            }
+        }
+        println!();
+    }
     let m = &fe.s.menu;
     let focus = m.buttons.get(m.active_button).and_then(|&o| m.objs[o].obj.as_ref()).map(|o| String::from_utf8_lossy(&o.name).into_owned());
     println!(

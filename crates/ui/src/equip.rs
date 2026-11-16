@@ -29,18 +29,38 @@ pub struct Weapon {
     pub id: u8,
     /// `SlotCost` (1 when absent; `func_003C5970`).
     pub slot_cost: i32,
+    /// `Ammo_Capacity` and `NumMags` (0 when absent): what `SetupCharacterWeapon` copies.
+    pub ammo_capacity: i32,
+    pub num_mags: i32,
+    /// `GetDefaultAmmo`: the first `AMMO_TYPES` entry's `NAME` when the ammunition list holds it
+    /// (an unknown name is pushed as a null: `AMMO_NONE`).
+    pub default_ammo: Option<Vec<u8>>,
 }
 
 /// `CZWeapon::m_listWeapons`, in the file's order.
 #[derive(Clone, Debug, Default)]
 pub struct Weapons {
     pub list: Vec<Weapon>,
+    /// `CZAmmo::m_ammolist`: each `ZAMMO` entry's `InternalName` and `ID`, in the file's order.
+    pub ammo: Vec<(Vec<u8>, u8)>,
 }
 
 impl Weapons {
     /// `ZWepReader::Read`'s ZWEAPON entries (`ReadWeapon`: "NOT FOUND" for a missing name).
     pub fn read(rdr: &Value) -> Weapons {
         let mut list = vec![];
+        // ReadAmmo: the ZAMMO entries first (ZWepReader::Read), each InternalName ("NOT FOUND") and ID
+        let mut ammo = vec![];
+        if let Some(arr) = rdr::findtag(rdr, b"ZAMMO").and_then(|f| f.value()) {
+            for e in arr.items() {
+                let name = rdr::find_string(e, b"InternalName").flatten().map_or(b"NOT FOUND".to_vec(), <[u8]>::to_vec);
+                let mut id = [0i32];
+                if !rdr::find_int(e, b"ID", &mut id) {
+                    id[0] = 0;
+                }
+                ammo.push((name, id[0] as u8));
+            }
+        }
         if let Some(arr) = rdr::findtag(rdr, b"ZWEAPON").and_then(|f| f.value()) {
             for e in arr.items() {
                 let s = |tag: &[u8]| rdr::find_string(e, tag).flatten().map_or(b"NOT FOUND".to_vec(), <[u8]>::to_vec);
@@ -51,16 +71,32 @@ impl Weapons {
                 if !rdr::find_int(e, b"SlotCost", &mut cost) {
                     cost[0] = 1;
                 }
+                let (mut cap, mut mags) = ([0i32], [0i32]);
+                if !rdr::find_int(e, b"Ammo_Capacity", &mut cap) {
+                    cap[0] = 0;
+                }
+                if !rdr::find_int(e, b"NumMags", &mut mags) {
+                    mags[0] = 0;
+                }
+                // AMMO_TYPES' first NAME (zrdr_findSTRING; "NOT FOUND"), kept when m_ammolist has it
+                let first = rdr::findtag(e, b"AMMO_TYPES")
+                    .and_then(|f| f.value())
+                    .and_then(|t| t.item(0))
+                    .map(|t| rdr::find_string(t, b"NAME").flatten().map_or(b"NOT FOUND".to_vec(), <[u8]>::to_vec));
+                let default_ammo = first.filter(|n| ammo.iter().any(|(a, _)| a == n));
                 list.push(Weapon {
                     name: s(b"InternalName"),
                     display: s(b"DisplayName"),
                     description: s(b"Description"),
                     id: id[0] as u8,
                     slot_cost: cost[0],
+                    ammo_capacity: cap[0],
+                    num_mags: mags[0],
+                    default_ammo,
                 });
             }
         }
-        Weapons { list }
+        Weapons { list, ammo }
     }
 
     /// `CZWeapon::GetWeaponId`: the goggles' two ids of their own, else the list's first of the name.
@@ -81,6 +117,30 @@ impl Weapons {
     }
 
     /// `func_003D3750`: the slots an item takes, 1 for an unknown one.
+    /// `CZAmmo::GetAmmoId(name)`: the ammunition's ID, `AMMO_NONE` (255) for none or one not listed.
+    pub fn ammo_id(&self, name: Option<&[u8]>) -> u8 {
+        name.and_then(|n| self.ammo.iter().find(|(a, _)| a == n)).map_or(255, |a| a.1)
+    }
+
+    /// `CCharacterWeap::SetupCharacterWeapon(item)`: the item stored, then -- when the list knows
+    /// it -- its magazine size, magazines and default ammunition; an unknown item (EQUIP_NONE,
+    /// EQUIP_END) leaves the weapon's old ammunition and counts as they were.
+    pub fn setup(&self, w: &mut CharWeap, item: u8) {
+        w.id = item;
+        if let Some(x) = self.get(item) {
+            w.ammo_count = x.ammo_capacity;
+            w.mag_count = x.num_mags;
+            w.ammo = x.default_ammo.clone();
+        }
+    }
+
+    /// A fresh `CCharacterWeap` set up as the item.
+    pub fn made(&self, item: u8) -> CharWeap {
+        let mut w = CharWeap::none();
+        self.setup(&mut w, item);
+        w
+    }
+
     pub fn slots(&self, id: u8) -> i32 {
         self.get(id).map_or(1, |w| w.slot_cost)
     }
@@ -306,6 +366,9 @@ pub struct Loadouts {
     pub def_names: Vec<Vec<u8>>,
     /// `data_003DD060[i].a`: what a character's slot held before a choice put a companion in it.
     pub saved: Vec<u8>,
+    /// `data_003DD060[i].b`: the second (an M203 rifle's second grenade's slot). Both start
+    /// EQUIP_NONE (the image's 16 bytes of 0xFF: eight characters).
+    pub saved_b: Vec<u8>,
 }
 
 /// The six UI variables of a custom type's weapons (`UpdateCharWeaponUiVars`' table).
@@ -313,7 +376,7 @@ const DESCR: [&str; 6] = ["PrimaryWeaponDescr", "SecondaryWeaponDescr", "Equip1D
 
 impl Loadouts {
     pub fn new() -> Loadouts {
-        Loadouts { custom: vec![None; 32], def_names: vec![vec![]; 32], saved: vec![NONE; 32] }
+        Loadouts { custom: vec![None; 32], def_names: vec![vec![]; 32], saved: vec![NONE; 32], saved_b: vec![NONE; 32] }
     }
 
     /// `CreateCustomCharTypes(m_vehicle_rdr, rdr)` (offline): for each `UiVehicles` item, the
@@ -512,6 +575,460 @@ impl Loadouts {
         let items = word_list(arg).into_iter().map(|w| weapons.id(Some(&w))).collect::<Vec<_>>();
         let slot = equip + 2;
         self.selected(z, b"UiCharSet").into_iter().all(|c| items.contains(&self.slot_item(c, slot)))
+    }
+}
+
+/// The equipment choosers (`zanim/zanim_menu.cpp`: ChoosePrimary, ChooseSecondary, ChooseEquip1-3
+/// and the per-character picks under them -- ChoosePrimaryForCharacter, ChooseSecondaryForCharacter,
+/// ChooseSlotForCharacter, PutInSlot, ReleaseSlotItem, NextPick, NextPickBesides, NextFreeSlot,
+/// HasSlotsForItem). Each walks `UiCharSet`'s characters ([`Loadouts::selected`]), updates their UI
+/// variables (`UpdateCharWeaponUiVars`) and the selection's valves (`UpdateSelItemValves`). What the
+/// game reads out of a vector's bounds (`(*weapons)[slot]` past its size, `[-1]`) is refused.
+pub struct Choose<'a> {
+    pub z: &'a mut Zanim,
+    pub weapons: &'a Weapons,
+    pub vars: &'a mut UiVars,
+}
+
+/// `IsPickItem`: the items a character's picks cycle through.
+fn is_pick_item(item: u8) -> bool {
+    matches!(item, 194 | 154 | 152 | 195 | 254 | 151 | 255 | 141 | 193 | 175 | 171 | 173 | 179 | 176 | 178 | 143 | 142 | 183 | 181 | 182 | 145 | 146)
+}
+
+/// The slots a weapon takes, as HasSlotsForItem's two switches count them.
+fn slot_need(item: u8) -> i32 {
+    match item {
+        61 | 52 => 2,
+        63 | 142 | 143 => 1,
+        145 | 146 | 152 => 2,
+        _ => 0,
+    }
+}
+
+impl Loadouts {
+    fn weaps(&self, c: usize) -> &Vec<CharWeap> {
+        self.custom[c].as_ref().expect("a selected character's type")
+    }
+    fn weaps_mut(&mut self, c: usize) -> &mut Vec<CharWeap> {
+        self.custom[c].as_mut().expect("a selected character's type")
+    }
+
+    /// `(*weapons)[slot].m_wepId` where the game does not test the bound first.
+    fn at(&self, c: usize, slot: i32) -> Result<u8, String> {
+        let w = self.weaps(c);
+        if slot < 0 || slot as usize >= w.len() {
+            return Err(format!("an equipment chooser reads weapon {slot} of {} (past the vector)", w.len()));
+        }
+        Ok(w[slot as usize].id)
+    }
+
+    /// The end of a chooser's change: `UpdateCharWeaponUiVars(i)`.
+    fn ui(&self, k: &mut Choose, c: usize) {
+        self.update_ui_vars(c, k.weapons, k.vars);
+    }
+
+    /// `UpdateSelItemValves()` inside a chooser (its result unread).
+    fn sel_valves(&mut self, k: &mut Choose) -> Result<(), String> {
+        self.update_sel_item_valves(k.z).map(|_| ())
+    }
+
+    /// `HasSlotsForItem(it, item, slot)`.
+    pub fn has_slots_for_item(&self, z: &Zanim, c: usize, item: u8, slot: i32) -> bool {
+        let need = slot_need(item);
+        let keep = if matches!(item, 61 | 52) { 141 } else { NONE };
+        let mut free = 3;
+        let w = self.weaps(c);
+        // (`slot < weapons->size()`: an int against the unsigned size, -1 never below it)
+        if slot >= 0 && (slot as usize) < w.len() {
+            free += slot_need(w[slot as usize].id);
+        }
+        for s in 2..5 {
+            if self.any_slot_locked(z, s, keep) {
+                free -= 1;
+            }
+        }
+        free >= need
+    }
+
+    /// `NextFreeSlot(it, slot)`.
+    fn next_free_slot(&self, z: &Zanim, c: usize, slot: i32) -> Result<i32, String> {
+        let mut s = self.find_item_slot(c, NONE, slot);
+        if s == -1 {
+            s = slot + 1;
+            if s >= 5 {
+                s = 2;
+            }
+            if s < 2 {
+                s = 2;
+            }
+            let mut n = 0;
+            while s == -1 || self.is_slot_locked(z, c, s as usize, NONE) {
+                s += 1;
+                if s >= 5 {
+                    s = 2;
+                }
+                n += 1;
+                if n > 3 {
+                    return Err("NextFreeSlot with every equipment slot locked (the game loops)".into());
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    /// `NextPick(it, item, index)`.
+    fn next_pick(&self, k: &Choose, c: usize, item: u8, mut index: i32) -> Result<u8, String> {
+        if item == NONE {
+            return Ok(NONE);
+        }
+        if self.find_item_slot(c, item, -1) != -1 && is_pick_item(item) {
+            let list = &k.weapons.list;
+            let count = list.len() as i32;
+            let team0 = k.z.valve_by_name(b"player_team").is_some_and(|v| k.z.valves[v].value == 0);
+            if index == -1 {
+                if let Some(i) = list.iter().position(|w| w.id == item) {
+                    index = i as i32;
+                }
+            }
+            let mut ok = false;
+            let mut next = NONE;
+            let mut n = 0;
+            while !ok {
+                index += 1;
+                if index >= count {
+                    index = 0;
+                }
+                next = list[index as usize].id;
+                if !is_primary(next) && !is_secondary(next) && !is_launcher(next) && self.can_take_item(c, next) {
+                    if let Some(v) = Self::enable_value(k.z, next) {
+                        ok = v & if team0 { 1 } else { 8 } != 0;
+                    }
+                }
+                n += 1;
+                if n > count + 1 {
+                    return Err("NextPick finds no item to move on to (the game loops)".into());
+                }
+            }
+            return self.next_pick(k, c, next, index);
+        }
+        Ok(item)
+    }
+
+    /// `NextPickBesides(it, index, item, other)` (the callers pass a pick as the index).
+    fn next_pick_besides(&self, k: &Choose, c: usize, mut index: i32, item: u8, other: u8) -> Result<u8, String> {
+        let mut slot = -1;
+        if is_pick_item(item) {
+            slot = self.find_item_slot(c, item, -1);
+        }
+        if slot != -1 || item == NONE {
+            let list = &k.weapons.list;
+            let count = list.len() as i32;
+            let team0 = k.z.valve_by_name(b"player_team").is_some_and(|v| k.z.valves[v].value == 0);
+            if index == -1 {
+                if let Some(i) = (0..count).find(|&i| item == list[i as usize].id && i != index) {
+                    index = i;
+                }
+            }
+            let mut ok = false;
+            let mut next = NONE;
+            let mut n = 0;
+            while !ok {
+                index += 1;
+                if index >= count {
+                    index = 0;
+                }
+                next = list[index as usize].id;
+                let can = next != 195;
+                if !is_primary(next) && !is_secondary(next) && !is_launcher(next) && next != other && can {
+                    if let Some(v) = Self::enable_value(k.z, next) {
+                        ok = v & if team0 { 1 } else { 8 } != 0;
+                    }
+                }
+                n += 1;
+                if n > count + 1 {
+                    return Err("NextPickBesides finds no item to move on to (the game loops)".into());
+                }
+            }
+            return self.next_pick_besides(k, c, index, next, NONE);
+        }
+        Ok(item)
+    }
+
+    /// `ReplaceAccessory`: every slot holding `what` given a pick (the first the kept item).
+    fn replace_accessory(&mut self, k: &mut Choose, c: usize, what: u8, pick: &mut u8, first: &mut bool, keep: u8) -> Result<(), String> {
+        let mut s = self.find_item_slot(c, what, 1);
+        while s != -1 {
+            self.saved[c] = NONE;
+            *pick = self.next_pick_besides(k, c, *pick as i32, NONE, NONE)?;
+            let item = if *first { *pick } else { keep };
+            self.choose_slot_for(k, c, item, s)?;
+            s = self.find_item_slot(c, what, 1);
+            *first = true;
+        }
+        Ok(())
+    }
+
+    /// `ReplaceGrenade`: the same for an M203 rifle's grenades.
+    fn replace_grenade(&mut self, k: &mut Choose, c: usize, what: u8, pick: &mut u8, used: &mut bool, keep: u8, keep_slot: i32) -> Result<(), String> {
+        let mut s = self.find_item_slot(c, what, 1);
+        while s != -1 {
+            self.saved[c] = NONE;
+            *pick = self.next_pick_besides(k, c, *pick as i32, NONE, NONE)?;
+            let first = !*used;
+            let kk = first && s == 3;
+            self.choose_slot_for(k, c, if kk { keep } else { *pick }, s)?;
+            s = self.find_item_slot(c, what, 1);
+            *used = if first { keep_slot == 3 } else { false };
+        }
+        Ok(())
+    }
+
+    /// `ReleaseSlotItem(it, slot, item)`: the old item's companions elsewhere replaced by picks.
+    fn release_slot_item(&mut self, k: &mut Choose, c: usize, slot: i32, item: u8) -> Result<(), String> {
+        let len = self.weaps(c).len();
+        if slot < 0 || slot as usize >= len {
+            return Ok(());
+        }
+        let old = self.weaps(c)[slot as usize].id;
+        let mut pick = NONE;
+        if old == NONE {
+            return Ok(());
+        }
+        let pb = self.saved_b[c];
+        let mut a = self.next_pick(k, c, self.saved[c], -1)?;
+        let mut b = self.next_pick(k, c, pb, -1)?;
+        if item == a && (a == 145 || a == 146) {
+            a = NONE;
+        }
+        if item == b && (b == 145 || b == 146) {
+            b = NONE;
+        }
+        let m203 = |x: u8| x == 52 || x == 61;
+        let slots = |x: u8| k.weapons.slots(x);
+        let (mut wa, mut wb) = (CharWeap::none(), CharWeap::none());
+        if m203(old) || old == 143 || slots(old) == 2 || old == 142 || old == 63 {
+            k.weapons.setup(&mut wa, a);
+            k.weapons.setup(&mut wb, b);
+        }
+        let (ia, ib) = (wa.id, wb.id);
+        if slots(old) == 1 {
+            if id_type(old) == 101 && id_type(item) != 101 {
+                let s = self.find_item_slot(c, 195, 1);
+                if s != -1 {
+                    self.saved[c] = NONE;
+                    self.choose_slot_for(k, c, wa.id, s)?;
+                }
+            } else if m203(old) || old == 142 {
+                let mut used = false;
+                let s141 = self.find_item_slot(c, 141, 1);
+                if s141 != -1 {
+                    self.saved[c] = NONE;
+                    self.choose_slot_for(k, c, wa.id, s141)?;
+                }
+                for g in [175, 171, 173] {
+                    self.replace_grenade(k, c, g, &mut pick, &mut used, ib, s141)?;
+                }
+            } else if old == 143 {
+                let mut first = false;
+                for x in [179, 178, 176] {
+                    self.replace_accessory(k, c, x, &mut pick, &mut first, ia)?;
+                }
+            } else if old == 63 {
+                let mut first = false;
+                for x in [183, 182, 181] {
+                    self.replace_accessory(k, c, x, &mut pick, &mut first, ia)?;
+                }
+            }
+            return Ok(());
+        }
+        if slots(old) == 2 {
+            let second = match old {
+                145 => 185,
+                146 => 186,
+                _ => END,
+            };
+            let mut first = ia == item;
+            let mut s = self.find_item_slot(c, second, slot);
+            while s != -1 {
+                self.saved[c] = NONE;
+                pick = self.next_pick_besides(k, c, pick as i32, NONE, NONE)?;
+                let mut n = 0;
+                while pick == item {
+                    pick = self.next_pick_besides(k, c, -1, NONE, item)?;
+                    n += 1;
+                    if n > 2 {
+                        return Err("ReleaseSlotItem's pick stays the new item (the game loops)".into());
+                    }
+                }
+                self.choose_slot_for(k, c, if first { pick } else { ia }, s)?;
+                s = self.find_item_slot(c, second, 1);
+                first = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// `PutInSlot(it, w, slot)`.
+    fn put_in_slot(&mut self, k: &mut Choose, c: usize, w: CharWeap, slot: i32) -> Result<(), String> {
+        if k.weapons.slots(w.id) == 2 {
+            let mut s = self.find_item_slot(c, NONE, slot);
+            if s == -1 {
+                s = slot + 1;
+                if s >= 5 {
+                    s = 2;
+                }
+                let mut n = 0;
+                while s == -1 || self.is_slot_locked(k.z, c, s as usize, NONE) {
+                    s += 1;
+                    if s >= 5 {
+                        s = 2;
+                    }
+                    n += 1;
+                    if n > 3 {
+                        return Err("PutInSlot with every equipment slot locked (the game loops)".into());
+                    }
+                }
+            }
+            let id = w.id;
+            let second = match id {
+                145 => 185,
+                146 => 186,
+                _ => END,
+            };
+            if (s as usize) < self.weaps(c).len() {
+                self.release_slot_item(k, c, s, id)?;
+                self.saved[c] = self.at(c, s)?;
+                let tmp = k.weapons.made(second);
+                self.weaps_mut(c)[s as usize] = tmp;
+            } else {
+                self.saved[c] = NONE;
+                let tmp = k.weapons.made(second);
+                self.weaps_mut(c).push(tmp);
+            }
+        }
+        if slot < 0 || slot as usize >= self.weaps(c).len() {
+            return Err(format!("PutInSlot writes weapon {slot} of {} (past the vector)", self.weaps(c).len()));
+        }
+        self.weaps_mut(c)[slot as usize] = w;
+        self.ui(k, c);
+        self.sel_valves(k)
+    }
+
+    /// `ChooseSlotForCharacter(it, item, slot)` (slot -1: the first free -- refused, the game reads
+    /// weapon -1 first).
+    pub fn choose_slot_for(&mut self, k: &mut Choose, c: usize, item: u8, mut slot: i32) -> Result<bool, String> {
+        if !self.has_slots_for_item(k.z, c, item, slot) {
+            return Ok(false);
+        }
+        if item == self.at(c, slot)? {
+            return Ok(true);
+        }
+        if slot == -1 {
+            // (unreachable past `at`: kept as the game has it)
+            slot = 2;
+            while (slot as usize) < self.weaps(c).len() {
+                slot += k.weapons.slots(self.weaps(c)[slot as usize].id);
+            }
+            if slot >= 5 {
+                return Ok(false);
+            }
+        }
+        let w = k.weapons.made(item);
+        let len = self.weaps(c).len();
+        let cur = if (slot as usize) < len { self.weaps(c)[slot as usize].id } else { NONE };
+        if cur == item {
+            self.ui(k, c);
+            return Ok(true);
+        }
+        self.release_slot_item(k, c, slot, item)?;
+        if cur == NONE {
+            while slot as usize >= self.weaps(c).len() {
+                let pad = k.weapons.made(NONE);
+                self.weaps_mut(c).push(pad);
+            }
+            self.put_in_slot(k, c, w, slot)?;
+        } else if k.weapons.slots(cur) == 1 || k.weapons.slots(cur) == 2 {
+            self.put_in_slot(k, c, w, slot)?;
+        }
+        self.ui(k, c);
+        Ok(true)
+    }
+
+    /// `ChoosePrimaryForCharacter(it, item)`.
+    pub fn choose_primary_for(&mut self, k: &mut Choose, c: usize, item: u8) -> Result<bool, String> {
+        if !self.has_slots_for_item(k.z, c, item, 0) {
+            return Ok(false);
+        }
+        let first = self.at(c, 0)?;
+        if item == first {
+            return Ok(true);
+        }
+        self.release_slot_item(k, c, 0, item)?;
+        let mut w0 = self.weaps(c)[0].clone();
+        k.weapons.setup(&mut w0, item);
+        self.weaps_mut(c)[0] = w0;
+        let known = k.weapons.get(item).is_some();
+        let companions: &[(u8, bool)] = if known && (item == 52 || item == 61) {
+            &[(141, false), (175, true)]
+        } else if item == 143 {
+            &[(179, false)]
+        } else if item == 142 {
+            &[(175, false)]
+        } else if item == 63 {
+            &[(183, false)]
+        } else {
+            &[]
+        };
+        for &(x, second) in companions {
+            let slot = self.next_free_slot(k.z, c, -1)?;
+            if (slot as usize) < self.weaps(c).len() {
+                let held = self.weaps(c)[slot as usize].id;
+                if second {
+                    self.saved_b[c] = held;
+                } else {
+                    self.saved[c] = held;
+                }
+            }
+            self.choose_slot_for(k, c, x, slot)?;
+        }
+        self.ui(k, c);
+        self.sel_valves(k)?;
+        Ok(true)
+    }
+
+    /// `ChooseSecondaryForCharacter(it, item)`: always true.
+    pub fn choose_secondary_for(&mut self, k: &mut Choose, c: usize, item: u8) -> Result<bool, String> {
+        let id = self.at(c, 1)?;
+        if item == id {
+            return Ok(true);
+        }
+        let mut w = self.weaps(c)[1].clone();
+        k.weapons.setup(&mut w, item);
+        self.weaps_mut(c)[1] = w;
+        self.ui(k, c);
+        self.sel_valves(k)?;
+        Ok(true)
+    }
+
+    /// The commands: `ChoosePrimary` (true when every selected character took it), `ChooseSecondary`
+    /// and `ChooseEquip<n>` (n 1-3: slots 2-4; true when any did). `what` is 0 primary, 1
+    /// secondary, 2-4 a slot.
+    pub fn choose(&mut self, k: &mut Choose, what: usize, arg: &[u8]) -> Result<bool, String> {
+        let item = k.weapons.id(Some(arg));
+        let sel = self.selected(k.z, b"UiCharSet");
+        let mut all = true;
+        let mut any = false;
+        // (CSelectedCharsItr takes the mask once, at its construction)
+        for c in sel {
+            let r = match what {
+                0 => self.choose_primary_for(k, c, item)?,
+                1 => self.choose_secondary_for(k, c, item)?,
+                s => self.choose_slot_for(k, c, item, s as i32)?,
+            };
+            all &= r;
+            any |= r;
+        }
+        Ok(if what == 0 { all } else { any })
     }
 }
 

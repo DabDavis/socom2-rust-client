@@ -25,7 +25,7 @@ fn main() {
         files.mount(Some(&zdb)).expect("mount");
     }
     let b = files.open(&a[1]).expect("zar");
-    let z = gamez::zar::Zar::open(&b, 0, 1).expect("zar");
+    let z = gamez::zar::Zar::open(&b, std::env::var("ZAR_FLAG").map(|v| v.parse().unwrap()).unwrap_or(0), 1).expect("zar");
     let r = gamez::rdr::create(z.fetch(z.root.find(a[2].as_bytes()).expect("name")).unwrap()).unwrap();
     show(&r, 0);
 }
