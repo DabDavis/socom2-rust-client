@@ -887,7 +887,11 @@ impl Seal {
             world.clones.insert(i, m.clone());
         }
         if self.control == Control::Player {
+            // PostCreateSeal: `data_003DF138` (on in the image) and no `m_shadow_node` yet --
+            // AddShadow: the render map on the next shadow texture, listed as a light map too
             world.shadows += 1;
+            let m = crate::world::RenderMap::new(world, i);
+            world.render_maps.push(m);
         }
         world.cells.remove(i);
         world.cells.insert(i, &self.node.matrix(), &self.node.bbox());

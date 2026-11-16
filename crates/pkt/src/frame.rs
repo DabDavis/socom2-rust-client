@@ -30,6 +30,7 @@ use gamez::world::{Assets, World};
 use std::collections::HashMap;
 
 mod chars;
+pub mod shadow;
 mod walk;
 pub use walk::{AlphaTex, TexCmd, WorldFrame};
 
@@ -146,6 +147,8 @@ pub struct Statics {
     pub range_sq: f32,
     pub apply_detail: bool,
     pub apply_multipass: bool,
+    /// 0x4B4E18: the shadow maps' count VuUpdate took.
+    pub shadows: usize,
     pub local_light_cnt: i32,
     /// `localLightBuf`: two quadwords a light.
     pub local_buf: Vec<[f32; 4]>,
@@ -191,6 +194,7 @@ impl Default for Statics {
             range_sq: 0.0,
             apply_detail: false,
             apply_multipass: true,
+            shadows: 0,
             local_light_cnt: 0,
             local_buf: vec![],
             chain: 0,
@@ -373,11 +377,31 @@ pub struct Frame<'a> {
     /// `AddAlphaTextures`' adds to the alpha pass's list (a translucent delayed node's visuals):
     /// each with the count of kept visuals before it, for the list's order.
     alpha_extra: Vec<(usize, Vec<u32>)>,
+    /// `CVisual::m_applyShadow`: whether BuildLightMapList lists a shadow.
+    apply_shadow: bool,
+    /// `CVisual::m_shadowMapList`: the render maps (by index) the last BuildLightMapList listed.
+    shadow_list: Vec<usize>,
+    /// Each render map as this frame's shadow pass left it.
+    pub maps: Vec<shadow::MapFrame>,
+    /// VuShadowMap's passes written this frame (a visual's, per map).
+    pub shadow_maps: u32,
 }
 
 /// The texture's select block: head (word 3 the ver2 bit), its selects (the first's word
 /// 3 the texture), the end tag.
 fn tex_block(assets: &Assets, world: &World, tex: u32, selects: Option<&Selects>) -> Option<Vec<Q>> {
+    if tex == gamez::world::SHADOW_TEX {
+        let mut v = vec![q([0, 0, 0, 2])];
+        for (i, s) in gamez::world::shadow_select().iter().enumerate() {
+            let mut w = q(*s);
+            if i == 0 {
+                w[3] = Word::P(Ptr::TexThis(tex));
+            }
+            v.push(w);
+        }
+        v.push(q([FLUSHA, 0, 0, 0]));
+        return Some(v);
+    }
     let t = world.texture(assets, tex)?;
     let n = t.select_qwc as usize;
     let select = selects.and_then(|m| m.get(&tex)).unwrap_or(&t.select);
@@ -492,6 +516,10 @@ impl<'a> Frame<'a> {
             atom_child: None,
             mesh_child: None,
             alpha_extra: vec![],
+            apply_shadow: false,
+            shadow_list: vec![],
+            maps: vec![],
+            shadow_maps: 0,
         })
     }
 
@@ -786,8 +814,14 @@ impl<'a> Frame<'a> {
         if ok {
             let ctx = self.st.ctx;
             p = self.command(p, 114, ctx, 1);
+            let mut ok = true;
             if let Some(b) = band {
-                self.specular_map(&mut p, st, b)?;
+                ok = self.specular_map(&mut p, st, b)?;
+            }
+            // (no projected maps)
+            if ok && self.st.shadows != 0 {
+                let sh = if self.st.flavour != 0 { 60 } else { 62 };
+                self.shadow_map(&mut p, sh)?;
             }
         }
         let ctx = self.st.ctx;
@@ -796,7 +830,7 @@ impl<'a> Frame<'a> {
 
     /// `VuBatchProgram(p, multipass, detail)`.
     fn batch_program(&mut self, mut p: u32, h: &Head, band: Option<&gamez::world::Material>, detail: Option<&Layer>) -> R<u32> {
-        let multipass = band.is_some();
+        let multipass = band.is_some() || self.st.shadows != 0;
         let start = p;
         let extra = detail.is_some() && self.st.details_draw || multipass;
         let lit = self.st.lighting && h.flags & (1 << 4) != 0;
@@ -997,8 +1031,42 @@ impl<'a> Frame<'a> {
         } else {
             false
         };
-        // the multipass maps: op 15's light, shadow and projected lists are empty, so only the
-        // specular map's switch -- a resolved material band (type 2) -- can be on
+        if self.st.shadow_pass {
+            // the shadow pass (0x4B4A60): one packet -- the object header, the opening commands by
+            // type and flag bits 17 and 3, then 8, 64 and 66; the chain sent after it
+            let p = self.begin();
+            let mut p = self.object_setup(p, &h);
+            let start = p;
+            self.st.ctx = 0;
+            if h.utype == 1 {
+                p = self.command(p, 82, 0, 1);
+                p = self.command(p, 102, 0, 1);
+                self.st.ctx += 2;
+            } else {
+                p = self.command(p, if h.flags & (1 << 17) != 0 { 112 } else { 104 }, 0, 1);
+                self.st.ctx += 1;
+            }
+            if h.flags & 8 != 0 && h.utype != 1 {
+                p = self.command(p, 6, 0, 1);
+                self.st.ctx += 1;
+            }
+            p = self.command(p, 8, 0, 1);
+            let c = self.st.ctx;
+            p = self.command(p, 64, c, 1);
+            p = self.command(p, 66, c, 1);
+            self.spr.set_word(self.st.cursor_q, 2, Word::V(p.wrapping_sub(start)));
+            let p = self.execute_state0(p);
+            let src = self.chain_pre(&pre, mdl, self.st.chain, self.st.chain_qwc)?;
+            self.spr_send(p, &src);
+            return Ok(());
+        }
+        // the multipass maps: the light and projected lists are empty (the world's only light maps
+        // are its shadows); the shadow maps' count by flag bit 15, the specular map's switch -- a
+        // resolved material band (type 2)
+        let mut shadows = 0;
+        if self.st.apply_multipass && h.flags & 0x4000 != 0 && h.flags & 0x8000 != 0 {
+            shadows = self.shadow_list.len();
+        }
         let mut band = None;
         if self.st.apply_multipass && h.flags & 0x4000 != 0 && h.material != 0 {
             let b = self
@@ -1014,6 +1082,7 @@ impl<'a> Frame<'a> {
             }
         }
         let multipass = band;
+        self.st.shadows = shadows;
         let p = self.begin();
         let p = self.object_setup(p, &h);
         let p = self.execute_state0(p);

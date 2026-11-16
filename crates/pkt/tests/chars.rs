@@ -123,7 +123,16 @@ fn every_character_frame() {
             .at(a, 16)
             .map(|b| std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())))
     };
-    let image: pkt::vif::Image = &img;
+    // framecode as the oracle's start-up leaves it: zVid_Init's renderBuf (140) in FRAME_1's FBP
+    // halfword (0x3E09B0), which the restore packet zVid_FrameRestore references carries
+    let img2 = |a: u32| {
+        let mut v = img(a)?;
+        if a == 0x3E_09B0 {
+            v[0] = (v[0] & 0xFFFF_0000) | 140;
+        }
+        Some(v)
+    };
+    let image: pkt::vif::Image = &img2;
     let rdr = gamez::chars::read_rdr(&mut f, b"character.rdr").expect("character.rdr");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("the anim type names");
     let per_map: usize = std::env::var("CHARS_N").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
@@ -134,6 +143,8 @@ fn every_character_frame() {
     let mut controls = [0u32; 2];
     let mut ncontrol = 0;
     let mut nunknown = 0u64;
+    let mut nshadow = 0u64;
+    let mut nshadow_ctl = (0u32, 0u32);
     for game in maps(&f, "CHARS_MAPS") {
         let Some(mut o) = oracle::Oracle::open() else { return };
         let db = game.rsplit('/').next().unwrap().trim_end_matches(".zdb").to_string();
@@ -185,8 +196,13 @@ fn every_character_frame() {
             m[13] = c[1];
             m[14] = c[2] - 14.0 * k as f32 + 21.0;
             let name = format!("cs_{k}");
-            // AIs: a player's SEAL casts a shadow, which this side refuses
-            let control = gamez::chars::Control::Ai;
+            // the first a player's (its shadow: the render map, the shadow pass, the light lists),
+            // the rest AIs; CHARS_AI=1 makes them all AIs
+            let control = if k == 0 && std::env::var_os("CHARS_AI").is_none() {
+                gamez::chars::Control::Player
+            } else {
+                gamez::chars::Control::Ai
+            };
             let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), control as u32, &m).expect("op 25");
             let mut mine = cast.make(&mut e.assets, &w, ty, name.as_bytes(), control, &m).expect("made");
             // the first SEAL stands in its creation pose (the bind, oriented as a tick does); the
@@ -247,6 +263,7 @@ fn every_character_frame() {
         ];
         let mut rel = Reloc::default();
         let (mut in_view, mut palettes, mut lods) = (Default::default(), pal0.clone(), Default::default());
+        let mut clip_word = 0u32;
         for (vi, (cam, regions)) in views.iter().enumerate() {
             let t = o.render_world(cam, 0.0, 0, *regions, 1).expect("op 17 refused");
             if std::env::var("CHARS_DEBUG").is_ok() {
@@ -264,8 +281,15 @@ fn every_character_frame() {
             fr.in_view = in_view;
             fr.palettes = palettes;
             fr.lods = lods;
+            fr.st.clip_word = clip_word;
             let mine = fr.render_world();
+            clip_word = mine.clip_word;
             n.frames += 1;
+            nshadow += fr.shadow_maps as u64;
+            let had_shadow = fr.shadow_maps != 0;
+            if let Err(why) = compare_maps(&w, &fr, &mut o, image) {
+                fails.push(format!("{db} view {vi}: the render maps: {why}"));
+            }
             in_view = mine.in_view.clone();
             palettes = mine.palettes.clone();
             lods = mine.lods.clone();
@@ -285,6 +309,20 @@ fn every_character_frame() {
             if let Err(why) = r {
                 fails.push(format!("{db} view {vi}: {why}"));
                 continue;
+            }
+            // negative control: the shadow's opacity one off (only the shadow-map passes carry it)
+            if had_shadow && !w.render_maps.is_empty() {
+                let keep = w.render_maps[0].opacity;
+                w.render_maps[0].opacity += 1.0;
+                let mut c = Frame::new(&w, &e.assets, cam, 0.0, *regions).unwrap();
+                c.palettes = palettes.clone();
+                c.in_view = in_view.clone();
+                c.lods = lods.clone();
+                c.st.clip_word = clip_word;
+                let wf = c.render_world();
+                nshadow_ctl.0 += 1;
+                nshadow_ctl.1 += (wf.kicks != mine.kicks) as u32;
+                w.render_maps[0].opacity = keep;
             }
             nmesh += mine.trace.iter().filter(|e| e.0 == 4).count() as u64;
             ndelayed += mine.delayed as u64;
@@ -325,6 +363,8 @@ fn every_character_frame() {
         n.trace,
         n.cmds
     );
+    eprintln!("shadow-map passes (VuShadowMap): {nshadow}; negative control (the shadow's opacity +1): {} of {} frames differ", nshadow_ctl.1, nshadow_ctl.0);
+    assert_eq!(nshadow_ctl.0, nshadow_ctl.1, "the shadow's negative control");
     eprintln!("words not known here (the creation pose's palette matrices): {nunknown}");
     eprintln!("negative controls ({ncontrol} frames each, must differ): a SEAL 0.5 over {}, the palette matrices 0.001 off {}", controls[0], controls[1]);
     for x in refused.iter().take(10) {
@@ -335,4 +375,43 @@ fn every_character_frame() {
     }
     assert!(fails.is_empty(), "{} frames differ", fails.len());
     assert!(controls.iter().all(|&c| c as usize == ncontrol), "a negative control passed: {controls:?} of {ncontrol}");
+}
+
+/// The render maps (op 50) after op 17: the constructor's part (gamez) and this frame's Update.
+fn compare_maps(w: &gamez::world::World, fr: &Frame, o: &mut oracle::Oracle, image: pkt::vif::Image) -> Result<(), String> {
+    let t = o.render_maps().ok_or("op 50 refused")?;
+    if t.maps.len() != w.render_maps.len() || t.lights as usize != w.render_maps.len() {
+        return Err(format!("{} maps ({} lights) vs this side's {}", t.maps.len(), t.lights, w.render_maps.len()));
+    }
+    if t.vector != w.shadow_vector || t.weight != w.shadow_weight {
+        return Err(format!("the shadow vector/weight {:?} {} vs {:?} {}", t.vector, t.weight, w.shadow_vector, w.shadow_weight));
+    }
+    for (k, (th, rm)) in t.maps.iter().zip(&w.render_maps).enumerate() {
+        let mf = fr.maps.get(k).ok_or("no frame state")?;
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let checks: [(&str, bool); 12] = [
+            ("axis", bits(&th.axis, &rm.axis)),
+            ("size/bias", th.size == rm.size && th.bias == rm.bias),
+            ("mtx0", bits(&th.mtx0, &mf.mtx0)),
+            ("mtx1", bits(&th.mtx1, &mf.mtx1)),
+            ("mtx2", bits(&th.mtx2, &mf.mtx2)),
+            ("w2uv", bits(&th.w2uv, &mf.w2uv)),
+            ("pos", bits(&th.matrix[12..15], &mf.pos)),
+            ("max range", th.ranges[1].to_bits() == mf.max_range.to_bits() && th.ranges[4].to_bits() == mf.inv_delta_range.to_bits()),
+            ("min range/opacity", th.ranges[2] == rm.min_range && th.ranges[5] == rm.opacity),
+            ("dir", bits(&th.dir, &mf.dir)),
+            ("diffuse", bits(&th.diffuse, &rm.diffuse)),
+            ("name", th.lname.as_deref() == Some(&rm.name[..])),
+        ];
+        if let Some((what, _)) = checks.iter().find(|c| !c.1) {
+            return Err(format!("map {k}: {what} differs: theirs {th:?}\n mine {mf:?} {rm:?}"));
+        }
+        let pk = pkt::vif::render_map_packet(w, image, k as u16, 6).ok_or("the packet")?;
+        let words: Vec<u32> = pk.iter().flatten().map(|x| x.v().unwrap()).collect();
+        let theirs: Vec<u32> = th.packet.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        if words != theirs {
+            return Err(format!("map {k}: the packet {theirs:08x?} vs {words:08x?}"));
+        }
+    }
+    Ok(())
 }

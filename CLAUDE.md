@@ -330,8 +330,18 @@ that cannot fail will lie).
     no node, no buffer) is made first and is empty, so RemoveEmptyTextureAssetCharacters drops it at
     the next RenderWorld.
   - **A player's SEAL casts a shadow** (PostCreateSeal: `AddShadow`, a render map and a light map in
-    the world's list): op 17's lists go [1, 0, 1] and RenderWorld runs the shadow pass first. Not
-    written: the frame refuses a world with one (`World::shadows`); the tests make AIs.
+    the world's list): op 17's lists go [1, 0, 1] and RenderWorld runs the shadow pass first
+    (`pkt::frame::shadow`: CRenderMap::Update, RenderMeshShadow/RenderNodeShadow under 0x4B4A60,
+    zVid_FrameRestore, the camera block again; BuildLightMapList's shadow for the three nearest rings,
+    VuShadowMap). Its traps: the constructor's `up` leaves two lanes to the stack (decomp a151ec83
+    zeroes them under Z_PORT, as func_00307700's); `1UL << 32` is 32-bit on the host (abi.h widens
+    `long`, not the suffix: the port's SCISSOR word was all ones until the same commit);
+    `RenderMeshShadow` forces `SetLOD(0u, 1u)` -- the unsigned overload, LEVEL 1 clamped, not a range;
+    AlphaEnable(true) stays on after the pass (no z-write kick before the walk); the shadow pass's
+    VuObjectSetup reads the clip word (`data_004B4E58`) before any FOV test -- the LAST frame's, so
+    a frame hands it on (`WorldFrame::clip_word`); zVid_FrameRestore refs `framecode` as zVid has
+    patched it (FBP = renderBuf), not the image's. Op 50 reports the maps; the tests make the first
+    SEAL the player (`CHARS_AI=1` the old all-AI run).
   - The walk with `m_drawCharacters` off still calls RenderMesh for a SEAL: it tests the FOV (the
     clip register takes it), marks the in-view bit and returns; the sets' TestFOV then rewrites the
     bits, and the far rings' walk may again. The character pass draws a set's nodes by that bit.

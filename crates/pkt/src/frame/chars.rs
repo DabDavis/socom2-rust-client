@@ -75,6 +75,10 @@ impl<'a> Frame<'a> {
         Ok((mdl, head, out))
     }
 
+    pub(super) fn node_bbox_pub(n: &Node, parent: Option<[f32; 6]>) -> R<[f32; 6]> {
+        Self::node_bbox(n, parent)
+    }
+
     /// `NodeBBox(node)`: its own box, or its parent's when it borrows it.
     fn node_bbox(n: &Node, parent: Option<[f32; 6]>) -> R<[f32; 6]> {
         if n.flags() & F_PARENT_BBOX != 0 {
@@ -259,9 +263,14 @@ impl<'a> Frame<'a> {
         self.landmark_enable(false);
         self.tr(9, None);
         let list = std::mem::take(&mut self.delayed);
+        let mut cur: Option<usize> = None;
         for d in &list {
-            // (the light lists rebuilt per atom: the world has no light maps)
             let atom = &self.world.tree.children[d.atom];
+            // the light lists rebuilt when the atom changes (m_node starts 0)
+            if cur != Some(d.atom) {
+                cur = Some(d.atom);
+                self.build_light_map_list(atom, Some(d.atom))?;
+            }
             self.atom_child = Some(d.atom);
             self.stack.push(d.m);
             self.opacity.push(d.opacity);

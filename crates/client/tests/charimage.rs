@@ -5,7 +5,7 @@
 //! byte) and the GPU (the displayed pixels within 8 levels). A fresh oracle and pipeline per map,
 //! the MFIFO live, each map as a mission. `CHARIMG_MAPS` ("m51,mp2,m62" by default, or "all"),
 //! `CHARIMG_N` SEALs a map (3), `IMG_GPU=0` the CPU model alone. Side-by-side PNGs (port | CPU |
-//! GPU | difference x 4) to `~/.cache/socom-chars/imgcheck/`: game-derived, never in a repository.
+//! GPU | difference x 4) to `~/.cache/socom-chars/imgcheck/` (`CHARIMG_OUT`): game-derived, never in a repository.
 
 use client::pipeline::Pipeline;
 use std::cell::RefCell;
@@ -116,7 +116,10 @@ fn seal_images_agree_with_the_ports_gs() {
             }
         }
     };
-    let out = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-chars/imgcheck");
+    // CHARIMG_OUT: a lane's own directory
+    let out = std::env::var_os("CHARIMG_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-chars/imgcheck"));
     std::fs::create_dir_all(&out).unwrap();
     let mut f = gamez::files::Files::new(oracle::disc().unwrap());
     let rdr = gamez::chars::read_rdr(&mut f, b"character.rdr").expect("character.rdr");
@@ -193,7 +196,13 @@ fn seal_images_agree_with_the_ports_gs() {
             m[13] = c[1];
             m[14] = c[2] - 9.0 * k as f32 + 9.0;
             let name = format!("ci_{k}");
-            let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), 1, &m).expect("op 25");
+            // the first a player's (its shadow), the rest AIs; CHARS_AI=1 all AIs
+            let ctl = if k == 0 && std::env::var_os("CHARS_AI").is_none() {
+                gamez::chars::Control::Player
+            } else {
+                gamez::chars::Control::Ai
+            };
+            let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), ctl as u32, &m).expect("op 25");
             // the first in its creation pose, the others posed by a script
             let anim = if k == 0 { vec![] } else { anims[(k * 37 + 11) % anims.len()].clone() };
             let t = 0.3 + 0.2 * k as f32;
@@ -202,7 +211,7 @@ fn seal_images_agree_with_the_ports_gs() {
             if let Some(g) = gp.as_mut() {
                 pipes.push(g);
             }
-            client::seals::spawn(&mut cast, &mut e.assets, &mut w, &mut pipes, ty, name.as_bytes(), gamez::chars::Control::Ai, &m, (k != 0).then(|| (anim.as_slice(), t)))
+            client::seals::spawn(&mut cast, &mut e.assets, &mut w, &mut pipes, ty, name.as_bytes(), ctl, &m, (k != 0).then(|| (anim.as_slice(), t)))
                 .expect("spawned");
             nseals += 1;
         }

@@ -100,6 +100,29 @@ impl Chars {
         }
     }
 
+    /// The first type whose model is `model` (character.rdr's order).
+    pub fn type_by_model(&self, model: &str) -> Option<usize> {
+        (0..self.cast.chars.types.len()).find(|&i| self.cast.chars.types[i].model_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(model.as_bytes())))
+    }
+
+    /// Type `ty` made at `m` as `name` with its controller, in its creation pose; its world child.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_at(
+        &mut self,
+        assets: &mut gamez::world::Assets,
+        world: &mut gamez::world::World,
+        pipe: &mut Pipeline,
+        ty: usize,
+        name: &str,
+        control: gamez::chars::Control,
+        m: &[f32; 16],
+    ) -> Result<usize, String> {
+        let p = client::seals::spawn(&mut self.cast, assets, world, &mut [pipe], ty, name.as_bytes(), control, m, None)?;
+        let c = p.child;
+        self.seals.push((p, 0, 0.0));
+        Ok(c)
+    }
+
     /// The last SEAL's animation `i` at `t` (its root's x and z left to movement).
     fn pose(&mut self, world: &mut gamez::world::World, pipe: &mut Pipeline) {
         let Some((p, i, t)) = self.seals.last_mut() else { return };
