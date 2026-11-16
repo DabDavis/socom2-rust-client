@@ -158,6 +158,33 @@ pub enum Caption {
     Id(u16),
 }
 
+/// What a frame of the front end ended in ([`Frontend::tick`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Still in the menus.
+    Continue,
+    /// DEPLOY: `SwitchMenu("LOAD_SCREEN")` past its fade -- `theGame.Switch(LoadState)`, the
+    /// front end over. The mission is SetMission's database (`m51`, `mp1`, ...; `None` when no
+    /// script set one), the loadout each custom character type's weapons (`UiCharType<n>`).
+    Deploy { mission: Option<Vec<u8>>, loadout: Vec<Loadout> },
+    /// Another game state the menus switched to (`POP_TO_MENU_STATE`, `MENU_SCREEN`, `SHUTDOWN`,
+    /// `REBOOT`): not a front-end screen, not modelled past the switch.
+    State(Vec<u8>),
+    /// Something the front end reached is not modelled: the reason (`Zanim::refused`).
+    Refused(String),
+}
+
+/// A custom character type as DEPLOY leaves it: its index (`UiCharType<index + 1>`), the type it
+/// was copied from (vehicles.rdr's character), whether `UiCharSet` selects it, and its weapons
+/// (item id and InternalName; `EQUIP_END` pads a two-slot weapon).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loadout {
+    pub index: usize,
+    pub base: Vec<u8>,
+    pub selected: bool,
+    pub weapons: Vec<(u8, Vec<u8>)>,
+}
+
 /// The front end: the scripts and the scene.
 pub struct Frontend {
     pub z: Zanim,
@@ -168,6 +195,8 @@ pub struct Frontend {
     /// The screens loaded, by the frame they were loaded in.
     pub screens: Vec<(usize, Vec<u8>)>,
     pub frame: usize,
+    /// Where the menus left the game, once they do.
+    pub outcome: Option<Outcome>,
     /// The design reader: a dialog's name to its design (its libraries loaded).
     pub designs: Box<dyn FnMut(&[u8], &crate::equip::UiVars) -> Option<Design>>,
     /// `CNode::CreateInstance(name)`'s model: the library model's tree.
@@ -384,7 +413,7 @@ impl Host for Scene {
             // state the front end's frames do not show (career stats, aim assist, streams,
             // the mission's memory, the options' store)
             b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
-            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" => true,
+            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" | b"FADEALLSOUNDS" | b"STOPALLSOUNDS" => true,
             b"MC_CHANGED" => {
                 // HasChanged(1, &slot): an unchanged card
                 let v = z.valve_create(b"mc_changed_slot", 1);
@@ -545,6 +574,7 @@ impl Frontend {
             sets: vec![],
             screens: vec![],
             frame: 0,
+            outcome: None,
             designs,
             models,
             model_nodes: vec![],
@@ -690,19 +720,62 @@ impl Frontend {
         let b = self.s.menu.back;
         self.s.menu.nodes[b].active = true;
         self.s.fade_steps = -1;
-        if matches!(name, b"LOAD_SCREEN" | b"POP_TO_MENU_STATE" | b"MENU_SCREEN" | b"SHUTDOWN" | b"REBOOT") {
+        if name == b"LOAD_SCREEN" {
             self.screens.push((self.frame, name.to_vec()));
-            self.z.refused.get_or_insert(format!("the game state {:?}", String::from_utf8_lossy(name)));
+            self.outcome = Some(self.deploy());
+            return;
+        }
+        if matches!(name, b"POP_TO_MENU_STATE" | b"MENU_SCREEN" | b"SHUTDOWN" | b"REBOOT") {
+            self.screens.push((self.frame, name.to_vec()));
+            self.outcome = Some(Outcome::State(name.to_vec()));
             return;
         }
         self.load(name);
     }
 
-    /// `CMenuState::Tick`'s menu part: `CGameMenu::Tick(dT)` with the pad read this frame.
-    pub fn tick(&mut self, dt: f32, pad: &Pad) {
+    /// `CMenuState::Tick`'s menu part: `CGameMenu::Tick(dT)` with the pad read this frame (each
+    /// button's KEY_STATE, [`pad`]), then the frame's UI walk as far as the scripts see it. `dt`
+    /// is the frame's time in seconds (the game measures it; 1/60 on a steady console). Once the
+    /// menus leave the front end every later call answers the same outcome and does nothing.
+    pub fn tick(&mut self, dt: f32, pad: &Pad) -> Outcome {
+        if let Some(o) = &self.outcome {
+            return o.clone();
+        }
         self.tick_menu(dt, pad);
         self.render();
         self.frame += 1;
+        if let Some(o) = &self.outcome {
+            return o.clone();
+        }
+        match &self.z.refused {
+            Some(r) => Outcome::Refused(r.clone()),
+            None => Outcome::Continue,
+        }
+    }
+
+    /// The outcome DEPLOY leaves: the mission and the custom types' weapons.
+    fn deploy(&self) -> Outcome {
+        let sel = self.s.loadouts.selected(&self.z, b"UiCharSet");
+        let loadout = self
+            .s
+            .loadouts
+            .custom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let w = c.as_ref()?;
+                Some(Loadout {
+                    index: i,
+                    base: self.s.loadouts.def_names[i].clone(),
+                    selected: sel.contains(&i),
+                    weapons: w
+                        .iter()
+                        .map(|x| (x.id, self.s.weapons.get(x.id).map_or(vec![], |w| w.name.clone())))
+                        .collect(),
+                })
+            })
+            .collect();
+        Outcome::Deploy { mission: self.s.mission.clone(), loadout }
     }
 
     /// The frame's UI walk (`RenderUiNode(backplane)`, `DrawForeplane`) as far as the scripts see
