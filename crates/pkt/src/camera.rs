@@ -300,6 +300,10 @@ impl Camera {
     pub fn alt_fog(&self) -> bool {
         flag(&self.p, ALT_FOG)
     }
+    /// `m_fog_alt_enabled` switched (RenderDelayedNodes' per-node switch).
+    pub fn set_alt_fog(&mut self, on: bool) {
+        set_flag(&mut self.p, ALT_FOG, on);
+    }
 
     fn put(&mut self, at: usize, m: &[f32]) {
         for (i, f) in m.iter().enumerate() {

@@ -41,6 +41,22 @@ pub trait TextureSource {
     /// light map, the decal and particle lists -- this side's worlds have neither of the last two),
     /// before its load.
     fn frame_alpha(&mut self, _assets: &Assets, _buf: usize, _list: &[pkt::frame::AlphaTex]) {}
+    /// A character set's own buffer set up before its load (`CGSTexBuffer::Setup` at
+    /// `TexBufParams`: 0 (0, P0), 1 (P0, P1), 2 (P1, 1)).
+    fn setup_set(&mut self, _buf: usize, _slot: u8) {}
+    /// The manager itself, for what the world adds to it (the character sets).
+    fn texmgr(&mut self) -> Option<&mut texmgr::TexManager> {
+        None
+    }
+}
+
+/// What a frame leaves for the next about the SEALs (`pkt::frame::Frame`'s `in_view`, `palettes`,
+/// `lods`): seed `palettes` from each SEAL's pose (`gamez::chars::Seal::palette`).
+#[derive(Clone, Debug, Default)]
+pub struct CharState {
+    pub in_view: std::collections::HashMap<usize, bool>,
+    pub palettes: pkt::vif::Palettes,
+    pub lods: std::collections::HashMap<usize, usize>,
 }
 
 /// No texture manager: no FIFO commands are sent, the selects are Read's (op 15's), and a textured
@@ -120,6 +136,7 @@ impl Reloc {
             Ptr::Blend { mdl, pos } => ((3, (mdl as u32) << 24 | pos), 0),
             Ptr::Saved(off) => ((4, 0), off),
             Ptr::Image(a) => ((5, 0), a),
+            Ptr::Palette { seal, idx } => ((6, (seal as u32) << 16 | idx as u32), 0),
         }
     }
 
@@ -390,6 +407,10 @@ pub struct Pipeline {
     /// The archives' quadwords the VIF walk reads, kept across frames (`pkt::vif::Reads`: tied
     /// to one world; [`Pipeline::forget_reads`] if a world's archives are changed in place).
     reads: pkt::vif::Reads,
+    /// The SEALs' state across frames.
+    pub chars: CharState,
+    /// The frame's palette matrices for the VIF walk.
+    palettes: pkt::vif::Palettes,
 }
 
 impl Pipeline {
@@ -422,6 +443,8 @@ impl Pipeline {
             out: None,
             worker: None,
             reads: Default::default(),
+            chars: CharState::default(),
+            palettes: Default::default(),
         };
         let w = p.zvid.swap(false, true);
         let mut st = FrameStats::default();
@@ -707,7 +730,14 @@ impl Pipeline {
             }
         };
         fr.selects = sel.as_deref();
+        fr.in_view = std::mem::take(&mut self.chars.in_view);
+        fr.palettes = std::mem::take(&mut self.chars.palettes);
+        fr.lods = std::mem::take(&mut self.chars.lods);
         let wf = fr.render_world();
+        self.chars.in_view = wf.in_view.clone();
+        self.chars.palettes = wf.palettes.clone();
+        self.chars.lods = wf.lods.clone();
+        self.palettes = wf.palettes.clone();
         st.t_pkt = t0.elapsed().as_secs_f64();
         st.refused = wf.refused.clone();
         st.visuals = wf.trace.iter().filter(|e| e.0 == 6).count() as u32;
@@ -740,9 +770,19 @@ impl Pipeline {
                 cmds.next();
                 let t = std::time::Instant::now();
                 match c {
+                    pkt::frame::TexCmd::LoadSet(b, slot) => {
+                        self.textures.setup_set(b, slot);
+                        let q = self.textures.load(assets, b);
+                        st.tex_qw += q.len() as u64;
+                        self.path3(q);
+                    }
+                    pkt::frame::TexCmd::SignalSet(b) => {
+                        self.textures.signal(assets, b);
+                        self.selects = self.textures.selects();
+                    }
                     pkt::frame::TexCmd::Load(p, i) => {
                         if let Some(b) = self.textures.phase_buf(p, i) {
-                            if (p, i) == (11, 1) {
+                            if p == 11 {
                                 self.textures.frame_alpha(assets, b, &wf.alpha_textures);
                             }
                             let q = self.textures.load(assets, b);
@@ -776,7 +816,8 @@ impl Pipeline {
     /// concrete, fed.
     fn feed_kicks(&mut self, world: &World, assets: &Assets, k: &[Vec<Q>], img: pkt::vif::Image, st: &mut FrameStats) -> f64 {
         st.groups += 1;
-        let Ok(stream) = pkt::vif::stream_cached(world, assets, k, self.selects.as_deref(), Some(img), &mut self.reads) else {
+        let pal = (!self.palettes.is_empty()).then_some(&self.palettes);
+        let Ok(stream) = pkt::vif::stream_cached_pal(world, assets, k, self.selects.as_deref(), Some(img), &mut self.reads, pal) else {
             return 0.0;
         };
         let words: Vec<u32> = stream.iter().map(|w| self.reloc.concrete(*w)).collect();

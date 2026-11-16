@@ -1,0 +1,378 @@
+//! The SEALs' anim sets (`zseal/anim.cpp`: AnimSet::Load over animset.rdr, Inherit, GetScript,
+//! BaseAnim; `CAnimTypeRec`'s variant groups and `MarkState`, `zbody/bone_archive.cpp`'s Register)
+//! and the creation pose they give a SEAL (`seal_cfg.cpp`'s func_0058C600: the type's first anim
+//! set bound standing -- `BindAnimSet(set, 1, stateStand)`, func_00588BC0's PushBlend of the rifle's
+//! Stand -- and the SEAL posed by the top blend's first anim, an ACTIVE_ANIM as Clear left it:
+//! frame 0, no fraction).
+//!
+//! The anim types are named by the engine's table (`data_00661060`, OVL2's 137 names: the caller
+//! reads them out of the image), then each set's new ones in order. Kind 0 is "default".
+//!
+//! Refused (`Err`): a pick among weighted variants (`PickVariant` draws with `rand()`), a variant
+//! pair the loader read past an empty array for, a script of an archive no Register marked, a
+//! blend overlay (`BlendOverlay`: AddBlendOverlay's path), a set or type not there.
+
+use crate::motion::Motion;
+use crate::rdr::{self, Value};
+use std::collections::HashMap;
+
+/// The engine's built-in anim types (`numAnimTypes` at the load).
+pub const BUILTIN_TYPES: usize = 137;
+
+/// A variant group (`ANIM_VARIANT_GROUP` and its pairs).
+#[derive(Clone, Debug, Default)]
+struct Group {
+    kind: i32,
+    /// The group's one anim (fewer than two), or its pairs' (anim, weight).
+    anim: i32,
+    pairs: Vec<(i32, f32)>,
+    /// A pair read past an empty array: what the game takes there is not known.
+    unread: bool,
+    state: u32,
+}
+
+/// An anim type's record (`CAnimTypeRec`).
+#[derive(Clone, Debug, Default)]
+struct Rec {
+    id: i32,
+    base: i32,
+    groups: Option<Vec<Group>>,
+    state: u32,
+}
+
+impl Rec {
+    /// `MarkState(state, anim)`.
+    fn mark(&mut self, state: u32, anim: i32) {
+        match &mut self.groups {
+            None => {
+                if anim == self.id {
+                    self.state = state;
+                }
+            }
+            Some(gs) => {
+                for g in gs.iter_mut() {
+                    if g.pairs.is_empty() && !g.unread {
+                        if g.anim == anim {
+                            g.state = state;
+                            return;
+                        }
+                    } else if g.pairs.iter().any(|p| p.0 == anim) {
+                        g.state = state;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Set {
+    name: Vec<u8>,
+    included: Vec<Vec<u8>>,
+    /// Indices into [`AnimSets::recs`] (shared between sets as Inherit shares the pointers).
+    types: Vec<Option<usize>>,
+    ready: bool,
+}
+
+/// Every set animset.rdr holds, as `AnimSet::Load(false)` leaves them (`list`'s order).
+#[derive(Clone, Debug, Default)]
+pub struct AnimSets {
+    sets: Vec<Set>,
+    recs: Vec<Rec>,
+    /// motion.rdr's anim names by index (`data_0044C440`'s map).
+    anims: HashMap<Vec<u8>, i32>,
+}
+
+fn s(v: Option<&Value>) -> Option<&[u8]> {
+    v?.string()
+}
+
+impl AnimSets {
+    /// `AnimSet::Load(false)`: `builtin` the engine's type names, `motion` motion.rdr, `animset`
+    /// animset.rdr; then the scripts' states as the two archives' Register marks them (the common
+    /// archive's index 1 at the load, the map's 2 after).
+    pub fn read(builtin: &[Vec<u8>], motion_rdr: &Value, animset: &Value, motion: &Motion) -> Option<AnimSets> {
+        let mut types: HashMap<Vec<u8>, i32> = HashMap::new();
+        for (i, n) in builtin.iter().enumerate() {
+            types.insert(n.clone(), i as i32);
+        }
+        let mut ntypes = BUILTIN_TYPES as i32;
+        let mut kinds: HashMap<Vec<u8>, i32> = HashMap::new();
+        kinds.insert(b"default".to_vec(), 0);
+        let mut nkinds = 1;
+        let mut a = AnimSets::default();
+        let anims = rdr::findtag(motion_rdr, b"animations")?.value()?;
+        for (j, an) in anims.items().iter().enumerate() {
+            let name = rdr::find_string(an, b"anim_name").flatten()?;
+            a.anims.insert(name.to_vec(), j as i32);
+        }
+        for item in animset.items() {
+            let Some(nm) = rdr::findtag(item, b"anim_set_name").and_then(|f| f.value()) else { continue };
+            let mut set = Set {
+                name: s(nm.item(0))?.to_vec(),
+                ..Default::default()
+            };
+            if let Some(inc) = rdr::findtag(item, b"include").and_then(|f| f.value())
+                && inc.is_array()
+            {
+                set.included = inc.items().iter().filter_map(|v| v.string().map(|x| x.to_vec())).collect();
+            }
+            if let Some(list) = rdr::findtag(item, b"anim_set_anims").and_then(|f| f.value()) {
+                set.types.resize(list.count().max(set.types.len()), None);
+                for it in list.items() {
+                    let mut anim = -1i32;
+                    let tname = s(it.item(1).and_then(|v| v.item(0)))?;
+                    let ty = match types.get(tname) {
+                        Some(&t) => t,
+                        None => {
+                            types.insert(tname.to_vec(), ntypes);
+                            ntypes += 1;
+                            ntypes - 1
+                        }
+                    } as usize;
+                    // the map's operator[]: a missing name is 0, which counts as none
+                    let id_of = |a: &AnimSets, n: &[u8]| a.anims.get(n).copied().unwrap_or(0);
+                    let new_rec = |set: &mut Set, a: &mut AnimSets, anim: i32| {
+                        while ty >= set.types.len() {
+                            set.types.push(None);
+                        }
+                        a.recs.push(Rec {
+                            id: anim,
+                            base: ty as i32,
+                            groups: None,
+                            state: 0,
+                        });
+                        set.types[ty] = Some(a.recs.len() - 1);
+                    };
+                    if let Some(t) = rdr::findtag(it, b"anim_name").and_then(|f| f.value()) {
+                        let id = id_of(&a, s(t.item(0))?);
+                        if id > 0 {
+                            anim = id;
+                        }
+                        new_rec(&mut set, &mut a, anim);
+                    }
+                    if let Some(modes) = rdr::findtag(it, b"modes").and_then(|f| f.value()) {
+                        new_rec(&mut set, &mut a, -1);
+                        let r = set.types[ty].unwrap();
+                        let n = modes.count();
+                        let mut groups = vec![];
+                        for m in modes.items() {
+                            let kname = s(m.item(0))?;
+                            let kind = match kinds.get(kname) {
+                                Some(&k) => k,
+                                None => {
+                                    kinds.insert(kname.to_vec(), nkinds);
+                                    nkinds += 1;
+                                    nkinds - 1
+                                }
+                            };
+                            let second = m.item(1)?;
+                            if second.is_array() {
+                                let mut g = Group {
+                                    kind,
+                                    anim: -1,
+                                    ..Default::default()
+                                };
+                                for j in 1..m.count() {
+                                    let p = m.item(j)?;
+                                    let (Some(nm), Some(w)) = (s(p.item(0)), p.item(1)) else {
+                                        g.unread = true;
+                                        continue;
+                                    };
+                                    let id = id_of(&a, nm);
+                                    if id > 0 {
+                                        anim = id;
+                                    }
+                                    if a.recs[r].id < 0 {
+                                        a.recs[r].id = anim;
+                                    }
+                                    g.pairs.push((anim, w.real()));
+                                }
+                                groups.push(g);
+                            } else {
+                                let id = id_of(&a, second.string()?);
+                                if id > 0 {
+                                    anim = id;
+                                }
+                                if a.recs[r].id < 0 {
+                                    a.recs[r].id = anim;
+                                }
+                                if n == 1 {
+                                    break;
+                                }
+                                groups.push(Group {
+                                    kind,
+                                    anim,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        let single = n == 1 && !modes.item(0).and_then(|m| m.item(1)).is_some_and(|v| v.is_array());
+                        a.recs[r].groups = (!single).then_some(groups);
+                    }
+                }
+            }
+            a.sets.push(set);
+        }
+        // Register: each archive's commons in order, by their motion.rdr index (ReadMotionRdr's)
+        for (state, arch) in [(1u32, Some(&motion.common)), (2, motion.map.as_ref())] {
+            let Some(arch) = arch else { continue };
+            for ci in 0..arch.commons.len() {
+                let Some(id) = arch.by_rdr.iter().position(|b| *b == Some(ci)) else { continue };
+                for r in a.recs.iter_mut() {
+                    r.mark(state, id as i32);
+                }
+            }
+        }
+        // the includes resolved, in list order
+        for k in 0..a.sets.len() {
+            a.resolve(k, 0);
+        }
+        Some(a)
+    }
+
+    /// `func_005E3940(set)`: each included set found by name and inherited.
+    fn resolve(&mut self, k: usize, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        for name in self.sets[k].included.clone() {
+            if let Some(b) = self.find(&name) {
+                self.inherit(k, b, depth);
+            }
+        }
+    }
+
+    /// `AnimSet::Inherit(base)`: the base's includes first while this one is not ready, then
+    /// each of its records with an anim at its type's place here.
+    fn inherit(&mut self, k: usize, b: usize, depth: usize) {
+        if k == b {
+            return;
+        }
+        if !self.sets[k].ready {
+            self.resolve(b, depth + 1);
+        }
+        let base = self.sets[b].types.clone();
+        for (i, r) in base.iter().enumerate() {
+            if let Some(r) = *r
+                && self.recs[r].id > -1
+            {
+                while i >= self.sets[k].types.len() {
+                    self.sets[k].types.push(None);
+                }
+                self.sets[k].types[i] = Some(r);
+            }
+        }
+        self.sets[k].ready = true;
+    }
+
+    /// `AnimSet::Find(name)`: the first set of the name.
+    pub fn find(&self, name: &[u8]) -> Option<usize> {
+        self.sets.iter().position(|s| s.name == name)
+    }
+
+    fn rec(&self, set: usize, ty: i32) -> Option<&Rec> {
+        let r = (*self.sets.get(set)?.types.get(usize::try_from(ty).ok()?)?)?;
+        self.recs.get(r)
+    }
+
+    /// `BaseAnim(type)`.
+    pub fn base_anim(&self, set: usize, ty: i32) -> i32 {
+        self.rec(set, ty).map_or(-1, |r| r.base)
+    }
+
+    /// `GetScript(type, kind)`: (the archive, 1 the common or 2 the map's, and the motion.rdr
+    /// index), or `None` for no script.
+    pub fn get_script(&self, set: usize, ty: i32, kind: i32) -> Result<Option<(u32, usize)>, &'static str> {
+        let Some(r) = self.rec(set, ty) else { return Ok(None) };
+        if let Some(gs) = &r.groups {
+            // PickVariant(kind)
+            let mut v = r.id;
+            for g in gs {
+                if g.kind == kind {
+                    if g.unread {
+                        return Err("a variant group the loader read past an empty array for");
+                    }
+                    if g.pairs.len() >= 2 {
+                        return Err("a weighted variant (PickVariant draws with rand())");
+                    }
+                    v = if g.pairs.is_empty() { g.anim } else { g.pairs[0].0 };
+                    break;
+                }
+            }
+            if v >= 0 {
+                // GetGroup(v): the group holding it
+                let g = gs.iter().find(|g| g.anim == v || g.pairs.iter().any(|p| p.0 == v));
+                if let Some(g) = g
+                    && (g.state == 1 || g.state == 2)
+                {
+                    return Ok(Some((g.state, v as usize)));
+                }
+            }
+        }
+        if r.id >= 0 && (r.state == 1 || r.state == 2) {
+            return Ok(Some((r.state, r.id as usize)));
+        }
+        Ok(None)
+    }
+
+    /// The creation pose's script (func_0058C600 for a SEAL of anim sets `sets`): the first set
+    /// found, Stand (type 1) for the rifle in hand, its base for the weapon (0), kind 0 -- the
+    /// archive (0 common, 1 map) and the common's index there.
+    pub fn creation_script(&self, sets: &[Vec<u8>], motion: &Motion) -> Result<(usize, usize), &'static str> {
+        let set = self.find(sets.first().ok_or("a type with no anim set")?).ok_or("an anim set animset.rdr lacks")?;
+        // func_0058C820(seal, 1, rifle): BaseAnim(1) when it has one
+        let b = self.base_anim(set, 1);
+        let ty = if b >= 0 { b } else { 1 };
+        let Some((st, id)) = self.get_script(set, ty, 0)? else { return Err("no Stand script (PushBlend refused)") };
+        let arch = if st == 1 { Some(&motion.common) } else { motion.map.as_ref() };
+        let common = arch.and_then(|a| *a.by_rdr.get(id)?).and_then(|c| arch?.commons.get(c));
+        if common.is_some_and(|c| c.blend_overlay) {
+            return Err("a blend overlay (AddBlendOverlay's path): not written");
+        }
+        // func_00588BC0: base = BaseAnim(type), again through the item
+        let b0 = self.base_anim(set, 1);
+        let b1 = self.base_anim(set, b0);
+        let base = if b1 >= 0 { b1 } else { b0 };
+        let Some((state, id)) = self.get_script(set, base, 0)? else { return Err("no base script (PushBlend refused)") };
+        let arch = if state == 1 { Some(&motion.common) } else { motion.map.as_ref() };
+        let c = arch.and_then(|a| *a.by_rdr.get(id)?).ok_or("a script its archive does not hold (m_byRdr null)")?;
+        Ok(((state - 1) as usize, c))
+    }
+}
+
+/// `data_00661060`: the engine's anim type names (r0001 OVL2: a table of 137 string pointers).
+pub const TYPE_NAMES: u32 = 0x0066_1060;
+
+/// The built-in type names out of the engine's image (`at(address, len)` reads it).
+pub fn builtin_names(at: &dyn Fn(u32, usize) -> Option<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    (0..BUILTIN_TYPES as u32)
+        .map(|i| {
+            let p = u32::from_le_bytes(at(TYPE_NAMES + 4 * i, 4)?.try_into().ok()?);
+            let b = at(p, 64)?;
+            Some(b[..b.iter().position(|&c| c == 0)?].to_vec())
+        })
+        .collect()
+}
+
+impl AnimSets {
+    /// motion.rdr and animset.rdr read through the reader archives, then [`AnimSets::read`].
+    pub fn load(files: &mut crate::files::Files, builtin: &[Vec<u8>], motion: &Motion) -> Option<AnimSets> {
+        let m = crate::chars::read_rdr(files, b"motion.rdr")?;
+        let a = crate::chars::read_rdr(files, b"animset.rdr")?;
+        AnimSets::read(builtin, &m, &a, motion)
+    }
+}
+
+impl crate::chars::Seal {
+    /// The creation pose drawn as a tick draws it: the bind's script at frame 0 again, the parts
+    /// placed on their nodes (OrientParts), the root's x and z zeroed (`root_xz`, Tick_0). `None`
+    /// when the bind is not known.
+    pub fn orient_bind(&mut self, motion: &Motion, root_xz: bool) -> Option<()> {
+        let (a, c) = self.bind.clone()?.ok()?;
+        let common = if a == 0 { &motion.common.commons[c] } else { &motion.map.as_ref()?.commons[c] };
+        self.pose_at(common, 0, 0.0, true, root_xz)?;
+        Some(())
+    }
+}

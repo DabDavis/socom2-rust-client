@@ -205,7 +205,7 @@ fn lib_file(lib: &[u8], kind: &str) -> String {
 
 impl Assets {
     /// `CAssetList::FindLib(name)`: by `IsNamed`, else by root name.
-    fn find_lib(&self, name: &[u8]) -> Option<usize> {
+    pub fn find_lib(&self, name: &[u8]) -> Option<usize> {
         self.libs
             .iter()
             .position(|l| l.is_named(name))
@@ -213,7 +213,7 @@ impl Assets {
     }
 
     /// `FindLib(_RenderPhase)`.
-    fn find_lib_phase(&self, phase: i32) -> Option<usize> {
+    pub fn find_lib_phase(&self, phase: i32) -> Option<usize> {
         self.libs.iter().position(|l| l.phase == phase)
     }
 
@@ -518,6 +518,28 @@ pub struct World {
     pub cells: crate::grid::Grid,
     /// `m_numNoFarClipNodes` (GenerateLandmarkList's count).
     pub no_far_clip: u32,
+    /// The world children that are SEALs (`Seal::enter_world`): each one's cloned mesh, by the
+    /// child's index (`CMesh::Clone` and `CreateLODs`' levels, its palette).
+    pub clones: std::collections::HashMap<usize, crate::chars::MeshLods>,
+    /// `m_TextureAssetCharacters`: the character texture sets in list order
+    /// (`CWorld::AddTextureAssetCharacter`, which the texture manager runs: `texmgr`).
+    pub char_sets: Vec<CharSet>,
+    /// `m_shadows`' count: a player's SEAL adds one (`AddShadow`, with its light map), which the
+    /// frame does not draw (the shadow pass, the light maps: refused).
+    pub shadows: u32,
+}
+
+/// A character texture set (`CTextureAssetCharacters`): its library, the world children drawn
+/// with it, its own buffer when it has one (the texture manager's index; `None` for a set of the
+/// library's phase buffers), the buffer's texture list as SetDynTexList or `Add(lib)` left it
+/// (texture ids, `lib << 16 | index`: what `TexListHolds` reads).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CharSet {
+    pub lib: usize,
+    pub phase: i32,
+    pub nodes: Vec<usize>,
+    pub buffer: Option<usize>,
+    pub textures: Vec<u32>,
 }
 
 /// A material band (`CMaterial_band`, 0x3C bytes): its `dat` over the constructor's,
@@ -990,6 +1012,9 @@ impl Engine {
             grid: (dim, cx, cy),
             cells,
             no_far_clip: no_far,
+            clones: HashMap::new(),
+            char_sets: vec![],
+            shadows: 0,
         }))
     }
 }

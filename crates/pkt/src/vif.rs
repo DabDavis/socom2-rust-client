@@ -31,7 +31,23 @@ pub fn stream_full(
     selects: Option<&crate::frame::Selects>,
     image: Option<Image>,
 ) -> Result<Vec<Word>, i32> {
-    walk(world, assets, kicks, selects, image, None)
+    walk(world, assets, kicks, selects, image, None, None)
+}
+
+/// A frame's palette matrices as its walk left them ([`crate::frame::WorldFrame::palettes`]):
+/// `None` for one this side does not know.
+pub type Palettes = std::collections::HashMap<(usize, u32), Option<crate::vu0::M44>>;
+
+/// [`stream_full`] with a frame's palette matrices for the `ref`s a mesh's chain makes to them.
+pub fn stream_world(
+    world: &World,
+    assets: &Assets,
+    kicks: &[Vec<Q>],
+    selects: Option<&crate::frame::Selects>,
+    image: Option<Image>,
+    palettes: Option<&Palettes>,
+) -> Result<Vec<Word>, i32> {
+    walk(world, assets, kicks, selects, image, None, palettes)
 }
 
 /// A small fast hasher for the read cache's integer keys (FxHash's multiply-rotate).
@@ -105,7 +121,25 @@ pub fn stream_cached(
         reads.clear();
         reads.world = id;
     }
-    walk(world, assets, kicks, selects, image, Some(reads))
+    walk(world, assets, kicks, selects, image, Some(reads), None)
+}
+
+/// [`stream_cached`] with a frame's palette matrices.
+pub fn stream_cached_pal(
+    world: &World,
+    assets: &Assets,
+    kicks: &[Vec<Q>],
+    selects: Option<&crate::frame::Selects>,
+    image: Option<Image>,
+    reads: &mut Reads,
+    palettes: Option<&Palettes>,
+) -> Result<Vec<Word>, i32> {
+    let id = (world as *const World as usize, world.mdls.as_ptr() as usize);
+    if reads.world != id {
+        reads.clear();
+        reads.world = id;
+    }
+    walk(world, assets, kicks, selects, image, Some(reads), palettes)
 }
 
 fn walk(
@@ -115,6 +149,7 @@ fn walk(
     selects: Option<&crate::frame::Selects>,
     image: Option<Image>,
     mut reads: Option<&mut Reads>,
+    palettes: Option<&Palettes>,
 ) -> Result<Vec<Word>, i32> {
     let all: Vec<Q> = kicks.iter().flatten().copied().collect();
     let mut out = vec![];
@@ -168,6 +203,16 @@ fn walk(
                     }
                     let d = match (t[1], image) {
                         (Word::P(Ptr::Image(a)), Some(img)) => (0..qwc as u32).map(|k| img(a + 16 * k).map(q)).collect::<Option<Vec<Q>>>(),
+                        (Word::P(Ptr::Palette { seal, idx }), _) if qwc <= 4 => {
+                            palettes.and_then(|p| p.get(&(seal as usize, idx as u32))).map(|m| {
+                                (0..qwc)
+                                    .map(|r| match m {
+                                        Some(m) => std::array::from_fn(|k| Word::V(m[4 * r + k].to_bits())),
+                                        None => [Word::Unknown; 4],
+                                    })
+                                    .collect()
+                            })
+                        }
                         _ => read(world, assets, t[1], qwc, selects),
                     };
                     out.extend(d.ok_or(-1)?.iter().flatten());

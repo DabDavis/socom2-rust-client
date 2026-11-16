@@ -14,6 +14,8 @@ fn main() {
         a.get(2).cloned().unwrap_or("m51_terror01".into()),
     );
     let anim = a.get(3).cloned().unwrap_or("seal_stand".into());
+    // "-": no script, the creation pose (op 26 with no anim)
+    let anim = if anim == "-" { String::new() } else { anim };
     let t: f32 = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let eye: Vec<f32> = std::env::var("EYE")
         .unwrap_or("619,20,470".into())
@@ -42,12 +44,12 @@ fn main() {
     m[10] = 0.0;
     m[12..15].copy_from_slice(&at);
     let c = o.character(ty.as_bytes(), b"charpic", control, &m).expect("op 25 made nothing");
-    let p = o.pose(c.index, anim.as_bytes(), t, 7).expect("op 26 refused");
+    let pose = o.pose(c.index, anim.as_bytes(), t, 7).expect("op 26 refused");
     eprintln!(
         "{ty} on {db} at {at:?}: {} parts, {anim} frame {} of {}",
         c.parts.iter().flatten().count(),
-        p.frame,
-        p.frames
+        pose.frame,
+        pose.frames
     );
     let cam = client::camera::look([eye[0], eye[1], eye[2]], [at[0], at[1] + 9.0, at[2]]);
     let img = o.world_image(&cam, 0.0, 0, 1, 2, true, true).expect("op 19 refused");
@@ -79,4 +81,55 @@ fn main() {
     e.set_depth(png::BitDepth::Eight);
     e.write_header().unwrap().write_image_data(&rgb).unwrap();
     eprintln!("walk {} -> {}", img.walk, path.display());
+
+    // the same SEAL and camera drawn here: client::seals and Pipeline::world_frame (CPU GS model)
+    let mut disc = oracle::disc().unwrap();
+    let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
+    let mut f = gamez::files::Files::new(oracle::disc().unwrap());
+    f.mount(Some(&game)).unwrap();
+    let mut e = gamez::world::Engine::new();
+    let mut w = e.load_world(&mut f, &db).unwrap().unwrap();
+    let boundary = gamez::world::dyntex_boundary(&mut f, &db);
+    let rdr = gamez::chars::read_rdr(&mut f, b"character.rdr").unwrap();
+    let mut cast = gamez::chars::Cast::open(&rdr);
+    cast.motion = gamez::motion::Motion::load(&mut f, &db);
+    let builtin = client::seals::anim_type_names(&ovl).unwrap();
+    cast.animsets = gamez::animset::AnimSets::load(&mut f, &builtin, cast.motion.as_ref().unwrap());
+    let ty_i = cast.chars.find(ty.as_bytes()).expect("the type");
+    let mut p = client::pipeline::Pipeline::new(&ovl).unwrap();
+    p.gs.rasterize = true;
+    let tm = client::textures::TexMgr::new(&e.assets, boundary).unwrap();
+    p.set_textures(Box::new(tm), &e.assets);
+    let ctl = if control == 0 { gamez::chars::Control::Player } else { gamez::chars::Control::Ai };
+    let placed = client::seals::spawn(&mut cast, &mut e.assets, &mut w, &mut [&mut p], ty_i, b"charpic", ctl, &m, (!anim.is_empty()).then(|| (anim.as_bytes(), t)))
+        .expect("spawned");
+    let differ = placed
+        .seal
+        .parts
+        .iter()
+        .zip(&pose.parts)
+        .filter(|(a, b)| match (a, b) {
+            (Some(a), Some(b)) => a.known && (a.pos, a.rot) != (b.pos, b.rot),
+            _ => false,
+        })
+        .count();
+    eprintln!("this side's parts against op 26's: {differ} differ");
+    for _ in 0..2 {
+        let st = p.world_frame(&w, &e.assets, &cam, 0.0, 0);
+        if let Some(why) = st.refused {
+            eprintln!("this side refused: {why}");
+        }
+    }
+    let r = p.display().expect("nothing displayed");
+    let rgb2 = gs::display::read_rgb(&p.gs.mem, &r);
+    let same = rgb2 == rgb;
+    let dir = dir.join("rust");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("rust_{db}_{ty}_{anim}_{t}.png"));
+    let f = std::fs::File::create(&path).unwrap();
+    let mut e = png::Encoder::new(std::io::BufWriter::new(f), r.w, r.h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header().unwrap().write_image_data(&rgb2).unwrap();
+    eprintln!("this side -> {} ({})", path.display(), if same { "the same picture" } else { "DIFFERS from the port's" });
 }
