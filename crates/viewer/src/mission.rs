@@ -19,6 +19,12 @@ pub struct Frame {
     pub matrix: [f32; 16],
     pub params: [u8; 0x90],
     pub seals: Vec<Seal>,
+    /// `[ms] R`: the camera's `m_SeeRegions` (a record made before the line: `None`).
+    pub see_regions: Option<u32>,
+    /// The GS field this frame's drawing went out in: the `[frame] .../frame_<F>.ppm` line (frames.c,
+    /// at VBlank F) the frame's W line last precedes -- recorded fields and every PLAT_FRAME_EVERY'th
+    /// have one. The port is synchronous: a frame's kicks reach the GS before the VBlank after it.
+    pub field: Option<u32>,
 }
 
 /// A world child with a mesh of its own (a SEAL), its tree in preorder.
@@ -65,7 +71,23 @@ pub fn read(log: &str) -> Vec<Frame> {
                     matrix: m16(&w),
                     params,
                     seals: vec![],
+                    see_regions: None,
+                    field: None,
                 });
+            }
+            (Some("[frame]"), Some(path)) => {
+                let n = path.rsplit("frame_").next().and_then(|t| t.split('.').next()).and_then(|t| t.parse().ok());
+                if let (Some(f), Some(n)) = (out.last_mut(), n)
+                    && f.field.is_none()
+                {
+                    f.field = Some(n);
+                }
+            }
+            (Some("[ms]"), Some("R")) => {
+                let w: Vec<u32> = it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+                if let (Some(f), Some(&see)) = (out.last_mut(), w.get(2)) {
+                    f.see_regions = Some(see);
+                }
             }
             (Some("[ms]"), Some("N")) => {
                 let (Some(name), Some(model)) = (it.next(), it.next()) else { continue };

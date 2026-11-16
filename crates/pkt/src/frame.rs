@@ -477,6 +477,15 @@ impl<'a> Frame<'a> {
         if hfov > 0.0 {
             cam.set_horizontal_fov(hfov);
             cam.set_vertical_fov(hfov);
+        } else if hfov < 0.0 {
+            // a live camera's state (a mission's: its parameters as the frame left them): its own
+            // half angles, through SetHalfHorizontalFOVRadians / SetHalfVerticalFOVRadians
+            let h = match &world.camera {
+                Some(Ok(p)) => f32::from_le_bytes(p[4 * crate::camera::p::HFOV..4 * crate::camera::p::HFOV + 4].try_into().unwrap()),
+                _ => cam.p[crate::camera::p::HFOV],
+            };
+            cam.set_half_horizontal_fov_radians(h, true);
+            cam.set_half_vertical_fov_radians(h, true);
         }
         cam.update();
         cam.set_camera_regions(regions);

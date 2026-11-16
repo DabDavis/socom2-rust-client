@@ -334,9 +334,11 @@ impl Scene {
 
     /// CCoreState::Tick's frame as far as this side draws it: zVid_Swap(true, true), the camera's
     /// RenderWorld, then (no HUD) `FIFO_Load(TexPhase[0])`.
-    fn mission_frame(&mut self, m: &[f32; 16]) -> client::pipeline::FrameStats {
+    fn mission_frame(&mut self, m: &[f32; 16], see: Option<u32>) -> client::pipeline::FrameStats {
         self.pipe.swap(true, true);
-        let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+        // the camera's m_SeeRegions as the record has it (MSTART_REGIONS overrides; else all)
+        let regions = std::env::var("MSTART_REGIONS").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).or(see).unwrap_or(self.regions);
+        let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, -1.0, regions);
         self.pipe.fifo_load_phase0(&self.engine.assets);
         st
     }
@@ -359,21 +361,30 @@ impl Scene {
             return;
         };
         self.pipe.settle();
+        // this side's texture buffers, as the port's [ms] B lines list its own
+        if std::env::var_os("MSTART_BUFFERS").is_some()
+            && let Some(tm) = self.pipe.textures.texmgr()
+        {
+            for (i, b) in tm.buffers.iter().enumerate() {
+                println!("[ms] B {i} {} {:x} {:x} {:x} {:x}", b.name, b.start, b.next, b.end, b.texs.len());
+            }
+        }
         let (mut drawn, mut exact) = (0, 0);
         for (k, f) in rec.iter().enumerate() {
-            let at = (f.frame_number as i64 + shift) as u32;
-            if at > last || only.is_some_and(|o| at > o) {
+            // the field the frame went out in (the record's [frame] lines), else its number + shift
+            let at = f.field.map_or((f.frame_number as i64 + shift) as u32, |x| (x as i64 + shift) as u32);
+            if f.field.is_some() && (at > last || only.is_some_and(|o| at > o)) {
                 break;
             }
             if k > 0 {
                 self.mission_pose(f);
             }
-            let want = fields.contains(&at) && only.is_none_or(|o| o == at);
+            let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
             let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
             let Some((from, st)) = start else {
                 self.pipe.gs.rasterize = false;
-                self.mission_frame(&f.matrix);
+                self.mission_frame(&f.matrix, f.see_regions);
                 self.pipe.settle();
                 continue;
             };
@@ -398,8 +409,13 @@ impl Scene {
                 && self.pipe.zvid.display_buf != fbp
             {
                 println!("field {at}: parity: this side displays {} before the swap, the port {fbp}", self.pipe.zvid.display_buf);
+                // MSTART_PARITY=record: the double buffer's parity taken from the field's restore
+                if std::env::var("MSTART_PARITY").is_ok_and(|v| v == "record") {
+                    let z = &mut self.pipe.zvid;
+                    std::mem::swap(&mut z.render_buf, &mut z.display_buf);
+                }
             }
-            let ws = self.mission_frame(&f.matrix);
+            let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.pipe.settle();
             if verbose {
                 client::gsdiff::stream_diff(port.feed_log.take().unwrap(), self.pipe.gs.feed_log.take().unwrap());
