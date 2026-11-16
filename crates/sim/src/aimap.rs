@@ -55,6 +55,11 @@ pub struct Map {
     pub ny: u32,
     pub dx: f32,
     pub dy: f32,
+    /// m_idx, m_idy: the inverse pitches (the file's own, not recomputed)
+    pub idx: f32,
+    pub idy: f32,
+    /// this map's index in the set (`m_mapid`)
+    pub id: u32,
     pub name: String,
     pub cells: Vec<u32>,
     /// (m_start, m_end, m_index): read_scanlines numbers each run's first cell on from the last
@@ -145,6 +150,9 @@ impl Map {
             ny,
             dx: f(0x20),
             dy: f(0x24),
+            idx: f(0x28),
+            idy: f(0x2c),
+            id: 0,
             name,
             cells,
             runs,
@@ -162,6 +170,15 @@ impl Map {
             return self.cells.get((i + (l.x - s as u32) as i32) as usize).copied();
         }
         None
+    }
+
+    /// The cell's index in the layer (`GetCell`'s), none off the runs.
+    pub fn cell_index(&self, l: Loc) -> Option<usize> {
+        if l.y >= self.ny {
+            return None;
+        }
+        let (s, e, i) = self.runs[l.y as usize];
+        (l.x >= s as u32 && l.x < e as u32).then(|| (i + (l.x - s as u32) as i32) as usize).filter(|&k| k < self.cells.len())
     }
 
     /// `GetCellAction`: the table walked for the cell (the whole word compared).
@@ -189,6 +206,219 @@ impl Map {
             c[2] += v[2] * action_offset;
         }
         Some(c)
+    }
+}
+
+/// The invalid cell (`CAiMapLoc::invalid`: 0x1FFF, 0x1FFF, map 0x3F).
+pub const INVALID: Loc = Loc { map: 0x3f, x: 0x1fff, y: 0x1fff };
+
+/// What a line walk hands its callback (`MAP_LINEWALK_STRUCT`): the cell reached, its word and the
+/// one before, how far along, the step's direction (x and z unit, y the two centres' height apart:
+/// only x and z are scaled), the line's two cells.
+#[derive(Clone, Debug)]
+pub struct WalkStep {
+    pub start: Loc,
+    pub end: Loc,
+    pub loc: Loc,
+    pub cell: u32,
+    /// the cell's index in the layer (the decomp compares the cells' pointers), the one before's
+    pub index: usize,
+    pub prev: Option<(usize, u32)>,
+    pub dist: f32,
+    pub dir: [f32; 3],
+    pub t: f32,
+}
+
+impl Map {
+    /// `CAiMap::GetLocation(pos)`: over the box in x and z, the offsets scaled by the inverse pitch
+    /// and truncated toward zero (vftoi0), x and y kept to their 13 bits, on the map's rows and
+    /// columns (not necessarily on a run).
+    pub fn location(&self, pos: [f32; 3]) -> Option<Loc> {
+        let inside = pos[0] >= self.min[0] && pos[0] <= self.max[0] && pos[2] >= self.min[2] && pos[2] <= self.max[2];
+        if !inside {
+            return None;
+        }
+        let vx = (self.idx * (pos[0] - self.min[0])) as i32;
+        let vy = (self.idy * (pos[2] - self.min[2])) as i32;
+        let l = Loc { map: self.id, x: vx as u32 & 0x1fff, y: (vy as u16 as u32) & 0x1fff };
+        (l.y < self.ny && l.x < self.nx).then_some(l)
+    }
+
+    /// `_on_run`: the row's run holds the cell.
+    pub fn on_run(&self, l: Loc) -> bool {
+        l.y < self.ny && {
+            let (s, e, _) = self.runs[l.y as usize];
+            l.x >= s as u32 && l.x < e as u32
+        }
+    }
+
+    /// The two `CAiMap::WalkLine`s: from a cell's centre to a point (`to_loc` None: the start must be
+    /// on a run, the end cell left invalid) or to another cell's centre (both centres needed), in
+    /// steps of `step` cells -- each new cell on a run handed to `f`, which stops the walk with
+    /// false; a point off the map or off a run stops it too. The line's end tried once more at t = 1.
+    pub fn walk_line(
+        &self,
+        from: Loc,
+        to: Result<Loc, [f32; 3]>,
+        step: f32,
+        action_offset: f32,
+        f: &mut dyn FnMut(&WalkStep) -> bool,
+    ) -> bool {
+        let (end, l0, l1) = match to {
+            Err(p) => {
+                if !self.on_run(from) {
+                    return false;
+                }
+                let Some(c) = self.cell_center(from, action_offset) else { return false };
+                (INVALID, c, p)
+            }
+            Ok(t) => {
+                let (Some(a), Some(b)) = (self.cell_center(from, action_offset), self.cell_center(t, action_offset)) else {
+                    return false;
+                };
+                (t, a, b)
+            }
+        };
+        let mut h = [l1[0] - l0[0], l1[1] - l0[1], l1[2] - l0[2]];
+        let len = (h[0] * h[0] + h[2] * h[2]).sqrt();
+        if len != 0.0 {
+            let inv = 1.0 / len;
+            h[0] *= inv;
+            h[2] *= inv;
+        }
+        let dt = 1.0 / (len / (step * self.dx));
+        let mut s = WalkStep { start: from, end, loc: INVALID, cell: 0, index: 0, prev: None, dist: 0.0, dir: h, t: 0.0 };
+        let mut have_cell = false;
+        let mut ok = true;
+        let mut t = 0.0f32;
+        let mut visit = |t: f32, s: &mut WalkStep, have: &mut bool, l: Loc| -> bool {
+            s.dist = t * len;
+            s.prev = if *have { Some((s.index, s.cell)) } else { None };
+            let c = self.cell_index(l);
+            s.t = t;
+            s.loc = l;
+            *have = false;
+            match c {
+                Some(i) => {
+                    s.index = i;
+                    s.cell = self.cells[i];
+                    *have = true;
+                    f(s)
+                }
+                None => false,
+            }
+        };
+        while ok && t < 1.0 {
+            let p = [l0[0] * (1.0 - t) + l1[0] * t, 0.0, l0[2] * (1.0 - t) + l1[2] * t];
+            match self.location(p) {
+                Some(l) if self.on_run(l) => {
+                    if l != s.loc {
+                        ok = visit(t, &mut s, &mut have_cell, l);
+                    }
+                    t += dt;
+                }
+                _ => ok = false,
+            }
+        }
+        if ok {
+            let t = 1.0f32;
+            let p = [l0[0] * (1.0 - t) + l1[0] * t, 0.0, l0[2] * (1.0 - t) + l1[2] * t];
+            if let Some(l) = self.location(p)
+                && self.on_run(l)
+                && l != s.loc
+            {
+                ok = visit(t, &mut s, &mut have_cell, l);
+            }
+        }
+        ok
+    }
+
+    /// Soil 11, steep ground.
+    pub const STEEP: u32 = 11;
+
+    /// A cell's altitude from its word (`CellAltitude`).
+    pub fn altitude(&self, cell: u32) -> f32 {
+        self.min[1] + 0.000976563f32 * (self.max[1] - self.min[1]) * ((cell >> 9) & 0x3ff) as f32
+    }
+
+    /// `CAiMap::CanTravelLine` (`_TravelLineCallback`): the feet stop on a cell a step may not end on
+    /// (soils 0, 8, 9, 10) and on steep ground (soil 7) that climbs from the cell before.
+    pub fn can_travel_line(&self, from: Loc, to: Loc, action_offset: f32) -> bool {
+        self.walk_line(from, Ok(to), 0.2, action_offset, &mut |s| {
+            let soil = s.cell & 0x1f;
+            let mut travel = !matches!(soil, 0 | 8 | 9 | 10);
+            if travel && soil == Self::STEEP && s.prev.is_some_and(|(i, _)| i != s.index) {
+                let (from, to) = (self.altitude(s.prev.unwrap().1), self.altitude(s.cell));
+                if to > from {
+                    travel = false;
+                }
+            }
+            travel
+        })
+    }
+}
+
+/// `CAiMap::neighbor`: each direction's step in cells, N to NW.
+pub const NEIGHBOR: [[i32; 2]; 8] = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+
+impl Map {
+    /// `GetNeighbor`: the cell a direction's step away, on the map's rows and columns and a run.
+    pub fn neighbor(&self, l: Loc, dir: u32) -> Option<(Loc, u32)> {
+        let x = l.x as i32 + NEIGHBOR[dir as usize][0];
+        let y = l.y as i32 + NEIGHBOR[dir as usize][1];
+        if x >= 0 && (x as u32) < self.nx && y >= 0 && (y as u32) < self.ny {
+            let o = Loc { map: self.id, x: x as u32, y: y as u32 };
+            return self.cell(o).map(|c| (o, c));
+        }
+        None
+    }
+
+    /// `CAiCell::IsTraversable`: a step may end on it (not soils 0, 8, 9, 10).
+    pub fn traversable(cell: u32) -> bool {
+        !matches!(cell & 0x1f, 0 | 8 | 9 | 10)
+    }
+
+    /// `CAiMap::GetCellRepelParams`: how the cell's untraversable neighbours push a point within
+    /// `range` of their side -- the two sides of the point's quadrant (N or E, S or W first, then
+    /// two steps on), each closer than half a cell less the range adding its side's direction times
+    /// the overlap; the push, its length and the first pushing cell. None on a linked cell.
+    pub fn cell_repel(&self, l: Loc, pos: [f32; 3], range: f32, action_offset: f32) -> Option<([f32; 3], f32, Loc)> {
+        let c = self.cell(l)?;
+        if c & 0x100 != 0 {
+            return None;
+        }
+        let center = self.cell_center(l, action_offset)?;
+        let v = [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]];
+        let d: u32 = if v[0] > 0.0 {
+            if v[2] < 0.0 { 0 } else { 2 }
+        } else if v[2] < 0.0 {
+            6
+        } else {
+            4
+        };
+        let half = 0.5 * self.dx;
+        let mut dir = [0.0f32; 3];
+        let mut first: Option<Loc> = None;
+        for i in [0u32, 2] {
+            let nd = (d + i + 8) % 8;
+            if let Some((nloc, ncell)) = self.neighbor(l, nd)
+                && !Self::traversable(ncell)
+            {
+                let n = dir_vec(nd)?;
+                let dot = n[0] * v[0] + n[1] * v[1] + n[2] * v[2];
+                if dot > 0.0 {
+                    let k = half - (dot + range);
+                    if k < 0.0 {
+                        let push = [n[0] * k, n[1] * k, n[2] * k];
+                        dir = [dir[0] + push[0], dir[1] + push[1], dir[2] + push[2]];
+                        first.get_or_insert(nloc);
+                    }
+                }
+            }
+        }
+        let cell = first?;
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        Some((dir, len, cell))
     }
 }
 

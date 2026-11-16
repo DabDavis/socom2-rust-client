@@ -392,6 +392,9 @@ pub struct LegIn {
     /// data_0066B200 and data_0066B1E8 (runtime globals)
     pub dot_limit: f32,
     pub strafe_switch: bool,
+    /// the passed leg's test past the facing (`delta <= 1 || CanTravelLine(here, next)`), when the
+    /// caller has it: None refuses there
+    pub pass_back: Option<bool>,
 }
 
 /// The leg walked on: the throttles' goals and what it leaves.
@@ -453,7 +456,11 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         return Err("the leg's end (RouteLegBack: the point reached)");
     }
     if i.leg_dot != 0.0 && i.leg_dot > 0.0 && along < 0.0 {
-        return Err("the leg passed (the AI map's GetLocationDelta / CanTravelLine)");
+        match i.pass_back {
+            None => return Err("the leg passed (the AI map's GetLocationDelta / CanTravelLine)"),
+            Some(true) => return Err("the leg's end (RouteLegBack: the leg passed)"),
+            Some(false) => {}
+        }
     }
     let mut limit = i.speed;
     if i.last && i.mode != 6 {
@@ -529,6 +536,204 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         strafe_time: i.strafe_time + dt,
         push,
     })
+}
+
+/// What `PathFollowTick` reads besides the leg ([`LegIn`]): the path's last two points (the record
+/// prints no more: the planner's output), the SEAL's cell, its facing's height, the AI state, the
+/// body's ladder tests, the AI map and its occupied cells.
+pub struct TickIn<'a> {
+    pub leg: LegIn,
+    pub path_len: usize,
+    /// the path's last point first: (loc word, width, flags)
+    pub tail: Vec<(u32, u8, u8)>,
+    /// m_mapLocValid (PathFollowTick's `here`; the line walk starts from m_mapLoc, the same cell on
+    /// traversable ground)
+    pub here: crate::aimap::Loc,
+    /// the AI state's kind (GetJumpFlag), the body's m_state and its top blend's state and anim type
+    pub ai_state: i32,
+    pub body_state: i32,
+    pub top_state: i32,
+    pub top_anim: i32,
+    /// data_003DEF40/50/60 (OVL1): the climb's anim types func_0054F6E0 tests, and 46
+    pub ladder_anims: [i32; 3],
+    pub maps: &'a crate::aimap::AiMaps,
+    /// the first map's occupied cells by index (`[ai] o`: CAiMaps::SetOccupied)
+    pub occupied: &'a dyn Fn(usize) -> bool,
+}
+
+/// What `PathFollowTick` ended in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TickOut {
+    /// the leg walked: its goals, and the legs RouteLegBack set on the way (the last one's
+    /// from, to and length; leg_done and the strafe's time start again)
+    Leg { out: LegOut, popped: usize, leg: Option<(V3, V3, f32)> },
+    /// StopThrottles(keep): the goals zero, the throttles too unless kept; `mode1` the path ran out
+    /// (SetAiMode(1))
+    Stop { keep: bool, mode1: bool, popped: usize },
+}
+
+/// The SEAL's line walk toward its point (OVL2 0x56A130 with its callback 0x56A2E0, a reach of 30):
+/// Ok(None) clear, Ok(Some(cell)) an entity met or a cell blocked (the alert follows: not written);
+/// refused where the walk reads what the record lacks (a vehicle's cell, soil 3; the facing's height
+/// on a turn onto an action or soil 6; a restrained follower).
+pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<Option<crate::aimap::Loc>, &'static str> {
+    use crate::aimap::Loc;
+    if to.map != t.here.map {
+        return Ok(None);
+    }
+    let Some(map) = t.maps.map(t.here.map) else { return Err("the line walk on a map after the first") };
+    if t.ai_state == 9 {
+        return Err("the line walk of a follower (m_restrained, not recorded)");
+    }
+    let back = [t.leg.face[0], t.leg.face[1]];
+    let mut scale = 1.0f32;
+    let mut met: Option<Loc> = None;
+    let mut blocked: Option<Loc> = None;
+    let mut refused: Option<&'static str> = None;
+    map.walk_line(t.here, Ok(to), 0.2, t.maps.action_offset, &mut |s| {
+        if s.loc == s.start {
+            // back.y unknown: dir.y is the centres' height apart -- kept apart below
+            scale = back[0] * s.dir[0] + back[1] * s.dir[2];
+            if s.dir[1] != 0.0 {
+                scale = f32::NAN;
+            }
+            return true;
+        }
+        if s.loc == to {
+            return false;
+        }
+        if !(s.dist < reach) {
+            return false;
+        }
+        if s.cell & 0x100 != 0 {
+            return false;
+        }
+        let soil = s.cell & 0x1f;
+        let six = soil == 6;
+        let trav = !matches!(soil, 0 | 10 | 8 | 9);
+        if (t.occupied)(s.index) && s.start != s.loc {
+            met = Some(s.loc);
+            return false;
+        }
+        if soil == 3 {
+            refused = Some("the line walk over soil 3 (a vehicle's cell: func_0056A760)");
+            return false;
+        }
+        if trav {
+            let turn = s.cell & 0x80 != 0 || six;
+            if turn && scale.is_nan() {
+                refused = Some("the line walk's turn test (the facing's height not recorded)");
+                return false;
+            }
+            if !(scale < 0.9 && turn) {
+                return true;
+            }
+        }
+        blocked = Some(s.loc);
+        false
+    });
+    if let Some(r) = refused {
+        return Err(r);
+    }
+    Ok(met.or(blocked))
+}
+
+/// `CSealCtrlAi::PathFollowTick` (OVL2 0x567900) from the path's points on: the point's cell and
+/// action, the ladder, the cell reached (RouteLegBack, again), the line walk to the point (30
+/// units), the leg walked ([`path_follow_leg`]) and each leg's end popping the next point
+/// (RouteLegBack: func_0056C080's leg between the two centres) and walking again. Refused, by name:
+/// the planner's path (IsPlanning), a point's action of kind 1, 4 or 7 (a node action, a ladder, a
+/// door's state), m_61c's action (set by kind 1 only), the ladder's climb, a walk met or blocked
+/// (the alert: func_00558030/00558440), a held alert (m_stamp), a point past the record's two.
+pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'static str> {
+    use crate::aimap::Loc;
+    let mut leg = t.leg.clone();
+    let mut tail: Vec<Option<(u32, u8, u8)>> = t.tail.iter().copied().map(Some).collect();
+    let mut len = t.path_len;
+    let mut popped = 0usize;
+    let mut set: Option<(V3, V3, f32)> = None;
+    if [t.body_state, t.top_state].contains(&5) || t.top_anim == 46 || t.ladder_anims.contains(&t.top_anim) {
+        return Err("the ladder (func_0054F6E0: the SEAL holds on)");
+    }
+    loop {
+        if len == 0 {
+            return Ok(TickOut::Stop { keep: false, mode1: true, popped });
+        }
+        let Some(Some(cur)) = tail.first().copied() else { return Err("a point past the record's last two") };
+        let cur_loc = Loc::from_word(cur.0);
+        let next = if len >= 2 { tail.get(1).copied().flatten() } else { None };
+        let last = len == 1;
+        let Some(cell) = t.maps.map(cur_loc.map).and_then(|m| m.cell(cur_loc)) else {
+            return Err("a point off the first map (Clear, or a map not read)");
+        };
+        if cur_loc.map != t.here.map {
+            return Err("a point on another map (GetLocationDelta's TransformTo)");
+        }
+        let delta = cur_loc.x.abs_diff(t.here.x) + cur_loc.y.abs_diff(t.here.y);
+        if cell & 0x80 != 0 && !last {
+            let Some(a) = t.maps.first.action(cur_loc) else { return Err("an action bit with no action") };
+            match a.kind {
+                1 | 4 | 7 => return Err("the point's action (kind 1, 4 or 7)"),
+                _ => {}
+            }
+        }
+        let route_back = |leg: &mut LegIn, tail: &mut Vec<Option<(u32, u8, u8)>>, len: &mut usize| -> Result<Option<(V3, V3, f32)>, &'static str> {
+            // RouteLegBack: the last point popped (func_0056C080 from it to the new last)
+            let to = tail.remove(0).map(|p| Loc::from_word(p.0)).ok_or("a point past the record's last two")?;
+            tail.push(None);
+            *len -= 1;
+            leg.strafe_time = 0.0;
+            if *len == 0 {
+                return Ok(None);
+            }
+            let back = tail.first().copied().flatten().ok_or("a point past the record's last two")?;
+            let (Some(f), Some(b)) = (t.maps.cell_center(to), t.maps.cell_center(Loc::from_word(back.0))) else {
+                return Err("a leg's centre off the first map");
+            };
+            let (f, b) = ([f[0], 0.0, f[2]], [b[0], 0.0, b[2]]);
+            let d = [b[0] - f[0], 0.0, b[2] - f[2]];
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            leg.leg_from = f;
+            leg.leg_to = b;
+            leg.leg_len = l;
+            leg.leg_done = 0.0;
+            leg.last = *len == 1;
+            leg.cur_width = back.1;
+            leg.cur_flags = back.2;
+            Ok(Some((f, b, l)))
+        };
+        if delta == 0 {
+            popped += 1;
+            if let Some(x) = route_back(&mut leg, &mut tail, &mut len)? {
+                set = Some(x);
+            }
+            continue;
+        }
+        if let Some(_hit) = seal_line_walk(t, cur_loc, 30.0)? {
+            return Err("the line walk met or blocked (the alert: not written)");
+        }
+        if leg.stamp != 0 {
+            return Err("the alert (m_stamp) held");
+        }
+        leg.last = last;
+        leg.cur_width = cur.1;
+        leg.cur_flags = cur.2;
+        leg.pass_back = if delta <= 1 {
+            Some(true)
+        } else {
+            next.map(|n| t.maps.first.can_travel_line(t.here, Loc::from_word(n.0), t.maps.action_offset))
+        };
+        match path_follow_leg(c, &leg, dt) {
+            Ok(out) => return Ok(TickOut::Leg { out, popped, leg: set }),
+            Err(e) if e.starts_with("the leg's end") => {
+                popped += 1;
+                if let Some(x) = route_back(&mut leg, &mut tail, &mut len)? {
+                    set = Some(x);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// newlib's rand (stdlib/rand.c): the 64-bit LCG, Knuth's multiplier.
@@ -693,6 +898,8 @@ pub struct SealFrame {
     pub creep_base: Option<(bool, bool, bool, [f32; 3])>,
     /// how many times the base creep ran this frame
     pub creeps: usize,
+    /// the AI map's occupied cells (their loc words) as the `p` line found them (`[ai] o`)
+    pub occ: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -711,11 +918,29 @@ pub struct AiRecord {
     /// draws before the first mission frame
     pub rand_before: Vec<(u32, i32)>,
     pub frames: Vec<Frame>,
+    /// `[ai] o` lines (CAiMaps::SetOccupied): records before lane S7's have none
+    pub occ_lines: usize,
 }
 
 pub fn parse(log: &str) -> AiRecord {
     let mut r = AiRecord::default();
+    let mut occ: std::collections::BTreeMap<u32, bool> = Default::default();
     for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[ai] o ") {
+            // <id> <from> <to> <the from cell's bit after>
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            let hx = |k: usize| t.get(k).and_then(|x| u32::from_str_radix(x, 16).ok());
+            if let (Some(from), Some(to)) = (hx(1), hx(2)) {
+                if let Some(b) = t.get(3).and_then(|x| x.parse::<i32>().ok())
+                    && b >= 0
+                {
+                    occ.insert(from, b != 0);
+                }
+                occ.insert(to, true);
+                r.occ_lines += 1;
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("[sim] F ") {
             let t: Vec<&str> = rest.split_whitespace().collect();
             r.frames.push(Frame {
@@ -746,7 +971,10 @@ pub fn parse(log: &str) -> AiRecord {
             let Some(f) = r.frames.last_mut() else { continue };
             let sf = f.seals.entry(id).or_default();
             match *kind {
-                "p" => sf.p = group(&t[2..]),
+                "p" => {
+                    sf.p = group(&t[2..]);
+                    sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
+                }
                 "g" => sf.g = group(&t[2..]),
                 "K" => {
                     sf.creeps += 1;
@@ -924,6 +1152,7 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
                         body_state: sf.st_a.unwrap_or(0),
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
+                        pass_back: None,
                     };
                     match path_follow_leg(c, &i, f.dt) {
                         Err(why) => *r.leg_refused.entry(why).or_default() += 1,
@@ -1029,6 +1258,41 @@ pub fn creep_in_of(p: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -
     }
 }
 
+/// The leg's inputs as a `p` line has them (the body's place from the `a` line).
+pub fn leg_in_of(p: &Group, sf: &SealFrame, thr: [f32; 2]) -> LegIn {
+    LegIn {
+        pos: sf.pos_a.unwrap_or_default(),
+        face: p.face,
+        leg_from: p.leg_from,
+        leg_to: p.leg_to,
+        leg_len: p.leg_len.unwrap_or(0.0),
+        leg_done: p.leg_done,
+        leg_dot: p.leg_dot,
+        strafe_time: p.strafe_time,
+        speed: p.speed,
+        thr,
+        last: p.path_len == 1,
+        cur_width: p.path_tail.first().map_or(0, |x| x.1),
+        cur_flags: p.path_tail.first().map_or(0, |x| x.2),
+        mode: p.mode,
+        path_tolerance: p.path_tolerance,
+        goal_type: p.goal_type,
+        pos_valid: p.pos_valid,
+        dir_valid: p.dir_valid,
+        goal_dir: p.goal_dir,
+        ss: p.ss,
+        bits: p.bits,
+        look_mode: p.look_mode,
+        stance: p.stance,
+        alert: p.aware[0],
+        stamp: p.stamp,
+        body_state: sf.st_a.unwrap_or(0),
+        dot_limit: p.dot_limit,
+        strafe_switch: p.strafe_switch,
+        pass_back: None,
+    }
+}
+
 /// One AI SEAL driven: its controller's throttles run free into the body's tick (see [`drive`]).
 #[derive(Clone, Debug, Default)]
 pub struct DriveReport {
@@ -1071,6 +1335,38 @@ pub struct DriveReport {
     pub velw_fudged: usize,
     pub step_moved: usize,
     pub refused: Option<(usize, &'static str)>,
+    /// lane S7, PathFollowTick whole ([`path_follow_tick`], with a [`Brain`]): frames it answered,
+    /// the legs it set (RouteLegBack) agreeing with the record's g line and not, the stops; its
+    /// refusals by reason
+    pub pft: usize,
+    pub pft_legs_same: usize,
+    pub pft_legs_differ: usize,
+    pub pft_leg_first_diff: Option<(usize, String)>,
+    pub pft_stops: usize,
+    pub pft_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// the AI map's repel (GetCellRepelParams from m_mapLocValid) on the step: frames it pushed
+    pub repelled: usize,
+}
+
+/// What the brain reads beyond the record: the AI map, the climb's anim types (OVL1
+/// data_003DEF40/50/60).
+pub struct Brain<'a> {
+    pub maps: &'a crate::aimap::AiMaps,
+    pub ladder_anims: [i32; 3],
+    /// data_0064FD18 / 0064FD20 (OVL2): the AI map's repel range and its push's cap
+    /// (ComputeNextPosition's tail under m_do_aimap_collide); None leaves the step unpushed
+    pub repel: Option<[f32; 2]>,
+}
+
+impl Brain<'_> {
+    pub fn repel(zsealetc: &overlay::Overlay) -> Option<[f32; 2]> {
+        let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        Some([w(0x0064_FD18)?, w(0x0064_FD20)?])
+    }
+    pub fn ladder_anims(ftscore: &overlay::Overlay) -> Option<[i32; 3]> {
+        let w = |va: u32| ftscore.at(va, 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+        Some([w(0x003D_EF40)?, w(0x003D_EF50)?, w(0x003D_EF60)?])
+    }
 }
 
 /// An AI SEAL's frames driven by its controller: the throttles from [`approach`] over this side's
@@ -1088,6 +1384,23 @@ pub fn drive(
     turn_rate: f32,
     vu0: &mut crate::body::Vu0,
     goals: bool,
+) -> DriveReport {
+    drive_with(rec, srec, id, c, turn_rate, vu0, goals, None)
+}
+
+/// [`drive`] with the brain's PathFollowTick ([`path_follow_tick`]) on the frames it is written for
+/// (mode 3 or 6 with points, no creep this frame, a record with `[ai] o` lines), the leg walk alone
+/// elsewhere as before.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_with(
+    rec: &AiRecord,
+    srec: &Record,
+    id: u32,
+    c: &Consts,
+    turn_rate: f32,
+    vu0: &mut crate::body::Vu0,
+    goals: bool,
+    brain: Option<&Brain>,
 ) -> DriveReport {
     use crate::body::{self, Quat};
     let mut r = DriveReport::default();
@@ -1110,7 +1423,69 @@ pub fn drive(
         let prev = thr.unwrap_or(p.thr);
         let mut goal = [g.thg[0], g.thg[1], g.thg[2]];
         let mut ours = false;
-        if goals {
+        let mut prev = prev;
+        let pft_frame = goals
+            && rec.occ_lines > 0
+            && matches!(p.mode, 3 | 6)
+            && p.mode == g.mode
+            && p.path_len > 0
+            && sf.creeps == 0
+            && sf.pos_a.is_some()
+            && p.leg_len.is_some();
+        let mut pft_done = false;
+        if let (true, Some(br)) = (pft_frame, brain) {
+            let occ: std::collections::HashSet<usize> = sf
+                .occ
+                .iter()
+                .map(|&w| crate::aimap::Loc::from_word(w))
+                .filter(|l| l.map == 0)
+                .filter_map(|l| br.maps.first.cell_index(l))
+                .collect();
+            let isocc = |i: usize| occ.contains(&i);
+            let ti = TickIn {
+                leg: leg_in_of(p, sf, [prev[0], prev[1]]),
+                path_len: p.path_len,
+                tail: p.path_tail.clone(),
+                here: crate::aimap::Loc::from_word(p.here),
+                ai_state: p.state,
+                body_state: sf.st_a.unwrap_or(0),
+                top_state: top_a.state,
+                top_anim: top_a.anim_type,
+                ladder_anims: br.ladder_anims,
+                maps: br.maps,
+                occupied: &isocc,
+            };
+            match path_follow_tick(c, &ti, f.dt) {
+                Ok(TickOut::Leg { out, leg, .. }) => {
+                    r.pft += 1;
+                    goal = out.thg;
+                    ours = true;
+                    pft_done = true;
+                    if let Some((lf, lt, ll)) = leg {
+                        let same = bits4(&[lf[0], lf[2], lt[0], lt[2]]) == bits4(&[g.leg_from[0], g.leg_from[2], g.leg_to[0], g.leg_to[2]])
+                            && g.leg_len.is_some_and(|x| x.to_bits() == ll.to_bits());
+                        if same {
+                            r.pft_legs_same += 1;
+                        } else {
+                            r.pft_legs_differ += 1;
+                            r.pft_leg_first_diff.get_or_insert((f.n, format!("ours {lf:?} -> {lt:?} {ll}, the port's {:?} -> {:?} {:?}", g.leg_from, g.leg_to, g.leg_len)));
+                        }
+                    }
+                }
+                Ok(TickOut::Stop { keep, .. }) => {
+                    r.pft += 1;
+                    r.pft_stops += 1;
+                    goal = [0.0; 3];
+                    if !keep {
+                        prev = [0.0, 0.0, 0.0, 0.0];
+                    }
+                    ours = true;
+                    pft_done = true;
+                }
+                Err(e) => *r.pft_refused.entry(e).or_default() += 1,
+            }
+        }
+        if goals && !pft_done {
             let same_leg = p.leg_from == g.leg_from && p.leg_to == g.leg_to && p.path_len == g.path_len;
             if matches!(p.mode, 3 | 6) && p.mode == g.mode && p.path_len > 0 && sf.creeps == 0 && same_leg {
                 if let (Some(pp), Some(ll)) = (sf.pos_a, p.leg_len) {
@@ -1143,6 +1518,7 @@ pub fn drive(
                         body_state: sf.st_a.unwrap_or(0),
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
+                        pass_back: None,
                     };
                     if let Ok(o) = path_follow_leg(c, &li, f.dt) {
                         goal = o.thg;
@@ -1288,7 +1664,28 @@ pub fn drive(
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
             }
-            pos = Some([here[0] + f44[0], e.pos[1], here[2] + f44[2]]);
+            let mut np = [here[0] + f44[0], e.pos[1], here[2] + f44[2]];
+            // ComputeNextPosition's tail with m_do_aimap_collide (lane S7): the AI map's repel from
+            // the SEAL's cell, an AI pushed only while its stamp's bit 0 is clear (func_00558030's
+            // alert raised then: the record's), the push capped
+            if let Some((br, [range, cap])) = brain.and_then(|b| b.repel.map(|r| (b, r)))
+                && g.stamp & 1 == 0
+                && let Some((mut d, l, _)) = br.maps.first.cell_repel(
+                    crate::aimap::Loc::from_word(p.here),
+                    [np[0], here[1] + f44[1], np[2]],
+                    range,
+                    br.maps.action_offset,
+                )
+            {
+                if !(l <= cap) {
+                    let k = cap / l;
+                    d = [d[0] * k, d[1] * k, d[2] * k];
+                }
+                np[0] += d[0];
+                np[2] += d[2];
+                r.repelled += 1;
+            }
+            pos = Some(np);
         }
         let pz = pos.unwrap();
         if pz[0].to_bits() == e.pos[0].to_bits() && pz[2].to_bits() == e.pos[2].to_bits() {
