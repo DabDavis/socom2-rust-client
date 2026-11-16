@@ -1,5 +1,9 @@
 //! One map's frames through the pipeline on the CPU GS (no GPU), timed: `cargo run --release -p
 //! client --example frame -- MP1 [frames]`. The disc from `$SOCOM_ISO` or `run/socom.iso`.
+//! `WORLD=1`: RenderWorld's whole frame (`world_frame`) with the texture manager, as the viewer
+//! draws it; `EYE=x,y,z YAW=deg PITCH=deg`: the camera (the viewer's `--shot` JSON's), else the
+//! map's default. A profile without a GPU: valgrind runs it
+//! (`--tool=callgrind '--toggle-collect=<client::pipeline::Pipeline>::world_frame'`).
 fn rss() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -46,11 +50,30 @@ fn main() {
     let c = pts
         .iter()
         .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
-    let cam = client::camera::look([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c);
+    let mut fly = client::camera::Fly::looking([c[0] - 300.0, c[1] + 120.0, c[2] - 300.0], c);
+    let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+    if let Ok(v) = std::env::var("EYE") {
+        let e: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if e.len() == 3 {
+            fly.eye = [e[0], e[1], e[2]];
+        }
+    }
+    fly.yaw = num("YAW").unwrap_or(fly.yaw);
+    fly.pitch = num("PITCH").unwrap_or(fly.pitch);
+    let cam = fly.matrix();
+    let world = std::env::var_os("WORLD").is_some();
+    if world {
+        let t = client::textures::TexMgr::new(&e.assets).expect("the texture manager");
+        p.set_textures(Box::new(t), &e.assets);
+    }
     p.keep_kicks = std::env::var("DUMP").is_ok();
     for i in 0..frames {
         let t = std::time::Instant::now();
-        let s = p.frame(&w, &e.assets, &cam, 0.0, u32::MAX);
+        let s = if world {
+            p.world_frame(&w, &e.assets, &cam, 0.0, u32::MAX)
+        } else {
+            p.frame(&w, &e.assets, &cam, 0.0, u32::MAX)
+        };
         eprintln!(
             "frame {i}: {:.1} ms (pkt {:.1}, vu {:.1}, gs {:.1}), {} visuals {} alpha, {} launches {} xgkicks {} qw, {} pairs, {} unknown, refused {:?}, rss {} MB, decodes {}",
             t.elapsed().as_secs_f64() * 1e3,

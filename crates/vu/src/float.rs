@@ -388,6 +388,9 @@ pub mod hw {
             let u = std::mem::transmute::<[u32; 4], __m128i>(u);
             let mag = _mm_and_si128(u, _mm_set1_epi32(0x7FFF_FFFF));
             let big = _mm_cmpgt_epi32(mag, _mm_set1_epi32(FMAX as i32));
+            if _mm_movemask_epi8(big) == 0 {
+                return _mm_castsi128_ps(u); // the common case: no lane to clamp
+            }
             let fmax = _mm_or_si128(_mm_andnot_si128(mag, u), _mm_set1_epi32(FMAX as i32));
             _mm_castsi128_ps(_mm_or_si128(_mm_andnot_si128(big, u), _mm_and_si128(big, fmax)))
         }

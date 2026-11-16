@@ -390,6 +390,9 @@ pub struct Gs {
     /// Host -> local transfers seen whole in one IMAGE ([`Gs::image`]), by the hash of their
     /// destination and pixels.
     xfers: HashMap<u64, XferEntry>,
+    /// Whether [`Gs::image`] skips a whole transfer that would change nothing (on by default; off
+    /// for the check that the skip changes nothing).
+    pub skip_transfers: bool,
     /// Whole transfers skipped (their memory already as they would leave it), and their bytes.
     pub xfers_skipped: u64,
     pub xfers_skipped_bytes: u64,
@@ -425,6 +428,7 @@ impl Gs {
             tex_serial: 0,
             tcache: HashMap::new(),
             xfers: HashMap::new(),
+            skip_transfers: true,
             xfers_skipped: 0,
             xfers_skipped_bytes: 0,
         }
@@ -730,7 +734,7 @@ impl Gs {
         let npx = t.w.max(0) as u64 * t.h.max(0) as u64;
         // the words the whole transfer takes: whole quadwords
         let need = (npx.div_ceil(per as u64).div_ceil(4) * 4) as usize;
-        let whole = t.active && t.x == 0 && t.y == 0 && npx > 0 && words.len() >= need;
+        let whole = self.skip_transfers && t.active && t.x == 0 && t.y == 0 && npx > 0 && words.len() >= need;
         let mut key = None;
         if whole {
             let dest = [t.dpsm, t.dbp, t.dbw, t.dx as u32, t.dy as u32, t.w as u32, t.h as u32];
