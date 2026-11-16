@@ -1,0 +1,1949 @@
+//! The blend machine (lane S4), written from the decomp's `zseal/seal_body.cpp` and `seal.cpp`:
+//! the body choosing its own anims -- PreTick's UpdateStance (func_00552EC0's test, Stand / Crouch /
+//! Prone and their `_0` pushes), Tick's anim step (CheckAnim, SealAnim and the state handlers
+//! InStateStand / InStateCrouch / InStateProne with StandStill, StandTurning, the moves
+//! (MoveControl, CrouchMoveControl, MixAnims, func_00583350), TurnControl, ProneControl,
+//! UpdateQuadrant, SmoothXZThrottles, IsStopped) and Tick_0's step of the top blend into `m_velM`
+//! (Propagate, Synch, GetVelocity, the quadrant hold, the turn in place's root travel); the stack's
+//! own operations (func_00588BC0's push, CZSealBody::PopBlend, ClearStack, ClearToBase) on
+//! `crate::blend`.
+//!
+//! The body is any SEAL's (the AI's lane drives the same one from its controller): what the
+//! machine asks of the world goes through [`Env`] -- OKToStand's ray, func_0054D620's probes, the
+//! slope's throttle turn, the posed root -- each refused where it is not written.
+//!
+//! Refused (`Err`), never guessed: the special anim sets (0x44D3F8 defuse, 0x44D408, 0x44D410
+//! turret), the pistol and the item anims, the overlay (`m_overlay`), a carry, a peek, a climb's
+//! or ladder's or fall's blend (ClimbOver, 44, 46, 0x3DEF40/50/60, the CQB and death families),
+//! the hang, the ladder and the air (InStateHang, InStateClimbLadder, InAirControl), the jump and
+//! the action button, a blend callback's run, the homing, stunned, a weighted variant.
+
+use crate::blend::{self, ActiveAnim, Blend, ScriptRef, Stack, flag};
+use crate::record::hexf;
+use gamez::animset::{AnimSets, Blendable, MoveBlends};
+use gamez::motion::Motion;
+use std::collections::HashMap;
+
+type R<T> = Result<T, &'static str>;
+
+/// The body's machine state (`CZSealBody`'s fields the machine reads and writes) -- what the
+/// record's `k<phase>` line holds, plus the inputs the tick hands it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Body {
+    /// The blends, the interpolations and `m_state` (`stack.state`).
+    pub stack: Stack,
+    pub desired_state: i32,
+    pub stance_changed: bool,
+    pub is_moving: bool,
+    pub is_turning: bool,
+    pub was_turning: bool,
+    pub limp: bool,
+    pub prevx: f32,
+    pub prevz: f32,
+    pub quadrant: i16,
+    pub lastquadrant: i16,
+    pub last_foot: i16,
+    pub curblend: i16,
+    pub bit_21c_2: bool,
+    pub f60: f32,
+    pub f64: f32,
+    pub f68: f32,
+    pub f6c: f32,
+    /// `m_turnip`: up, hold, down, current.
+    pub turnip: [f32; 4],
+    /// The bound set against the five it is tested against: 1 default, 2 m_530, 4 0x44D3F8,
+    /// 8 0x44D408, 16 0x44D410.
+    pub animset: u32,
+    pub item: i32,
+    pub weapon_id: i32,
+    pub alive: bool,
+    pub airborne: bool,
+    pub overlay: bool,
+    pub action_jump: bool,
+    pub fc80: f32,
+    pub m_10d0: f32,
+    pub inwater: bool,
+    pub waterdepth: f32,
+    // -- not on the k line: the tick's inputs and the velocity
+    pub desired_stance: i32,
+    pub vel_m: [f32; 3],
+    pub m_23c: f32,
+    pub m_240: f32,
+    pub m_244: f32,
+    pub m_2e0: f32,
+    /// The root's place the tick before (Tick_0's `RootPrev`), when this side posed it.
+    pub root_prev: Option<[f32; 3]>,
+    pub stunned: bool,
+}
+
+impl Body {
+    /// A `k<phase>` line's fields (after the kind).
+    pub fn parse(t: &[&str]) -> Option<Body> {
+        let mut i = 0usize;
+        let mut nx = || {
+            let v = t.get(i).copied();
+            i += 1;
+            v
+        };
+        if nx()? != "body" {
+            return None;
+        }
+        let mut b = Body::default();
+        let int = |s: Option<&str>| s?.parse::<i32>().ok();
+        let fl = |s: Option<&str>| hexf(s?);
+        b.stack.state = int(nx())?;
+        b.desired_state = int(nx())?;
+        b.stance_changed = int(nx())? != 0;
+        b.is_moving = int(nx())? != 0;
+        b.is_turning = int(nx())? != 0;
+        b.was_turning = int(nx())? != 0;
+        b.limp = int(nx())? != 0;
+        b.prevx = fl(nx())?;
+        b.prevz = fl(nx())?;
+        b.quadrant = int(nx())? as i16;
+        b.lastquadrant = int(nx())? as i16;
+        b.last_foot = int(nx())? as i16;
+        b.curblend = int(nx())? as i16;
+        b.stack.interp1 = fl(nx())?;
+        b.stack.interp2 = fl(nx())?;
+        b.bit_21c_2 = int(nx())? != 0;
+        b.f60 = fl(nx())?;
+        b.f64 = fl(nx())?;
+        b.f68 = fl(nx())?;
+        b.f6c = fl(nx())?;
+        for k in 0..4 {
+            b.turnip[k] = fl(nx())?;
+        }
+        b.animset = u32::from_str_radix(nx()?, 16).ok()?;
+        b.item = int(nx())?;
+        b.weapon_id = int(nx())?;
+        b.alive = int(nx())? != 0;
+        b.airborne = int(nx())? != 0;
+        b.overlay = int(nx())? != 0;
+        b.action_jump = int(nx())? != 0;
+        b.fc80 = fl(nx())?;
+        b.m_10d0 = fl(nx())?;
+        b.inwater = int(nx())? != 0;
+        b.waterdepth = fl(nx())?;
+        while let Some(k) = nx() {
+            match k {
+                "bl" => {
+                    let mut bl = Blend::cleared();
+                    bl.anim_type = int(nx())? as i16;
+                    bl.state = int(nx())? as i8;
+                    bl.ctrl = int(nx())? as i8;
+                    bl.flags = u16::from_str_radix(nx()?, 16).ok()?;
+                    bl.tfrac = fl(nx())?;
+                    bl.quit_t = fl(nx())?;
+                    bl.m_2e = int(nx())? as i16;
+                    let cb = int(nx())? != 0;
+                    let cbt = fl(nx())?;
+                    if cb {
+                        bl.callback = Some(blend::Callback { func: 0, tfrac: cbt });
+                    }
+                    bl.homing = int(nx())? != 0;
+                    for k in 0..3 {
+                        bl.dpos[k] = fl(nx())?;
+                    }
+                    for k in 0..3 {
+                        bl.drot[k] = fl(nx())?;
+                    }
+                    let _n = int(nx())?;
+                    b.stack.blends.push(bl);
+                }
+                "aa" => {
+                    let id = int(nx())? as i16;
+                    let sid = int(nx())?;
+                    let arch = int(nx())?;
+                    let mut a = ActiveAnim::new(
+                        ScriptRef {
+                            arch: arch as u8,
+                            rdr: sid as u16,
+                        },
+                        id,
+                    );
+                    if sid < 0 {
+                        a.script = None;
+                    }
+                    a.wt = fl(nx())?;
+                    a.dfrac = fl(nx())?;
+                    a.tfrac = fl(nx())?;
+                    a.script_wt = fl(nx())?;
+                    a.frame = int(nx())? as i16;
+                    a.ffrac = fl(nx())?;
+                    a.playback = fl(nx())?;
+                    a.bit0 = int(nx())? != 0;
+                    a.bit1 = int(nx())? != 0;
+                    let no = int(nx())?;
+                    for _ in 0..no {
+                        let s = int(nx())?;
+                        let w = fl(nx())?;
+                        a.overlays.push(((s >= 0).then_some(ScriptRef { arch: 0, rdr: s as u16 }), w));
+                    }
+                    b.stack.blends.last_mut()?.anims.push(a);
+                }
+                _ => return None,
+            }
+        }
+        Some(b)
+    }
+
+    /// The k line's fields compared (the tick's inputs and the callback's function aside): the
+    /// first that differs, named.
+    pub fn diff(&self, o: &Body) -> Option<String> {
+        macro_rules! c {
+            ($($f:ident).+) => {
+                if format!("{:?}", self.$($f).+) != format!("{:?}", o.$($f).+) {
+                    return Some(format!("{} {:?}, the port's {:?}", stringify!($($f).+), self.$($f).+, o.$($f).+));
+                }
+            };
+        }
+        c!(stack.state);
+        c!(desired_state);
+        c!(stance_changed);
+        c!(is_moving);
+        c!(is_turning);
+        c!(was_turning);
+        c!(limp);
+        c!(curblend);
+        c!(quadrant);
+        c!(lastquadrant);
+        c!(last_foot);
+        c!(bit_21c_2);
+        if self.stack.blends.len() != o.stack.blends.len() {
+            let ty = |b: &Body| b.stack.blends.iter().map(|x| x.anim_type).collect::<Vec<_>>();
+            return Some(format!("blends {:?}, the port's {:?}", ty(self), ty(o)));
+        }
+        for (k, (x, y)) in self.stack.blends.iter().zip(&o.stack.blends).enumerate() {
+            let strip = |b: &Blend| {
+                let mut b = b.clone();
+                if let Some(c) = &mut b.callback {
+                    c.func = 0;
+                }
+                b
+            };
+            let (x, y) = (strip(x), strip(y));
+            if format!("{:?}", bits_blend(&x)) != format!("{:?}", bits_blend(&y)) {
+                return Some(format!("blend {k}: {x:?}\n  the port's {y:?}"));
+            }
+        }
+        c!(prevx);
+        c!(prevz);
+        c!(stack.interp1);
+        c!(stack.interp2);
+        c!(f60);
+        c!(f64);
+        c!(f68);
+        c!(f6c);
+        c!(turnip);
+        None
+    }
+}
+
+/// A blend with its floats as bits (so -0 and NaN compare exactly).
+fn bits_blend(b: &Blend) -> String {
+    let f = |v: f32| v.to_bits();
+    let mut s = format!(
+        "{} {} {} {:x} {:x} {:x} {} {:?} {} {:?} {:?} |",
+        b.anim_type,
+        b.state,
+        b.ctrl,
+        b.flags,
+        f(b.tfrac),
+        f(b.quit_t),
+        b.m_2e,
+        b.callback.map(|c| f(c.tfrac)),
+        b.homing,
+        b.dpos.map(f),
+        b.drot.map(f)
+    );
+    for a in &b.anims {
+        s += &format!(
+            " {} {:?} {:x} {:x} {:x} {:x} {} {:x} {:x} {} {} {}",
+            a.id,
+            a.script.map(|s| (s.arch, s.rdr)),
+            f(a.wt),
+            f(a.dfrac),
+            f(a.tfrac),
+            f(a.script_wt),
+            a.frame,
+            f(a.ffrac),
+            f(a.playback),
+            a.bit0,
+            a.bit1,
+            a.overlays.len()
+        );
+    }
+    s
+}
+
+/// What the machine reads that is not the body's: the scripts, the bound set and its move blends,
+/// the anim types the game reads as variables (OVL1 data set by name: the record's `T` line), the
+/// throttles' slacks and easing rates.
+pub struct Ctx<'a> {
+    pub motion: &'a Motion,
+    pub sets: &'a AnimSets,
+    pub set: usize,
+    pub moves: MoveBlends,
+    pub types: HashMap<String, i32>,
+    /// `data_003F3428`, `data_003F3420`.
+    pub slack: f32,
+    pub slack_t: f32,
+    /// theCharacterDynamics + 0x44, 0x48, 0x4C, 0x50.
+    pub ease: [f32; 4],
+    /// theCharacterDynamics' `m_minWaterFactor`, `m_waterFactorSlope`.
+    pub water: [f32; 2],
+    /// The weighted variants' picks (PickVariant's `rand()` draw, which no model here can make):
+    /// the scripts the record's blends hold, by anim id -- set per phase by the caller; a draw with
+    /// no pick is refused.
+    pub picks: std::cell::RefCell<Vec<(i16, ScriptRef)>>,
+}
+
+/// dynamics.rdr's values the machine reads, over the constructor's (fts_ovl2statics.cpp): the
+/// easing rates `lower_x_accel`, `upper_x_accel`, `lower_z_accel`, `upper_z_accel` (2, 5, 2, 5) and
+/// the water's `min_water_factor`, `water_factor_slope` (0.6, 0.066).
+pub fn dynamics(files: &mut gamez::files::Files) -> Option<([f32; 4], [f32; 2])> {
+    let r = gamez::chars::read_rdr(files, b"dynamics.rdr")?;
+    let f = |t: &[u8], d: f32| {
+        let mut v = [d];
+        gamez::rdr::find_real(&r, t, &mut v);
+        v[0]
+    };
+    Some((
+        [
+            f(b"lower_x_accel", 2.0),
+            f(b"upper_x_accel", 5.0),
+            f(b"lower_z_accel", 2.0),
+            f(b"upper_z_accel", 5.0),
+        ],
+        [f(b"min_water_factor", 0.6), f(b"water_factor_slope", 0.066)],
+    ))
+}
+
+impl Ctx<'_> {
+    fn t(&self, name: &str) -> i32 {
+        self.types.get(name).copied().unwrap_or(-2)
+    }
+    fn base(&self, ty: i32) -> i32 {
+        self.sets.base_anim(self.set, ty)
+    }
+    /// `GetScript(type, kind)`; a weighted draw from [`Ctx::picks`].
+    fn script(&self, ty: i32, kind: i32) -> R<Option<ScriptRef>> {
+        if self.sets.weighted(self.set, ty, kind) {
+            return self.pick(ty).map(Some);
+        }
+        Ok(self.sets.get_script(self.set, ty, kind)?.map(|(st, rdr)| ScriptRef {
+            arch: st as u8,
+            rdr: rdr as u16,
+        }))
+    }
+    fn pick(&self, ty: i32) -> R<ScriptRef> {
+        self.picks
+            .borrow()
+            .iter()
+            .find(|p| p.0 as i32 == ty)
+            .map(|p| p.1)
+            .ok_or("a weighted variant (PickVariant's rand()) the record shows no pick for")
+    }
+    /// `PickVariant(type, kind)`; a weighted draw from [`Ctx::picks`].
+    fn pick_variant(&self, ty: i32, kind: i32) -> R<i32> {
+        if self.sets.weighted(self.set, ty, kind) {
+            return Ok(self.pick(ty)?.rdr as i32);
+        }
+        self.sets.pick_variant(self.set, ty, kind)
+    }
+    fn common(&self, s: ScriptRef) -> R<&gamez::motion::Common> {
+        s.get(self.motion).ok_or("a script the archives lack")
+    }
+}
+
+/// The world as the machine asks it.
+pub trait Env {
+    /// `OKToStand(seal, stance)`: room over the hips (PartInSpace and a camera-flagged ray).
+    fn ok_to_stand(&mut self, b: &Body, state: i32) -> R<bool>;
+    /// `func_0054D620(seal, back, a, h)`: something before or behind the SEAL at its speed.
+    fn probe_54d620(&mut self, b: &Body, back: f32, a: f32, h: f32) -> R<bool>;
+    /// `func_005B56C0`: the throttles turned down by the ground's slope (and the water).
+    fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()>;
+    /// The posed root's place (`m_root->m_pos`, func_00577EA0's pose of the top blend).
+    fn root_pos(&mut self, b: &Body, top: &Blend) -> R<[f32; 3]>;
+    /// `m_root->m_pos.y < y` as Tick finds it (the last frame's pose, smoothed: InStateCrouch's run
+    /// test before OKToStand).
+    fn root_below(&mut self, b: &Body, y: f32) -> R<bool>;
+}
+
+const STAND: i32 = 0;
+const CROUCH: i32 = 1;
+const PRONE: i32 = 2;
+/// `STANCE_PRONE` as ClearStack sets `m_desiredStance` (the peek's "none").
+const STANCE_NONE: i32 = 2;
+const ITEM_RIFLE: i32 = 1;
+
+impl Body {
+    fn top(&self) -> R<&Blend> {
+        self.stack.top().ok_or("an empty stack")
+    }
+    fn top_mut(&mut self) -> R<&mut Blend> {
+        self.stack.top_mut().ok_or("an empty stack")
+    }
+    fn count(&self) -> usize {
+        self.stack.blends.len()
+    }
+
+    /// `IsCurrentBlend(type)`: the type, or its base anim, on top.
+    pub fn is_current(&self, cx: &Ctx, ty: i32) -> bool {
+        let cur = self.curblend as i32;
+        ty == cur || cur == cx.base(ty)
+    }
+
+    fn special_sets(&self) -> R<()> {
+        if self.animset & 4 != 0 {
+            return Err("the 0x44D3F8 anim set (the defuse's IdleSet): not written");
+        }
+        if self.animset & 8 != 0 {
+            return Err("the 0x44D408 anim set: not written");
+        }
+        if self.animset & 16 != 0 {
+            return Err("the 0x44D410 anim set (the turret): not written");
+        }
+        Ok(())
+    }
+
+    /// `func_0058C820(type, item)`: the rifle's base type (the type itself when none).
+    fn for_item(&self, cx: &Ctx, ty: i32) -> R<i32> {
+        let item = if self.item != 1 && self.item != 2 {
+            match self.stack.blends.first() {
+                Some(b) if b.anim_type == 1 => ITEM_RIFLE,
+                Some(_) => 2,
+                None => return Err("an item with no base blend (m_lastitem): not written"),
+            }
+        } else {
+            self.item
+        };
+        if item != ITEM_RIFLE {
+            return Err("the pistol's anim types (TypeBit1, CAnimsByFP::PistolAnim): not written");
+        }
+        let b = cx.base(ty);
+        Ok(if b >= 0 { b } else { ty })
+    }
+
+    /// `func_00589900`: whether the SEAL may go on (offline: the network's bit clear).
+    fn can_go_on(&self, cx: &Ctx) -> R<bool> {
+        let Some(top) = self.stack.top() else { return Ok(true) };
+        if self.stunned {
+            return Err("a stunned SEAL's push: not written");
+        }
+        if self.stack.state != 10 && top.state == 8 {
+            let mv = self.is_current(cx, cx.t("EED0")) || self.is_current(cx, cx.t("EED8"));
+            if !mv {
+                return Ok(false);
+            }
+        }
+        if self.alive && self.is_current(cx, cx.t("EAD8")) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `func_00588BC0(type, state, flag, kind)`: an anim pushed -- the type for the item, the
+    /// blends it replaces popped, the push, the base anim kept in `m_curblend`, reversed when asked,
+    /// a pistol anim's callback timed. False when refused by the game (nothing pushed).
+    fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
+        self.limp = true;
+        if !self.can_go_on(cx)? {
+            self.limp = false;
+            return Ok(false);
+        }
+        let Some(common) = cx.script(self.for_item(cx, ty)?, 0)? else {
+            self.limp = false;
+            return Ok(false);
+        };
+        if cx.common(common)?.blend_overlay {
+            return Err("a blend overlay (AddBlendOverlay): not written");
+        }
+        let base = cx.base(ty);
+        let base = self.for_item(cx, base)?;
+        let script = match cx.script(base, self.weapon_id)? {
+            Some(s) => s,
+            None => match cx.script(base, 0)? {
+                Some(s) => s,
+                None => {
+                    self.limp = false;
+                    return Ok(false);
+                }
+            },
+        };
+        let cqb = [
+            cx.t("CQB"),
+            cx.t("PistolCQB"),
+            cx.t("CQBVictimFallBackwards"),
+            cx.t("CQBVictimFallForwards"),
+        ];
+        if self.stack.top().is_some() && cqb.iter().any(|&t| self.is_current(cx, t)) && cqb.contains(&base) {
+            self.limp = false;
+            return Ok(false);
+        }
+        match base {
+            18 | 26 | 34 => self.clear_stack(cx, 1, true)?,
+            17 | 25 => self.clear_stack(cx, if rev { 1 } else { 2 }, true)?,
+            19 => self.clear_stack(cx, 2, true)?,
+            35 | 36 => self.clear_stack(cx, 1, true)?,
+            33 => self.clear_stack(cx, 2, true)?,
+            _ if base == cx.t("EF50") || base == cx.t("EF60") => self.clear_stack(cx, 1, true)?,
+            _ if base == cx.t("StepUp") || base == 42 || base == cx.t("ClimbMedium") => {
+                if self.stack.state == 0 {
+                    self.clear_stack(cx, 1, true)?
+                } else {
+                    self.clear_stack(cx, 2, true)?;
+                    self.desired_state = 1;
+                }
+            }
+            _ if base == cx.t("EF00") || base == cx.t("EEF8") => self.clear_stack(cx, 1, true)?,
+            _ => {}
+        }
+        self.stack.push(cx.motion, script, base as i16, state)?;
+        let top = self.top()?.anim_type as i32;
+        self.curblend = cx.base(top) as i16;
+        if rev {
+            self.top_mut()?.reverse_dir();
+        }
+        if self.is_current(cx, cx.t("EF50")) {
+            self.stack.state = 5;
+        } else if self.is_current(cx, cx.t("EEF0")) || self.is_current(cx, cx.t("EEE8")) {
+            return Err("the root made inactive (0x3DEEF0/0x3DEEE8's push): not written");
+        } else {
+            let cb = [(53, 0.72), (54, 0.82), (55, 0.62)];
+            for (t, at) in cb {
+                if self.is_current(cx, t) {
+                    self.top_mut()?.callback = Some(blend::Callback {
+                        func: if rev { 1 } else { 2 },
+                        tfrac: at,
+                    });
+                    return Ok(true);
+                }
+            }
+            for (n, at) in [("F0E0", 0.27f32), ("F0E8", 0.13), ("F108", 0.5), ("F110", 0.4)] {
+                if self.is_current(cx, cx.t(n)) {
+                    self.top_mut()?.callback = Some(blend::Callback {
+                        func: if rev { 3 } else { 4 },
+                        tfrac: at,
+                    });
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `CZSealBody::PopBlend()`: the body's pop -- the stack's, the new top's base anim and its
+    /// representative's variant looked up again; a climb's, ladder's or fall's end refused.
+    fn pop(&mut self, cx: &Ctx) -> R<bool> {
+        let anim = self.curblend as i32;
+        let top = self.top()?;
+        if top.m_20 {
+            return Err("a climb blend's pop (func_005781C0): not written");
+        }
+        let climbing = self.is_current(cx, cx.t("EEE8")) || self.is_current(cx, cx.t("EEF0"));
+        if climbing && !self.alive {
+            self.top_mut()?.state = 8;
+        }
+        if !self.stack.pop(cx.motion)? {
+            self.curblend = -1;
+            return Ok(false);
+        }
+        let b = self.top()?;
+        let (ty, st) = (b.anim_type as i32, b.state as i32);
+        self.curblend = cx.base(ty) as i16;
+        if st == 3 {
+            self.stack.state = 3;
+        }
+        let rep = &self.top()?.anims[0];
+        let current = rep.script.map_or(-1, |s| s.rdr as i32);
+        let variant = cx.pick_variant(rep.id as i32, self.weapon_id)?;
+        if current != variant && variant >= 0 {
+            let s = cx.script(rep.id as i32, self.weapon_id)?;
+            self.top_mut()?.anims[0].script = s;
+        }
+        let special = [
+            cx.t("ClimbOver"),
+            46,
+            44,
+            cx.t("EF40"),
+            42,
+            cx.t("ClimbMedium"),
+            35,
+            cx.t("StepUp"),
+            cx.t("EAE0"),
+            cx.t("EEE8"),
+            cx.t("EEF0"),
+            cx.t("EF60"),
+            cx.t("EF50"),
+        ];
+        if special.contains(&anim) {
+            return Err("the pop of a climb's, ladder's, fall's or the 180's blend: not written");
+        }
+        Ok(true)
+    }
+
+    /// `ClearStack(count, prone)`: popped down to `count`, twelve at most; the top's control
+    /// cleared and the peek's stance none.
+    fn clear_stack(&mut self, cx: &Ctx, count: usize, prone: bool) -> R<()> {
+        let mut n = 12;
+        while self.count() > count && n > 0 {
+            self.pop(cx)?;
+            n -= 1;
+        }
+        if n <= 0 {
+            return Ok(());
+        }
+        if prone {
+            if let Some(t) = self.stack.top_mut() {
+                t.ctrl = 0;
+            }
+            self.desired_stance = STANCE_NONE;
+        }
+        Ok(())
+    }
+
+    /// `ClearToBase(pop)`: popped down to the base stance's (1, 18 or 26), one more when asked.
+    fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
+        let mut n = 12;
+        while self.count() > 1 && n > 0 {
+            if self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26) {
+                break;
+            }
+            self.pop(cx)?;
+            n -= 1;
+        }
+        if n <= 0 {
+            return Ok(());
+        }
+        if pop && self.count() > 1 {
+            self.pop(cx)?;
+        }
+        self.top_mut()?.ctrl = 0;
+        self.desired_stance = STANCE_NONE;
+        Ok(())
+    }
+
+    fn set_rep_wt(&mut self, w: f32) -> R<()> {
+        self.top_mut()?.anims[0].wt = w;
+        Ok(())
+    }
+    fn set_rep_playback(&mut self, cx: &Ctx, rate: f32) -> R<()> {
+        let s = self.top()?.anims[0].script.ok_or("no script")?;
+        let c = cx.common(s)?;
+        self.top_mut()?.anims[0].set_playback(c, rate);
+        Ok(())
+    }
+
+    // ---- the stances (PreTick's UpdateStance and the handlers' changes)
+
+    /// `func_005857E0`: whether the SEAL can crouch.
+    fn can_crouch(&self, cx: &Ctx) -> bool {
+        if self.animset & 8 != 0 {
+            return true;
+        }
+        if cx.sets.anim_id(cx.set, 18) < 0 || cx.sets.anim_id(cx.set, 84) < 0 {
+            return false;
+        }
+        !(self.inwater && !(self.waterdepth <= 8.5))
+    }
+    /// `func_00584C10`.
+    fn can_prone(&self) -> bool {
+        !(self.inwater && !(self.waterdepth <= 2.0))
+    }
+
+    /// `StandN` / `Stand(n)`: unless standing, popped to one and Stand_0 from the stance.
+    fn stand(&mut self, cx: &Ctx, n: i32) -> R<()> {
+        let stance = self.stack.state;
+        let b = self.top()?;
+        if stance == 0 || b.state == 0 {
+            return Ok(());
+        }
+        let t = b.tfrac;
+        self.clear_stack(cx, 1, true)?;
+        self.stand_0(cx, stance, n, t)
+    }
+
+    /// `Stand_0(stance, n, t)`.
+    fn stand_0(&mut self, cx: &Ctx, stance: i32, n: i32, t: f32) -> R<()> {
+        match stance {
+            1 => {
+                let v = self.vel_m;
+                if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 100.0 {
+                    if self.push(cx, 2, 0, false)? {
+                        self.top_mut()?.tfrac = t;
+                    } else {
+                        return Err("Stand_0's push refused (the game writes the old top's fraction)");
+                    }
+                    self.stack.state = 0;
+                } else {
+                    self.push(cx, 17, 0, true)?;
+                }
+                self.bit_21c_2 = false;
+            }
+            2 => {
+                if !self.push(cx, cx.t("Stand2Prone"), 0, true)? {
+                    return Err("Stand_0's push refused (the game clears the old top's bit)");
+                }
+                self.top_mut()?.anims[0].bit1 = false;
+            }
+            4 => {
+                let _ = n;
+                return Err("a stand from a hang: not written");
+            }
+            7 => {
+                self.push(cx, 1, 0, false)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `Crouch()`.
+    fn crouch(&mut self, cx: &Ctx) -> R<()> {
+        if !self.can_crouch(cx) {
+            self.desired_state = STAND;
+            self.stance_changed = true;
+            return self.stand(cx, 1);
+        }
+        let stance = self.stack.state;
+        let b = self.top()?;
+        if stance == 1 || b.state == 1 {
+            return Ok(());
+        }
+        let t = b.tfrac;
+        self.clear_stack(cx, 1, true)?;
+        self.crouch_0(cx, stance, t)
+    }
+
+    /// `Crouch_0(stance, t)`.
+    fn crouch_0(&mut self, cx: &Ctx, stance: i32, t: f32) -> R<()> {
+        match stance {
+            2 => {
+                self.push(cx, 18, 1, false)?;
+                self.push(cx, 19, 1, true)?;
+            }
+            0 => {
+                self.push(cx, 18, 1, false)?;
+                let v = self.vel_m;
+                let d = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if d > 400.0 || d > 100.0 {
+                    let ty = if d > 400.0 { 2 } else { 20 };
+                    if !self.push(cx, ty, 1, false)? {
+                        return Err("Crouch_0's push refused (the game writes the old top's fraction)");
+                    }
+                    self.top_mut()?.tfrac = t;
+                    self.stack.state = 1;
+                    self.stack.interp1 = 0.0;
+                    self.stack.interp2 = 0.0;
+                } else {
+                    self.push(cx, 17, 1, false)?;
+                }
+            }
+            4 => return Err("a crouch from a hang: not written"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `Prone()`.
+    fn prone(&mut self, cx: &Ctx) -> R<()> {
+        if !self.can_prone() {
+            self.desired_state = CROUCH;
+            self.stance_changed = true;
+            return self.crouch(cx);
+        }
+        let stance = self.stack.state;
+        let b = self.top()?;
+        if stance == 2 || b.state == 2 {
+            return Ok(());
+        }
+        self.clear_stack(cx, 1, true)?;
+        self.prone_0(cx, stance)
+    }
+
+    /// `Prone_0(stance)`.
+    fn prone_0(&mut self, cx: &Ctx, stance: i32) -> R<()> {
+        match stance {
+            1 => {
+                self.push(cx, 26, 2, false)?;
+                self.push(cx, 19, 2, false)?;
+            }
+            0 => {
+                self.push(cx, 26, 2, false)?;
+                self.push(cx, 25, 2, false)?;
+            }
+            4 => return Err("prone from a hang: not written"),
+            _ => {}
+        }
+        self.last_foot = 2;
+        Ok(())
+    }
+
+    /// `func_00552EC0`: whether the SEAL may take the state now (a player's: never remote).
+    fn may_take(&mut self, cx: &Ctx, env: &mut dyn Env, state: i32) -> R<bool> {
+        let top = self.top()?;
+        if top.flags & flag::LOOPED == 0 && !(self.is_current(cx, 17) || self.is_current(cx, 19) || self.is_current(cx, 25)) {
+            return Ok(false);
+        }
+        if top.homing {
+            // func_00579EA0: a carry with a homing top
+            return Err("a carried body's homing: not written");
+        }
+        if self.stack.state == 7 {
+            return Ok(false);
+        }
+        match state {
+            STAND => {
+                if self.is_current(cx, 19) {
+                    return Ok(false);
+                }
+                if self.stack.state == CROUCH || self.stack.state == PRONE {
+                    if env.ok_to_stand(self, STAND)? {
+                        return Ok(true);
+                    }
+                    self.desired_state = self.stack.state;
+                }
+            }
+            CROUCH => {
+                if self.is_current(cx, 25) {
+                    return Ok(false);
+                }
+                if self.stack.state == STAND || self.stack.state == PRONE {
+                    return Err("a crouch from standing or prone asks func_0054D620's probes: not written");
+                }
+                if !self.can_crouch(cx) {
+                    return Ok(false);
+                }
+                if self.stack.state == STAND {
+                    return Ok(true);
+                }
+            }
+            PRONE => {
+                if self.is_current(cx, 17) {
+                    return Ok(false);
+                }
+                if self.stack.state != PRONE {
+                    return Err("a prone asks func_0054D620's probes: not written");
+                }
+                if !self.can_prone() {
+                    return Ok(false);
+                }
+                if self.stack.state == STAND || self.stack.state == CROUCH {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// `UpdateStance()` (PreTick, a player's: the AI's prone choice refused).
+    pub fn update_stance(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        let want = self.desired_state;
+        if !self.may_take(cx, env, want)? {
+            return Ok(());
+        }
+        match want {
+            STAND => {
+                self.stance_changed = true;
+                self.stand(cx, 1)?;
+                self.stack.state = STAND;
+            }
+            CROUCH => {
+                self.stance_changed = true;
+                self.crouch(cx)?;
+                self.stack.state = CROUCH;
+            }
+            PRONE => {
+                self.stance_changed = true;
+                self.prone(cx)?;
+                self.stack.state = PRONE;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `func_0057D810`: the peek's base step -- with no peek asked and not peeking, nothing.
+    pub fn peek_step(&mut self) -> R<()> {
+        if self.stack.state == 3 || self.desired_stance != STANCE_NONE {
+            return Err("a peek (func_0057D810): not written");
+        }
+        Ok(())
+    }
+
+    // ---- Tick's anim step
+
+    /// `CanInterrupt()`.
+    fn can_interrupt(&self, cx: &Ctx) -> R<bool> {
+        let top = self.top()?;
+        if top.is_done(cx.motion, self.m_2e0)? {
+            return Ok(false);
+        }
+        let rep = top.rep();
+        if !rep.bit1 {
+            return Ok(false);
+        }
+        let back = top.flags & flag::REVERSE != 0;
+        let t = top.tfrac;
+        let x = cx.common(rep.script.ok_or("no script")?)?.tune.no_interrupt;
+        if !rep.overlays.is_empty() {
+            return Err("CanInterrupt over an anim's overlays: not written");
+        }
+        Ok(if back { t < 1.0 - x } else { t > x })
+    }
+
+    /// `CheckAnim()`: the top blend's end -- done, flag 16 set and the control moved on; the ends
+    /// that carry a stance, a set, a body or a callback refused.
+    fn check_anim(&mut self, cx: &Ctx) -> R<bool> {
+        let dt = self.m_2e0;
+        let done = self.top()?.is_done(cx.motion, dt)?;
+        if self.is_current(cx, 46) && self.top()?.flags & flag::REVERSE != 0 && self.top()?.tfrac < 0.2 {
+            return Err("the ladder's start (CheckAnim's 46): not written");
+        }
+        if !done {
+            return Ok(false);
+        }
+        let top = self.top_mut()?;
+        top.flags |= flag::F10;
+        if top.ctrl == 1 {
+            top.ctrl = 2;
+        }
+        if top.ctrl == 2 {
+            return Ok(false);
+        }
+        match top.rep().id {
+            44 | 53 | 54 | 55 => return Err("CheckAnim's end of 44 or the pistol's 53-55: not written"),
+            _ => {}
+        }
+        if top.m_20 {
+            return Err("a climb blend's end (func_005781C0): not written");
+        }
+        for n in ["EF40", "EED0", "EED8", "EEE8", "EEF0", "EF08", "F108", "F110", "F0E0", "F0E8"] {
+            if self.is_current(cx, cx.t(n)) {
+                return Err("CheckAnim's end of a fall's, climb's, death's or item's blend: not written");
+            }
+        }
+        if self.is_current(cx, cx.t("BuddyCarryPickup")) || self.is_current(cx, cx.t("BuddyCarriedPickup")) {
+            return Err("a carry's end: not written");
+        }
+        for n in ["Stabbed", "ReceiveRestraints"] {
+            if self.is_current(cx, cx.t(n)) {
+                return Ok(false);
+            }
+        }
+        if self.top()?.callback.is_some() {
+            return Err("a blend's callback run at its end (the pistol's parenting): not written");
+        }
+        Ok(true)
+    }
+
+    /// `UpdateQuadrant(a, b, snap)`.
+    fn update_quadrant(&mut self, a: &mut f32, b: &mut f32, snap: bool) {
+        if *a == 0.0 && *b == 0.0 {
+            self.quadrant = -1;
+            return;
+        }
+        self.lastquadrant = self.quadrant;
+        if *b != 0.0 && (*a / *b).abs() <= 0.839 {
+            self.quadrant = if *b > 0.0 { 1 } else { 3 };
+            if snap {
+                *a = 0.0;
+                *b = if *b > 0.0 { 1.0 } else { -1.0 };
+            }
+            return;
+        }
+        if *a != 0.0 && (*b / *a).abs() <= 0.839 {
+            self.quadrant = if *a > 0.0 { 0 } else { 2 };
+            if snap {
+                *a = if *a > 0.0 { 1.0 } else { -1.0 };
+                *b = 0.0;
+            }
+            return;
+        }
+        let l = self.lastquadrant;
+        self.quadrant = if *a > 0.0 && *b > 0.0 {
+            match l {
+                0 => 0,
+                1 | 2 => 1,
+                3 => 0,
+                _ => 1,
+            }
+        } else if *a < 0.0 && *b > 0.0 {
+            match l {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                _ => 1,
+            }
+        } else if *a < 0.0 && *b < 0.0 {
+            match l {
+                0 => 3,
+                1 | 2 => 2,
+                3 => 3,
+                _ => 3,
+            }
+        } else {
+            match l {
+                0 | 1 => 0,
+                2 | 3 => 3,
+                _ => 3,
+            }
+        };
+        if snap {
+            let (na, nb) = match self.quadrant {
+                0 => (1.0, 0.0),
+                1 => (0.0, 1.0),
+                2 => (-1.0, 0.0),
+                _ => (0.0, -1.0),
+            };
+            *a = na;
+            *b = nb;
+        }
+    }
+
+    /// `SmoothXZThrottles(x, z)` (a player's): each throttle's step held to its easing rate, a
+    /// jump past 0.78 (side) or 0.9 (move) taken whole with the parts saved and both
+    /// interpolations 0.2.
+    fn smooth_xz(&mut self, cx: &Ctx, x: &mut f32, z: &mut f32) -> bool {
+        let mut changed = false;
+        let ease8 = |t: f32| {
+            let mut p = 1.0 - t.abs();
+            p *= p;
+            p *= p;
+            p *= p;
+            1.0 - p
+        };
+        let [a0, b0, c0, d0] = cx.ease;
+        let mut nz = *z;
+        let mut nx = *x;
+        let px = self.prevx;
+        let pz = self.prevz;
+        let a = a0 + (b0 - a0) * ease8(nx);
+        let d = c0 + (d0 - c0) * ease8(nz);
+        let dt = self.m_2e0;
+        if ((nx - px) / dt).abs() > a {
+            nx = if nx > px { px + a * dt } else { px - a * dt };
+            changed = true;
+        }
+        if ((nz - pz) / dt).abs() > d {
+            nz = if nz > pz { pz + d * dt } else { pz - d * dt };
+            changed = true;
+        }
+        let mut snap = false;
+        let dx = (*x - px).abs() / dt;
+        if px.abs() > 0.78 && dx > 0.78 * 10.0 {
+            nx = *x;
+            snap = true;
+        }
+        let dz = (*z - pz).abs() / dt;
+        if pz.abs() > 0.9 && dz > 0.9 * 10.0 {
+            nz = *z;
+            snap = true;
+        }
+        if snap {
+            self.stack.saved += 1;
+            self.stack.interp1 = 0.2;
+            self.stack.interp2 = 0.2;
+        }
+        *x = nx;
+        *z = nz;
+        changed
+    }
+
+    /// `IsStopped(x, z, t)`.
+    fn is_stopped(&self, cx: &Ctx, x: f32, z: f32, t: f32) -> bool {
+        let s = cx.slack;
+        if !blend::close_enough(z, 0.0, s) {
+            return false;
+        }
+        let band = |x: f32| x < s + t * (t * (0.3 - s)) && x > -(1.5 * s + t * (t * (0.5 - 1.5 * s)));
+        if self.is_turning {
+            return band(x);
+        }
+        if self.is_moving {
+            return blend::close_enough(x, 0.0, s);
+        }
+        let l = (x * x + t * t).sqrt();
+        if blend::close_enough(l, 0.0, s) {
+            return true;
+        }
+        band(x)
+    }
+
+    /// The top blend's weight in a blendable's anims (StandStill's and InStateCrouch's strafe sums).
+    fn strafe_sum(&self, bl: &Blendable) -> R<f32> {
+        let mut sum = 0.0f32;
+        for a in &self.top()?.anims {
+            if contains(bl, a.id as i32) {
+                sum += a.wt;
+            }
+        }
+        Ok(sum)
+    }
+
+    fn foot_of(foot: i32) -> i16 {
+        if (17..48).contains(&foot) { 32 } else { 2 }
+    }
+
+    /// `StandStill(x, z)`.
+    fn stand_still(&mut self, cx: &Ctx, _x: f32, z: f32) -> R<()> {
+        let foot = self.top()?.this_foot();
+        if !self.is_current(cx, 1) {
+            let sum = if z >= 0.0 {
+                let s = self.strafe_sum(&cx.moves[3])?;
+                s
+            } else {
+                -self.strafe_sum(&cx.moves[2])?
+            };
+            self.clear_stack(cx, 1, true)?;
+            self.last_foot = if sum > 0.6 {
+                2
+            } else if sum < -0.6 {
+                32
+            } else if self.is_turning {
+                2
+            } else {
+                Self::foot_of(foot)
+            };
+            if !self.is_current(cx, 1) {
+                self.pop(cx)?;
+                self.push(cx, 1, 0, false)?;
+            }
+        }
+        self.turnip = [0.0; 4];
+        self.is_turning = false;
+        self.is_moving = false;
+        self.set_rep_wt(1.0)?;
+        self.is_moving = false;
+        self.is_turning = false;
+        Ok(())
+    }
+
+    /// The turn's envelope begun (`m_turnip.Start(0.8, 3000, 0.4)`, its time full).
+    fn turnip_start(&mut self) {
+        self.turnip = [0.8, 3000.0, 0.4, 0.0];
+        self.turnip[3] = self.turnip[1] + self.turnip[2];
+    }
+
+    /// `StandTurning(turn)`.
+    fn stand_turning(&mut self, cx: &Ctx, turn: f32) -> R<()> {
+        let foot = self.top()?.this_foot();
+        if !self.is_current(cx, 16) {
+            self.clear_stack(cx, 1, true)?;
+            self.push(cx, 16, 0, false)?;
+            if !self.limp {
+                return Ok(());
+            }
+            self.last_foot = Self::foot_of(foot);
+            if self.last_foot == 32 {
+                self.top_mut()?.tfrac = 0.5;
+            }
+            // TurnSetup: the feet's bits only
+            self.turnip_start();
+        }
+        self.is_turning = true;
+        self.is_moving = false;
+        self.turn_control(cx, turn)
+    }
+
+    /// `TurnControl(turn)`.
+    fn turn_control(&mut self, cx: &Ctx, turn: f32) -> R<()> {
+        self.set_rep_wt(1.0)?;
+        let r = 2.0 * -turn;
+        let neg = r < 0.0;
+        let mut a = r.abs();
+        let cap = match self.stack.state {
+            0 | 9 | 10 => Some(0.6f32),
+            1 => Some(0.3),
+            2 => Some(0.35),
+            _ => None,
+        };
+        if let Some(c) = cap {
+            a *= c;
+            if a > c {
+                a = c;
+            }
+        }
+        self.set_rep_playback(cx, if neg { -a } else { a })
+    }
+
+    /// `StandMove`: unless a move anim (2-4) is up, cleared to the base and 2 pushed; the move.
+    fn stand_move(&mut self, cx: &Ctx, x: f32, z: f32) -> R<()> {
+        if !self.is_current(cx, 2) && !self.is_current(cx, 3) && !self.is_current(cx, 4) {
+            self.clear_to_base(cx, false)?;
+            let st = self.stack.state;
+            self.push(cx, 2, st, false)?;
+            if !self.limp {
+                return Ok(());
+            }
+        }
+        self.turnip = [0.0; 4];
+        self.is_turning = false;
+        self.is_moving = true;
+        self.move_control(cx, x, z)
+    }
+
+    /// `func_00583350(a, x, b, z)`: the move's split -- the second throttle's share as an angle's
+    /// fraction, its complement, the length (at most 1).
+    fn split(cx: &Ctx, x: f32, mut z: f32) -> (f32, f32, f32) {
+        if z.abs() <= cx.slack {
+            z = 0.0;
+        }
+        let len = (z * z + x * x).sqrt();
+        let ax = x.abs();
+        let mut a = 0.0f32;
+        if len > 0.0 {
+            a = ax / len;
+        }
+        if a >= 1.0 {
+            a = 1.0;
+        } else if a <= 0.0 {
+            a = 0.0;
+        } else {
+            a = 0.63661975 * a.asin();
+            if a > 1.0 {
+                a = 1.0;
+            } else if a < 0.0 {
+                a = 0.0;
+            }
+        }
+        let b = 1.0 - a;
+        (a, b, if len > 1.0 { 1.0 } else { len })
+    }
+
+    /// `MixAnims(list, blendable, scale, wt)`: the bands the speed falls in mixed into the list.
+    fn mix(&mut self, cx: &Ctx, list: &mut Vec<ActiveAnim>, bl: &Blendable, scale: f32, wt: f32) -> R<i32> {
+        if wt <= 0.0 || bl[0].ty <= -1 {
+            return Ok(0);
+        }
+        let speed = scale.abs();
+        let (mut lo, mut hi) = (100.0f32, 0.0f32);
+        let (mut min_t, mut max_t) = (-1i32, -1i32);
+        let (mut max_end, mut min_end) = (hi, lo);
+        let mut taken: Vec<ActiveAnim> = Vec::new();
+        let first = cx.script(bl[0].ty, 0)?.ok_or("a band's type with no script")?;
+        let f = cx.common(first)?.tune.scale;
+        let s = 100.0 * speed * f;
+        for band in bl {
+            let ty = band.ty;
+            if ty == -1 {
+                break;
+            }
+            let script = cx.script(ty, 0)?.ok_or("a band's type with no script")?;
+            let sc = cx.common(script)?;
+            let (min, max) = (band.t0, band.t1);
+            if min < min_end {
+                min_end = min;
+                min_t = ty;
+            }
+            if max > max_end {
+                max_end = max;
+                max_t = ty;
+            }
+            if min <= s && s <= max {
+                let top = self.top_mut()?;
+                let mut a = match top.find_anim(ty as i16) {
+                    Some(i) => {
+                        let mut a = top.anims.remove(i);
+                        a.overlays.clear();
+                        a
+                    }
+                    None => {
+                        let sref = match cx.script(ty, self.weapon_id)? {
+                            Some(s) => s,
+                            None => cx.script(ty, 0)?.ok_or("MixAnims: no script (a null anim written)")?,
+                        };
+                        ActiveAnim::new(sref, -1)
+                    }
+                };
+                a.id = ty as i16;
+                a.set_playback(cx.common(a.script.ok_or("no script")?)?, scale * sc.tune.scale);
+                taken.push(a);
+                if max < lo {
+                    lo = max;
+                }
+                if min > hi {
+                    hi = min;
+                }
+            }
+        }
+        if taken.is_empty() {
+            if s < min_end {
+                if speed != scale {
+                    min_end = -min_end;
+                }
+                let sr = cx.script(min_t, 0)?.ok_or("no script")?;
+                let mut a = ActiveAnim::new(sr, -1);
+                a.set_playback(cx.common(sr)?, min_end / 100.0);
+                taken.push(a);
+            } else if s > max_end {
+                if speed != scale {
+                    max_end = -max_end;
+                }
+                let sr = cx.script(max_t, 0)?.ok_or("no script")?;
+                let mut a = ActiveAnim::new(sr, -1);
+                a.set_playback(cx.common(sr)?, max_end / 100.0);
+                taken.push(a);
+            }
+        }
+        let n = taken.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > 2 {
+            return Err("MixAnims: more than two bands at once");
+        }
+        if wt < 1.0 {
+            blend::renorm(list, 1.0 - wt);
+        }
+        let push = |mut a: ActiveAnim, w: f32, list: &mut Vec<ActiveAnim>| -> R<()> {
+            if list.len() >= blend::MAX_ANIMS {
+                return Err("an anim list past its eight");
+            }
+            a.wt = w;
+            list.push(a);
+            Ok(())
+        };
+        if n == 2 {
+            let t = (s - hi) / (lo - hi);
+            let t1 = taken.pop().unwrap();
+            let t0 = taken.pop().unwrap();
+            if t >= 1.0 {
+                push(t1, wt, list)?;
+            } else if t > 0.0 {
+                push(t0, (1.0 - t) * wt, list)?;
+                push(t1, t * wt, list)?;
+            } else {
+                push(t0, wt, list)?;
+            }
+        } else {
+            push(taken.pop().unwrap(), wt, list)?;
+        }
+        Ok(n as i32)
+    }
+
+    /// `func_0058BAB0`: the list's anims of a blendable played at a rate scaled.
+    fn scale_rate(list: &mut [ActiveAnim], bl: &Blendable, scale: f32) {
+        for a in list {
+            let rate = a.playback;
+            if contains(bl, a.id as i32) {
+                a.playback = scale * rate;
+            }
+        }
+    }
+
+    /// `MoveControl(z, x)`: the standing move.
+    fn move_control(&mut self, cx: &Ctx, z: f32, x: f32) -> R<()> {
+        let mut list = Vec::new();
+        let (side, _fwd, len) = Self::split(cx, x, z);
+        if !(z.abs() <= cx.slack) && side < 1.0 {
+            if !(z < 0.0) {
+                self.mix(cx, &mut list, &cx.moves[0], len, 1.0)?;
+            } else {
+                self.mix(cx, &mut list, &cx.moves[1], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves[1], -1.0);
+            }
+        }
+        if !(x.abs() <= cx.slack) && !(side <= 0.0) {
+            if !(x < 0.0) {
+                self.mix(cx, &mut list, &cx.moves[3], len, side)?;
+            } else {
+                self.mix(cx, &mut list, &cx.moves[2], -len, side)?;
+                Self::scale_rate(&mut list, &cx.moves[2], -1.0);
+            }
+        }
+        if list.is_empty() {
+            return self.clear_stack(cx, 1, true);
+        }
+        let strafe = if x >= 0.0 { &cx.moves[3] } else { &cx.moves[2] };
+        for a in &mut list {
+            if contains(strafe, a.id as i32) {
+                a.dfrac = 0.0;
+            }
+        }
+        let m = cx.motion;
+        self.top_mut()?.set_blend_anims(m, list);
+        Ok(())
+    }
+
+    /// `CrouchMoveControl(z, x)`.
+    fn crouch_move_control(&mut self, cx: &Ctx, z: f32, x: f32) -> R<()> {
+        let mut list = Vec::new();
+        let (side, fwd, len) = Self::split(cx, x, z);
+        match self.quadrant {
+            0 => {
+                self.mix(cx, &mut list, &cx.moves[7], len, 1.0)?;
+            }
+            1 => {
+                self.mix(cx, &mut list, &cx.moves[4], len, 1.0)?;
+            }
+            2 => {
+                self.mix(cx, &mut list, &cx.moves[6], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves[6], -1.0);
+            }
+            3 => {
+                self.mix(cx, &mut list, &cx.moves[5], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves[5], -1.0);
+            }
+            _ => {}
+        }
+        self.f60 = x;
+        self.f64 = z;
+        self.f68 = side;
+        self.f6c = fwd;
+        if list.is_empty() {
+            return self.clear_stack(cx, 2, true);
+        }
+        for a in &mut list {
+            if contains(&cx.moves[7], a.id as i32) {
+                a.dfrac = 0.5;
+            }
+        }
+        let m = cx.motion;
+        self.top_mut()?.set_blend_anims(m, list);
+        let last = self.lastquadrant;
+        if last >= 0 && last != self.quadrant {
+            self.stack.saved += 1;
+            let t = cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.blend_time;
+            self.stack.interp1 = t;
+            self.stack.interp2 = t;
+        }
+        Ok(())
+    }
+
+    /// `InStateStand()` (no carry).
+    fn in_state_stand(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        let (mut x, mut z, t) = (self.m_240, self.m_244, self.m_23c);
+        self.special_sets()?;
+        let still_z = blend::close_enough(z, 0.0, cx.slack);
+        let still_x = blend::close_enough(x, 0.0, cx.slack);
+        let still_t = blend::close_enough(t, 0.0, cx.slack_t);
+        if !still_z || !still_x {
+            env.slope(self, &mut z, &mut x)?;
+            self.smooth_xz(cx, &mut z, &mut x);
+        }
+        self.m_244 = z;
+        self.m_240 = x;
+        let s = cx.slack;
+        let band = x < s + t * (t * (0.3 - s)) && x > -(1.5 * s + t * (t * (0.5 - 1.5 * s)));
+        if self.is_moving {
+            if still_z && still_x {
+                if still_t {
+                    self.stand_still(cx, x, z)
+                } else {
+                    self.stand_turning(cx, t)
+                }
+            } else {
+                self.stand_move(cx, x, z)
+            }
+        } else if self.is_turning {
+            if still_z && band {
+                if still_t {
+                    self.stand_still(cx, x, z)
+                } else {
+                    self.stand_turning(cx, t)
+                }
+            } else {
+                self.stand_move(cx, x, z)
+            }
+        } else if !still_z || !still_x {
+            self.stand_move(cx, x, z)
+        } else if still_t {
+            self.stand_still(cx, x, z)
+        } else {
+            self.stand_turning(cx, t)
+        }
+    }
+
+    /// `InStateCrouch()` (a player's).
+    fn in_state_crouch(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        if !self.can_crouch(cx) {
+            self.desired_state = STAND;
+            self.stance_changed = true;
+            return self.stand(cx, 1);
+        }
+        let (x, z, t) = (self.m_240, self.m_244, self.m_23c);
+        self.special_sets()?;
+        let (mut move_x, mut move_z) = (x, z);
+        let (mut qz, mut qx) = (z, x);
+        self.update_quadrant(&mut qz, &mut qx, false);
+        let foot = self.top()?.this_foot();
+        if self.is_stopped(cx, x, z, t) {
+            if blend::close_enough(t, 0.0, cx.slack_t) {
+                if !self.is_current(cx, 18) {
+                    let sum = self.strafe_sum(&cx.moves[7])?;
+                    let mut n = 12;
+                    while self.count() > 2 && n > 0 {
+                        self.pop(cx)?;
+                        n -= 1;
+                    }
+                    if n > 0 {
+                        self.top_mut()?.ctrl = 0;
+                        self.desired_stance = STANCE_NONE;
+                    }
+                    self.last_foot = if sum > 0.6 {
+                        2
+                    } else if sum < -0.6 {
+                        32
+                    } else if self.is_turning {
+                        2
+                    } else {
+                        Self::foot_of(foot)
+                    };
+                    if !self.is_current(cx, 18) {
+                        if self.count() > 1 {
+                            self.pop(cx)?;
+                        }
+                        self.push(cx, 18, 1, false)?;
+                    }
+                    if !self.is_current(cx, 18) {
+                        self.desired_state = STAND;
+                        self.stance_changed = true;
+                        return self.stand(cx, 1);
+                    }
+                }
+                self.turnip = [0.0; 4];
+                if self.bit_21c_2 {
+                    self.push(cx, 17, 1, false)?;
+                } else {
+                    self.set_rep_wt(1.0)?;
+                    self.is_moving = false;
+                    self.is_turning = false;
+                }
+                self.bit_21c_2 = false;
+                Ok(())
+            } else {
+                self.bit_21c_2 = false;
+                if !self.is_current(cx, 21) {
+                    self.clear_stack(cx, 2, true)?;
+                    self.push(cx, 21, 1, false)?;
+                    if !self.is_current(cx, 21) {
+                        return Ok(());
+                    }
+                    self.last_foot = Self::foot_of(foot);
+                    if self.last_foot == 32 {
+                        self.top_mut()?.tfrac = 0.5;
+                    }
+                    self.turnip_start();
+                }
+                self.is_turning = true;
+                self.is_moving = false;
+                self.turn_control(cx, t)
+            }
+        } else {
+            let len2 = move_z * move_z + move_x * move_x;
+            let mut run = 14.8f32 * 14.8 * len2 >= 12.4f32 * 12.4;
+            if run && env.root_below(self, 9.0)? {
+                run = env.ok_to_stand(self, STAND)?;
+            }
+            if run {
+                self.bit_21c_2 = true;
+                env.slope(self, &mut move_z, &mut move_x)?;
+                self.smooth_xz(cx, &mut move_z, &mut move_x);
+                self.m_244 = move_z;
+                self.m_240 = move_x;
+                self.stand_move(cx, move_x, move_z)
+            } else {
+                self.bit_21c_2 = false;
+                if !self.is_current(cx, 20) && !self.is_current(cx, 9) {
+                    self.clear_to_base(cx, false)?;
+                    self.push(cx, 20, 1, false)?;
+                    if !self.is_current(cx, 20) {
+                        return Ok(());
+                    }
+                }
+                let scale = 14.0 / (14.8 * len2.sqrt());
+                move_z *= scale;
+                move_x *= scale;
+                env.slope(self, &mut move_z, &mut move_x)?;
+                self.smooth_xz(cx, &mut move_z, &mut move_x);
+                self.m_244 = move_z;
+                self.m_240 = move_x;
+                self.is_turning = false;
+                self.is_moving = true;
+                self.crouch_move_control(cx, move_x, move_z)
+            }
+        }
+    }
+
+    /// `InStateProne()` (a player's).
+    fn in_state_prone(&mut self, cx: &Ctx) -> R<()> {
+        if !self.can_prone() {
+            self.desired_state = CROUCH;
+            self.stance_changed = true;
+            return self.crouch(cx);
+        }
+        let (x, z, t) = (self.m_240, self.m_244, self.m_23c);
+        self.special_sets()?;
+        let (mut qz, mut qx) = (z, x);
+        self.update_quadrant(&mut qz, &mut qx, false);
+        let foot = self.top()?.this_foot();
+        if self.is_stopped(cx, x, z, t) {
+            if blend::close_enough(t, 0.0, cx.slack_t) {
+                let mut n = 12;
+                while self.count() > 2 && n > 0 {
+                    self.pop(cx)?;
+                    n -= 1;
+                }
+                if n > 0 {
+                    self.top_mut()?.ctrl = 0;
+                    self.desired_stance = STANCE_NONE;
+                }
+                if !self.is_current(cx, 26) {
+                    self.clear_stack(cx, 1, true)?;
+                    self.push(cx, 26, 2, false)?;
+                }
+                self.set_rep_wt(1.0)?;
+                self.is_moving = false;
+                self.is_turning = false;
+                Ok(())
+            } else {
+                if !self.is_current(cx, 28) {
+                    self.clear_stack(cx, 2, true)?;
+                    self.push(cx, 28, 2, false)?;
+                    self.last_foot = Self::foot_of(foot);
+                }
+                self.is_moving = false;
+                self.is_turning = true;
+                self.turn_control(cx, t)
+            }
+        } else {
+            self.is_moving = true;
+            self.is_turning = false;
+            self.prone_control(cx, x, z)
+        }
+    }
+
+    /// `ProneControl(x, _, z)`.
+    fn prone_control(&mut self, cx: &Ctx, mut x: f32, mut z: f32) -> R<()> {
+        if self.inwater && !(self.waterdepth <= 1.5) {
+            self.desired_state = CROUCH;
+            self.stance_changed = true;
+            return self.crouch(cx);
+        }
+        let zero = 0.0f32;
+        match self.quadrant {
+            0 | 2 => x = 0.0,
+            1 | 3 => z = 0.0,
+            _ => return Err("ProneControl with no quadrant returns a null blend"),
+        }
+        let (ax, az) = (x.abs(), z.abs());
+        let mut speed = if ax > az { ax } else { az };
+        let len = (x * x + z * z).sqrt();
+        let mut t = 0.0f32;
+        if len > t {
+            t = az / len;
+        }
+        if t > 1.0 {
+            t = 1.0;
+        } else if t < zero {
+            t = zero;
+        }
+        if t < 1.0 && !self.is_current(cx, 27) {
+            self.clear_stack(cx, 2, true)?;
+            self.push(cx, 27, 2, false)?;
+        }
+        if t > zero {
+            let ty = if z >= zero { cx.t("ProneRStrafe") } else { cx.t("ProneLStrafe") };
+            if !self.is_current(cx, ty) {
+                self.clear_stack(cx, 2, true)?;
+                self.push(cx, ty, 2, false)?;
+            }
+        }
+        self.set_rep_wt(1.0)?;
+        if self.lastquadrant >= 0 && self.lastquadrant != self.quadrant {
+            self.stack.saved += 1;
+            let bt = cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.blend_time;
+            self.stack.interp1 = bt;
+            self.stack.interp2 = bt;
+        }
+        if x < zero {
+            speed = -speed;
+        }
+        let rate = speed * cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.scale;
+        self.set_rep_playback(cx, rate)
+    }
+
+    /// `SealAnim(pop)`.
+    fn seal_anim(&mut self, cx: &Ctx, env: &mut dyn Env, pop: bool) -> R<()> {
+        if self.stack.top().is_none() {
+            return Ok(());
+        }
+        if pop {
+            let state = self.top()?.state as i32;
+            if state == 8 {
+                return Err("a dead blend's end: not written");
+            }
+            if !self.pop(cx)? {
+                return Err("SealAnim's pop emptied the stack");
+            }
+            let bstate = self.top()?.state as i32;
+            if bstate == 3 {
+                self.stack.state = 3;
+            } else {
+                self.stack.state = state;
+                if state == 6 {
+                    self.stack.state = bstate;
+                }
+            }
+            if self.top()?.flags & flag::LOOPED == 0 {
+                return Ok(());
+            }
+            if self.stack.state == 6 {
+                return Err("SealAnim's pop into the air (m_alt from the node): not written");
+            }
+        } else {
+            self.stack.state = self.top()?.state as i32;
+        }
+        if self.top()?.flags & flag::LOOPED == 0 {
+            return Ok(());
+        }
+        self.f68 = -99.0;
+        self.f6c = -99.0;
+        match self.stack.state {
+            0 => self.in_state_stand(cx, env),
+            1 => self.in_state_crouch(cx, env),
+            2 => self.in_state_prone(cx),
+            3 => Ok(()),
+            8 => Ok(()),
+            4 => Err("InStateHang: not written"),
+            5 => Err("InStateClimbLadder: not written"),
+            6 => Err("InAirControl: not written"),
+            7 => Err("the idle state: not written"),
+            9 | 10 => Err("a carry's state: not written"),
+            _ => Err("SealAnim's default state (the blends cleared, standing): not written"),
+        }
+    }
+
+    /// Tick's anim step for a grounded player SEAL (seal.cpp's CZSealBody::Tick from the top blend's
+    /// type on, to the anim step's end): the action and the jump refused, PostCheckDIDown's ground
+    /// kept (an airborne SEAL refused), SealAnim -- after CheckAnim when a non-looping blend is
+    /// done or the throttles interrupt it -- the overlay's trigger refused.
+    pub fn tick_anim(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        if self.stack.state == 8 {
+            return Err("a dead SEAL");
+        }
+        if self.overlay {
+            return Err("the body's overlay (a reload's or the swap's): not written");
+        }
+        if self.action_jump {
+            return Err("the jump (func_0057E1B0): not written");
+        }
+        if self.airborne {
+            return Err("airborne (PostCheckDIDown's cut and the fall): not written");
+        }
+        if self.is_current(cx, cx.t("EF08")) {
+            return Err("the 0x3DEF08 anim's landing: not written");
+        }
+        self.fc80 = 1.0;
+        let ty = self.top()?.anim_type;
+        let looped = self.top()?.flags & flag::LOOPED != 0;
+        if !looped {
+            if ty == self.top()?.anim_type {
+                let mut moving = false;
+                let dead = self.top()?.state == 8;
+                if (self.can_interrupt(cx)? && !dead) || ty == 53 {
+                    if !(self.m_240.abs() <= 0.1) || !(self.m_244.abs() <= 0.1) || !(self.m_23c.abs() <= 0.1) {
+                        moving = true;
+                        let reload = [
+                            cx.t("RifleReload"),
+                            cx.t("RifleCrouchReload"),
+                            cx.t("RifleM203Reload"),
+                            cx.t("PistolReload"),
+                            cx.t("PistolCrouchReload"),
+                            53,
+                        ];
+                        if reload.contains(&(ty as i32)) {
+                            return Err("a reload's or the swap's move onto the moving overlay: not written");
+                        }
+                        if ty == 17 {
+                            // the carry let go: none here
+                        }
+                    }
+                }
+                if !moving {
+                    moving = self.check_anim(cx)?;
+                }
+                if moving {
+                    self.top_mut()?.ctrl = 0;
+                    self.seal_anim(cx, env, moving)?;
+                }
+            }
+        } else {
+            self.seal_anim(cx, env, false)?;
+        }
+        // func_0057A010(t, top->Propagate(dT, false)): the overlay's trigger (none: refused above);
+        // its argument's Propagate clears the top's hold (flag 8) though it keeps the fraction
+        let (m, dt) = (cx.motion, self.m_2e0);
+        self.top_mut()?.propagate(m, dt, false)?;
+        Ok(())
+    }
+
+    /// Tick_0's step of the top blend (`func_0057A330`, the velocity's part): the item's overlays
+    /// (none for the rifle's own types), the blend run on and placed, `m_velM` from its anims, the
+    /// quadrant hold, the throttle scale (`data_0064FC80`), the turn in place's root travel.
+    pub fn tick0(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
+        if self.stack.top().is_none() {
+            return Ok(());
+        }
+        if self.item != ITEM_RIFLE {
+            return Err("Tick_0's item overlays for the pistol (func_0058C9E0): not written");
+        }
+        let m = cx.motion;
+        let dt = self.m_2e0;
+        let top = self.top_mut()?;
+        let t0 = top.tfrac;
+        match top.ctrl {
+            2 => {
+                top.synch(m)?;
+                self.vel_m = [0.0; 3];
+            }
+            3 => return Err("a blend's control 3 (Slide): not written"),
+            _ => {
+                if self.animset & 16 != 0 && self.is_current(cx, 1) {
+                    return Err("the turret's blend (func_00585CD0): not written");
+                }
+                let top = self.top_mut()?;
+                top.propagate(m, dt, true)?;
+                top.synch(m)?;
+                let mut v = top.velocity(m)?;
+                if self.f68 != -99.0 {
+                    let q = crate::record::Quad {
+                        skip_move: false,
+                        f68: self.f68,
+                        f6c: self.f6c,
+                        f60: self.f60,
+                        f64: self.f64,
+                        quadrant: self.quadrant as i32,
+                    };
+                    v = crate::body::quadrant_hold(v, &q);
+                    self.f68 = -99.0;
+                    self.f6c = -99.0;
+                }
+                if self.is_current(cx, cx.t("EAE8")) {
+                    return Err("the 0x3DEAE8 anim's throttle velocity: not written");
+                }
+                let k = self.fc80;
+                self.vel_m = v.map(|x| x * k);
+            }
+        }
+        if self.stunned {
+            return Err("stunned: not written");
+        }
+        let top = self.top()?;
+        let t1 = top.tfrac;
+        if let Some(cb) = top.callback
+            && top.is_trigger_time(cb.tfrac, t0, t1)
+        {
+            return Err("a blend's callback run (the pistol's parenting): not written");
+        }
+        if self.is_current(cx, cx.t("EAE0")) {
+            self.vel_m = [0.0; 3];
+        }
+        if self.top()?.homing {
+            return Err("a homing blend: not written");
+        }
+        // the root's travel: the pose's root against the last tick's (16, 21, 28: turns in place)
+        let turning = [16, 21, 28, cx.t("BuddyCarryStep")].iter().any(|&t| self.is_current(cx, t));
+        let top = self.top()?.clone();
+        let root = if turning || self.root_prev.is_some() {
+            env.root_pos(self, &top).ok()
+        } else {
+            None
+        };
+        if turning {
+            if self.was_turning {
+                let (Some(p), Some(r)) = (self.root_prev, root) else {
+                    return Err("a turn in place's root travel without both poses");
+                };
+                let d = [p[0] - r[0], p[1] - r[1], p[2] - r[2]];
+                let k = 1.0 / dt;
+                self.vel_m = d.map(|x| x * k);
+            } else {
+                self.vel_m = [0.0; 3];
+            }
+            self.was_turning = true;
+        } else {
+            self.was_turning = false;
+        }
+        self.root_prev = root;
+        Ok(())
+    }
+
+    /// ComputeNextPosition's part of the velocity (seal.cpp's ComputeNextPosition head): the
+    /// crawl's `m_dpos` (the top blend 19: 8 over its loop time along z, back when reversed) added,
+    /// the controller's fudge (none: a player's is never set here), the height dropped for a blend
+    /// that does not loop unless its anim keeps it (UseVelY); the hold (8, 9, 0x3DEED0/D8,
+    /// 0x3DEF08: `-m_133c` straight down) refused. Returns `m_f50`, the velocity's y before the drop.
+    pub fn cnp_vel(&mut self, cx: &Ctx) -> R<f32> {
+        let top = self.top()?.clone();
+        if self.is_current(cx, 19) {
+            let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+            let t = c.loop_time();
+            let z = if top.flags & flag::REVERSE != 0 { -8.0 / t } else { 8.0 / t };
+            self.vel_m = [self.vel_m[0] + 0.0, self.vel_m[1] + 0.0, self.vel_m[2] + z];
+        }
+        let mut f50 = 0.0;
+        let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+        if !c.tune.use_vel_y {
+            f50 = self.vel_m[1];
+            if top.flags & flag::LOOPED == 0 {
+                self.vel_m[1] = 0.0;
+            }
+        }
+        let held = self.is_current(cx, 8)
+            || self.is_current(cx, 9)
+            || self.is_current(cx, cx.t("EED0"))
+            || self.is_current(cx, cx.t("EED8"))
+            || self.is_current(cx, cx.t("EF08"));
+        if held {
+            return Err("ComputeNextPosition's hold (velM straight down by m_133c): not written");
+        }
+        Ok(f50)
+    }
+
+    /// func_00576860's interpolation: run down by the frame (the pose's smoothing aside).
+    pub fn interp_rundown(&mut self) {
+        let dt = self.m_2e0;
+        let blending = self.stack.interp1 > 0.0;
+        if self.m_10d0 <= 0.0 {
+            if !blending {
+                return;
+            }
+            self.stack.interp1 -= dt;
+            if self.stack.interp1 < 0.0 {
+                self.stack.interp1 = 0.0;
+            }
+        } else if !blending {
+            self.m_10d0 -= dt;
+            if self.m_10d0 < 0.0 {
+                self.m_10d0 = 0.0;
+            }
+        } else {
+            self.stack.interp1 -= dt;
+            if self.stack.interp1 < 0.0 {
+                self.stack.interp1 = 0.0;
+            }
+            self.m_10d0 -= dt;
+            if self.m_10d0 < 0.0 {
+                self.m_10d0 = 0.0;
+            }
+        }
+    }
+}
+
+/// `CBlendable::Contains(type)`.
+pub fn contains(bl: &Blendable, ty: i32) -> bool {
+    for b in bl {
+        if b.ty == -1 {
+            return false;
+        }
+        if b.ty == ty {
+            return true;
+        }
+    }
+    false
+}

@@ -273,6 +273,8 @@ pub struct Frame {
     /// The frame's `[di]` lines (PLAT_DI_TRACE: the grid's queries), each with the count of phase
     /// lines seen before it this frame.
     pub di: Vec<(usize, String)>,
+    /// Lane S4's `k<phase>` lines: the blend machine after each phase.
+    pub machine: [Option<crate::machine::Body>; 5],
 }
 
 /// The record: the controller layout's bytes (`K`) and the frames.
@@ -282,6 +284,12 @@ pub struct Record {
     /// The sticks' types the front end left (`P` lines), left then right.
     pub stick_types: [Option<crate::pad::StickType>; 2],
     pub frames: Vec<Frame>,
+    /// Lane S4's `T` line: the anim types the machine reads as variables, by their names there.
+    pub types: std::collections::HashMap<String, i32>,
+    /// `data_003F3428`, `data_003F3420`: the throttles' slacks.
+    pub slack: Option<(f32, f32)>,
+    /// theCharacterDynamics + 0x44..0x50: SmoothXZThrottles' easing rates.
+    pub ease: Option<[f32; 4]>,
 }
 
 fn f3(t: &[&str]) -> Option<[f32; 3]> {
@@ -536,6 +544,26 @@ pub fn parse(log: &str) -> Record {
                 let i = (kind.as_bytes()[0] - b'a') as usize;
                 if let Some(f) = r.frames.last_mut() {
                     f.phases[i] = phase(t);
+                }
+            }
+            "ka" | "kb" | "kc" | "kd" | "ke" => {
+                let i = (kind.as_bytes()[1] - b'a') as usize;
+                if let Some(f) = r.frames.last_mut() {
+                    f.machine[i] = crate::machine::Body::parse(t);
+                }
+            }
+            "T" => {
+                for x in t {
+                    if let Some((k, v)) = x.split_once('=')
+                        && let Ok(v) = v.parse()
+                    {
+                        r.types.insert(k.to_string(), v);
+                    }
+                }
+                if let Some(i) = t.iter().position(|x| *x == "slack") {
+                    let g = |k: usize| t.get(i + k).and_then(|x| hexf(x));
+                    r.slack = g(1).zip(g(2));
+                    r.ease = (|| Some([g(4)?, g(5)?, g(6)?, g(7)?]))();
                 }
             }
             "H" => {
