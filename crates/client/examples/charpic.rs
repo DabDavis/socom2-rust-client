@@ -42,7 +42,7 @@ fn main() {
     m[10] = 0.0;
     m[12..15].copy_from_slice(&at);
     let c = o.character(ty.as_bytes(), b"charpic", control, &m).expect("op 25 made nothing");
-    let p = o.pose(c.index, anim.as_bytes(), t, 3).expect("op 26 refused");
+    let p = o.pose(c.index, anim.as_bytes(), t, 7).expect("op 26 refused");
     eprintln!(
         "{ty} on {db} at {at:?}: {} parts, {anim} frame {} of {}",
         c.parts.iter().flatten().count(),

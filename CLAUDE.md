@@ -194,6 +194,10 @@ that cannot fail will lie).
     the nearer frame within 0.01 of either. AnimPush takes a position from the script only for the
     "kept" slots -- skel_root, hips, both biceps, both shoulder weights -- and those past the
     script's `m_nBodyObjects`; every other part keeps its node's translation.
+  - **A script's root travels**: func_00577DF0 leaves skel_root at the script's position, x and z
+    included (the run's root ~21 units along its path: the first run picture drew the SEAL out of
+    place, looking raised). `CZSealBody::Tick_0` zeroes the root's x and z after posing (the travel
+    is the movement's) and keeps its height: op 26's flag 4, `Seal::pose(.., root_xz)`; draw with it.
   - A made SEAL's parts already hold the anim set's bind pose (`func_0058C600`: BindAnimSet, the top
     blend's first anim -- animset.rdr, not written): a part no script has moved is not known here
     (`Part::known`, `Node::unknown`), and its node after OrientParts is not compared.

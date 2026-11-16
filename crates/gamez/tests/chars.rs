@@ -211,6 +211,7 @@ fn every_character() {
     let (mut nmaps, mut nseals, mut nnodes, mut bad) = (0, 0, 0, 0);
     let (mut nanims, mut nparts, mut nmat, mut nunknown, mut npal, mut npal_unknown, mut nmoved) = (0, 0, 0, 0, 0, 0, 0);
     let mut first_pal: Vec<[f32; 16]> = vec![];
+    let mut ngrid = 0;
     for game in maps(&f) {
         let Some(mut o) = oracle::Oracle::open() else { return };
         let mut e = gamez::world::Engine::new();
@@ -220,7 +221,7 @@ fn every_character() {
         o.package(&game);
         o.mission_zar(&db);
         assert!(o.world(&db).unwrap().0);
-        let w = e.load_world(&mut f, &db).unwrap().unwrap();
+        let mut w = e.load_world(&mut f, &db).unwrap().unwrap();
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
         let motion_list: Vec<oracle::OracleScript> = {
             let m = cast.motion.as_ref().expect("the motion archives");
@@ -290,14 +291,15 @@ fn every_character() {
             // the pose: op 26 with OrientParts and BuildMatrixPalette
             let anim = anims[(k * 37) % anims.len()];
             for t in [0.3f32, 0.8] {
-                let tp = o.pose(theirs.index, anim, t, 3).expect("op 26");
+                let flags = if t == 0.3 { 3 } else { 7 };
+                let tp = o.pose(theirs.index, anim, t, flags).expect("op 26");
                 let (a, c) = cast.motion.as_ref().unwrap().find(anim).unwrap();
                 let common = if a == 0 {
                     &cast.motion.as_ref().unwrap().common.commons[c]
                 } else {
                     &cast.motion.as_ref().unwrap().map.as_ref().unwrap().commons[c]
                 };
-                let posed = mine.pose(common, t, true).expect("posed");
+                let posed = mine.pose(common, t, true, flags & 4 != 0).expect("posed");
                 if (tp.frame, tp.ffrac, tp.frames) != (posed.frame, posed.ffrac, posed.frames as i32) {
                     out.push(format!("pose {t}: frame {} {} {} vs {posed:?}", tp.frame, tp.ffrac, tp.frames));
                 }
@@ -344,6 +346,7 @@ fn every_character() {
                 }
             }
             mine.node.walk(&mut |_| nnodes += 1);
+            mine.enter_world(&mut w);
             if !out.is_empty() {
                 bad += 1;
                 if bad <= 6 {
@@ -357,8 +360,21 @@ fn every_character() {
             }
             nseals += 1;
         }
+        // the grid with every SEAL in it (op 18)
+        let g = o.grid().expect("op 18");
+        for (ci, (tc, mc)) in g.cells.iter().zip(&w.cells.cells).enumerate() {
+            let mine: Vec<i32> = mc.atoms.iter().map(|&a| a as i32).collect();
+            let theirs: Vec<i32> = tc.atoms.iter().map(|a| a.0).collect();
+            if mine != theirs {
+                bad += 1;
+                eprintln!("{db}: cell {ci}: atoms {theirs:?} vs {mine:?}");
+                break;
+            }
+        }
+        ngrid += 1;
         nmaps += 1;
     }
+    eprintln!("the grid (op 18) with the SEALs in it: {ngrid} maps equal");
     eprintln!("characters (op 25): {nmaps} maps, {nseals} SEALs ({nnodes} nodes), {bad} differ");
     eprintln!(
         "poses (op 26): {nanims} scripts listed; {nparts} parts moved, {nmat} node matrices equal ({nunknown} on the creation pose, not known here), {npal} palette matrices equal ({npal_unknown} not known); a later time moved {nmoved} of {nseals} palettes"

@@ -781,3 +781,17 @@ impl Cast {
         Some(MeshLods { lods, palette, matrices })
     }
 }
+
+impl Seal {
+    /// The SEAL's node a child of the world (`CWorld::AddChild`: appended, `m_grid.Insert`) and
+    /// moved in the grid by TeleportTo's `SetMatrix` (`UpdateGrid`: removed, added again from its
+    /// matrix and its own box) -- the grid as op 18 sees it after op 25. Its index among the
+    /// world's children.
+    pub fn enter_world(&self, world: &mut World) -> usize {
+        let i = world.tree.children.len();
+        world.tree.children.push(self.node.clone());
+        world.cells.remove(i);
+        world.cells.insert(i, &self.node.matrix(), &self.node.bbox());
+        i
+    }
+}
