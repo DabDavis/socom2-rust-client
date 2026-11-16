@@ -433,6 +433,12 @@ impl<'a> Frame<'a> {
         }
         // the character sets in view: the first one's buffer loaded
         let mut visible = vec![];
+        if std::env::var_os("MSTART_SETS").is_some() {
+            eprintln!("[sets] fov mask {}", self.cam.fov_mask);
+            if let Some(m) = std::env::var("MSTART_FOVMASK").ok().and_then(|v| v.parse().ok()) {
+                self.cam.fov_mask = m;
+            }
+        }
         let (found, common) = self.sets_test_fov(&mut visible)?;
         if std::env::var_os("MSTART_SETS").is_some() {
             let n: Vec<usize> = self.world.char_sets.iter().map(|s| s.nodes.len()).collect();

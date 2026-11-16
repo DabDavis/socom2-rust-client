@@ -362,6 +362,9 @@ pub struct Frame<'a> {
     porder: Vec<usize>,
     pcursor: usize,
     plast: Option<u32>,
+    /// The character sets' visible counts as the port's TestFOV left them (`[ms] V`, by set),
+    /// where they settle each node's in-view bit: none or all of the active nodes.
+    pub set_visible: Option<Vec<i32>>,
     /// VU0's altitude-fog program for the particles (`vcallms 0x0`).
     pub fog_prog: Option<Box<dyn FogProgram + Send>>,
     last_insert: usize,
@@ -530,6 +533,7 @@ impl<'a> Frame<'a> {
             pcursor: 0,
             plast: None,
             fog_prog: None,
+            set_visible: None,
             last_insert: 0,
             first_alpha_add: true,
             draw_chars: false,

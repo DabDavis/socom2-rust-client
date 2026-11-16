@@ -433,6 +433,11 @@ impl Scene {
             }
         }
         self.pipe.swap(true, true);
+        if std::env::var_os("MSTART_SETS").is_some()
+            && let Some(f) = self.rec_frame.as_ref()
+        {
+            eprintln!("[sets] frame {}", f.frame_number);
+        }
         // the frame's tick state the alpha buffer takes: the overlay and the particles' textures
         if let (Some(f), Some(tm)) = (self.rec_frame.as_ref(), self.pipe.textures.texmgr()) {
             tm.overlay = f.overlay.as_deref().and_then(|n| tm.handle(n.as_bytes()));
@@ -466,6 +471,9 @@ impl Scene {
                 eprintln!("[ms] frame {}: {missing} particles' textures not in the manager's table", f.frame_number);
             }
             self.pipe.particles = elems;
+            // the sets' visible counts (the port's TestFOV: MSTART_VISIBLE=0 computes them here)
+            self.pipe.set_visible = (!f.sets.is_empty() && std::env::var("MSTART_VISIBLE").map_or(true, |v| v != "0"))
+                .then(|| f.sets.iter().map(|s| s.visible).collect());
             // the overlay's pixels as RandomizeOverlay left them (the record's)
             if let (Some(px), Some(o)) = (f.noise.as_ref(), tm.overlay)
                 && let Some((l, i)) = tm.tex[o].lib

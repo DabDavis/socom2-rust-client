@@ -423,6 +423,8 @@ pub struct Pipeline {
     /// altitude-fog program its sprites run.
     pub particles: Vec<pkt::frame::PElem>,
     pub fog_prog: Option<Box<dyn pkt::frame::FogProgram + Send>>,
+    /// The character sets' visible counts the next RenderWorld takes ([`pkt::frame::Frame::set_visible`]).
+    pub set_visible: Option<Vec<i32>>,
 }
 
 impl Pipeline {
@@ -460,6 +462,7 @@ impl Pipeline {
             landmark_far: None,
             palettes: Default::default(),
             particles: Vec::new(),
+            set_visible: None,
             fog_prog: crate::vu0fog::Vu0Fog::new(ovl).map(|f| Box::new(f) as Box<dyn pkt::frame::FogProgram + Send>),
         };
         let w = p.zvid.swap(false, true);
@@ -815,6 +818,7 @@ impl Pipeline {
         fr.st.clip_word = self.chars.clip_word;
         fr.particles = std::mem::take(&mut self.particles);
         fr.fog_prog = self.fog_prog.take();
+        fr.set_visible = self.set_visible.take();
         let wf = fr.render_world();
         self.fog_prog = fr.fog_prog.take();
         self.chars.clip_word = wf.clip_word;
