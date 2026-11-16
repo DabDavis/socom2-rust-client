@@ -29,6 +29,8 @@ fn main() {
     let ovl = overlay::overlays(&mut disc).expect("the overlays");
     let mut pipe = Pipeline::new(&ovl).unwrap();
     let mut front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl).expect("the front end's state");
+    // FE_UIVARS=0: no UI variable shown (a record made before the port's CUIVariable fix)
+    front.draw_uivars = std::env::var("FE_UIVARS").map_or(true, |v| v != "0");
     let mut fe = ui::fe::Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end");
     let mut seen = 0;
     let mut totals = (0usize, 0usize, 0usize);
@@ -49,7 +51,7 @@ fn main() {
             // the whole frame (the relocator's, the scratchpad's, zVid's and VU1's state carried),
             // the GS not rasterising
             pipe.gs.rasterize = false;
-            front.frame(&menu, &fe.s.design, true, &mut pipe);
+            front.frame(&menu, &fe.s.design, &client::front::Live::of(fe), true, &mut pipe);
             return fe.z.refused.is_none();
         }
         draw_field(&rec, at, &mut pipe, &mut front, &menu, fe, &screen, &out, verbose, &mut totals)
@@ -113,7 +115,7 @@ fn draw_field(
         }
     }
     // this side's: the last frame's swap, then the frame
-    let ws = front.frame(menu, &fe.s.design, true, pipe);
+    let ws = front.frame(menu, &fe.s.design, &client::front::Live::of(fe), true, pipe);
     pipe.settle();
     if verbose {
         stream_diff(port.feed_log.take().unwrap(), pipe.gs.feed_log.take().unwrap());

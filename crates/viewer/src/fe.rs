@@ -87,7 +87,7 @@ impl FrontEnd {
         }
         let menu = self.fe.drawn_menu(&self.front.tables);
         self.front.sync_models(&menu, &self.fe.model_nodes);
-        self.front.frame(&menu, &self.fe.s.design, true, &mut self.pipe);
+        self.front.frame(&menu, &self.fe.s.design, &client::front::Live::of(&self.fe), true, &mut self.pipe);
     }
 
     /// The displayed picture: the buffer this frame drew (the next swap shows it), as RGB.

@@ -3,8 +3,10 @@
 //! UpdatePos -- the string module's), for the one thing the scripts see of it: the menu's
 //! `ON_TTY_DONE` event (21) when the text is typed out.
 //!
-//! Not modelled (none of it reaches a script): the cursor's pulse and fade, the typing noise, the
-//! scroll's window (`m_1a8`, `m_shown`), C2DString::Tick's flash.
+//! What its Draw reads is kept too (`ui::menu`'s TELETYPE packets): the cursor's pulse and fade
+//! (`m_cc`, the cursor bitmap's alpha), the window (`m_shown`, the scroll `m_1a8`), the string's
+//! colour, alignment and spacing. Not modelled: the typing noise, C2DString::Tick's flash (a
+//! teletype's string is never STRING_PULSE).
 
 use crate::font::Font;
 use crate::string::{self, Str};
@@ -29,6 +31,17 @@ pub struct Tty {
     pub pause: f32,
     pub interval: f32,
     pub max_length: f32,
+    /// `m_pulseRate` (1 for none), `m_fadeCursor`, `m_showCursor`, the cursor bitmap's alpha
+    /// (`m_cursor`'s `SetTrans`: 128 from LoadSpec).
+    pub pulse_rate: f32,
+    pub fade_cursor: bool,
+    pub show_cursor: bool,
+    pub cursor_trans: f32,
+    /// `m_shown` (MAXHEIGHT: the window's height, -1 none), `m_1a8` (the lines scrolled past).
+    pub window: i32,
+    pub scroll: i32,
+    /// The spec names a FONT of its own (LoadSpec's alternate font).
+    pub own_font: bool,
 }
 
 impl Tty {
@@ -47,13 +60,31 @@ impl Tty {
             pause: 0.0,
             interval: 0.0,
             max_length: 0.0,
+            pulse_rate: 1.0,
+            fade_cursor: false,
+            show_cursor: true,
+            cursor_trans: 128.0,
+            window: -1,
+            scroll: 0,
+            own_font: spec.font.is_some(),
         };
+        // CRenderableString::LoadSpec's: the alignment, the colour (SetColor: the alpha stays the
+        // font's, SetFont's 128 * opacity, set by the caller), its height the spacing
+        t.shown.centered = spec.hcentered;
+        t.shown.right = spec.right;
+        t.shown.color[..3].copy_from_slice(&spec.color);
+        t.shown.spacing = spec.spacing;
         t.set_string(&translate(&spec.caption));
         t.interval = spec.interval;
         t.e8 = 0.0;
         t.f0 = 0.0;
         t.max_length = if spec.max_length == 0.0 { 100000.0 } else { spec.max_length };
+        t.window = spec.max_height;
         t.shown.text.clear();
+        t.pulse_rate = if spec.pulse_rate == 0.0 { 1.0 } else { spec.pulse_rate };
+        t.cursor_trans = 128.0;
+        t.show_cursor = !spec.no_cursor;
+        t.fade_cursor = spec.fade_cursor;
         t
     }
 
@@ -71,6 +102,7 @@ impl Tty {
         self.f0 = 0.0;
         self.len = s.len() as i32;
         self.cc = 0.0;
+        self.scroll = 0;
         self.text = s.to_vec();
     }
 
@@ -114,8 +146,14 @@ impl Tty {
     /// `CTeleType::Tick(dT)`; `event` is told each time the menu would run `ON_TTY_DONE`.
     pub fn tick(&mut self, dt: f32, font: &Font, event: &mut dyn FnMut()) {
         let dt = dt * SPEED_FACTOR;
+        const TWO_PI: f32 = 6.283_185_5;
         if self.pause > 0.0 {
             self.pause -= dt;
+            self.cc += dt * self.pulse_rate;
+            if self.cc > TWO_PI {
+                self.cc -= TWO_PI;
+            }
+            self.cursor_trans = 96.0 + 32.0 * self.cc.sin();
             return;
         }
         self.update_pos(font);
@@ -126,6 +164,18 @@ impl Tty {
                     self.typed += 1;
                     self.add_character(c, font);
                 }
+            }
+            self.cc += dt * self.pulse_rate;
+            if self.fade_cursor {
+                if self.cc > 1.0 {
+                    self.cc = 1.0;
+                }
+                self.cursor_trans = 128.0 * (1.0 - self.cc);
+            } else {
+                if self.cc > TWO_PI {
+                    self.cc -= TWO_PI;
+                }
+                self.cursor_trans = 96.0 + 32.0 * self.cc.sin();
             }
             return;
         }
@@ -146,6 +196,7 @@ impl Tty {
                 self.typed -= 1;
             }
         }
+        self.cursor_trans = 128.0;
         self.e8 += dt * self.interval * full;
         if (self.e8 > self.max_length && self.at(self.typed) == b' ' && self.short_length() as f32 > self.max_length) || wrap {
             self.shown.text.push(b'\n');
@@ -195,6 +246,22 @@ impl Tty {
             } else if last + self.f0 <= self.length() {
                 event();
             }
+        }
+    }
+
+    /// The scroll commands (TickZAnimCmd's cases 2 and 3): typed out, `m_1a8` a line on while the
+    /// lines past it outgrow the window (`down`), or a line back while above 0.
+    pub fn scroll_cmd(&mut self, down: bool) {
+        if self.typed < self.len {
+            return;
+        }
+        if down {
+            let lines = self.shown.num_lines.unwrap_or(0);
+            if (lines - self.scroll) as f32 * self.shown.spacing > self.window as f32 {
+                self.scroll += 1;
+            }
+        } else if self.scroll > 0 {
+            self.scroll -= 1;
         }
     }
 

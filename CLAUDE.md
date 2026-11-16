@@ -242,9 +242,25 @@ that cannot fail will lie).
   - The roller's nodes ARE the menu's nodes in the game: the scripts' OBJECT_MOTION_FROM_TO turns
     (CQuat slerp) and positions are copied into the world's instance each frame (`sync_models`),
     and PrepModels' SetRotation takes the design's angles -- all three ROTZ's, as LoadFromRdr reads.
-  - dlgMenu's VERSION text watches VERSION_STRING, which main.cpp sets before the first menu
-    (OVL1 0x3E17E0) -- yet the port draws no version string. Not settled which side differs:
-    `Front::draw_uivars` is off (refused, the field then exact).
+  - dlgMenu's VERSION text shows VERSION_STRING (main.cpp, OVL1 0x3E17E0). The port drew none
+    until decomp 0dd7c36b: zui_2d.cpp restates CUIVariable as `: _zrdr` (MW's layout, the value
+    first) but the host's real class puts its dynamic UIVarMixin first, the value 8 bytes in --
+    every zui_2d.cpp read of a variable (UpdateUIVar's Format, CPlainBmp's IsString, list boxes)
+    read the mixin's table pointer as the type. Settled with port ops 30/31 (the port's own front
+    end run to the main menu, the TEXT's string read). Recordings made before the fix (rec3, rec5)
+    lack the text: `FE_UIVARS=0` refuses it (`Front::draw_uivars`).
+  - The pop-up is deleted at every menu Clear (`CleanPopup`) and made fresh by GetPopUp: its text
+    starts white again and its buttons unshown, per menu, not per run. Its text's lines take the
+    text's colour from BEFORE the command's SetColor (SetString runs first) -- the first pop-up of a
+    menu is white, the next in the previous command's colour. Its buttons' captions pulse (YES, the
+    focus look `m_pressed`, 0.5..1 over 0.5 s) with the dialog's Tick, every frame.
+  - A teletype draws at depth 0 and its cursor after the string's packet: the cursor's x is the
+    pen's last place MakePacket leaves (`m_shortLength`), so it cannot be built before the string.
+    Its alpha is the Tick's (128 while typing, 96 + 32 sin(cc) when done, or the fade). Both the
+    teletype and the pop-up end with `zVid_Scissor(0, 0, 640, 448)`: a SCISSOR_1 kick of its own.
+  - A design background is added only when PrepTexture finds it (`ui::fe` builds the menu without
+    the test): dlgIntroScreen's " " drew the last TEX0 (the font page) full screen until the draw
+    tested it.
   - The 2D packets' first corner Z (and other unwritten scratchpad words) differ from the port's
     (its scratchpad history is RenderWorld's too); the GS reads the sprite's second Z: harmless.
   - From boot the double buffer's parity differs (the intro films' and state pops' swaps are not
