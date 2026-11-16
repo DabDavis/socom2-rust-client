@@ -162,6 +162,9 @@ pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbo
         let my_screens: Vec<String> = fe.screens[n0..]
             .iter()
             .map(|s| String::from_utf8_lossy(&s.1).into_owned())
+            // (the game states a SwitchMenu leaves for are in `fe.screens` but are no menu
+            // design: the port's record names the next state's own)
+            .filter(|n| !matches!(n.as_str(), "LOAD_SCREEN" | "POP_TO_MENU_STATE" | "MENU_SCREEN" | "SHUTDOWN" | "REBOOT"))
             .collect();
         let port_screens: Vec<String> = if i == k { vec![] } else { f.screens.clone() };
         let my_screens = if i == k { vec![] } else { my_screens };
