@@ -1,0 +1,1889 @@
+//! The menu's ZAnim interpreter, as the decomp runs it (`zanim/anim_main.cpp` CZAnimMain,
+//! `zanim_anim.cpp` CZAnim, `zanim_set.cpp` CZAnimSet, `zanim_cmd_tick.cpp` the core commands,
+//! `zvalve/valve_main.cpp` the VALVE commands, `zsys/zsys_sched.cpp` CSched_Manager): the sets a
+//! menu's design loads, each anim's sequences ticked by the scheduler, each sequence's commands run
+//! from its program counter over the sequence data's own bytes -- which the commands write into
+//! (a WAIT's drawn time, a UI command's cached type, a from-to's computed velocity), as the game's
+//! do in place.
+//!
+//! What the commands do to the scene goes through [`Host`]: the node lookups (`GetDatabaseNode`,
+//! `FindChild`), the node state (active, opacity, position), the UI commands (`zAnimUIMenuTick`).
+//! A command this module does not model is refused ([`Zanim::refused`]): the run stops being
+//! the game's there, and says so rather than guessing.
+//!
+//! The trace ([`Zanim::trace`]) is the port's `PLAT_ZANIM_TRACE=4` record of CmdTick, line for
+//! line: `<anim> <seq> <pc> <type> <done>` (the port's adds the registered name).
+
+use crate::zanim::Set as SetData;
+
+/// A node of the host's scene.
+pub type NodeId = usize;
+
+/// The scene the scripts work on, and the UI commands (zanim_menu.cpp's handlers).
+pub trait Host {
+    /// `GetDatabaseNode(name, scope)`: GLOBAL 0, LOCAL 1, MODEL 2, WORLD 3, MENU 4.
+    fn database_node(&mut self, name: &[u8], scope: u8) -> Option<NodeId>;
+    /// `parent->FindChild(name, true)`.
+    fn find_child(&mut self, parent: NodeId, name: &[u8]) -> Option<NodeId>;
+    fn set_active(&mut self, n: NodeId, on: bool);
+    fn active(&self, n: NodeId) -> bool;
+    fn opacity(&self, n: NodeId) -> f32;
+    fn set_opacity(&mut self, n: NodeId, o: f32);
+    /// The translation row (`m_matrix.m_matrix[3]`).
+    fn position(&self, n: NodeId) -> [f32; 3];
+    fn set_position(&mut self, n: NodeId, p: [f32; 3]);
+    /// Whether the node's first visual is a 2D object (`GetCommandC2D`).
+    fn has_c2d(&self, n: NodeId) -> bool;
+    /// `c2d->TickZAnimCmd(cmd, dT, &done)`: `Some(done)` when the object took the command.
+    /// The command's record is given whole (`rec`: the pop-up's reads its own layout).
+    fn c2d_command(&mut self, z: &mut Zanim, n: NodeId, rec: &[u8]) -> Option<bool>;
+    /// `RunUICommand`: the handler the command's name registers; its result (done), or `None` to
+    /// refuse a handler not modelled.
+    fn ui_command(&mut self, z: &mut Zanim, verb: Option<&[u8]>, arg: Option<&[u8]>) -> Option<bool>;
+}
+
+/// The core commands' types (`InitCommands`' registrations, index + 1) this module runs.
+pub mod ty {
+    pub const QUAD_ALIGN: u16 = 0x01;
+    pub const IF: u16 = 0x02;
+    pub const ELSEIF: u16 = 0x03;
+    pub const ELSE: u16 = 0x04;
+    pub const ENDIF: u16 = 0x05;
+    pub const NODE_ACTIVE: u16 = 0x07;
+    pub const FAIL: u16 = 0x0B;
+    pub const LOOP: u16 = 0x0E;
+    pub const WAIT: u16 = 0x0F;
+    pub const OBJECT_ACTIVE_STATE: u16 = 0x11;
+    pub const OBJECT_MOTION_FROM_TO: u16 = 0x16;
+    pub const OBJECT_OPACITY_FROM_TO: u16 = 0x19;
+    pub const SOUND: u16 = 0x1E;
+    pub const WHILE: u16 = 0x27;
+    pub const END_WHILE: u16 = 0x28;
+    pub const EXPRESSION: u16 = 0x2B;
+    pub const BREAK: u16 = 0x2C;
+    pub const CALL_ANIMATION: u16 = 0x2D;
+    pub const STOP_ANIMATION: u16 = 0x2E;
+    pub const PAUSE_ANIMATION: u16 = 0x2F;
+    pub const RESUME_ANIMATION: u16 = 0x30;
+    pub const INVALIDATE_ANIMATION: u16 = 0x31;
+    pub const CALL_SEQUENCE: u16 = 0x32;
+    pub const STOP_SEQUENCE: u16 = 0x33;
+    pub const DEBUG: u16 = 0x34;
+    /// `CValve::RegisterCommands`' three, registered in a row (the port's trace names 0x3D VALVE).
+    pub const VALVE: u16 = 0x3D;
+    pub const VBIT: u16 = 0x3E;
+    pub const VWATCH: u16 = 0x3F;
+    pub const UI_COMMAND: u16 = 0x101;
+    pub const UI_APP_COMMAND: u16 = 0x102;
+}
+
+/// A valve (`CValve`): its name and 16-bit value, in `CValve::m_list`'s order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Valve {
+    pub name: Vec<u8>,
+    pub value: u16,
+    pub ty: u8,
+}
+
+/// `CZAnimArg`: what an activation passes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Arg {
+    /// TYPE_CHARP (8): a string.
+    Str(Vec<u8>),
+    /// A node (2 or TYPE_NODE).
+    Node(u8, NodeId),
+    Valve(usize),
+    Int(u8, i32),
+    Pnt(u8, [f32; 3]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct CallRef {
+    name_index: u8,
+    local: u8,
+    stop_on_exit: bool,
+    base: Option<usize>,
+    exec: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NodeRef {
+    word: u32,
+    node: Option<NodeId>,
+}
+
+impl NodeRef {
+    fn parent(&self) -> usize {
+        (self.word & 0xFF) as usize
+    }
+    fn name(&self) -> usize {
+        (self.word >> 8 & 0x7FF) as usize
+    }
+    fn search(&self) -> u8 {
+        (self.word >> 19 & 7) as u8
+    }
+    fn is_light(&self) -> bool {
+        self.word >> 22 & 1 != 0
+    }
+    fn created_here(&self) -> bool {
+        self.word >> 23 & 1 != 0
+    }
+    fn is_local_light(&self) -> bool {
+        self.word >> 30 & 1 != 0
+    }
+}
+
+/// A `CZAnim` at run time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anim {
+    pub set: usize,
+    pub name_index: u8,
+    root_node_index: u8,
+    pub paused: bool,
+    pub state: u8,
+    activation: u8,
+    auto_copy: bool,
+    clone_anim: bool,
+    create_root: bool,
+    create_instance: bool,
+    max_copies: u8,
+    nest_error: bool,
+    pub timer: f32,
+    pub priority: f32,
+    activation_off: u16,
+    execution_off: u16,
+    cleanup_off: u16,
+    /// `m_nameindex_table`: indices into the set's names.
+    names: Vec<u16>,
+    node_refs: Vec<NodeRef>,
+    pub seq: Vec<u8>,
+    valve_refs: Vec<(i32, Option<usize>)>,
+    calls: Vec<CallRef>,
+    pub args: Option<Vec<Arg>>,
+    sibling: Option<usize>,
+    invalid: bool,
+    in_cleanup: bool,
+}
+
+/// A `CZAnimSet`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Set {
+    pub name: Option<Vec<u8>>,
+    pub names: Vec<Vec<u8>>,
+    pub anims: Vec<usize>,
+    pub started: bool,
+    pub was_started: bool,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Task {
+    name: Option<Vec<u8>>,
+    priority: f32,
+    anim: usize,
+    remove: bool,
+}
+
+/// `CZAnimMain` (the menu's: one scheduler, `zUIScheduler`, for every set it loads).
+#[derive(Clone, Debug, Default)]
+pub struct Zanim {
+    pub sets: Vec<Set>,
+    pub anims: Vec<Anim>,
+    pub valves: Vec<Valve>,
+    tasks: Vec<Task>,
+    task_at: usize,
+    cur_set: Option<usize>,
+    pub cur_anim: Option<usize>,
+    /// `m_CurSeq`: the current sequence's offset in the current anim's data.
+    cur_seq: Option<usize>,
+    anim_complete: bool,
+    /// The CmdTick record, when on.
+    pub trace: Option<Vec<String>>,
+    /// The first thing refused.
+    pub refused: Option<String>,
+}
+
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn rd16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn rdf(b: &[u8], o: usize) -> f32 {
+    f32::from_bits(rd32(b, o))
+}
+fn wr32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn wrf(b: &mut [u8], o: usize, v: f32) {
+    wr32(b, o, v.to_bits())
+}
+
+fn running(state: u8) -> bool {
+    matches!(state, 2..=4)
+}
+
+impl Zanim {
+    /// `Open`: eight free sets.
+    pub fn new() -> Zanim {
+        let mut z = Zanim::default();
+        for _ in 0..8 {
+            z.sets.push(Set {
+                name: Some(b"None".to_vec()),
+                available: true,
+                ..Set::default()
+            });
+        }
+        z
+    }
+
+    fn refuse(&mut self, why: String) {
+        if self.refused.is_none() {
+            self.refused = Some(why);
+        }
+    }
+
+    // ---- valves ------------------------------------------------------------------------------
+
+    /// `CValve::GetByName` (strcmp).
+    pub fn valve_by_name(&self, name: &[u8]) -> Option<usize> {
+        self.valves.iter().position(|v| v.name == name)
+    }
+
+    /// `CValve::Create(name, type)`: made at 0 and listed when new; an existing one's type raised.
+    pub fn valve_create(&mut self, name: &[u8], ty: u8) -> usize {
+        if let Some(i) = self.valve_by_name(name) {
+            let v = &mut self.valves[i];
+            if ty == 1 && v.ty != 3 {
+                v.ty = 1;
+            }
+            if ty == 3 {
+                v.ty = 3;
+            }
+            return i;
+        }
+        self.valves.push(Valve {
+            name: name.to_vec(),
+            value: 0,
+            ty,
+        });
+        self.valves.len() - 1
+    }
+
+    /// `SetValue` / `SetValveValue` (no callbacks are registered in the front end's valves here).
+    pub fn set_valve(&mut self, v: usize, value: i32) {
+        self.valves[v].value = value as u16;
+    }
+
+    // ---- sets and anims ----------------------------------------------------------------------
+
+    /// `GetAnimSetIndex(name, create)`.
+    pub fn set_index(&mut self, name: &[u8], create: bool) -> Option<usize> {
+        if let Some(i) = self
+            .sets
+            .iter()
+            .position(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        {
+            return Some(i);
+        }
+        if !create {
+            return None;
+        }
+        let i = match self.sets.iter().position(|s| s.available) {
+            Some(i) => i,
+            None => {
+                self.sets.push(Set {
+                    name: Some(b"None".to_vec()),
+                    available: true,
+                    ..Set::default()
+                });
+                self.sets.len() - 1
+            }
+        };
+        self.sets[i].available = false;
+        self.sets[i].name = Some(name.to_vec());
+        Some(i)
+    }
+
+    /// `LoadZAR(zar, set_name)`: the set of that name (ignoring case) loaded from the disc's.
+    pub fn load_set(&mut self, data: &[SetData], name: &[u8]) {
+        for d in data.iter().filter(|d| d.name.eq_ignore_ascii_case(name)) {
+            let Some(si) = self.set_index(&d.name, true) else { continue };
+            self.cur_set = Some(si);
+            self.cur_anim = None;
+            self.cur_seq = None;
+            self.sets[si].names = d.names.clone();
+            for a in &d.anims {
+                let p = &a.params;
+                let w = |o: usize| p.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                let bits = w(4);
+                let mut node_refs: Vec<NodeRef> =
+                    a.node_refs.iter().map(|&word| NodeRef { word, node: None }).collect();
+                if node_refs.is_empty() {
+                    node_refs.clear();
+                }
+                let anim = Anim {
+                    set: si,
+                    name_index: p.first().copied().unwrap_or(0),
+                    root_node_index: p.get(1).copied().unwrap_or(0),
+                    paused: p.get(2).copied().unwrap_or(0) != 0,
+                    state: 1,
+                    activation: (bits & 7) as u8,
+                    auto_copy: bits >> 7 & 1 != 0,
+                    create_instance: bits >> 9 & 1 != 0,
+                    clone_anim: bits >> 11 & 1 != 0,
+                    create_root: bits >> 12 & 1 != 0,
+                    max_copies: (bits >> 13 & 0x3F) as u8,
+                    nest_error: bits >> 19 & 1 != 0,
+                    timer: f32::from_bits(w(8)),
+                    priority: f32::from_bits(w(12)),
+                    activation_off: (w(16) >> 16) as u16,
+                    execution_off: w(20) as u16,
+                    cleanup_off: (w(20) >> 16) as u16,
+                    names: a.name_index.clone(),
+                    node_refs,
+                    seq: a.seq_data.clone(),
+                    valve_refs: vec![],
+                    calls: vec![],
+                    args: None,
+                    sibling: None,
+                    invalid: false,
+                    in_cleanup: false,
+                };
+                self.anims.push(anim);
+                let id = self.anims.len() - 1;
+                self.sets[si].anims.push(id);
+                // CZAnim::Load: State(1) (nothing runs yet)
+            }
+        }
+    }
+
+    /// `CZAnimSet::Stop` then `Unload`: every anim stopped, the set free again.
+    pub fn unload_set(&mut self, host: &mut dyn Host, name: &[u8]) {
+        let Some(si) = self.set_index(name, false) else { return };
+        let list = self.sets[si].anims.clone();
+        for a in list {
+            let mut x = Some(a);
+            while let Some(i) = x {
+                self.stop_anim(host, i, false);
+                x = self.anims[i].sibling;
+            }
+        }
+        self.sets[si] = Set {
+            name: None,
+            available: true,
+            ..Set::default()
+        };
+        if self.cur_set == Some(si) {
+            // m_CurAnimSet keeps pointing at the slot (the game's pointer)
+        }
+    }
+
+    /// `CZAnimNameIndexTable::GetName`.
+    pub fn name(&self, a: usize, i: usize) -> Option<&[u8]> {
+        let an = &self.anims[a];
+        let k = *an.names.get(i)? as usize;
+        self.sets[an.set].names.get(k).map(Vec::as_slice)
+    }
+
+    pub fn anim_name(&self, a: usize) -> Option<&[u8]> {
+        self.name(a, self.anims[a].name_index as usize)
+    }
+
+    /// `CZAnimSet::Anim(name)` (ignoring case).
+    fn anim_in_set(&self, s: usize, name: &[u8]) -> Option<usize> {
+        self.sets
+            .get(s)?
+            .anims
+            .iter()
+            .copied()
+            .find(|&a| self.anim_name(a).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    }
+
+    /// `CZAnimMain::GetAnim(name, 0)`: `set::anim`, else the current set first, then the rest.
+    pub fn get_anim(&mut self, name: &[u8]) -> Option<usize> {
+        let (set, an) = match name.windows(2).position(|w| w == b"::") {
+            Some(p) => (self.set_index(&name[..p], true).unwrap_or(0), &name[p + 2..]),
+            None => (self.cur_set.unwrap_or(0), name),
+        };
+        if let Some(a) = self.anim_in_set(set, an) {
+            return Some(a);
+        }
+        (0..self.sets.len()).filter(|&i| i != set).find_map(|i| self.anim_in_set(i, an))
+    }
+
+    /// `CZAnimSet::Start`: every anim started (clones are refused).
+    pub fn start_set(&mut self, host: &mut dyn Host, si: usize) {
+        if self.sets[si].available || self.sets[si].started {
+            return;
+        }
+        self.sets[si].started = true;
+        self.cur_set = Some(si);
+        self.cur_anim = None;
+        self.cur_seq = None;
+        let list = self.sets[si].anims.clone();
+        for &a in &list {
+            let mut x = Some(a);
+            while let Some(i) = x {
+                self.anims[i].invalid = self.anims[i].nest_error;
+                x = self.anims[i].sibling;
+            }
+        }
+        for &a in &list {
+            if self.anims[a].clone_anim {
+                self.refuse(format!("{:?}: a clone anim (MakeClones)", self.anim_name(a).map(String::from_utf8_lossy)));
+                continue;
+            }
+            let mut x = Some(a);
+            while let Some(i) = x {
+                self.start(host, i);
+                x = self.anims[i].sibling;
+            }
+        }
+        self.sets[si].was_started = true;
+    }
+
+    /// `CZAnim::Start`.
+    fn start(&mut self, host: &mut dyn Host, a: usize) {
+        self.refresh(host, a);
+        let st = self.anims[a].state;
+        if (st == 1 || st == 5) && self.anims[a].activation == 1 {
+            self.activate(host, a, None);
+        } else if (st == 1 || st == 5) && self.anims[a].activation == 3 {
+            self.refuse("OnWeaponHitInit".into());
+        }
+    }
+
+    /// `CZAnim::Refresh(false)`: the nodes looked up again, the valves forgotten.
+    fn refresh(&mut self, host: &mut dyn Host, a: usize) {
+        for r in &mut self.anims[a].node_refs {
+            if !r.created_here() {
+                r.node = None;
+            }
+        }
+        self.get_nodes(host, a);
+        for v in &mut self.anims[a].valve_refs {
+            v.1 = None;
+        }
+    }
+
+    /// `GetNodes` (a created root and instances refused).
+    fn get_nodes(&mut self, host: &mut dyn Host, a: usize) {
+        if self.anims[a].create_root || self.anims[a].create_instance {
+            self.refuse("an anim creating its root or an instance".into());
+            return;
+        }
+        let root = self.anims[a].root_node_index as usize;
+        if root != 0 {
+            self.get_node(host, a, root, true);
+        }
+        for i in 0..self.anims[a].node_refs.len() {
+            if self.anims[a].node_refs[i].node.is_none() {
+                self.get_node(host, a, i, true);
+            }
+        }
+    }
+
+    /// `CZAnim::GetNode(index, lookup)`.
+    pub fn get_node(&mut self, host: &mut dyn Host, a: usize, index: usize, lookup: bool) -> Option<NodeId> {
+        if index == 0 {
+            return None;
+        }
+        if index == 250 {
+            return self.anims[a].args.as_ref().and_then(|l| {
+                l.iter().find_map(|x| match x {
+                    Arg::Node(250, n) => Some(*n),
+                    _ => None,
+                })
+            });
+        }
+        if index == 249 {
+            let r = self.anims[a].root_node_index as usize;
+            return if r == 0 { None } else { self.anims[a].node_refs.get(r).and_then(|x| x.node) };
+        }
+        while index >= self.anims[a].node_refs.len() {
+            self.anims[a].node_refs.push(NodeRef { word: 0, node: None });
+        }
+        let r = self.anims[a].node_refs[index];
+        let mut node = r.node;
+        if lookup && node.is_none() && (!r.is_light() || r.is_local_light()) {
+            let root = self.anims[a].root_node_index as usize;
+            let name = self.name(a, r.name()).map(<[u8]>::to_vec);
+            if r.parent() != 0 {
+                if let (Some(p), Some(n)) = (self.get_node(host, a, r.parent(), lookup), &name) {
+                    node = host.find_child(p, n);
+                }
+            } else {
+                if index != root {
+                    if let (Some(p), Some(n)) = (self.get_node(host, a, root, lookup), &name) {
+                        node = host.find_child(p, n);
+                    }
+                }
+                if node.is_none() && !(r.search() == 1 && index != root && root != 0) {
+                    if self.anims[a].create_instance && index == root {
+                        self.refuse("CWorld::GetModel for an instance root".into());
+                    } else if let Some(n) = &name {
+                        node = host.database_node(n, r.search());
+                    }
+                }
+            }
+            self.anims[a].node_refs[index].node = node;
+        }
+        node
+    }
+
+    /// `CZAnim::GetValve(name_index)`.
+    fn get_valve(&mut self, a: usize, name_index: i32) -> Option<usize> {
+        let k = match self.anims[a].valve_refs.iter().position(|v| v.0 == name_index) {
+            Some(k) => k,
+            None => {
+                self.anims[a].valve_refs.push((name_index, None));
+                self.anims[a].valve_refs.len() - 1
+            }
+        };
+        if self.anims[a].valve_refs[k].1.is_none() {
+            let name = self.name(a, name_index as usize).map(<[u8]>::to_vec);
+            // CValve::Create(GetName(..), 2): a null name is no valve found, one made unnamed
+            let v = match name {
+                Some(n) => self.valve_create(&n, 2),
+                None => {
+                    self.valves.push(Valve { name: vec![], value: 0, ty: 2 });
+                    self.valves.len() - 1
+                }
+            };
+            self.anims[a].valve_refs[k].1 = Some(v);
+        }
+        self.anims[a].valve_refs[k].1
+    }
+
+    /// The args' valve `i` (`CZAnimArgList::GetValve`: the i-th valve argument).
+    fn arg_valve(&self, a: usize, i: i32) -> Option<usize> {
+        self.anims[a]
+            .args
+            .as_ref()?
+            .iter()
+            .filter_map(|x| match x {
+                Arg::Valve(v) => Some(*v),
+                _ => None,
+            })
+            .nth(i as usize)
+    }
+
+    /// `CZAnimArgList::GetCharP(0)`: the first string argument.
+    pub fn arg_str(&self, a: usize) -> Option<&[u8]> {
+        self.anims[a].args.as_ref()?.iter().find_map(|x| match x {
+            Arg::Str(s) => Some(s.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// `GetAvailable`: the anim or a sibling not running (copies refused).
+    fn available(&mut self, a: usize) -> Option<usize> {
+        if self.anims[a].invalid {
+            return None;
+        }
+        let mut x = a;
+        while running(self.anims[x].state) {
+            match self.anims[x].sibling {
+                Some(s) => x = s,
+                None => break,
+            }
+        }
+        if running(self.anims[x].state) {
+            if self.anims[x].auto_copy {
+                self.refuse("an auto-copied anim (Copy)".into());
+            }
+            return None;
+        }
+        Some(x)
+    }
+
+    /// `CZAnim::Activate` / `ActivateArg(.., 8, text, 0)`: an available copy started.
+    pub fn activate(&mut self, host: &mut dyn Host, a: usize, args: Option<Vec<Arg>>) -> Option<usize> {
+        if !self.sets[self.anims[a].set].started {
+            return None;
+        }
+        let x = self.available(a)?;
+        if let Some(args) = args {
+            self.anims[x].args = Some(args);
+        }
+        self.set_state(host, x, 2);
+        if self.execute_special(host, x, self.anims[x].activation_off as usize) {
+            let name = self.anim_name(x).map(<[u8]>::to_vec);
+            self.add_task(name, self.anims[x].priority, x);
+            Some(x)
+        } else {
+            self.set_state(host, x, 5);
+            None
+        }
+    }
+
+    /// `CSched_Manager::AddTask`: before the first of a higher priority.
+    fn add_task(&mut self, name: Option<Vec<u8>>, priority: f32, anim: usize) {
+        let t = Task {
+            name,
+            priority,
+            anim,
+            remove: false,
+        };
+        match self.tasks.iter().position(|o| priority < o.priority) {
+            Some(i) => {
+                self.tasks.insert(i, t);
+                if i < self.task_at {
+                    self.task_at += 1;
+                }
+            }
+            None => self.tasks.push(t),
+        }
+    }
+
+    /// `CSched_Manager::Tick` (zUIScheduler.Tick): each task's anim ticked, the done ones dropped;
+    /// tasks added during the walk are reached in it, as the list's are.
+    pub fn sched_tick(&mut self, host: &mut dyn Host, dt: f32) {
+        self.task_at = 0;
+        while self.task_at < self.tasks.len() {
+            let t = self.tasks[self.task_at].clone();
+            let done = t.remove || self.tick(host, t.anim, dt);
+            if done {
+                self.tasks.remove(self.task_at);
+            } else {
+                self.task_at += 1;
+            }
+        }
+    }
+
+    /// `CZAnim::State(state)`.
+    fn set_state(&mut self, host: &mut dyn Host, a: usize, state: u8) {
+        let mut cleanup = false;
+        if state == 5 && running(self.anims[a].state) {
+            cleanup = true;
+        }
+        if state == 5 || state == 1 {
+            // particles, sounds, lights: none modelled; the called anims stopped
+            self.stop_anims(host, a);
+        }
+        if matches!(state, 1 | 2 | 5) {
+            self.anims[a].paused = false;
+            if state == 2 {
+                self.anims[a].in_cleanup = false;
+            }
+        }
+        if cleanup && !self.anims[a].in_cleanup {
+            self.anims[a].in_cleanup = true;
+            self.execute_special(host, a, self.anims[a].cleanup_off as usize);
+            self.anims[a].in_cleanup = false;
+        }
+        self.anims[a].state = state;
+    }
+
+    /// `StopAnims`: the calls made to stop on exit stopped.
+    fn stop_anims(&mut self, host: &mut dyn Host, a: usize) {
+        for i in 0..self.anims[a].calls.len() {
+            let r = self.anims[a].calls[i];
+            if let Some(e) = r.exec {
+                if r.stop_on_exit {
+                    if running(self.anims[e].state) {
+                        self.stop_anim(host, e, false);
+                    }
+                    self.anims[a].calls[i].stop_on_exit = false;
+                }
+                self.anims[a].calls[i].exec = None;
+            }
+        }
+    }
+
+    /// `func_002707C0` (stop): off the scheduler, State(5).
+    fn stop_anim(&mut self, host: &mut dyn Host, a: usize, _now: bool) {
+        if !running(self.anims[a].state) {
+            return;
+        }
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.anim == a) {
+            t.remove = true;
+        }
+        let (ca, cs) = (self.cur_anim, self.cur_seq);
+        self.cur_anim = Some(a);
+        self.cur_seq = None;
+        self.set_state(host, a, 5);
+        self.cur_anim = ca;
+        self.cur_seq = cs;
+    }
+
+    /// `ExecuteSpecialSequence(offset)`: the sequence at that offset run whole at dT 1.
+    fn execute_special(&mut self, host: &mut dyn Host, a: usize, off: usize) -> bool {
+        if off == 0 {
+            return true;
+        }
+        let (ca, cs) = (self.cur_anim, self.cur_seq);
+        self.cur_seq = Some(off);
+        self.cur_anim = Some(a);
+        self.seq_set_state(2);
+        self.seq_tick(host, 1.0);
+        let done = !running(self.seq_state());
+        self.seq_set_state(1);
+        self.cur_anim = ca;
+        self.cur_seq = cs;
+        done
+    }
+
+    /// `CZAnim::Tick(dT)`.
+    fn tick(&mut self, host: &mut dyn Host, a: usize, dt: f32) -> bool {
+        if self.anims[a].paused {
+            return false;
+        }
+        let (ca, cs) = (self.cur_anim, self.cur_seq);
+        self.anim_complete = true;
+        self.cur_anim = Some(a);
+        self.cur_seq = None;
+        if self.execute_special(host, a, self.anims[a].execution_off as usize) {
+            if self.anims[a].state == 2 {
+                self.activate_begin(host, a);
+            }
+            let mut s = 0;
+            while s + 0x1C <= self.anims[a].seq.len() && self.anims[a].state != 5 && !self.anims[a].paused {
+                self.cur_seq = Some(s);
+                self.seq_tick(host, dt);
+                if running(self.seq_state()) {
+                    self.anim_complete = false;
+                }
+                s += rd32(&self.anims[a].seq, s + 0xC) as usize;
+            }
+            self.anims[a].timer += dt;
+            if self.anim_complete && !self.anims[a].paused {
+                self.set_state(host, a, 5);
+            }
+        } else {
+            self.anim_complete = false;
+        }
+        self.cur_anim = ca;
+        self.cur_seq = cs;
+        self.anim_complete
+    }
+
+    /// `ActivateBegin`.
+    fn activate_begin(&mut self, host: &mut dyn Host, a: usize) {
+        self.cur_anim = Some(a);
+        self.set_state(host, a, 2);
+        self.anims[a].timer = 0.0;
+        let mut s = 0;
+        while s + 0x1C <= self.anims[a].seq.len() {
+            self.cur_seq = Some(s);
+            if self.seq_state() != 0 {
+                let act = (rd32(&self.anims[a].seq, s + 4) >> 1 & 0x7F) as u8;
+                self.seq_set_state(if act == 1 { 2 } else { 1 });
+            }
+            s += rd32(&self.anims[a].seq, s + 0xC) as usize;
+        }
+        self.cur_seq = None;
+        self.set_state(host, a, 4);
+    }
+
+    // ---- the current sequence's fields --------------------------------------------------------
+
+    fn seq(&self) -> (&[u8], usize) {
+        (&self.anims[self.cur_anim.unwrap()].seq, self.cur_seq.unwrap())
+    }
+    fn seq_mut(&mut self) -> (&mut Vec<u8>, usize) {
+        let s = self.cur_seq.unwrap();
+        (&mut self.anims[self.cur_anim.unwrap()].seq, s)
+    }
+    fn seq_word(&self) -> u32 {
+        let (b, s) = self.seq();
+        rd32(b, s + 4)
+    }
+    fn set_seq_word(&mut self, f: impl FnOnce(u32) -> u32) {
+        let (b, s) = self.seq_mut();
+        let w = f(rd32(b, s + 4));
+        wr32(b, s + 4, w);
+    }
+    fn seq_state(&self) -> u8 {
+        (self.seq_word() >> 8) as u8
+    }
+    fn set_seq_state_raw(&mut self, st: u8) {
+        self.set_seq_word(|w| w & !0xFF00 | (st as u32) << 8);
+    }
+    fn seq_paused(&self) -> bool {
+        self.seq_word() & 1 != 0
+    }
+    fn set_seq_paused(&mut self, p: bool) {
+        self.set_seq_word(|w| w & !1 | p as u32);
+    }
+    fn cmd_state(&self) -> u8 {
+        (self.seq_word() >> 16) as u8
+    }
+    fn set_cmd_state(&mut self, st: u8) {
+        self.set_seq_word(|w| w & !0xFF0000 | (st as u32) << 16);
+    }
+    fn nest(&self) -> u8 {
+        (self.seq_word() >> 24) as u8
+    }
+    fn set_nest(&mut self, n: u8) {
+        self.set_seq_word(|w| w & 0xFFFFFF | (n as u32) << 24);
+    }
+    fn seq_f(&self, o: usize) -> f32 {
+        let (b, s) = self.seq();
+        rdf(b, s + o)
+    }
+    fn set_seq_f(&mut self, o: usize, v: f32) {
+        let (b, s) = self.seq_mut();
+        wrf(b, s + o, v);
+    }
+    fn seq_size(&self) -> usize {
+        let (b, s) = self.seq();
+        rd32(b, s + 0xC) as usize
+    }
+    /// `cmd_pc`, an offset into the anim's data (the game's a pointer).
+    fn pc(&self) -> usize {
+        let (b, s) = self.seq();
+        rd32(b, s + 8) as usize
+    }
+    fn set_pc(&mut self, pc: usize) {
+        let (b, s) = self.seq_mut();
+        wr32(b, s + 8, pc as u32);
+    }
+    fn hdr(&self) -> u32 {
+        let (b, _) = self.seq();
+        let pc = self.pc();
+        if pc + 4 > b.len() {
+            return 0;
+        }
+        rd32(b, pc)
+    }
+    fn hdr_type(&self) -> u16 {
+        self.hdr() as u16
+    }
+    fn cmd_valid(&self) -> bool {
+        self.pc() < self.cur_seq.unwrap() + self.seq_size()
+    }
+    fn cmd_next(&mut self) {
+        let n = (self.hdr() >> 18) as usize;
+        self.set_pc(self.pc() + n);
+        self.set_cmd_state(2);
+    }
+    fn cmd_next_by(&mut self, n: usize) {
+        self.set_pc(self.pc() + n);
+        self.set_cmd_state(2);
+    }
+    fn cmd_set(&mut self, off: usize) {
+        self.set_pc(self.cur_seq.unwrap() + off);
+        self.set_cmd_state(2);
+    }
+
+    /// `SeqSetState`.
+    fn seq_set_state(&mut self, st: u8) {
+        if self.cur_seq.is_none() {
+            return;
+        }
+        self.set_seq_state_raw(st);
+        if matches!(st, 1 | 2 | 5) {
+            self.set_seq_paused(false);
+        }
+    }
+
+    /// `func_002681C0`: the IF nesting moved.
+    fn nest_by(&mut self, d: i32) -> i32 {
+        let l = self.nest() as i32 + d;
+        if !(0..=255).contains(&l) {
+            let a = self.cur_anim.unwrap();
+            self.anims[a].nest_error = true;
+        } else {
+            self.set_nest(l as u8);
+        }
+        self.nest() as i32
+    }
+
+    /// `SeqTick(dT)`.
+    fn seq_tick(&mut self, host: &mut dyn Host, mut dt: f32) -> u8 {
+        let a = self.cur_anim.unwrap();
+        let st = self.seq_state();
+        if st == 2 {
+            self.set_seq_f(0x18, 0.0);
+            self.set_seq_word(|w| w);
+            let (b, s) = self.seq_mut();
+            let w0 = rd32(b, s) & 0xFFFF;
+            wr32(b, s, w0);
+            self.set_nest(0);
+        }
+        if st == 2 || st == 3 {
+            self.set_seq_f(0x10, 0.0);
+            self.seq_set_state(4);
+            let s = self.cur_seq.unwrap();
+            self.set_pc(s + 0x1C);
+            self.set_cmd_state(2);
+            if !self.cmd_valid() {
+                self.set_seq_state_raw(5);
+                return 5;
+            }
+        }
+        if (2..=4).contains(&st) && !self.seq_paused() {
+            let mut done = true;
+            while done
+                && (dt > 0.0 || self.hdr() >> 17 & 1 != 0)
+                && (self.anims[a].state != 5 || running(self.anims[a].state))
+                && !self.anims[a].paused
+            {
+                let t = dt;
+                done = self.cmd_tick(host, &mut dt);
+                if self.refused.is_some() {
+                    return self.seq_state();
+                }
+                let v = self.seq_f(0x10) + (t - dt);
+                self.set_seq_f(0x10, v);
+                if !done {
+                    break;
+                }
+                self.cmd_next();
+                if !self.cmd_valid() {
+                    self.set_seq_state_raw(5);
+                    break;
+                }
+            }
+        }
+        self.seq_state()
+    }
+
+    /// `CmdTick(dT)`: begun on its first frame, ticked, its trace line.
+    fn cmd_tick(&mut self, host: &mut dyn Host, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let s = self.cur_seq.unwrap();
+        let pc = self.pc();
+        let ty = self.hdr_type();
+        let mut done = true;
+        if self.cmd_state() == 2 {
+            self.set_seq_f(0x14, 0.0);
+            self.begin(host, ty, pc);
+            self.set_cmd_state(4);
+        }
+        let mut early = false;
+        if self.cmd_state() == 4 && has_tick(ty) {
+            let t = *dt;
+            done = self.cmd(host, ty, pc, dt);
+            if self.seq_state() == 5 {
+                done = false;
+                early = true;
+            } else {
+                let v = self.seq_f(0x14) + (t - *dt);
+                self.set_seq_f(0x14, v);
+            }
+        }
+        if let Some(tr) = self.trace.as_mut() {
+            let name = {
+                let an = &self.anims[a];
+                an.names
+                    .get(an.name_index as usize)
+                    .and_then(|&k| self.sets[an.set].names.get(k as usize))
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .unwrap_or("?".into())
+            };
+            let mut k = 0;
+            let mut o = 0;
+            while o < s {
+                o += rd32(&self.anims[a].seq, o + 0xC) as usize;
+                k += 1;
+            }
+            tr.push(format!("{name} {k} {} {ty:x} {}", pc - s, done as u8));
+        }
+        let _ = early;
+        done
+    }
+
+    /// The begin functions InitCommands registers.
+    fn begin(&mut self, host: &mut dyn Host, ty: u16, pc: usize) {
+        let a = self.cur_anim.unwrap();
+        match ty {
+            ty::WAIT => {
+                let b = &mut self.anims[a].seq;
+                let flags = rd16(b, pc + 4);
+                if flags & 0x10 != 0 {
+                    b[pc + 6..pc + 8].copy_from_slice(&0u16.to_le_bytes());
+                }
+                if flags & 0x20 != 0 {
+                    self.refuse("WAIT with a random range (rand)".into());
+                }
+            }
+            ty::OBJECT_OPACITY_FROM_TO => {
+                let node = rd16(&self.anims[a].seq, pc + 4) as usize;
+                let from = rdf(&self.anims[a].seq, pc + 8);
+                if let Some(n) = self.get_node(host, a, node, false) {
+                    host.set_opacity(n, from);
+                }
+            }
+            ty::OBJECT_MOTION_FROM_TO => self.from_to_begin(host, pc),
+            ty::CALL_ANIMATION => self.call_begin(host, pc),
+            0x14 | 0x15 | 0x17 | 0x18 | 0x1A | 0x1C | 0x29 => {
+                self.refuse(format!("the begin of command {ty:#x}"));
+            }
+            _ => {}
+        }
+    }
+
+    /// `zAnimCallAnimBegin` (node, point and velocity arguments refused).
+    fn call_begin(&mut self, host: &mut dyn Host, pc: usize) {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd16(b, pc + 4);
+        let (local, index) = (b[pc + 6], b[pc + 7]);
+        let vel = rd16(b, pc + 0x10);
+        let Some(r) = self.call_ref2(a, index, local) else { return };
+        let Some(base) = self.anims[a].calls[r].base else { return };
+        if flags & 0xFE != 0 || vel > 0 {
+            self.refuse(format!("CALL_ANIMATION flags {flags:#x}"));
+            return;
+        }
+        let args = if flags & 1 != 0 { self.anims[a].args.clone() } else { None };
+        let args = args.filter(|l| !l.is_empty());
+        let exec = self.activate(host, base, args);
+        self.anims[a].calls[r].exec = exec;
+        self.anims[a].calls[r].stop_on_exit = flags & 0x100 != 0;
+    }
+
+    /// `GetCallAnimRef(name_index, local_index)`.
+    fn call_ref2(&mut self, a: usize, name: u8, local: u8) -> Option<usize> {
+        let found = self.anims[a].calls.iter().rposition(|c| c.name_index == name && c.local == local);
+        match found {
+            Some(i) => Some(i),
+            None => {
+                self.anims[a].calls.push(CallRef {
+                    name_index: name,
+                    local,
+                    ..CallRef::default()
+                });
+                self.resolve_call(a, self.anims[a].calls.len() - 1)
+            }
+        }
+    }
+
+    /// `GetCallAnimRef(name_index)`: a local index first, then a name.
+    fn call_ref1(&mut self, a: usize, name: u8) -> Option<usize> {
+        let c = &self.anims[a].calls;
+        let found = c.iter().rposition(|c| c.local == name).or_else(|| c.iter().rposition(|c| c.name_index == name));
+        match found {
+            Some(i) => Some(i),
+            None => {
+                self.anims[a].calls.push(CallRef {
+                    name_index: name,
+                    ..CallRef::default()
+                });
+                self.resolve_call(a, self.anims[a].calls.len() - 1)
+            }
+        }
+    }
+
+    /// `ResolveCallAnim`.
+    fn resolve_call(&mut self, a: usize, i: usize) -> Option<usize> {
+        if self.anims[a].calls[i].base.is_none() {
+            let n = self.name(a, self.anims[a].calls[i].name_index as usize).map(<[u8]>::to_vec)?;
+            let base = self.get_anim(&n)?;
+            self.anims[a].calls[i].base = Some(base);
+        }
+        Some(i)
+    }
+
+    /// `zAnimObjectMotionFromToBegin`: the timing and the translation (node rotation and scale,
+    /// and the speed profiles, refused).
+    fn from_to_begin(&mut self, host: &mut dyn Host, pc: usize) {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd16(b, pc + 4);
+        let node = b[pc + 6] as usize;
+        let pos = rd16(b, pc + 0xC) as usize;
+        let Some(n) = self.get_node(host, a, node, false) else { return };
+        if flags & 0x1800 != 0 {
+            self.refuse("OBJECT_MOTION_FROM_TO along a speed profile".into());
+            return;
+        }
+        let p = if pos != 0 { Some(pc + pos) } else { None };
+        let to_node = p.is_some_and(|p| self.anims[a].seq[p] & 2 != 0);
+        if flags & 0x418 != 0 || to_node {
+            let mut set = false;
+            let p = p.unwrap_or(0);
+            let has = pos != 0;
+            if has && self.anims[a].seq[p] & 1 != 0 {
+                self.refuse("OBJECT_MOTION_FROM_TO from a node".into());
+                return;
+            } else if flags & 4 != 0 {
+                self.refuse("OBJECT_MOTION_FROM_TO from an argument".into());
+                return;
+            } else if flags & 2 == 0 && has {
+                set = true;
+                let q = host.position(n);
+                let s = &mut self.anims[a].seq;
+                for k in 0..3 {
+                    wrf(s, p + 4 + 4 * k, q[k]);
+                }
+            }
+            if has {
+                let s = &self.anims[a].seq;
+                host.set_position(n, [rdf(s, p + 4), rdf(s, p + 8), rdf(s, p + 12)]);
+            }
+            if to_node || flags & 0x10 != 0 {
+                self.refuse("OBJECT_MOTION_FROM_TO to a node or an argument".into());
+                return;
+            } else if flags & 0x400 != 0 {
+                if has {
+                    for k in 0..3 {
+                        let vn = self.anims[a].seq[pc + 9 + k] as usize;
+                        let v = self.name(a, vn).and_then(|n| self.valve_by_name(n));
+                        let x = v.map_or(0.0, |v| self.valves[v].value as f32);
+                        wrf(&mut self.anims[a].seq, p + 0x10 + 4 * k, x);
+                    }
+                }
+                set = true;
+            }
+            let by_speed = has && self.anims[a].seq[p] & 4 != 0;
+            let s = &self.anims[a].seq;
+            let from = [rdf(s, p + 4), rdf(s, p + 8), rdf(s, p + 12)];
+            let mut to = [rdf(s, p + 0x10), rdf(s, p + 0x14), rdf(s, p + 0x18)];
+            if flags & 1 != 0 {
+                to = [from[0] + to[0], from[1] + to[1], from[2] + to[2]];
+            }
+            if by_speed {
+                let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let t = len / rdf(s, p + 0x28);
+                wrf(&mut self.anims[a].seq, pc + 0x34, t);
+            }
+            if (flags & 2 == 0 || by_speed || set) && has {
+                let rate = 1.0 / rdf(&self.anims[a].seq, pc + 0x34);
+                for k in 0..3 {
+                    wrf(&mut self.anims[a].seq, p + 0x1C + 4 * k, (to[k] - from[k]) * rate);
+                }
+            }
+        }
+        if flags & 0x40 != 0 || flags & 0x200 != 0 && rd16(&self.anims[a].seq, pc + 0x30) != 0 {
+            // a rotation or a scale: the node's own (CNode::GetRotation/SetScale) not modelled
+            // yet -- the timing holds, the node is not turned
+        }
+    }
+
+    /// One command's tick (its registered function), `None` where none is.
+    fn cmd(&mut self, host: &mut dyn Host, ty: u16, pc: usize, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        match ty {
+            ty::QUAD_ALIGN | ty::SOUND | ty::DEBUG => true,
+            ty::FAIL => false,
+            ty::IF => self.if_tick(host, dt),
+            ty::ELSEIF | ty::ELSE => {
+                self.goto_endif();
+                true
+            }
+            ty::ENDIF => {
+                self.nest_by(-1);
+                true
+            }
+            ty::NODE_ACTIVE => {
+                let b = &self.anims[a].seq;
+                // zanim_cmd_nodetest: the mode at 4, the node at 6
+                let (mode, node) = (rd16(b, pc + 4), rd16(b, pc + 6) as usize);
+                let n = self.get_node(host, a, node, false);
+                match n {
+                    Some(n) => host.active(n) == (mode == 1),
+                    None => false,
+                }
+            }
+            ty::LOOP => {
+                let b = &self.anims[a].seq;
+                let flags = rd32(b, pc + 4);
+                let count = rd32(b, pc + 8) as i32;
+                let time = rdf(b, pc + 8);
+                let (bb, s) = self.seq_mut();
+                let w0 = rd32(bb, s);
+                let lc = ((w0 >> 16) as i16).wrapping_add(1);
+                wr32(bb, s, w0 & 0xFFFF | (lc as u16 as u32) << 16);
+                let lt = self.seq_f(0x18) + (*dt + self.seq_f(0x10));
+                self.set_seq_f(0x18, lt);
+                if flags & 1 != 0 {
+                    if count != -1 && count == lc as i32 {
+                        return true;
+                    }
+                } else if flags & 2 != 0 && !(time < 0.0) && !(lt < time) {
+                    return true;
+                }
+                self.seq_set_state(3);
+                false
+            }
+            ty::WAIT => {
+                let b = &self.anims[a].seq;
+                let flags = rd16(b, pc + 4);
+                let v0 = rdf(b, pc + 8);
+                let mut done = true;
+                if flags & 8 != 0 {
+                    let t = if flags & 4 != 0 {
+                        self.anims[a].timer
+                    } else if flags & 2 != 0 {
+                        self.seq_f(0x10)
+                    } else {
+                        self.seq_f(0x14)
+                    };
+                    if !(t + *dt <= v0) {
+                        let left = (v0 - t).max(0.0);
+                        *dt -= left;
+                    } else {
+                        *dt = 0.0;
+                        done = false;
+                    }
+                }
+                if flags & 0x10 != 0 {
+                    let b = &mut self.anims[a].seq;
+                    let c = rd16(b, pc + 6).wrapping_add(1);
+                    b[pc + 6..pc + 8].copy_from_slice(&c.to_le_bytes());
+                    if done {
+                        let lim = rd32(b, pc + 8 + 4 * (flags & 8 != 0) as usize) as i32;
+                        if (c as i32) <= lim {
+                            done = false;
+                        }
+                    }
+                }
+                done
+            }
+            ty::OBJECT_ACTIVE_STATE => {
+                let b = &self.anims[a].seq;
+                // zanim_cmd_nodetest: the mode at 4, the node at 6
+                let (mode, node) = (rd16(b, pc + 4), rd16(b, pc + 6) as usize);
+                if let Some(n) = self.get_node(host, a, node, false) {
+                    host.set_active(n, mode == 1);
+                }
+                true
+            }
+            ty::OBJECT_OPACITY_FROM_TO => {
+                let b = &self.anims[a].seq;
+                let node = rd16(b, pc + 4) as usize;
+                let (to, rate, time) = (rdf(b, pc + 0xC), rdf(b, pc + 0x10), rdf(b, pc + 0x14));
+                let Some(n) = self.get_node(host, a, node, false) else { return true };
+                let mut step = *dt;
+                let t = self.seq_f(0x14);
+                let done;
+                if !(step + t <= time) {
+                    done = true;
+                    step = time - t;
+                    *dt -= step;
+                } else {
+                    *dt = 0.0;
+                    done = false;
+                }
+                if done {
+                    host.set_opacity(n, to);
+                } else {
+                    let o = host.opacity(n) + rate * step;
+                    host.set_opacity(n, o);
+                }
+                done
+            }
+            ty::OBJECT_MOTION_FROM_TO => self.from_to_tick(host, pc, dt),
+            ty::WHILE => {
+                let b = &self.anims[a].seq;
+                if b[pc + 4] & 1 == 0 {
+                    let target = rd16(b, pc + 6) as usize;
+                    self.cmd_next_by(8);
+                    if !self.proc_expr(host, dt) {
+                        self.cmd_set(target);
+                    }
+                }
+                true
+            }
+            ty::END_WHILE => {
+                let target = rd16(&self.anims[a].seq, pc + 6) as usize;
+                self.cmd_set(target);
+                false
+            }
+            ty::BREAK => {
+                loop {
+                    self.cmd_next();
+                    if self.cmd_valid() && self.hdr_type() == ty::ENDIF {
+                        let l = self.anims[a].seq[self.pc() + 4] as i32;
+                        if l == self.nest_by(0) {
+                            self.nest_by(-1);
+                        }
+                    }
+                    if !self.cmd_valid() || self.hdr_type() == ty::END_WHILE {
+                        break;
+                    }
+                }
+                true
+            }
+            ty::CALL_ANIMATION => {
+                let b = &self.anims[a].seq;
+                let flags = rd16(b, pc + 4);
+                let (local, index) = (b[pc + 6], b[pc + 7]);
+                if flags & 0x200 != 0 {
+                    if let Some(r) = self.call_ref2(a, index, local) {
+                        if let Some(e) = self.anims[a].calls[r].exec {
+                            if running(self.anims[e].state) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            ty::STOP_ANIMATION => {
+                let b = &self.anims[a].seq;
+                let (index, flags) = (b[pc + 4], b[pc + 5]);
+                if let Some(r) = self.call_ref1(a, index) {
+                    let c = self.anims[a].calls[r];
+                    if let Some(e) = c.exec {
+                        if running(self.anims[e].state) {
+                            self.stop_anim(host, e, flags & 1 == 1);
+                        }
+                        self.anims[a].calls[r].exec = None;
+                    } else if let Some(b) = c.base {
+                        if running(self.anims[b].state) {
+                            self.stop_anim(host, b, flags & 1 == 1);
+                        }
+                    }
+                }
+                true
+            }
+            ty::INVALIDATE_ANIMATION => {
+                let index = self.anims[a].seq[pc + 4];
+                if index == 0 {
+                    self.anims[a].invalid = true;
+                } else if let Some(r) = self.call_ref1(a, index) {
+                    if let Some(b) = self.anims[a].calls[r].base {
+                        self.anims[b].invalid = true;
+                    }
+                }
+                true
+            }
+            ty::PAUSE_ANIMATION | ty::RESUME_ANIMATION => {
+                self.refuse(format!("command {ty:#x} (pause/resume)"));
+                true
+            }
+            ty::CALL_SEQUENCE | ty::STOP_SEQUENCE => {
+                let n = self.anims[a].seq[pc + 4] as usize;
+                let name = self.name(a, n).map(<[u8]>::to_vec);
+                if let Some(name) = name {
+                    let save = self.cur_seq;
+                    let mut s = 0;
+                    while s + 0x1C <= self.anims[a].seq.len() {
+                        self.cur_seq = Some(s);
+                        let sn = rd16(&self.anims[a].seq, s) as usize;
+                        if self.name(a, sn) == Some(&name[..]) {
+                            if ty == ty::CALL_SEQUENCE {
+                                if !running(self.seq_state()) {
+                                    self.seq_set_state(2);
+                                    self.anim_complete = false;
+                                    break;
+                                }
+                            } else {
+                                self.set_seq_paused(false);
+                                if running(self.seq_state()) {
+                                    self.seq_set_state(5);
+                                    break;
+                                }
+                            }
+                        }
+                        s += rd32(&self.anims[a].seq, s + 0xC) as usize;
+                    }
+                    self.cur_seq = save;
+                }
+                true
+            }
+            ty::VALVE | ty::VBIT => self.valve_compare(pc + 4),
+            ty::VWATCH => true,
+            ty::UI_COMMAND => self.ui_tick(host, pc, dt),
+            ty::UI_APP_COMMAND => true,
+            _ => {
+                self.refuse(format!(
+                    "command {ty:#x} in {:?}",
+                    self.anim_name(a).map(String::from_utf8_lossy)
+                ));
+                true
+            }
+        }
+    }
+
+    /// `zAnimObjectMotionFromToTick`: the timing and the translation.
+    fn from_to_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd16(b, pc + 4);
+        let node = b[pc + 6] as usize;
+        let pos = rd16(b, pc + 0xC) as usize;
+        let time = rdf(b, pc + 0x34);
+        let Some(n) = self.get_node(host, a, node, false) else { return true };
+        let mut step = *dt;
+        let t = self.seq_f(0x14);
+        let done;
+        if !(step + t <= time) {
+            done = true;
+            step = time - t;
+            *dt -= step;
+        } else {
+            *dt = 0.0;
+            done = false;
+        }
+        let p = if pos != 0 { Some(pc + pos) } else { None };
+        let to_node = p.is_some_and(|p| self.anims[a].seq[p] & 2 != 0);
+        let s = &self.anims[a].seq;
+        if done {
+            if (flags & 0x418 != 0 || to_node) && flags & 0x2000 == 0 {
+                if let Some(p) = p {
+                    let from = [rdf(s, p + 4), rdf(s, p + 8), rdf(s, p + 12)];
+                    let to = [rdf(s, p + 0x10), rdf(s, p + 0x14), rdf(s, p + 0x18)];
+                    let q = if flags & 1 != 0 { [from[0] + to[0], from[1] + to[1], from[2] + to[2]] } else { to };
+                    host.set_position(n, q);
+                }
+            }
+        } else if flags & 0x18 != 0 || to_node {
+            if let Some(p) = p {
+                let v = [rdf(s, p + 0x1C), rdf(s, p + 0x20), rdf(s, p + 0x24)];
+                let c = host.position(n);
+                host.set_position(n, [c[0] + v[0] * step, c[1] + v[1] * step, c[2] + v[2] * step]);
+            }
+        }
+        done
+    }
+
+    /// `VALVE_CMD_DATA::Compare` at `d`.
+    fn valve_compare(&mut self, d: usize) -> bool {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let r = rd32(b, d) as i32;
+        let value = rd32(b, d + 4) as i32;
+        let op = b[d + 8];
+        let fl = b[d + 9];
+        let v = if fl & 1 != 0 {
+            self.arg_valve(a, r)
+        } else if fl & 2 != 0 {
+            self.get_valve(a, r)
+        } else {
+            self.refuse("a valve by pointer".into());
+            None
+        };
+        let Some(v) = v else { return false };
+        let x = self.valves[v].value;
+        let mut c = value;
+        if fl & 0x10 != 0 {
+            let w = if fl & 4 != 0 {
+                self.arg_valve(a, c)
+            } else if fl & 8 != 0 {
+                self.get_valve(a, c)
+            } else {
+                None
+            };
+            c = w.map_or(0, |w| self.valves[w].value as i32);
+        }
+        let c = c as u16;
+        let (x32, c32) = (x as i32, c as i32);
+        let set = |z: &mut Zanim, n: i32| {
+            z.set_valve(v, n);
+            true
+        };
+        match op {
+            0 => true,
+            1 => x != c,
+            2 => x == c,
+            3 => x > c,
+            4 => x < c,
+            5 => x >= c,
+            6 => x <= c,
+            7 => (x32 | c32) != 0,
+            8 => (x32 & c32) != 0,
+            9 => (x32 | !c32) != 0,
+            10 => (x32 & !c32) != 0,
+            11 => set(self, c32),
+            12 => set(self, x32 + c32),
+            13 => set(self, if x >= c { x32 - c32 } else { 0 }),
+            14 => set(self, x32 * c32),
+            15 => set(self, x32 | c32),
+            16 => set(self, x32 & c32),
+            17 => set(self, x32 | !c32),
+            18 => set(self, x32 & !c32),
+            _ => false,
+        }
+    }
+
+    /// `zAnimUIMenuTick`.
+    fn ui_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let node_ref = rd16(b, pc + 4) as usize;
+        let (verb, arg) = (b[pc + 6], rd16(b, pc + 8));
+        let rec = b[pc..pc + (rd32(b, pc) >> 18) as usize].to_vec();
+        if node_ref != 0 {
+            // GetCommandC2D: the anim refreshed, its node's 2D object
+            self.refresh(host, a);
+            if let Some(n) = self.get_node(host, a, node_ref, false) {
+                if host.has_c2d(n) {
+                    if let Some(done) = host.c2d_command(self, n, &rec) {
+                        return done;
+                    }
+                }
+            }
+        }
+        let _ = dt;
+        // RunUICommand: the type cached at 0xA, else looked up by the verb's name and kept
+        let mut ty = self.anims[a].seq[pc + 0xA];
+        let v = self.name(a, verb as usize).map(<[u8]>::to_vec);
+        if ty == 0 {
+            let t = match &v {
+                None => 232,
+                Some(n) if n.is_empty() => 0,
+                Some(n) => UI_COMMANDS
+                    .iter()
+                    .find(|(_, c)| c.as_bytes().eq_ignore_ascii_case(n))
+                    .map_or(0, |c| c.0 as i32),
+            };
+            // 232 (no name: a 2D object's command whose node is not there) reads
+            // UICommandTable[232], past the table's 208 records, then scans the table for id 232
+            // and finds none: done, as the port's trace has it (`?(NA) -> done`)
+            ty = t as u8;
+            self.anims[a].seq[pc + 0xA] = ty;
+        }
+        let Some(&(_, handler)) = UI_COMMANDS.iter().find(|c| c.0 == ty) else {
+            return true;
+        };
+        let g = self.name(a, arg as usize).map(<[u8]>::to_vec);
+        match host.ui_command(self, Some(handler.as_bytes()), g.as_deref()) {
+            Some(d) => d,
+            None => {
+                self.refuse(format!(
+                    "UI command {handler}({:?}) in {:?}",
+                    g.as_deref().map(String::from_utf8_lossy),
+                    self.anim_name(a).map(String::from_utf8_lossy)
+                ));
+                true
+            }
+        }
+    }
+
+    /// `zAnimIfTick`.
+    fn if_tick(&mut self, host: &mut dyn Host, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        self.nest_by(1);
+        loop {
+            self.cmd_next_by(8);
+            if self.proc_expr(host, dt) {
+                return true;
+            }
+            loop {
+                self.cmd_next();
+                if !self.cmd_valid() {
+                    break;
+                }
+                let t = self.hdr_type();
+                if t == ty::ELSE || t == ty::ELSEIF || t == ty::ENDIF {
+                    let l = self.anims[a].seq[self.pc() + 4] as i32;
+                    if l == self.nest_by(0) {
+                        if t == ty::ENDIF {
+                            self.nest_by(-1);
+                        }
+                        break;
+                    }
+                }
+            }
+            if !self.cmd_valid() || self.hdr_type() != ty::ELSEIF {
+                return true;
+            }
+        }
+    }
+
+    /// `zAnimGoToEndIf`.
+    fn goto_endif(&mut self) {
+        let a = self.cur_anim.unwrap();
+        loop {
+            self.cmd_next();
+            if !self.cmd_valid() {
+                return;
+            }
+            if self.hdr_type() == ty::ENDIF {
+                let l = self.anims[a].seq[self.pc() + 4] as i32;
+                if l == self.nest_by(0) {
+                    self.nest_by(-1);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `CZAnimExpression::ProcExpr`.
+    fn proc_expr(&mut self, host: &mut dyn Host, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let mut start = self.pc();
+        let mut op = 0u8;
+        let mut negate = false;
+        let mut have = false;
+        let mut result = false;
+        let apply = |op: u8, a: bool, b: bool| match op {
+            1 => !b,
+            2 => a && b,
+            3 => a || b,
+            _ => false,
+        };
+        loop {
+            if self.refused.is_some() {
+                return false;
+            }
+            if self.hdr_type() != ty::EXPRESSION {
+                if op != 0 {
+                    let mut r = self.cmd_tick(host, dt);
+                    if negate {
+                        negate = false;
+                        r = !r;
+                    }
+                    result = apply(op, result, r);
+                    have = true;
+                    op = 0;
+                } else if !have {
+                    result = self.cmd_tick(host, dt);
+                    have = true;
+                    if negate {
+                        negate = false;
+                        result = !result;
+                    }
+                } else {
+                    self.set_pc(start);
+                    return result;
+                }
+            } else {
+                let token = self.anims[a].seq[self.pc() + 4];
+                if token == 4 {
+                    self.cmd_next();
+                    let mut r = self.proc_expr(host, dt);
+                    if negate {
+                        negate = false;
+                        r = !r;
+                    }
+                    if !have {
+                        result = r;
+                        have = true;
+                    } else {
+                        result = apply(op, result, r);
+                        have = true;
+                        op = 0;
+                    }
+                } else if token == 5 {
+                    return result;
+                } else if token == 1 {
+                    negate = true;
+                } else {
+                    op = token;
+                }
+            }
+            start = self.pc();
+            self.cmd_next();
+        }
+    }
+
+    /// Whether any anim is on the scheduler.
+    pub fn busy(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+}
+
+/// The commands registered with a tick function.
+fn has_tick(ty: u16) -> bool {
+    ty != ty::EXPRESSION
+}
+
+/// `UICommandTable` (zanim_menu.cpp, the image's 0x3DD4D0): each record's id and name, in order (a
+/// zero record ends it).
+pub const UI_COMMANDS: [(u8, &str); 207] = [
+    (1, "SetMission"),
+    (2, "IsMissionSuccessful"),
+    (3, "ChooseEquipment"),
+    (4, "ChoosePrimary"),
+    (5, "ChooseSecondary"),
+    (6, "ChooseEquip1"),
+    (7, "ChooseEquip2"),
+    (8, "ChooseEquip3"),
+    (9, "UpdateSelItemValves"),
+    (10, "ChooseDefaultEquipment"),
+    (11, "RemoveEquipment"),
+    (12, "IsEquipmentSelected"),
+    (13, "SwitchMenu"),
+    (14, "PopUpDialog"),
+    (15, "KillPopUp"),
+    (16, "ActivateButton"),
+    (17, "ClearGameState"),
+    (18, "GetTextInput"),
+    (19, "EnableButton"),
+    (20, "DisableButton"),
+    (21, "StoreOptions"),
+    (22, "InitOptions"),
+    (23, "PlayMPEG"),
+    (24, "IsTerrorist"),
+    (25, "SwitchSides"),
+    (31, "SendChatText"),
+    (75, "VCButton"),
+    (26, "ToggleAutoMessages"),
+    (27, "SetFilters"),
+    (28, "ReadyToLoad"),
+    (29, "SetMenuState"),
+    (32, "IsSessionMaster"),
+    (33, "InitNetwork"),
+    (34, "UnInitNetwork"),
+    (35, "ConnectToGameServer"),
+    (73, "JoinGameServer"),
+    (36, "DisconnectFromGameServer"),
+    (37, "LobbyRegister"),
+    (38, "GetAcctInfo"),
+    (39, "LobbyLogin"),
+    (41, "RefreshGameList"),
+    (42, "RefreshRoomList"),
+    (43, "RefreshRoomPlayerList"),
+    (44, "CreateMPGame"),
+    (45, "JoinMPGame"),
+    (74, "CheckJoinMP"),
+    (46, "MediusEnabled"),
+    (40, "LobbyLogout"),
+    (84, "LobbyBailout"),
+    (47, "JoinMPRoom"),
+    (48, "SendMediusChat"),
+    (49, "GetMediusAnnouncements"),
+    (50, "CreateClan"),
+    (51, "DisbandClan"),
+    (52, "IsMemberOfClan"),
+    (53, "IsLeaderOfClan"),
+    (54, "GetClan"),
+    (55, "IsMemCardInserted"),
+    (56, "IsMemCardFormatted"),
+    (57, "IsSpaceForSaveGameFile"),
+    (58, "FormatMemCard"),
+    (59, "DoesSlotHaveGame"),
+    (60, "LoadSavedGame"),
+    (61, "SaveSavedGame"),
+    (62, "ListSavedGames"),
+    (63, "LoadConfig"),
+    (64, "SaveConfig"),
+    (65, "MC_ChDir"),
+    (66, "MC_ChPort"),
+    (67, "MC_ChSlot"),
+    (68, "MC_Exists"),
+    (69, "MC_MkDir"),
+    (70, "MC_CreateIconFiles"),
+    (71, "ReplayMission"),
+    (72, "CloseAndSwitch"),
+    (76, "InvitePlayerToClan"),
+    (77, "RevokeInvite"),
+    (78, "RemovePlayerFromClan"),
+    (79, "GetInvitedPlayers"),
+    (80, "GetClanRoster"),
+    (81, "SendClanMessage"),
+    (82, "IsClanChallengeGame"),
+    (83, "AdvanceMPMission"),
+    (85, "CheckMyInvites"),
+    (86, "HaveBeenBannedFromGame"),
+    (87, "GameStatePopCommand"),
+    (88, "SetDefaultMenuScreen"),
+    (89, "BanSelfFromGame"),
+    (90, "ChangeCharacterType"),
+    (93, "GetNumSavedGames"),
+    (94, "RefreshGamePlayerList"),
+    (91, "QuitClan"),
+    (92, "GetLadderInfo"),
+    (95, "TestUIVar"),
+    (96, "SetControllerConfig"),
+    (97, "AbortLoad"),
+    (98, "ForceMPLaunch"),
+    (99, "CheckForcedLaunch"),
+    (100, "IsNetwork"),
+    (101, "SetPlayerDescription"),
+    (102, "UpdateClanStats"),
+    (103, "NotOnCorrectClanTeam"),
+    (104, "IsSwitchTeamsOK"),
+    (105, "NetCnfInit"),
+    (106, "NetCnfUninit"),
+    (107, "NetCnfOpen"),
+    (108, "NetCnfClose"),
+    (109, "NetCnfCurrCombo"),
+    (110, "NetGetInterfaceList"),
+    (111, "NetCnfSelectCombo"),
+    (112, "ForceMediusStatusReport"),
+    (113, "AcceptInvitation"),
+    (114, "DeclineInvitation"),
+    (115, "TransferLeadership"),
+    (116, "PasswordSecurity"),
+    (117, "SetTtySpeedFactor"),
+    (118, "SetCounterSpeedFactor"),
+    (119, "SetMPMissionSeq"),
+    (120, "SetStickPreset"),
+    (121, "RebootIOP"),
+    (122, "GameHasPassword"),
+    (171, "GameHasSpectatorPassword"),
+    (123, "NetCensorText"),
+    (124, "ClanHasInvitations"),
+    (125, "SwitchProgressiveVideo"),
+    (126, "CheckVideoMode"),
+    (127, "StopAllSounds"),
+    (128, "FadeAllSounds"),
+    (129, "SysPostInit"),
+    (130, "HasClanInvitations"),
+    (131, "SysLoadIRX"),
+    (132, "FlushMenuHistory"),
+    (133, "InvitePlayerToClanWithArg"),
+    (134, "PlayMPEGNoFade"),
+    (135, "VagStreaming"),
+    (136, "BackgroundMPEG"),
+    (137, "AutoAim"),
+    (138, "GetClanMessages"),
+    (139, "PruneUIVarSpaces"),
+    (140, "GetUsagePolicy"),
+    (141, "MC_Changed"),
+    (142, "DoAllSelCharsHaveWeapon"),
+    (143, "ChooseDefaultEquipmentOnly"),
+    (144, "ClearUIVar"),
+    (145, "UpdateMpFinalStatsUiVars"),
+    (146, "CleanupMissionMemory"),
+    (147, "CheckTeamStatus"),
+    (148, "SelectLocale"),
+    (149, "DMEInit"),
+    (150, "MediusInit"),
+    (151, "GetServerList"),
+    (152, "LobbyConnect"),
+    (153, "LobbyDisconnect"),
+    (154, "UpdateAcctInfo"),
+    (155, "UpdateServerInfo"),
+    (156, "ClanGameClosed"),
+    (157, "GetFriendsList"),
+    (158, "RemoveFriend"),
+    (159, "GetLeaderMessages"),
+    (160, "ModifyClanMessage"),
+    (161, "DeleteClanMessage"),
+    (162, "GetClanRanking"),
+    (163, "AddFriend"),
+    (164, "GetFriendInfo"),
+    (165, "GetIgnoreList"),
+    (166, "RemoveFromIgnore"),
+    (167, "AddToIgnore"),
+    (168, "ConfirmFriend"),
+    (169, "RejectFriend"),
+    (170, "AddFriendDirectly"),
+    (172, "GetGameInfo"),
+    (173, "GetPlayerInfo"),
+    (174, "GetClanMemberInfo"),
+    (175, "GetMUISPersonaInfo"),
+    (176, "DeleteMUISPersona"),
+    (177, "CompareValues"),
+    (178, "MUISPersonaExists"),
+    (179, "GetAvailableMPMissions"),
+    (180, "DoAllSelCharsHaveEquip1"),
+    (181, "DoAllSelCharsHaveEquip2"),
+    (182, "DoAllSelCharsHaveEquip3"),
+    (183, "HostLANGame"),
+    (184, "ClanGameSwapSides"),
+    (185, "CanJoinRoom"),
+    (186, "CharacterProfile"),
+    (187, "SuspendMenuInput"),
+    (188, "GetMissionInformation"),
+    (189, "CopyUIVar"),
+    (190, "CanInviteMorePlayersToClan"),
+    (191, "ClearCareerStats"),
+    (192, "GameRejectsRank"),
+    (194, "SetCareerStatsUIVars"),
+    (193, "IsControllerConnected"),
+    (195, "DownloadPatch"),
+    (196, "DeletePatch"),
+    (197, "VerifyPatchLevel"),
+    (198, "RemoveNonSuppressionMaps"),
+    (199, "DNASAuthenticate"),
+    (200, "SetScreenOrigin"),
+    (201, "DoAllSelCharsHaveLockedEquip1"),
+    (202, "DoAllSelCharsHaveLockedEquip2"),
+    (203, "DoAllSelCharsHaveLockedEquip3"),
+    (204, "IsMemcardSaveOK"),
+    (205, "HardDriveOperation"),
+    (206, "GetFriendInvitations"),
+    (207, "CanCharactersSelectUIWeapon"),
+    (208, "InitializeOnlineArmory"),
+];

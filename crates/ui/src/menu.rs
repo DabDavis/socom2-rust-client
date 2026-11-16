@@ -50,6 +50,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// A node of that name (identity matrix, opaque, active, no visual).
+    pub fn new_named(name: &[u8]) -> Node {
+        Node::new(name)
+    }
+
     fn new(name: &[u8]) -> Node {
         Node {
             name: name.to_vec(),
@@ -93,6 +98,21 @@ pub struct Obj2d {
     /// A button's state shown (`m_state`), an index into its spec's states: [`PRESSED`],
     /// [`ACTIVE`] (the focus: the button's `m_pressed`), [`NORMAL`], [`DISABLED`].
     pub state: usize,
+    /// A button's ticked looks: its caption's `C2DString` pulse (`m_elapsedTime`, the alpha its
+    /// Tick set; 100 from SetCaptionStyle), its background's `CPlainBmp` pulse (`m_curtrans`,
+    /// `SetPulse`'s period, the alpha), and `m_pressTime`.
+    pub looks: Looks,
+}
+
+/// See [`Obj2d::looks`].
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Looks {
+    pub cap_elapsed: f32,
+    pub cap_trans: f32,
+    pub bg_cur: f32,
+    pub bg_period: f32,
+    pub bg_trans: f32,
+    pub press: f32,
 }
 
 /// The spec's states, as `Spec::Button::states` lists them.
@@ -119,6 +139,9 @@ pub struct Menu {
     pub active_button: usize,
     /// Each object's `CanHandleInput` (C2D's constructor sets it; a TEXT's LoadSpec clears it).
     pub can_input: Vec<bool>,
+    /// The buttons `SetActive` made active, in order: their ONACTIVATE actions (event 2) are the
+    /// caller's to run (`exec`), which drains this.
+    pub activated: Vec<usize>,
 }
 
 impl Default for Menu {
@@ -151,6 +174,7 @@ impl Menu {
             buttons: vec![],
             active_button: 0,
             can_input: vec![],
+            activated: vec![],
         };
         m.back = m.create(b"CGameMenu backplane");
         m.fore = m.create(b"CGameMenu foreplane");
@@ -209,12 +233,24 @@ impl Menu {
     /// `AddNode(obj, mgr, parent)`: a node with the object's visual, under the parent.
     fn add_node(&mut self, kind: Kind, obj: Option<Obj>, parent: usize) -> usize {
         let node = self.create(b"Add2dNode");
-        let text = kind == Kind::Text;
+        // a TEXT's LoadSpec clears it, and CPlainBmp's constructor (an IMAGE, the fader, the
+        // background)
+        // (and the classes built on either: CTeleType, CWrappedText, CSecureText, CHProgressBar)
+        let text = match &kind {
+            Kind::Text | Kind::Image | Kind::Fader | Kind::Background { .. } => true,
+            Kind::Other(t) => t.contains("TEXT") || t.contains("TELETYPE") || t.contains("PROGRESS"),
+            _ => false,
+        };
         self.objs.push(Obj2d {
             kind,
             obj,
             node,
             state: NORMAL,
+            looks: Looks {
+                cap_trans: 100.0,
+                bg_trans: 128.0,
+                ..Looks::default()
+            },
         });
         self.can_input.push(!text);
         self.nodes[node].visual = Some(self.objs.len() - 1);
@@ -296,21 +332,94 @@ impl Menu {
     /// actions on event 2 -- scripts -- are the caller's to run.)
     pub fn set_active(&mut self, o: usize) {
         if self.objs[o].kind == Kind::Button && self.can_input[o] {
-            self.objs[o].state = ACTIVE;
+            self.show(o, ACTIVE);
+            self.activated.push(o);
+        }
+    }
+
+    /// A state shown: `m_state` and its looks (SetCaptionStyle: the caption at alpha 100;
+    /// `m_background.SetPulse(period)`: 0 stops it at 128).
+    fn show(&mut self, o: usize, state: usize) {
+        self.objs[o].state = state;
+        let period = match self.objs[o].obj.as_ref().map(|x| &x.spec) {
+            Some(Spec::Button { states, .. }) => states[state].pulse,
+            _ => 0.0,
+        };
+        let l = &mut self.objs[o].looks;
+        l.cap_trans = 100.0;
+        if period == 0.0 {
+            l.bg_trans = 128.0;
+        }
+        l.bg_period = period;
+    }
+
+    /// `C2DButton::Tick(dT)`: the caption's pulse, the background's, the pressed look's end.
+    pub fn tick_button(&mut self, o: usize, dt: f32) {
+        if self.objs[o].kind != Kind::Button {
+            return;
+        }
+        let st = match self.objs[o].obj.as_ref().map(|x| &x.spec) {
+            Some(Spec::Button { states, .. }) => states[self.objs[o].state].clone(),
+            _ => return,
+        };
+        let l = &mut self.objs[o].looks;
+        if st.glowy {
+            // C2DString::Tick, STRING_PULSE
+            l.cap_elapsed += dt / 2.0;
+            if !(l.cap_elapsed <= st.glow_time) {
+                l.cap_elapsed -= st.glow_time;
+            }
+            let s = (3.14f32 * (l.cap_elapsed / st.glow_time)).sin();
+            l.cap_trans = 128.0 * (st.glow[0] + s * (st.glow[1] - st.glow[0]));
+        }
+        if l.bg_period != 0.0 {
+            // CPlainBmp::Tick
+            l.bg_cur += 6.283_185_5 * (dt / l.bg_period);
+            if !(l.bg_cur <= 6.283_185_5) {
+                l.bg_cur -= 6.283_185_5;
+            }
+            if l.bg_cur < 0.0 {
+                l.bg_cur += 6.283_185_5;
+            }
+            l.bg_trans = 64.0 + 64.0 * l.bg_cur.sin();
+        }
+        if l.press > 0.0 {
+            if l.press > dt {
+                l.press -= dt;
+            } else {
+                l.press = 0.0;
+                let s = if self.can_input[o] { ACTIVE } else { DISABLED };
+                self.show(o, s);
+            }
+        }
+    }
+
+    /// `SetCanHandleInput(val)`: a button's on shows NORMAL unless pressed or active, off DISABLED.
+    pub fn set_can_input(&mut self, o: usize, val: bool) {
+        self.can_input[o] = val;
+        if self.objs[o].kind == Kind::Button {
+            if val {
+                if self.objs[o].state != PRESSED && self.objs[o].state != ACTIVE {
+                    self.show(o, NORMAL);
+                }
+            } else {
+                self.show(o, DISABLED);
+            }
         }
     }
 
     /// `C2DButton::SetNormal`.
     pub fn set_normal(&mut self, o: usize) {
         if self.objs[o].kind == Kind::Button && self.can_input[o] {
-            self.objs[o].state = NORMAL;
+            self.show(o, NORMAL);
         }
     }
 
     /// `C2DButton::Slot27` (pressed: the PRESSED state for 0.2 s, which Tick then ends).
     pub fn set_pressed(&mut self, o: usize) {
         if self.objs[o].kind == Kind::Button && self.can_input[o] {
-            self.objs[o].state = PRESSED;
+            self.show(o, PRESSED);
+            self.objs[o].looks.press = 0.2;
         }
     }
 
@@ -439,6 +548,9 @@ pub struct Paint<'a> {
     pub menu_font: Vec<u8>,
     /// `PrepTexture`'s test: a handle with a texture.
     pub has_texture: &'a dyn Fn(&[u8]) -> bool,
+    /// The objects' looks were ticked ([`crate::fe`] ran the frames): a glowing caption and a
+    /// pulsing background draw at [`Obj2d::looks`]' alphas (refused otherwise).
+    pub ticked: bool,
 }
 
 /// `C2DString::SetString(s, true)`: a caption starting `_` is a string table's id.
@@ -489,10 +601,10 @@ impl Menu {
                 b.w = (fw / 2.0) as i32 - b.x;
                 b.h = fh as i32;
             }
-            if st.pulse != 0.0 {
+            if st.pulse != 0.0 && !p.ticked {
                 return Err("a pulsing button background (its alpha is the ticks')".into());
             }
-            b.set_trans(128.0);
+            b.set_trans(if st.pulse != 0.0 { o.looks.bg_trans } else { 128.0 });
             out.push(Packet::Bitmap {
                 b,
                 m: d.m,
@@ -501,7 +613,7 @@ impl Menu {
         }
         // the caption (InitButton: `_szCaption` the spec's caption, set and measured)
         if !caption.is_empty() {
-            if st.glowy {
+            if st.glowy && !p.ticked {
                 return Err("a glowing caption (its alpha is the ticks')".into());
             }
             let f = (p.font)(font.as_deref().unwrap_or(&p.menu_font)).ok_or("the caption's font")?;
@@ -515,7 +627,7 @@ impl Menu {
                 (at[1] + offset[1] as f32) as i32 as f32,
             );
             s.centered = *hcentered;
-            s.color = [st.color[0], st.color[1], st.color[2], 100.0];
+            s.color = [st.color[0], st.color[1], st.color[2], if p.ticked { o.looks.cap_trans } else { 100.0 }];
             s.update_pos(&f);
             if !s.text.is_empty() {
                 out.push(Packet::Text {

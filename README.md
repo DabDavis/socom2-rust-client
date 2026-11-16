@@ -41,10 +41,14 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
    own run on a scripted pad (its GS recorded over a window per screen). Done: the data and the
    string packets, the images and the menu's texture relocator, the node tree and its walk
    (`ui::menu`: LoadFromDesign's Add2dNode, RenderUiNodeRecursive, C2DVisual::Render), the
-   buttons' 2D part and the focus, the menu's scripts decoded (`ui::zanim`); next the ZAnim
-   executor (IF/EXPRESSION over valves, WAIT, CALL_*, OBJECT_* on node references, the UI
-   commands), the main menu's 3D labels (the `Roller` model the scripts turn), navigation, and the
-   viewer's front-end mode.
+   buttons' 2D part and the focus, the menu's scripts decoded (`ui::zanim`) and RUN
+   (`ui::exec`: CZAnimMain, CZAnim, the scheduler, the core commands, VALVE, UI_COMMAND through
+   UICommandTable; `ui::fe`: CGameMenu::Tick, HandlePad, SwitchMenu's fade, the menu stack, the
+   pop-up, the handlers the path reaches), held to the port's per-frame record of every command;
+   the buttons' ticked looks. Next: the briefing's equipment handlers (CSelectedChars), the 3D
+   `Roller` (the from-to's rotations, the model through VU1), the 2D frame drawn by this side (the
+   relocator's loads and the packets into `gs`), the intro screens (the valve file at boot, the
+   memory card), and the viewer's front-end mode.
 5. **Characters** (ops 25, 26): a SEAL or an AI made and posed as the game does (`chars`,
    `motion`), in its creation pose (`animset`), and drawn: RenderWorld's character pass (`pkt`'s
    RenderMesh, the palette as DMA refs, the character sets' own buffers, the delayed gear and eyes)
@@ -104,6 +108,8 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | 24 design | CGameDlgDesign::LoadFromRdr of a dialog | **agrees**: 101 of the 103 dlg*.rdr in the front end's reader archives (3,541 controls and objects, 1,447 actions); 2 refused (dlg_equipment_main/_mp: a library named through a UI variable, the manager's run-time value) |
 | front end, recorded | the port's own run (`tools/fe_record.sh`: title, the main menu's navigation, New Game, rank, controller screens, the first briefing; `PLAT_PAD_FIELDS=1 PLAT_VU1=1`), its GS recorded over ten 3-field windows | through `gs` (`examples/fe_frames.rs`): 30 of 30 fields 100% of pixels within 8 of the port's frames. This side's string packets (a TEXT object at its design place, the spec's scale, colour, justification and font) found word for word in the fields' PATH2 data: 25 of 27 distinct TEXT objects on six screens; the two not found are text the screens' scripts set (`DescriptionText`) |
 | front end, menu walk | `ui::menu` built from each recorded screen's design and walked (backplane, then foreplane): each 2D packet looked for in the field's PATH2 data in the walk's order (`examples/fe_frames.rs`); `tests/menu.rs` every dialog's tree | dlgSelectRank 15 of 18 packets in order (translucent images through the opacity stack, the buttons' backgrounds and captions), controller presets 20 of 21 and 11 of 12, the main menu 3 of 15 (its buttons are the 3D roller's); every miss a script's doing (the fader faded to 0, arrows at 86, a focus moved by ActivateButton, captions set) -- none out of order. 101 dialogs' trees: 3,583 nodes, 1,645 under another object |
+| front end, executor | `ui::exec` + `ui::fe` against the port's `PLAT_ZANIM_TRACE=4` record (`ZANIM_TRACE=4 tools/fe_record.sh`): from dlgMenu's load on, each frame run with the port's frame time and pad (`examples/fe_replay.rs`), every CmdTick (anim, sequence, place, type, result) in order, the valves changed, the screens loaded | **agrees**: 2,305 frames, 6,051 commands -- the main menu's navigation, New Game, Select Rank, both controller screens and their memory-card pop-ups, the Albania cinematic, the briefing's first frames; stops refusing `DoAllSelCharsHaveLockedEquip1` (the equipment handlers). On its own (`fe_nav`, 1/60 s frames, no record) the same path reaches the briefing with SetMission m51 |
+| front end, scripts drawn | `fe_frames` with `FE_EXEC=1`: the executor's menu at each recorded field walked, its packets looked for in the field's PATH2 data | every modelled packet found, in order: main menu 12 (VERSION's UI variable not modelled), Select Rank 18, controller presets 21 and 12 (the pop-up's Draw not modelled); before the executor 3/15, 15/18, 20/21, 11/12 |
 | front end, scripts | `ui::zanim`: RUN/UIZANIM.ZAR's sets, anims, sequences and commands (`examples/fe_zanim.rs`) | 95 sets, 1,525 anims, 1,935 sequences and 26,418 commands tiling; the 124 UI commands of the port's recorded run (`PLAT_ZANIM_TRACE`) all found in their anims, verb and argument |
 | GS | what | state |
 |---|---|---|
@@ -228,6 +234,15 @@ order; each miss named, with what of it the field does hold: another alpha, anot
 `cargo run --release -p ui --example fe_zanim -- ~/.cache/socom-fe/rec` holds the scripts' decode
 to the recorded run's trace (`FE_SHOW=anim,anim` lists anims command by command);
 `cargo test --release -p ui --test menu` builds every dialog's tree.
+
+The executor against the port's record (made by socom-port's `ZANIM_TRACE=4 tools/fe_record.sh
+~/.cache/socom-fe/rec3`, ~15 min):
+
+```bash
+cargo run --release -p ui --example fe_replay -- ~/.cache/socom-fe/rec3 [SCREEN] [FRAMES]   # FE_VERBOSE=1
+FE_EXEC=1 cargo run --release -p ui --example fe_frames -- ~/.cache/socom-fe/rec3 ~/.cache/socom-fe/shots3
+cargo run --release -p ui --example fe_nav [-- "wait 3 tap down ... tap cross"]               # no record
+```
 
 ### The GS
 
