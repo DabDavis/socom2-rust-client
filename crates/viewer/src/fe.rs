@@ -110,7 +110,8 @@ impl FrontEnd {
 /// A scripted run, headless: `wait SECONDS`, `tap BUTTON` (cross circle triangle square up down
 /// left right start), `shot` (a PNG of the frame now); frames of 1/60 s, a tap held 12 frames (as
 /// the port's fe.pad). Every PNG goes to `out` (`fe_NNNNN_<screen>.png`); one more at the end.
-pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<(), String> {
+/// The outcome the run ended in (DEPLOY: the caller hands off to the map).
+pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<Outcome, String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut s = FrontEnd::new(iso)?;
     // the frames between shots go unrasterised (each frame clears and draws its buffer whole, and
@@ -175,7 +176,8 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
             }
         }
     }
-    save(&mut s, frame)
+    save(&mut s, frame)?;
+    Ok(s.outcome.clone())
 }
 
 /// A script's button name.
