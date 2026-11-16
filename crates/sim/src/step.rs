@@ -962,13 +962,15 @@ fn ground_answer(
     }
     let Some(down) = down else { return Err("no down probe (m_down_di)") };
     let node_y = dpp.gunner_pos[1];
+    // no ground found (the probe's region mask -- its last ground polygon's region word -- can leave
+    // every node out): m_alt and m_1100 kept (the lost ground's alert is an AI's)
     let Some(hit) = process_altitude(&down.hits, &down.tail, 1.0, node_y, m)? else {
-        return Err("no ground under the down probe");
+        return Ok((alt, (h1100, false)));
     };
     if ibits & ib::EF08 != 0 || dpp.bit9 {
         return Err("the fall's landing (0x3DEF08, bit 9)");
     }
-    let mut landed = dpq.landed;
+    let landed = dpq.landed;
     let mut probed = false;
     if !dpq.airborne {
         let pos = hit.pos;

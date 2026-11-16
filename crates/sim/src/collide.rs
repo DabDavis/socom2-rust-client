@@ -184,6 +184,8 @@ pub struct Collide<'w> {
     /// Polygons the camera's flag passed without the material's VOLUMETRIC test (not read here).
     pub camera_material: std::cell::Cell<usize>,
     pub refused: Option<Refused>,
+    /// Cell marks a batch set made outside the batch's box (written past CellCheck by the game).
+    pub stray_marks: usize,
     /// The node matrices from the world's child down to the node being walked (none for a prop).
     chain: Vec<M44>,
     in_world: bool,
@@ -211,6 +213,7 @@ impl<'w> Collide<'w> {
             materials: None,
             camera_material: Default::default(),
             refused: None,
+            stray_marks: 0,
             chain: vec![],
             in_world: false,
         }
@@ -667,7 +670,14 @@ impl<'w> Collide<'w> {
             while self.next_index() {
                 let (x, z) = (self.t.xx, self.t.zz);
                 if !self.cell_out(x, z) {
-                    marks[((x - ix) + w * (z - iz)) as usize] |= 1 << (i % 32);
+                    // a set outside the batch's box (a NaN place: MIN/MAX drop it from the box but its
+                    // own walk still marks cell 0) writes outside CellCheck in the game -- memory this
+                    // walk never reads: counted, not kept
+                    let k = (x - ix) as i64 + w as i64 * (z - iz) as i64;
+                    match marks.get_mut(k as usize).filter(|_| k >= 0) {
+                        Some(mk) => *mk |= 1 << (i % 32),
+                        None => self.stray_marks += 1,
+                    }
                 }
             }
         }
@@ -842,7 +852,15 @@ pub struct DiLine {
 pub fn parse_di(line: &str, old: bool) -> Option<DiLine> {
     let r = line.strip_prefix("[di] ")?;
     let t: Vec<&str> = r.split(' ').collect();
-    let hx = |i: usize| crate::record::hexf(t.get(i)?);
+    // %a prints a NaN or an infinity by name (an AI's lost place: Road4's tail in fix-move1)
+    let hx = |i: usize| {
+        let w = *t.get(i)?;
+        match w.trim_start_matches('-') {
+            "nan" => Some(if w.starts_with('-') { -f32::NAN } else { f32::NAN }),
+            "inf" => Some(if w.starts_with('-') { f32::NEG_INFINITY } else { f32::INFINITY }),
+            _ => crate::record::hexf(w),
+        }
+    };
     let f3 = |i: usize| Some([hx(i)?, hx(i + 1)?, hx(i + 2)?]);
     let (word0, buf) = if old {
         let ty: u32 = t.get(1)?.parse().ok()?;
