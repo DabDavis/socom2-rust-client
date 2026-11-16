@@ -1,0 +1,288 @@
+//! The front end held to the port's record (`PLAT_ZANIM_TRACE=4`, socom-port's `ZANIM_TRACE=4
+//! tools/fe_record.sh OUT`): from the frame the port loaded a screen on, each frame run with the
+//! port's own frame time and pad, compared with the port's frame field for field -- every command
+//! CmdTick ran (anim, sequence, place, type, result) in order, the valves changed, the screens
+//! loaded -- and, where the record has them, the UI variables' strings every frame and the game
+//! state at the load (CLoadState::Init) against the Deploy outcome. The `fe_replay` example prints
+//! [`Report::text`]; `tests/fe_record.rs` asserts on it.
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use crate::fe::Frontend;
+use crate::fe::record::Frame;
+
+/// What a replay found.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub frames: usize,
+    pub frames_same: usize,
+    pub cmds: usize,
+    pub cmds_same: usize,
+    /// The first frame that differs.
+    pub first_diff: Option<usize>,
+    /// Frames whose UI variables were compared, and how many agreed.
+    pub var_frames: usize,
+    pub var_same: usize,
+    /// Whether the Deploy outcome agrees with the port's load (None: neither has one).
+    pub deploy: Option<bool>,
+    pub refused: Option<String>,
+    pub text: String,
+}
+
+/// The replay: `fe` fresh (`Frontend::from_disc`), `frames` the record, `screen` the screen its
+/// run starts from (the boot's `dlgIntroScreen.rdr`, or a later screen with the record's valves
+/// before it), at most `limit` frames, `verbose` every frame's lines. None: the record never loads
+/// the screen.
+pub fn run(mut fe: Frontend, frames: &[Frame], screen: &str, limit: usize, verbose: bool) -> Option<Report> {
+    let mut out = String::new();
+    let k = frames.iter().position(|f| f.screens.iter().any(|s| *s == screen))?;
+    // the valves as they stood before the screen's frame
+    let mut port_valves: BTreeMap<String, u16> = BTreeMap::new();
+    for f in &frames[..k] {
+        for (n, v) in &f.valves {
+            port_valves.insert(n.clone(), *v);
+        }
+    }
+    for (n, v) in &port_valves {
+        let i = fe.z.valve_create(n.as_bytes(), 2);
+        fe.z.valves[i].value = *v;
+    }
+    // the card's unwritten slot, as the port's run left it
+    fe.s.card.changed_slot = frames
+        .iter()
+        .flat_map(|f| &f.valves)
+        .find(|(n, v)| n == "mc_changed_slot" && *v != 0)
+        .map(|(_, v)| *v as i32);
+    fe.z.trace = Some(vec![]);
+    fe.frame = k;
+    let snap = |fe: &Frontend| -> BTreeMap<String, u16> {
+        fe.z.valves
+            .iter()
+            .map(|v| (String::from_utf8_lossy(&v.name).into_owned(), v.value))
+            .collect()
+    };
+    let mut before = snap(&fe);
+    let (mut same, mut cmds_same, mut cmds) = (0, 0, 0);
+    let mut first_diff = None;
+    // the run's first screen is CMenuState::Init's load: the same frame's Tick follows it
+    let boot = frames[..k].iter().all(|f| f.screens.is_empty());
+    if boot {
+        // the port's first frame lists every valve made since its start (global_valves.rdr's too)
+        before.clear();
+        // (lodLevel is SetDynamicLOD's, from the frame's processing time: see below)
+    }
+    // the UI variables' strings ([fe] U lines, records from port_trace_uivar.cpp on): the port's
+    // by name, each Rust string variable the port holds as a string compared after every frame
+    let mut port_vars: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut slots: BTreeMap<String, String> = BTreeMap::new();
+    let (mut var_frames, mut var_same, mut var_diff) = (0, 0, None);
+    let mut deploy = None;
+    for f in &frames[..k] {
+        take_vars(&f.uivars, &mut slots, &mut port_vars);
+    }
+    for (i, f) in frames.iter().enumerate().skip(k).take(limit) {
+        let n0 = fe.screens.len();
+        if i == k {
+            fe.load(screen.as_bytes());
+            fe.render();
+            if boot {
+                fe.tick(f.dt, &f.pad);
+            }
+        } else {
+            fe.tick(f.dt, &f.pad);
+        }
+        if let Some(crate::fe::Outcome::Deploy { mission, loadout }) = fe.outcome.clone() {
+            deploy.get_or_insert((i, mission, loadout));
+        }
+        take_vars(&f.uivars, &mut slots, &mut port_vars);
+        if !port_vars.is_empty() {
+            var_frames += 1;
+            let bad: Vec<String> =
+                fe.s.uivars
+                    .vars
+                    .iter()
+                    .filter_map(|(n, v, _)| {
+                        let crate::equip::UiValue::Str(x) = v else { return None };
+                        let n = String::from_utf8_lossy(n).into_owned();
+                        let (ty, pv) = port_vars.get(&n)?;
+                        let mine = port_text(x);
+                        (ty != "3" || *pv != mine).then(|| format!("{n}: here {mine:?}, port type {ty} {pv:?}"))
+                    })
+                    .collect();
+            if bad.is_empty() {
+                var_same += 1;
+            } else if var_diff.is_none() {
+                var_diff = Some((i, bad));
+            }
+        }
+        let mine = std::mem::take(fe.z.trace.as_mut().unwrap());
+        let port: &[String] = if i == k { &f.cmds[f.after_screen..] } else { &f.cmds };
+        let after = snap(&fe);
+        let mut vch: Vec<(String, u16)> = after
+            .iter()
+            .filter(|(n, v)| before.get(*n) != Some(v))
+            .map(|(n, v)| (n.clone(), *v))
+            .collect();
+        before = after;
+        for (n, v) in &f.valves {
+            port_valves.insert(n.clone(), *v);
+        }
+        // mc_changed_slot: what HasChanged leaves in a slot it does not write (the port's stack):
+        // taken from the port's record, not compared
+        if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "mc_changed_slot") {
+            let i = fe.z.valve_create(b"mc_changed_slot", 1);
+            fe.z.valves[i].value = *v;
+            before.insert("mc_changed_slot".into(), *v);
+        }
+        // lodLevel: the video's (zVid_Init's Create("lodLevel", 1) after a tuner's 100 on the
+        // port's first frames), copied like the card's slot
+        if let Some((_, v)) = f.valves.iter().find(|(n, _)| n == "lodLevel") {
+            let i = fe.z.valve_create(b"lodLevel", 1);
+            fe.z.valves[i].value = *v;
+            before.insert("lodLevel".into(), *v);
+        }
+        let unread = |n: &str| n == "mc_changed_slot" || n == "lodLevel";
+        vch.retain(|(n, _)| !unread(n));
+        let mut pv: Vec<_> = f.valves.iter().filter(|(n, _)| !unread(n)).cloned().collect();
+        pv.sort();
+        vch.sort();
+        // a valve the port lists new at 0 (made by a lookup) is not a change here
+        let pv: Vec<_> = pv
+            .into_iter()
+            .filter(|(n, v)| *v != 0 || before.get(n).is_some_and(|x| x != v) || vch.iter().any(|c| &c.0 == n))
+            .collect();
+        let my_screens: Vec<String> = fe.screens[n0..]
+            .iter()
+            .map(|s| String::from_utf8_lossy(&s.1).into_owned())
+            .collect();
+        let port_screens: Vec<String> = if i == k { vec![] } else { f.screens.clone() };
+        let my_screens = if i == k { vec![] } else { my_screens };
+        cmds += port.len();
+        cmds_same += mine.iter().zip(port).take_while(|(a, b)| a == b).count();
+        let ok = mine == port && vch == pv && my_screens == port_screens;
+        if ok {
+            same += 1;
+        } else if first_diff.is_none() {
+            first_diff = Some(i);
+            let _ = writeln!(out, "frame {i} (field {}, dT {}, pad {:?}): DIFFERS", f.field, f.dt, f.pad);
+            let n = mine.len().max(port.len());
+            for j in 0..n {
+                let (x, y) = (mine.get(j).map_or("-", |s| s), port.get(j).map_or("-", |s| s));
+                let _ = writeln!(out, "  {} {x:40} | {y}", if x == y { ' ' } else { '*' });
+            }
+            let _ = writeln!(
+                out,
+                "  valves here {vch:?}\n  valves port {pv:?}\n  screens here {my_screens:?} port {port_screens:?}"
+            );
+        }
+        if verbose && ok {
+            let _ = writeln!(out, "frame {i}: {} commands, valves {vch:?}, screens {my_screens:?}", mine.len());
+        }
+        if let Some(r) = &fe.z.refused {
+            let _ = writeln!(out, "frame {i}: refused: {r}");
+            break;
+        }
+        if first_diff.is_some() && !verbose {
+            break;
+        }
+    }
+    if var_frames > 0 {
+        let _ = writeln!(out, "UI variables (strings): {var_same} of {var_frames} frames agree");
+        if let Some((i, b)) = var_diff {
+            let _ = writeln!(out, "  first differs at frame {i}: {b:?}");
+        }
+    }
+    // the load's game state (CLoadState::Init's [fe] D / L lines) against the Deploy outcome
+    let load: Vec<&String> = frames.iter().flat_map(|f| &f.load).collect();
+    let mut deploy_ok = None;
+    if !load.is_empty() || deploy.is_some() {
+        let here = deploy
+            .as_ref()
+            .map(|(_, m, l)| deploy_lines(&fe, m.as_deref(), l))
+            .unwrap_or_default();
+        let port: Vec<String> = load.iter().map(|s| s.to_string()).collect();
+        deploy_ok = Some(here == port);
+        let _ = writeln!(
+            out,
+            "DEPLOY {}: {}",
+            if here == port {
+                "agrees with the port's load"
+            } else {
+                "DIFFERS from the port's load"
+            },
+            here.len()
+        );
+        for j in 0..here.len().max(port.len()) {
+            let (x, y) = (here.get(j).map_or("-", |s| s), port.get(j).map_or("-", |s| s));
+            let _ = writeln!(out, "  {} {x:60} | {y}", if x == y { ' ' } else { '*' });
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{screen} from frame {k}: {same} frames agree; {cmds_same} of {cmds} commands; screens {:?}",
+        fe.screens
+            .iter()
+            .map(|s| (s.0, String::from_utf8_lossy(&s.1).into_owned()))
+            .collect::<Vec<_>>()
+    );
+    Some(Report {
+        frames: frames.len().saturating_sub(k).min(limit),
+        frames_same: same,
+        cmds,
+        cmds_same,
+        first_diff,
+        var_frames,
+        var_same,
+        deploy: deploy_ok,
+        refused: fe.z.refused.clone(),
+        text: out,
+    })
+}
+
+/// The [fe] U lines folded in: each slot's text, the port's variables by name (type, value).
+fn take_vars(lines: &[String], slots: &mut BTreeMap<String, String>, vars: &mut BTreeMap<String, (String, String)>) {
+    for l in lines {
+        let (slot, rest) = l.split_once(' ').unwrap_or((l, ""));
+        if let Some(old) = slots.insert(slot.to_string(), rest.to_string()) {
+            if let Some(n) = old.splitn(3, ' ').nth(2).and_then(|x| x.split_once('=')).map(|x| x.0.to_string()) {
+                vars.remove(&n);
+            }
+        }
+        let w: Vec<&str> = rest.splitn(3, ' ').collect();
+        if w.len() == 3 {
+            if let Some((n, v)) = w[2].split_once('=') {
+                vars.insert(n.to_string(), (w[1].to_string(), v.to_string()));
+            }
+        }
+    }
+}
+
+/// A string as port_trace_uivar.cpp prints it: 120 bytes at most, control bytes `_`.
+fn port_text(s: &[u8]) -> String {
+    s.iter().take(120).map(|&c| if c < 0x20 { '_' } else { c as char }).collect()
+}
+
+/// The Deploy outcome as port_trace_load.cpp prints the load: `D <database> <UiCharSet>`, then
+/// `L <i> <item>/<ammo>/<count>/<mags> ...` for each custom type.
+fn deploy_lines(fe: &Frontend, mission: Option<&[u8]>, loadout: &[crate::fe::Loadout]) -> Vec<String> {
+    let set = fe.z.valve_by_name(b"UiCharSet").map_or(-1, |v| fe.z.valves[v].value as i32);
+    let mut out = vec![format!(
+        "D {} {set}",
+        mission.map_or("-".into(), |m| String::from_utf8_lossy(m).into_owned())
+    )];
+    for l in loadout {
+        let c = fe.s.loadouts.custom[l.index].as_ref().unwrap();
+        let mut s = format!("L {}", l.index);
+        for w in c {
+            s += &format!(
+                " {}/{}/{}/{}",
+                w.id,
+                fe.s.weapons.ammo_id(w.ammo.as_deref()),
+                w.ammo_count,
+                w.mag_count
+            );
+        }
+        out.push(s);
+    }
+    out
+}
