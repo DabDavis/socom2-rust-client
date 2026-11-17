@@ -410,24 +410,6 @@ impl Scene {
         // state -- the sky follows the camera, the doors swing): each node's matrix and active
         // bit onto the world child of its name (the k-th of a repeated name), the SEALs left to
         // their trees below (MSTART_SETPOSE=0: not applied)
-        // the water ripples' surfaces as the record has them (`[ms] Wv`: tick state)
-        if !f.ripples.is_empty() && std::env::var("MSTART_RIPPLES").map_or(true, |v| v != "0") {
-            fn find<'n>(n: &'n gamez::node::Node, name: &[u8]) -> Option<&'n gamez::node::Node> {
-                if n.name == name {
-                    return Some(n);
-                }
-                n.children.iter().find_map(|c| find(c, name))
-            }
-            let mut refused = 0;
-            for (name, vi, k, bytes) in &f.ripples {
-                let vis = world.tree.children.iter().find_map(|c| find(c, name.as_bytes())).and_then(|n| n.visuals.get(*vi).cloned());
-                let ok = vis.and_then(|v| gamez::texfx::write_mesh_vertices(&mut world.mdls, &v, 0, *k, bytes));
-                refused += ok.is_none() as usize;
-            }
-            if refused > 0 {
-                eprintln!("[ms] frame {}: {refused} of {} rippled meshes not written", f.frame_number, f.ripples.len());
-            }
-        }
         if std::env::var_os("MSTART_SKY_TRACE").is_some()
             && let Some(sky) = world.tree.children.iter().find(|c| c.name == b"sky")
         {
@@ -721,6 +703,28 @@ impl Scene {
                     if refused > 0 {
                         eprintln!("[ms] frame {}: {refused} texture effects refused", f.frame_number);
                     }
+                }
+                self.pipe.settle();
+                self.pipe.forget_reads();
+            }
+            // the water ripples' surfaces as the record has them (`[ms] Wv`: tick state) -- the
+            // vertex arrays as RenderWorld finds them, so after the texture effects' scrolls
+            if !f.ripples.is_empty() && std::env::var("MSTART_RIPPLES").map_or(true, |v| v != "0") {
+                let world = self.world.as_mut().unwrap();
+                fn find<'n>(n: &'n gamez::node::Node, name: &[u8]) -> Option<&'n gamez::node::Node> {
+                    if n.name == name {
+                        return Some(n);
+                    }
+                    n.children.iter().find_map(|c| find(c, name))
+                }
+                let mut refused = 0;
+                for (name, vi, k, bytes) in &f.ripples {
+                    let vis = world.tree.children.iter().find_map(|c| find(c, name.as_bytes())).and_then(|n| n.visuals.get(*vi).cloned());
+                    let ok = vis.and_then(|v| gamez::texfx::write_mesh_vertices(&mut world.mdls, &v, 0, *k, bytes));
+                    refused += ok.is_none() as usize;
+                }
+                if refused > 0 {
+                    eprintln!("[ms] frame {}: {refused} of {} rippled meshes not written", f.frame_number, f.ripples.len());
                 }
                 self.pipe.settle();
                 self.pipe.forget_reads();
