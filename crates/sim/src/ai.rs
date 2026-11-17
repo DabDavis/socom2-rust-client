@@ -1105,6 +1105,8 @@ pub struct SealFrame {
     /// lane S17: the suspended state (18) pushed onto the controller's stack (`P + 18 .. r 1 .. sub 0`) -- its
     /// OnSignal(0) stops the throttles (CAiSSuspended: StopThrottles(false)); true where the push came after
     /// the frame's `a` line (SetAiEnabled(false) from the mission's script, inside another entity's tick)
+    /// lane S17: the mode StateTick left (`[ai] <id> t`: the move's)
+    pub t_mode: Option<u8>,
     pub susp_push: Vec<bool>,
     pub stack_ops: Vec<(char, i32, Vec<i32>)>,
     /// lane S15: every CanPushAiState (`[ai] <id> Q`), in order
@@ -1223,6 +1225,7 @@ pub fn parse(log: &str) -> AiRecord {
                     sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
                 }
                 "g" => sf.g = group(&t[2..]),
+                "t" => sf.t_mode = t.get(3).and_then(|x| x.parse().ok()),
                 "k" => {
                     sf.ai_creeps += 1;
                     if sf.ai_creep_first.is_none() && t.len() >= 5 {
@@ -1652,6 +1655,10 @@ pub struct DriveReport {
     /// lane S17: PathFollowTick's stops that ended the path into mode 1 in the frame (p mode 3, g 1), and the
     /// frames with that change where ours did not end it (the record's)
     pub pft_ends: usize,
+    /// lane S17: PathFollowTick's empty-path stops after the state tick's route (the `t` line's mode 3)
+    pub empty_path_stops: usize,
+    /// lane S17: frames whose state tick's goal and look mode were ours (the `t` lines' record)
+    pub words_ours: usize,
     /// lane S17: frames whose throttles started from 0 for the suspended state's push (CAiSSuspended's signal 0)
     pub susp_stops: usize,
     pub pft_end_refused: usize,
@@ -1748,6 +1755,9 @@ pub struct Brain<'a> {
     pub tick: Option<(crate::tick::TickConsts, crate::alert::Consts)>,
     /// lane S17: the negative controls' switches (all off: the brain as written)
     pub neg: Neg,
+    /// lane S17: the goal and look mode StateTick leaves, ours (`crate::goal::state_tick_words` over the
+    /// record's calls, by frame and SEAL); None takes them from the `g` line
+    pub words: Option<&'a std::collections::HashMap<(usize, u32), (crate::goal::Goal, i32)>>,
 }
 
 /// Lane S17: a written piece of the brain turned back into what it replaced, each a negative control
@@ -1764,6 +1774,8 @@ pub struct Neg {
     pub pft_same_mode_only: bool,
     /// the suspended state's push (its signal 0's StopThrottles) not written
     pub susp_kept: bool,
+    /// PathFollowTick's empty-path arm after the state tick's route not written
+    pub empty_path_kept: bool,
 }
 
 impl Brain<'_> {
@@ -1826,15 +1838,26 @@ pub fn drive_with(
         // move and may set the goal, the look and the stack's word (teammate 4's PURSUE: a goal of kind 4
         // with a direction, s12-meetC frame 1128) -- the g line's, which the move does not write; the mode
         // unchanged
+        // lane S17: ours where the record has StateTick's `t` lines (the calls' arguments fed)
+        let ours_w = brain.and_then(|b| b.words).and_then(|w| w.get(&(f.n, id)));
+        if ours_w.is_some() {
+            r.words_ours += 1;
+        }
+        let gw = |gt: i32, pv: bool, dv: bool, gp: [f32; 3], gd: [f32; 3], tol: f32, lm: i32| match ours_w {
+            Some((w, m)) => (w.kind, w.pos_valid, w.dir_valid, w.pos, w.dir, w.tolerance, *m),
+            None => (gt, pv, dv, gp, gd, tol, lm),
+        };
+        let (wgt, wpv, wdv, wgp, wgd, wtol, wlm) =
+            gw(g.goal_type, g.pos_valid, g.dir_valid, g.goal_pos, g.goal_dir, g.tolerance, g.look_mode);
         let pg = if p.mode == g.mode {
             Group {
-                goal_type: g.goal_type,
-                pos_valid: g.pos_valid,
-                dir_valid: g.dir_valid,
-                goal_pos: g.goal_pos,
-                goal_dir: g.goal_dir,
-                tolerance: g.tolerance,
-                look_mode: g.look_mode,
+                goal_type: wgt,
+                pos_valid: wpv,
+                dir_valid: wdv,
+                goal_pos: wgp,
+                goal_dir: wgd,
+                tolerance: wtol,
+                look_mode: wlm,
                 ss: g.ss,
                 // the alert record's level word as the move reads it: after the alert tick (PreTick's,
                 // before the move: walker 23's level 2 dropped at s12-meetC frame 2512) and the line
@@ -1882,6 +1905,19 @@ pub fn drive_with(
         if g.mode == 3 && g.path_len == 0 && sf.ai_creep_first.is_some_and(|k| k.0) && !(brain.is_some_and(|b| b.neg.planning_not_navy) && p.bits & 2 != 0) {
             prev = [0.0; 4];
             r.planning_stops += 1;
+        }
+        // lane S17: the state tick routed into mode 3 on a path with no points and none planning (the `t` line's
+        // mode 3, the `g` line's 1 with no path, no creep): PathFollowTick's empty arm -- func_0056C080,
+        // StopThrottles(false), SetAiMode(1). Walker 23's PURSUE step 1 at s17-meetC frames 1289 and 1494
+        if sf.t_mode == Some(3)
+            && g.mode == 1
+            && g.path_len == 0
+            && sf.ai_creeps == 0
+            && sf.creeps == 0
+            && !brain.is_some_and(|b| b.neg.empty_path_kept)
+        {
+            prev = [0.0; 4];
+            r.empty_path_stops += 1;
         }
         let pft_frame = goals
             && rec.occ_lines > 0

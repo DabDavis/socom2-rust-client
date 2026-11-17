@@ -2,7 +2,7 @@
 //! (func_00556370) and the way past another SEAL (func_00557190) -- [`sim::tick`] -- held to the port's
 //! `[ai] <id> M` / `L` / `Y` lines (socom-port lane S13: `RUN_TIMEOUT=1800 PLAT_FPE_TRAP=1 PLAT_AI_TRACE=1
 //! PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_PT_TRACE=1 SIM=2 tools/sim_record.sh OUT test/sim_ai_meet5.pad`).
-//! SOCOM_TICK_RECS (default ~/.cache/socom-ai/s15-meet{C,D}: lane S15's, with the `[ai] Q` lines -- the pushes'
+//! SOCOM_TICK_RECS (default ~/.cache/socom-ai/s17-meet{C,D}: lane S17's (lane S15's lines and more), with the `[ai] Q` lines -- the pushes'
 //! answers ours -- and decomp e42ca05c's tracers). Records missing fail unless SIM_ALLOW_SKIP=1.
 use sim::{ai, alert, tick};
 
@@ -24,7 +24,7 @@ fn bits(a: &alert::Alert) -> (u32, u32, u8, i32, u32, u8, u32, u32, u8) {
 fn tick_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_TICK_RECS")
-        .unwrap_or_else(|_| ["s15-meetC", "s15-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let Some(mut disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;

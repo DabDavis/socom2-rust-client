@@ -2,7 +2,7 @@
 //! controller's stack or a state's own, the stack and its words after it) and `[ai] <id> Q` lines (every
 //! CanPushAiState with what it decides from) -- socom-port lane S15: `RUN_TIMEOUT=1800 PLAT_FPE_TRAP=1
 //! PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_PT_TRACE=1 SIM=2 tools/sim_record.sh OUT
-//! test/sim_ai_meet5.pad`. SOCOM_STACK_RECS (default ~/.cache/socom-ai/s15-meet{C,D}). Records missing
+//! test/sim_ai_meet5.pad`. SOCOM_STACK_RECS (default ~/.cache/socom-ai/s17-meet{C,D}). Records missing
 //! fail unless SIM_ALLOW_SKIP=1.
 use sim::stack::{self, Stacks};
 mod common;
@@ -11,7 +11,7 @@ mod common;
 fn stack_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STACK_RECS")
-        .unwrap_or_else(|_| ["s15-meetC", "s15-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("stack_record", &recs);
     let mut failed = Vec::new();
     for dir in recs.split(':') {

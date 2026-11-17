@@ -1,7 +1,7 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s15-meet{C,D}; lane S17),
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D}; lane S17),
 //! SOCOM_AI_IDS (default 6,8,23,3,4,5).
 use sim::{ai, aimap};
 
@@ -9,7 +9,7 @@ use sim::{ai, aimap};
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s15-meetC", "s15-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')
@@ -50,6 +50,7 @@ fn ai_brain_drive() {
             )
         }),
         neg: ai::Neg::default(),
+        words: None,
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -62,8 +63,14 @@ fn ai_brain_drive() {
         let log = String::from_utf8_lossy(&log);
         let rec = ai::parse(&log);
         println!("{dir}: {} frames, {} [ai] o lines", rec.frames.len(), rec.occ_lines);
+        // lane S17: StateTick's goal and look mode ours where the record has its `t` lines and the calls
+        let grec = sim::goal::parse(&log);
+        let lk = sim::goal::LookConsts::new(&ovl.zsealetc).expect("the look's constants");
         for &id in &ids {
             let srec = ai::seal_record(&log, id);
+            let words = sim::goal::state_tick_words(&grec, &lk, id, false);
+            let words_neg = sim::goal::state_tick_words(&grec, &lk, id, true);
+            let brain = ai::Brain { words: (words.t_lines > 0).then_some(&words.ours), ..brain };
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
@@ -96,6 +103,18 @@ fn ai_brain_drive() {
                 d.pos_first_diff,
                 d.pft_leg_first_diff
             );
+            if words.t_lines > 0 {
+                // and its negative control: ClearGoal left out of the calls
+                let bn = ai::Brain { words: Some(&words_neg.ours), ..brain };
+                let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
+                println!(
+                    "{dir} seal {id}: StateTick's words ours on {} frames (goal {}/{}, look {}/{} against the t lines); negative control (ClearGoal left out): thr {} quat {}",
+                    d.words_ours, words.goal_same, words.t_lines, words.look_same, words.t_lines, n.thr_same, n.quat_same
+                );
+                if words.goal_same != words.t_lines || words.look_same != words.t_lines {
+                    failed.push(format!("{dir} seal {id}: StateTick's words"));
+                }
+            }
             println!(
                 "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}; mode-4 creeps done {}; planning stops {}; alert tick (mode 6) agree {} first {:?} refused {:?}",
                 d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed, d.creep_rest, d.planning_stops, d.alert_agree, d.alert_first_diff, d.alert_refused
@@ -111,6 +130,7 @@ fn ai_brain_drive() {
                 alert: brain.alert,
                 tick: brain.tick,
                 neg: ai::Neg::default(),
+                words: None,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -129,6 +149,7 @@ fn ai_brain_drive() {
                 alert: brain.alert,
                 tick: brain.tick,
                 neg: ai::Neg { planning_not_navy: true, ..Default::default() },
+                words: None,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(
@@ -163,6 +184,16 @@ fn ai_brain_drive() {
                 "{dir} seal {id} negative control (the suspension's stop not written): stops {} (ours {}) stops taken {} (ours {}) thr {}",
                 n7.susp_stops, d.susp_stops, n7.thr_stop_taken, d.thr_stop_taken, n7.thr_same
             );
+            // and PathFollowTick's empty path after the state tick's route not written (walker 23, s17-meetC 1289, 1494)
+            let b8 = ai::Brain { neg: ai::Neg { empty_path_kept: true, ..Default::default() }, ..b7 };
+            let n8 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b8));
+            println!(
+                "{dir} seal {id} negative control (the empty path's stop not written): stops {} (ours {}) stops taken {} (ours {}) thr {}",
+                n8.empty_path_stops, d.empty_path_stops, n8.thr_stop_taken, d.thr_stop_taken, n8.thr_same
+            );
+            if d.thr_stop_taken != 0 {
+                failed.push(format!("{dir} seal {id}: the record's stops taken on {:?}", d.thr_stop_frames));
+            }
             // every SEAL reported before the test fails (lane S13)
             if d.pft_legs_differ != 0 {
                 failed.push(format!("{dir} seal {id}: the legs set"));
