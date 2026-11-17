@@ -307,6 +307,30 @@ pub fn dispatch(
     Ok(Move::Creep { walk: false })
 }
 
+/// AI_LOOK's AIL_NORMAL
+pub const AIL_NORMAL: i32 = 0;
+
+/// Lane S25: `CAiSFollow::SetHideLook` (OVL2 0x5FDAD0) -- the follower's hide look, set once (the follow's
+/// m_6c bit 1 then set): with it set already, true; else only while the look mode allows AIL_NORMAL
+/// (LookAllowed: no look of a higher mode holds), and then each arm's setter answers: the escortee's
+/// (team bit 0x20000) SetLookDirW(AIL_NORMAL, m_e8, exact) and a player master's SetLookDirW(AIL_NORMAL, the
+/// map direction func_00559580 gives) both pass the same mode test, so true; an AI master's -- its top state a
+/// HOLD with flag bit 5, active, the look at the hold's point (SetLookPosW(AIL_CORPSE), whose distance test
+/// reads the hold) -- refused, as is any other (false). `look_mode` the controller's m_look_mode as StateTick
+/// left it; `team` the SEAL's (the gate's); `master_ai` whether the master is driven by an AI.
+pub fn hide_look(m6c: u32, look_mode: i32, team: u32, master_ai: bool) -> Result<bool, &'static str> {
+    if m6c & 2 != 0 {
+        return Ok(true);
+    }
+    if !(AIL_NORMAL >= look_mode) {
+        return Ok(false);
+    }
+    if team & 0x20000 != 0 || !master_ai {
+        return Ok(true);
+    }
+    Err("SetHideLook toward an AI master's hold (its state not traced)")
+}
+
 /// `CSealCtrlAi::CreepTick`'s entry: with neither goal valid the throttles are stopped (StopThrottles(false):
 /// the goals and the throttles 0) and nothing else runs.
 pub fn creep_stops(goal_pos_valid: bool, goal_dir_valid: bool) -> bool {

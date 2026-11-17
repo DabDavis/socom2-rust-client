@@ -1153,6 +1153,8 @@ pub struct SealFrame {
     /// the frame's `a` line (SetAiEnabled(false) from the mission's script, inside another entity's tick)
     /// lane S17: the mode StateTick left (`[ai] <id> t`: the move's)
     pub t_mode: Option<u8>,
+    /// lane S25: the `t` line's look mode
+    pub t_look: Option<i32>,
     pub susp_push: Vec<bool>,
     pub stack_ops: Vec<(char, i32, Vec<i32>)>,
     /// lane S15: every CanPushAiState (`[ai] <id> Q`), in order
@@ -1271,7 +1273,11 @@ pub fn parse(log: &str) -> AiRecord {
                     sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
                 }
                 "g" => sf.g = group(&t[2..]),
-                "t" => sf.t_mode = t.get(3).and_then(|x| x.parse().ok()),
+                "t" => {
+                    sf.t_mode = t.get(3).and_then(|x| x.parse().ok());
+                    // lane S25: the look mode StateTick left (SetHideLook's LookAllowed)
+                    sf.t_look = t.iter().position(|x| *x == "look").and_then(|i| t.get(i + 1)).and_then(|x| x.parse().ok());
+                }
                 "k" => {
                     sf.ai_creeps += 1;
                     if sf.ai_creep_first.is_none() && t.len() >= 5 {
@@ -1773,6 +1779,15 @@ pub struct DriveReport {
     pub deaths: usize,
     /// lane S25: frames whose stamp (p and g) was ours
     pub stamps_ours: usize,
+    /// lane S25: SetHideLook's answers ours, those agreeing with the record's sign (a creep after it), the first not
+    pub hide_ours: usize,
+    pub hide_same: usize,
+    pub hide_first_diff: Option<(usize, String)>,
+    /// lane S25: MasterSees' mark carried: its first value fed, the frames it agrees with the F line, the marks set
+    pub mark_fed: usize,
+    pub mark_same: usize,
+    pub mark_first_diff: Option<(usize, String)>,
+    pub marks: usize,
     /// lane S25: CreepTick's SetAiMode(1) in a mode 4 StateTick entered (not the mode at PreTick's entry)
     pub creep_rest_entered: usize,
     pub air_1350_same: usize,
@@ -1866,6 +1881,12 @@ pub struct Neg {
     pub creep_entry_mode: bool,
     /// lane S25: OnDeath's zeroed throttles not written (the dead SEAL's held as they were)
     pub death_kept: bool,
+    /// lane S25: SetHideLook's answer not ours (lane S21's: the record's missing creep)
+    pub hide_fed: bool,
+    /// lane S25: SetHideLook's look test taken as passing (LookAllowed(AIL_NORMAL) always true)
+    pub hide_look_any: bool,
+    /// lane S25: MasterSees' mark never set (the range flag left as it started)
+    pub mark_unset: bool,
 }
 
 impl Brain<'_> {
@@ -1917,6 +1938,9 @@ pub fn drive_with(
     // lane S25: the body's push m_1350 carried frame to frame (Tick's run-down)
     let mut m1350: Option<[f32; 3]> = None;
     let mut last_aware: Option<[f32; 2]> = None;
+    // lane S25: the follow's m_6c bit 2 (MasterSees' mark) carried, and whether the last frame had the follow
+    let mut mark: Option<bool> = None;
+    let mut last_follow = false;
     let mut last_g_slide = false;
     let mut susp_after = false;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
@@ -2038,23 +2062,70 @@ pub fn drive_with(
         // lane S12: the follow's dispatch (mode 6: func_005FAE70 after CAiSFollow::Tick) -- MasterSees is true
         // unless the master is the player (func_005FD150's sight test): the master an AI when the record
         // traces it as one this frame
+        // lane S25: MasterSees' mark (the follow's m_6c bit 2: SetFlag(4, !sees) by the hold's MasterSees(mark), read
+        // back as func_005FD150's range flag `!(m_6c & 4)`) carried frame to frame -- its first value the F line's,
+        // the follow's entry (signal 0: m_6c = 8) clearing it -- and held to each F line's word
+        if let Some(fl) = sf.follow.as_ref() {
+            let rec_mark = fl.m6c & 4 != 0;
+            match mark {
+                None => {
+                    r.mark_fed += 1;
+                    mark = Some(rec_mark);
+                }
+                Some(_) if !last_follow => mark = Some(false),
+                _ => {}
+            }
+            if mark == Some(rec_mark) {
+                r.mark_same += 1;
+            } else {
+                r.mark_first_diff.get_or_insert((f.n, format!("ours {mark:?}, the F line's m_6c {:x}", fl.m6c)));
+            }
+        }
+        last_follow = sf.follow.is_some();
+        let mark_now = mark;
         let follow_move = sf.follow_disp.map(|(has, creep, hold, gpv)| {
             let af = by_n.get(&f.n);
             let sees = match sf.gate {
-                // lane S13: MasterSees' gate (`fg`) and func_005FD150 from its M line's inputs (ours)
+                // lane S13: MasterSees' gate (`fg`) and func_005FD150 from its M line's inputs (ours) -- lane S25: its
+                // range flag ours (the mark)
                 Some(gt) if !gt.asks() => Some(true),
-                Some(_) => sf
-                    .sights
-                    .iter()
-                    .find(|m| m.caller == 1)
-                    .map(|m| crate::tick::sight(&crate::tick::SightConsts::default(), m)),
+                Some(_) => sf.sights.iter().find(|m| m.caller == 1).map(|m| {
+                    let mut m = m.clone();
+                    if let Some(k) = mark_now {
+                        m.b = !k;
+                    }
+                    crate::tick::sight(&crate::tick::SightConsts::default(), &m)
+                }),
                 None => sf
                     .follow
                     .as_ref()
                     .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true)),
             };
-            crate::follow::dispatch(has, creep, hold, gpv, sees, None)
+            // lane S25: SetHideLook's answer ours (asked only in the hold with the master not seeing): the follow's
+            // flag word (its m_6c: the F line's, the follow's own) and the look mode StateTick left (ours where
+            // the words are, else the t line's), the escort bit and whether the master is an AI (the gate's)
+            let hide = if brain.is_some_and(|b| b.neg.hide_fed) {
+                None
+            } else {
+                match (sf.follow.as_ref(), ours_w.map(|w| w.1).or(sf.t_look), sf.gate) {
+                    (Some(fl), Some(look), Some(gt)) => {
+                        let master_ai = af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).is_some();
+                        let look = if brain.is_some_and(|b| b.neg.hide_look_any) { crate::follow::AIL_NORMAL } else { look };
+                        crate::follow::hide_look(fl.m6c, look, gt.team, master_ai).ok()
+                    }
+                    _ => None,
+                }
+            };
+            (crate::follow::dispatch(has, creep, hold, gpv, sees, hide), sees, hold && !creep && sf.gate.is_some_and(|g| g.asks()))
         });
+        // the hold's MasterSees(mark = true) asked func_005FD150: the mark set to its answer's negation
+        if let Some((_, Some(sees), true)) = follow_move
+            && !brain.is_some_and(|b| b.neg.mark_unset)
+        {
+            mark = Some(!sees);
+            r.marks += 1;
+        }
+        let follow_move = follow_move.map(|x| x.0);
         // lane S25: in mode 6 PathFollowTick is the follow's hold with the master seeing (func_005FAE70) -- not
         // run where the dispatch stops the throttles or creeps (teammates 4 and 5 at s21-meetC frame 2164: the
         // master not seeing, SetHideLook false, the path left unpopped)
@@ -2301,6 +2372,15 @@ pub fn drive_with(
             match fm {
                 Ok(m) => {
                     r.follow_disp += 1;
+                    // lane S25: SetHideLook ours -- the record's sign of its answer: a CreepTick after it (`k`)
+                    if matches!(m, crate::follow::Move::HideCreep | crate::follow::Move::Stop) && sf.follow_disp.is_some_and(|x| x.0 && !x.1 && x.2) {
+                        r.hide_ours += 1;
+                        if (m == crate::follow::Move::HideCreep) == (sf.ai_creeps > 0) {
+                            r.hide_same += 1;
+                        } else {
+                            r.hide_first_diff.get_or_insert((f.n, format!("ours {m:?}, the record's creeps {}", sf.ai_creeps)));
+                        }
+                    }
                     let creeping = matches!(m, crate::follow::Move::Creep { .. } | crate::follow::Move::HideCreep);
                     // the goal as CSealCtrlAi::CreepTick found it (its `k` line: the creep may clear it after)
                     let (gp, gd) = sf.ai_creep_first.map_or((p.pos_valid, p.dir_valid), |k| (k.1, k.2));

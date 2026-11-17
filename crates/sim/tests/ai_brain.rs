@@ -138,9 +138,17 @@ fn ai_brain_drive() {
                 d.velw_fudged
             );
             println!(
-                "{dir} seal {id}: the air (lane S25) frames {} pushes {} take-offs fed {} m_1350 run down {} first {:?}; mode-6 PathFollowTicks the follow refused {}; the stamp ours on {} frames ({}/{} checks)",
-                d.air_frames, d.air_pushes, d.air_takeoffs, d.air_1350_same, d.air_1350_first_diff, d.follow_no_pft, d.stamps_ours, st.same, st.checks
+                "{dir} seal {id}: the air (lane S25) frames {} pushes {} take-offs fed {} m_1350 run down {} first {:?}; mode-6 PathFollowTicks the follow refused {}; the stamp ours on {} frames ({}/{} checks); SetHideLook ours {} (the record's sign {}) first {:?}; hold stops fed {}; MasterSees' mark {}/{} (fed {}, set {}) first {:?}",
+                d.air_frames, d.air_pushes, d.air_takeoffs, d.air_1350_same, d.air_1350_first_diff, d.follow_no_pft, d.stamps_ours, st.same, st.checks,
+                d.hide_ours, d.hide_same, d.hide_first_diff, d.follow_hide_stops,
+                d.mark_same, d.mark_same + usize::from(d.mark_first_diff.is_some()), d.mark_fed, d.marks, d.mark_first_diff
             );
+            if d.mark_first_diff.is_some() {
+                failed.push(format!("{dir} seal {id}: MasterSees' mark first {:?}", d.mark_first_diff));
+            }
+            if d.hide_same != d.hide_ours {
+                failed.push(format!("{dir} seal {id}: SetHideLook {}/{} first {:?}", d.hide_same, d.hide_ours, d.hide_first_diff));
+            }
             // lane S25's negative controls, each where its piece ran: the follow's PathFollowTick whatever its
             // dispatch, the air's turn cut and m_1350 push left out, CreepTick's SetAiMode(1) on the entry mode,
             // OnDeath's zeroed throttles not written
@@ -149,13 +157,15 @@ fn ai_brain_drive() {
                 ("the air's turn cut and push left out", d.air_frames + d.air_pushes, ai::Neg { air_kept: true, ..Default::default() }),
                 ("CreepTick's SetAiMode(1) on the entry mode", d.creep_rest_entered, ai::Neg { creep_entry_mode: true, ..Default::default() }),
                 ("OnDeath's zeroing not written", d.deaths, ai::Neg { death_kept: true, ..Default::default() }),
+                ("SetHideLook's look test passing", d.hide_ours, ai::Neg { hide_look_any: true, ..Default::default() }),
+                ("MasterSees' mark never set", d.marks, ai::Neg { mark_unset: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;
                 }
                 let bn = ai::Brain { neg, ..brain };
                 let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
-                let parted = n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
+                let parted = n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
                 println!(
                     "{dir} seal {id}: negative control ({what}, ran {ran}): legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
                     n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
