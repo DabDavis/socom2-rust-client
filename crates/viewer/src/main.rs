@@ -880,10 +880,12 @@ impl Scene {
             // frame with the texture effects' dt), the surfaces drawn by the last frame's
             // RenderWorld; each recorded [ms] Wv array compared with this side's. MSTART_RIPPLES=rec
             // writes the record's arrays instead, =0 neither
-            let rmode = std::env::var("MSTART_RIPPLES").unwrap_or_default();
-            if rmode != "rec" && rmode != "0" {
+            // (rec15v, without [ms] Wt: every frame from the first, the texture effects' dt -- its
+            // 15 surfaces' arrays equal to the record's at every [ms] Wv frame)
+            let rmode = std::env::var("MSTART_RIPPLES").unwrap_or_else(|_| "compute".into());
+            if rmode == "compute" {
                 let has_wt = self.rec_has_wt;
-                let dt = if has_wt { f.ripple_dt } else { f.ticks.last().map(|t| t.1).filter(|_| k > 0) };
+                let dt = if has_wt { f.ripple_dt } else { f.ticks.last().map(|t| t.1) };
                 self.ripple_frame(f.frame_number, dt);
                 if !f.ripples.is_empty() {
                     self.ripple_check(f);
