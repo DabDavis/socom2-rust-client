@@ -87,9 +87,11 @@ fn mzanim_record() {
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
-        let n = run(dir, true, true).unwrap();
-        println!("{d}: negative controls -- the next walk's dT: {} of {} walks ({:?}); the ring a frame late: {} of {} post ticks differ", n.agreed, n.walks, n.err, n.post_bad, n.post_bad + n.post_eq);
+        let n = run(dir, true, false).unwrap();
+        println!("{d}: negative control, each walk the next walk's dT: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
         assert!(n.agreed < n.walks, "{d}: the dT control should diverge");
+        let n = run(dir, false, true).unwrap();
+        println!("{d}: negative control, the ring a frame late: {} of {} post ticks differ", n.post_bad, n.post_bad + n.post_eq);
         assert!(n.post_bad > 0, "{d}: the stale ring should differ");
     }
 }
