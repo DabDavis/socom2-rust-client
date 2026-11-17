@@ -89,6 +89,9 @@ pub trait Host {
     fn rand(&mut self) -> Option<i32> {
         None
     }
+    /// `CZAnim::State(5 or 1)`'s particle sources let go of (func_00329AB0: each one still
+    /// emitting or fading shut off), before its sounds, lights and called anims.
+    fn stop_particles(&mut self, _z: &mut Zanim, _a: usize) {}
     /// Before an anim's scheduler task runs (`AnimSchedulerTick`): what the game's code did to it
     /// since (a record's pause, its valves).
     fn before_task(&mut self, _z: &mut Zanim, _a: usize) {}
@@ -936,7 +939,9 @@ impl Zanim {
             cleanup = true;
         }
         if state == 5 || state == 1 {
-            // particles, sounds, lights: none modelled; the called anims stopped
+            // the particle sources shut off (the host's); sounds, lights: none modelled; the
+            // called anims stopped
+            host.stop_particles(self, a);
             self.stop_anims(host, a);
         }
         if matches!(state, 1 | 2 | 5) {

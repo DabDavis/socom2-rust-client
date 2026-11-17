@@ -98,6 +98,26 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     o
 }
 
+/// BuildMTW of a host node: its matrix through each parent's, the world's own last; a `Named`
+/// node's matrix as fed.
+pub fn node_world_matrix(tree: &Node, nodes: &Nodes, n: NodeId) -> Option<[f32; 16]> {
+    match nodes.places.get(n)? {
+        Place::Named(k) => nodes.named.get(k).copied(),
+        Place::World(p) => {
+            let mut m = at(tree, p)?.matrix();
+            for d in (0..p.len()).rev() {
+                let parent = at(tree, &p[..d])?;
+                if d == 0 {
+                    break;
+                }
+                m = mul(&m, &parent.matrix());
+            }
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
 /// One line of the record's ZAnim trace (`[fe] C`), with its `[fe] R` when the record has them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecLine {
@@ -147,9 +167,35 @@ pub struct RecFrame {
     /// word's halves) and the brightness ring (index, 16 floats).
     pub e: Option<([u32; 4], i32, [f32; 16])>,
     /// `[pt] M` (lane M9): each Particle::Source::Tick of the frame's CCoreState tick (after the
-    /// walk and RenderWorld): the source's pointer, the rand draws before and after, its 78 words
-    /// before the tick.
-    pub pt: Vec<(u32, u64, Option<u64>, Vec<u32>)>,
+    /// walk and RenderWorld).
+    pub pt: Vec<PtLine>,
+    /// `[ms] W` (lane M10 reads it): the world camera's matrix and its far plane
+    /// (tag_CAMERA_PARAMS' word 12) at the frame's RenderWorld.
+    pub cam: Option<[f32; 16]>,
+    pub cam_far: Option<f32>,
+    /// `[ms] N`: each SEAL's root (its name and matrix) at the frame.
+    pub seals: Vec<(String, [f32; 16])>,
+    /// `[ms] Pe`: the particle buffer Particle::Render filled (draw type, tint, texture name, the
+    /// words: colour 4, scale, depth, the instance's m_10 4 and m_pos 4, the source's streak 2).
+    pub pe: Vec<(i32, i32, String, Vec<u32>)>,
+    /// `[ms] Zr`: rand's draws and state at the frame's RandomizeOverlay, and its pixel count.
+    pub zr: Option<(u64, u64, u64)>,
+    /// `[ms] Zc`: the draws since the last Zr by caller (the port's host return addresses).
+    pub zc: Vec<(u32, u64)>,
+    /// `[ms] Ce`: zVid.frameTime at the frame.
+    pub frame_time: Option<f32>,
+}
+
+/// `[pt] M`: the source's pointer, the rand draws before, the dT, its 78 words before; the draws
+/// and words after (`None`: a source that was shutting off).
+#[derive(Clone, Debug, Default)]
+pub struct PtLine {
+    pub ptr: u32,
+    pub d0: u64,
+    pub dt: f32,
+    pub before: Vec<u32>,
+    pub d1: Option<u64>,
+    pub after: Option<Vec<u32>>,
 }
 
 /// `[ms] Ep`.
@@ -270,7 +316,12 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if !started {
                 continue;
             }
-            cur.frame = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let w: Vec<&str> = r.split(' ').collect();
+            cur.frame = w.first().and_then(|x| x.parse().ok()).unwrap_or(0);
+            if w.len() >= 1 + 16 + 36 {
+                cur.cam = Some(std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0))));
+                cur.cam_far = hexw(w[17 + 12]).map(f32::from_bits);
+            }
             has_t |= !cur.tasks.is_empty();
             cur.walked = if has_t { !cur.tasks.is_empty() } else { cur.wt.is_some() };
             cur.dt = cur.tasks.first().map_or(cur.wt.unwrap_or(0.0), |t| t.1);
@@ -301,13 +352,68 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if w.len() < 3 + 78 {
                 continue;
             }
-            let after = (b != "-").then(|| b.split(' ').next().and_then(|x| u64::from_str_radix(x, 16).ok())).flatten();
-            out.last_mut().unwrap().pt.push((
-                hexw(w[0]).unwrap_or(0),
-                u64::from_str_radix(w[1], 16).unwrap_or(0),
-                after,
-                w[3..3 + 78].iter().filter_map(|x| hexw(x)).collect(),
+            let bw: Vec<&str> = b.split(' ').collect();
+            let d1 = (bw[0] != "-").then(|| u64::from_str_radix(bw[0], 16).ok()).flatten();
+            out.last_mut().unwrap().pt.push(PtLine {
+                ptr: hexw(w[0]).unwrap_or(0),
+                d0: u64::from_str_radix(w[1], 16).unwrap_or(0),
+                dt: hexf(w[2]).unwrap_or(0.0),
+                before: w[3..3 + 78].iter().filter_map(|x| hexw(x)).collect(),
+                d1,
+                after: d1.map(|_| bw[1..].iter().take(78).filter_map(|x| hexw(x)).collect()),
+            });
+        } else if let Some(r) = l.strip_prefix("[ms] N ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() < 18 {
+                continue;
+            }
+            let m: [f32; 16] = std::array::from_fn(|k| f32::from_bits(hexw(w[2 + k]).unwrap_or(0)));
+            out.last_mut().unwrap().seals.push((w[0].to_string(), m));
+        } else if let Some(r) = l.strip_prefix("[ms] Pe ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() < 4 {
+                continue;
+            }
+            out.last_mut().unwrap().pe.push((
+                w[1].parse().unwrap_or(-1),
+                w[2].parse().unwrap_or(-1),
+                w[3].to_string(),
+                w[4..].iter().filter_map(|x| hexw(x)).collect(),
             ));
+        } else if let Some(r) = l.strip_prefix("[ms] Zc ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            out.last_mut().unwrap().zc = r
+                .split(' ')
+                .filter_map(|x| {
+                    let (a, n) = x.split_once(':')?;
+                    Some((u32::from_str_radix(a, 16).ok()?, n.parse().ok()?))
+                })
+                .collect();
+        } else if let Some(r) = l.strip_prefix("[ms] Ce ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            out.last_mut().unwrap().frame_time = r.split(' ').nth(1).and_then(hexw).map(f32::from_bits);
+        } else if let Some(r) = l.strip_prefix("[ms] Zr ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() < 4 {
+                continue;
+            }
+            let draws = w[1].split_once(':').and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+            if let (Some(d), Ok(st), Ok(px)) = (draws, u64::from_str_radix(w[2], 16), w[3].parse()) {
+                out.last_mut().unwrap().zr = Some((d, st, px));
+            }
         } else if let Some(r) = l.strip_prefix("[ms] Ep ") {
             if !started {
                 continue;
@@ -617,256 +723,17 @@ pub fn brightness(ring: &[f32; 16], index: i32, n: u32) -> f32 {
     }
 }
 
-/// A particle source's settings as `Particle::Source`'s 0x138 bytes (words), as the defaults
-/// (`func_0032AB20` and the constructor) and PARTICLE_SOURCE (`zAnimParticleSourceTick`) set them;
-/// what the source's properties object takes (accel, friction, wind, fades, priority, the
-/// sequences, the model) is not in these words. `unknown` marks words this side cannot set: a
-/// point through a node it has no matrix for, a rand draw, the camera's far plane.
-#[derive(Clone, Debug)]
-pub struct PSource {
-    pub w: [u32; 78],
-    pub unknown: Vec<usize>,
-    pub active: bool,
-}
+/// `[ms] Zc`'s callers this side computes (the port build's host return addresses, addr2line on
+/// build/link/socom of rec18v's build): RandomizeOverlay, WindOffset, Range::Get and Source::Tick's
+/// own rand call.
+pub const ZC_OVERLAY: u32 = 0x83acbbe;
+pub const ZC_WIND: u32 = 0x83337c2;
+pub const ZC_RANGE_GET: u32 = 0x839e518;
+pub const ZC_SOURCE_TICK: u32 = 0x839ce1c;
 
-/// The words a source's settings occupy (byte offsets / 4): compared with the record's.
-pub const PSOURCE_WORDS: [usize; 50] = [
-    0x10 / 4, 0x14 / 4, 0x18 / 4, 0x1C / 4, 0x20 / 4, 0x24 / 4, 0x28 / 4, 0x2C / 4, 0x30 / 4, 0x34 / 4, 0x38 / 4, 0x3C / 4,
-    0x48 / 4, 0x4C / 4, 0x54 / 4, 0x58 / 4, 0x5C / 4, 0x60 / 4, 0x64 / 4, 0x68 / 4, 0x6C / 4, 0x70 / 4, 0x74 / 4, 0x78 / 4,
-    0x7C / 4, 0x80 / 4, 0x84 / 4, 0x88 / 4, 0x8C / 4, 0x90 / 4, 0x94 / 4, 0x98 / 4, 0x9C / 4, 0xA0 / 4, 0xA4 / 4, 0xA8 / 4,
-    0xAC / 4, 0xB0 / 4, 0xB4 / 4, 0xB8 / 4, 0xBC / 4, 0xC0 / 4, 0xC4 / 4, 0xC8 / 4, 0xCC / 4, 0xD0 / 4, 0xD4 / 4, 0xD8 / 4,
-    0x40 / 4, 0x1C / 4,
-];
-
-impl PSource {
-    /// `func_0032A800` / `func_0032AB20`: the defaults (the ranges the .data's 0 and 1: perturb
-    /// 0..0, radius, life and age 1? -- read off the record's first source instead: `ranges`).
-    pub fn new() -> PSource {
-        let mut w = [0u32; 78];
-        let f = |x: f32| x.to_bits();
-        w[0x24 / 4] = f(1.0); // m_streakLen
-        w[0x28 / 4] = f(0.3); // m_streakFade
-        w[0x1C / 4] = f(1.0); // m_period
-        w[0x20 / 4] = f(1.0); // m_invPeriod
-        w[0x40 / 4] = -1i32 as u32; // m_numPeriods
-        w[0x48 / 4] = 1; // m_number
-        // 0x14: _14[0..3] = 1, m_freezable (0x17) = 1; 0x18: m_landmark 0, m_doAgeLOD 1,
-        // m_doSpawnLOD 1, m_distInterval 0
-        w[0x14 / 4] = 0x0101_0101;
-        w[0x18 / 4] = 0x0001_0100;
-        // m_distance (the camera's far plane squared) and the ranges (the .data's eighteen
-        // floats): unknown until a command sets them
-        let mut unknown = vec![0x4C / 4];
-        unknown.extend((0x60 / 4..0x90 / 4).chain(0xAC / 4..0xDC / 4));
-        // the rotation ranges: the defaults leave them as the heap had them (set for ROTATED
-        // only, the one type that reads them)
-        unknown.extend(0x2C / 4..0x3C / 4);
-        PSource { w, unknown, active: false }
-    }
-
-    fn setb(&mut self, off: usize, v: u8) {
-        let k = off / 4;
-        let sh = (off % 4) * 8;
-        self.w[k] = self.w[k] & !(0xFF << sh) | (v as u32) << sh;
-    }
-
-    fn setf(&mut self, off: usize, v: f32) {
-        self.w[off / 4] = v.to_bits();
-        self.unknown.retain(|&k| k != off / 4);
-    }
-
-    fn unknown_at(&mut self, off: usize) {
-        if !self.unknown.contains(&(off / 4)) {
-            self.unknown.push(off / 4);
-        }
-    }
-
-    /// `zAnimParticleSourceTick` on the source words (`rec`: the command's record; `arg_pnt` the
-    /// anim's point argument of a type; `node_world` the command's node's place, when known).
-    pub fn command(&mut self, rec: &[u8], arg_pnt: &dyn Fn(u8) -> Option<[f32; 3]>, node_world: Option<[f32; 3]>) {
-        let w = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
-        let h = |o: usize| u16::from_le_bytes([rec[o], rec[o + 1]]);
-        let f = |o: usize| f32::from_bits(w(o));
-        let (flags, flags2) = (w(4), w(8));
-        let ty = rec[0x13] & 0xF;
-        if flags & 1 != 0 {
-            let on = flags & 2 != 0;
-            if self.active != on {
-                self.active = on;
-            }
-        }
-        if ty != 4 {
-            self.setb(0x3C, ty);
-            if ty == 3 {
-                let o = h(0xD0) as usize;
-                if o > 0 {
-                    self.setf(0x24, f(o));
-                    self.setf(0x28, f(o + 4));
-                }
-            } else if ty == 1 {
-                let o = h(0xCE) as usize;
-                let v = if o > 0 { [f(o), f(o + 4), f(o + 8), f(o + 12)] } else { [0.0; 4] };
-                for (k, x) in v.iter().enumerate() {
-                    self.setf(0x2C + 4 * k, *x);
-                }
-            }
-        }
-        let mut pos = [0.0f32; 3];
-        let mut moved = false;
-        let mut unknown_pos = false;
-        if flags & 8 != 0 {
-            if let Some(p) = arg_pnt(5) {
-                pos = [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]];
-                moved = true;
-            }
-        }
-        if flags & 4 != 0 {
-            pos = [pos[0] + f(0x14), pos[1] + f(0x18), pos[2] + f(0x1C)];
-            moved = true;
-        }
-        if flags & 0x20 != 0 {
-            match node_world {
-                Some(p) => pos = [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]],
-                None => unknown_pos = true,
-            }
-            moved = true;
-        }
-        if moved && flags2 & 8 != 0 && h(0xC4) > 0 {
-            unknown_pos = true; // the position's rand draws
-        }
-        if moved {
-            for k in 0..3 {
-                if unknown_pos {
-                    self.unknown_at(0x54 + 4 * k);
-                } else {
-                    self.setf(0x54 + 4 * k, pos[k]);
-                }
-            }
-        }
-        let scale = |v: [f32; 3], s: f32| [v[0] * s, v[1] * s, v[2] * s];
-        if flags2 & (2 | 0x40 | 0x100) != 0 {
-            // a velocity from the call's arguments (a velocity, a direction, a plane)
-            let v = if flags2 & 2 != 0 { arg_pnt(7).map(|a| scale(a, f(0x20))) } else { None };
-            for k in 0..3 {
-                match v {
-                    Some(v) => self.setf(0x90 + 4 * k, v[k]),
-                    None => self.unknown_at(0x90 + 4 * k),
-                }
-            }
-        } else if flags & 0x40 != 0 {
-            for k in 0..3 {
-                self.setf(0x90 + 4 * k, f(0x20 + 4 * k));
-            }
-        }
-        if flags2 & 0x284 != 0 {
-            if flags2 & 4 != 0 {
-                if let Some(a) = arg_pnt(7) {
-                    let v = scale(a, f(0x2C));
-                    for k in 0..3 {
-                        self.setf(0x9C + 4 * k, v[k]);
-                    }
-                }
-            } else {
-                for k in 0..3 {
-                    self.unknown_at(0x9C + 4 * k);
-                }
-            }
-        } else if flags & 0x80 != 0 {
-            for k in 0..3 {
-                self.setf(0x9C + 4 * k, f(0x2C + 4 * k));
-            }
-        }
-        if flags2 & 0x10 != 0 {
-            self.setb(0xA8, (flags2 & 0x20 != 0) as u8);
-        }
-        if flags2 & 0x80000 != 0 {
-            self.setb(0xA9, 1);
-        }
-        let ranges = [
-            (0x100, 0xAC, 0x38),
-            (0x200, 0xB4, 0x40),
-            (0x400, 0xBC, 0x48),
-            (0x800, 0x60, 0x50),
-            (0x1000, 0x68, 0x58),
-            (0x2000, 0x70, 0x60),
-            (0x100000, 0xC4, 0x9C),
-            (0x200000, 0xD4, 0xA4),
-            (0x400000, 0xCC, 0xAC),
-        ];
-        for (bit, at, from) in ranges {
-            if flags & bit != 0 {
-                self.setf(at, f(from));
-                self.setf(at + 4, f(from + 4));
-            }
-        }
-        if flags & 0x4000 != 0 || flags & 0x8000 != 0 {
-            self.setb(0x1B, (flags & 0x4000 != 0) as u8);
-            let p = f(0x80);
-            self.setf(0x1C, p);
-            self.setf(0x20, 1.0 / p);
-        }
-        if flags2 & 1 != 0 {
-            let n = h(0xC6) as i16 as i32;
-            self.w[0x40 / 4] = n as u32;
-            self.setb(0x17, (n == -1) as u8);
-        }
-        if flags & 0x10000 != 0 {
-            self.w[0x48 / 4] = rec[0xE] as u32;
-        }
-        if flags2 & 0x100000 != 0 {
-            self.w[0x10 / 4] = h(0xD2) as i16 as i32 as u32;
-        }
-        if flags2 & 0x1000 != 0 {
-            let d = f(0xD8);
-            self.setf(0x4C, d * d);
-        }
-        if flags2 & 0x2000 != 0 {
-            self.setb(0x18, (flags2 & 0x4000 != 0) as u8);
-        }
-        if flags2 & 0x8000 != 0 {
-            self.setb(0x19, (flags2 & 0x10000 != 0) as u8);
-        }
-        if flags2 & 0x20000 != 0 {
-            self.setb(0x1A, (flags2 & 0x40000 != 0) as u8);
-        }
-        if flags & 0x8000_0000 != 0 {
-            for (k, at) in [0x78usize, 0x80, 0x88].iter().enumerate() {
-                self.setf(*at, f(0x68 + 8 * k));
-                self.setf(at + 4, f(0x6C + 8 * k));
-            }
-        }
-    }
-
-    /// The settings words that differ from a record's source words (unknown ones skipped; the
-    /// period count 0x40 is the tick's too: compared only on a source's first tick).
-    pub fn differs(&self, rec: &[u32], first: bool) -> Vec<usize> {
-        let mut out = vec![];
-        for &k in PSOURCE_WORDS.iter().take(48) {
-            if self.unknown.contains(&k) || rec.get(k).is_none() {
-                continue;
-            }
-            // the draw type's byte and 0xA8's two flags (the rest padding: the heap's)
-            let mask = match k * 4 {
-                0x3C => 0xFF,
-                0xA8 => 0xFFFF,
-                _ => 0xFFFF_FFFF,
-            };
-            if self.w[k] & mask != rec[k] & mask {
-                out.push(k * 4);
-            }
-        }
-        if first && self.w[0x10] != rec[0x10] {
-            out.push(0x40);
-        }
-        out
-    }
-}
-
-impl Default for PSource {
-    fn default() -> Self {
-        PSource::new()
-    }
-}
+/// WIND's command id in this build (node_world.cpp's RegisterAnimCommands registers it after the
+/// core set and the camera's: the port's trace names 0x4B WIND).
+pub const WIND: u16 = 0x4B;
 
 /// What the record gave and this side computed.
 #[derive(Clone, Debug, Default)]
@@ -885,6 +752,8 @@ pub struct Stats {
     pub paused_fed: BTreeMap<String, usize>,
     /// Valves set from the record's `[fe] v` (by name).
     pub valves_fed: BTreeMap<String, usize>,
+    /// Walks run with the camera node's matrix the record's (`[ms] W`).
+    pub camera_fed: usize,
     /// Lines in the frames run, and those equal in the walk's own order.
     pub lines: usize,
     pub in_order: usize,
@@ -901,9 +770,11 @@ pub struct MHost<'a> {
     pub used: BTreeMap<String, usize>,
     pub queues: BTreeMap<String, Vec<usize>>,
     pub stats: &'a mut Stats,
-    /// The particle sources' settings (by anim and source name) and those made this walk.
-    pub sources: &'a mut BTreeMap<(usize, u8), PSource>,
-    pub new_sources: Vec<(usize, u8)>,
+    /// The particle system, the anims' sources in it (by anim and source name) and those made
+    /// this walk.
+    pub ps: &'a mut crate::particles::System,
+    pub sources: &'a mut BTreeMap<(usize, u8), usize>,
+    pub new_sources: Vec<usize>,
     /// Per anim name: its tasks run this walk (the record's `[fe] T` of the same rank).
     pub task_seen: BTreeMap<String, usize>,
     /// Commands this side runs itself even where a handler could be fed (none: all modelled
@@ -1138,28 +1009,19 @@ impl Host for MHost<'_> {
         true
     }
     fn world_matrix(&self, n: NodeId) -> Option<[f32; 16]> {
-        match self.nodes.places.get(n)? {
-            Place::Named(k) => self.nodes.named.get(k).copied(),
-            Place::World(p) => {
-                // BuildMTW: the node's matrix through each parent's, the world's own last
-                let mut m = at(self.tree, p)?.matrix();
-                for d in (0..p.len()).rev() {
-                    let parent = at(self.tree, &p[..d])?;
-                    if d == 0 {
-                        break;
-                    }
-                    m = mul(&m, &parent.matrix());
-                }
-                Some(m)
-            }
-            _ => None,
-        }
+        node_world_matrix(self.tree, self.nodes, n)
     }
     fn matrix(&self, n: NodeId) -> Option<[f32; 16]> {
         if let Some(Place::Named(k)) = self.nodes.places.get(n) {
             return self.nodes.named.get(k).copied();
         }
         self.node(n).map(|x| x.matrix())
+    }
+    fn stop_particles(&mut self, _z: &mut Zanim, a: usize) {
+        let mine: Vec<usize> = self.sources.iter().filter(|(k, _)| k.0 == a).map(|(_, &s)| s).collect();
+        for s in mine {
+            self.ps.shut_off(s);
+        }
     }
     fn before_task(&mut self, z: &mut Zanim, a: usize) {
         let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else { return };
@@ -1236,23 +1098,38 @@ impl Host for MHost<'_> {
     fn other(&mut self, z: &mut Zanim, ty: u16, pc: usize, dt: &mut f32) -> Option<bool> {
         let (name, seq, rel) = z.cur_cmd()?;
         if ty == 0x1B && !self.feeds(z, ty) {
-            // PARTICLE_SOURCE (zAnimParticleSourceTick) on the source's settings
+            // PARTICLE_SOURCE (zAnimParticleSourceTick): GetParticleSource (made on first use,
+            // appended to Source::list), then the command onto the source
             let a = z.cur_anim?;
             let b = &z.anims[a].seq;
             let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
             let (name, node) = (rec[0xC], rec[0xD]);
             let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
-            let node_world = if flags & 0x20 != 0 {
-                z.get_node(self, a, node as usize, false).and_then(|n| self.world_matrix(n)).map(|m| [m[12], m[13], m[14]])
-            } else {
-                None
+            let node_id = if flags & 0x30 != 0 { z.get_node(self, a, node as usize, false) } else { None };
+            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.world_matrix(n)).map(|m| [m[12], m[13], m[14]]) } else { None };
+            let s = match self.sources.get(&(a, name)) {
+                Some(&s) => s,
+                None => {
+                    let s = self.ps.create();
+                    self.sources.insert((a, name), s);
+                    self.new_sources.push(s);
+                    s
+                }
             };
-            if !self.sources.contains_key(&(a, name)) {
-                self.sources.insert((a, name), PSource::new());
-                self.new_sources.push((a, name));
-            }
             let args = |t: u8| z.arg_pnt(a, t);
-            self.sources.get_mut(&(a, name)).unwrap().command(&rec, &args, node_world);
+            let tex = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
+            let model = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
+            if let Err(e) = self.ps.command(s, &rec, &args, if flags & 0x10 != 0 { node_id } else { None }, node_world, &tex, &model) {
+                z.refused.get_or_insert(e);
+            }
+            return Some(true);
+        }
+        if ty == WIND && !self.feeds(z, ty) {
+            // WIND (CWind::CmdTickWind) on the world's wind
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            self.ps.wind.command(&rec);
             return Some(true);
         }
         if ty == 0x22 && !self.feeds(z, ty) {
@@ -1315,13 +1192,29 @@ pub struct Mission {
     pub feed_anims: Vec<String>,
     /// The first divergence (frame, what).
     pub diverged: Option<(u32, String)>,
-    /// The particle sources' settings, the record's source each is (`[pt] M`'s pointer), and the
-    /// comparisons: (ticks whose settings words agree, differ, sources not matched to the record's).
-    pub sources: BTreeMap<(usize, u8), PSource>,
-    pub source_ptr: BTreeMap<(usize, u8), u32>,
+    /// The particle system (lane M10), the anims' sources in it, the record's source each is
+    /// (`[pt] M`'s pointer, by source index), and the comparisons ([`PStats`]).
+    pub ps: crate::particles::System,
+    pub sources: BTreeMap<(usize, u8), usize>,
+    pub source_ptr: BTreeMap<usize, u32>,
     pub ptrs_seen: std::collections::HashSet<u32>,
-    pub source_check: (usize, usize, usize, usize),
-    pub source_diffs: Vec<String>,
+    pub pstats: PStats,
+    /// lodLevelLimits / ageRateLimits (SetDynamicLOD's tables: `Instance::ageFactor` by the
+    /// lodLevel valve), from the image (`set_image`).
+    pub age_rates: Option<[(i32, f32); 5]>,
+    /// The SEAL each `#seal` argument node stands for (the game's StartRipple passes the SEAL:
+    /// matched by place at its source's first tick -- fed).
+    pub seal_args: BTreeMap<Vec<u8>, String>,
+    pub seal_arg_n: usize,
+    /// Whether the rand stream is this side's since the last overlay (the census's chain).
+    pub rand_chain: bool,
+    /// The last frame's camera matrix (`[ms] W`).
+    pub last_cam: Option<[f32; 16]>,
+    /// The last Particle::Render's buffer (its frame): what the viewer draws.
+    pub drawn: Option<(u32, Vec<crate::particles::Drawn>)>,
+    pub others_after_overlay: u64,
+    /// zVid.frameTime of each RenderWorld since the last RandomizeOverlay (the wind's steps).
+    pub wind_dt: Vec<f32>,
 }
 
 impl Mission {
@@ -1371,8 +1264,16 @@ impl Mission {
             sources: BTreeMap::new(),
             source_ptr: BTreeMap::new(),
             ptrs_seen: Default::default(),
-            source_check: (0, 0, 0, 0),
-            source_diffs: vec![],
+            ps: crate::particles::System::new(None),
+            pstats: PStats::default(),
+            age_rates: None,
+            seal_args: BTreeMap::new(),
+            seal_arg_n: 0,
+            wind_dt: vec![],
+            rand_chain: false,
+            last_cam: None,
+            drawn: None,
+            others_after_overlay: 0,
             feed_anims: std::env::var("MZ_FEED_ANIMS")
                 .unwrap_or_else(|_| "camera_jiggle".into())
                 .split(',')
@@ -1394,6 +1295,7 @@ impl Mission {
             stats: &mut m.stats,
             feed_types: &[],
             feed_anims: &[],
+            ps: &mut m.ps,
             sources: &mut m.sources,
             new_sources: vec![],
         };
@@ -1409,11 +1311,30 @@ impl Mission {
     /// record shows them), every task ticked at the walk's dT, the lines compared. `Err` at the
     /// first divergence.
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        if rec.cam_far.is_some() {
+            self.ps.far = rec.cam_far;
+        }
+        // the node universe's camera at the walk: the last frame's camera ([ms] W of the
+        // RenderWorld before this walk -- the camera ticks after the scheduler's anims, so the walk
+        // reads it a frame behind: translate_sky's sky in [ms] V lags W by one) -- fed, the camera's
+        // tether is the simulation's; MZ_CAMERA=now this frame's (a negative control), =unit none
+        let mode = std::env::var("MZ_CAMERA").unwrap_or_default();
+        let cam = if mode == "now" { rec.cam } else { self.last_cam };
+        if let Some(c) = cam
+            && mode != "unit"
+        {
+            self.nodes.named.insert(b"camera".to_vec(), c);
+            self.stats.camera_fed += 1;
+        }
+        if rec.cam.is_some() {
+            self.last_cam = rec.cam;
+        }
         if !rec.walked {
             if !rec.lines.is_empty() {
                 return Err(format!("frame {}: lines but no walk", rec.frame));
             }
-            return Ok(());
+            // a paused walk: RenderWorld and the particles' tick still run
+            return self.particle_frame(tree, assets, rec);
         }
         let mut queues: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, l) in rec.lines.iter().enumerate() {
@@ -1421,6 +1342,15 @@ impl Mission {
         }
         let feed = std::mem::take(&mut self.feed_types);
         let fanims = std::mem::take(&mut self.feed_anims);
+        // anims whose particle sources the record shows shutting off at this frame's tick
+        let shut_anims: std::collections::HashSet<usize> = self
+            .sources
+            .iter()
+            .filter(|(_, si)| {
+                self.source_ptr.get(si).is_some_and(|p| rec.pt.iter().any(|l| l.ptr == *p && l.before.get(75).is_some_and(|w| w & 0xFF != 0)))
+            })
+            .map(|(k, _)| k.0)
+            .collect();
         let mut host = MHost {
             tree,
             assets,
@@ -1433,6 +1363,7 @@ impl Mission {
             stats: &mut self.stats,
             feed_types: &feed,
             feed_anims: &fanims,
+            ps: &mut self.ps,
             sources: &mut self.sources,
             new_sources: vec![],
         };
@@ -1488,7 +1419,10 @@ impl Mission {
                         while at < ours.len() {
                             let a = ours[at];
                             at += 1;
-                            let fits = first.is_none_or(|l| self.z.seq_running(a, l.seq) && self.z.seq_pc(a, l.seq) == Some(l.pc));
+                            // a copy whose particle sources the record shows shutting off this frame
+                            // is the one the game stopped (the SEAL out of the water)
+                            let shut = shut_anims.contains(&a);
+                            let fits = !shut && first.is_none_or(|l| self.z.seq_running(a, l.seq) && self.z.seq_pc(a, l.seq) == Some(l.pc));
                             if fits {
                                 keep.push(a);
                                 break;
@@ -1506,7 +1440,16 @@ impl Mission {
                 }
                 if let Some(a) = self.z.get_anim(n.as_bytes()) {
                     for _ in 0..fresh.len() {
-                        if self.z.activate(&mut host, a, None).is_some() {
+                        // a SEAL's water ripple (CZSeal's StartRipple) is activated on the SEAL: its
+                        // node argument (250), here a stand-in bound to a SEAL by place at its
+                        // sources' first tick
+                        let args = n.contains("ripple_anim").then(|| {
+                            let name = format!("#seal{}", self.seal_arg_n).into_bytes();
+                            self.seal_arg_n += 1;
+                            host.nodes.named.insert(name.clone(), crate::particles::IDENTITY);
+                            vec![exec::Arg::Node(250, host.nodes.id(Place::Named(name)))]
+                        });
+                        if self.z.activate(&mut host, a, args).is_some() {
                             *host.stats.activated.entry(n.to_string()).or_default() += 1;
                         }
                     }
@@ -1573,18 +1516,11 @@ impl Mission {
         self.stats.computed += mine.len();
 
         set_valves(&mut self.z, &mut self.stats, &rec.valves_after);
-        // an anim stopped lets go of its sources (State(5)/State(1): deleted, shut off): a later
-        // activation makes new ones
-        let gone: Vec<(usize, u8)> = self.sources.keys().filter(|k| !matches!(self.z.anims[k.0].state, 2..=4)).copied().collect();
-        for k in gone {
-            self.sources.remove(&k);
-            self.source_ptr.remove(&k);
-        }
         // the sources made this walk are the record's new pointers this frame, in order
         let mut fresh: Vec<u32> = vec![];
-        for (p, ..) in &rec.pt {
-            if !self.ptrs_seen.contains(p) && !fresh.contains(p) {
-                fresh.push(*p);
+        for l in &rec.pt {
+            if !self.ptrs_seen.contains(&l.ptr) && !fresh.contains(&l.ptr) {
+                fresh.push(l.ptr);
             }
         }
         if fresh.len() == made.len() {
@@ -1592,36 +1528,353 @@ impl Mission {
                 self.source_ptr.insert(*k, *p);
             }
         } else {
-            self.source_check.2 += made.len();
+            self.pstats.unmatched += made.len();
         }
-        let first: std::collections::HashSet<u32> = fresh.iter().copied().collect();
         self.ptrs_seen.extend(fresh);
-        for (k, p) in &self.source_ptr {
-            for (q, _, _, words) in rec.pt.iter().filter(|x| x.0 == *p) {
-                if words.first().is_some_and(|w| w & 0xFF == 0) {
-                    // the source off: Source::Tick (not modelled) resets a spent source to the
-                    // defaults (func_0032AB20) -- this side's settings follow, not compared
-                    let s = self.sources.get_mut(k).unwrap();
-                    if s.active {
-                        *s = PSource::new();
-                        self.source_check.3 += 1;
-                    }
-                    continue;
-                }
-                let d = self.sources[k].differs(words, first.contains(q));
-                if d.is_empty() {
-                    self.source_check.0 += 1;
+        self.particle_frame(tree, assets, rec)
+    }
+}
+/// The particles against the record (lane M10).
+#[derive(Clone, Debug, Default)]
+pub struct PStats {
+    /// Sources made here not matched to a record pointer.
+    pub unmatched: usize,
+    /// Source ticks whose words before / after agree (known bits), and differ.
+    pub before: (usize, usize),
+    pub after: (usize, usize),
+    /// Ticks whose rand draws (before, after) agree, and differ.
+    pub draws: (usize, usize),
+    /// Ticks refused (a word not known: the reason in `first`), and sources set to the record's
+    /// words after a refusal or a difference (fed, counted).
+    pub refused: usize,
+    pub resynced: usize,
+    /// Frames whose source list differs from the record's (order, count).
+    pub list_bad: usize,
+    /// Render: frames whose buffer agrees whole, differs; elements equal, differing.
+    pub frames: (usize, usize),
+    pub elems: (usize, usize),
+    pub render_refused: usize,
+    /// Elements not compared: their instance pulled toward a wind not known.
+    pub elems_unknown: usize,
+    /// The rand state set from the record (frames); the ripple nodes' places fed (ticks).
+    pub rand_fed: usize,
+    pub seals_bound: usize,
+    /// The overlay's place in the stream (`[ms] Zr`) as this side's census reached it: equal,
+    /// differing; the draws of other callers fed (`[ms] Zc`: the AI's, the jukebox's, the walk's).
+    pub zr: (usize, usize),
+    pub others_fed: u64,
+    /// Sources shut off where the record shows the game's code did it after the walk.
+    pub shut_fed: usize,
+    /// The first divergences, in order.
+    pub first: Vec<String>,
+}
+
+impl PStats {
+    fn note(&mut self, s: String) {
+        if self.first.len() < 30 {
+            self.first.push(s);
+        }
+    }
+}
+
+impl Mission {
+    /// The image's tables the particles read: func_0032AB20's range defaults, SetDynamicLOD's.
+    pub fn set_image(&mut self, ftscore: &overlay::Overlay) {
+        self.ps.defaults = crate::particles::range_defaults(ftscore);
+        self.age_rates = crate::particles::age_rates(ftscore);
+    }
+
+    /// The frame's particles after its walk: Particle::Render (RenderWorld's) against `[ms] Pe`,
+    /// then Particle::Tick (CCoreState's: the instances, then every source) against `[pt] M`.
+    pub fn particle_frame(&mut self, tree: &mut Node, _assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        use crate::particles::off;
+        let Some(cam) = rec.cam else { return Ok(()) };
+        if std::env::var("MZ_PT").is_ok_and(|v| v == "0") {
+            return Ok(());
+        }
+        self.ps.far = rec.cam_far;
+        // the node universe's camera: the frame's (fed)
+        self.nodes.named.insert(b"camera".to_vec(), cam);
+        let campos = [cam[12], cam[13], cam[14]];
+        // RenderWorld's CWorld::Update: the wind ticked by zVid.frameTime, its three draws the
+        // stream's last before the frame's RandomizeOverlay (MZ_WIND_AT=n: n draws earlier)
+        // RenderWorld's CWorld::Update: the wind ticked by zVid.frameTime (`[ms] Ce`), three draws
+        // each. In a frame with a RandomizeOverlay the frame's ticks are the stream's last draws
+        // before it (`[ms] Zr`); in a paused stretch (no overlay) each RenderWorld's tick is queued
+        // and they are placed as the last draws before the next particle tick (`[pt] M`) or overlay
+        // -- the order the records show (AI, jukebox, then the wind). MZ_WIND_AT=n: n draws earlier
+        if let Some(t) = rec.frame_time {
+            self.wind_dt.push(t);
+        }
+        let rec_rand = std::env::var("MZ_RAND").is_ok_and(|v| v == "rec");
+        let back: u64 = std::env::var("MZ_WIND_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let ticks = self.wind_dt.len() as u64;
+        // where the frame's wind draws start: the per-frame census (default) continues this side's
+        // stream -- the draws since the last particle tick that are not this side's (the AI's, the
+        // jukebox's, the walk's random commands: `[ms] Zc` by caller, fed) then the wind's; at
+        // the record's first overlay, after a paused stretch, or with MZ_RAND=rec the stream is
+        // set from the record
+        let start = match rec.zr {
+            Some((zd, zst, _)) => {
+                let computed = [ZC_OVERLAY, ZC_WIND, ZC_RANGE_GET, ZC_SOURCE_TICK];
+                let others: u64 = rec.zc.iter().filter(|x| !computed.contains(&x.0)).map(|x| x.1).sum::<u64>().saturating_sub(std::mem::take(&mut self.others_after_overlay));
+                if !rec_rand && self.rand_chain {
+                    let d = self.ps.rand.draws + others;
+                    self.pstats.others_fed += others;
+                    Some((d, crate::tick::lcg_jump(self.ps.rand.state, others)))
                 } else {
-                    self.source_check.1 += 1;
-                    if self.source_diffs.len() < 10 {
-                        let an = self.z.anim_name(k.0).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
-                        let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", self.sources[k].w[o / 4], words[o / 4])).collect();
-                        self.source_diffs.push(format!("frame {}: {an} source {} ({p:x}): {}", rec.frame, k.1, pairs.join(" ")));
+                    let n = 3 * ticks + back;
+                    self.pstats.rand_fed += 1;
+                    Some((zd - n, crate::tick::lcg_jump(zst, n.wrapping_neg())))
+                }
+            }
+            None => rec.pt.first().map(|f| {
+                // a paused stretch's particle tick: the record's place (the AI's and the jukebox's
+                // draws of the stretch are not split by frame)
+                self.pstats.rand_fed += 1;
+                self.rand_chain = false;
+                let n = 3 * ticks + back;
+                let st = crate::tick::lcg_jump(self.ps.rand.state, f.d0.wrapping_sub(self.ps.rand.draws));
+                (f.d0 - n, crate::tick::lcg_jump(st, n.wrapping_neg()))
+            }),
+        };
+        if let Some((d, st)) = start {
+            let dts = std::mem::take(&mut self.wind_dt);
+            let mut r = crate::particles::Rand { state: st, draws: d };
+            if self.ps.wind_known {
+                if dts.len() > 1 {
+                    self.pstats.note(format!("frame {}: {} wind ticks placed before draw {}", rec.frame, dts.len(), d + 3 * dts.len() as u64));
+                }
+                for dt in dts {
+                    if let Err(e) = self.ps.wind.tick(dt, &mut r) {
+                        self.pstats.note(format!("frame {}: the wind refused: {e}", rec.frame));
+                        self.ps.wind_known = false;
                     }
+                }
+            } else {
+                for _ in 0..3 * dts.len() {
+                    r.next();
+                }
+            }
+            match rec.zr {
+                Some((zd, zst, px)) => {
+                    // the overlay's draws (CPipe::RandomizeOverlay: one per pixel)
+                    if r.draws == zd && r.state == zst {
+                        self.pstats.zr.0 += 1;
+                    } else {
+                        self.pstats.zr.1 += 1;
+                        self.pstats.note(format!("frame {}: {} draws here at the overlay, {zd} in the record", rec.frame, r.draws));
+                        r = crate::particles::Rand { state: zst, draws: zd };
+                    }
+                    self.rand_chain = true;
+                    r.state = crate::tick::lcg_jump(r.state, px);
+                    r.draws += px;
+                    // others' draws between the overlay and the particle tick (an AI's: Zc lumps
+                    // them with the next window's) -- fed, and taken off the next window's
+                    if let Some(f) = rec.pt.first() {
+                        if f.d0 > r.draws && !rec_rand {
+                            let gap = f.d0 - r.draws;
+                            self.others_after_overlay = gap;
+                            self.pstats.others_fed += gap;
+                            r.state = crate::tick::lcg_jump(r.state, gap);
+                            r.draws += gap;
+                        }
+                    }
+                    self.ps.rand = r;
+                }
+                None => self.ps.rand = r,
+            }
+        }
+        // Particle::Render
+        match self.ps.render(campos, &mut |_| None) {
+            Err(e) => {
+                self.pstats.render_refused += 1;
+                self.pstats.note(format!("frame {}: render refused: {e}", rec.frame));
+            }
+            Ok(el) => {
+                self.drawn = Some((rec.frame, self.ps.drawn(&el)));
+                let mut ok = el.len() == rec.pe.len();
+                if !ok {
+                    self.pstats.note(format!("frame {}: {} particles buffered here, {} in the record", rec.frame, el.len(), rec.pe.len()));
+                }
+                for (i, (e, r)) in el.iter().zip(&rec.pe).enumerate() {
+                    let it = &self.ps.insts[e.inst];
+                    if !it.known {
+                        self.pstats.elems_unknown += 1;
+                        continue;
+                    }
+                    let src = &self.ps.sources[e.source];
+                    let ty = src.byte(off::DRAW_TYPE) as i32;
+                    let tex = e.tex.as_ref().map_or("-".to_string(), |t| String::from_utf8_lossy(t).into_owned());
+                    let mut mine: Vec<Option<u32>> = e.color.iter().map(|c| Some(c.to_bits())).collect();
+                    mine.push(Some(e.scale.to_bits()));
+                    mine.push(Some(e.depth.to_bits()));
+                    for k in 0..4 {
+                        // m_10: read by a streaked or rotated draw only (xyz)
+                        mine.push(if (ty == 1 || ty == 3) && k < 3 { it.m10[k] } else { None });
+                    }
+                    for k in 0..4 {
+                        mine.push((k < 3).then(|| it.pos[k].to_bits()));
+                    }
+                    let eq = ty == r.0
+                        && src.i(off::TINT) == r.1
+                        && tex == r.2
+                        && mine.iter().zip(&r.3).all(|(a, b)| a.is_none_or(|a| a == *b));
+                    if eq {
+                        self.pstats.elems.0 += 1;
+                    } else {
+                        self.pstats.elems.1 += 1;
+                        if ok {
+                            self.pstats.note(format!(
+                                "frame {} element {i}: here ty {ty} {tex} {:08x?}, the record's ty {} {} {:08x?}",
+                                rec.frame,
+                                mine.iter().map(|x| x.unwrap_or(0)).collect::<Vec<_>>(),
+                                r.0,
+                                r.2,
+                                &r.3[..r.3.len().min(14)]
+                            ));
+                        }
+                        ok = false;
+                    }
+                }
+                if ok {
+                    self.pstats.frames.0 += 1;
+                } else {
+                    self.pstats.frames.1 += 1;
+                }
+            }
+        }
+        // Particle::Tick
+        let Some(first) = rec.pt.first() else { return Ok(()) };
+        self.ps.ref_pos = campos;
+        if let (Some(t), Some(v)) = (self.age_rates, self.z.valve_by_name(b"lodLevel")) {
+            let val = self.z.valves[v].value as i32;
+            if let Some(&(_, f)) = t.iter().find(|x| x.0 == val) {
+                self.ps.age_factor = if crate::particles::nc("age1") { 1.0 } else { f };
+            }
+        }
+        let dt = first.dt;
+        if let Err(e) = self.ps.instances_tick(dt) {
+            self.pstats.note(format!("frame {}: the instances' tick refused: {e}", rec.frame));
+            return Ok(());
+        }
+        let ptr_of: BTreeMap<u32, usize> = self.source_ptr.iter().map(|(&s, &p)| (p, s)).collect();
+        let order: Vec<usize> = (0..self.ps.sources.len()).filter(|&s| !self.ps.sources[s].deleted).collect();
+        let theirs: Vec<Option<usize>> = rec.pt.iter().map(|l| ptr_of.get(&l.ptr).copied()).collect();
+        if theirs.iter().map(|x| x.unwrap_or(usize::MAX)).collect::<Vec<_>>() != order {
+            self.pstats.list_bad += 1;
+            self.pstats.note(format!("frame {}: the source list {order:?} here, the record's {theirs:?}", rec.frame));
+        }
+        for (l, s) in rec.pt.iter().zip(theirs) {
+            let Some(s) = s else { continue };
+            // the game's code stopped the source's anim after the walk (a SEAL out of the water:
+            // its ripple's StopRipple), before this tick: the shut-off fed
+            if l.before.get(75).is_some_and(|w| w & 0xFF != 0) && self.ps.sources[s].byte(off::SHUTTING_OFF) == 0 && self.ps.live_source(s) {
+                self.ps.shut_off(s);
+                self.pstats.shut_fed += 1;
+            }
+            let d = self.ps.sources[s].differs(&l.before);
+            if d.is_empty() {
+                self.pstats.before.0 += 1;
+            } else {
+                self.pstats.before.1 += 1;
+                let src = &self.ps.sources[s];
+                let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", src.w[o / 4], l.before[o / 4])).collect();
+                self.pstats.note(format!("frame {}: source {s} ({:x}) before its tick: {}", rec.frame, l.ptr, pairs.join(" ")));
+            }
+            if self.ps.rand.draws != l.d0 {
+                self.pstats.draws.1 += 1;
+                self.pstats.note(format!("frame {}: source {s}: {} draws here before its tick, {} in the record", rec.frame, self.ps.rand.draws, l.d0));
+                self.ps.rand.state = crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws));
+                self.ps.rand.draws = l.d0;
+            }
+            // the node's world matrix; a SEAL's stand-in bound by place on its first tick
+            let node = self.ps.sources[s].node;
+            if let Some(n) = node {
+                if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
+                    if k.starts_with(b"#seal") {
+                        // the game's ripple node (the SEAL's x and z, the water's height: the SEAL
+                        // simulation's): placed where the record's m_oldPosW after the tick says, less
+                        // the offset, unrotated (fed, counted)
+                        let off3 = self.ps.sources[s].p3(off::OFFSET);
+                        match l.after.as_ref() {
+                            Some(a) => {
+                                let mut m = crate::particles::IDENTITY;
+                                for c in 0..3 {
+                                    let want = f32::from_bits(a[1 + c]);
+                                    let mut t = want - off3[c];
+                                    for _ in 0..4 {
+                                        let got = off3[c] + t;
+                                        if got == want {
+                                            break;
+                                        }
+                                        t = if got < want { f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { 1 } else { u32::MAX })) } else { f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { u32::MAX } else { 1 })) };
+                                    }
+                                    m[12 + c] = t;
+                                }
+                                self.nodes.named.insert(k.clone(), m);
+                                self.pstats.seals_bound += 1;
+                            }
+                            None => {
+                                self.nodes.named.remove(&k);
+                            }
+                        }
+                    }
+                }
+            }
+            let mtw = node.and_then(|n| node_world_matrix(tree, &self.nodes, n));
+            let shutting = l.after.is_none();
+            match self.ps.source_tick(s, dt, mtw) {
+                Err(e) => {
+                    self.pstats.refused += 1;
+                    self.pstats.note(format!("frame {}: source {s} ({:x}) refused: {e}", rec.frame, l.ptr));
+                    self.resync(s, l);
+                }
+                Ok(()) => {
+                    if let Some(d1) = l.d1 {
+                        if self.ps.rand.draws == d1 {
+                            self.pstats.draws.0 += 1;
+                        } else {
+                            self.pstats.draws.1 += 1;
+                            self.pstats.note(format!("frame {}: source {s} ({:x}): {} draws here after its tick, {} in the record", rec.frame, l.ptr, self.ps.rand.draws, d1));
+                        }
+                    }
+                    if let Some(a) = &l.after {
+                        let d = self.ps.sources[s].differs(a);
+                        if d.is_empty() {
+                            self.pstats.after.0 += 1;
+                        } else {
+                            self.pstats.after.1 += 1;
+                            let src = &self.ps.sources[s];
+                            let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", src.w[o / 4], a[o / 4])).collect();
+                            self.pstats.note(format!("frame {}: source {s} ({:x}) after its tick: {}", rec.frame, l.ptr, pairs.join(" ")));
+                            self.resync(s, l);
+                        }
+                    } else if !shutting {
+                        self.pstats.after.0 += 1;
+                    }
+                }
+            }
+            if let Some(d1) = l.d1 {
+                if self.ps.rand.draws != d1 {
+                    self.ps.rand.state = crate::tick::lcg_jump(self.ps.rand.state, d1.wrapping_sub(self.ps.rand.draws));
+                    self.ps.rand.draws = d1;
                 }
             }
         }
         Ok(())
+    }
+
+    /// A source set to the record's words after its tick (fed: counted in `resynced`).
+    fn resync(&mut self, s: usize, l: &PtLine) {
+        let Some(a) = &l.after else { return };
+        let src = &mut self.ps.sources[s];
+        for k in 0..crate::particles::WORDS {
+            let m = crate::particles::compare_mask(k);
+            src.w[k] = src.w[k] & !m | a[k] & m;
+            src.known[k] |= m;
+        }
+        self.pstats.resynced += 1;
     }
 }
 

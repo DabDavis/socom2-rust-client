@@ -17,6 +17,7 @@ struct Run {
     post_eq: usize,
     post_bad: usize,
     err: Option<String>,
+    p: client::mzanim::PStats,
 }
 
 fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
@@ -31,8 +32,13 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     let log = dir.join("run.log");
     let valves = client::mzanim::read_fe_valves(&log).ok()?;
     let mut m = client::mzanim::Mission::new(&mz, &cz, &valves, &mut world.tree, &mut eng.assets);
+    {
+        let mut d2 = oracle::disc()?;
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
+        m.set_image(&ovl.ftscore);
+    }
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
-    let mut r = Run { walks: rec.len(), agreed: 0, lines: 0, inst_eq: 0, inst_bad: 0, post_eq: 0, post_bad: 0, err: None };
+    let mut r = Run { walks: rec.len(), agreed: 0, lines: 0, inst_eq: 0, inst_bad: 0, post_eq: 0, post_bad: 0, err: None, p: Default::default() };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
         if shift && let Some(n) = rec.get(k + 1) {
@@ -59,6 +65,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
             }
         }
     }
+    r.p = m.pstats.clone();
     Some(r)
 }
 
@@ -87,6 +94,26 @@ fn mzanim_record() {
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
+        // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
+        // rand stream's census at every overlay
+        let p = &r.p;
+        println!(
+            "{d}: particles: source ticks before {}/{} after {}/{} draws {}/{}; buffer {} frames equal / {} differ, {} elements equal / {} differ; overlay's place {}/{} (others fed {}); {:?}",
+            p.before.0, p.before.0 + p.before.1, p.after.0, p.after.0 + p.after.1, p.draws.0, p.draws.0 + p.draws.1,
+            p.frames.0, p.frames.1, p.elems.0, p.elems.1, p.zr.0, p.zr.0 + p.zr.1, p.others_fed, &p.first[..p.first.len().min(5)]
+        );
+        assert!(p.before.0 > 0 && p.before.1 == 0 && p.after.1 == 0 && p.draws.1 == 0 && p.refused == 0, "{d}: the sources' ticks");
+        assert!(p.frames.0 > 0 && p.frames.1 == 0 && p.elems.1 == 0 && p.elems_unknown == 0, "{d}: the particle buffer");
+        assert!(p.zr.0 > 0 && p.zr.1 == 0, "{d}: the rand census");
+        // negative controls: the instance list appended at its tail; the perturbations drawn out of
+        // order; a distance-interval source's phase by time (each set alone, in turn)
+        for nc in ["tail", "order", "dist"] {
+            unsafe { std::env::set_var("MZ_NC", nc) };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control {nc}: buffer elements {} equal / {} differ, source ticks after {} differ", n.p.elems.0, n.p.elems.1, n.p.after.1);
+            assert!(n.p.elems.1 > 0, "{d}: the {nc} control should differ");
+        }
         let n = run(dir, true, false).unwrap();
         println!("{d}: negative control, each walk the next walk's dT: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
         assert!(n.agreed < n.walks, "{d}: the dT control should diverge");
