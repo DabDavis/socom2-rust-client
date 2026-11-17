@@ -586,11 +586,11 @@ impl<'a> Frame<'a> {
     /// `CPipe::RenderAtom(node)` and `PrepareAtom` for a world entity.
     fn render_atom(&mut self, node: &'a Node) -> R<()> {
         self.tr(1, Some(&node.name));
-        // (m_Opacity: the constructor's 1.0 on every node here)
+        // (m_Opacity: the constructor's 1.0 on every node but a ZAnim's faded instance)
         let f = node.flags();
         self.atom_flags = f;
-        self.atom_opacity = 1.0;
-        if f & F_HAS_VISUALS == 0 {
+        self.atom_opacity = node.opacity;
+        if f & F_HAS_VISUALS == 0 || node.opacity < 0.007_812_5 {
             return Ok(());
         }
         if f & F_APPLY_CLIP != 0 && !self.cam.can_see_region(1 << (f >> 13 & 0x1F)) {

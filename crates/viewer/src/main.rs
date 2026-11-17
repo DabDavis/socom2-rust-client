@@ -432,7 +432,87 @@ impl Scene {
 
     /// A recorded mission frame's poses on the SEALs made at the start (by name): each tree
     /// applied, its world child replaced, the pipeline's palette for it seeded again.
+    /// The world's ZAnim instances (`[ms] I`, lane M8: CZAnim::CreateInstanceNode's
+    /// `<model>:zanim_instance`, a CreateXRef -- a new node with the model its child -- added to the
+    /// world): made here when the record first shows one (its model instanced under a node of
+    /// that name, a world child placed in the grid), then every frame each node of its tree posed,
+    /// switched and faded as the record has it (the ZAnim's tick: its sequence is not run here); a
+    /// root the frame does not list is switched off. MSTART_ZINST=0: none made.
+    fn zanim_instances(&mut self, f: &mission::Frame) {
+        if std::env::var("MSTART_ZINST").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let world = self.world.as_mut().unwrap();
+        let roots: Vec<usize> = (0..f.zinst.len()).filter(|&i| f.zinst[i].depth == 0).collect();
+        let mut seen = vec![];
+        for (k, &r) in roots.iter().enumerate() {
+            let end = roots.get(k + 1).copied().unwrap_or(f.zinst.len());
+            let tree = &f.zinst[r..end];
+            let name = tree[0].name.as_bytes();
+            let at = match world.tree.children.iter().position(|c| c.name == name) {
+                Some(i) => i,
+                None => {
+                    let model = name.strip_suffix(b":zanim_instance").unwrap_or(name);
+                    let Some(m) = self.engine.assets.find_model(model) else {
+                        eprintln!("[ms] {}: no model {}", tree[0].name, String::from_utf8_lossy(model));
+                        continue;
+                    };
+                    let Some(inst) = self.engine.assets.instance_of(m) else {
+                        eprintln!("[ms] {}: CreateInstance refused", tree[0].name);
+                        continue;
+                    };
+                    let mut n = gamez::node::Node::new(gamez::node::Kind::Node, name.to_vec(), [0; gamez::node::PARAMS]);
+                    n.set_ty(3);
+                    n.children.push(inst);
+                    world.tree.children.push(n);
+                    eprintln!("[ms] frame {}: {} made (the port's child {} of {})", f.frame_number, tree[0].name, tree[0].index, tree[0].count);
+                    world.tree.children.len() - 1
+                }
+            };
+            seen.push(at);
+            let node = &mut world.tree.children[at];
+            let old = node.matrix();
+            let mut nodes: Vec<&mut gamez::node::Node> = vec![];
+            fn pre<'n>(n: &'n mut gamez::node::Node, out: &mut Vec<&'n mut gamez::node::Node>) {
+                let p: *mut gamez::node::Node = n;
+                // SAFETY: each node is pushed once and its children are distinct nodes
+                out.push(unsafe { &mut *p });
+                for c in &mut n.children {
+                    pre(c, out);
+                }
+            }
+            pre(node, &mut nodes);
+            if nodes.len() != tree.len() {
+                eprintln!("[ms] frame {}: {}: {} nodes here, the record's {}", f.frame_number, tree[0].name, nodes.len(), tree.len());
+            }
+            for (n, z) in nodes.into_iter().zip(tree) {
+                if n.name != z.name.as_bytes() && z.depth > 0 {
+                    eprintln!("[ms] {}: node {} here, {} in the record", tree[0].name, String::from_utf8_lossy(&n.name), z.name);
+                }
+                n.set_matrix(&z.matrix);
+                let mut fl = n.flags() & !(gamez::node::F_ACTIVE | gamez::node::F_HAS_VISUALS | gamez::node::F_HAS_MESH);
+                fl |= if z.active { gamez::node::F_ACTIVE } else { 0 };
+                fl |= if z.has_visuals { gamez::node::F_HAS_VISUALS } else { 0 };
+                fl |= if z.has_mesh { gamez::node::F_HAS_MESH } else { 0 };
+                n.set_flags(fl);
+                n.opacity = z.opacity;
+            }
+            let node = &world.tree.children[at];
+            let (mm, bb) = (node.matrix(), node.children.first().map(|c| c.bbox()).unwrap_or([0.0; 6]));
+            if old != mm || !world.cells.cells.iter().any(|c| c.atoms.contains(&at)) {
+                world.cells.remove(at);
+                world.cells.insert(at, &mm, &bb);
+            }
+        }
+        for (i, c) in world.tree.children.iter_mut().enumerate() {
+            if c.name.ends_with(b":zanim_instance") && !seen.contains(&i) {
+                c.set_flags(c.flags() & !gamez::node::F_ACTIVE);
+            }
+        }
+    }
+
     fn mission_pose(&mut self, f: &mission::Frame) {
+        self.zanim_instances(f);
         let world = self.world.as_mut().unwrap();
         world.camera = Some(Ok(f.params));
         // the character sets' other nodes as the frame's TestFOV found them (`[ms] V`: tick
