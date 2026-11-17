@@ -1,7 +1,7 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D}; lane S17),
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} and lane S19's s19-meet{C,D}),
 //! SOCOM_AI_IDS (default 6,8,23,3,4,5).
 use sim::{ai, aimap};
 
@@ -9,7 +9,7 @@ use sim::{ai, aimap};
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')
@@ -51,6 +51,7 @@ fn ai_brain_drive() {
         }),
         neg: ai::Neg::default(),
         words: None,
+        holds: None,
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -66,11 +67,16 @@ fn ai_brain_drive() {
         // lane S17: StateTick's goal and look mode ours where the record has its `t` lines and the calls
         let grec = sim::goal::parse(&log);
         let lk = sim::goal::LookConsts::new(&ovl.zsealetc).expect("the look's constants");
+        // lane S19: the anim hold's frames, ours (the sound word and the clock)
+        let clock = sim::target::Clock::from_log(&log);
+        let hk = sim::hold::Consts::new(&ovl.zsealetc).expect("the hold's constants");
         for &id in &ids {
+            let hr = sim::hold::run(&log, id, &hk, &clock, sim::hold::Neg::default());
+            let holds: std::collections::BTreeSet<(usize, u32)> = hr.held_frames.iter().map(|&f| (f, id)).collect();
             let srec = ai::seal_record(&log, id);
             let words = sim::goal::state_tick_words(&grec, &lk, id, false);
             let words_neg = sim::goal::state_tick_words(&grec, &lk, id, true);
-            let brain = ai::Brain { words: (words.t_lines > 0).then_some(&words.ours), ..brain };
+            let brain = ai::Brain { words: (words.t_lines > 0).then_some(&words.ours), holds: Some(&holds), ..brain };
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
@@ -103,6 +109,15 @@ fn ai_brain_drive() {
                 d.pos_first_diff,
                 d.pft_leg_first_diff
             );
+            if !holds.is_empty() {
+                // and its negative control: the hold left out (the throttles ramp under the anim)
+                let bh = ai::Brain { holds: None, ..brain };
+                let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bh));
+                println!(
+                    "{dir} seal {id}: the anim hold ours on {} frames (held {}); negative control (no hold): thr {}/{} first {:?}",
+                    holds.len(), d.held, n.thr_same, n.frames, n.thr_first_diff
+                );
+            }
             if words.t_lines > 0 {
                 // and its negative control: ClearGoal left out of the calls
                 let bn = ai::Brain { words: Some(&words_neg.ours), ..brain };
@@ -131,6 +146,7 @@ fn ai_brain_drive() {
                 tick: brain.tick,
                 neg: ai::Neg::default(),
                 words: None,
+                holds: None,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -150,6 +166,7 @@ fn ai_brain_drive() {
                 tick: brain.tick,
                 neg: ai::Neg { planning_not_navy: true, ..Default::default() },
                 words: None,
+                holds: None,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(
