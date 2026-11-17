@@ -78,6 +78,12 @@ pub struct Kit {
     /// Lane S16: `m_shot` as HandleFireWeapon's loop leaves it (`None` before this side's first
     /// shot: the constructor never sets it -- the heap's word, 1.0f's bits on the port).
     pub shot: Option<i32>,
+    /// Lane S20: the body's `m_recoilParam` as the shots kick it (CZKit::Recoil's func_0057D510:
+    /// RecoilPct added, held at 10) -- `None`: not kept here (the posed run's pose takes the
+    /// record's); and the record's gate showing a zoom (the kit's zoom, the scope, the binoculars:
+    /// `m_zoomstate` from 4 takes no kick -- refused).
+    pub recoil: Option<f32>,
+    pub zoomed_gate: bool,
 }
 
 /// The weapon-up's state (lane S16): the body's `m_weapon_state` (bit 4 busy), `m_wep_seq` (up,
@@ -174,6 +180,11 @@ pub struct KitWeapon {
     pub has_fire_modes: [bool; 5],
     /// The weapon list has the id (else only `id` is known: what reads the rest refuses).
     pub known: bool,
+    /// Lane S20: `GetRecoilPct()` (RecoilPct): the kick each shot adds to the body's
+    /// `m_recoilParam`.
+    pub recoil_pct: f32,
+    /// Lane S20: `GetMaxRange()` (Maximum_Range by the world's scale): the reticle's ray's reach.
+    pub max_range: f32,
 }
 
 /// What the kit's shot reads that this side does not hold (lane S14), from the record: the weapon
@@ -197,7 +208,8 @@ thread_local! {
 /// The tests' negative controls (lane S14): 0 none; 1 the reload made at the controller's ask (in
 /// PreTick, no wait); 2 the trigger down on the press's own frame (KEY_FALLING taken for KEY_DOWN);
 /// (lane S16) 3 the blend overlay started on its push's own frame (AddBlendOverlay triggering it);
-/// 4 the weapon-up's weight the linear one (quadW left out).
+/// 4 the weapon-up's weight the linear one (quadW left out); (lane S20) 5 the shot's kick left out
+/// (RecoilPct 0).
 /// (The reload's anim chosen for the other hand's item is no control: the push takes either to the
 /// held item's variant.)
 pub fn set_control(k: u8) {
@@ -435,7 +447,7 @@ impl Kit {
     }
 
     /// `GetCurItem()`: the selected item's weapon.
-    fn cur(&self) -> Option<KitWeapon> {
+    pub fn cur(&self) -> Option<KitWeapon> {
         self.weapons.get(self.selected.max(0) as usize).copied().flatten()
     }
 
@@ -890,7 +902,16 @@ impl Body {
             }
             _ => unreachable!(),
         }
+        self.find_points();
         Ok(())
+    }
+
+    /// `seal->m_curr_aimpt = GetFirepointNode("aimpoint"); m_curr_firept = ("firepoint")` (lane
+    /// S20): logged for the aim with the kit's current fire class (`GetCurItemFireClass`: none
+    /// selected is class 0).
+    pub(crate) fn find_points(&mut self) {
+        let fc = self.cur_fire_class().unwrap_or(0);
+        self.part_ev(crate::blend::PartEv::FindPoints(fc));
     }
 
     /// `func_005A60D0(item, 0)`: to the pistol the rifle stowed (parts only); to the rifle its
@@ -907,6 +928,8 @@ impl Body {
             self.take_over(cx, ITEM_RIFLE)?;
             self.part_ev(AsGear(2));
         }
+        // (lane S20) FindFirepoints
+        self.find_points();
         Ok(())
     }
 
@@ -1210,7 +1233,7 @@ impl Body {
     }
 
     /// `PeekBaseState()`: the first blend's state from the top that is not a peek (3), else 0.
-    fn peek_base_state(&self) -> i32 {
+    pub(crate) fn peek_base_state(&self) -> i32 {
         self.stack
             .blends
             .iter()
@@ -1515,6 +1538,19 @@ impl Body {
             self.kit.set_fire_delay(w.reload_delay, false)?;
         } else if w.reload_after_shot {
             return Err("a bolt's wait after the shot (ReloadAfterShot): not written");
+        }
+        // (lane S20) Fire's last call, CZKit::Recoil(w) for the player: past the reticle's knock and
+        // dilation (the HUD's), func_0057D510(m_body, RecoilPct)
+        if let Some(r) = self.kit.recoil {
+            if self.kit.zoomed_gate {
+                return Err("a zoomed shot's kick (m_zoomstate: none from 4 on): not written");
+            }
+            if !w.known {
+                return Err("an item the weapon list lacks (its RecoilPct)");
+            }
+            let k = if control() == 5 { 0.0 } else { w.recoil_pct };
+            let x = r + k;
+            self.kit.recoil = Some(if x < 10.0 { x } else { 10.0 });
         }
         Ok(())
     }

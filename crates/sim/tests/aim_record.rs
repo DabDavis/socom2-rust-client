@@ -43,15 +43,25 @@ struct Tally {
     same: [usize; 4],
     first: [Option<(usize, String)>; 4],
     refused: std::collections::BTreeMap<&'static str, usize>,
+    /// Lane S20: UpdateAimDir and SetAimPointW calls made prone.
+    prone: usize,
 }
 
 /// `control`: 0 none; 1 the body's quaternion not conjugated (the reticle's direction left in the
 /// world's frame); 2 UpdateAimDir keeping the aim point's own x and z (`aim::set_control(1)`); 3
-/// AimWeapon's axis +z for +x.
+/// AimWeapon's axis +z for +x; 4 (lane S20) the prone aim always attainable.
 fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8) -> Tally {
     let mut t = Tally::default();
     let mut prev_d: Option<&record::PoseLine> = None;
+    // (lane S20) the prone aim's camera z and ground normal: the last CheckDIShoot's (its Ac line's
+    // matrix row 2, the frame's e line's altitude normal)
+    let mut cam: Option<([f32; 3], [f32; 3])> = None;
     for f in &rec.frames {
+        let here = f.shoot.iter().find_map(|l| match l {
+            record::ShootLine::Enter { mat, .. } => Some([mat[8], mat[9], mat[10]]),
+            _ => None,
+        });
+        let here = here.zip(f.phases[4].as_ref().map(|e| e.alt_norm));
         for l in &f.aim {
             let k = match l.kind {
                 'p' => 0,
@@ -61,10 +71,21 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
             };
             let mut a = l.before.aim;
             let mut b = l.before.body();
+            if let Some((c, g)) = if l.phase >= 5 { here.or(cam) } else { cam } {
+                b.cam_z = Some(c);
+                b.ground = Some(g);
+            }
             if control == 1 {
                 b.quat = [-b.quat[0], -b.quat[1], -b.quat[2], b.quat[3]];
             }
-            sim::aim::set_control(if control == 2 { 1 } else { 0 });
+            sim::aim::set_control(match control {
+                2 => 1,
+                4 => 2,
+                _ => 0,
+            });
+            if b.state == 2 || b.state == 3 && b.base_state == 2 {
+                t.prone += (l.kind == 'u' || l.kind == 'p') as usize;
+            }
             let lim2 = *lim;
             let out: Result<Option<bool>, &'static str> = match l.kind {
                 'p' => a.set_aim_point_w(vu0, &lim2, &b, l.pt, l.norm, l.keep).map(Some),
@@ -119,6 +140,9 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
         if let Some(d) = f.pose('d') {
             prev_d = Some(d);
         }
+        if here.is_some() {
+            cam = here;
+        }
     }
     t
 }
@@ -127,7 +151,7 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
 fn aim_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AIM_RECS").unwrap_or_else(|_| {
-        ["s8-weapon-1", "s18-weapon-2"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
+        ["s8-weapon-1", "s18-weapon-2", "s20-weapon-4"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
     });
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
@@ -158,10 +182,12 @@ fn aim_records() {
             }
         }
         let mut negs = vec![];
-        for c in 1..=3u8 {
+        println!("  prone calls (UpdateAimDir, SetAimPointW): {}", t.prone);
+        for c in 1..=4u8 {
             let n = run(&rec, &lim, &mut vu0, c);
             println!("  negative control {c}: {:?} of {:?}", n.same, n.n);
-            negs.push(n.same != n.n);
+            // (4 only where the record has the aim prone)
+            negs.push(n.same != n.n || c == 4 && t.prone == 0);
         }
         sim::aim::set_control(0);
         assert!(t.same == t.n && t.n.iter().all(|&n| n > 0), "{dir}: the aim differs");

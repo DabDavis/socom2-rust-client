@@ -117,6 +117,29 @@ pub struct Report {
     pub aim_n: [usize; 4],
     pub aim_same: [usize; 4],
     pub first_aim_diff: Option<(usize, String)>,
+    /// Lane S20: UpdateAimParams' nodes from the weapon models (`set_weapon_points`): each call's
+    /// aim and fire nodes' translations against the record's `Aq` line.
+    pub kick_n: usize,
+    pub kick_same: usize,
+    pub first_kick_diff: Option<(usize, String)>,
+    /// Lane S20: CheckDIShoot's frames computed here (`set_shoot`), those whose calls, aim, blocked
+    /// bit and reticle hit all equal the record's; the camera rays checked against their `[di]`
+    /// line and equal; the frames the probe ran and those left blocked.
+    pub shoot_n: usize,
+    pub shoot_same: usize,
+    pub shoot_rays: usize,
+    pub shoot_rays_same: usize,
+    pub shoot_probes: usize,
+    pub shoot_blocked: usize,
+    /// The blocked-reticle probes (func_005B6240) against the record's `Ab` lines: equal, and of
+    /// those the ones that hit something.
+    pub probe_n: usize,
+    pub probe_same: usize,
+    pub probe_hits: usize,
+    pub first_shoot_diff: Option<(usize, String)>,
+    pub points_n: usize,
+    pub points_same: usize,
+    pub first_points_diff: Option<(usize, String)>,
     /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
     /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
@@ -141,6 +164,14 @@ pub struct PoseState {
     pub cursor: usize,
     /// Lane S18: the aim as the record's last `A` line left it (PitchAnim's inputs; fed).
     pub aim: Option<crate::aim::Aim>,
+    /// Lane S20: the fire class whose weapon model's node `m_curr_aimpt` and `m_curr_firept` are
+    /// (`None` inside: null); unset until the first state's are taken (the run's first frame).
+    pub pts: Option<[Option<u8>; 2]>,
+    /// Lane S20: the camera's shot check's state (the kit's `m_retblocked`; the first the record's).
+    pub shoot: Option<crate::shoot::Shoot>,
+    /// Lane S20: the camera's z axis and the ground's normal as the last CheckDIShoot saw them
+    /// (WeaponsTick's prone UpdateAimDir reads them before the camera moves again).
+    pub cam: Option<([f32; 3], [f32; 3])>,
 }
 
 impl PoseState {
@@ -151,6 +182,20 @@ impl PoseState {
             let e = log.0[self.cursor];
             self.cursor += 1;
             if drop_slots && matches!(e, crate::blend::PartEv::Slot(..) | crate::blend::PartEv::NoWeapon) {
+                continue;
+            }
+            if let crate::blend::PartEv::FindPoints(fc) = e {
+                // (lane S20) FindFirepoints: the nodes the class's, the aim's bits by them
+                if let Some(pt) = WEAPON_POINTS.with(|c| c.get())
+                    && POINTS_CONTROL.with(|c| c.get()) != 1
+                {
+                    let n = [pt.lookup(fc, 0), pt.lookup(fc, 1)];
+                    self.pts = Some(n);
+                    if let Some(a) = self.aim.as_mut() {
+                        a.aimpt = n[0].is_some();
+                        a.firept = n[1].is_some();
+                    }
+                }
                 continue;
             }
             self.parts.apply(e)?;
@@ -543,6 +588,47 @@ pub fn set_aim_limits(l: Option<crate::aim::Limits>) {
 }
 
 thread_local! {
+    static SHOOT: std::cell::Cell<Option<*const crate::material::Materials>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S20: the camera's CheckDIShoot computed in a posed run with the aim (`crate::shoot`, over
+/// the mission's materials -- ShootThrough reads them): on frames whose record has its `Ac` line.
+/// The pointer must outlive the runs made with it (`None` clears it).
+pub fn set_shoot(m: Option<&crate::material::Materials>) {
+    SHOOT.with(|c| c.set(m.map(|m| m as *const _)));
+}
+
+thread_local! {
+    static KICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane S20: the recoil's kick kept here in a posed run with the kit -- the shot's func_0057D510
+/// (`crate::kit::KitWeapon::recoil_pct`), Tick_0's decay -- not the q line's `m_recoilParam`, which
+/// is compared.
+pub fn set_recoil_kick(on: bool) {
+    KICK.with(|c| c.set(on));
+}
+
+thread_local! {
+    static WEAPON_POINTS: std::cell::Cell<Option<crate::aim::Points>> = const { std::cell::Cell::new(None) };
+    static POINTS_CONTROL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Lane S20: the weapon models' aim and fire points (`crate::aim::Points`): UpdateAimParams takes
+/// its nodes' translations from them -- looked up by the kit's fire class where the game looks them
+/// up (its own first call with none, FindFirepoints after an item change) -- not from the record's
+/// `Aq` lines, which are compared. Unset, the record's.
+pub fn set_weapon_points(p: Option<crate::aim::Points>) {
+    WEAPON_POINTS.with(|c| c.set(p));
+}
+
+/// Lane S20's negative control for the points: 1 the change's FindFirepoints left out (the node
+/// looked up once, kept across the swaps); 0 none.
+pub fn set_points_control(k: u8) {
+    POINTS_CONTROL.with(|c| c.set(k));
+}
+
+thread_local! {
     static POSE_CONTROL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -748,6 +834,7 @@ fn frame(
         // the reload asked (lane S14: the kit's fire delay set to the item's ReloadDelay)
         s.kit.binocs = g.binocs;
         s.kit.zoom = g.zoom;
+        s.kit.zoomed_gate = g.zoom > 1.01 || g.scope || g.binocs;
         s.reload_ask(cx, &pad.state)?;
         // the trigger (lane S14: SetTrigger by the Fire button held)
         s.trigger_tick(&pad.state);
@@ -948,8 +1035,22 @@ fn frame(
             r.posed += 1;
             pose_note(r, 0, f.n, f.pose('q'), &ps.parts);
             ps.sync(&s.stack.log)?;
-            let top = s.stack.top().ok_or("an empty stack")?;
             let q = f.pose('q').ok_or("a ticked frame without its pose lines")?;
+            // (lane S20) the kick ours: m_recoilParam as this side's shots left it (the first
+            // state's the record's), against the q line's (before Tick_0's decay)
+            let kick = if KICK.with(|c| c.get()) {
+                let k = *s.kit.recoil.get_or_insert(q.recoil);
+                r.kick_n += 1;
+                if k.to_bits() == q.recoil.to_bits() {
+                    r.kick_same += 1;
+                } else {
+                    note(&mut r.first_kick_diff, f.n, || format!("m_recoilParam {k:e}, the port's {:e}", q.recoil));
+                }
+                k
+            } else {
+                q.recoil
+            };
+            let top = s.stack.top().ok_or("an empty stack")?;
             let after = crate::pose::After {
                 eae0: s.is_current(cx, cx.t("EAE0")),
                 animate_me: q.animate_me,
@@ -964,7 +1065,7 @@ fn frame(
                 vel_r_y: b.mv.as_ref().map_or(0.0, |m| m.vel_r[1]),
                 vel_m_z: s.vel_m[2],
                 recoil_on: q.recoil_on,
-                recoil: q.recoil,
+                recoil: kick,
                 can_head_look: None,
                 pitch: None,
                 // (lane S18) Recoil: the kick the record's (m_recoilParam before Tick_0's decay)
@@ -1018,6 +1119,11 @@ fn frame(
             }
             let vu = world.as_mut().map(|w| &mut *w.1);
             let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, vu)?;
+            if KICK.with(|c| c.get())
+                && let Some(k) = pout.recoil
+            {
+                s.kit.recoil = Some(k);
+            }
             if let (Some(t), Some(aim)) = (pout.reticle, ps.aim.as_mut()) {
                 // (PitchAnim put the reticle's point back)
                 aim.reticle = t;
@@ -1242,6 +1348,10 @@ fn frame(
             if let Some(l) = f.aim.last() {
                 ps.aim = Some(l.after.aim);
             }
+        } else if SHOOT.with(|c| c.get()).is_some() && f.shoot.iter().any(|l| matches!(l, crate::record::ShootLine::Enter { .. })) {
+            // (lane S20) the camera's CheckDIShoot ours: which SetAimPointW calls and their arguments
+            let w = world.as_mut().ok_or("CheckDIShoot without the world")?;
+            shoot_calls(ps, f, &mut *w.0, &mut *w.1, s, r)?;
         } else if let Some(vu0) = world.as_mut().map(|w| &mut *w.1) {
             // the camera's CheckDIShoot: SetAimPointW after every entity's tick
             aim_calls(ps, f, 5, vu0, s, r)?;
@@ -1271,7 +1381,12 @@ fn aim_calls(ps: &mut PoseState, f: &Frame, phase: usize, vu0: &mut crate::body:
         if l.kind == 'u' && lines.get(i + 1).is_some_and(|n| n.kind == 'p') {
             continue;
         }
-        let b = l.before.body();
+        let mut b = l.before.body();
+        // (lane S20) the prone aim's camera and ground: the last CheckDIShoot's
+        if let Some((c, g)) = ps.cam {
+            b.cam_z = Some(c);
+            b.ground = Some(g);
+        }
         let k = match l.kind {
             'p' => {
                 aim.set_aim_point_w(vu0, &lim, &b, l.pt, l.norm, l.keep)?;
@@ -1288,7 +1403,32 @@ fn aim_calls(ps: &mut PoseState, f: &Frame, phase: usize, vu0: &mut crate::body:
             _ => {
                 aim.keep_prev();
                 let fc = s.cur_fire_class().ok_or("UpdateAimParams without the kit's item")?;
-                aim.update_aim_params(vu0, &ps.parts, fc, b.quat, l.aim_node, l.fire_node)?;
+                let (an, fnode) = match WEAPON_POINTS.with(|c| c.get()) {
+                    None => (l.aim_node, l.fire_node),
+                    Some(pt) => {
+                        // (lane S20) the first state's nodes: the current class's where set
+                        let mut n = ps.pts.unwrap_or([aim.aimpt.then_some(fc), aim.firept.then_some(fc)]);
+                        // UpdateAimParams' own lookups of a null node
+                        for (k, x) in n.iter_mut().enumerate() {
+                            if x.is_none() {
+                                *x = pt.lookup(fc, k);
+                            }
+                        }
+                        ps.pts = Some(n);
+                        let ours = (pt.node(n[0], 0), pt.node(n[1], 1));
+                        r.points_n += 1;
+                        let bits = |p: Option<[f32; 3]>| p.map(|v| v.map(f32::to_bits));
+                        if bits(ours.0) == bits(l.aim_node) && bits(ours.1) == bits(l.fire_node) {
+                            r.points_same += 1;
+                        } else {
+                            note(&mut r.first_points_diff, f.n, || {
+                                format!("nodes {ours:?} (classes {n:?}), the port's {:?} {:?}", l.aim_node, l.fire_node)
+                            });
+                        }
+                        ours
+                    }
+                };
+                aim.update_aim_params(vu0, &ps.parts, fc, b.quat, an, fnode)?;
                 3
             }
         };
@@ -1307,6 +1447,155 @@ fn aim_calls(ps: &mut PoseState, f: &Frame, phase: usize, vu0: &mut crate::body:
         }
     }
     ps.aim = Some(aim);
+    Ok(())
+}
+
+/// The camera's CheckDIShoot on this side's aim (lane S20, `crate::shoot`): the record's `Ac` line
+/// gives the camera's eye, matrix and far plane, the network flag, the option and the reticle type;
+/// the ray's hits, the SetAimPointW calls, the probe and `m_retblocked` are computed and compared --
+/// the calls against the record's phase-5 `Ap` lines (the arguments and the aim after each), the
+/// blocked bit and the reticle's hit against the `AC` line, the ray's hits against its `[di]` line.
+fn shoot_calls(ps: &mut PoseState, f: &Frame, col: &mut crate::collide::Collide, vu0: &mut crate::body::Vu0, s: &mut Body, r: &mut Report) -> R<()> {
+    use crate::record::ShootLine;
+    let Some(lim) = AIM_LIMITS.with(|c| c.get()) else { return Ok(()) };
+    let Some(mats) = SHOOT.with(|c| c.get()) else { return Ok(()) };
+    let mats: &crate::material::Materials = unsafe { &*mats };
+    let Some(mut aim) = ps.aim else {
+        return Err("the aim computed without its first state");
+    };
+    let Some(ShootLine::Enter { from, mat, mid, net, blocked, auto_aim, reticule, .. }) =
+        f.shoot.iter().find(|l| matches!(l, ShootLine::Enter { .. })).cloned()
+    else {
+        return Ok(());
+    };
+    let e = f.phases[4].as_ref().ok_or("CheckDIShoot without the frame's e line (the body's place)")?;
+    let body = crate::aim::Body {
+        pos_w: e.pos,
+        quat: e.quat,
+        state: e.st,
+        base_state: s.peek_base_state(),
+        vel_m: e.vel_m,
+        // (the prone aim: the camera's z as it calls, the ground under the SEAL as its tick left it)
+        cam_z: Some([mat[8], mat[9], mat[10]]),
+        ground: Some(e.alt_norm),
+    };
+    let st = ps.shoot.get_or_insert(crate::shoot::Shoot { blocked, autoaimed: false });
+    let cur = s.kit.cur();
+    let wep = s.kit.wep.as_mut().ok_or("CheckDIShoot without the weapon-up (m_wep_seq)")?;
+    let linear = crate::kit::seq_linear_weight(&mut wep.seq);
+    let input = crate::shoot::ShootIn {
+        from,
+        mat,
+        mid_plane: mid,
+        net,
+        auto_aim,
+        reticule,
+        item: cur.map(|w| w.id),
+        max_range: cur.map_or(0.0, |w| w.max_range),
+        weapon_state: wep.state,
+        eb8: f.phases[0].as_ref().and_then(|p| p.gate.as_ref()).is_some_and(|g| g.eb8),
+    };
+    let mut assist = || -> R<Option<[f32; 3]>> {
+        match f.shoot.iter().find_map(|l| if let ShootLine::Assist { ret, out, .. } = l { Some((*ret, *out)) } else { None }) {
+            Some((-1, _)) => Ok(None),
+            Some((_, out)) => Ok(Some(out)),
+            None => Err("the aim's assist asked without the record's Aa line"),
+        }
+    };
+    let out = st.check_di_shoot(col, vu0, mats, &mut aim, &lim, &body, &input, linear, &mut assist)?;
+    // the ray's hits against the record's camera ray (the [di] I line from the eye, the camera's flag)
+    let bits3 = |p: [f32; 3]| p.map(f32::to_bits);
+    if let Some(d) = f
+        .di
+        .iter()
+        .filter(|(n, _)| *n == 5)
+        .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+        .find(|d| d.kind == b'I' && d.cam == Some(true) && bits3(d.set.tail) == bits3(from))
+    {
+        r.shoot_rays += 1;
+        let same = bits3(d.set.tip) == bits3(out.to)
+            && d.hits.len() == out.hits.len()
+            && d.hits.iter().zip(&out.hits).all(|(a, b)| bits3(a.pos) == bits3(b.pos) && bits3(a.norm) == bits3(b.norm) && a.node == b.node);
+        if same {
+            r.shoot_rays_same += 1;
+        } else if d.hits.iter().any(|h| !col.knows(&h.node)) {
+            return Err("the reticle's ray met a node the mission made (a SEAL, an entity): not in the world");
+        } else {
+            note(&mut r.first_shoot_diff, f.n, || format!("the ray to {:?} hits {:?}, the port's to {:?} {:?}", out.to, out.hits.iter().map(|h| (h.pos, String::from_utf8_lossy(&h.node).into_owned())).collect::<Vec<_>>(), d.set.tip, d.hits.iter().map(|h| (h.pos, String::from_utf8_lossy(&h.node).into_owned())).collect::<Vec<_>>()));
+        }
+    }
+    // the calls against the record's SetAimPointW lines of the phase (each nested UpdateAimDir
+    // printed before its own)
+    let theirs: Vec<&crate::record::AimLine> = f.aim.iter().filter(|l| l.phase == 5 && l.kind == 'p').collect();
+    r.shoot_n += 1;
+    let opt = |p: Option<[f32; 3]>| p.map(bits3);
+    let calls_same = theirs.len() == out.calls.len()
+        && theirs.iter().zip(&out.calls).all(|(l, c)| opt(l.pt) == opt(c.pt) && opt(l.norm) == opt(c.norm) && l.keep == c.keep);
+    let mut same = calls_same;
+    // each call's aim after it (counted with the aim's SetAimPointW)
+    let ab = |a: &crate::aim::Aim| {
+        let mut v = vec![a.point_valid as u32, a.have_norm as u32, a.goal_valid as u32, a.prev_have_norm as u32, a.aimpt as u32, a.firept as u32];
+        for p in [a.dir, a.goal, a.point, a.reticle, a.norm, a.prev_point, a.prev_reticle, a.prev_norm, a.aimpos, a.firepos] {
+            v.extend(p.map(f32::to_bits));
+        }
+        v
+    };
+    r.aim_n[0] += out.calls.len();
+    for (k, a) in out.aims.iter().enumerate() {
+        if calls_same && ab(a) == ab(&theirs[k].after.aim) {
+            r.aim_same[0] += 1;
+        } else {
+            same = false;
+            note(&mut r.first_aim_diff, f.n, || format!("p (CheckDIShoot's): {a:?}, the port's {:?}", theirs.get(k).map(|l| l.after.aim)));
+        }
+    }
+    if let Some(ShootLine::Exit { blocked, last, .. }) = f.shoot.iter().find(|l| matches!(l, ShootLine::Exit { .. })) {
+        same &= *blocked == st.blocked;
+        let ours = out.last.as_ref().map(|h| (bits3(h.pos), bits3(h.norm), h.node.clone()));
+        let port = last.as_ref().map(|h| (bits3(h.pos), bits3(h.norm), h.node.as_bytes().to_vec()));
+        same &= ours == port;
+        if *blocked {
+            r.shoot_blocked += 1;
+        }
+    }
+    if same {
+        r.shoot_same += 1;
+    } else {
+        note(&mut r.first_shoot_diff, f.n, || {
+            format!(
+                "calls {:?} blocked {}, the port's {:?} (Exit {:?})",
+                out.calls,
+                st.blocked,
+                theirs.iter().map(|l| (l.pt, l.norm, l.keep)).collect::<Vec<_>>(),
+                f.shoot.iter().find(|l| matches!(l, ShootLine::Exit { .. }))
+            )
+        });
+    }
+    r.shoot_probes += out.probe.is_some() as usize;
+    // the probe against the record's Ab line (its ends and its hit): none where it has none
+    let theirs_probe = f.shoot.iter().find_map(|l| if let ShootLine::Probe { from, to, hit } = l { Some((from, to, hit)) } else { None });
+    let ours_probe = out.probe.as_ref();
+    let probe_same = match (ours_probe, theirs_probe) {
+        (None, None) => true,
+        (Some((a, b, h)), Some((pa, pb, ph))) => {
+            bits3(*a) == bits3(*pa)
+                && bits3(*b) == bits3(*pb)
+                && h.as_ref().map(|h| (bits3(h.pos), bits3(h.norm), h.node.clone()))
+                    == ph.as_ref().map(|h| (bits3(h.pos), bits3(h.norm), h.node.as_bytes().to_vec()))
+        }
+        _ => false,
+    };
+    if theirs_probe.is_some() || ours_probe.is_some() {
+        r.probe_n += 1;
+        if probe_same {
+            r.probe_same += 1;
+            r.probe_hits += theirs_probe.is_some_and(|p| p.2.is_some()) as usize;
+        } else {
+            note(&mut r.first_shoot_diff, f.n, || format!("the probe {ours_probe:?}, the port's {theirs_probe:?}"));
+        }
+    }
+    ps.aim = Some(aim);
+    ps.cam = Some(([mat[8], mat[9], mat[10]], e.alt_norm));
     Ok(())
 }
 
@@ -1440,6 +1729,9 @@ fn run_with_turn(
                         quat: prev.and_then(|p| p.phases[4].as_ref()).map(|e| crate::body::Quat(e.quat)),
                         cursor: 0,
                         aim: prev.and_then(|p| p.aim.last()).map(|l| l.after.aim),
+                        pts: None,
+                        shoot: None,
+                        cam: None,
                     })
                 });
                 if let Some(ps) = &ps {

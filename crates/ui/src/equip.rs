@@ -48,6 +48,8 @@ pub struct Weapon {
     pub reload_delay_after_shot: f32,
     pub reload_after_shot: bool,
     pub recoil_pct: f32,
+    /// `Maximum_Range` as read (the reader scales it by the world's scale, OVL1 0x3DFE10).
+    pub max_range: f32,
     /// `MaxFireMode` (0 absent: `m_maxfiremode`) and `m_hasFireModes` as the constructor, then
     /// SetMaxFireMode (every mode up to it) and the `BurstMode` / `SingleMode` / `AutoMode` tags
     /// leave them (HasFireMode: true past mode 4).
@@ -150,6 +152,7 @@ impl Weapons {
                     reload_delay_after_shot: real(b"ReloadDelayAfterShot", 0.01),
                     reload_after_shot: rdr::findtag(e, b"ReloadAfterShot").is_some(),
                     recoil_pct: real(b"RecoilPct", 0.0),
+                    max_range: real(b"Maximum_Range", 0.0),
                     max_fire_mode: max_mode[0],
                     has_fire_modes: modes,
                 });
