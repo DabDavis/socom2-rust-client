@@ -56,6 +56,7 @@ fn ai_brain_drive() {
         neg: ai::Neg::default(),
         words: None,
         holds: None,
+        stamps: None,
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -81,7 +82,19 @@ fn ai_brain_drive() {
             let srec = ai::seal_record(&log, id);
             let words = sim::goal::state_tick_words(&grec, &lk, id, false);
             let words_neg = sim::goal::state_tick_words(&grec, &lk, id, true);
-            let brain = ai::Brain { words: (words.t_lines > 0).then_some(&words.ours), holds: Some(&holds), ..brain };
+            // lane S25: the alert record ours (the stamp the move reads)
+            let tk = sim::tick::TickConsts::new(&ovl.zsealetc).expect("the tick's tunings");
+            let ak = sim::alert::Consts::new(&ovl.zsealetc).expect("the alert's constants");
+            let st = sim::alert::carry(&log, id, &tk, &ak, sim::alert::CarryNeg::default());
+            if st.same != st.checks {
+                failed.push(format!("{dir} seal {id}: the stamp {}/{} first {:?}", st.same, st.checks, st.first_diff));
+            }
+            let brain = ai::Brain {
+                words: (words.t_lines > 0).then_some(&words.ours),
+                holds: Some(&holds),
+                stamps: Some(&st.at),
+                ..brain
+            };
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
@@ -125,8 +138,8 @@ fn ai_brain_drive() {
                 d.velw_fudged
             );
             println!(
-                "{dir} seal {id}: the air (lane S25) frames {} pushes {} take-offs fed {} m_1350 run down {} first {:?}; mode-6 PathFollowTicks the follow refused {}",
-                d.air_frames, d.air_pushes, d.air_takeoffs, d.air_1350_same, d.air_1350_first_diff, d.follow_no_pft
+                "{dir} seal {id}: the air (lane S25) frames {} pushes {} take-offs fed {} m_1350 run down {} first {:?}; mode-6 PathFollowTicks the follow refused {}; the stamp ours on {} frames ({}/{} checks)",
+                d.air_frames, d.air_pushes, d.air_takeoffs, d.air_1350_same, d.air_1350_first_diff, d.follow_no_pft, d.stamps_ours, st.same, st.checks
             );
             // lane S25's negative controls, each where its piece ran: the follow's PathFollowTick whatever its
             // dispatch, the air's turn cut and m_1350 push left out, CreepTick's SetAiMode(1) on the entry mode,
@@ -220,6 +233,7 @@ fn ai_brain_drive() {
                 neg: ai::Neg::default(),
                 words: None,
                 holds: None,
+                stamps: None,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -240,6 +254,7 @@ fn ai_brain_drive() {
                 neg: ai::Neg { planning_not_navy: true, ..Default::default() },
                 words: None,
                 holds: None,
+                stamps: None,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(

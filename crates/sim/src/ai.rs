@@ -1771,6 +1771,8 @@ pub struct DriveReport {
     pub follow_no_pft: usize,
     /// lane S25: OnDeath's throttles zeroed between the frames
     pub deaths: usize,
+    /// lane S25: frames whose stamp (p and g) was ours
+    pub stamps_ours: usize,
     /// lane S25: CreepTick's SetAiMode(1) in a mode 4 StateTick entered (not the mode at PreTick's entry)
     pub creep_rest_entered: usize,
     pub air_1350_same: usize,
@@ -1831,6 +1833,9 @@ pub struct Brain<'a> {
     /// lane S19: the frames func_0056C550's anim hold stops the throttles (`crate::hold`: the sound word and the
     /// clock ours), by (frame, SEAL); None leaves the hold out (the throttles ramp)
     pub holds: Option<&'a std::collections::BTreeSet<(usize, u32)>>,
+    /// lane S25: the alert record ours where the `p` and `g` lines read it ([`crate::alert::carry`]: m_level,
+    /// m_amount, m_c), for the SEAL driven -- the move's `stamp` and AlertHeld's amount and count
+    pub stamps: Option<&'a std::collections::BTreeMap<(usize, char), (u8, f32, i32)>>,
 }
 
 /// Lane S17: a written piece of the brain turned back into what it replaced, each a negative control
@@ -1925,6 +1930,22 @@ pub fn drive_with(
             continue;
         };
         let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
+        // lane S25: the stamp ours (the word's low byte; its padding bytes the record's: no writer)
+        let ours_stamp = |grp: &Group, k: char| -> Option<Group> {
+            let (lv, amount, c) = *brain?.stamps?.get(&(f.n, k))?;
+            let mut x = grp.clone();
+            x.stamp = (grp.stamp & !0xff) | lv as u32;
+            if x.alert_rec.is_some() {
+                x.alert_rec = Some((amount, c));
+            }
+            Some(x)
+        };
+        let (p_own, g_own) = (ours_stamp(p, 'p'), ours_stamp(g, 'g'));
+        if p_own.is_some() && g_own.is_some() {
+            r.stamps_ours += 1;
+        }
+        let p = p_own.as_ref().unwrap_or(p);
+        let g = g_own.as_ref().unwrap_or(g);
         // the move's inputs as the frame's state tick left them (lane S13): StateTick runs before the mode's
         // move and may set the goal, the look and the stack's word (teammate 4's PURSUE: a goal of kind 4
         // with a direction, s12-meetC frame 1128) -- the g line's, which the move does not write; the mode

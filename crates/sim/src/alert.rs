@@ -270,3 +270,199 @@ pub fn replay(x: &Raise, k: &Consts) -> Result<(bool, Alert), &'static str> {
     };
     Ok((ans, a))
 }
+
+/// Lane S25: the alert record carried frame to frame through its writers (the stamp the AI's move reads:
+/// the `p`/`g` lines' `stamp` and `al` -- m_level, m_amount, m_c), held where the record shows it.
+#[derive(Clone, Debug, Default)]
+pub struct CarryReport {
+    /// the checks: each `p` and `g` line (level, amount, m_c) and each L / A line's before (every field)
+    pub checks: usize,
+    pub same: usize,
+    pub first_diff: Option<(usize, String)>,
+    /// the writers run here: func_00556370's ticks, the raises (func_00558030 / func_00558440), each
+    /// refusal of a tick (then the record's after is taken)
+    pub ticks: usize,
+    pub raises: usize,
+    /// the states' resets run (the stack's signals on the `P` lines)
+    pub resets: usize,
+    pub refused: std::collections::BTreeMap<&'static str, usize>,
+    /// the record's start taken once (the first `p` line)
+    pub fed: usize,
+    /// the word's upper bytes (CAiStamp's padding 0x9-0xB) as the record shows them, each distinct value
+    pub pad: std::collections::BTreeSet<u32>,
+    /// ours where each `p` and `g` line reads it: (frame, 'p' | 'g') -> (m_level, m_amount, m_c)
+    pub at: std::collections::BTreeMap<(usize, char), (u8, f32, i32)>,
+}
+
+/// What [`carry`] leaves out, each a negative control.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CarryNeg {
+    /// func_00556370 not run (the record kept through the ticks)
+    pub no_tick: bool,
+    /// the raises not run
+    pub no_raise: bool,
+    /// the states' resets (CAiSAvoid's signals 1 and 2, CAiSPathRecover's 0) not run
+    pub no_reset: bool,
+}
+
+/// AI_STATE_AVOID and AI_STATE_PATHRECOVER (their OnSignals reset the record)
+pub const AVOID_STATE: i32 = 3;
+pub const PATHRECOVER_STATE: i32 = 16;
+
+/// Lane S25: `id`'s alert record carried through a record's log in its order: started from the first `p`
+/// line's (the record's, once), each func_00556370 (its `L` line's inputs but the record ours:
+/// `crate::tick::alert_tick`, with the way past of the `Y` line before it), each raise (`A` lines:
+/// [`Alert::seal`] / [`Alert::cell`] from ours -- the line walk's inside PreTick, CollidePlayers' after it),
+/// held to every `L` and `A` line's before and the `p` and `g` lines' level, amount and m_c.
+pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: CarryNeg) -> CarryReport {
+    let mut r = CarryReport::default();
+    let mut ours: Option<Alert> = None;
+    let full = |a: &Alert| {
+        (a.time.to_bits(), a.amount.to_bits(), a.level, a.c, a.m10.to_bits(), a.mode, a.loc, a.who, a.avoid)
+    };
+    let check = |r: &mut CarryReport, n: usize, what: &str, ok: bool, detail: &dyn Fn() -> String| {
+        r.checks += 1;
+        if ok {
+            r.same += 1;
+        } else if r.first_diff.is_none() {
+            r.first_diff = Some((n, format!("{what}: {}", detail())));
+        }
+    };
+    let pre = format!("[ai] {id} ");
+    let (mut n, mut dt) = (0usize, f32::NAN);
+    let mut way: Option<bool> = None;
+    // a p line's start is taken from the first L or A line after it (the record's before: the full record)
+    let mut start_pending = false;
+    // the game clock as this SEAL's lines last showed it (CMission::m_timer: one value a frame) and its own stack
+    let mut clock = 0.0f32;
+    let mut own_stack: Vec<i32> = Vec::new();
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[sim] F ") {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            n = t.first().and_then(|x| x.parse().ok()).unwrap_or(n);
+            dt = t.get(2).and_then(|x| hexf(x)).unwrap_or(f32::NAN);
+            way = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[ai] A ") {
+            let Some(x) = parse_raise(n, rest) else { continue };
+            if x.ai != id {
+                continue;
+            }
+            if start_pending {
+                start_pending = false;
+                ours = Some(x.before);
+                r.fed += 1;
+            }
+            let Some(a) = ours.as_mut() else { continue };
+            check(&mut r, n, "A before", full(a) == full(&x.before), &|| format!("ours {a:?}, the record's {:?}", x.before));
+            if neg.no_raise {
+                continue;
+            }
+            let mut xi = x.clone();
+            xi.before = *a;
+            match replay(&xi, k) {
+                Ok((_, after)) => {
+                    r.raises += 1;
+                    *a = after;
+                }
+                Err(e) => {
+                    *r.refused.entry(e).or_default() += 1;
+                    *a = x.after;
+                }
+            }
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(pre.as_str()) else { continue };
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        match t.first().copied() {
+            Some("p") | Some("g") => {
+                let at = |key: &str| t.iter().position(|x| *x == key).map(|i| &t[i + 1..]);
+                let Some(stamp) = at("stamp").and_then(|v| v.first()).and_then(|x| u32::from_str_radix(x, 16).ok()) else {
+                    continue;
+                };
+                let al = at("al").and_then(|v| Some((hexf(v.first()?)?, v.get(1)?.parse::<i32>().ok()?)));
+                if let Some(ck) = at("ck").and_then(|v| v.first()).and_then(|x| hexf(x)) {
+                    clock = ck;
+                }
+                r.pad.insert(stamp >> 8);
+                match ours {
+                    None => start_pending = true,
+                    Some(a) => {
+                        r.at.insert((n, if t[0] == "p" { 'p' } else { 'g' }), (a.level, a.amount, a.c));
+                        let (amount, c) = al.unwrap_or((a.amount, a.c));
+                        let ok = a.level == (stamp & 0xff) as u8 && a.amount.to_bits() == amount.to_bits() && a.c == c;
+                        check(&mut r, n, t[0], ok, &|| {
+                            format!("ours level {} amount {} c {}, the record's {stamp:08x} {amount} {c}", a.level, a.amount, a.c)
+                        });
+                    }
+                }
+            }
+            Some("P") => {
+                // the controller's own stack's ops (`sub 0`): CAiSAvoid's signals 1 (left: a pop or a set) and 2
+                // (covered by a push) and CAiSPathRecover's 0 (entered) reset the record (CAiStamp::Reset at the
+                // frame's clock)
+                let at = |key: &str| t.iter().position(|x| *x == key);
+                let (Some(op), Some(kind)) = (t.get(1).and_then(|x| x.chars().next()), t.get(2).and_then(|x| x.parse::<i32>().ok())) else {
+                    continue;
+                };
+                let own = at("sub").and_then(|i| t.get(i + 1)) == Some(&"0");
+                let after: Vec<i32> = at("s").map(|i| t[i + 1..].iter().filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                if !own {
+                    continue;
+                }
+                let mut resets = 0;
+                match op {
+                    '-' => resets += (kind == AVOID_STATE) as usize,
+                    '+' => {
+                        resets += (after.get(1) == Some(&AVOID_STATE)) as usize;
+                        resets += (kind == PATHRECOVER_STATE) as usize;
+                    }
+                    '=' => {
+                        resets += (own_stack.first() == Some(&AVOID_STATE)) as usize;
+                        resets += (kind == PATHRECOVER_STATE) as usize;
+                    }
+                    _ => {}
+                }
+                own_stack = after;
+                if resets > 0 && !neg.no_reset
+                    && let Some(a) = ours.as_mut()
+                {
+                    r.resets += 1;
+                    a.reset(clock);
+                }
+            }
+            Some("Y") => {
+                way = crate::tick::parse_y(&t[1..]).map(|y| crate::tick::way_past(&y).r);
+            }
+            Some("L") => {
+                let Some(l) = crate::tick::parse_l(&t[1..]) else { continue };
+                clock = l.clock;
+                if start_pending {
+                    start_pending = false;
+                    ours = Some(l.before);
+                    r.fed += 1;
+                }
+                let Some(a) = ours.as_mut() else { continue };
+                check(&mut r, n, "L before", full(a) == full(&l.before), &|| format!("ours {a:?}, the record's {:?}", l.before));
+                if neg.no_tick {
+                    continue;
+                }
+                let mut li = l.clone();
+                li.before = *a;
+                match crate::tick::alert_tick(tk, &li, dt, way.take(), k) {
+                    Ok(o) => {
+                        r.ticks += 1;
+                        *a = o.after;
+                    }
+                    Err(e) => {
+                        *r.refused.entry(e).or_default() += 1;
+                        *a = l.after;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    r
+}
