@@ -506,22 +506,34 @@ impl PipeEffect {
     /// `None` where the tick reads `target` uninitialised (the level at or past m_4 with m_24
     /// clear: the stack's word, in both builds).
     pub fn tick(&mut self, ring: &[f32; 16], ring_index: i32, frame_time: f32) -> Option<()> {
+        self.tick_with(ring, ring_index, frame_time, None, None)
+    }
+
+    /// [`tick`], where the target is unset: `unset` the value taken for it (`None`: refused), or
+    /// `fed` m_34 as the record's tick left it (the rest of the tick then computed from it).
+    pub fn tick_with(&mut self, ring: &[f32; 16], ring_index: i32, frame_time: f32, unset: Option<f32>, fed: Option<f32>) -> Option<()> {
         if !self.on {
             self.out[0] = 0;
             return Some(());
         }
         let level = brightness(ring, ring_index, self.m_20 as u32);
         let target = if self.m_24 != 0 && !(level <= self.m_4) {
-            (level - self.m_4) / (self.m_8 - level)
+            Some((level - self.m_4) / (self.m_8 - level))
         } else if level < self.m_4 {
-            (self.m_4 - level) / (self.m_4 - self.m_8)
+            Some((self.m_4 - level) / (self.m_4 - self.m_8))
         } else {
-            return None;
+            unset
         };
-        if self.m_34 < target {
-            self.m_34 = ease(self.m_34, target, self.m_1c, frame_time);
-        } else if !(self.m_34 <= target) {
-            self.m_34 = ease(self.m_34, target, self.m_18, frame_time);
+        match (target, fed) {
+            (Some(target), _) => {
+                if self.m_34 < target {
+                    self.m_34 = ease(self.m_34, target, self.m_1c, frame_time);
+                } else if !(self.m_34 <= target) {
+                    self.m_34 = ease(self.m_34, target, self.m_18, frame_time);
+                }
+            }
+            (None, Some(v)) => self.m_34 = v,
+            (None, None) => return None,
         }
         self.hist[self.idx] = self.m_34;
         self.idx += 1;
@@ -546,7 +558,7 @@ impl PipeEffect {
             a = 255.0;
         }
         self.out = [self.mode, self.color, self.reg as u32, a as u32];
-        Some(())
+        if target.is_none() { None } else { Some(()) }
     }
 }
 
@@ -577,6 +589,8 @@ pub struct Stats {
     pub fed: BTreeMap<String, usize>,
     /// Anims activated as the record first ticks them (the game's code's activations).
     pub activated: BTreeMap<String, usize>,
+    /// Sequences the game's code started (by anim and index).
+    pub seqs_fed: BTreeMap<String, usize>,
     /// Anims paused or resumed as the record's `[fe] T` has them (the game's code: an AI's).
     pub paused_fed: BTreeMap<String, usize>,
     /// Valves set from the record's `[fe] v` (by name).
@@ -873,7 +887,29 @@ impl Host for MHost<'_> {
         }
         if z.anims[a].paused != t.2 {
             z.anims[a].paused = t.2;
-            *self.stats.paused_fed.entry(name).or_default() += 1;
+            *self.stats.paused_fed.entry(name.clone()).or_default() += 1;
+        }
+        // sequences the game's code started (CZAnim::ActivateSequence by name: an AI's
+        // on_aware ...): a sequence the record runs from its first command this walk that runs
+        // not here and no CALL_SEQUENCE of the anim's lines names
+        if let Some(q) = self.queues.get(&name) {
+            let lines: Vec<&RecLine> = q.iter().map(|&i| &self.rec.lines[i]).collect();
+            let called: Vec<usize> = lines
+                .iter()
+                .filter(|l| l.ty == exec::ty::CALL_SEQUENCE)
+                .filter_map(|l| z.call_seq_target(a, l.seq, l.pc))
+                .collect();
+            let mut started = vec![];
+            for l in &lines {
+                if started.contains(&l.seq) || called.contains(&l.seq) {
+                    continue;
+                }
+                started.push(l.seq);
+                if l.pc == 28 && z.anims[a].state == 4 && !z.seq_running(a, l.seq) && !z.anims[a].paused {
+                    z.start_seq(a, l.seq);
+                    *self.stats.seqs_fed.entry(format!("{name} {}", l.seq)).or_default() += 1;
+                }
+            }
         }
     }
     fn feeds(&mut self, z: &Zanim, ty: u16) -> bool {
@@ -889,6 +925,10 @@ impl Host for MHost<'_> {
         let Some(e) = self.expected(z, &name).cloned() else { return false };
         if e.seq != seq || e.pc != rel || e.ty != ty {
             return false;
+        }
+        if ty != exec::ty::WAIT {
+            // a command this side does not run: its begin is the record's too (its tick fed)
+            return true;
         }
         let Some((_, _, _, words)) = &e.r else { return false };
         if ty == exec::ty::WAIT && words.len() > 2 {

@@ -53,21 +53,31 @@ fn main() {
         if let Some(ep) = &f.ep {
             let d = m.effect.differs(&ep.before);
             if !d.is_empty() && pbad < 10 {
+                pbad += 1;
                 println!("[mz] frame {}: the effect before its tick differs in words {d:?}: here {:08x?} there {:08x?}", f.frame, m.effect.words(), ep.before);
             }
-            match m.effect.tick(&ep.ring, ep.ring_index, ep.frame_time) {
-                Some(()) => {
-                    let d = m.effect.differs(&ep.after);
-                    if d.is_empty() {
-                        peq += 1;
-                    } else {
-                        pbad += 1;
-                        if pbad < 10 {
-                            println!("[mz] frame {}: the effect after its tick differs in words {d:?}", f.frame);
-                        }
-                    }
+            // MZ_POST=stale: the ring a frame late (a negative control)
+            let ring = if std::env::var("MZ_POST").is_ok_and(|v| v == "stale") {
+                rec.get(k.wrapping_sub(1)).and_then(|p| p.ep.as_ref()).map_or(ep.ring, |p| p.ring)
+            } else {
+                ep.ring
+            };
+            // the target unset (the level at or past m_4, m_24 clear): refused, m_34 then the
+            // record's (MZ_POST=zero: the unset target taken as 0.0, the port's stack word)
+            let unset = std::env::var("MZ_POST").is_ok_and(|v| v == "zero").then_some(0.0f32);
+            let fed = Some(f32::from_bits(ep.after[13]));
+            let r = m.effect.tick_with(&ring, ep.ring_index, ep.frame_time, unset, fed);
+            let d = m.effect.differs(&ep.after);
+            if r.is_none() {
+                prefused += 1;
+            }
+            if d.is_empty() {
+                peq += 1;
+            } else {
+                pbad += 1;
+                if pbad <= 10 {
+                    println!("[mz] frame {}: the effect after its tick differs in words {d:?}", f.frame);
                 }
-                None => prefused += 1,
             }
         }
         if verbose {
@@ -87,6 +97,11 @@ fn main() {
     println!("[mz] computed {} (lines less fed), fed {fed}", s.computed - fed.min(s.computed));
     println!("[mz] the game's activations: {:?}", s.activated);
     println!("[mz] valves fed: {} names, {} sets", s.valves_fed.len(), s.valves_fed.values().sum::<usize>());
+    if verbose {
+        println!("[mz] valves fed by name: {:?}", s.valves_fed);
+    }
+    println!("[mz] pauses fed: {:?}", s.paused_fed);
+    println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");
-    println!("[mz] the post effect: {peq} ticks equal, {pbad} differ, {prefused} refused (target unset)");
+    println!("[mz] the post effect: {peq} ticks equal, {pbad} differ; {prefused} with the target unset (m_34 fed)");
 }

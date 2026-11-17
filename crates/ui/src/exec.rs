@@ -2265,6 +2265,56 @@ impl Zanim {
         self.name(a, b[at + 7] as usize).map(<[u8]>::to_vec)
     }
 
+    /// The offset of the anim's k-th sequence.
+    fn seq_at(&self, a: usize, k: usize) -> Option<usize> {
+        let b = &self.anims[a].seq;
+        let mut o = 0;
+        for _ in 0..k {
+            o += rd32(b, o + 0xC) as usize;
+        }
+        (o + 0x1C <= b.len()).then_some(o)
+    }
+
+    /// Whether the anim's k-th sequence runs (its state 2-4).
+    pub fn seq_running(&self, a: usize, k: usize) -> bool {
+        self.seq_at(a, k).is_some_and(|o| running((rd32(&self.anims[a].seq, o + 4) >> 8) as u8))
+    }
+
+    /// `CZAnim::ActivateSequence` for one sequence (the game's code starting it by name):
+    /// SeqSetState(2) unless it runs.
+    pub fn start_seq(&mut self, a: usize, k: usize) {
+        let Some(o) = self.seq_at(a, k) else { return };
+        if self.seq_running(a, k) {
+            return;
+        }
+        let (ca, cs) = (self.cur_anim, self.cur_seq);
+        self.cur_anim = Some(a);
+        self.cur_seq = Some(o);
+        self.seq_set_state(2);
+        self.cur_anim = ca;
+        self.cur_seq = cs;
+    }
+
+    /// The anims' sequence a CALL_SEQUENCE at `pc` of sequence `seq` names (its index).
+    pub fn call_seq_target(&self, a: usize, seq: usize, pc: usize) -> Option<usize> {
+        let o = self.seq_at(a, seq)?;
+        let b = &self.anims[a].seq;
+        if o + pc + 8 > b.len() || rd16(b, o + pc) != ty::CALL_SEQUENCE {
+            return None;
+        }
+        let name = self.name(a, b[o + pc + 4] as usize)?.to_vec();
+        let mut k = 0;
+        let mut x = 0;
+        while x + 0x1C <= b.len() {
+            if self.name(a, rd16(b, x) as usize) == Some(&name[..]) {
+                return Some(k);
+            }
+            x += rd32(b, x + 0xC) as usize;
+            k += 1;
+        }
+        None
+    }
+
     /// The current sequence's `cmd_timer` (0x14).
     pub fn cmd_timer(&self) -> f32 {
         self.seq_f(0x14)
