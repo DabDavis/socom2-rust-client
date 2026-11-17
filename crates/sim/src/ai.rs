@@ -1762,6 +1762,19 @@ pub struct DriveReport {
     /// frames whose record m_next_velw is not Apply(velM) (a fudge velW), and whose record step
     /// is not its own f44 (the step's collision, slide or ground push)
     pub velw_fudged: usize,
+    /// lane S25: frames in the air after Tick (the turn cut) and those whose step took m_1350 (fed)
+    pub air_frames: usize,
+    pub air_pushes: usize,
+    /// lane S25: m_1350's take-offs (the record's) and Tick's run-down of it against the `b` line's
+    pub air_takeoffs: usize,
+    /// lane S25: mode-6 frames whose PathFollowTick the follow's dispatch did not call
+    pub follow_no_pft: usize,
+    /// lane S25: OnDeath's throttles zeroed between the frames
+    pub deaths: usize,
+    /// lane S25: CreepTick's SetAiMode(1) in a mode 4 StateTick entered (not the mode at PreTick's entry)
+    pub creep_rest_entered: usize,
+    pub air_1350_same: usize,
+    pub air_1350_first_diff: Option<(usize, String)>,
     pub step_moved: usize,
     pub refused: Option<(usize, &'static str)>,
     /// lane S7, PathFollowTick whole ([`path_follow_tick`], with a [`Brain`]): frames it answered,
@@ -1840,6 +1853,14 @@ pub struct Neg {
     pub slide_off: bool,
     /// lane S21: SlideTick's push with its timer not counted down (the scale dT / 0.4 throughout)
     pub slide_timer_fixed: bool,
+    /// lane S25: PathFollowTick in mode 6 whatever the follow's dispatch (the master not seeing included)
+    pub follow_pft_any: bool,
+    /// lane S25: the air's turn cut and Tick's m_1350 push left out
+    pub air_kept: bool,
+    /// lane S25: CreepTick's SetAiMode(1) tested on the mode at PreTick's entry, not StateTick's
+    pub creep_entry_mode: bool,
+    /// lane S25: OnDeath's zeroed throttles not written (the dead SEAL's held as they were)
+    pub death_kept: bool,
 }
 
 impl Brain<'_> {
@@ -1888,6 +1909,9 @@ pub fn drive_with(
     let mut last_g_mode: Option<u8> = None;
     // lane S21: the slide's goal timer (m_goal_timer while in mode 5): set by its two setters, run down by SlideTick
     let mut slide_timer: Option<f32> = None;
+    // lane S25: the body's push m_1350 carried frame to frame (Tick's run-down)
+    let mut m1350: Option<[f32; 3]> = None;
+    let mut last_aware: Option<[f32; 2]> = None;
     let mut last_g_slide = false;
     let mut susp_after = false;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
@@ -1990,8 +2014,38 @@ pub fn drive_with(
             prev = [0.0; 4];
             r.empty_path_stops += 1;
         }
+        // lane S12: the follow's dispatch (mode 6: func_005FAE70 after CAiSFollow::Tick) -- MasterSees is true
+        // unless the master is the player (func_005FD150's sight test): the master an AI when the record
+        // traces it as one this frame
+        let follow_move = sf.follow_disp.map(|(has, creep, hold, gpv)| {
+            let af = by_n.get(&f.n);
+            let sees = match sf.gate {
+                // lane S13: MasterSees' gate (`fg`) and func_005FD150 from its M line's inputs (ours)
+                Some(gt) if !gt.asks() => Some(true),
+                Some(_) => sf
+                    .sights
+                    .iter()
+                    .find(|m| m.caller == 1)
+                    .map(|m| crate::tick::sight(&crate::tick::SightConsts::default(), m)),
+                None => sf
+                    .follow
+                    .as_ref()
+                    .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true)),
+            };
+            crate::follow::dispatch(has, creep, hold, gpv, sees, None)
+        });
+        // lane S25: in mode 6 PathFollowTick is the follow's hold with the master seeing (func_005FAE70) -- not
+        // run where the dispatch stops the throttles or creeps (teammates 4 and 5 at s21-meetC frame 2164: the
+        // master not seeing, SetHideLook false, the path left unpopped)
+        let follow_no_pft = p.mode == 6
+            && !brain.is_some_and(|b| b.neg.follow_pft_any)
+            && follow_move.is_some_and(|m| !matches!(m, Ok(crate::follow::Move::PathFollow)));
+        if follow_no_pft {
+            r.follow_no_pft += 1;
+        }
         let pft_frame = goals
             && rec.occ_lines > 0
+            && !follow_no_pft
             && matches!(p.mode, 3 | 6)
             // lane S17: or the move's own end of the path (PathFollowTick's SetAiMode(1): teammate 4 at
             // s15-meetC frame 1256) -- held to the answer below
@@ -2144,7 +2198,13 @@ pub fn drive_with(
                 }
                 // CSealCtrlAi::CreepTick: the goal gone after the base's creep (reached), an AI in mode 4
                 // goes to mode 1 -- SetAiMode's RestThrottles: the goals 0 (walker 23, s12-meetC frame 1800)
-                if !o.pos_valid && !o.dir_valid && p.mode == 4 {
+                // lane S25: the mode CreepTick reads is m_3f4 after StateTick (the `t` line's): SEAL 6's state 26
+                // pushed in StateTick turned mode 3 to 4 at s21-meetC frame 1594, its creep then reached the goal
+                let creep_mode = if brain.is_some_and(|b| b.neg.creep_entry_mode) { p.mode } else { sf.t_mode.unwrap_or(p.mode) };
+                if !o.pos_valid && !o.dir_valid && creep_mode == 4 {
+                    if p.mode != 4 {
+                        r.creep_rest_entered += 1;
+                    }
                     goal = [0.0; 3];
                     ours = true;
                     r.creep_rest += 1;
@@ -2216,24 +2276,8 @@ pub fn drive_with(
         };
         // lane S12: the follow's dispatch (mode 6: func_005FAE70 after CAiSFollow::Tick) -- a creep with
         // neither goal valid, or the hold with the master not seeing, stops the throttles outright
-        if let (true, Some((has, creep, hold, gpv))) = (goals, sf.follow_disp) {
-            // MasterSees is true unless the master is the player (func_005FD150's sight test, not
-            // written): the master an AI when the record traces it as one this frame
-            let af = by_n.get(&f.n);
-            let sees = match sf.gate {
-                // lane S13: MasterSees' gate (`fg`) and func_005FD150 from its M line's inputs (ours)
-                Some(gt) if !gt.asks() => Some(true),
-                Some(_) => sf
-                    .sights
-                    .iter()
-                    .find(|m| m.caller == 1)
-                    .map(|m| crate::tick::sight(&crate::tick::SightConsts::default(), m)),
-                None => sf
-                    .follow
-                    .as_ref()
-                    .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true)),
-            };
-            match crate::follow::dispatch(has, creep, hold, gpv, sees, None) {
+        if let (true, Some(fm)) = (goals, follow_move) {
+            match fm {
                 Ok(m) => {
                     r.follow_disp += 1;
                     let creeping = matches!(m, crate::follow::Move::Creep { .. } | crate::follow::Move::HideCreep);
@@ -2283,6 +2327,17 @@ pub fn drive_with(
         if early {
             r.held_no_tick += 1;
         }
+        // lane S25: CSealCtrlAi::OnDeath between the frames (the kill is the weapons' -- its sign the record's: its
+        // SetAiAware(0, 3), the only one, drops the awareness and its goal to 0 at once) zeroed the throttles,
+        // goals and values: SEAL 6 killed at s21-meetC frame 1636, walker 23 at 3358
+        let died = last_aware.is_some_and(|w: [f32; 2]| w != [0.0; 2]) && p.aware == [0.0; 2];
+        last_aware = Some(p.aware);
+        let prev = if died && !brain.is_some_and(|b| b.neg.death_kept) {
+            r.deaths += 1;
+            [0.0; 4]
+        } else {
+            prev
+        };
         // lane S21: mode 5's SlideTick (the dispatch after StateTick: the `t` line's mode). Its goal timer comes
         // from the setter that put the AI in mode 5: CTMove::Begin (the zanim's ai::MOVE, run outside PreTick --
         // the mode 5 on this frame's entry, not on the last frame's return) sets 0.4 s, CAiSAction::Tick's first
@@ -2400,9 +2455,38 @@ pub fn drive_with(
         let (Some(top_b), Some(cut_b), Some(mv)) = (&b.top, &b.cut, &b.mv) else {
             continue;
         };
-        let t23c = body::tick_turn_cut(cuts[0], top_b.anim_type, b.st, top_b.state, cut_b.blend_46);
+        // lane S25: in the air after PostCheckDIDown (the `pq` group's m_airborne after Tick) the turn is cut:
+        // m_240, m_244 and m_23c zeroed (teammate 4's jump at s21-meetC frame 2250)
+        // PostCheckDIDown's m_airborne (not traced between it and the `b` line): the fall step's (func_0059B440)
+        // under the jump's anim 0x3DEF08 -- set before it and left set while m_1360 runs (its own run-down
+        // first) or bit 9 holds, else set to !touch (touch: on the ground as Tick began, `a`'s) -- any later
+        // landing in the step clears it after the cut (teammate 4 at s21-meetC frame 2266); elsewhere the `b`
+        // line's (only the fall step clears it)
+        let air = {
+            let a_air = a.pq.as_ref().is_some_and(|q| q.airborne);
+            match (b.ib.is_some_and(|w| w & crate::record::ib::EF08 != 0), a.fl.as_ref(), b.fl.as_ref()) {
+                (true, Some(fa), Some(fb)) => {
+                    let dt2 = b.mv.as_ref().map_or(f.dt, |v| v.m_2e0);
+                    let m1360 = if fa.m_1360 > 0.0 { fa.m_1360 - dt2 } else { fa.m_1360 };
+                    a_air || m1360 > 0.0 || fb.bit9
+                }
+                _ => b.pq.as_ref().is_some_and(|q| q.airborne),
+            }
+        } && !brain.is_some_and(|b| b.neg.air_kept);
+        let t23c = if air {
+            r.air_frames += 1;
+            0.0
+        } else {
+            body::tick_turn_cut(cuts[0], top_b.anim_type, b.st, top_b.state, cut_b.blend_46)
+        };
         if t23c.to_bits() == b.sthr[0].to_bits() {
             r.tick_same += 1;
+        }
+        if std::env::var("AI_DEBUG_TURN").is_ok_and(|v| v == format!("{id}")) {
+            eprintln!(
+                "seal {id} f{}: thr {t:?} cuts {cuts:?} a.sthr {:?} b.sthr {:?} t23c {t23c} air {air} a.st {} b.st {} velR {:?}",
+                f.n, a.sthr, b.sthr, a.st, b.st, mv.vel_r
+            );
         }
         let mut vel_r = [0.0f32, turn_rate * t23c, 0.0];
         // the record's own velR beside its own m_23c: where they part, the AI's fudge velR (m_798,
@@ -2458,6 +2542,7 @@ pub fn drive_with(
         last_e_pos = Some(e.pos);
         if idle {
             r.body_idle += 1;
+            m1350 = None;
             pos = Some([here[0], e.pos[1], here[2]]);
         } else {
             let Some(nv) = vu0.apply(&q, b.vel_m) else {
@@ -2476,7 +2561,59 @@ pub fn drive_with(
                 Some(v) => [nv[0] + v[0], nv[1] + v[1], nv[2] + v[2]],
                 None => nv,
             };
-            let f44 = nv.map(|x| x * f.dt);
+            let mut f44 = nv.map(|x| x * f.dt);
+            // lane S25: Tick's push m_1350 in the air, held (anim 8 or 9, func_00588030), on 0x3DEF08 or
+            // func_00587F10: m_f44's x and z gain m_1350 * dT (the jump's velocity, kept from its take-off:
+            // the `fl` group's, fed)
+            let ibw = b.ib.unwrap_or(0);
+            use crate::record::ib;
+            let held = ibw & (ib::B8 | ib::B9 | ib::F588030) != 0;
+            if let Some(fa) = a.fl.as_ref() {
+                // the push as Tick starts: ours carried; its take-off (the jump's m_1350 = m_velW, before
+                // Tick: not written) the record's, counted
+                let m = match m1350 {
+                    Some(m) if m != [0.0; 3] => m,
+                    _ => {
+                        if fa.m_1350 != [0.0; 3] {
+                            r.air_takeoffs += 1;
+                        }
+                        fa.m_1350
+                    }
+                };
+                let mut m = m;
+                // (ComputeNextPosition's m_airborne: after the fall step's landing, the `b` line's)
+                let air = b.pq.as_ref().is_some_and(|q| q.airborne);
+                if (air || held || ibw & (ib::EF08 | ib::F587F10) != 0) && !brain.is_some_and(|b| b.neg.air_kept) {
+                    f44[0] += m[0] * f.dt;
+                    f44[2] += m[2] * f.dt;
+                    if m != [0.0; 3] {
+                        r.air_pushes += 1;
+                    }
+                    if !air && !held {
+                        // run down flat by 150 a second (m_2e0: the frame's dT as PreTick kept it)
+                        let l = (m[0] * m[0] + m[2] * m[2]).sqrt();
+                        let mut d = [m[0], 0.0, m[2]];
+                        if l != 0.0 {
+                            let inv = 1.0 / l;
+                            d[0] *= inv;
+                            d[2] *= inv;
+                        }
+                        let k = 150.0 * b.mv.as_ref().map_or(f.dt, |v| v.m_2e0);
+                        let d = [d[0] * k, 0.0, d[2] * k];
+                        let run = |v: f32, d: f32| if (v > 0.0 && !(d <= v)) || (v < 0.0 && d < v) { 0.0 } else { v - d };
+                        m[0] = run(m[0], d[0]);
+                        m[2] = run(m[2], d[2]);
+                    }
+                }
+                if let Some(fb) = b.fl.as_ref() {
+                    if bits3(&m) == bits3(&fb.m_1350) {
+                        r.air_1350_same += 1;
+                    } else {
+                        r.air_1350_first_diff.get_or_insert((f.n, format!("ours {m:?}, the port's {:?}", fb.m_1350)));
+                    }
+                }
+                m1350 = Some(m);
+            }
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
             }
