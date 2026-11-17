@@ -188,7 +188,13 @@ impl Hud {
                     text,
                     ..
                 } => {
-                    if !on || *num_chars == 0 || face == "-" {
+                    if !on || *num_chars == 0 {
+                        continue;
+                    }
+                    // a font of no name (`m_name` empty: never C2DFont::Load-ed -- the radio
+                    // menu's, the nav points') has no texture, and a string with no texture
+                    // draws nothing (the port's stream has none of them)
+                    if face == "-" {
                         continue;
                     }
                     let Some(f) = self.face(files, assets, face) else {

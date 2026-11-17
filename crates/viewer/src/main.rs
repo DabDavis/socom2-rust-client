@@ -406,6 +406,28 @@ impl Scene {
     fn mission_pose(&mut self, f: &mission::Frame) {
         let world = self.world.as_mut().unwrap();
         world.camera = Some(Ok(f.params));
+        // the character sets' other nodes as the frame's TestFOV found them (`[ms] V`: tick
+        // state -- the sky follows the camera, the doors swing): each node's matrix and active
+        // bit onto the world child of its name (the k-th of a repeated name), the SEALs left to
+        // their trees below (MSTART_SETPOSE=0: not applied)
+        if std::env::var("MSTART_SETPOSE").map_or(true, |v| v != "0") {
+            let mut seen: std::collections::HashMap<&str, usize> = Default::default();
+            for set in &f.sets {
+                for (name, active, _bbox, m) in &set.nodes {
+                    if f.seals.iter().any(|s| &s.name == name) {
+                        continue;
+                    }
+                    let k = seen.entry(name.as_str()).or_insert(0);
+                    let kth = *k;
+                    *k += 1;
+                    if let Some(n) = world.tree.children.iter_mut().filter(|c| c.name == name.as_bytes()).nth(kth) {
+                        n.set_matrix(m);
+                        let fl = n.flags() & !gamez::node::F_ACTIVE;
+                        n.set_flags(fl | if *active { gamez::node::F_ACTIVE } else { 0 });
+                    }
+                }
+            }
+        }
         let Some(ch) = self.chars.as_mut() else { return };
         for r in &f.seals {
             let Some(p) = ch.seals.iter_mut().find(|p| p.0.seal.node.name == r.name.as_bytes()) else { continue };
@@ -519,11 +541,61 @@ impl Scene {
                 }
             }
         }
-        // the HUD (gopt[0]): its second buffer TexPhase[13][RenderWorld's parity] loaded, the
-        // first (TexPhase[12][parity ^ 1], loaded inside RenderWorld) signalled, phase 12 drawn;
-        // TexHUDSmall (TexPhase[14][0]) loaded, the second signalled, phase 13 drawn; the world's
-        // buffer loaded, TexHUDSmall signalled, phase 14 (this side draws no HUD phase yet)
+        // the HUD (gopt[0]), CCoreState::Tick's order: AlphaEnable(true) (the z-write packet);
+        // TexPhase[13][RenderWorld's parity] loaded, TexPhase[12][parity ^ 1] (loaded inside
+        // RenderWorld) signalled, DrawPhase(12); TexHUDSmall (TexPhase[14][0]) loaded, the second
+        // signalled, DrawPhase(13); the world's buffer loaded, TexHUDSmall signalled,
+        // DrawPhase(14), the compass, the flashes, the pause test, the score pop-up;
+        // AlphaEnable(false). The leaves are the record's (`[hd]`: lane M6), split at its phase
+        // marks -- else the letterbox alone (CLetterBox::Draw, its slide the record's) after the
+        // phases' loads
         let par = (st.world_result & 1) as usize;
+        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
+        if let Some(leaves) = leaves {
+            self.pipe.ztest_on_write(false); // AlphaEnable(true): the z write off
+            // the leaves of each part: before phase 13's mark, before 14's, the rest
+            let at = |p: i32| leaves.iter().position(|l| matches!(l, mission::HudLeaf::Phase(q) if *q == p));
+            let (i13, i14) = (at(13).unwrap_or(leaves.len()), at(14).unwrap_or(leaves.len()));
+            let parts = [&leaves[..i13.min(i14)], &leaves[i13.min(i14)..i14.max(i13.min(i14))], &leaves[i14.max(i13.min(i14))..]];
+            let mut refused: Vec<String> = vec![];
+            let (mut nl, mut nk) = (0, 0);
+            for (k, part) in parts.iter().enumerate() {
+                let a = &self.engine.assets;
+                match k {
+                    0 => {
+                        self.pipe.fifo_phase(a, 13, par, true);
+                        self.pipe.fifo_phase(a, 12, par ^ 1, false);
+                    }
+                    1 => {
+                        self.pipe.fifo_phase(a, 14, 0, true);
+                        self.pipe.fifo_phase(a, 13, par, false);
+                    }
+                    _ => {
+                        self.pipe.fifo_load_phase0(a);
+                        self.pipe.fifo_phase(a, 14, 0, false);
+                    }
+                }
+                self.pipe.settle();
+                let mut words: Vec<Vec<u32>> = vec![];
+                let d = {
+                    let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
+                    self.hud.draw(part, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
+                };
+                for w in words {
+                    self.pipe.feed_vif(&w);
+                }
+                nl += d.leaves;
+                nk += d.kicks;
+                refused.extend(d.refused);
+            }
+            self.pipe.ztest_on_write(true); // AlphaEnable(false)
+            if !refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
+                let n = refused.len();
+                refused.dedup();
+                eprintln!("[hud] {nl} leaves, {nk} kicks; refused {n}: {:?}", &refused[..refused.len().min(8)]);
+            }
+            return st;
+        }
         let a = &self.engine.assets;
         self.pipe.fifo_phase(a, 13, par, true);
         self.pipe.fifo_phase(a, 12, par ^ 1, false);
@@ -531,27 +603,7 @@ impl Scene {
         self.pipe.fifo_phase(a, 13, par, false);
         self.pipe.fifo_load_phase0(&self.engine.assets);
         self.pipe.fifo_phase(&self.engine.assets, 14, 0, false);
-        // the HUD's leaves as the record has them (`[hd]`: lane M6) -- else the letterbox alone
-        // (CLetterBox::Draw, its slide the record's)
-        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone());
-        if let Some(leaves) = leaves
-            && std::env::var("MSTART_HUD").map_or(true, |v| v != "0")
-        {
-            self.pipe.settle();
-            let mut words: Vec<Vec<u32>> = vec![];
-            let d = {
-                let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
-                self.hud.draw(&leaves, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
-            };
-            for w in words {
-                self.pipe.feed_vif(&w);
-            }
-            if !d.refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
-                let mut r = d.refused.clone();
-                r.dedup();
-                eprintln!("[hud] {} leaves, {} kicks; refused {}: {:?}", d.leaves, d.kicks, d.refused.len(), &r[..r.len().min(8)]);
-            }
-        } else if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
+        if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
             let mut spr = pkt::spr::Spr::new();
             for (k, on) in [(0, on0), (1, on1)] {
                 if !on {

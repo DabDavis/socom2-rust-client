@@ -779,6 +779,19 @@ impl Pipeline {
         st
     }
 
+    /// `zVid_ZTestOnWriteSet(on)` outside RenderWorld (`CVisual::AlphaEnable`, CCoreState::Tick's
+    /// around the HUD): one DMA reference of two quadwords to the image's packet (ZON_WRITEON /
+    /// ZON_WRITEOFF), FLUSH and DIRECT 2.
+    pub fn ztest_on_write(&mut self, on: bool) -> FrameStats {
+        let at = if on { pkt::frame::ZON_WRITEON } else { pkt::frame::ZON_WRITEOFF };
+        let mut w = vec![0x1100_0000, 0x5000_0002];
+        for k in 0..2 {
+            let q = self.image.at(at + 16 * k, 16).map(|b| b.to_vec()).unwrap_or_default();
+            w.extend(q.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())));
+        }
+        self.feed_vif(&w)
+    }
+
     /// Words into VIF1 (a 2D kick's DMA tags' upper halves and their quadwords), on this thread.
     pub fn feed_vif(&mut self, words: &[u32]) -> FrameStats {
         self.settle();
