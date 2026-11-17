@@ -1393,7 +1393,7 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
             // walked only where the AI map's line walk would not drop it (not modelled: refused when
             // the return lost the point short of its tolerance)
             if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
-                let i = creep_in_of(p, k, [p.thr[0], p.thr[1]]);
+                let i = creep_in_of(p, g, k, [p.thr[0], p.thr[1]]);
                 let o = creep(c, &i, f.dt);
                 r.creep_frames += 1;
                 let want = [g.thg[0], g.thg[1], g.thg[2]];
@@ -1455,13 +1455,23 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
 
 /// The base creep's input on a frame the record shows it ran (`K`): the goal as the line walk left it,
 /// the throttles as the brain left them (`thr`: StopThrottles(false) first in PathFollowTick's planning).
-pub fn creep_in_of(p: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+///
+/// The goal is the `p` line's unless the frame's state tick set another before the creep (lane S13: the
+/// follow's hide steps, s12-meetC teammate 5 at frame 2340 -- a goal point where the `p` line had only a
+/// direction): then the `g` line's, when its valid bits are the ones the creep found (the creep did not
+/// clear it after).
+pub fn creep_in_of(p: &Group, g: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+    let set = (g.pos_valid, g.dir_valid) == (k.1, k.2)
+        && (bits3(&g.goal_pos) != bits3(&p.goal_pos)
+            || bits3(&g.goal_dir) != bits3(&p.goal_dir)
+            || g.tolerance.to_bits() != p.tolerance.to_bits());
+    let q = if set { g } else { p };
     CreepIn {
         pos_valid: k.1,
         dir_valid: k.2,
-        goal_pos: p.goal_pos,
-        goal_dir: p.goal_dir,
-        tolerance: p.tolerance,
+        goal_pos: q.goal_pos,
+        goal_dir: q.goal_dir,
+        tolerance: q.tolerance,
         speed: p.speed,
         pos: k.3,
         face: p.face,
@@ -1522,6 +1532,10 @@ pub struct DriveReport {
     /// lane S12: mode-6 frames the alert tick took (no dispatch, mode 4's creep: the record's), whose
     /// creep stopped the throttles
     pub alert_creep_stops: usize,
+    /// lane S13: frames whose mode went to 6 or 2 (CSealCtrlAi::SetAiMode's ZeroThrottles: the goals and the
+    /// throttles 0 before the frame's ramp) -- in the frame (the p line's mode not the g line's) or between
+    /// frames (the last g line's not this p line's)
+    pub mode_zeroed: usize,
     /// the controller's throttles run free (this side's goals where written -- the leg walk, the
     /// creep -- else the record's `thg`, each frame's ramp from this side's last) against the `a` line's
     pub thr_same: usize,
@@ -1646,6 +1660,7 @@ pub fn drive_with(
     let mut pos: Option<[f32; 3]> = None;
     let mut last_e_quat: Option<[f32; 4]> = None;
     let mut last_e_pos: Option<[f32; 3]> = None;
+    let mut last_g_mode: Option<u8> = None;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
     for f in &srec.frames {
         let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else {
@@ -1665,6 +1680,15 @@ pub fn drive_with(
         let mut goal = [g.thg[0], g.thg[1], g.thg[2]];
         let mut ours = false;
         let mut prev = prev;
+        // SetAiMode into mode 6 (the follow) or 2 zeroes the throttles (ZeroThrottles: the goals and the values)
+        // before the frame's ramp, func_0056C550 -- the state stack's switch inside StateTick (teammate 5's AI
+        // kind 3 -> the follow, s12-meet frame 578) or between the frames
+        let entered = |from: u8, to: u8| from != to && matches!(to, 2 | 6);
+        if goals && (entered(p.mode, g.mode) || last_g_mode.is_some_and(|m| entered(m, p.mode))) {
+            prev = [0.0; 4];
+            r.mode_zeroed += 1;
+        }
+        last_g_mode = Some(g.mode);
         let pft_frame = goals
             && rec.occ_lines > 0
             && matches!(p.mode, 3 | 6)
@@ -1788,7 +1812,7 @@ pub fn drive_with(
                     }
                 }
             } else if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
-                if let Some(t) = creep(c, &creep_in_of(p, k, [prev[0], prev[1]]), f.dt).goal {
+                if let Some(t) = creep(c, &creep_in_of(p, g, k, [prev[0], prev[1]]), f.dt).goal {
                     goal = t;
                     ours = true;
                 }

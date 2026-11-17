@@ -46,6 +46,7 @@ fn ai_brain_drive() {
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
+    let mut failed = Vec::new();
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
@@ -87,8 +88,8 @@ fn ai_brain_drive() {
                 d.pft_leg_first_diff
             );
             println!(
-                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}",
-                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops
+                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}",
+                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed
             );
             // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();
@@ -107,9 +108,17 @@ fn ai_brain_drive() {
                 n.pft_legs_same + n.pft_legs_differ,
                 n.thr_same
             );
-            assert_eq!(d.pft_legs_differ, 0, "{dir} seal {id}: the legs set");
-            assert_eq!(d.thr_same, d.frames, "{dir} seal {id}: the throttles");
-            assert_eq!(d.quat_same, d.frames, "{dir} seal {id}: the quaternion");
+            // every SEAL reported before the test fails (lane S13)
+            if d.pft_legs_differ != 0 {
+                failed.push(format!("{dir} seal {id}: the legs set"));
+            }
+            if d.thr_same != d.frames {
+                failed.push(format!("{dir} seal {id}: the throttles {}/{}", d.thr_same, d.frames));
+            }
+            if d.quat_same != d.frames {
+                failed.push(format!("{dir} seal {id}: the quaternion {}/{}", d.quat_same, d.frames));
+            }
         }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
