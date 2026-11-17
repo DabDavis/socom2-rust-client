@@ -126,6 +126,10 @@ pub struct RecFrame {
     pub frame: u32,
     /// The walk's dT: the `[fe] T` lines', else `[ms] Wt`'s.
     pub dt: f32,
+    /// `[ms] Wt`'s dT (the ripples ticked: the mission not paused).
+    pub wt: Option<f32>,
+    /// Whether the scheduler walked the anims before this frame (a paused frame's did not).
+    pub walked: bool,
     pub lines: Vec<RecLine>,
     /// `[fe] T`: each task's anim, dT and paused flag, in the walk's order; for each, the `[fe] v`
     /// lines before it.
@@ -194,6 +198,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut started = false;
     let mut pending_v: Vec<(String, i32)> = vec![];
     let mut keep_r = false;
+    let mut has_t = false;
     let mut buf = vec![];
     let mut rd = f;
     loop {
@@ -256,13 +261,19 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 pending_v.push((n.to_string(), v.parse().unwrap_or(0)));
             }
         } else if let Some(r) = l.strip_prefix("[ms] Wt ") {
+            // the ripples' tick: the mission ran this frame (not paused); its dT
+            let w: Vec<&str> = r.split(' ').collect();
+            cur.wt = hexw(w.get(1).copied().unwrap_or("0")).map(f32::from_bits);
+        } else if let Some(r) = l.strip_prefix("[ms] W ") {
+            // the world frame closes the walk before it (a paused frame -- no [ms] Wt -- had
+            // none, unless the record's [fe] T lines say otherwise)
             if !started {
                 continue;
             }
-            let w: Vec<&str> = r.split(' ').collect();
-            cur.frame = w[0].parse().unwrap_or(0);
-            let wt = hexw(w.get(1).copied().unwrap_or("0")).map(f32::from_bits).unwrap_or(0.0);
-            cur.dt = cur.tasks.first().map_or(wt, |t| t.1);
+            cur.frame = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            has_t |= !cur.tasks.is_empty();
+            cur.walked = if has_t { !cur.tasks.is_empty() } else { cur.wt.is_some() };
+            cur.dt = cur.tasks.first().map_or(cur.wt.unwrap_or(0.0), |t| t.1);
             cur.valves_after = std::mem::take(&mut pending_v);
             out.push(std::mem::take(&mut cur));
         } else if let Some(r) = l.strip_prefix("[ms] I ") {
@@ -1398,6 +1409,12 @@ impl Mission {
     /// record shows them), every task ticked at the walk's dT, the lines compared. `Err` at the
     /// first divergence.
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        if !rec.walked {
+            if !rec.lines.is_empty() {
+                return Err(format!("frame {}: lines but no walk", rec.frame));
+            }
+            return Ok(());
+        }
         let mut queues: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, l) in rec.lines.iter().enumerate() {
             queues.entry(l.anim.clone()).or_default().push(i);
