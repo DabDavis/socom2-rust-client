@@ -39,6 +39,7 @@ pub mod players;
 pub mod overlay;
 pub mod pose;
 pub mod ppt;
+pub mod proj;
 pub mod pursue;
 pub mod record;
 pub mod replay;

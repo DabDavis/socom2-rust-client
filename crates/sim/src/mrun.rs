@@ -41,6 +41,8 @@ pub struct Report {
     pub first_throw_diff: Option<(usize, String)>,
     pub throw_rays: usize,
     pub throw_rays_same: usize,
+    /// Lane S24: the segments that met something (the throw not clear: aborted).
+    pub throw_blocked: usize,
     pub launch_n: usize,
     pub launch_same: usize,
     pub first_launch_diff: Option<(usize, String)>,
@@ -1379,7 +1381,7 @@ fn frame(
         let logged = s.stack.log.0.len();
         // (lane S23) func_005499E0's segment through the world (the characters left out: CWorld's
         // GetIntersect with `true`), held to the frame's [di] line before the d line
-        let mut rays = (0usize, 0usize);
+        let mut rays = (0usize, 0usize, 0usize);
         let mut wd = world.as_mut().map(|w| (&mut *w.0, &mut *w.1));
         let mut clear = |_: &Body, from: [f32; 3], to: [f32; 3]| -> R<bool> {
             let (col, vu0) = wd.as_mut().ok_or("func_005499E0's segment without the world")?;
@@ -1406,11 +1408,15 @@ fn frame(
             } else {
                 rays.0 += 1;
             }
+            if !set.hits.is_empty() {
+                rays.2 += 1;
+            }
             Ok(set.hits.is_empty())
         };
         s.kit_tick(cx, f.dt, &inp, &mut clear)?;
         r.throw_rays += rays.0;
         r.throw_rays_same += rays.1;
+        r.throw_blocked += rays.2;
         // (lane S23) a grenade let go: CDynGrenade from the hand's point (PartInSpace of the right
         // hand at (2, 0, 0)) through the node's matrix, at the reach by the state, the power and the
         // aim's goal -- held to the frame's Wf line
