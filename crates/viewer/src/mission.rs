@@ -43,6 +43,12 @@ pub struct Frame {
     /// `[ms] Z` (the line after the frame's): the overlay texture's pixels as this frame's
     /// RandomizeOverlay left them (the host's rand, tick state) -- what its alpha load sends.
     pub noise: Option<Vec<u8>>,
+    /// The next frame's `[ms] Z`: the pixels this frame's RandomizeOverlay leaves (after
+    /// RenderWorld) -- what the loads CCoreState::Tick queues after it send.
+    pub noise_after: Option<Vec<u8>>,
+    /// `[ms] Wv` (lane M6): the rippled surfaces' vertex arrays before this frame's RenderWorld
+    /// (node, visual, mesh select, the bytes) -- every surface a ripple has touched so far.
+    pub ripples: Vec<(String, usize, usize, Vec<u8>)>,
     /// `[ms] E` (lane M4): CCoreState::Tick's post effect as func_0033B5B0 / func_0033B570 found
     /// it -- zVid's renderBuf and displayBuf, then the pipe's words 0x6D0-0x71F (the effect's
     /// colour: the kick count, the RGBAQ word, the ALPHA word; m_color0 the same; m_color1; the
@@ -53,6 +59,189 @@ pub struct Frame {
     pub sets: Vec<SetTest>,
     /// `[ms] Pb` / `[ms] Pe` (lane M4): the particle buffer Particle::Render filled, in buffer order.
     pub pbuf: Option<Vec<Particle>>,
+    /// `[hd]` (lane M6): the HUD's 2D leaves as CCoreState::Tick drew them after this frame's
+    /// RenderWorld, in draw order (records near the recorded fields only).
+    pub hud: Option<Vec<HudLeaf>>,
+}
+
+/// One HUD draw call (`[hd]`, socom-port's modules/port_trace_hud.cpp): the state the leaf's
+/// packet is built from, as the tick left it.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum HudLeaf {
+    /// `CHUD::DrawPhase(phase)`.
+    Phase(i32),
+    /// `C2DBitmap::Draw(cam)` (no matrix) or `Draw(m, mgr)` (the matrix).
+    Bitmap {
+        on: bool,
+        first: bool,
+        flags: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        prim: u32,
+        rgb: [[f32; 4]; 2],
+        uv: [[f32; 4]; 2],
+        texture: Option<String>,
+        m: Option<[f32; 16]>,
+    },
+    /// `C2DString::Draw(cam)` (`reloc` false) or `Draw(mgr, cam, depth)`.
+    Str {
+        reloc: bool,
+        on: bool,
+        flags: u32,
+        num_chars: i32,
+        depth: i32,
+        font: String,
+        pos: [f32; 2],
+        scale: f32,
+        scale2: f32,
+        off: [f32; 2],
+        color: [f32; 4],
+        centered: bool,
+        right: bool,
+        bright: bool,
+        first_char: u32,
+        spacing: f32,
+        length: f32,
+        num_lines: i32,
+        short_length: i32,
+        charwidth: f32,
+        ty: i32,
+        text: Vec<u8>,
+    },
+    /// `C2DPoly::Draw(cam)`.
+    Poly {
+        on: bool,
+        flags: u32,
+        prim: u32,
+        rgb: [[f32; 4]; 3],
+        uv: [[f32; 4]; 3],
+        vertex: [[f32; 4]; 3],
+        texture: Option<String>,
+    },
+    /// `C2DLine::Draw(cam)`: the object's words.
+    Line { on: bool, flags: u32, words: Vec<u32> },
+}
+
+fn f4(w: &[u32]) -> [f32; 4] {
+    std::array::from_fn(|i| f32::from_bits(w[i]))
+}
+
+/// A `[hd]` line's leaf (after `[hd]`).
+fn hud_leaf(kind: &str, it: &mut std::str::SplitAsciiWhitespace, line: &str) -> Option<HudLeaf> {
+    let hex = |s: Option<&str>| s.and_then(|x| u32::from_str_radix(x, 16).ok());
+    let int = |s: Option<&str>| s.and_then(|x| x.parse::<i32>().ok());
+    Some(match kind {
+        "P" => HudLeaf::Phase(int(it.next())?),
+        "b" => {
+            let m = it.next()? == "m";
+            let on = it.next()? == "1";
+            let first = it.next()? == "1";
+            let flags = hex(it.next())?;
+            let (x, y, w, h) = (int(it.next())?, int(it.next())?, int(it.next())?, int(it.next())?);
+            let prim = hex(it.next())?;
+            let v = words(it, 16)?;
+            let tex = it.next()?;
+            let mw = if m { Some(m16(&words(it, 16)?)) } else { None };
+            HudLeaf::Bitmap {
+                on,
+                first,
+                flags,
+                x,
+                y,
+                w,
+                h,
+                prim,
+                rgb: [f4(&v[0..4]), f4(&v[4..8])],
+                uv: [f4(&v[8..12]), f4(&v[12..16])],
+                texture: (tex != "-").then(|| tex.to_string()),
+                m: mw,
+            }
+        }
+        "s" => {
+            let reloc = it.next()? == "r";
+            let on = it.next()? == "1";
+            let flags = hex(it.next())?;
+            let num_chars = int(it.next())?;
+            let depth = int(it.next())?;
+            let font = it.next()?.to_string();
+            let v = words(it, 10)?;
+            let centered = it.next()? == "1";
+            let right = it.next()? == "1";
+            let bright = it.next()? == "1";
+            let first_char = it.next()?.parse().ok()?;
+            let spacing = f32::from_bits(hex(it.next())?);
+            let length = f32::from_bits(hex(it.next())?);
+            let num_lines = int(it.next())?;
+            let short_length = int(it.next())?;
+            let charwidth = f32::from_bits(hex(it.next())?);
+            let ty = int(it.next())?;
+            // the text: between the first and the last quote, \xNN escapes
+            let a = line.find('"')?;
+            let b = line.rfind('"')?;
+            let raw = line.get(a + 1..b)?.as_bytes();
+            let mut text = vec![];
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'\\' && raw.get(i + 1) == Some(&b'x') && i + 3 < raw.len() {
+                    text.push(u8::from_str_radix(std::str::from_utf8(&raw[i + 2..i + 4]).ok()?, 16).ok()?);
+                    i += 4;
+                } else {
+                    text.push(raw[i]);
+                    i += 1;
+                }
+            }
+            HudLeaf::Str {
+                reloc,
+                on,
+                flags,
+                num_chars,
+                depth,
+                font,
+                pos: [f32::from_bits(v[0]), f32::from_bits(v[1])],
+                scale: f32::from_bits(v[2]),
+                scale2: f32::from_bits(v[3]),
+                off: [f32::from_bits(v[4]), f32::from_bits(v[5])],
+                color: f4(&v[6..10]),
+                centered,
+                right,
+                bright,
+                first_char,
+                spacing,
+                length,
+                num_lines,
+                short_length,
+                charwidth,
+                ty,
+                text,
+            }
+        }
+        "p" => {
+            let on = it.next()? == "1";
+            let flags = hex(it.next())?;
+            let (_x, _y) = (int(it.next())?, int(it.next())?);
+            let prim = hex(it.next())?;
+            let v = words(it, 36)?;
+            let tex = it.next()?;
+            HudLeaf::Poly {
+                on,
+                flags,
+                prim,
+                rgb: [f4(&v[0..4]), f4(&v[4..8]), f4(&v[8..12])],
+                uv: [f4(&v[12..16]), f4(&v[16..20]), f4(&v[20..24])],
+                vertex: [f4(&v[24..28]), f4(&v[28..32]), f4(&v[32..36])],
+                texture: (tex != "-").then(|| tex.to_string()),
+            }
+        }
+        "l" => {
+            let on = it.next()? == "1";
+            let flags = hex(it.next())?;
+            HudLeaf::Line { on, flags, words: it.filter_map(|x| u32::from_str_radix(x, 16).ok()).collect() }
+        }
+        _ => return None,
+    })
 }
 
 /// One character set's view test as the port's record has it.
@@ -88,6 +277,8 @@ pub struct Seal {
     pub matrix: [f32; 16],
     /// (depth, name, active, matrix) in preorder; empty past the record's first 8 frames.
     pub tree: Vec<(usize, String, bool, [f32; 16])>,
+    /// `a0` (lane M6): the node's m_socom2_a0, its ground test's shade (records before it: None).
+    pub shade: Option<i8>,
 }
 
 fn words(it: &mut dyn Iterator<Item = &str>, n: usize) -> Option<Vec<u32>> {
@@ -138,9 +329,12 @@ pub fn read(log: &str) -> Vec<Frame> {
                     overlay: None,
                     particles: vec![],
                     noise: None,
+                    noise_after: None,
+                    ripples: vec![],
                     post: None,
                     sets: vec![],
                     pbuf: None,
+                    hud: None,
                 });
             }
             (Some("[ms]"), Some("X")) => {
@@ -238,6 +432,27 @@ pub fn read(log: &str) -> Vec<Frame> {
                     });
                 }
             }
+            (Some("[ms]"), Some("Wv")) => {
+                let _n = it.next();
+                let (Some(node), Some(vi), Some(k), Some(nv)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+                let (Ok(vi), Ok(k), Ok(nv)) = (vi.parse::<usize>(), k.parse::<usize>(), nv.parse::<usize>()) else { continue };
+                let Some(w) = words(&mut it, 4 * nv) else { continue };
+                if let Some(f) = out.last_mut() {
+                    f.ripples.push((node.to_string(), vi, k, w.iter().flat_map(|x| x.to_le_bytes()).collect()));
+                }
+            }
+            (Some("[hd]"), Some("F")) => {
+                if let Some(f) = out.last_mut() {
+                    f.hud = Some(vec![]);
+                }
+            }
+            (Some("[hd]"), Some(k)) => {
+                if let Some(leaf) = hud_leaf(k, &mut it, l)
+                    && let Some(v) = out.last_mut().and_then(|f| f.hud.as_mut())
+                {
+                    v.push(leaf);
+                }
+            }
             (Some("[ms]"), Some("L")) => {
                 let _n = it.next();
                 let (Some(dir), Some(pos), Some(a), Some(b)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
@@ -268,6 +483,10 @@ pub fn read(log: &str) -> Vec<Frame> {
                         model: model.into(),
                         matrix: m16(&w),
                         tree: vec![],
+                        shade: match (it.next(), it.next()) {
+                            (Some("a0"), Some(v)) => v.parse::<i32>().ok().map(|v| v as i8),
+                            _ => None,
+                        },
                     });
                 }
             }
@@ -294,6 +513,10 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             f.field = Some(v + 1);
         }
+    }
+    for k in 1..out.len() {
+        let n = out[k].noise.clone();
+        out[k - 1].noise_after = n;
     }
     let mut carry: Vec<(u32, f32)> = vec![];
     let mut kept = vec![];

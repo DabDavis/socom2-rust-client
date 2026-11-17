@@ -41,6 +41,7 @@
 
 mod chars;
 mod fe;
+mod hud;
 mod mission;
 mod pad;
 
@@ -79,6 +80,8 @@ struct Scene {
     rec_frame: Option<mission::Frame>,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
     chars: Option<chars::Chars>,
+    /// The HUD's draws from the record's `[hd]` leaves (`hud.rs`).
+    hud: hud::Hud,
 }
 
 /// Seconds spent in each stage of a frame.
@@ -125,6 +128,7 @@ impl Scene {
             boundary: None,
             from_menus: false,
             rec_frame: None,
+            hud: hud::Hud::default(),
             chars: None,
         };
         s.hook();
@@ -402,6 +406,36 @@ impl Scene {
     fn mission_pose(&mut self, f: &mission::Frame) {
         let world = self.world.as_mut().unwrap();
         world.camera = Some(Ok(f.params));
+        // the character sets' other nodes as the frame's TestFOV found them (`[ms] V`: tick
+        // state -- the sky follows the camera, the doors swing): each node's matrix and active
+        // bit onto the world child of its name (the k-th of a repeated name), the SEALs left to
+        // their trees below (MSTART_SETPOSE=0: not applied)
+        if std::env::var_os("MSTART_SKY_TRACE").is_some()
+            && let Some(sky) = world.tree.children.iter().find(|c| c.name == b"sky")
+        {
+            for c in &sky.children {
+                let m: Vec<String> = c.matrix().iter().map(|x| format!("{:08x}", x.to_bits())).collect();
+                eprintln!("[sky] {} {} {}", f.frame_number, String::from_utf8_lossy(&c.name), m.join(" "));
+            }
+        }
+        if std::env::var("MSTART_SETPOSE").map_or(true, |v| v != "0") {
+            let mut seen: std::collections::HashMap<&str, usize> = Default::default();
+            for set in &f.sets {
+                for (name, active, _bbox, m) in &set.nodes {
+                    if f.seals.iter().any(|s| &s.name == name) {
+                        continue;
+                    }
+                    let k = seen.entry(name.as_str()).or_insert(0);
+                    let kth = *k;
+                    *k += 1;
+                    if let Some(n) = world.tree.children.iter_mut().filter(|c| c.name == name.as_bytes()).nth(kth) {
+                        n.set_matrix(m);
+                        let fl = n.flags() & !gamez::node::F_ACTIVE;
+                        n.set_flags(fl | if *active { gamez::node::F_ACTIVE } else { 0 });
+                    }
+                }
+            }
+        }
         let Some(ch) = self.chars.as_mut() else { return };
         for r in &f.seals {
             let Some(p) = ch.seals.iter_mut().find(|p| p.0.seal.node.name == r.name.as_bytes()) else { continue };
@@ -411,6 +445,16 @@ impl Scene {
             if let Err(e) = mission::apply_tree(&mut p.0.seal.node, &r.tree) {
                 eprintln!("[ms] frame {}: {}: {e}", f.frame_number, r.name);
                 continue;
+            }
+            // the shade the tick's ground test left (tick state: the record's; MSTART_SHADE=name:v
+            // overrides one SEAL's)
+            p.0.seal.node.shade = r.shade.unwrap_or(-1);
+            if let Ok(o) = std::env::var("MSTART_SHADE")
+                && let Some((n, v)) = o.split_once(':')
+                && n == r.name
+                && let Ok(v) = v.parse::<i8>()
+            {
+                p.0.seal.node.shade = v;
             }
             let child = p.0.child;
             world.tree.children[child] = p.0.seal.node.clone();
@@ -505,11 +549,72 @@ impl Scene {
                 }
             }
         }
-        // the HUD (gopt[0]): its second buffer TexPhase[13][RenderWorld's parity] loaded, the
-        // first (TexPhase[12][parity ^ 1], loaded inside RenderWorld) signalled, phase 12 drawn;
-        // TexHUDSmall (TexPhase[14][0]) loaded, the second signalled, phase 13 drawn; the world's
-        // buffer loaded, TexHUDSmall signalled, phase 14 (this side draws no HUD phase yet)
+        // the HUD (gopt[0]), CCoreState::Tick's order: AlphaEnable(true) (the z-write packet);
+        // TexPhase[13][RenderWorld's parity] loaded, TexPhase[12][parity ^ 1] (loaded inside
+        // RenderWorld) signalled, DrawPhase(12); TexHUDSmall (TexPhase[14][0]) loaded, the second
+        // signalled, DrawPhase(13); the world's buffer loaded, TexHUDSmall signalled,
+        // DrawPhase(14), the compass, the flashes, the pause test, the score pop-up;
+        // AlphaEnable(false). The leaves are the record's (`[hd]`: lane M6), split at its phase
+        // marks -- else the letterbox alone (CLetterBox::Draw, its slide the record's) after the
+        // phases' loads
+        // RandomizeOverlay (after RenderWorld, the tick running): the overlay's pixels the loads
+        // queued after it send are the next frame's record (`noise_after`)
+        if let (Some(px), Some(tm)) = (self.rec_frame.as_ref().and_then(|f| f.noise_after.clone()), self.pipe.textures.texmgr())
+            && let Some(o) = tm.overlay
+            && let Some((l, i)) = tm.tex[o].lib
+            && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
+            && std::env::var("MSTART_NOISE_AFTER").map_or(true, |v| v != "0")
+        {
+            let n = px.len().min(t.pixels.len());
+            t.pixels[..n].copy_from_slice(&px[..n]);
+        }
         let par = (st.world_result & 1) as usize;
+        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
+        if let Some(leaves) = leaves {
+            self.pipe.ztest_on_write(false); // AlphaEnable(true): the z write off
+            // the leaves of each part: before phase 13's mark, before 14's, the rest
+            let at = |p: i32| leaves.iter().position(|l| matches!(l, mission::HudLeaf::Phase(q) if *q == p));
+            let (i13, i14) = (at(13).unwrap_or(leaves.len()), at(14).unwrap_or(leaves.len()));
+            let parts = [&leaves[..i13.min(i14)], &leaves[i13.min(i14)..i14.max(i13.min(i14))], &leaves[i14.max(i13.min(i14))..]];
+            let mut refused: Vec<String> = vec![];
+            let (mut nl, mut nk) = (0, 0);
+            for (k, part) in parts.iter().enumerate() {
+                let a = &self.engine.assets;
+                match k {
+                    0 => {
+                        self.pipe.fifo_phase(a, 13, par, true);
+                        self.pipe.fifo_phase(a, 12, par ^ 1, false);
+                    }
+                    1 => {
+                        self.pipe.fifo_phase(a, 14, 0, true);
+                        self.pipe.fifo_phase(a, 13, par, false);
+                    }
+                    _ => {
+                        self.pipe.fifo_load_phase0(a);
+                        self.pipe.fifo_phase(a, 14, 0, false);
+                    }
+                }
+                self.pipe.settle();
+                let mut words: Vec<Vec<u32>> = vec![];
+                let d = {
+                    let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
+                    self.hud.draw(part, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
+                };
+                for w in words {
+                    self.pipe.feed_vif(&w);
+                }
+                nl += d.leaves;
+                nk += d.kicks;
+                refused.extend(d.refused);
+            }
+            self.pipe.ztest_on_write(true); // AlphaEnable(false)
+            if !refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
+                let n = refused.len();
+                refused.dedup();
+                eprintln!("[hud] {nl} leaves, {nk} kicks; refused {n}: {:?}", &refused[..refused.len().min(8)]);
+            }
+            return st;
+        }
         let a = &self.engine.assets;
         self.pipe.fifo_phase(a, 13, par, true);
         self.pipe.fifo_phase(a, 12, par ^ 1, false);
@@ -517,8 +622,6 @@ impl Scene {
         self.pipe.fifo_phase(a, 13, par, false);
         self.pipe.fifo_load_phase0(&self.engine.assets);
         self.pipe.fifo_phase(&self.engine.assets, 14, 0, false);
-        // the HUD's phase 14 as far as this side draws it: the letterbox (CLetterBox::Draw, its
-        // slide the record's)
         if let Some((_, pos, on0, on1)) = self.rec_frame.as_ref().and_then(|f| f.letterbox) {
             let mut spr = pkt::spr::Spr::new();
             for (k, on) in [(0, on0), (1, on1)] {
@@ -604,6 +707,28 @@ impl Scene {
                 self.pipe.settle();
                 self.pipe.forget_reads();
             }
+            // the water ripples' surfaces as the record has them (`[ms] Wv`: tick state) -- the
+            // vertex arrays as RenderWorld finds them, so after the texture effects' scrolls
+            if !f.ripples.is_empty() && std::env::var("MSTART_RIPPLES").map_or(true, |v| v != "0") {
+                let world = self.world.as_mut().unwrap();
+                fn find<'n>(n: &'n gamez::node::Node, name: &[u8]) -> Option<&'n gamez::node::Node> {
+                    if n.name == name {
+                        return Some(n);
+                    }
+                    n.children.iter().find_map(|c| find(c, name))
+                }
+                let mut refused = 0;
+                for (name, vi, k, bytes) in &f.ripples {
+                    let vis = world.tree.children.iter().find_map(|c| find(c, name.as_bytes())).and_then(|n| n.visuals.get(*vi).cloned());
+                    let ok = vis.and_then(|v| gamez::texfx::write_mesh_vertices(&mut world.mdls, &v, 0, *k, bytes));
+                    refused += ok.is_none() as usize;
+                }
+                if refused > 0 {
+                    eprintln!("[ms] frame {}: {refused} of {} rippled meshes not written", f.frame_number, f.ripples.len());
+                }
+                self.pipe.settle();
+                self.pipe.forget_reads();
+            }
             let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
             let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
@@ -643,8 +768,32 @@ impl Scene {
                     std::mem::swap(&mut z.render_buf, &mut z.display_buf);
                 }
             }
+            // MSTART_LINE=N: which kick (and by op 17's trace which node) this side's PATH1 line N
+            // is in
+            let probe_line: Option<usize> = std::env::var("MSTART_LINE").ok().and_then(|s| s.parse().ok());
+            self.pipe.keep_kicks = probe_line.is_some();
+            self.pipe.kicks.clear();
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.pipe.settle();
+            if let Some(n) = probe_line {
+                let mut lines = 0usize;
+                let mut xg = None;
+                for (j, (_, q)) in self.pipe.kicks.iter().enumerate() {
+                    let w: Vec<u32> = q.iter().flatten().copied().collect();
+                    lines += client::gsdiff::gif_lines(&w).len();
+                    if lines > n {
+                        xg = Some(j);
+                        break;
+                    }
+                }
+                if let Some(j) = xg {
+                    let k = self.pipe.kick_marks.iter().rposition(|&m| m <= j).unwrap_or(0);
+                    println!("    line {n}: XGKICK {j}, RenderWorld kick {k}");
+                    for e in self.pipe.last_trace.iter().filter(|e| e.1 + 40 >= k && e.1 <= k + 2) {
+                        println!("      trace kind {} kick {} {}", e.0, e.1, e.2.as_ref().map_or(String::new(), |n| String::from_utf8_lossy(n).into_owned()));
+                    }
+                }
+            }
             // the alpha buffer's list against the record's
             if let (Some((name, want)), Some(tm)) = (f.alpha.as_ref(), self.pipe.textures.texmgr())
                 && let Some(b) = tm.buffers.iter().position(|x| &x.name == name)

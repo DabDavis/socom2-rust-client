@@ -1640,6 +1640,9 @@ impl<'a> Frame<'a> {
                 if faint {
                     continue;
                 }
+                if std::env::var_os("MSTART_ALPHA_TRACE").is_some() {
+                    eprintln!("[alpha] atom {} node {} vis {} flags {:x} op {} atomflags {:x} tex {:?}", String::from_utf8_lossy(&atom.name), String::from_utf8_lossy(&node.name), vi, h.flags, op, self.atom_flags, v.textures);
+                }
                 self.alpha.push(Kept {
                     m,
                     atom: atom.clone(),
@@ -1669,7 +1672,7 @@ impl<'a> Frame<'a> {
             let mut setup = None;
             if self.first_vis {
                 self.first_vis = false;
-                self.node_setup(atom.flags(), -1, node, &m);
+                self.node_setup(atom.flags(), atom.shade, node, &m);
                 if self.st.apply_local_lights {
                     let b = self.cur_bbox;
                     self.local_lights(node, &b)?;
@@ -1714,7 +1717,7 @@ impl<'a> Frame<'a> {
             self.st.fog_enable = d.fog;
             self.st.add_color = d.add_color;
             self.st.vids.push(d.vid);
-            self.node_setup(d.atom.flags(), -1, &d.node, &d.m);
+            self.node_setup(d.atom.flags(), d.atom.shade, &d.node, &d.m);
             if self.st.apply_local_lights {
                 self.local_lights(&d.node, &d.bbox)?;
             }

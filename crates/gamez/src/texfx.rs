@@ -276,3 +276,35 @@ pub fn find_node<'a>(n: &'a Node, name: &[u8]) -> Option<&'a Node> {
     }
     n.children.iter().find_map(|c| find_node(c, name))
 }
+
+/// A visual's mesh select `k` of view `view` (the selects from the view's head on, mesh selects --
+/// kinds 2 and 10 -- counted in order, as `CVisData::SelectVertexStrips`'s walk meets them): its
+/// vertex array (16 bytes a vertex, from 0x50 into the mesh's data) overwritten with `bytes`, whose
+/// length must be the mesh's own count. The water ripples' record (`[ms] Wv`: CWaterRippleManager::
+/// Ripple and CWaterRipple::Flatten rewrite positions and normals in place) -- tick state.
+pub fn write_mesh_vertices(mdls: &mut [Mdl], vis: &crate::node::VisRef, view: usize, k: usize, bytes: &[u8]) -> Option<()> {
+    let v = vis.borrow();
+    let z = mdls.iter_mut().find(|m| Some(m.id) == v.mdl)?;
+    let head = (*v.views.get(view)?)?;
+    let count = u16_at(&z.data, head)? as usize;
+    let mut seen = 0;
+    let mut cur = head + 16;
+    while cur <= head + 16 * count {
+        let kind = *z.data.get(cur + 2)?;
+        if kind == 2 || kind == 10 {
+            if seen == k {
+                let block = *z.relocated.get(&(cur + 4))?;
+                let p = block.checked_add(u32_at(&z.data, cur + 4)? as usize)?;
+                let nv = u32_at(&z.data, p + 0x30)? as usize;
+                if bytes.len() != 16 * nv {
+                    return None;
+                }
+                z.data.get_mut(p + 0x50..p + 0x50 + 16 * nv)?.copy_from_slice(bytes);
+                return Some(());
+            }
+            seen += 1;
+        }
+        cur += 16;
+    }
+    None
+}

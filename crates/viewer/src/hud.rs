@@ -1,0 +1,259 @@
+//! The HUD's 2D leaves drawn from the record (lane M6): CCoreState::Tick's three
+//! `CHUD::DrawPhase`s and the draws after them, leaf by leaf as the port's `[hd]` lines give them
+//! (`mission::HudLeaf`: the state each leaf's packet is built from -- what the tick decided). Each
+//! leaf's packet is its class's own:
+//!
+//! - `C2DBitmap::MakePacket` ([`ui::bitmap::Bitmap`]): the texture's DMA reference (its select,
+//!   which writes ALPHA_1 among its registers -- an untextured bitmap after it inherits that), a cnt
+//!   of 7 and the sprite's two corners; through the caller's matrix for `Draw(m, mgr)`;
+//! - `C2DString::MakePacket` ([`ui::string::make_packet`]: a batch relocator's `PreGetSprPacket`
+//!   does nothing);
+//! - `C2DPoly::MakePacket` ([`poly_packet`]): a triangle, its texture's reference, the frame
+//!   buffer's alpha (an A+D ALPHA_1 of 0x54 before, 0x44 after) when asked for.
+//!
+//! A bitmap whose texture is missing (`m_hasTexture` and no texture behind its handle) draws
+//! nothing; a leaf that is off draws nothing (its children are leaves of their own in the record).
+
+use crate::mission::HudLeaf;
+use pkt::spr::{Ptr, Q, Spr, Word};
+use std::collections::HashMap;
+use ui::font::{Font, FontTex};
+
+/// What the HUD's draws keep between frames: fonts.rdr and the faces loaded, c2dstring.cpp's
+/// `s_prim`, the scratchpad the packets are built in.
+#[derive(Default)]
+pub struct Hud {
+    fonts: Option<gamez::rdr::Value>,
+    faces: HashMap<String, Option<Font>>,
+    pub st: ui::string::Statics,
+    spr: Option<Spr>,
+}
+
+/// The counts of one frame's HUD.
+#[derive(Default, Debug)]
+pub struct Drawn {
+    pub leaves: usize,
+    pub kicks: usize,
+    pub refused: Vec<String>,
+}
+
+fn ftoi(f: f32) -> i32 {
+    if f.is_nan() { 0 } else { f as i32 }
+}
+
+/// The C2D flag word's bits (`[hd]` prints the bitfield word after `m_uivar`).
+const F_TRANS: u32 = 1 << 2;
+const F_TEXTURE: u32 = 1 << 3;
+const F_FRAME_ALPHA: u32 = 1 << 4;
+
+/// `C2DPoly::MakePacket(cam)` (video mode 0: y through the pixel size), its texture's select
+/// `qwc` quadwords long at `tex`.
+pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u32, frame_alpha: bool, tex: Option<(u32, u32)>, rgb: &[[f32; 4]; 3], uv: &[[f32; 4]; 3], v: &[[f32; 4]; 3]) {
+    let p0 = spr.get_packet(false);
+    let mut p = p0;
+    if let Some((t, n)) = tex {
+        spr.set(p, [Word::V(n | 0x3000_0000), Word::P(Ptr::TexBlock { tex: t, off: 16 }), Word::V(0x1100_0000), Word::V(n | 0x5000_0000)]);
+        p += 1;
+    }
+    let tag = p;
+    p += 1;
+    let eop = if frame_alpha {
+        // SCE_GIF_SET_TAG(1, 0, 0, 0, 0, 1), A+D: ALPHA_1 = 0x54
+        spr.set(p, pkt::spr::q([0x0000_0001, 0x1000_0000, 0xE, 0]));
+        spr.set(p + 1, pkt::spr::q([0x54, 0, 0x42, 0]));
+        p += 2;
+        0u64
+    } else {
+        1
+    };
+    let t = 3u64 | eop << 15 | 1 << 46 | (prim as u64 & 0x7FF) << 47 | 3u64 << 60;
+    spr.set(p, pkt::spr::q([t as u32, (t >> 32) as u32, 0x512, 0]));
+    p += 1;
+    for i in 0..3 {
+        spr.set(p, pkt::spr::qf(uv[i]));
+        spr.set(p + 1, rgb[i].map(|x| Word::V(ftoi(x) as u32)));
+        let x = ftoi(16.0 * (scr.topx + v[i][0] * scr.xpixel));
+        let y = ftoi(16.0 * (scr.topy + v[i][1] * scr.ypixel));
+        spr.set(p + 2, [Word::V(x as u32), Word::V(y as u32), Word::V(max_z), Word::V(ftoi(v[i][3]) as u32)]);
+        p += 3;
+    }
+    if frame_alpha {
+        // SCE_GIF_SET_TAG(1, 1, 0, 0, 0, 1), A+D: ALPHA_1 = 0x44
+        spr.set(p, pkt::spr::q([0x0000_8001, 0x1000_0000, 0xE, 0]));
+        spr.set(p + 1, pkt::spr::q([0x44, 0, 0x42, 0]));
+        p += 2;
+    }
+    let qwc = (p - tag - 1) as u32;
+    spr.set(tag, pkt::spr::q([0x1000_0000 | qwc, 0, 0, 0x5000_0000 | qwc]));
+    spr.fifo_kick(p0, p - p0);
+}
+
+impl Hud {
+    fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<Font> {
+        if self.fonts.is_none() {
+            self.fonts = ui::assets::RdrArchives::front_end(files).read("fonts.rdr");
+        }
+        let fonts = self.fonts.as_ref()?;
+        self.faces
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                let tex = |t: &[u8]| {
+                    let id = assets.find_texture(t)?;
+                    let (l, i) = ((id >> 16) as usize, (id & 0xFFFF) as usize);
+                    Some(FontTex::from_texture(&assets.libs[l].textures[i], assets.libs[l].texdata.get(i)?))
+                };
+                Font::load(fonts, name.as_bytes(), &tex)
+            })
+            .clone()
+    }
+
+    /// The frame's leaves, in order, into `feed` as VIF1 words (each kick's DMA chain walked: a
+    /// texture reference read from the texture manager's selects).
+    pub fn draw(
+        &mut self,
+        leaves: &[HudLeaf],
+        files: &mut gamez::files::Files,
+        assets: &gamez::world::Assets,
+        tm: &texmgr::TexManager,
+        feed: &mut dyn FnMut(Vec<u32>),
+    ) -> Drawn {
+        let scr = client::front::SCREEN;
+        let mut d = Drawn::default();
+        let mut spr = self.spr.take().unwrap_or_else(Spr::new);
+        for leaf in leaves {
+            let mut font: Option<Font> = None;
+            match leaf {
+                HudLeaf::Phase(_) => continue,
+                HudLeaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, m, .. } => {
+                    if !on {
+                        continue;
+                    }
+                    let t = texture.as_deref().and_then(|n| tm.handle(n.as_bytes()));
+                    if flags & F_TEXTURE != 0 && t.is_none() {
+                        if texture.is_some() {
+                            d.refused.push(format!("a bitmap's texture {texture:?} not in the manager's table"));
+                        }
+                        continue;
+                    }
+                    let b = ui::bitmap::Bitmap {
+                        tex: t,
+                        x: *x,
+                        y: *y,
+                        w: *w,
+                        h: *h,
+                        prim: *prim,
+                        trans: flags & F_TRANS != 0,
+                        rgb: *rgb,
+                        uv: *uv,
+                    };
+                    let qwc = t.and_then(|t| tm.tex[t].lib).map(|(l, i)| assets.libs[l].texdata[i].select_qwc as u32);
+                    b.make_packet_m(&mut spr, &scr, ui::menu::MAX_Z, m.as_ref(), qwc);
+                }
+                HudLeaf::Poly { on, flags, prim, rgb, uv, vertex, texture } => {
+                    if !on {
+                        continue;
+                    }
+                    let t = match texture {
+                        Some(n) => match tm.handle(n.as_bytes()) {
+                            Some(t) => tm.tex[t].lib.map(|(l, i)| (t as u32, assets.libs[l].texdata[i].select_qwc as u32)),
+                            None => {
+                                d.refused.push(format!("a polygon's texture {n} not in the manager's table"));
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    poly_packet(&mut spr, &scr, 0xFFFF, *prim, flags & F_FRAME_ALPHA != 0, t, rgb, uv, vertex);
+                }
+                HudLeaf::Str {
+                    on,
+                    flags,
+                    num_chars,
+                    depth,
+                    font: face,
+                    pos,
+                    scale,
+                    scale2,
+                    off,
+                    color,
+                    centered,
+                    right,
+                    bright,
+                    first_char,
+                    spacing,
+                    length,
+                    num_lines,
+                    short_length,
+                    charwidth,
+                    text,
+                    ..
+                } => {
+                    if !on || *num_chars == 0 {
+                        continue;
+                    }
+                    // a font of no name (`m_name` empty: never C2DFont::Load-ed -- the radio
+                    // menu's, the nav points') has no texture, and a string with no texture
+                    // draws nothing (the port's stream has none of them)
+                    if face == "-" {
+                        continue;
+                    }
+                    let Some(f) = self.face(files, assets, face) else {
+                        d.refused.push(format!("the face {face}"));
+                        continue;
+                    };
+                    let mut s = ui::string::Str {
+                        text: text.clone(),
+                        posx: pos[0],
+                        posy: pos[1],
+                        scale: *scale,
+                        scale2: *scale2,
+                        off: *off,
+                        color: *color,
+                        centered: *centered,
+                        right: *right,
+                        trans: flags & F_TRANS != 0,
+                        bright: *bright,
+                        first_char: *first_char as usize,
+                        spacing: *spacing,
+                        length: Some(*length),
+                        num_lines: Some(*num_lines),
+                        short_length: Some(*short_length),
+                        charwidth: Some(*charwidth),
+                    };
+                    if let Err(e) = ui::string::make_packet(&mut s, &f, &scr, &mut self.st, &mut spr, *depth) {
+                        d.refused.push(format!("a string: {e:?}"));
+                    }
+                    font = Some(f);
+                }
+                HudLeaf::Line { on, .. } => {
+                    if *on {
+                        d.refused.push("C2DLine: not written".into());
+                    }
+                    continue;
+                }
+            }
+            d.leaves += 1;
+            for k in spr.take() {
+                let sel = |tex: u32| {
+                    let t = match &font {
+                        Some(f) => tm.handle(&f.texture(tex as i32)?.name)?,
+                        None => tex as texmgr::TexId,
+                    };
+                    tm.select(assets, t)
+                };
+                match ui::draw::kick_words(&k, &sel) {
+                    Ok(w) => {
+                        d.kicks += 1;
+                        feed(w)
+                    }
+                    Err(e) => d.refused.push(format!("a kick: {e}")),
+                }
+            }
+        }
+        self.spr = Some(spr);
+        d
+    }
+}
+
+#[allow(dead_code)]
+fn _q(_: Q) {}
