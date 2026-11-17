@@ -125,7 +125,15 @@ pub fn senses(log: &str) -> Vec<Sense> {
             continue;
         }
         let p = || -> Option<Sense> {
-            let f = |i: usize| hexf(t.get(i)?);
+            // %a prints inf and nan as words (an entity's velW can be inf)
+            let f = |i: usize| {
+                let x = *t.get(i)?;
+                match x.trim_start_matches('-') {
+                    "inf" => Some(if x.starts_with('-') { f32::NEG_INFINITY } else { f32::INFINITY }),
+                    "nan" => Some(f32::NAN),
+                    _ => hexf(x),
+                }
+            };
             let c = |i: usize| Some([f(i)?, f(i + 1)?, f(i + 2)?]);
             let cone = Cone {
                 dot: f(3)?,

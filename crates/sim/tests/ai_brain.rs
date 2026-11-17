@@ -37,6 +37,9 @@ fn ai_brain_drive() {
         repel: std::env::var("AI_REPEL")
             .map_or(true, |v| v != "0")
             .then(|| ai::Brain::repel(&ovl.zsealetc).expect("the repel")),
+        alert: std::env::var("AI_ALERT")
+            .map_or(true, |v| v != "0")
+            .then(|| sim::alert::Consts::new(&ovl.zsealetc).expect("the alert's constants")),
         meet: std::env::var("AI_COLLIDE")
             .map_or(true, |v| v != "0")
             .then(|| sim::players::meet_consts(&ovl.zsealetc).expect("0x64FCC0").0),
@@ -91,6 +94,7 @@ fn ai_brain_drive() {
                 ladder_anims: brain.ladder_anims,
                 repel: brain.repel,
                 meet: brain.meet,
+                alert: brain.alert,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(

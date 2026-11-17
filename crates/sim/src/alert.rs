@@ -209,6 +209,39 @@ fn alert_at(t: &[&str], i: usize) -> Option<Alert> {
     })
 }
 
+/// One `[ai] A` line (after the prefix): a level-1 or level-2 raise with the before group.
+pub fn parse_raise(frame: usize, rest: &str) -> Option<Raise> {
+    let t: Vec<&str> = rest.split_whitespace().collect();
+    let level: u8 = match t.first().and_then(|x| x.parse().ok()) {
+        Some(l @ (1 | 2)) => l,
+        _ => return None,
+    };
+    let at = |k: &str| t.iter().position(|x| *x == k);
+    let (r, b, ck, md, sa, wl) = (at("r")?, at("b")?, at("ck")?, at("md")?, at("sa")?, at("wl")?);
+    Some(Raise {
+        frame,
+        level,
+        ai: t.get(1)?.parse().ok()?,
+        arg: if level == 1 {
+            t.get(2)?.parse().ok()?
+        } else {
+            u32::from_str_radix(t.get(2)?, 16).ok()?
+        },
+        amount: hexf(t.get(3)?)?,
+        flag: t.get(4)? == &"1",
+        answer: t.get(r + 1)? == &"1",
+        after: alert_at(&t, r + 2)?,
+        before: alert_at(&t, b + 1)?,
+        clock: hexf(t.get(ck + 1)?)?,
+        mode: t.get(md + 1)?.parse().ok()?,
+        should_avoid: match *t.get(sa + 1)? {
+            "-1" => None,
+            x => Some(x == "1"),
+        },
+        who_loc: u32::from_str_radix(t.get(wl + 1)?, 16).ok()?,
+    })
+}
+
 /// Every level-1 and level-2 raise of a record with the before group (records after socom-port
 /// lane S9's second trace commit).
 pub fn raises(log: &str) -> Vec<Raise> {
@@ -220,40 +253,7 @@ pub fn raises(log: &str) -> Vec<Raise> {
             continue;
         }
         let Some(rest) = line.strip_prefix("[ai] A ") else { continue };
-        let t: Vec<&str> = rest.split_whitespace().collect();
-        let level: u8 = match t.first().and_then(|x| x.parse().ok()) {
-            Some(l @ (1 | 2)) => l,
-            _ => continue,
-        };
-        let at = |k: &str| t.iter().position(|x| *x == k);
-        let (Some(r), Some(b), Some(ck), Some(md), Some(sa), Some(wl)) = (at("r"), at("b"), at("ck"), at("md"), at("sa"), at("wl")) else {
-            continue;
-        };
-        let p = || -> Option<Raise> {
-            Some(Raise {
-                frame,
-                level,
-                ai: t.get(1)?.parse().ok()?,
-                arg: if level == 1 {
-                    t.get(2)?.parse().ok()?
-                } else {
-                    u32::from_str_radix(t.get(2)?, 16).ok()?
-                },
-                amount: hexf(t.get(3)?)?,
-                flag: t.get(4)? == &"1",
-                answer: t.get(r + 1)? == &"1",
-                after: alert_at(&t, r + 2)?,
-                before: alert_at(&t, b + 1)?,
-                clock: hexf(t.get(ck + 1)?)?,
-                mode: t.get(md + 1)?.parse().ok()?,
-                should_avoid: match *t.get(sa + 1)? {
-                    "-1" => None,
-                    x => Some(x == "1"),
-                },
-                who_loc: u32::from_str_radix(t.get(wl + 1)?, 16).ok()?,
-            })
-        };
-        if let Some(x) = p() {
+        if let Some(x) = parse_raise(frame, rest) {
             v.push(x);
         }
     }

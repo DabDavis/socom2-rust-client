@@ -1,7 +1,7 @@
 //! Lane S9: CollidePlayers ([`sim::players::collide_players`], func_0054F7E0 with the sweep
 //! func_00550330) on every call of the port's records with the `[ai] C`/`D`/`A` lines (socom-port
 //! lane S9: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh OUT
-//! test/sim_ai_meet3.pad`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s9-meet{A,B}).
+//! test/sim_ai_meet3.pad`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s9-meet{C,D}).
 mod common;
 use sim::players;
 
@@ -9,7 +9,7 @@ use sim::players;
 fn players_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s9-meetA", "s9-meetB"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s9-meetC", "s9-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("players_record", &recs);
     let Some(mut d) = oracle::disc() else {
         println!("SKIP: no disc");

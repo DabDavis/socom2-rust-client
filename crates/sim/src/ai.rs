@@ -579,6 +579,12 @@ pub struct TickIn<'a> {
     pub vehicles: Option<&'a std::cell::RefCell<std::collections::VecDeque<u32>>>,
     /// w->m_ai is set (always, from func_0056A130)
     pub ai_present: bool,
+    /// lane S9: the raises the record has this AI make this frame and the alert's constants -- the
+    /// line walk met or blocked raises one (func_00558440 / func_00558030) on the record before it
+    /// (func_00556370's tick, which leaves that state, is not written); None refuses there
+    pub alert: Option<(&'a [crate::alert::Raise], &'a crate::alert::Consts)>,
+    /// the frame's dT (the raise's amount)
+    pub dt: f32,
 }
 
 /// What `PathFollowTick` ended in.
@@ -600,7 +606,7 @@ pub enum TickOut {
 /// Ok(None) clear, Ok(Some(cell)) an entity met or a cell blocked (the alert follows: not written);
 /// refused where the walk reads what the record lacks (a vehicle's cell, soil 3; the facing's height
 /// on a turn onto an action or soil 6; a restrained follower).
-pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<Option<crate::aimap::Loc>, &'static str> {
+pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<Option<(crate::aimap::Loc, bool)>, &'static str> {
     use crate::aimap::Loc;
     let from = t.map_loc.unwrap_or(t.here);
     if to.map != from.map {
@@ -657,7 +663,7 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
                     return false;
                 }
                 Some(id) if id != u32::MAX => {
-                    met = Some(s.loc);
+                    refused = Some("a vehicle met in the line walk (func_00569550)");
                     return false;
                 }
                 Some(_) => {}
@@ -679,7 +685,7 @@ pub fn seal_line_walk(t: &TickIn, to: crate::aimap::Loc, reach: f32) -> Result<O
     if let Some(r) = refused {
         return Err(r);
     }
-    Ok(met.or(blocked))
+    Ok(met.map(|l| (l, true)).or(blocked.map(|l| (l, false))))
 }
 
 /// `CSealCtrlAi::PathFollowTick` (OVL2 0x567900) from the path's points on: the point's cell and
@@ -765,11 +771,44 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
             }
             continue;
         }
-        if let Some(_hit) = seal_line_walk(t, cur_loc, 30.0)? {
-            return Err("the line walk met or blocked (the alert: not written)");
-        }
-        // AlertHeld (m_c == 0, m_level == 1) with m_amount under 1: StopThrottles(true)
-        if leg.stamp != 0 {
+        if let Some((at, met)) = seal_line_walk(t, cur_loc, 30.0)? {
+            // the alert: func_00558030 (blocked, the flag set) or func_00558440 (the SEAL at the cell,
+            // func_00569AA0, asked to avoid) for dT, on the record's state before the raise
+            let Some((raises, k)) = t.alert else {
+                return Err("the line walk met or blocked (the alert: not written)");
+            };
+            let level = if met { 1 } else { 2 };
+            let Some(x) = raises
+                .iter()
+                .find(|x| x.level == level && x.flag && x.amount.to_bits() == t.dt.to_bits())
+            else {
+                return Err(if met {
+                    "the line walk met, no raise (no awake SEAL at the cell, or data_0066B2C8)"
+                } else {
+                    "the line walk blocked, no raise in the record"
+                });
+            };
+            let mut a = x.before;
+            if met {
+                a.seal(Some(x.mode), x.ai, x.arg, x.who_loc, t.dt, true, x.should_avoid, x.clock, k)?;
+            } else {
+                if x.arg != at.word() {
+                    return Err("the line walk blocked at another cell than the record's");
+                }
+                a.cell(Some(x.mode), at.word(), true, t.dt, x.clock, k);
+            }
+            if a != x.after || a.amount.to_bits() != x.after.amount.to_bits() {
+                return Err("the line walk's alert raise differs from the record's after");
+            }
+            if a.held(1) && a.amount < 1.0 {
+                return Ok(TickOut::Stop {
+                    keep: true,
+                    mode1: false,
+                    popped,
+                });
+            }
+        } else if leg.stamp != 0 {
+            // AlertHeld (m_c == 0, m_level == 1) with m_amount under 1: StopThrottles(true)
             let Some((amount, cnt)) = t.alert_rec else {
                 return Err("the alert (m_stamp) held");
             };
@@ -990,6 +1029,8 @@ pub struct SealFrame {
     pub veh: Vec<(bool, u32)>,
     /// lane S9: CollidePlayers' call this frame (`[ai] C`/`D`, the `A 1` alerts inside it)
     pub collide: Option<crate::players::Call>,
+    /// lane S9: the alert raises this AI made this frame (`[ai] A 1|2` with the before group), in order
+    pub raises: Vec<crate::alert::Raise>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1022,14 +1063,13 @@ pub fn parse(log: &str) -> AiRecord {
             open_c = crate::players::parse_c(rest).map(|(m, t)| (m, t, Vec::new()));
             continue;
         }
-        if let Some(rest) = line.strip_prefix("[ai] A 1 ") {
-            if let Some(o) = open_c.as_mut() {
-                let t: Vec<&str> = rest.split_whitespace().collect();
-                if let (Some(a), Some(b)) = (t.first().and_then(|x| x.parse().ok()), t.get(1).and_then(|x| x.parse().ok())) {
-                    o.2.push((a, b));
-                }
+        if let Some(rest) = line.strip_prefix("[ai] A 1 ")
+            && let Some(o) = open_c.as_mut()
+        {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if let (Some(a), Some(b)) = (t.first().and_then(|x| x.parse().ok()), t.get(1).and_then(|x| x.parse().ok())) {
+                o.2.push((a, b));
             }
-            continue;
         }
         if let Some(rest) = line.strip_prefix("[ai] D ") {
             if let (Some((me, targets, alerts)), Some((id, mut out)), Some(f)) =
@@ -1047,7 +1087,12 @@ pub fn parse(log: &str) -> AiRecord {
             }
             continue;
         }
-        if line.starts_with("[ai] A ") {
+        if let Some(rest) = line.strip_prefix("[ai] A ") {
+            if let Some(f) = r.frames.last_mut()
+                && let Some(x) = crate::alert::parse_raise(f.n, rest)
+            {
+                f.seals.entry(x.ai).or_default().raises.push(x);
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("[ai] o ") {
@@ -1514,6 +1559,8 @@ pub struct Brain<'a> {
     /// lane S9: CollidePlayers (`crate::players`) on the step with OVL2 data 0x64FCC0 (two AIs'
     /// share of their radii), on the frames the record has its call; None leaves the step uncut
     pub meet: Option<f32>,
+    /// lane S9: the alert's constants (the line walk's raises, on the record's state before each)
+    pub alert: Option<crate::alert::Consts>,
 }
 
 impl Brain<'_> {
@@ -1621,6 +1668,8 @@ pub fn drive_with(
                 occupied: &isocc,
                 vehicles: if p.col.is_some() { Some(&vq) } else { None },
                 ai_present: true,
+                alert: br.alert.as_ref().map(|k| (&sf.raises[..], k)),
+                dt: f.dt,
             };
             match path_follow_tick(c, &ti, f.dt) {
                 Ok(TickOut::Leg { out, leg, .. }) => {
