@@ -26,6 +26,7 @@ pub mod body;
 pub mod collide;
 pub mod ctrl;
 pub mod follow;
+pub mod goal;
 pub mod kit;
 pub mod machine;
 pub mod material;

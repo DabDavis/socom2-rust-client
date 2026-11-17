@@ -1,7 +1,7 @@
 //! Lane S15: the pursuit's tick ([`sim::pursue`], CAiSPursue::Tick) held to the port's `[ai] <id> U` lines
 //! and the `[rand]` draws inside each (the U line's `nd`: the [rand] lines just before it). Its AI modes
 //! (SetAiMode 3 / 1) against the frame's g line where the tick asked one. Records as stack_record's
-//! (SOCOM_STACK_RECS, default ~/.cache/socom-ai/s15-meet{C,D}); missing fail unless SIM_ALLOW_SKIP=1.
+//! (SOCOM_STACK_RECS, default ~/.cache/socom-ai/s17-meet{C,D}); missing fail unless SIM_ALLOW_SKIP=1.
 use sim::pursue;
 mod common;
 
@@ -9,7 +9,7 @@ mod common;
 fn pursue_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STACK_RECS")
-        .unwrap_or_else(|_| ["s15-meetC", "s15-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("pursue_record", &recs);
     let mut failed = Vec::new();
     for dir in recs.split(':') {
