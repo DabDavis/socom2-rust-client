@@ -20,6 +20,7 @@ fn main() {
         let mut d2 = oracle::disc().expect("disc");
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("overlays");
         m.set_image(&ovl.ftscore);
+        m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
     }
     m.feed_types = std::env::var("MZ_FEED")
         .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
@@ -147,4 +148,28 @@ fn main() {
         }
     }
     println!("[mz] the post effect: {peq} ticks equal, {pbad} differ; {prefused} with the target unset (m_34 fed)");
+    let r = &m.rstats;
+    println!(
+        "[mz] INREGION: ticks computed by kind {:?} ({} true); m_mapLoc {}/{} equal ({} taken from the census); {} pickups placed; nearest {:?}; census fed: {} entities, {} pickups",
+        r.ticks,
+        r.true_ticks,
+        r.locs.0,
+        r.locs.0 + r.locs.1,
+        r.locs_fed,
+        r.pickups,
+        r.nearest,
+        r.ents_fed,
+        r.pickups_fed
+    );
+    for l in &r.first {
+        println!("[mz]   {l}");
+    }
+    let z = &m.zstats;
+    println!(
+        "[mz] rand by frame (Zp): particle tick's place {}/{} equal, overlay's {}/{}; others fed {} before the wind, {} after the overlay ({} splits negative); jukebox ticks {}/{} draws equal ({} refused), state {}/{} equal, {} fed (mode/stopped), windows {}/{} equal to Zp's PlayRandom ({} draws computed)",
+        z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
+    );
+    for l in &z.first {
+        println!("[mz]   {l}");
+    }
 }

@@ -7,9 +7,13 @@
 //! `CAiMap::Read`: its version (19-23), the 0xA4 bytes of its header read over the object, its
 //! cells (`m_cellcount` x 8), its rows' runs (`m_ny` x 0xC), the names, actions, links, regions and
 //! spores tables, the lines, readers, routes, the extra data, the graph and the further layers.
-//! Only the first map is walked to its action table here: what lies past it (the lines, the
-//! readers, the routes and the graph) is not read, so the maps after the first are refused
-//! ([`AiMaps::map`] answers none for them).
+//! Lane M11: every map is read whole (`CAiMap::read_v21`-`read_v23`: the tables past the actions
+//! kept for the regions, the rest stepped over as the readers size them -- the readers' packed
+//! scripts by their `m_bytes`, the graph by its block's size, a layer's cells unless a version-22
+//! map marks it empty), then the set's graph and spores (`ReadMapSet`); the file must end there,
+//! the check that each table was sized right ([`AiMaps::parse`] refuses otherwise). On it
+//! `CAiMaps::GetLocation` over the maps (the seam's second walk) and the regions
+//! (`CAiMap::region`, `GetRegion`, `Contains`) for ai::INREGION.
 //!
 //! `CAiMapLoc` is a word: the map id in bits 0-5, x in 6-18, y (the row, along z) in 19-31 (MW's
 //! bit fields from the low end; the port's clang the same).
@@ -45,6 +49,30 @@ pub struct Action {
     pub offset: u32,
 }
 
+/// A rectangle of cells, named and typed (`CAiMap::region`, 0x1C bytes): its corner cell, its
+/// width and height in cells, its type (5 bits) and whether the line map hides it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    pub loc: Loc,
+    pub dx: u32,
+    pub dy: u32,
+    pub kind: u32,
+    pub nodisplay: bool,
+    pub name: String,
+}
+
+impl Region {
+    /// `region::Contains`: the same map, and the cell inside the rectangle.
+    pub fn contains(&self, l: Loc) -> bool {
+        if l.map != self.loc.map {
+            return false;
+        }
+        let dx = l.x as i32 - self.loc.x as i32;
+        let dy = l.y as i32 - self.loc.y as i32;
+        dx >= 0 && dx < self.dx as i32 && dy >= 0 && dy < self.dy as i32
+    }
+}
+
 /// One map: the header's box, size and cell pitch, the cells' words, the rows' runs.
 #[derive(Clone, Debug)]
 pub struct Map {
@@ -65,6 +93,8 @@ pub struct Map {
     /// (m_start, m_end, m_index): read_scanlines numbers each run's first cell on from the last
     pub runs: Vec<(u16, u16, i32)>,
     pub actions: Vec<Action>,
+    /// the region table (`m_regionTable`), its cells given the map's id (ValidateCells)
+    pub regions: Vec<Region>,
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -89,8 +119,9 @@ pub fn dir_vec(dir: u32) -> Option<[f32; 3]> {
 }
 
 impl Map {
-    /// `CAiMap::Read` up to the action table (versions 21-23: the names as they lie, 0x18 bytes).
-    fn read(b: &[u8], mut o: usize) -> Result<Map, String> {
+    /// `CAiMap::Read` (versions 21-23: the names as they lie, 0x18 bytes; a version-23 map's links
+    /// 0xC, older ones' 8), the map given its index; the offset past it.
+    fn read(b: &[u8], mut o: usize, id: u32) -> Result<(Map, usize), String> {
         let version = u32_at(b, o).ok_or("version")?;
         o += 4;
         if !(21..=23).contains(&version) {
@@ -101,6 +132,7 @@ impl Map {
         let f = |k: usize| f32::from_le_bytes(h[k..k + 4].try_into().unwrap());
         let w = |k: usize| u32::from_le_bytes(h[k..k + 4].try_into().unwrap());
         let (nx, ny) = (w(0x18), w(0x1c));
+        let (flags, mapex, layercount) = (w(0x58), w(0x60), w(0x80));
         let cellcount = w(0x70);
         let name = h[0x34..0x54]
             .split(|&c| c == 0)
@@ -142,7 +174,81 @@ impl Map {
                 offset: w8 & 0xf,
             });
         }
-        Ok(Map {
+        o += 0x28 * n.max(0) as usize;
+        // the links: 0xC from version 23 (a word of bits after the two cells), 8 before
+        let n = u32_at(b, o).ok_or("links")? as i32;
+        o += 4 + if version >= 23 { 0xc } else { 8 } * n.max(0) as usize;
+        // the regions (0x1C: the cell, dx:16 dy:16, type:5 nodisplay:1 flags:16, the name's 16)
+        let n = u32_at(b, o).ok_or("regions")? as i32;
+        o += 4;
+        let mut regions = Vec::new();
+        for i in 0..n.max(0) as usize {
+            let r = b.get(o + 0x1c * i..o + 0x1c * i + 0x1c).ok_or("region")?;
+            let wd = |k: usize| u32::from_le_bytes(r[k..k + 4].try_into().unwrap());
+            let mut loc = Loc::from_word(wd(0));
+            loc.map = id;
+            regions.push(Region {
+                loc,
+                dx: wd(4) & 0xffff,
+                dy: wd(4) >> 16,
+                kind: wd(8) & 0x1f,
+                nodisplay: wd(8) >> 5 & 1 != 0,
+                name: r[12..28].split(|&c| c == 0).next().map(|x| String::from_utf8_lossy(x).into_owned()).unwrap_or_default(),
+            });
+        }
+        o += 0x1c * n.max(0) as usize;
+        // the spores (0xC)
+        let n = u32_at(b, o).ok_or("spores")? as i32;
+        o += 4 + 0xc * n.max(0) as usize;
+        // read_lines: the count, each line's cells (a cell table) and its data word
+        let n = u32_at(b, o).ok_or("lines")?;
+        o += 4;
+        for _ in 0..n {
+            let c = u32_at(b, o).ok_or("line")? as i32;
+            o += 4 + 4 * c.max(0) as usize + 4;
+        }
+        // read_readers: the table (0x10 each: the cell, the script, the flags, the bytes), then each
+        // reader's packed script of its bytes
+        let n = u32_at(b, o).ok_or("readers")? as i32;
+        o += 4;
+        let mut scripts = 0usize;
+        for i in 0..n.max(0) as usize {
+            scripts += u32_at(b, o + 0x10 * i + 0xc).ok_or("reader")? as usize;
+        }
+        o += 0x10 * n.max(0) as usize + scripts;
+        // read_routes: the count, each route's two regions and flags, its waypoints and its path
+        let n = u32_at(b, o).ok_or("routes")?;
+        o += 4;
+        for _ in 0..n {
+            o += 12;
+            for _ in 0..2 {
+                let c = u32_at(b, o).ok_or("route")? as i32;
+                o += 4 + 4 * c.max(0) as usize;
+            }
+        }
+        // the extra data: m_mapex_bytes per cell
+        o += mapex as usize * cellcount as usize;
+        // the graph (flag 1): CGraph::Read's block, its size in its header
+        if flags & 1 != 0 {
+            let size = u32_at(b, o + 4).ok_or("graph")? as usize;
+            if size < 16 {
+                return Err(format!("map {id}: a graph block of {size} bytes"));
+            }
+            o += size;
+        }
+        // the further layers: a 40-byte header each, then the cells unless a version-22 map's flag 2
+        // marks it empty
+        for _ in 1..layercount.max(1) {
+            let lf = u32_at(b, o + 0x10).ok_or("layer")?;
+            o += 40;
+            if !(version >= 22 && lf & 2 != 0) {
+                o += 8 * cellcount as usize;
+            }
+        }
+        if o > b.len() {
+            return Err(format!("map {id} ends at {o:#x}, past the file's {:#x}", b.len()));
+        }
+        let map = Map {
             version,
             min: [f(0), f(4), f(8)],
             max: [f(0xc), f(0x10), f(0x14)],
@@ -152,12 +258,19 @@ impl Map {
             dy: f(0x24),
             idx: f(0x28),
             idy: f(0x2c),
-            id: 0,
+            id,
             name,
             cells,
             runs,
             actions,
-        })
+            regions,
+        };
+        Ok((map, o))
+    }
+
+    /// `CAiMap::GetRegion(loc)`: the region whose corner is the cell.
+    pub fn region_at(&self, l: Loc) -> Option<&Region> {
+        self.regions.iter().find(|r| r.loc == l)
     }
 
     /// `GetCell(loc, 0)`: the run's cell, none off the map.
@@ -422,22 +535,64 @@ impl Map {
     }
 }
 
-/// The mission's maps (`AiMaps`): the first read, the rest refused.
+/// The mission's maps (`AiMaps`): the first, and the rest by their index.
 #[derive(Clone, Debug)]
 pub struct AiMaps {
     pub count: u32,
     pub first: Map,
+    /// the maps after the first (ids 1..count)
+    pub rest: Vec<Map>,
     /// `CAiMap::s_actionOffset` (OVL2 0x65B030)
     pub action_offset: f32,
 }
 
+/// A cell word's fields (`CAiCell`): the soil (5 bits), the seam (`m_mes`, bit 21).
+fn soil(cell: u32) -> u32 {
+    cell & 0x1f
+}
+fn seam(cell: u32) -> bool {
+    cell >> 21 & 1 != 0
+}
+/// `_no_ground`: a step may not end on the cell (soils 0, 10, 8, 9).
+fn no_ground(cell: u32) -> bool {
+    matches!(soil(cell), 0 | 10 | 8 | 9)
+}
+/// `_close_enough<f>`: |a - b| <= eps, as `d >= -eps && d <= eps`.
+fn close_enough(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b;
+    d >= -eps && d <= eps
+}
+const SOIL_NOALT: u32 = 10;
+
 impl AiMaps {
+    /// `ReadMapSet`: the version, AIMAPS_PARAMS (0x24 bytes), each map, the set's graph and its
+    /// spores -- which must end the file.
     pub fn parse(b: &[u8], action_offset: f32) -> Result<AiMaps, String> {
         let count = u32_at(b, 4).ok_or("params")?;
-        let first = Map::read(b, 0x28)?;
+        let mut o = 0x28;
+        let mut maps = vec![];
+        for id in 0..count {
+            let (m, end) = Map::read(b, o, id)?;
+            maps.push(m);
+            o = end;
+        }
+        // the set's graph (CGraph::Create: a block of its size), then its spores (0xC each)
+        let size = u32_at(b, o + 4).ok_or("the set's graph")? as usize;
+        if size < 16 {
+            return Err(format!("the set's graph block of {size} bytes"));
+        }
+        o += size;
+        let n = u32_at(b, o).ok_or("the set's spores")? as usize;
+        o += 4 + 0xc * n;
+        if o != b.len() {
+            return Err(format!("the map set ends at {o:#x}, the file at {:#x}: a table misread", b.len()));
+        }
+        let mut it = maps.into_iter();
+        let first = it.next().ok_or("no map")?;
         Ok(AiMaps {
             count,
             first,
+            rest: it.collect(),
             action_offset,
         })
     }
@@ -451,7 +606,77 @@ impl AiMaps {
     }
 
     pub fn map(&self, id: u32) -> Option<&Map> {
-        (id == 0).then_some(&self.first)
+        if id == 0 { Some(&self.first) } else { self.rest.get(id as usize - 1) }
+    }
+
+    /// The maps in their order (`CAiMaps`'s list).
+    pub fn maps(&self) -> impl Iterator<Item = &Map> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    /// `CAiMaps::GetLocation(pos)`: the first map whose run holds the point -- passed over when the
+    /// first map's cell is a seam and this one's is SOIL_NOALT; when that cell is no ground or lies
+    /// more than half a unit off the point's height and the first map's cell is a seam, the maps
+    /// after it tried too: a cell not NOALT, on its run, no more than 10 under the point, taken when
+    /// its height lies no further off than the best's (half a unit more when it is ground and the
+    /// best not).
+    pub fn location(&self, p: [f32; 3]) -> Option<Loc> {
+        let maps: Vec<&Map> = self.maps().collect();
+        let mut is_seam = false;
+        let mut i = 0;
+        while i < maps.len() {
+            let map = maps[i];
+            let Some(l) = map.location(p).filter(|&l| map.on_run(l)) else {
+                i += 1;
+                continue;
+            };
+            let cell = map.cell(l)?;
+            if i == 0 {
+                is_seam = seam(cell);
+            }
+            if is_seam && soil(cell) == SOIL_NOALT {
+                i += 1;
+                continue;
+            }
+            let mut best = Loc { map: i as u32, ..l };
+            let mut dh = p[1] - map.altitude(cell);
+            let mut ground = !no_ground(cell);
+            if (!ground || !close_enough(dh, 0.0, 0.5)) && is_seam {
+                for (j, m) in maps.iter().enumerate().skip(i + 1) {
+                    let Some(l2) = m.location(p) else { continue };
+                    if !m.on_run(l2) {
+                        continue;
+                    }
+                    let c = m.cell(l2)?;
+                    if soil(c) == SOIL_NOALT {
+                        continue;
+                    }
+                    let dh2 = p[1] - m.altitude(c);
+                    if dh2 <= -10.0 {
+                        continue;
+                    }
+                    let ground2 = !no_ground(c);
+                    let better = if !ground2 || ground { close_enough(dh2, 0.0, dh.abs()) } else { close_enough(dh2, 0.0, 0.5 + dh.abs()) };
+                    if better {
+                        ground = ground2;
+                        dh = dh2;
+                        best = Loc { map: j as u32, ..l2 };
+                    }
+                }
+            }
+            return Some(best);
+        }
+        None
+    }
+
+    /// `CAiMaps::GetRegion(loc)`: the cell's map's region cornered there.
+    pub fn region_at(&self, l: Loc) -> Option<&Region> {
+        self.map(l.map)?.region_at(l)
+    }
+
+    /// `CAiMaps::GetRegion(name, loc)`: the first map's region of the name (case-blind).
+    pub fn region_named(&self, name: &str) -> Option<&Region> {
+        self.maps().flat_map(|m| m.regions.iter()).find(|r| r.name.eq_ignore_ascii_case(name))
     }
 
     /// `CAiMaps::GetCellCenter`.

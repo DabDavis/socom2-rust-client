@@ -3,9 +3,12 @@
 //! `[ms] Ep`, `[ms] I`), every walk's lines equal per anim and in the walk's order, the drop arrow's
 //! instance equal to `[ms] I`, the post effect's words equal to `[ms] Ep` -- and two negative
 //! controls: each walk given the next walk's dT diverges; the ring a frame late leaves the post
-//! effect unequal. MZ_RECS (colon-separated) names the records, default
-//! ~/.cache/socom-mstart/rec18v (made by `PAD=test/mstart_walk.pad RUN_TIMEOUT=12000
-//! tools/mstart_record.sh ~/.cache/socom-mstart/rec18v <fields 8000-11902 every 300>`, ~3 h).
+//! effect unequal. Lane M11 (records with `[ms] Rg`/`Hw`/`Zp`/`Jb`/`Zn`): ai::INREGION computed (each
+//! entity's m_mapLoc held to the game's), the ripple node from HandleWater's, the rand stream held
+//! at every particle tick and overlay, the jukebox's draws -- and four more negative controls. MZ_RECS
+//! (colon-separated) names the records, default ~/.cache/socom-mstart/rec19v (made by
+//! `PAD=test/mstart_walk.pad RUN_TIMEOUT=12000 tools/mstart_record.sh ~/.cache/socom-mstart/rec19v
+//! <fields 8000-11902 every 300>`, ~3 h).
 //! Missing records FAIL the test (SIM_ALLOW_SKIP=1: a skip).
 
 struct Run {
@@ -18,6 +21,10 @@ struct Run {
     post_bad: usize,
     err: Option<String>,
     p: client::mzanim::PStats,
+    r: client::mzanim::RStats,
+    z: client::mzanim::ZStats,
+    hw_unbound: usize,
+    census: bool,
 }
 
 fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
@@ -36,9 +43,25 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         let mut d2 = oracle::disc()?;
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
         m.set_image(&ovl.ftscore);
+        m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).ok()?);
     }
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
-    let mut r = Run { walks: rec.len(), agreed: 0, lines: 0, inst_eq: 0, inst_bad: 0, post_eq: 0, post_bad: 0, err: None, p: Default::default() };
+    let census = rec.iter().any(|f| !f.census.is_empty());
+    let mut r = Run {
+        walks: rec.len(),
+        agreed: 0,
+        lines: 0,
+        inst_eq: 0,
+        inst_bad: 0,
+        post_eq: 0,
+        post_bad: 0,
+        err: None,
+        p: Default::default(),
+        r: Default::default(),
+        z: Default::default(),
+        hw_unbound: 0,
+        census,
+    };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
         if shift && let Some(n) = rec.get(k + 1) {
@@ -66,13 +89,16 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         }
     }
     r.p = m.pstats.clone();
+    r.r = m.rstats.clone();
+    r.z = m.zstats.clone();
+    r.hw_unbound = m.hw_unbound;
     Some(r)
 }
 
 #[test]
 fn mzanim_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec18v"));
+    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec19v"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
@@ -113,6 +139,41 @@ fn mzanim_record() {
             unsafe { std::env::remove_var("MZ_NC") };
             println!("{d}: negative control {nc}: buffer elements {} equal / {} differ, source ticks after {} differ", n.p.elems.0, n.p.elems.1, n.p.after.1);
             assert!(n.p.elems.1 > 0, "{d}: the {nc} control should differ");
+        }
+        if r.census {
+            // lane M11: ai::INREGION computed, every entity's m_mapLoc (CAiMaps::GetLocation of
+            // m_posW over the nine maps) equal to the game's; the ripple nodes from HandleWater's;
+            // the rand stream at every particle tick and overlay from this side's census, the
+            // record's place taken once; the jukebox's draws
+            let (rs, z) = (&r.r, &r.z);
+            println!(
+                "{d}: INREGION ticks {:?} ({} true), m_mapLoc {}/{} ({} from the census); ripple places {} ({} unbound); rand at the particle tick {}/{}, at the overlay {}/{}, fed {} + {} others' draws, {} splits negative, set from the record {}; jukebox ticks {}/{} ({} refused), windows {}/{}, state {}/{}",
+                rs.ticks, rs.true_ticks, rs.locs.0, rs.locs.0 + rs.locs.1, rs.locs_fed, p.seals_bound, r.hw_unbound,
+                z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, p.rand_fed,
+                z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_state.0, z.jb_state.0 + z.jb_state.1
+            );
+            assert!(rs.ticks.len() == 3 && rs.locs.0 > 0 && rs.locs.1 == 0, "{d}: INREGION / m_mapLoc");
+            assert!(p.seals_bound > 0 && r.hw_unbound == 0, "{d}: the ripple nodes");
+            assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 1, "{d}: the rand stream by frame");
+            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0, "{d}: the jukebox's draws");
+            // negative controls: a team's test passing any live entity (the enemies stand in the
+            // SEALs' regions); GetLocation over the first map alone; the others' draws all after
+            // the overlay; the ripple node a frame early
+            unsafe { std::env::set_var("MZ_NC", "team") };
+            let n = run(dir, false, false).unwrap();
+            println!("{d}: negative control team: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
+            assert!(n.agreed < n.walks, "{d}: the team control should diverge");
+            unsafe { std::env::set_var("MZ_NC", "map0") };
+            let n = run(dir, false, false).unwrap();
+            println!("{d}: negative control map0: m_mapLoc {} of {} differ", n.r.locs.1, n.r.locs.0 + n.r.locs.1);
+            assert!(n.r.locs.1 > 0, "{d}: the map0 control should differ");
+            for nc in ["zporder", "hwearly"] {
+                unsafe { std::env::set_var("MZ_NC", nc) };
+                let n = run(dir, false, false).unwrap();
+                println!("{d}: negative control {nc}: buffer elements {} differ, rand at the particle tick {} differ", n.p.elems.1, n.z.zp.1);
+                assert!(n.p.elems.1 > 0, "{d}: the {nc} control should differ");
+            }
+            unsafe { std::env::remove_var("MZ_NC") };
         }
         let n = run(dir, true, false).unwrap();
         println!("{d}: negative control, each walk the next walk's dT: {} of {} walks ({:?})", n.agreed, n.walks, n.err);

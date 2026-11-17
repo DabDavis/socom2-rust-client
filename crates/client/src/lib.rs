@@ -11,6 +11,7 @@
 pub mod camera;
 pub mod front;
 pub mod gsdiff;
+pub mod jukebox;
 pub mod mzanim;
 pub mod particles;
 pub mod pipeline;
