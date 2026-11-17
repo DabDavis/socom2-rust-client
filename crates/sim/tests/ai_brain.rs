@@ -94,8 +94,8 @@ fn ai_brain_drive() {
                 d.pft_leg_first_diff
             );
             println!(
-                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}; mode-4 creeps done {}; alert tick (mode 6) agree {} first {:?} refused {:?}",
-                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed, d.creep_rest, d.alert_agree, d.alert_first_diff, d.alert_refused
+                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}; mode-4 creeps done {}; planning stops {}; alert tick (mode 6) agree {} first {:?} refused {:?}",
+                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed, d.creep_rest, d.planning_stops, d.alert_agree, d.alert_first_diff, d.alert_refused
             );
             // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();

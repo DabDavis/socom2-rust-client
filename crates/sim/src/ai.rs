@@ -62,6 +62,12 @@ pub struct Consts {
     /// 006501C8 (the pull's cone and reach), 006501D0 (the facing-away cap), 00650138 (PullTo's k),
     /// 0064FDA8 (the fudge push's cap), 0064FDC0 (a Navy SEAL's slow speed)
     pub leg_near: f32,
+    /// lane S13: the side step's limits (func_005698A0: data_00650180 the leg left under which it stops,
+    /// 00650188 the time between picks, 00650190 / 00650198 its least and greatest size)
+    pub strafe_end: f32,
+    pub strafe_wait: f32,
+    pub strafe_lo: f32,
+    pub strafe_hi: f32,
     pub reached: f32,
     pub pull_cone: f32,
     pub pull_reach: f32,
@@ -103,6 +109,10 @@ impl Consts {
             turn_max: one(0x0064_FD98)?,
             bands: f32s(zsealetc, 0x0065_C700)?,
             leg_near: one(0x0065_01B0)?,
+            strafe_end: one(0x0065_0180)?,
+            strafe_wait: one(0x0065_0188)?,
+            strafe_lo: one(0x0065_0190)?,
+            strafe_hi: one(0x0065_0198)?,
             reached: one(0x0065_01B8)?,
             pull_cone: one(0x0065_01C0)?,
             pull_reach: one(0x0065_01C8)?,
@@ -404,6 +414,11 @@ pub struct LegIn {
     /// the passed leg's test past the facing (`delta <= 1 || CanTravelLine(here, next)`), when the
     /// caller has it: None refuses there
     pub pass_back: Option<bool>,
+    /// lane S13: m_strafe (the side step's size) as the walk finds it, and the side step's pick when one is
+    /// made -- the record's (`g`'s m_strafe): func_005698A0 draws it from rand, whose stream the renderer
+    /// shares (the pick's timing and its form are this side's; None refuses a pick)
+    pub strafe: f32,
+    pub strafe_pick: Option<f32>,
 }
 
 /// The leg walked on: the throttles' goals and what it leaves.
@@ -415,6 +430,8 @@ pub struct LegOut {
     pub strafe_time: f32,
     /// the fudge velocity's push back onto the leg (added to m_fudge_velM.x)
     pub push: Option<f32>,
+    /// lane S13: m_strafe after the walk (the side step's size)
+    pub strafe: f32,
 }
 
 /// `CSealCtrlAi::PathFollowTick` (OVL2 0x567900) from its line walk on: the leg from `m_leg_from`
@@ -457,7 +474,6 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
             leg_done = (w[0] * w[0] + w[2] * w[2]).sqrt();
         }
     }
-    let _ = side;
     if on_leg && 0.1 * dist < i.cur_width as f32 && t <= c.leg_near {
         return Err("the leg's end (RouteLegBack: on the leg near its end)");
     }
@@ -491,9 +507,9 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         }
     }
     let strafe = !alerted && (i.bits & 8 != 0 || i.strafe_switch) && on_leg;
-    if strafe {
-        return Err("the side step (func_005698A0: rand)");
-    }
+    let mut strafe_val = i.strafe;
+    let mut strafe_time = i.strafe_time + dt;
+    let mut strafe_thr1 = None;
     let max = ai_turn_max(c, i.mode, navy, i.alert, i.look_mode, i.speed);
     let pull_along = |pos: f32, v: f32| -> f32 {
         let mut x = c.along_k * 0.0 - (c.along_k * -pos + c.along_d * v);
@@ -501,13 +517,51 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         x += v;
         saturate(x, -i.speed, i.speed)
     };
-    let pull_across = |pos: f32, v: f32| -> f32 {
+    let pull_across_to = |goal: f32, pos: f32, v: f32| -> f32 {
         let top = if i.speed < c.side_max { i.speed } else { c.side_max };
-        let mut z = c.across_k * 0.0 - (c.across_k * pos + c.across_d * v);
+        let mut z = c.across_k * goal - (c.across_k * pos + c.across_d * v);
         z *= dt;
         z += v;
         saturate(z, -top, top)
     };
+    let pull_across = |pos: f32, v: f32| pull_across_to(0.0, pos, v);
+    if strafe {
+        // func_005698A0: the side step -- none near the leg's end; past its time a pick (rand: the
+        // record's value, held to the forms the function can make), the time restarted
+        if !(i.leg_len - leg_done <= c.strafe_end) {
+            if !(strafe_time <= c.strafe_wait) {
+                let pick = i.strafe_pick.ok_or("the side step's pick (func_005698A0: rand)")?;
+                let side = if strafe_val >= 0.0 { 1.0f32 } else { -1.0 };
+                let ok = if strafe_val == 0.0 {
+                    pick == c.strafe_hi || pick == -c.strafe_hi
+                } else {
+                    let m = -side * pick;
+                    pick == 0.0 || (m >= c.strafe_lo && m <= c.strafe_hi)
+                };
+                if !ok {
+                    return Err("a side step's pick func_005698A0 cannot make");
+                }
+                strafe_val = pick;
+                strafe_time = 0.0;
+            }
+        } else {
+            strafe_val = 0.0;
+        }
+        let off = t * if side >= 0.0 { 1.0 } else { -1.0 };
+        strafe_thr1 = Some(side.abs() * pull_across_to(strafe_val, off, i.thr[1]));
+        let len = i.leg_len - leg_done;
+        let mut nd = sub(i.leg_to, proj);
+        nd[1] = 0.0;
+        if len != 0.0 {
+            let k = 1.0 / len;
+            nd = [nd[0] * k, nd[1] * k, nd[2] * k];
+        }
+        d = nd;
+        on_leg = false;
+    }
+    if let Some(v) = strafe_thr1 {
+        thr[1] = v;
+    }
     let mut push = None;
     if turn && i.dir_valid {
         let ahead = dist * along;
@@ -542,8 +596,9 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         thg: thr,
         leg_dot: along,
         leg_done,
-        strafe_time: i.strafe_time + dt,
+        strafe_time,
         push,
+        strafe: strafe_val,
     })
 }
 
@@ -1398,6 +1453,8 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
                         pass_back: None,
+                        strafe: p.strafe,
+                        strafe_pick: Some(g.strafe),
                     };
                     match path_follow_leg(c, &i, f.dt) {
                         Err(why) => *r.leg_refused.entry(why).or_default() += 1,
@@ -1548,6 +1605,8 @@ pub fn leg_in_of(p: &Group, sf: &SealFrame, thr: [f32; 2]) -> LegIn {
         dot_limit: p.dot_limit,
         strafe_switch: p.strafe_switch,
         pass_back: None,
+        strafe: p.strafe,
+        strafe_pick: sf.g.as_ref().map(|g| g.strafe),
     }
 }
 
@@ -1570,6 +1629,8 @@ pub struct DriveReport {
     pub mode_zeroed: usize,
     /// lane S13: mode-4 creeps that reached their goal (CreepTick's SetAiMode(1): the goals 0)
     pub creep_rest: usize,
+    /// lane S13: PathFollowTick on a planning path (StopThrottles(false) before its creep)
+    pub planning_stops: usize,
     /// lane S13: the alert tick's answer (ours, from the L line) against the record's in mode 6
     pub alert_agree: usize,
     pub alert_first_diff: Option<(usize, String)>,
@@ -1725,6 +1786,10 @@ pub fn drive_with(
                 tolerance: g.tolerance,
                 look_mode: g.look_mode,
                 ss: g.ss,
+                // the alert record's level word as the move reads it: after the alert tick (PreTick's,
+                // before the move: walker 23's level 2 dropped at s12-meetC frame 2512) and the line
+                // walk's raise inside the move
+                stamp: g.stamp,
                 ..p.clone()
             }
         } else {
@@ -1750,6 +1815,13 @@ pub fn drive_with(
             r.mode_zeroed += 1;
         }
         last_g_mode = Some(g.mode);
+        // PathFollowTick on a path still planning (mode 3, no points yet: the planner's): StopThrottles(false)
+        // -- the throttles 0 -- then CreepTick(dT, true) (its k line); not a Navy SEAL's creep in mode 3
+        // (PreTick's follow test). Walker 23, s12-meetC frame 2650
+        if goals && g.mode == 3 && g.path_len == 0 && p.bits & 2 == 0 && sf.ai_creep_first.is_some_and(|k| k.0) {
+            prev = [0.0; 4];
+            r.planning_stops += 1;
+        }
         let pft_frame = goals
             && rec.occ_lines > 0
             && matches!(p.mode, 3 | 6)
@@ -1861,11 +1933,13 @@ pub fn drive_with(
                         look_mode: pg.look_mode,
                         stance: p.stance,
                         alert: p.aware[0],
-                        stamp: p.stamp,
+                        stamp: pg.stamp,
                         body_state: sf.st_a.unwrap_or(0),
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
                         pass_back: None,
+                        strafe: p.strafe,
+                        strafe_pick: Some(g.strafe),
                     };
                     if let Ok(o) = path_follow_leg(c, &li, f.dt) {
                         goal = o.thg;
