@@ -43,6 +43,12 @@ pub struct Frame {
     /// `[ms] Z` (the line after the frame's): the overlay texture's pixels as this frame's
     /// RandomizeOverlay left them (the host's rand, tick state) -- what its alpha load sends.
     pub noise: Option<Vec<u8>>,
+    /// The next frame's `[ms] Z`: the pixels this frame's RandomizeOverlay leaves (after
+    /// RenderWorld) -- what the loads CCoreState::Tick queues after it send.
+    pub noise_after: Option<Vec<u8>>,
+    /// `[ms] Wv` (lane M6): the rippled surfaces' vertex arrays before this frame's RenderWorld
+    /// (node, visual, mesh select, the bytes) -- every surface a ripple has touched so far.
+    pub ripples: Vec<(String, usize, usize, Vec<u8>)>,
     /// `[ms] E` (lane M4): CCoreState::Tick's post effect as func_0033B5B0 / func_0033B570 found
     /// it -- zVid's renderBuf and displayBuf, then the pipe's words 0x6D0-0x71F (the effect's
     /// colour: the kick count, the RGBAQ word, the ALPHA word; m_color0 the same; m_color1; the
@@ -323,6 +329,8 @@ pub fn read(log: &str) -> Vec<Frame> {
                     overlay: None,
                     particles: vec![],
                     noise: None,
+                    noise_after: None,
+                    ripples: vec![],
                     post: None,
                     sets: vec![],
                     pbuf: None,
@@ -424,6 +432,15 @@ pub fn read(log: &str) -> Vec<Frame> {
                     });
                 }
             }
+            (Some("[ms]"), Some("Wv")) => {
+                let _n = it.next();
+                let (Some(node), Some(vi), Some(k), Some(nv)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+                let (Ok(vi), Ok(k), Ok(nv)) = (vi.parse::<usize>(), k.parse::<usize>(), nv.parse::<usize>()) else { continue };
+                let Some(w) = words(&mut it, 4 * nv) else { continue };
+                if let Some(f) = out.last_mut() {
+                    f.ripples.push((node.to_string(), vi, k, w.iter().flat_map(|x| x.to_le_bytes()).collect()));
+                }
+            }
             (Some("[hd]"), Some("F")) => {
                 if let Some(f) = out.last_mut() {
                     f.hud = Some(vec![]);
@@ -496,6 +513,10 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             f.field = Some(v + 1);
         }
+    }
+    for k in 1..out.len() {
+        let n = out[k].noise.clone();
+        out[k - 1].noise_after = n;
     }
     let mut carry: Vec<(u32, f32)> = vec![];
     let mut kept = vec![];

@@ -410,6 +410,32 @@ impl Scene {
         // state -- the sky follows the camera, the doors swing): each node's matrix and active
         // bit onto the world child of its name (the k-th of a repeated name), the SEALs left to
         // their trees below (MSTART_SETPOSE=0: not applied)
+        // the water ripples' surfaces as the record has them (`[ms] Wv`: tick state)
+        if !f.ripples.is_empty() && std::env::var("MSTART_RIPPLES").map_or(true, |v| v != "0") {
+            fn find<'n>(n: &'n gamez::node::Node, name: &[u8]) -> Option<&'n gamez::node::Node> {
+                if n.name == name {
+                    return Some(n);
+                }
+                n.children.iter().find_map(|c| find(c, name))
+            }
+            let mut refused = 0;
+            for (name, vi, k, bytes) in &f.ripples {
+                let vis = world.tree.children.iter().find_map(|c| find(c, name.as_bytes())).and_then(|n| n.visuals.get(*vi).cloned());
+                let ok = vis.and_then(|v| gamez::texfx::write_mesh_vertices(&mut world.mdls, &v, 0, *k, bytes));
+                refused += ok.is_none() as usize;
+            }
+            if refused > 0 {
+                eprintln!("[ms] frame {}: {refused} of {} rippled meshes not written", f.frame_number, f.ripples.len());
+            }
+        }
+        if std::env::var_os("MSTART_SKY_TRACE").is_some()
+            && let Some(sky) = world.tree.children.iter().find(|c| c.name == b"sky")
+        {
+            for c in &sky.children {
+                let m: Vec<String> = c.matrix().iter().map(|x| format!("{:08x}", x.to_bits())).collect();
+                eprintln!("[sky] {} {} {}", f.frame_number, String::from_utf8_lossy(&c.name), m.join(" "));
+            }
+        }
         if std::env::var("MSTART_SETPOSE").map_or(true, |v| v != "0") {
             let mut seen: std::collections::HashMap<&str, usize> = Default::default();
             for set in &f.sets {
@@ -549,6 +575,17 @@ impl Scene {
         // AlphaEnable(false). The leaves are the record's (`[hd]`: lane M6), split at its phase
         // marks -- else the letterbox alone (CLetterBox::Draw, its slide the record's) after the
         // phases' loads
+        // RandomizeOverlay (after RenderWorld, the tick running): the overlay's pixels the loads
+        // queued after it send are the next frame's record (`noise_after`)
+        if let (Some(px), Some(tm)) = (self.rec_frame.as_ref().and_then(|f| f.noise_after.clone()), self.pipe.textures.texmgr())
+            && let Some(o) = tm.overlay
+            && let Some((l, i)) = tm.tex[o].lib
+            && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
+            && std::env::var("MSTART_NOISE_AFTER").map_or(true, |v| v != "0")
+        {
+            let n = px.len().min(t.pixels.len());
+            t.pixels[..n].copy_from_slice(&px[..n]);
+        }
         let par = (st.world_result & 1) as usize;
         let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
         if let Some(leaves) = leaves {
