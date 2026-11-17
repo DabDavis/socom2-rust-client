@@ -1456,16 +1456,13 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
 /// The base creep's input on a frame the record shows it ran (`K`): the goal as the line walk left it,
 /// the throttles as the brain left them (`thr`: StopThrottles(false) first in PathFollowTick's planning).
 ///
-/// The goal is the `p` line's unless the frame's state tick set another before the creep (lane S13: the
-/// follow's hide steps, s12-meetC teammate 5 at frame 2340 -- a goal point where the `p` line had only a
-/// direction): then the `g` line's, when its valid bits are the ones the creep found (the creep did not
-/// clear it after).
+/// The goal's values are the `g` line's (lane S13): the frame's state tick may set a goal before the creep
+/// (the follow's hide steps: a goal point where the `p` line had a direction, s12-meetC teammate 5 at frame
+/// 2340; PURSUE's direction, teammate 3 at 1147), and what the creep does to it after only clears its bits
+/// and kind (ClearGoal / SetGoalPos(.., 0, ..) keep the point, the direction and the tolerance); the bits
+/// are the creep's own, its `k` line's.
 pub fn creep_in_of(p: &Group, g: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
-    let set = (g.pos_valid, g.dir_valid) == (k.1, k.2)
-        && (bits3(&g.goal_pos) != bits3(&p.goal_pos)
-            || bits3(&g.goal_dir) != bits3(&p.goal_dir)
-            || g.tolerance.to_bits() != p.tolerance.to_bits());
-    let q = if set { g } else { p };
+    let q = g;
     CreepIn {
         pos_valid: k.1,
         dir_valid: k.2,
@@ -1670,6 +1667,25 @@ pub fn drive_with(
             continue;
         };
         let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
+        // the move's inputs as the frame's state tick left them (lane S13): StateTick runs before the mode's
+        // move and may set the goal, the look and the stack's word (teammate 4's PURSUE: a goal of kind 4
+        // with a direction, s12-meetC frame 1128) -- the g line's, which the move does not write; the mode
+        // unchanged
+        let pg = if p.mode == g.mode {
+            Group {
+                goal_type: g.goal_type,
+                pos_valid: g.pos_valid,
+                dir_valid: g.dir_valid,
+                goal_pos: g.goal_pos,
+                goal_dir: g.goal_dir,
+                tolerance: g.tolerance,
+                look_mode: g.look_mode,
+                ss: g.ss,
+                ..p.clone()
+            }
+        } else {
+            p.clone()
+        };
         let (Some(cut), Some(top_a), Some(gate), Some(rthr)) = (&a.cut, &a.top, &a.gate, a.thr) else {
             r.refused.get_or_insert((f.n, "an a line without the cut/top/gate/thr groups"));
             continue;
@@ -1716,7 +1732,7 @@ pub fn drive_with(
                     .collect::<std::collections::VecDeque<u32>>(),
             );
             let ti = TickIn {
-                leg: leg_in_of(p, sf, [prev[0], prev[1]]),
+                leg: leg_in_of(&pg, sf, [prev[0], prev[1]]),
                 path_len: p.path_len,
                 tail: p.path_tail.clone(),
                 here: crate::aimap::Loc::from_word(p.here),
@@ -1791,13 +1807,13 @@ pub fn drive_with(
                         cur_flags: p.path_tail[0].2,
                         mode: p.mode,
                         path_tolerance: p.path_tolerance,
-                        goal_type: p.goal_type,
-                        pos_valid: p.pos_valid,
-                        dir_valid: p.dir_valid,
-                        goal_dir: p.goal_dir,
-                        ss: p.ss,
+                        goal_type: pg.goal_type,
+                        pos_valid: pg.pos_valid,
+                        dir_valid: pg.dir_valid,
+                        goal_dir: pg.goal_dir,
+                        ss: pg.ss,
                         bits: p.bits,
-                        look_mode: p.look_mode,
+                        look_mode: pg.look_mode,
                         stance: p.stance,
                         alert: p.aware[0],
                         stamp: p.stamp,
