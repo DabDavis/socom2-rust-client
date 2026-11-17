@@ -310,6 +310,43 @@ pub struct Frame {
     /// Lane S20's `A<c|C|a|b>` lines (socom-port lane S20): the camera's CheckDIShoot -- its entry,
     /// the aim's assist, the blocked-reticle probe, its return -- in their order.
     pub shoot: Vec<ShootLine>,
+    /// Lane S22's `Ws` line (socom-port lane S22): the weapon selector after CHUD::Tick's
+    /// HudTick, when it was open before or after.
+    pub sel: Option<SelLine>,
+}
+
+/// Lane S22's `[sim] Ws` line: CWeaponSel's state after HudTick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SelLine {
+    /// `m_openstate` before and after the call.
+    pub before: i32,
+    pub after: i32,
+    pub dt: f32,
+    pub cur: i32,
+    pub num: [i32; 4],
+    pub x: [f32; 4],
+    pub y: [f32; 4],
+    /// `m_menugoalx`, `m_menugoaly`.
+    pub g: [f32; 2],
+    /// `data_0040C100`.
+    pub clock: f32,
+}
+
+fn sel_line(t: &[&str]) -> Option<SelLine> {
+    let i = |k: usize| t.get(k)?.parse::<i32>().ok();
+    let f = |k: usize| hexf(t.get(k)?);
+    // <b> <a> dt <dt> cur <c> n <4> x <4> y <4> g <2> c <clock>
+    Some(SelLine {
+        before: i(0)?,
+        after: i(1)?,
+        dt: f(3)?,
+        cur: i(5)?,
+        num: [i(7)?, i(8)?, i(9)?, i(10)?],
+        x: [f(12)?, f(13)?, f(14)?, f(15)?],
+        y: [f(17)?, f(18)?, f(19)?, f(20)?],
+        g: [f(22)?, f(23)?],
+        clock: f(25)?,
+    })
 }
 
 /// A hit as a lane S20 line prints it (`IntersectStruct`: the point, the normal, the node's name).
@@ -1138,6 +1175,11 @@ pub fn parse(log: &str) -> Record {
             "Ac" | "AC" | "Aa" | "Ab" => {
                 if let (Some(f), Some(l)) = (r.frames.last_mut(), shoot_line(kind.as_bytes()[1] as char, t)) {
                     f.shoot.push(l);
+                }
+            }
+            "Ws" => {
+                if let Some(f) = r.frames.last_mut() {
+                    f.sel = sel_line(t);
                 }
             }
             "Ap" | "Au" | "Aw" | "Aq" => {

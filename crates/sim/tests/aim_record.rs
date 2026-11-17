@@ -49,7 +49,8 @@ struct Tally {
 
 /// `control`: 0 none; 1 the body's quaternion not conjugated (the reticle's direction left in the
 /// world's frame); 2 UpdateAimDir keeping the aim point's own x and z (`aim::set_control(1)`); 3
-/// AimWeapon's axis +z for +x; 4 (lane S20) the prone aim always attainable.
+/// AimWeapon's axis +z for +x; 4 (lane S20) the prone aim always attainable; 5 (lane S22) the
+/// prone aim's ground the altitude's normal (lane S20's stand-in), not `m_1344`.
 fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8) -> Tally {
     let mut t = Tally::default();
     let mut prev_d: Option<&record::PoseLine> = None;
@@ -61,7 +62,9 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
             record::ShootLine::Enter { mat, .. } => Some([mat[8], mat[9], mat[10]]),
             _ => None,
         });
-        let here = here.zip(f.phases[4].as_ref().map(|e| e.alt_norm));
+        // (lane S22: the ground AimAttainable reads is m_1344, the e line's pq group; control 5 the
+        // altitude's normal lane S20 took)
+        let here = here.zip(f.phases[4].as_ref().and_then(|e| if control == 5 { Some(e.alt_norm) } else { e.pq.as_ref().map(|q| q.m_1344) }));
         for l in &f.aim {
             let k = match l.kind {
                 'p' => 0,
@@ -151,7 +154,7 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
 fn aim_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AIM_RECS").unwrap_or_else(|_| {
-        ["s8-weapon-1", "s18-weapon-2", "s20-weapon-4"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
+        ["s8-weapon-1", "s18-weapon-2", "s20-weapon-4", "s22-weapon-5"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
     });
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
@@ -183,11 +186,13 @@ fn aim_records() {
         }
         let mut negs = vec![];
         println!("  prone calls (UpdateAimDir, SetAimPointW): {}", t.prone);
-        for c in 1..=4u8 {
+        for c in 1..=5u8 {
             let n = run(&rec, &lim, &mut vu0, c);
             println!("  negative control {c}: {:?} of {:?}", n.same, n.n);
-            // (4 only where the record has the aim prone)
-            negs.push(n.same != n.n || c == 4 && t.prone == 0);
+            // (4 only where the record has the aim prone; 5 reported, not required: s22-weapon-5's
+            // m_1344 and altitude normal differ on 53 of 3,268 e lines, none where a still prone
+            // aim's test turns on it)
+            negs.push(n.same != n.n || c == 4 && t.prone == 0 || c == 5);
         }
         sim::aim::set_control(0);
         assert!(t.same == t.n && t.n.iter().all(|&n| n > 0), "{dir}: the aim differs");
