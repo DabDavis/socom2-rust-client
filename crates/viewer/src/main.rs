@@ -94,6 +94,8 @@ struct Scene {
     /// The mission's ZAnim (lane M9: client::mzanim), the record's walks, the next to run, and
     /// the post effect's colour its tick left for the frame (mode, rgba, the register's halves).
     mz: Option<client::mzanim::Mission>,
+    /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
+    sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
     mz_at: usize,
     mz_post: Option<(u32, [u32; 4])>,
@@ -157,6 +159,7 @@ impl Scene {
             ripples: None,
             rec_has_wt: false,
             mz: None,
+            sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
             mz_post: None,
@@ -553,6 +556,7 @@ impl Scene {
         let valves = client::mzanim::read_fe_valves(&log).unwrap_or_default();
         let world = self.world.as_mut().unwrap();
         let mut m = client::mzanim::Mission::new(&mz, &cz, &valves, &mut world.tree, &mut self.engine.assets);
+        m.set_image(&self.ovl.ftscore);
         match client::mzanim::read_record(&log, &m.names) {
             Ok(r) => {
                 eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
@@ -638,11 +642,27 @@ impl Scene {
                 eprintln!("[sky] {} {} {}", f.frame_number, String::from_utf8_lossy(&c.name), m.join(" "));
             }
         }
+        // (lane M10) the sky placed by translate_sky's OBJECT_TRANSLATE_STATE on the camera node
+        // (its matrix the record's [ms] W): computed while the ZAnim runs, held to [ms] V's
+        let sky_computed = self.mz.is_some() && std::env::var("MSTART_SKY").map_or(true, |v| v != "rec");
         if std::env::var("MSTART_SETPOSE").map_or(true, |v| v != "0") {
             let mut seen: std::collections::HashMap<&str, usize> = Default::default();
             for set in &f.sets {
                 for (name, active, _bbox, m) in &set.nodes {
                     if f.seals.iter().any(|s| &s.name == name) {
+                        continue;
+                    }
+                    if sky_computed && name == "sky" {
+                        if let Some(n) = world.tree.children.iter().find(|c| c.name == b"sky") {
+                            if n.matrix().map(f32::to_bits) == m.map(f32::to_bits) {
+                                self.sky_check.0 += 1;
+                            } else {
+                                self.sky_check.1 += 1;
+                                if self.sky_check.1 <= 5 {
+                                    eprintln!("[mz] frame {}: the sky at {:?}, the record's {:?}", f.frame_number, &n.matrix()[12..15], &m[12..15]);
+                                }
+                            }
+                        }
                         continue;
                     }
                     let k = seen.entry(name.as_str()).or_insert(0);
@@ -718,28 +738,52 @@ impl Scene {
             // the particle buffer Particle::Render filled (tick state: the record's [ms] Pe), each
             // texture by its name in the manager's table
             let mut missing = 0;
-            let elems: Vec<pkt::frame::PElem> = f
-                .pbuf
-                .iter()
-                .flatten()
-                .map(|e| pkt::frame::PElem {
-                    draw_type: e.draw_type,
-                    tint: e.tint,
-                    tex: e.texture.as_ref().and_then(|n| {
-                        let id = tm.handle(n.as_bytes()).and_then(|h| tm.tex[h].lib).map(|(l, i)| (l as u32) << 16 | i as u32);
-                        if id.is_none() {
-                            missing += 1;
-                        }
-                        id
-                    }),
-                    color: e.color,
-                    scale: e.scale,
-                    depth: e.depth,
-                    m10: e.m10,
-                    pos: e.pos,
-                    streak: e.streak,
-                })
-                .collect();
+            let mut tex_id = |n: &[u8]| {
+                let id = tm.handle(n).and_then(|h| tm.tex[h].lib).map(|(l, i)| (l as u32) << 16 | i as u32);
+                if id.is_none() {
+                    missing += 1;
+                }
+                id
+            };
+            // (lane M10) computed: the mission's particle system's own Particle::Render of this
+            // frame (client::particles); MSTART_PARTICLES=rec, or a run not computed, the record's
+            let computed = self
+                .mz
+                .as_ref()
+                .and_then(|m| m.drawn.as_ref())
+                .filter(|d| d.0 == f.frame_number && std::env::var("MSTART_PARTICLES").map_or(true, |v| v != "rec"));
+            let elems: Vec<pkt::frame::PElem> = match computed {
+                Some((_, d)) => d
+                    .iter()
+                    .map(|e| pkt::frame::PElem {
+                        draw_type: e.draw_type,
+                        tint: e.tint,
+                        tex: e.tex.as_deref().and_then(&mut tex_id),
+                        color: e.color,
+                        scale: e.scale,
+                        depth: e.depth,
+                        m10: e.m10,
+                        pos: e.pos,
+                        streak: Some(e.streak),
+                    })
+                    .collect(),
+                None => f
+                    .pbuf
+                    .iter()
+                    .flatten()
+                    .map(|e| pkt::frame::PElem {
+                        draw_type: e.draw_type,
+                        tint: e.tint,
+                        tex: e.texture.as_ref().and_then(|n| tex_id(n.as_bytes())),
+                        color: e.color,
+                        scale: e.scale,
+                        depth: e.depth,
+                        m10: e.m10,
+                        pos: e.pos,
+                        streak: e.streak,
+                    })
+                    .collect(),
+            };
             if missing > 0 {
                 eprintln!("[ms] frame {}: {missing} particles' textures not in the manager's table", f.frame_number);
             }
@@ -1273,6 +1317,13 @@ impl Scene {
         }
         if self.noise_check.1 > 0 {
             println!("[ms] noise: {} of {} computed overlays equal to the record's", self.noise_check.0, self.noise_check.1);
+        }
+        if let Some(m) = self.mz.as_ref() {
+            let p = &m.pstats;
+            println!(
+                "[ms] particles computed (lane M10): {} frames' buffers equal to the record's, {} differ ({} elements equal, {} differ); the sky {} frames equal, {} differ",
+                p.frames.0, p.frames.1, p.elems.0, p.elems.1, self.sky_check.0, self.sky_check.1
+            );
         }
         println!("[ms] fields: {drawn} drawn, {exact} with GS memory equal");
     }

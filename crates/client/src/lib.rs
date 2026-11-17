@@ -12,6 +12,7 @@ pub mod camera;
 pub mod front;
 pub mod gsdiff;
 pub mod mzanim;
+pub mod particles;
 pub mod pipeline;
 pub mod seals;
 pub mod textures;

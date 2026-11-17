@@ -16,6 +16,11 @@ fn main() {
     let mut world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
     let valves = client::mzanim::read_fe_valves(&dir.join("run.log")).expect("run.log");
     let mut m = client::mzanim::Mission::new(&mz, &cz, &valves, &mut world.tree, &mut eng.assets);
+    {
+        let mut d2 = oracle::disc().expect("disc");
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("overlays");
+        m.set_image(&ovl.ftscore);
+    }
     m.feed_types = std::env::var("MZ_FEED")
         .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
         .unwrap_or_default();
@@ -103,15 +108,43 @@ fn main() {
     println!("[mz] pauses fed: {:?}", s.paused_fed);
     println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");
+    let p = &m.pstats;
     println!(
-        "[mz] particle sources: {} made, {} matched to the record's; settings words at each tick: {} equal, {} differ, {} not matched, {} spent sources reset as the record's {:?}",
-        m.sources.len(),
+        "[mz] particles: {} sources ({} matched to the record's, {} not); source ticks: before {}/{} equal, after {}/{} equal, draws {}/{} equal; {} refused, {} resynced; source list differs in {} frames; rand state fed {} frames; ripple node places fed {}; shut-offs fed {}",
+        m.ps.sources.len(),
         m.source_ptr.len(),
-        m.source_check.0,
-        m.source_check.1,
-        m.source_check.2,
-        m.source_check.3,
-        m.source_diffs
+        p.unmatched,
+        p.before.0,
+        p.before.0 + p.before.1,
+        p.after.0,
+        p.after.0 + p.after.1,
+        p.draws.0,
+        p.draws.0 + p.draws.1,
+        p.refused,
+        p.resynced,
+        p.list_bad,
+        p.rand_fed,
+        p.seals_bound,
+        p.shut_fed
     );
+    println!(
+        "[mz] particle buffer: {} frames equal, {} differ; {} elements equal, {} differ, {} not compared (the wind unknown); {} renders refused",
+        p.frames.0, p.frames.1, p.elems.0, p.elems.1, p.elems_unknown, p.render_refused
+    );
+    println!(
+        "[mz] rand census: the overlay's place {}/{} equal (others' draws fed: {}); the stream set from the record {} times",
+        p.zr.0,
+        p.zr.0 + p.zr.1,
+        p.others_fed,
+        p.rand_fed
+    );
+    for l in &p.first {
+        println!("[mz]   {l}");
+    }
+    if std::env::var_os("MZ_SOURCES").is_some() {
+        for (k, s) in &m.sources {
+            println!("[mz] source {} {} -> {s} {:x?}", String::from_utf8_lossy(m.z.anim_name(k.0).unwrap_or(b"?")), k.1, m.source_ptr.get(s));
+        }
+    }
     println!("[mz] the post effect: {peq} ticks equal, {pbad} differ; {prefused} with the target unset (m_34 fed)");
 }
