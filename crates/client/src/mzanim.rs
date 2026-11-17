@@ -138,6 +138,10 @@ pub struct RecFrame {
     /// `[ms] E` (lane M4): the pipe's words 0x6D0.. (the effect's colour: mode, rgba, the ALPHA
     /// word's halves) and the brightness ring (index, 16 floats).
     pub e: Option<([u32; 4], i32, [f32; 16])>,
+    /// `[pt] M` (lane M9): each Particle::Source::Tick of the frame's CCoreState tick (after the
+    /// walk and RenderWorld): the source's pointer, the rand draws before and after, its 78 words
+    /// before the tick.
+    pub pt: Vec<(u32, u64, Option<u64>, Vec<u32>)>,
 }
 
 /// `[ms] Ep`.
@@ -270,6 +274,22 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 w[4] == "1",
                 hexw(w[5]).unwrap_or(0),
                 m,
+            ));
+        } else if let Some(r) = l.strip_prefix("[pt] M ") {
+            if !started || out.is_empty() {
+                continue;
+            }
+            let (a, b) = r.split_once(" | ").unwrap_or((r, ""));
+            let w: Vec<&str> = a.split(' ').collect();
+            if w.len() < 3 + 78 {
+                continue;
+            }
+            let after = (b != "-").then(|| b.split(' ').next().and_then(|x| u64::from_str_radix(x, 16).ok())).flatten();
+            out.last_mut().unwrap().pt.push((
+                hexw(w[0]).unwrap_or(0),
+                u64::from_str_radix(w[1], 16).unwrap_or(0),
+                after,
+                w[3..3 + 78].iter().filter_map(|x| hexw(x)).collect(),
             ));
         } else if let Some(r) = l.strip_prefix("[ms] Ep ") {
             if !started {
@@ -580,6 +600,257 @@ pub fn brightness(ring: &[f32; 16], index: i32, n: u32) -> f32 {
     }
 }
 
+/// A particle source's settings as `Particle::Source`'s 0x138 bytes (words), as the defaults
+/// (`func_0032AB20` and the constructor) and PARTICLE_SOURCE (`zAnimParticleSourceTick`) set them;
+/// what the source's properties object takes (accel, friction, wind, fades, priority, the
+/// sequences, the model) is not in these words. `unknown` marks words this side cannot set: a
+/// point through a node it has no matrix for, a rand draw, the camera's far plane.
+#[derive(Clone, Debug)]
+pub struct PSource {
+    pub w: [u32; 78],
+    pub unknown: Vec<usize>,
+    pub active: bool,
+}
+
+/// The words a source's settings occupy (byte offsets / 4): compared with the record's.
+pub const PSOURCE_WORDS: [usize; 50] = [
+    0x10 / 4, 0x14 / 4, 0x18 / 4, 0x1C / 4, 0x20 / 4, 0x24 / 4, 0x28 / 4, 0x2C / 4, 0x30 / 4, 0x34 / 4, 0x38 / 4, 0x3C / 4,
+    0x48 / 4, 0x4C / 4, 0x54 / 4, 0x58 / 4, 0x5C / 4, 0x60 / 4, 0x64 / 4, 0x68 / 4, 0x6C / 4, 0x70 / 4, 0x74 / 4, 0x78 / 4,
+    0x7C / 4, 0x80 / 4, 0x84 / 4, 0x88 / 4, 0x8C / 4, 0x90 / 4, 0x94 / 4, 0x98 / 4, 0x9C / 4, 0xA0 / 4, 0xA4 / 4, 0xA8 / 4,
+    0xAC / 4, 0xB0 / 4, 0xB4 / 4, 0xB8 / 4, 0xBC / 4, 0xC0 / 4, 0xC4 / 4, 0xC8 / 4, 0xCC / 4, 0xD0 / 4, 0xD4 / 4, 0xD8 / 4,
+    0x40 / 4, 0x1C / 4,
+];
+
+impl PSource {
+    /// `func_0032A800` / `func_0032AB20`: the defaults (the ranges the .data's 0 and 1: perturb
+    /// 0..0, radius, life and age 1? -- read off the record's first source instead: `ranges`).
+    pub fn new() -> PSource {
+        let mut w = [0u32; 78];
+        let f = |x: f32| x.to_bits();
+        w[0x24 / 4] = f(1.0); // m_streakLen
+        w[0x28 / 4] = f(0.3); // m_streakFade
+        w[0x1C / 4] = f(1.0); // m_period
+        w[0x20 / 4] = f(1.0); // m_invPeriod
+        w[0x40 / 4] = -1i32 as u32; // m_numPeriods
+        w[0x48 / 4] = 1; // m_number
+        // 0x14: _14[0..3] = 1, m_freezable (0x17) = 1; 0x18: m_landmark 0, m_doAgeLOD 1,
+        // m_doSpawnLOD 1, m_distInterval 0
+        w[0x14 / 4] = 0x0101_0101;
+        w[0x18 / 4] = 0x0001_0100;
+        // m_distance (the camera's far plane squared) and the ranges (the .data's eighteen
+        // floats): unknown until a command sets them
+        let mut unknown = vec![0x4C / 4];
+        unknown.extend((0x60 / 4..0x90 / 4).chain(0xAC / 4..0xDC / 4));
+        // the rotation ranges: the defaults leave them as the heap had them (set for ROTATED
+        // only, the one type that reads them)
+        unknown.extend(0x2C / 4..0x3C / 4);
+        PSource { w, unknown, active: false }
+    }
+
+    fn setb(&mut self, off: usize, v: u8) {
+        let k = off / 4;
+        let sh = (off % 4) * 8;
+        self.w[k] = self.w[k] & !(0xFF << sh) | (v as u32) << sh;
+    }
+
+    fn setf(&mut self, off: usize, v: f32) {
+        self.w[off / 4] = v.to_bits();
+        self.unknown.retain(|&k| k != off / 4);
+    }
+
+    fn unknown_at(&mut self, off: usize) {
+        if !self.unknown.contains(&(off / 4)) {
+            self.unknown.push(off / 4);
+        }
+    }
+
+    /// `zAnimParticleSourceTick` on the source words (`rec`: the command's record; `arg_pnt` the
+    /// anim's point argument of a type; `node_world` the command's node's place, when known).
+    pub fn command(&mut self, rec: &[u8], arg_pnt: &dyn Fn(u8) -> Option<[f32; 3]>, node_world: Option<[f32; 3]>) {
+        let w = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
+        let h = |o: usize| u16::from_le_bytes([rec[o], rec[o + 1]]);
+        let f = |o: usize| f32::from_bits(w(o));
+        let (flags, flags2) = (w(4), w(8));
+        let ty = rec[0x13] & 0xF;
+        if flags & 1 != 0 {
+            let on = flags & 2 != 0;
+            if self.active != on {
+                self.active = on;
+            }
+        }
+        if ty != 4 {
+            self.setb(0x3C, ty);
+            if ty == 3 {
+                let o = h(0xD0) as usize;
+                if o > 0 {
+                    self.setf(0x24, f(o));
+                    self.setf(0x28, f(o + 4));
+                }
+            } else if ty == 1 {
+                let o = h(0xCE) as usize;
+                let v = if o > 0 { [f(o), f(o + 4), f(o + 8), f(o + 12)] } else { [0.0; 4] };
+                for (k, x) in v.iter().enumerate() {
+                    self.setf(0x2C + 4 * k, *x);
+                }
+            }
+        }
+        let mut pos = [0.0f32; 3];
+        let mut moved = false;
+        let mut unknown_pos = false;
+        if flags & 8 != 0 {
+            if let Some(p) = arg_pnt(5) {
+                pos = [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]];
+                moved = true;
+            }
+        }
+        if flags & 4 != 0 {
+            pos = [pos[0] + f(0x14), pos[1] + f(0x18), pos[2] + f(0x1C)];
+            moved = true;
+        }
+        if flags & 0x20 != 0 {
+            match node_world {
+                Some(p) => pos = [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]],
+                None => unknown_pos = true,
+            }
+            moved = true;
+        }
+        if moved && flags2 & 8 != 0 && h(0xC4) > 0 {
+            unknown_pos = true; // the position's rand draws
+        }
+        if moved {
+            for k in 0..3 {
+                if unknown_pos {
+                    self.unknown_at(0x54 + 4 * k);
+                } else {
+                    self.setf(0x54 + 4 * k, pos[k]);
+                }
+            }
+        }
+        let scale = |v: [f32; 3], s: f32| [v[0] * s, v[1] * s, v[2] * s];
+        if flags2 & (2 | 0x40 | 0x100) != 0 {
+            // a velocity from the call's arguments (a velocity, a direction, a plane)
+            let v = if flags2 & 2 != 0 { arg_pnt(7).map(|a| scale(a, f(0x20))) } else { None };
+            for k in 0..3 {
+                match v {
+                    Some(v) => self.setf(0x90 + 4 * k, v[k]),
+                    None => self.unknown_at(0x90 + 4 * k),
+                }
+            }
+        } else if flags & 0x40 != 0 {
+            for k in 0..3 {
+                self.setf(0x90 + 4 * k, f(0x20 + 4 * k));
+            }
+        }
+        if flags2 & 0x284 != 0 {
+            if flags2 & 4 != 0 {
+                if let Some(a) = arg_pnt(7) {
+                    let v = scale(a, f(0x2C));
+                    for k in 0..3 {
+                        self.setf(0x9C + 4 * k, v[k]);
+                    }
+                }
+            } else {
+                for k in 0..3 {
+                    self.unknown_at(0x9C + 4 * k);
+                }
+            }
+        } else if flags & 0x80 != 0 {
+            for k in 0..3 {
+                self.setf(0x9C + 4 * k, f(0x2C + 4 * k));
+            }
+        }
+        if flags2 & 0x10 != 0 {
+            self.setb(0xA8, (flags2 & 0x20 != 0) as u8);
+        }
+        if flags2 & 0x80000 != 0 {
+            self.setb(0xA9, 1);
+        }
+        let ranges = [
+            (0x100, 0xAC, 0x38),
+            (0x200, 0xB4, 0x40),
+            (0x400, 0xBC, 0x48),
+            (0x800, 0x60, 0x50),
+            (0x1000, 0x68, 0x58),
+            (0x2000, 0x70, 0x60),
+            (0x100000, 0xC4, 0x9C),
+            (0x200000, 0xD4, 0xA4),
+            (0x400000, 0xCC, 0xAC),
+        ];
+        for (bit, at, from) in ranges {
+            if flags & bit != 0 {
+                self.setf(at, f(from));
+                self.setf(at + 4, f(from + 4));
+            }
+        }
+        if flags & 0x4000 != 0 || flags & 0x8000 != 0 {
+            self.setb(0x1B, (flags & 0x4000 != 0) as u8);
+            let p = f(0x80);
+            self.setf(0x1C, p);
+            self.setf(0x20, 1.0 / p);
+        }
+        if flags2 & 1 != 0 {
+            let n = h(0xC6) as i16 as i32;
+            self.w[0x40 / 4] = n as u32;
+            self.setb(0x17, (n == -1) as u8);
+        }
+        if flags & 0x10000 != 0 {
+            self.w[0x48 / 4] = rec[0xE] as u32;
+        }
+        if flags2 & 0x100000 != 0 {
+            self.w[0x10 / 4] = h(0xD2) as i16 as i32 as u32;
+        }
+        if flags2 & 0x1000 != 0 {
+            let d = f(0xD8);
+            self.setf(0x4C, d * d);
+        }
+        if flags2 & 0x2000 != 0 {
+            self.setb(0x18, (flags2 & 0x4000 != 0) as u8);
+        }
+        if flags2 & 0x8000 != 0 {
+            self.setb(0x19, (flags2 & 0x10000 != 0) as u8);
+        }
+        if flags2 & 0x20000 != 0 {
+            self.setb(0x1A, (flags2 & 0x40000 != 0) as u8);
+        }
+        if flags & 0x8000_0000 != 0 {
+            for (k, at) in [0x78usize, 0x80, 0x88].iter().enumerate() {
+                self.setf(*at, f(0x68 + 8 * k));
+                self.setf(at + 4, f(0x6C + 8 * k));
+            }
+        }
+    }
+
+    /// The settings words that differ from a record's source words (unknown ones skipped; the
+    /// period count 0x40 is the tick's too: compared only on a source's first tick).
+    pub fn differs(&self, rec: &[u32], first: bool) -> Vec<usize> {
+        let mut out = vec![];
+        for &k in PSOURCE_WORDS.iter().take(48) {
+            if self.unknown.contains(&k) || rec.get(k).is_none() {
+                continue;
+            }
+            // the draw type's byte and 0xA8's two flags (the rest padding: the heap's)
+            let mask = match k * 4 {
+                0x3C => 0xFF,
+                0xA8 => 0xFFFF,
+                _ => 0xFFFF_FFFF,
+            };
+            if self.w[k] & mask != rec[k] & mask {
+                out.push(k * 4);
+            }
+        }
+        if first && self.w[0x10] != rec[0x10] {
+            out.push(0x40);
+        }
+        out
+    }
+}
+
+impl Default for PSource {
+    fn default() -> Self {
+        PSource::new()
+    }
+}
+
 /// What the record gave and this side computed.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -611,6 +882,9 @@ pub struct MHost<'a> {
     pub used: BTreeMap<String, usize>,
     pub queues: BTreeMap<String, Vec<usize>>,
     pub stats: &'a mut Stats,
+    /// The particle sources' settings (by anim and source name) and those made this walk.
+    pub sources: &'a mut BTreeMap<(usize, u8), PSource>,
+    pub new_sources: Vec<(usize, u8)>,
     /// Per anim name: its tasks run this walk (the record's `[fe] T` of the same rank).
     pub task_seen: BTreeMap<String, usize>,
     /// Commands this side runs itself even where a handler could be fed (none: all modelled
@@ -941,6 +1215,26 @@ impl Host for MHost<'_> {
     }
     fn other(&mut self, z: &mut Zanim, ty: u16, pc: usize, dt: &mut f32) -> Option<bool> {
         let (name, seq, rel) = z.cur_cmd()?;
+        if ty == 0x1B && !self.feeds(z, ty) {
+            // PARTICLE_SOURCE (zAnimParticleSourceTick) on the source's settings
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            let (name, node) = (rec[0xC], rec[0xD]);
+            let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+            let node_world = if flags & 0x20 != 0 {
+                z.get_node(self, a, node as usize, false).and_then(|n| self.world_matrix(n)).map(|m| [m[12], m[13], m[14]])
+            } else {
+                None
+            };
+            if !self.sources.contains_key(&(a, name)) {
+                self.sources.insert((a, name), PSource::new());
+                self.new_sources.push((a, name));
+            }
+            let args = |t: u8| z.arg_pnt(a, t);
+            self.sources.get_mut(&(a, name)).unwrap().command(&rec, &args, node_world);
+            return Some(true);
+        }
         if ty == 0x22 && !self.feeds(z, ty) {
             // IRIS_EFFECT (func_00264610)
             let a = z.cur_anim?;
@@ -1001,6 +1295,13 @@ pub struct Mission {
     pub feed_anims: Vec<String>,
     /// The first divergence (frame, what).
     pub diverged: Option<(u32, String)>,
+    /// The particle sources' settings, the record's source each is (`[pt] M`'s pointer), and the
+    /// comparisons: (ticks whose settings words agree, differ, sources not matched to the record's).
+    pub sources: BTreeMap<(usize, u8), PSource>,
+    pub source_ptr: BTreeMap<(usize, u8), u32>,
+    pub ptrs_seen: std::collections::HashSet<u32>,
+    pub source_check: (usize, usize, usize),
+    pub source_diffs: Vec<String>,
 }
 
 impl Mission {
@@ -1047,6 +1348,11 @@ impl Mission {
             stats: Stats::default(),
             names,
             feed_types: vec![],
+            sources: BTreeMap::new(),
+            source_ptr: BTreeMap::new(),
+            ptrs_seen: Default::default(),
+            source_check: (0, 0, 0),
+            source_diffs: vec![],
             feed_anims: std::env::var("MZ_FEED_ANIMS")
                 .unwrap_or_else(|_| "camera_jiggle".into())
                 .split(',')
@@ -1068,6 +1374,8 @@ impl Mission {
             stats: &mut m.stats,
             feed_types: &[],
             feed_anims: &[],
+            sources: &mut m.sources,
+            new_sources: vec![],
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -1099,6 +1407,8 @@ impl Mission {
             stats: &mut self.stats,
             feed_types: &feed,
             feed_anims: &fanims,
+            sources: &mut self.sources,
+            new_sources: vec![],
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
@@ -1138,6 +1448,7 @@ impl Mission {
         let start = self.z.trace.as_ref().map_or(0, Vec::len);
         let _ = start;
         self.z.sched_tick(&mut host, rec.dt);
+        let made = std::mem::take(&mut host.new_sources);
         let mine = std::mem::take(self.z.trace.as_mut().unwrap());
         self.feed_types = feed;
         self.feed_anims = fanims;
@@ -1177,6 +1488,37 @@ impl Mission {
         self.stats.computed += mine.len();
 
         set_valves(&mut self.z, &mut self.stats, &rec.valves_after);
+        // the sources made this walk are the record's new pointers this frame, in order
+        let mut fresh: Vec<u32> = vec![];
+        for (p, ..) in &rec.pt {
+            if !self.ptrs_seen.contains(p) && !fresh.contains(p) {
+                fresh.push(*p);
+            }
+        }
+        if fresh.len() == made.len() {
+            for (k, p) in made.iter().zip(&fresh) {
+                self.source_ptr.insert(*k, *p);
+            }
+        } else {
+            self.source_check.2 += made.len();
+        }
+        let first: std::collections::HashSet<u32> = fresh.iter().copied().collect();
+        self.ptrs_seen.extend(fresh);
+        for (k, p) in &self.source_ptr {
+            for (q, _, _, words) in rec.pt.iter().filter(|x| x.0 == *p) {
+                let d = self.sources[k].differs(words, first.contains(q));
+                if d.is_empty() {
+                    self.source_check.0 += 1;
+                } else {
+                    self.source_check.1 += 1;
+                    if self.source_diffs.len() < 10 {
+                        let an = self.z.anim_name(k.0).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+                        let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", self.sources[k].w[o / 4], words[o / 4])).collect();
+                        self.source_diffs.push(format!("frame {}: {an} source {} ({p:x}): {}", rec.frame, k.1, pairs.join(" ")));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

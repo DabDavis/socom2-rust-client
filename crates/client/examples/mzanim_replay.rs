@@ -103,5 +103,14 @@ fn main() {
     println!("[mz] pauses fed: {:?}", s.paused_fed);
     println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");
+    println!(
+        "[mz] particle sources: {} made, {} matched to the record's; settings words at each tick: {} equal, {} differ, {} not matched {:?}",
+        m.sources.len(),
+        m.source_ptr.len(),
+        m.source_check.0,
+        m.source_check.1,
+        m.source_check.2,
+        m.source_diffs
+    );
     println!("[mz] the post effect: {peq} ticks equal, {pbad} differ; {prefused} with the target unset (m_34 fed)");
 }
