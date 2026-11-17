@@ -27,6 +27,11 @@ type R<T> = Result<T, &'static str>;
 #[derive(Debug, Default)]
 pub struct Report {
     pub frames: usize,
+    /// Lane S22: the weapon selector's ticks held to a `Ws` line (the model or the port open), equal,
+    /// the first difference (its state, or the controller's menu state after it).
+    pub sel_n: usize,
+    pub sel_same: usize,
+    pub first_sel_diff: Option<(usize, String)>,
     /// Lane S8: the record brackets PickVariant (its draws are taken from it, not the stacks);
     /// weighted picks made here from the port's draws, equal to the port's, the port's draws not
     /// made here; the first difference.
@@ -553,6 +558,7 @@ pub struct FallDyn {
 
 thread_local! {
     static KIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SELECTOR: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -638,6 +644,11 @@ thread_local! {
 /// (CanPitch false), 4 Recoil's decay left out (the kick at its undecayed value); 0 none.
 pub fn set_pose_control(k: u8) {
     POSE_CONTROL.with(|c| c.set(k));
+}
+
+/// Lane S22: the weapon selector modelled (`crate::wsel`) with the kit, `Some(s_fRowY)`.
+pub fn set_selector(row_y: Option<f32>) {
+    SELECTOR.with(|c| c.set(row_y));
 }
 
 /// Lane S10: the player's kit modelled (`crate::kit::Kit::rifle_pistol`, its buttons from the
@@ -1358,6 +1369,41 @@ fn frame(
         }
     }
     s.stack.log.0.clear();
+    // (lane S22) CHUD::Tick's weapon selector at the frame's end (after the world's render): the
+    // scheduler running and the controller's menu state none or the selector's
+    if s.kit.wsel.on
+        && a.do_post_tick == Some(true)
+        && let Some(p) = &f.pad
+        && matches!(p.menustate, Some(0 | 1))
+    {
+        let eb8 = a.gate.as_ref().is_some_and(|g| g.eb8);
+        let was = s.kit.wsel.open;
+        s.sel_tick(cx, &p.state, f.dt, eb8)?;
+        if let Some(m) = s.kit.wsel.menu {
+            s.kit.wsel.menu_state = m;
+        }
+        s.kit.wsel.menu = None;
+        if was != 0 || s.kit.wsel.open != 0 || f.sel.is_some() {
+            r.sel_n += 1;
+            let d = match &f.sel {
+                None => Some(format!("the selector in state {} -> {}, the port's HudTick printed none", was, s.kit.wsel.open)),
+                Some(l) if l.before != was => Some(format!("the selector's state before {was}, the port's {}", l.before)),
+                Some(l) => crate::wsel::sel_diff(&s.kit.wsel, l),
+            };
+            match d {
+                None => r.sel_same += 1,
+                Some(d) => {
+                    note(&mut r.first_sel_diff, f.n, || d.clone());
+                    diff.get_or_insert(d);
+                }
+            }
+        }
+        if p.menustate != Some(s.kit.wsel.menu_state) {
+            let d = format!("the menu state {} after the selector, the port's {:?}", s.kit.wsel.menu_state, p.menustate);
+            note(&mut r.first_sel_diff, f.n, || d.clone());
+            diff.get_or_insert(d);
+        }
+    }
     r.ov_begun = s.ov_begun.clone();
     if let Some(ke) = &f.machine[4] {
         if s.diff(ke).is_none() {
@@ -1475,9 +1521,10 @@ fn shoot_calls(ps: &mut PoseState, f: &Frame, col: &mut crate::collide::Collide,
         state: e.st,
         base_state: s.peek_base_state(),
         vel_m: e.vel_m,
-        // (the prone aim: the camera's z as it calls, the ground under the SEAL as its tick left it)
+        // (the prone aim: the camera's z as it calls, the ground under the SEAL as its tick left it
+        // -- lane S22: `m_1344`, the e line's pq group, which AimAttainable reads)
         cam_z: Some([mat[8], mat[9], mat[10]]),
-        ground: Some(e.alt_norm),
+        ground: ground_of(e),
     };
     let st = ps.shoot.get_or_insert(crate::shoot::Shoot { blocked, autoaimed: false });
     let cur = s.kit.cur();
@@ -1595,8 +1642,18 @@ fn shoot_calls(ps: &mut PoseState, f: &Frame, col: &mut crate::collide::Collide,
         }
     }
     ps.aim = Some(aim);
-    ps.cam = Some(([mat[8], mat[9], mat[10]], e.alt_norm));
+    ps.cam = ground_of(e).map(|g| ([mat[8], mat[9], mat[10]], g));
     Ok(())
+}
+
+/// The ground's normal AimAttainable reads (`m_1344`, lane S22: the phase line's pq group; lane
+/// S20 took the altitude's normal) -- `None` without the group. `aim::set_control(3)`: the
+/// altitude's normal (the negative control).
+pub(crate) fn ground_of(e: &Phase) -> Option<[f32; 3]> {
+    if crate::aim::control() == 3 {
+        return Some(e.alt_norm);
+    }
+    e.pq.as_ref().map(|q| q.m_1344)
 }
 
 /// `CZSealBody::CanPitch()` (seal_body.cpp; lane S18): not in states 4, 5, 8, 9, 10 (nor the top
@@ -1712,6 +1769,12 @@ fn run_with_turn(
                     }),
                     None => crate::kit::Kit::rifle_pistol(st.0.item - 1, b),
                 };
+                // (lane S22) the weapon selector, shut, on the layout's Select and Inventory buttons
+                if let (Some(row_y), Some(sb)) =
+                    (SELECTOR.with(|c| c.get()), rec.layout.as_deref().and_then(crate::wsel::buttons_of))
+                {
+                    st.0.kit.wsel = crate::wsel::WeaponSel { on: true, row_y, buttons: sb, ..Default::default() };
+                }
             }
             if posed && let Some(st) = &mut state {
                 // the parts as the record's last frame left them

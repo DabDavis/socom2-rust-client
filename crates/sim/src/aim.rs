@@ -22,9 +22,13 @@ thread_local! {
 }
 
 /// A negative control for the tests: 1 UpdateAimDir keeps the aim point's own x and z (the game
-/// takes the body's); 2 (lane S20) the prone aim always attainable; 0 none.
+/// takes the body's); 2 (lane S20) the prone aim always attainable; 3 (lane S22) the prone aim's
+/// ground the altitude's normal, not `m_1344`; 0 none.
 pub fn set_control(k: u8) {
     CONTROL.with(|c| c.set(k));
+}
+pub(crate) fn control() -> u8 {
+    CONTROL.with(|c| c.get())
 }
 type P = [f32; 3];
 
@@ -427,7 +431,15 @@ impl Aim {
         let name = match fc {
             1 => "rifle",
             2 => "pistol",
-            _ => return Err("UpdateAimParams with a fire class other than the rifle's or the pistol's: not written"),
+            // (lane S22) a grenade's (fire class 3): its gear part has no node (InitItemModel hangs
+            // none for "grenade", the record's PN line names no such part) -- GetNodePos answers
+            // false and both points stay as they were; the cached nodes are kept
+            3 if crate::pose::named(parts, "grenade").is_none() => {
+                self.aimpt = aim.is_some();
+                self.firept = fire.is_some();
+                return Ok(());
+            }
+            _ => return Err("UpdateAimParams with a fire class other than the rifle's, the pistol's or a node-less grenade's: not written"),
         };
         let id = crate::pose::named(parts, name).ok_or("the gear part's name")?;
         let mut m = gamez::chars::IDENTITY;

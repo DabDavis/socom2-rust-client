@@ -11,9 +11,14 @@
 //! (CSealCtrl's constructor). The record holds no kit line: the swap's effect on the body (the
 //! item byte, the blends) is what the record checks.
 //!
+//! Lane S22: the weapon selector's picks (`crate::wsel`: SetCurItemByIndex from the HUD), a
+//! grenade's selection (fire class 3: ChangeItemModel's request, func_005A64C0's hand item kept
+//! with the parts saved and eased over 0.3 s), WepWaitOn / WepWaitOff by the item's class, and
+//! isSelectableItem (the hot swaps' and the selector's walk).
+//!
 //! Refused (`Err`), never guessed: the kit's fire timing once a shot was asked (its fire delay,
 //! wait and fire time are not written), a zoomed SEAL's swap (the scope's night view and the
-//! camera's zoom), a launcher's or a throwable's change (fire classes 3 and 4, `now`), a moving
+//! camera's zoom), a launcher's change (fire class 4) and a change made at once (`now`), a moving
 //! swap (MovingRifle2Pistol: the body's overlay), an anim's item overlay (AddOverlay) and the
 //! weapon-up's overlays (`m_wep_seq`).
 
@@ -84,6 +89,8 @@ pub struct Kit {
     /// `m_zoomstate` from 4 takes no kick -- refused).
     pub recoil: Option<f32>,
     pub zoomed_gate: bool,
+    /// Lane S22: the weapon selector (`crate::wsel`).
+    pub wsel: crate::wsel::WeaponSel,
 }
 
 /// The weapon-up's state (lane S16): the body's `m_weapon_state` (bit 4 busy), `m_wep_seq` (up,
@@ -689,7 +696,7 @@ impl Body {
     }
 
     /// `CZSealBody::CanChangeItem()` (the network's test aside: a mission).
-    fn can_change_item(&self, cx: &Ctx) -> R<bool> {
+    pub(crate) fn can_change_item(&self, cx: &Ctx) -> R<bool> {
         if !self.alive || !self.can_fire(cx, true, true)? || !self.can_act_4(cx)? {
             return Ok(false);
         }
@@ -722,9 +729,15 @@ impl Body {
             // (CZKit::CanChangeItem: m_waiting_to_fire and m_firetime, which a gun's shot never
             // sets -- an explosive's or a throw's is refused where it would be made)
             let hs = self.kit.hotswap[k];
-            let i = self.kit.wrap(hs as i32);
-            let selectable = i >= 0 && self.kit.items[i as usize].1;
-            if self.can_change_item(cx)? && selectable && hs <= self.kit.items.len() as f32 {
+            // (lane S22: isSelectableItem itself; the kit's own items' flags were 0 and 1 only)
+            let selectable = |b: &Self| -> R<bool> {
+                if b.kit.weapons.is_empty() {
+                    let i = b.kit.wrap(hs as i32);
+                    return Ok(i >= 0 && b.kit.items[i as usize].1);
+                }
+                b.is_selectable_item(hs as i32)
+            };
+            if self.can_change_item(cx)? && selectable(self)? && hs <= self.kit.items.len() as f32 {
                 self.set_cur_item(hs as i32)?;
             }
         }
@@ -733,13 +746,18 @@ impl Body {
 
     /// `CZKit::SetCurItemByIndex(index)`: the same item only checks its reticle; else the item
     /// selected and ChangeItemModel's request by the new item's fire class.
-    fn set_cur_item(&mut self, index: i32) -> R<()> {
+    pub(crate) fn set_cur_item(&mut self, index: i32) -> R<()> {
         let i = self.kit.wrap(index);
         if i == -1 || i == self.kit.selected {
             return Ok(());
         }
         self.kit.selected = i;
         let class = self.kit.items[i as usize].0;
+        // (lane S22) the weapon-up's wait by the item's type: on for a primary, a sidearm or a
+        // launcher (WepWaitOn), off for the rest (WepWaitOff)
+        if let Some(w) = self.kit.wep.as_mut() {
+            w.times = if matches!(class, 1 | 2 | 4) { [0.1, 100000.0, 0.5, 100000.6] } else { [0.0; 4] };
+        }
         match class {
             1 | 2 => {
                 if self.item != class {
@@ -747,7 +765,13 @@ impl Body {
                     self.kit.bit13 = false;
                 }
             }
-            3 | 4 => return Err("a throwable's or a launcher's selection (ChangeItemModel 3, 4): not written"),
+            // (lane S22) a grenade or an explosive: asked for whatever the hand holds, its node hung
+            // on "aimnodes" inactive (AttachItemNode: no body part -- nothing the pose reads)
+            3 => {
+                self.kit.requested = true;
+                self.kit.bit13 = false;
+            }
+            4 => return Err("a launcher's selection (ChangeItemModel 4, func_005A6D30's anim set): not written"),
             _ => return Err("an item with no fire class (AttachItemNode): not written"),
         }
         // (lane S14) a fire mode chosen when the item has none: one CycleFireMode
@@ -755,6 +779,32 @@ impl Body {
             self.kit.cycle_fire_mode(0)?;
         }
         Ok(())
+    }
+
+    /// `CZKit::isSelectableItem(index)` (lane S22): not a grenade launcher's ammunition (types 171,
+    /// 185), no item past 201 nor of nine kinds. Refused: a launcher (its mode and the body's test),
+    /// the detonator (the remote charges down), an empty slot.
+    pub(crate) fn is_selectable_item(&self, index: i32) -> R<bool> {
+        let i = self.kit.wrap(index);
+        if i == -1 {
+            return Ok(false);
+        }
+        let Some(w) = self.kit.weapons.get(i as usize).copied().flatten() else {
+            return Err("isSelectableItem on an empty slot (m_item[i] null): not written");
+        };
+        let t = gamez::chars::id_type(w.id);
+        if t == 171 || t == 185 {
+            return Ok(false);
+        }
+        if t == 145 {
+            return Err("isSelectableItem on a launcher (func_005C45C0's mode, func_005857E0): not written");
+        }
+        Ok(match w.id {
+            202..=255 => false,
+            194 | 154 | 152 | 195 | 151 | 141 => false,
+            193 => return Err("isSelectableItem on the detonator (the remote charges down): not written"),
+            _ => true,
+        })
     }
 
     /// `m_kit.GetCurItemFireClass()` (lane S18: UpdateAimParams' item).
@@ -839,8 +889,16 @@ impl Body {
         }
         let from_hand = from == ITEM_RIFLE || from == ITEM_PISTOL;
         let to_hand = to == ITEM_RIFLE || to == ITEM_PISTOL;
-        if !from_hand || !to_hand {
-            return Err("a change to or from no hand's item: not written");
+        if !from_hand {
+            return Err("a change from no hand's item (the rifle's or the pistol's parent read): not written");
+        }
+        if !to_hand {
+            // (lane S22) a hand's item to a grenade's (fire class 3): the item in hand kept, the
+            // parts saved and eased over 0.3 s -- no anim, no fire points looked up
+            self.stack.note_save();
+            self.stack.interp1 = 0.3;
+            self.stack.interp2 = 0.3;
+            return Ok(());
         }
         let v = self.vel_m;
         let moving = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0;
