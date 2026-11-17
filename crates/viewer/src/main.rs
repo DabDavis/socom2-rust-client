@@ -816,6 +816,44 @@ impl Scene {
         eprintln!("[ms] frame {}: rippled meshes {eq} equal, {ne} differ", f.frame_number);
     }
 
+    /// The clutter's animations after this side's RenderWorld against the record's `[ms] Ca`
+    /// (each prop by its translation: its rotation row, lean and timers word for word).
+    fn clutter_check(&mut self, f: &mission::Frame) {
+        let Some(want) = &f.clutter_anims else { return };
+        let world = self.world.as_ref().unwrap();
+        let m = &self.pipe.clutter;
+        let (mut eq, mut ne, mut missing) = (0, 0, 0);
+        for w in want {
+            let Some(a) = m.anims.iter().find(|a| {
+                let t = world.cells.clutter[a.clutter].translate();
+                t[0].to_bits() == w[8].to_bits() && t[1].to_bits() == w[9].to_bits() && t[2].to_bits() == w[10].to_bits()
+            }) else {
+                missing += 1;
+                continue;
+            };
+            let p = &world.cells.clutter[a.clutter];
+            let r1 = m.row1(a.clutter, p);
+            let mine = [r1[0], r1[1], r1[2], r1[3], a.lean[0], a.lean[1], a.lean[2], a.m14, a.m18, a.m1c, a.m20];
+            let theirs = [w[4], w[5], w[6], w[7], w[12], w[13], w[14], w[15], w[16], w[17], w[18]];
+            if mine.iter().zip(&theirs).all(|(x, y)| x.to_bits() == y.to_bits()) {
+                eq += 1;
+            } else {
+                ne += 1;
+                if ne <= 3 {
+                    eprintln!("[ms] frame {}: clutter anim at {:?}: here {:?} port {:?}", f.frame_number, &w[8..11], mine, theirs);
+                }
+            }
+        }
+        if !want.is_empty() || !m.anims.is_empty() {
+            eprintln!(
+                "[ms] frame {}: clutter anims port {} here {}: {eq} equal, {ne} differ, {missing} not here",
+                f.frame_number,
+                want.len(),
+                m.anims.len()
+            );
+        }
+    }
+
     /// The mission's recorded fields (`MSTART_FIELDS`: socom-port's tools/mstart_record.sh's
     /// directory, whose run.log `rec` is): every record frame from the first drawn here in turn
     /// (its camera and poses), the GS not rasterising, and at each recorded field (the frame's
@@ -913,6 +951,19 @@ impl Scene {
                 self.pipe.settle();
                 self.pipe.forget_reads();
             }
+            // the clutter's animation (lane M8: pkt::frame::clutter) -- l_Tick on each `[ms] Ct`
+            // since the last frame, the effectors (the SEALs' places and velocities, tick state)
+            // and zVid.frameTime from `[ms] Ce`; MSTART_CLUTTER=0 leaves every prop at rest
+            if std::env::var("MSTART_CLUTTER").map_or(true, |v| v != "0") {
+                let world = self.world.as_ref().unwrap();
+                for &dt in &f.clutter_dt {
+                    self.pipe.clutter.tick(dt, &world.cells);
+                }
+                if let Some((ft, fx)) = &f.clutter_fx {
+                    self.pipe.clutter.frame_time = *ft;
+                    self.pipe.clutter.effectors = fx.clone();
+                }
+            }
             let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
             let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
@@ -921,6 +972,7 @@ impl Scene {
                 self.mission_frame(&f.matrix, f.see_regions);
                 self.last_render = Some(f.frame_number);
                 self.pipe.settle();
+                self.clutter_check(f);
                 continue;
             };
             let mut port = gs::Gs::new();
@@ -961,6 +1013,7 @@ impl Scene {
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.last_render = Some(f.frame_number);
             self.pipe.settle();
+            self.clutter_check(f);
             if let Some(n) = probe_line {
                 let mut lines = 0usize;
                 let mut xg = None;

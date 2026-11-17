@@ -429,6 +429,8 @@ pub struct Pipeline {
     /// The particle buffer the next RenderWorld draws (tick state: the caller's) and VU0's
     /// altitude-fog program its sprites run.
     pub particles: Vec<pkt::frame::PElem>,
+    /// The world's clutter animation (pkt::frame::clutter), handed to each RenderWorld and back.
+    pub clutter: pkt::frame::clutter::Manager,
     pub fog_prog: Option<Box<dyn pkt::frame::FogProgram + Send>>,
     /// The character sets' visible counts the next RenderWorld takes ([`pkt::frame::Frame::set_visible`]).
     pub set_visible: Option<Vec<i32>>,
@@ -471,6 +473,7 @@ impl Pipeline {
             landmark_far: None,
             palettes: Default::default(),
             particles: Vec::new(),
+            clutter: Default::default(),
             set_visible: None,
             fog_prog: crate::vu0fog::Vu0Fog::new(ovl).map(|f| Box::new(f) as Box<dyn pkt::frame::FogProgram + Send>),
         };
@@ -850,9 +853,11 @@ impl Pipeline {
         fr.lods = std::mem::take(&mut self.chars.lods);
         fr.st.clip_word = self.chars.clip_word;
         fr.particles = std::mem::take(&mut self.particles);
+        fr.clutter = std::mem::take(&mut self.clutter);
         fr.fog_prog = self.fog_prog.take();
         fr.set_visible = self.set_visible.take();
         let wf = fr.render_world();
+        self.clutter = std::mem::take(&mut fr.clutter);
         self.fog_prog = fr.fog_prog.take();
         self.chars.clip_word = wf.clip_word;
         self.chars.in_view = wf.in_view.clone();

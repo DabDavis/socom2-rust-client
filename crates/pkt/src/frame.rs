@@ -30,6 +30,7 @@ use gamez::world::{Assets, World};
 use std::collections::HashMap;
 
 mod chars;
+pub mod clutter;
 pub mod particles;
 pub mod shadow;
 mod walk;
@@ -362,6 +363,9 @@ pub struct Frame<'a> {
     /// in buffer order; the sorted order (`bufferPtr`), the cursor (`pParticleBuf`, as an index
     /// + 1) and `m_lastTexture`.
     pub particles: Vec<PElem>,
+    /// The world's `CClutterAnimManager` (lane M8): the effectors, the props' animations and
+    /// their rotations -- handed in and taken back by the caller, as the particles are.
+    pub clutter: clutter::Manager,
     porder: Vec<usize>,
     pcursor: usize,
     plast: Option<u32>,
@@ -533,6 +537,7 @@ impl<'a> Frame<'a> {
             atom_opacity: 1.0,
             draw_list: vec![],
             particles: vec![],
+            clutter: clutter::Manager::default(),
             porder: vec![],
             pcursor: 0,
             plast: None,
