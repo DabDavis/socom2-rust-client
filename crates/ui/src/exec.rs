@@ -46,6 +46,66 @@ pub trait Host {
     /// `RunUICommand`: the handler the command's name registers; its result (done), or `None` to
     /// refuse a handler not modelled.
     fn ui_command(&mut self, z: &mut Zanim, verb: Option<&[u8]>, arg: Option<&[u8]>) -> Option<bool>;
+    /// The node's name.
+    fn node_name(&self, _n: NodeId) -> Option<Vec<u8>> {
+        None
+    }
+    /// `FindClones`' walk: every node below the world's children (each child, then its subtree,
+    /// in order) named so.
+    fn nodes_named(&mut self, _name: &[u8]) -> Vec<NodeId> {
+        vec![]
+    }
+    /// `new CNode` named so (an anim's `<anim>::created_root`), in no tree.
+    fn new_node(&mut self, _name: &[u8]) -> Option<NodeId> {
+        None
+    }
+    /// `CWorld::GetModel(name)`: an instancing anim's root (a model, not a node of the scene).
+    fn world_model(&mut self, _name: &[u8]) -> Option<NodeId> {
+        None
+    }
+    /// `CreateInstanceNode`: a `CreateInstance` copy (`copy`) or a `CreateXRef` of the model, named
+    /// `<model>:zanim_instance`, not yet in the world.
+    fn create_instance(&mut self, _model: NodeId, _copy: bool) -> Option<NodeId> {
+        None
+    }
+    /// `Activate`'s auto-add: the node made a world child unless its top is the world already
+    /// (whether it was added).
+    fn add_to_world(&mut self, _n: NodeId) -> bool {
+        false
+    }
+    /// `BuildMTW`: the node's world matrix (row-major, the translation last), `None` unknown.
+    fn world_matrix(&self, _n: NodeId) -> Option<[f32; 16]> {
+        None
+    }
+    /// The bounding box `GetBBox` gives (min, max), `None` unknown.
+    fn bbox(&self, _n: NodeId) -> Option<[f32; 6]> {
+        None
+    }
+    /// The node's whole matrix (`m_matrix`).
+    fn matrix(&self, _n: NodeId) -> Option<[f32; 16]> {
+        None
+    }
+    /// The game's `rand()` (the one stream every caller draws from), `None` where the host has none.
+    fn rand(&mut self) -> Option<i32> {
+        None
+    }
+    /// Before an anim's scheduler task runs (`AnimSchedulerTick`): what the game's code did to it
+    /// since (a record's pause, its valves).
+    fn before_task(&mut self, _z: &mut Zanim, _a: usize) {}
+    /// Whether a command this module could run is to take the host's result instead
+    /// ([`Host::other`]): a negative control, or an anim on nodes the host does not have.
+    fn feeds(&mut self, _z: &Zanim, _ty: u16) -> bool {
+        false
+    }
+    /// A command this module does not run (its type and the record at `pc` in the current anim):
+    /// the host's (`Some(done)`), else refused.
+    fn other(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize, _dt: &mut f32) -> Option<bool> {
+        None
+    }
+    /// A begin this module does not run: whether the host took it (else refused).
+    fn other_begin(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) -> bool {
+        false
+    }
 }
 
 /// The core commands' types (`InitCommands`' registrations, index + 1) this module runs.
@@ -60,6 +120,8 @@ pub mod ty {
     pub const LOOP: u16 = 0x0E;
     pub const WAIT: u16 = 0x0F;
     pub const OBJECT_ACTIVE_STATE: u16 = 0x11;
+    pub const OBJECT_TRANSLATE_STATE: u16 = 0x12;
+    pub const OBJECT_MOTION: u16 = 0x15;
     pub const OBJECT_MOTION_FROM_TO: u16 = 0x16;
     pub const OBJECT_OPACITY_FROM_TO: u16 = 0x19;
     pub const SOUND: u16 = 0x1E;
@@ -152,7 +214,12 @@ pub struct Anim {
     clone_anim: bool,
     create_root: bool,
     create_instance: bool,
+    copy_instance: bool,
+    auto_add: bool,
     max_copies: u8,
+    /// `m_instance_node` and `m_added_to_world_internally`.
+    pub instance: Option<NodeId>,
+    added_to_world: bool,
     nest_error: bool,
     pub timer: f32,
     pub priority: f32,
@@ -225,6 +292,24 @@ fn wr32(b: &mut [u8], o: usize, v: u32) {
 }
 fn wrf(b: &mut [u8], o: usize, v: f32) {
     wr32(b, o, v.to_bits())
+}
+
+/// A point through a row-major matrix (the translation in the last row): `TransformToWorld`.
+pub fn transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    let mut o = [0.0; 3];
+    for (k, x) in o.iter_mut().enumerate() {
+        *x = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k];
+    }
+    o
+}
+
+/// A direction through a matrix's 3x3 part (`TransformVectors`).
+pub fn transform_vector(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    let mut o = [0.0; 3];
+    for (k, x) in o.iter_mut().enumerate() {
+        *x = p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k];
+    }
+    o
 }
 
 fn running(state: u8) -> bool {
@@ -339,6 +424,10 @@ impl Zanim {
                     activation: (bits & 7) as u8,
                     auto_copy: bits >> 7 & 1 != 0,
                     create_instance: bits >> 9 & 1 != 0,
+                    copy_instance: bits >> 10 & 1 != 0,
+                    auto_add: bits >> 8 & 1 != 0,
+                    instance: None,
+                    added_to_world: false,
                     clone_anim: bits >> 11 & 1 != 0,
                     create_root: bits >> 12 & 1 != 0,
                     max_copies: (bits >> 13 & 0x3F) as u8,
@@ -439,7 +528,11 @@ impl Zanim {
         }
         for &a in &list {
             if self.anims[a].clone_anim {
-                self.refuse(format!("{:?}: a clone anim (MakeClones)", self.anim_name(a).map(String::from_utf8_lossy)));
+                if self.sets[si].was_started {
+                    self.refuse("RestartClones".into());
+                } else {
+                    self.make_clones(host, a);
+                }
                 continue;
             }
             let mut x = Some(a);
@@ -449,6 +542,56 @@ impl Zanim {
             }
         }
         self.sets[si].was_started = true;
+    }
+
+    /// `MakeClones`: the anim made the root of every node in the world named like its root -- the
+    /// root itself this anim's, each other a copy's chained after the last -- each started.
+    fn make_clones(&mut self, host: &mut dyn Host, a: usize) {
+        self.refresh(host, a);
+        let Some(root) = self.root_node(host, a, false) else { return };
+        let Some(name) = host.node_name(root) else { return };
+        let mut last = a;
+        while let Some(s) = self.anims[last].sibling {
+            last = s;
+        }
+        for n in host.nodes_named(&name) {
+            if n == root {
+                self.set_root(host, a, n);
+                self.start(host, a);
+            } else {
+                if self.anims[a].activation != 3 {
+                    let c = self.copy(host, last);
+                    self.anims[last].sibling = Some(c);
+                    last = c;
+                } else {
+                    self.anims[a].auto_copy = true;
+                }
+                self.set_root(host, last, n);
+                self.start(host, last);
+            }
+        }
+    }
+
+    /// `func_00270460`: a node made the anim's root, the references looked up again.
+    fn set_root(&mut self, host: &mut dyn Host, a: usize, n: NodeId) {
+        let r = self.anims[a].root_node_index as usize;
+        if r == 0 {
+            return;
+        }
+        let clone = self.anims[a].clone_anim;
+        for i in 0..self.anims[a].node_refs.len() {
+            if i == r && clone {
+                continue;
+            }
+            if !self.anims[a].node_refs[i].created_here() {
+                self.anims[a].node_refs[i].node = None;
+            }
+        }
+        if self.anims[a].instance.take().is_some() {
+            self.refuse("func_00270460 deleting an instance".into());
+        }
+        self.anims[a].node_refs[r].node = Some(n);
+        self.get_nodes(host, a);
     }
 
     /// `CZAnim::Start`.
@@ -475,11 +618,36 @@ impl Zanim {
         }
     }
 
-    /// `GetNodes` (a created root and instances refused).
+    /// `GetNodes`: a root made first when the anim makes its own (`<anim>::created_root`, its name
+    /// added to the anim's names), then `CreateInstanceNode`.
     fn get_nodes(&mut self, host: &mut dyn Host, a: usize) {
-        if self.anims[a].create_root || self.anims[a].create_instance {
-            self.refuse("an anim creating its root or an instance".into());
-            return;
+        if self.anims[a].create_root {
+            if self.anims[a].root_node_index == 0 {
+                self.anims[a].node_refs.push(NodeRef { word: 0, node: None });
+                self.anims[a].root_node_index = (self.anims[a].node_refs.len() - 1) as u8;
+            }
+            let r = self.anims[a].root_node_index as usize;
+            while r >= self.anims[a].node_refs.len() {
+                self.anims[a].node_refs.push(NodeRef { word: 0, node: None });
+            }
+            if self.anims[a].node_refs[r].node.is_none() {
+                let mut name = self.anim_name(a).map(<[u8]>::to_vec).unwrap_or_default();
+                name.extend_from_slice(b"::created_root");
+                let n = host.new_node(&name);
+                if n.is_none() {
+                    self.refuse("an anim creating its root (the host makes no node)".into());
+                    return;
+                }
+                // m_nameindex_table.AddName: the set's names grow, the anim's table points at it
+                let si = self.anims[a].set;
+                self.sets[si].names.push(name);
+                let k = (self.sets[si].names.len() - 1) as u16;
+                self.anims[a].names.push(k);
+                let ni = (self.anims[a].names.len() - 1) as u32;
+                let rf = &mut self.anims[a].node_refs[r];
+                rf.node = n;
+                rf.word = rf.word & !(0x7FF << 8) | (ni & 0x7FF) << 8 | 1 << 23;
+            }
         }
         let root = self.anims[a].root_node_index as usize;
         if root != 0 {
@@ -490,6 +658,58 @@ impl Zanim {
                 self.get_node(host, a, i, true);
             }
         }
+        self.create_instance_node(host, a);
+    }
+
+    /// `GetRootNode(create)`: the instance, else the root reference's node.
+    pub fn root_node(&mut self, host: &mut dyn Host, a: usize, create: bool) -> Option<NodeId> {
+        if self.anims[a].instance.is_some() {
+            return self.anims[a].instance;
+        }
+        let r = self.anims[a].root_node_index as usize;
+        if r == 0 {
+            return None;
+        }
+        if create && self.anims[a].node_refs.get(r).is_none_or(|x| x.node.is_none()) {
+            self.get_node(host, a, r, true);
+        }
+        self.anims[a].node_refs.get(r).and_then(|x| x.node)
+    }
+
+    /// `CreateInstanceNode`: the root model's instance (a copy, or a cross reference) made the root
+    /// reference's node, the other references looked up again under it; the anim then adds itself
+    /// to the world.
+    fn create_instance_node(&mut self, host: &mut dyn Host, a: usize) {
+        if !self.anims[a].create_instance || self.anims[a].instance.is_some() {
+            return;
+        }
+        let Some(model) = self.root_node(host, a, true) else { return };
+        let Some(inst) = host.create_instance(model, self.anims[a].copy_instance) else { return };
+        self.anims[a].instance = Some(inst);
+        let r = self.anims[a].root_node_index as usize;
+        if r != 0 {
+            self.anims[a].node_refs[r].node = Some(inst);
+            self.anims[a].node_refs[r].word |= 1 << 23;
+        }
+        let clone = self.anims[a].clone_anim;
+        for i in 0..self.anims[a].node_refs.len() {
+            if i == r && clone {
+                continue;
+            }
+            if !self.anims[a].node_refs[i].created_here() {
+                self.anims[a].node_refs[i].node = None;
+            }
+        }
+        // GetNodes again (the instance is made: CreateInstanceNode returns at once)
+        if r != 0 {
+            self.get_node(host, a, r, true);
+        }
+        for i in 0..self.anims[a].node_refs.len() {
+            if self.anims[a].node_refs[i].node.is_none() {
+                self.get_node(host, a, i, true);
+            }
+        }
+        self.anims[a].auto_add = true;
     }
 
     /// `CZAnim::GetNode(index, lookup)`.
@@ -506,6 +726,9 @@ impl Zanim {
             });
         }
         if index == 249 {
+            if self.anims[a].instance.is_some() {
+                return self.anims[a].instance;
+            }
             let r = self.anims[a].root_node_index as usize;
             return if r == 0 { None } else { self.anims[a].node_refs.get(r).and_then(|x| x.node) };
         }
@@ -529,7 +752,7 @@ impl Zanim {
                 }
                 if node.is_none() && !(r.search() == 1 && index != root && root != 0) {
                     if self.anims[a].create_instance && index == root {
-                        self.refuse("CWorld::GetModel for an instance root".into());
+                        node = name.as_deref().and_then(|n| host.world_model(n));
                     } else if let Some(n) = &name {
                         node = host.database_node(n, r.search());
                     }
@@ -586,7 +809,7 @@ impl Zanim {
     }
 
     /// `GetAvailable`: the anim or a sibling not running (copies refused).
-    fn available(&mut self, a: usize) -> Option<usize> {
+    fn available(&mut self, host: &mut dyn Host, a: usize) -> Option<usize> {
         if self.anims[a].invalid {
             return None;
         }
@@ -599,11 +822,47 @@ impl Zanim {
         }
         if running(self.anims[x].state) {
             if self.anims[x].auto_copy {
-                self.refuse("an auto-copied anim (Copy)".into());
+                let mut count = 1;
+                let mut y = a;
+                while let Some(s) = self.anims[y].sibling {
+                    y = s;
+                    count += 1;
+                }
+                let max = self.anims[a].max_copies as usize;
+                if max != 0 && count >= max {
+                    return None;
+                }
+                let c = self.copy(host, x);
+                self.anims[x].sibling = Some(c);
+                return Some(c);
             }
             return None;
         }
         Some(x)
+    }
+
+    /// `CZAnim::Copy`: the anim's parameters, names, node references (those it made let go) and
+    /// sequence data as they stand, State(1), its instance made.
+    fn copy(&mut self, host: &mut dyn Host, x: usize) -> usize {
+        let mut c = self.anims[x].clone();
+        c.instance = None;
+        c.added_to_world = false;
+        c.sibling = None;
+        c.args = None;
+        c.calls = self.anims[x].calls.iter().map(|r| CallRef { exec: None, ..*r }).collect();
+        for r in &mut c.node_refs {
+            if r.created_here() {
+                r.word &= !(1 << 23);
+                r.node = None;
+            }
+        }
+        self.anims.push(c);
+        let id = self.anims.len() - 1;
+        let si = self.anims[id].set;
+        let _ = si;
+        self.set_state(host, id, 1);
+        self.create_instance_node(host, id);
+        id
     }
 
     /// `CZAnim::Activate` / `ActivateArg(.., 8, text, 0)`: an available copy started.
@@ -611,7 +870,7 @@ impl Zanim {
         if !self.sets[self.anims[a].set].started {
             return None;
         }
-        let x = self.available(a)?;
+        let x = self.available(host, a)?;
         if let Some(args) = args {
             self.anims[x].args = Some(args);
         }
@@ -619,6 +878,13 @@ impl Zanim {
         if self.execute_special(host, x, self.anims[x].activation_off as usize) {
             let name = self.anim_name(x).map(<[u8]>::to_vec);
             self.add_task(name, self.anims[x].priority, x);
+            if self.anims[x].auto_add && !self.anims[x].added_to_world {
+                if let Some(root) = self.root_node(host, x, false) {
+                    if host.add_to_world(root) {
+                        self.anims[x].added_to_world = true;
+                    }
+                }
+            }
             Some(x)
         } else {
             self.set_state(host, x, 5);
@@ -651,6 +917,9 @@ impl Zanim {
         self.task_at = 0;
         while self.task_at < self.tasks.len() {
             let t = self.tasks[self.task_at].clone();
+            if !t.remove {
+                host.before_task(self, t.anim);
+            }
             let done = t.remove || self.tick(host, t.anim, dt);
             if done {
                 self.tasks.remove(self.task_at);
@@ -956,15 +1225,18 @@ impl Zanim {
         let pc = self.pc();
         let ty = self.hdr_type();
         let mut done = true;
+        let fed = !flow(ty) && host.feeds(self, ty);
         if self.cmd_state() == 2 {
             self.set_seq_f(0x14, 0.0);
-            self.begin(host, ty, pc);
+            if !fed {
+                self.begin(host, ty, pc);
+            }
             self.set_cmd_state(4);
         }
         let mut early = false;
         if self.cmd_state() == 4 && has_tick(ty) {
             let t = *dt;
-            done = self.cmd(host, ty, pc, dt);
+            done = if fed { host.other(self, ty, pc, dt).unwrap_or(true) } else { self.cmd(host, ty, pc, dt) };
             if self.seq_state() == 5 {
                 done = false;
                 early = true;
@@ -1005,7 +1277,20 @@ impl Zanim {
                     b[pc + 6..pc + 8].copy_from_slice(&0u16.to_le_bytes());
                 }
                 if flags & 0x20 != 0 {
-                    self.refuse("WAIT with a random range (rand)".into());
+                    // the time drawn from its range: value[i] + value[i + 1] * rand01
+                    match host.rand() {
+                        Some(r) => {
+                            let i = if flags & 0x10 != 0 { 2 } else { 1 };
+                            let b = &mut self.anims[a].seq;
+                            let v = rdf(b, pc + 8 + 4 * i) + rdf(b, pc + 12 + 4 * i) * (r as f32 * 4.656613e-10);
+                            wrf(b, pc + 8, v);
+                        }
+                        None => {
+                            if !host.other_begin(self, ty, pc) {
+                                self.refuse("WAIT with a random range (rand)".into());
+                            }
+                        }
+                    }
                 }
             }
             ty::OBJECT_OPACITY_FROM_TO => {
@@ -1017,28 +1302,103 @@ impl Zanim {
             }
             ty::OBJECT_MOTION_FROM_TO => self.from_to_begin(host, pc),
             ty::CALL_ANIMATION => self.call_begin(host, pc),
-            0x14 | 0x15 | 0x17 | 0x18 | 0x1A | 0x1C | 0x29 => {
-                self.refuse(format!("the begin of command {ty:#x}"));
+            ty::OBJECT_MOTION => self.motion_begin(host, pc),
+            0x14 | 0x17 | 0x18 | 0x1A | 0x1C | 0x29 => {
+                if !host.other_begin(self, ty, pc) {
+                    self.refuse(format!("the begin of command {ty:#x}"));
+                }
             }
             _ => {}
         }
     }
 
-    /// `zAnimCallAnimBegin` (node, point and velocity arguments refused).
+    /// `zAnimCallAnimBegin`: the call's arguments gathered -- the anim's own (1), two nodes (2, 4),
+    /// a point through a node and an offset (8, 0x10, 0x20), a direction (0x40, through a node
+    /// 0x80), a velocity (a random one, 0x400, refused) -- and the called anim activated with them.
     fn call_begin(&mut self, host: &mut dyn Host, pc: usize) {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;
         let flags = rd16(b, pc + 4);
         let (local, index) = (b[pc + 6], b[pc + 7]);
-        let vel = rd16(b, pc + 0x10);
+        let (node_arg, node_arg2, pos_node, dir_node) = (b[pc + 8], b[pc + 9], b[pc + 0xA], b[pc + 0xB]);
+        let (pos, dir, vel) = (rd16(b, pc + 0xC) as usize, rd16(b, pc + 0xE) as usize, rd16(b, pc + 0x10) as usize);
+        let vel_node = b[pc + 0x12];
         let Some(r) = self.call_ref2(a, index, local) else { return };
         let Some(base) = self.anims[a].calls[r].base else { return };
-        if flags & 0xFE != 0 || vel > 0 {
-            self.refuse(format!("CALL_ANIMATION flags {flags:#x}"));
-            return;
+        let mut args: Vec<Arg> = vec![];
+        if flags & 1 != 0 {
+            if let Some(l) = &self.anims[a].args {
+                args.extend(l.iter().cloned());
+            }
         }
-        let args = if flags & 1 != 0 { self.anims[a].args.clone() } else { None };
-        let args = args.filter(|l| !l.is_empty());
+        if flags & 2 != 0 {
+            if let Some(n) = self.get_node(host, a, node_arg as usize, false) {
+                args.push(Arg::Node(2, n));
+            }
+        }
+        if flags & 4 != 0 {
+            if let Some(n) = self.get_node(host, a, node_arg2 as usize, false) {
+                args.push(Arg::Node(3, n));
+            }
+        }
+        let rp = |s: &Self, o: usize| {
+            let b = &s.anims[a].seq;
+            [rdf(b, pc + o), rdf(b, pc + o + 4), rdf(b, pc + o + 8)]
+        };
+        let mut p = [0.0f32; 3];
+        let mut placed = false;
+        if flags & 8 != 0 {
+            if let Some(n) = self.get_node(host, a, pos_node as usize, false) {
+                if flags & 0x10 != 0 && pos > 0 {
+                    p = rp(self, pos);
+                }
+                let Some(m) = host.world_matrix(n) else {
+                    self.refuse("CALL_ANIMATION: a point through a node without its world matrix".into());
+                    return;
+                };
+                p = transform_point(&m, p);
+                placed = true;
+            }
+        }
+        if flags & 0x20 != 0 && pos > 0 {
+            let q = rp(self, pos);
+            p = [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+            placed = true;
+        }
+        if placed {
+            args.push(Arg::Pnt(5, p));
+        }
+        if flags & 0x40 != 0 && dir > 0 {
+            let mut d = rp(self, dir);
+            if flags & 0x80 != 0 {
+                if let Some(n) = self.get_node(host, a, dir_node as usize, false) {
+                    let Some(m) = host.world_matrix(n) else {
+                        self.refuse("CALL_ANIMATION: a direction through a node without its world matrix".into());
+                        return;
+                    };
+                    d = transform_vector(&m, d);
+                }
+            }
+            args.push(Arg::Pnt(7, d));
+        }
+        if vel > 0 {
+            if flags & 0x400 != 0 {
+                self.refuse("CALL_ANIMATION: a random velocity (rand)".into());
+                return;
+            }
+            let mut v = rp(self, vel);
+            if vel_node > 0 {
+                if let Some(n) = self.get_node(host, a, vel_node as usize, false) {
+                    let Some(m) = host.world_matrix(n) else {
+                        self.refuse("CALL_ANIMATION: a velocity through a node without its world matrix".into());
+                        return;
+                    };
+                    v = transform_vector(&m, v);
+                }
+            }
+            args.push(Arg::Pnt(6, v));
+        }
+        let args = if args.is_empty() { None } else { Some(args) };
         let exec = self.activate(host, base, args);
         self.anims[a].calls[r].exec = exec;
         self.anims[a].calls[r].stop_on_exit = flags & 0x100 != 0;
@@ -1296,6 +1656,8 @@ impl Zanim {
                 done
             }
             ty::OBJECT_MOTION_FROM_TO => self.from_to_tick(host, pc, dt),
+            ty::OBJECT_TRANSLATE_STATE => self.translate_state(host, pc),
+            ty::OBJECT_MOTION => self.motion_tick(host, pc, dt),
             ty::WHILE => {
                 let b = &self.anims[a].seq;
                 if b[pc + 4] & 1 == 0 {
@@ -1372,7 +1734,29 @@ impl Zanim {
                 true
             }
             ty::PAUSE_ANIMATION | ty::RESUME_ANIMATION => {
-                self.refuse(format!("command {ty:#x} (pause/resume)"));
+                // zAnimPauseAnimTick / zAnimResumeAnimTick: the anim itself (index 0, pause only)
+                // or a called one, running (func_00270BE0 / func_002709B0 without the chain)
+                let index = self.anims[a].seq[pc + 4];
+                let target = if index == 0 && ty == ty::PAUSE_ANIMATION {
+                    Some(a)
+                } else {
+                    self.call_ref1(a, index).and_then(|r| {
+                        let c = self.anims[a].calls[r];
+                        match c.exec {
+                            Some(e) => running(self.anims[e].state).then_some(e),
+                            None => c.base.filter(|&b| running(self.anims[b].state)),
+                        }
+                    })
+                };
+                if let Some(t) = target {
+                    if ty == ty::PAUSE_ANIMATION {
+                        if running(self.anims[t].state) {
+                            self.anims[t].paused = true;
+                        }
+                    } else {
+                        self.anims[t].paused = false;
+                    }
+                }
                 true
             }
             ty::CALL_SEQUENCE | ty::STOP_SEQUENCE => {
@@ -1409,14 +1793,154 @@ impl Zanim {
             ty::VWATCH => true,
             ty::UI_COMMAND => self.ui_tick(host, pc, dt),
             ty::UI_APP_COMMAND => true,
-            _ => {
-                self.refuse(format!(
-                    "command {ty:#x} in {:?}",
-                    self.anim_name(a).map(String::from_utf8_lossy)
-                ));
-                true
+            _ => match host.other(self, ty, pc, dt) {
+                Some(d) => d,
+                None => {
+                    self.refuse(format!(
+                        "command {ty:#x} in {:?}",
+                        self.anim_name(a).map(String::from_utf8_lossy)
+                    ));
+                    true
+                }
+            },
+        }
+    }
+
+    /// `zAnimObjectTranslateStateTick`: a node put at a point (1), moved by one (4), by the call's
+    /// point argument (2), through another node's frame; 8, 0x10, 0x20 keep its x, y, z.
+    fn translate_state(&mut self, host: &mut dyn Host, pc: usize) -> bool {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd16(b, pc + 4);
+        let (node, rf) = (b[pc + 6] as usize, b[pc + 7] as usize);
+        let rec = [rdf(b, pc + 8), rdf(b, pc + 12), rdf(b, pc + 16)];
+        let n = self.get_node(host, a, node, false);
+        let r = self.get_node(host, a, rf, false);
+        let Some(n) = n else { return true };
+        let mut pos = [0.0f32; 3];
+        let mut moved = false;
+        if flags & 4 != 0 {
+            let c = host.position(n);
+            pos = [c[0] + rec[0], c[1] + rec[1], c[2] + rec[2]];
+            moved = true;
+        } else if flags & 1 != 0 {
+            pos = [pos[0] + rec[0], pos[1] + rec[1], pos[2] + rec[2]];
+            moved = true;
+        }
+        if flags & 2 != 0 {
+            if let Some(p) = self.arg_pnt(a, 5) {
+                pos = [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]];
+                moved = true;
             }
         }
+        if moved || r.is_some() {
+            if let Some(r) = r {
+                let Some(m) = host.world_matrix(r) else {
+                    self.refuse("OBJECT_TRANSLATE_STATE through a node without its world matrix".into());
+                    return true;
+                };
+                pos = transform_point(&m, pos);
+            }
+            let mut cur = host.position(n);
+            if flags & 8 == 0 {
+                cur[0] = pos[0];
+            }
+            if flags & 0x10 == 0 {
+                cur[1] = pos[1];
+            }
+            if flags & 0x20 == 0 {
+                cur[2] = pos[2];
+            }
+            host.set_position(n, cur);
+        }
+        true
+    }
+
+    /// The first point argument of a type (`CZAnimArgList::GetPnt3D(type)`).
+    pub fn arg_pnt(&self, a: usize, ty: u8) -> Option<[f32; 3]> {
+        self.anims[a].args.as_ref()?.iter().find_map(|x| match x {
+            Arg::Pnt(t, p) if *t == ty => Some(*p),
+            _ => None,
+        })
+    }
+
+    /// `zAnimObjectMotionBegin` (zanim_cmd_motion): the time cleared unless kept (1); a velocity
+    /// as the record has it (8, no argument or reference node), gravity (2); the random spreads,
+    /// headings, arguments, spin, roll and scale refused.
+    fn motion_begin(&mut self, host: &mut dyn Host, pc: usize) {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd32(b, pc + 4);
+        let node = b[pc + 8] as usize;
+        let rf = b[pc + 9];
+        let spread = rd16(b, pc + 0x7A) as i16;
+        let Some(_n) = self.get_node(host, a, node, false) else { return };
+        if flags & 1 == 0 {
+            wrf(&mut self.anims[a].seq, pc + 0x7C, 0.0);
+        }
+        if spread > 0 || flags & !(1 | 2 | 8 | 0x100) != 0 || (flags & 8 != 0 && (flags & 0x7000 != 0 || rf != 0)) {
+            self.refuse(format!("OBJECT_MOTION flags {flags:#x} spread {spread} ref {rf}"));
+            return;
+        }
+        if flags & 8 != 0 {
+            let s = &mut self.anims[a].seq;
+            let v: Vec<u8> = s[pc + 0x24..pc + 0x3C].to_vec();
+            s[pc + 0x3C..pc + 0x54].copy_from_slice(&v);
+        }
+        if flags & 2 != 0 {
+            self.refuse("OBJECT_MOTION with gravity (the set's)".into());
+            return;
+        }
+        if flags & 0x100 != 0 {
+            let q0 = rd16(&self.anims[a].seq, pc + 0x76) as usize;
+            let s = &mut self.anims[a].seq;
+            let v: Vec<u8> = s[pc + q0..pc + q0 + 12].to_vec();
+            s[pc + q0 + 24..pc + q0 + 36].copy_from_slice(&v);
+            let Some(n) = self.get_node(host, a, node, false) else { return };
+            let Some(q) = host.rotation(n) else {
+                self.refuse("OBJECT_MOTION spinning a node the host keeps no matrix for".into());
+                return;
+            };
+            // GetRotation(CPnt3D *): the rotation's three-float form into cmd->rot -- refused
+            let _ = q;
+            self.refuse("OBJECT_MOTION's spin (GetRotation into a CPnt3D)".into());
+        }
+    }
+
+    /// `zAnimObjectMotionTick`: the node flown one step (no ground or walls: 0x40 / 0x80 refused
+    /// at the begin), its velocity stepped.
+    fn motion_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd32(b, pc + 4);
+        let node = b[pc + 8] as usize;
+        let time = rdf(b, pc + 0x7C);
+        let Some(n) = self.get_node(host, a, node, false) else { return true };
+        let t = self.seq_f(0x14);
+        let (done, step);
+        if flags & 1 != 0 && !(*dt + t <= time) {
+            step = time - t;
+            done = true;
+            *dt -= step;
+        } else {
+            done = false;
+            step = *dt;
+            *dt = 0.0;
+        }
+        if flags & (8 | 0x10 | 0x800) != 0 {
+            let s = &self.anims[a].seq;
+            let v = [rdf(s, pc + 0x3C), rdf(s, pc + 0x40), rdf(s, pc + 0x44)];
+            let acc = [rdf(s, pc + 0x48), rdf(s, pc + 0x4C), rdf(s, pc + 0x50)];
+            let delta = [v[0] * step, v[1] * step, v[2] * step];
+            let p = host.position(n);
+            host.set_position(n, [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]]);
+            let nv = [v[0] + acc[0] * step, v[1] + acc[1] * step, v[2] + acc[2] * step];
+            let s = &mut self.anims[a].seq;
+            for k in 0..3 {
+                wrf(s, pc + 0x3C + 4 * k, nv[k]);
+            }
+        }
+        done
     }
 
     /// `zAnimObjectMotionFromToTick`: the timing and the translation.
@@ -1705,10 +2229,161 @@ impl Zanim {
         }
     }
 
+    /// The command being run: its anim's name, its sequence's index in the anim's data and its
+    /// offset in the sequence (the trace's `<anim> <seq> <pc>`).
+    pub fn cur_cmd(&self) -> Option<(String, usize, usize)> {
+        let a = self.cur_anim?;
+        let s = self.cur_seq?;
+        let name = self.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or("?".into());
+        let mut k = 0;
+        let mut o = 0;
+        while o < s {
+            o += rd32(&self.anims[a].seq, o + 0xC) as usize;
+            k += 1;
+        }
+        Some((name, k, self.pc() - s))
+    }
+
+    /// The current command's offset in its sequence.
+    pub fn cur_pc_rel(&self) -> Option<usize> {
+        Some(self.pc() - self.cur_seq?)
+    }
+
+    /// The anim a CALL_ANIMATION at `pc` of sequence `seq` of the anim so named calls (by its
+    /// name in the anim's names).
+    pub fn call_target(&self, anim: &[u8], seq: usize, pc: usize) -> Option<Vec<u8>> {
+        let a = (0..self.anims.len()).find(|&a| self.anim_name(a) == Some(anim))?;
+        let b = &self.anims[a].seq;
+        let mut o = 0;
+        for _ in 0..seq {
+            o += rd32(b, o + 0xC) as usize;
+        }
+        let at = o + pc;
+        if at + 8 > b.len() || rd16(b, at) != ty::CALL_ANIMATION {
+            return None;
+        }
+        self.name(a, b[at + 7] as usize).map(<[u8]>::to_vec)
+    }
+
+    /// The offset of the anim's k-th sequence.
+    fn seq_at(&self, a: usize, k: usize) -> Option<usize> {
+        let b = &self.anims[a].seq;
+        let mut o = 0;
+        for _ in 0..k {
+            o += rd32(b, o + 0xC) as usize;
+        }
+        (o + 0x1C <= b.len()).then_some(o)
+    }
+
+    /// Whether the anim's k-th sequence runs (its state 2-4).
+    pub fn seq_running(&self, a: usize, k: usize) -> bool {
+        self.seq_at(a, k).is_some_and(|o| running((rd32(&self.anims[a].seq, o + 4) >> 8) as u8))
+    }
+
+    /// `CZAnim::ActivateSequence` for one sequence (the game's code starting it by name):
+    /// SeqSetState(2) unless it runs.
+    pub fn start_seq(&mut self, a: usize, k: usize) {
+        let Some(o) = self.seq_at(a, k) else { return };
+        if self.seq_running(a, k) {
+            return;
+        }
+        let (ca, cs) = (self.cur_anim, self.cur_seq);
+        self.cur_anim = Some(a);
+        self.cur_seq = Some(o);
+        self.seq_set_state(2);
+        self.cur_anim = ca;
+        self.cur_seq = cs;
+    }
+
+    /// The anims' sequence a CALL_SEQUENCE at `pc` of sequence `seq` names (its index).
+    pub fn call_seq_target(&self, a: usize, seq: usize, pc: usize) -> Option<usize> {
+        let o = self.seq_at(a, seq)?;
+        let b = &self.anims[a].seq;
+        if o + pc + 8 > b.len() || rd16(b, o + pc) != ty::CALL_SEQUENCE {
+            return None;
+        }
+        let name = self.name(a, b[o + pc + 4] as usize)?.to_vec();
+        let mut k = 0;
+        let mut x = 0;
+        while x + 0x1C <= b.len() {
+            if self.name(a, rd16(b, x) as usize) == Some(&name[..]) {
+                return Some(k);
+            }
+            x += rd32(b, x + 0xC) as usize;
+            k += 1;
+        }
+        None
+    }
+
+    /// The current sequence's `cmd_timer` (0x14).
+    pub fn cmd_timer(&self) -> f32 {
+        self.seq_f(0x14)
+    }
+
+    /// The scheduler's tasks' anim names.
+    pub fn task_names(&self) -> std::collections::HashSet<String> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.remove)
+            .filter_map(|t| self.anim_name(t.anim).map(|n| String::from_utf8_lossy(n).into_owned()))
+            .collect()
+    }
+
+    /// The anims the scheduler's tasks of this name run, in the scheduler's order.
+    pub fn task_anims(&self, name: &str) -> Vec<usize> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.remove && self.anim_name(t.anim).is_some_and(|n| n == name.as_bytes()))
+            .map(|t| t.anim)
+            .collect()
+    }
+
+    /// The anim's k-th sequence's command offset (`cmd_pc` less the sequence's start).
+    pub fn seq_pc(&self, a: usize, k: usize) -> Option<usize> {
+        let o = self.seq_at(a, k)?;
+        Some(rd32(&self.anims[a].seq, o + 8) as usize - o)
+    }
+
+    /// `func_002707C0`: a running anim stopped (the game's code: its owner's), off the scheduler.
+    pub fn stop(&mut self, host: &mut dyn Host, a: usize) {
+        self.stop_anim(host, a, false);
+    }
+
+    /// How many of the scheduler's tasks run an anim of this name.
+    pub fn task_count(&self, name: &str) -> usize {
+        self.tasks.iter().filter(|t| !t.remove && self.anim_name(t.anim).is_some_and(|n| n == name.as_bytes())).count()
+    }
+
     /// Whether any anim is on the scheduler.
     pub fn busy(&self) -> bool {
         !self.tasks.is_empty()
     }
+}
+
+/// The commands that steer the sequence (its conditions, loops, calls and nesting): never fed.
+fn flow(ty: u16) -> bool {
+    matches!(
+        ty,
+        ty::IF
+            | ty::ELSEIF
+            | ty::ELSE
+            | ty::ENDIF
+            | ty::LOOP
+            | ty::WHILE
+            | ty::END_WHILE
+            | ty::BREAK
+            | ty::EXPRESSION
+            | ty::CALL_ANIMATION
+            | ty::STOP_ANIMATION
+            | ty::PAUSE_ANIMATION
+            | ty::RESUME_ANIMATION
+            | ty::INVALIDATE_ANIMATION
+            | ty::CALL_SEQUENCE
+            | ty::STOP_SEQUENCE
+            | ty::VALVE
+            | ty::VBIT
+            | ty::VWATCH
+    )
 }
 
 /// The commands registered with a tick function.

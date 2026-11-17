@@ -91,6 +91,12 @@ struct Scene {
     ripples: Option<client::tick::Ripples>,
     /// The record carries `[ms] Wt` lines (the ripples' ticks).
     rec_has_wt: bool,
+    /// The mission's ZAnim (lane M9: client::mzanim), the record's walks, the next to run, and
+    /// the post effect's colour its tick left for the frame (mode, rgba, the register's halves).
+    mz: Option<client::mzanim::Mission>,
+    mz_rec: Vec<client::mzanim::RecFrame>,
+    mz_at: usize,
+    mz_post: Option<(u32, [u32; 4])>,
     /// The frame number of the last RenderWorld this side ran, and the nodes it drew.
     last_render: Option<u32>,
     /// RandomizeOverlay's last pixels (computed), the clock zSysInit seeded rand from
@@ -150,6 +156,10 @@ impl Scene {
             seal_prev: Default::default(),
             ripples: None,
             rec_has_wt: false,
+            mz: None,
+            mz_rec: vec![],
+            mz_at: 0,
+            mz_post: None,
             last_render: None,
             noise_prev: None,
             rand_clock: std::env::var("PLAT_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1068508800),
@@ -524,8 +534,96 @@ impl Scene {
         }
     }
 
+    /// The mission's ZAnim made (lane M9): the map's mzanim.zar and czanim.zar, the front end's
+    /// valves and the record's walks (`SOCOM_MSTART_REC`'s run.log); `MSTART_ZANIM=rec` none (the
+    /// instances from the record, lane M8's).
+    fn mz_start(&mut self, db: &str) {
+        if std::env::var("MSTART_ZANIM").is_ok_and(|v| v == "rec") {
+            return;
+        }
+        let Some(log) = std::env::var_os("SOCOM_MSTART_REC") else { return };
+        let log = std::path::PathBuf::from(log);
+        let (Some(mz), Some(cz)) = (
+            ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")),
+            ui::zanim::load(&mut self.files, "/run/czanim.zar"),
+        ) else {
+            eprintln!("[mz] no mzanim.zar / czanim.zar");
+            return;
+        };
+        let valves = client::mzanim::read_fe_valves(&log).unwrap_or_default();
+        let world = self.world.as_mut().unwrap();
+        let mut m = client::mzanim::Mission::new(&mz, &cz, &valves, &mut world.tree, &mut self.engine.assets);
+        match client::mzanim::read_record(&log, &m.names) {
+            Ok(r) => {
+                eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
+                self.mz_rec = r;
+            }
+            Err(e) => {
+                eprintln!("[mz] {}: {e}", log.display());
+                return;
+            }
+        }
+        m.feed_types = std::env::var("MZ_FEED")
+            .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
+            .unwrap_or_default();
+        self.mz = Some(m);
+        self.mz_at = 0;
+    }
+
+    /// The mission's ZAnim run to the frame (lane M9): each record walk up to it ticked (the
+    /// arrow's instance made, moved and faded by draw_arrow's commands), its post effect ticked
+    /// on the ring the record read; the instances' grid places kept. At a divergence the run stops
+    /// being computed: the record's instances from then on.
+    fn zanim_compute(&mut self, f: &mission::Frame) {
+        let world = self.world.as_mut().unwrap();
+        let Some(m) = self.mz.as_mut() else { return };
+        let before = world.tree.children.len();
+        let olds: Vec<[f32; 16]> = world.tree.children.iter().map(|c| c.matrix()).collect();
+        while self.mz_at < self.mz_rec.len() && self.mz_rec[self.mz_at].frame <= f.frame_number {
+            let r = &self.mz_rec[self.mz_at];
+            if let Err(e) = m.tick(&mut world.tree, &mut self.engine.assets, r) {
+                eprintln!("[mz] frame {}: {e} -- the record's instances from here", r.frame);
+                self.mz = None;
+                self.mz_post = None;
+                self.zanim_instances(f);
+                return;
+            }
+            // CCoreState::Tick's m_effect.Tick after the frame: the ring as the record read it
+            // (where the tick reads its target unset -- the level at or past m_4, m_24 clear --
+            // m_34 is the record's, [ms] Ep's after; without Ep the frame's colour is refused)
+            let ring = r.ep.as_ref().map(|e| (e.ring, e.ring_index, e.frame_time)).or(r.e.map(|e| (e.2, e.1, r.dt)));
+            if let Some((ring, idx, ft)) = ring {
+                let fed = r.ep.as_ref().map(|e| f32::from_bits(e.after[13]));
+                let ok = m.effect.tick_with(&ring, idx, ft, None, fed).is_some() || fed.is_some();
+                self.mz_post = ok.then_some((r.frame, m.effect.out));
+            }
+            if !r.zinst.is_empty() {
+                let (eq, bad) = client::mzanim::compare_instances(&world.tree, r);
+                if !bad.is_empty() {
+                    eprintln!("[mz] frame {}: instances {eq} nodes equal, differ: {}", r.frame, bad.join("; "));
+                }
+            }
+            self.mz_at += 1;
+        }
+        for i in 0..world.tree.children.len() {
+            let c = &world.tree.children[i];
+            if !c.name.ends_with(b":zanim_instance") {
+                continue;
+            }
+            let (mm, bb) = (c.matrix(), if c.ty() == 3 { c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6]) } else { c.bbox() });
+            if i >= before || olds.get(i) != Some(&mm) || !world.cells.cells.iter().any(|x| x.atoms.contains(&i)) {
+                world.cells.remove(i);
+                world.cells.insert(i, &mm, &bb);
+            }
+        }
+    }
+
     fn mission_pose(&mut self, f: &mission::Frame) {
-        self.zanim_instances(f);
+        if self.mz.is_some() {
+            self.zanim_compute(f);
+        } else {
+            self.zanim_instances(f);
+        }
         let world = self.world.as_mut().unwrap();
         world.camera = Some(Ok(f.params));
         // the character sets' other nodes as the frame's TestFOV found them (`[ms] V`: tick
@@ -674,6 +772,17 @@ impl Scene {
         {
             if rb != self.pipe.zvid.render_buf {
                 eprintln!("[ms] the post effect: the port's renderBuf {rb}, this side's {}", self.pipe.zvid.render_buf);
+            }
+            // lane M9: the effect's colour computed (CPipeEffect::Tick over IRIS_EFFECT's settings
+            // and the record's ring) where the mission's ZAnim runs; m_color0 (0x6E0) still fed
+            let mut p = p;
+            if let Some((fr, out)) = self.mz_post
+                && Some(fr) == self.rec_frame.as_ref().map(|f| f.frame_number)
+            {
+                if out[..] != p[..4] {
+                    eprintln!("[mz] frame {fr}: the post effect computed {out:08x?}, the record's {:08x?}", &p[..4]);
+                }
+                p[..4].copy_from_slice(&out);
             }
             for k in [0usize, 4] {
                 let (n, rgba, reg) = (p[k], p[k + 1], p[k + 2] as u64 | (p[k + 3] as u64) << 32);
@@ -977,6 +1086,7 @@ impl Scene {
         self.rec_has_wt = rec.iter().any(|f| f.ripple_dt.is_some());
         let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
         self.ripples_start(&db);
+        self.mz_start(&db);
         for (k, f) in rec.iter().enumerate() {
             // the field the frame went out in (the record's [frame] lines), else its number + shift
             let at = f.field.map_or((f.frame_number as i64 + shift) as u32, |x| (x as i64 + shift) as u32);
