@@ -313,6 +313,70 @@ pub struct Frame {
     /// Lane S22's `Ws` line (socom-port lane S22): the weapon selector after CHUD::Tick's
     /// HudTick, when it was open before or after.
     pub sel: Option<SelLine>,
+    /// Lane S23's `Wt<phase>` lines (socom-port lane S23): the throw after PreTick (`a`) and
+    /// PrePostTick (`d`).
+    pub throw: [Option<ThrowLine>; 5],
+    /// Lane S23's `Wf` lines: every round the player's kit fired (CZKit::Fire), in order.
+    pub fires: Vec<FireLine>,
+}
+
+/// Lane S23's `[sim] Wt<phase>` line: CSealCtrl's throw (`m_throwing`, `m_justthrew`,
+/// `m_trigger_power`, `m_pressure`, `m_124`), the fire button's raw pressure (func_002C6350) and the
+/// kit's `m_firetime` and `m_last_selected`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThrowLine {
+    pub throwing: bool,
+    pub just_threw: bool,
+    pub power: f32,
+    pub pressure: f32,
+    pub m_124: i32,
+    pub raw: f32,
+    pub fire_time: f32,
+    pub last_selected: i32,
+}
+
+fn throw_line(t: &[&str]) -> Option<ThrowLine> {
+    let i = |k: usize| t.get(k)?.parse::<i32>().ok();
+    let f = |k: usize| hexf(t.get(k)?);
+    Some(ThrowLine {
+        throwing: i(0)? != 0,
+        just_threw: i(1)? != 0,
+        power: f(2)?,
+        pressure: f(3)?,
+        m_124: i(4)?,
+        raw: f(5)?,
+        fire_time: f(6)?,
+        last_selected: i(7)?,
+    })
+}
+
+/// Lane S23's `[sim] Wf` line: a round the player's kit fired -- the item's index and EQUIP id, the
+/// position, the velocity, the third vector (`None`: the null pointer, a throw's) and whether a
+/// projectile was made.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FireLine {
+    pub index: i32,
+    pub id: i32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub v: Option<[f32; 3]>,
+    pub made: bool,
+    /// The phase lines seen before it this frame.
+    pub phase: usize,
+}
+
+fn fire_line(t: &[&str]) -> Option<FireLine> {
+    let i = |k: usize| t.get(k)?.parse::<i32>().ok();
+    let f = |k: usize| hexf(t.get(k)?);
+    Some(FireLine {
+        index: i(0)?,
+        id: i(1)?,
+        pos: [f(2)?, f(3)?, f(4)?],
+        vel: [f(5)?, f(6)?, f(7)?],
+        v: if t.get(8) == Some(&"-") { None } else { Some([f(8)?, f(9)?, f(10)?]) },
+        made: i(11)? != 0,
+        phase: 0,
+    })
 }
 
 /// Lane S22's `[sim] Ws` line: CWeaponSel's state after HudTick.
@@ -1180,6 +1244,18 @@ pub fn parse(log: &str) -> Record {
             "Ws" => {
                 if let Some(f) = r.frames.last_mut() {
                     f.sel = sel_line(t);
+                }
+            }
+            "Wta" | "Wtb" | "Wtc" | "Wtd" | "Wte" => {
+                let i = (kind.as_bytes()[2] - b'a') as usize;
+                if let Some(f) = r.frames.last_mut() {
+                    f.throw[i] = throw_line(t);
+                }
+            }
+            "Wf" => {
+                if let (Some(f), Some(mut l)) = (r.frames.last_mut(), fire_line(t)) {
+                    l.phase = seen;
+                    f.fires.push(l);
                 }
             }
             "Ap" | "Au" | "Aw" | "Aq" => {

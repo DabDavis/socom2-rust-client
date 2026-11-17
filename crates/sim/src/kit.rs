@@ -16,6 +16,11 @@
 //! with the parts saved and eased over 0.3 s), WepWaitOn / WepWaitOff by the item's class, and
 //! isSelectableItem (the hot swaps' and the selector's walk).
 //!
+//! Lane S23: the grenade's throw -- CSealCtrl::PreTick's pull (`throw_ctrl`: m_throwing, the power
+//! eased from the fire button's pressure, the let-go), HandleFireWeapon's throw (func_0059D830,
+//! func_005499E0's segment, the abort threshold, BeginThrowItem), TickExplosives' wait and the
+//! grenade let go (`launch`: its place and velocity are `crate::throw`'s, from the posed hand).
+//!
 //! Refused (`Err`), never guessed: the kit's fire timing once a shot was asked (its fire delay,
 //! wait and fire time are not written), a zoomed SEAL's swap (the scope's night view and the
 //! camera's zoom), a launcher's change (fire class 4) and a change made at once (`now`), a moving
@@ -91,6 +96,50 @@ pub struct Kit {
     pub zoomed_gate: bool,
     /// Lane S22: the weapon selector (`crate::wsel`).
     pub wsel: crate::wsel::WeaponSel,
+    /// Lane S23: the throw. `throw_k` its constants (`None`: not modelled -- a grenade's pull
+    /// refused, as before); the controller's `m_throwing`, `m_justthrew`, `m_trigger_power` and
+    /// `m_124` (`None` until this side sets it: the constructor leaves the heap's word); the kit's
+    /// `m_waiting_to_fire`, `m_firetime`, `m_last_selected`; `raw` the frame's fire-button pressure
+    /// (func_002C6350: the pad's, fed); `launch` a grenade let go this frame (TickExplosives: the
+    /// power, the state and whether the left hand -- its place is the pose's, `crate::mrun`'s);
+    /// throws begun and aborted here (for the report).
+    pub throw_k: Option<ThrowK>,
+    pub throwing: bool,
+    pub just_threw: bool,
+    pub power: f32,
+    pub m_124: Option<i32>,
+    pub waiting_to_fire: bool,
+    pub fire_time: f32,
+    pub last_selected: i32,
+    pub raw: f32,
+    pub launch: Option<LaunchAsk>,
+    pub throws: u32,
+    pub aborts: u32,
+}
+
+/// The throw's constants (lane S23): dynamics.rdr's THROW_PARAMS and OVL2's data -- the pressure's
+/// scale (0x650660), the let-go's ratio (0x650668), the ease's rates up and down (0x6505E0,
+/// 0x6505D8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThrowK {
+    pub params: crate::throw::ThrowParams,
+    pub scale: f32,
+    pub release: f32,
+    pub ease_up: f32,
+    pub ease_down: f32,
+    /// TickExplosives' launch switch (OVL2 data 0x650948).
+    pub launch_on: bool,
+}
+
+/// A grenade let go in TickExplosives (lane S23): what CDynGrenade::Initalize reads that the kit
+/// holds -- the power (`m_11c`), the body's state (the reach: standing's or crouched's) and the
+/// hand (the left for TossGrenadePeekLeft), the item's index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaunchAsk {
+    pub power: f32,
+    pub state: i32,
+    pub left: bool,
+    pub index: i32,
 }
 
 /// The weapon-up's state (lane S16): the body's `m_weapon_state` (bit 4 busy), `m_wep_seq` (up,
@@ -199,6 +248,10 @@ pub struct KitWeapon {
 /// func_005DEE90 (the aim's direction against its goal), m_258's bit 0, `m_infiniteammo`, `m_eb8`.
 #[derive(Clone, Debug, Default)]
 pub struct FireInputs {
+    /// Lane S23: the node's matrix (`m_quat` and the place) and `m_aim_goal`, for the throw's
+    /// test (func_005499E0) and its anim (GetThrowAnim's aim); `None`: a throw refused.
+    pub node: Option<[f32; 16]>,
+    pub aim_goal: Option<[f32; 3]>,
     pub wep_w: f32,
     pub firept: bool,
     pub aim_valid: bool,
@@ -216,7 +269,9 @@ thread_local! {
 /// PreTick, no wait); 2 the trigger down on the press's own frame (KEY_FALLING taken for KEY_DOWN);
 /// (lane S16) 3 the blend overlay started on its push's own frame (AddBlendOverlay triggering it);
 /// 4 the weapon-up's weight the linear one (quadW left out); (lane S20) 5 the shot's kick left out
-/// (RecoilPct 0).
+/// (RecoilPct 0); (lane S23) 6 the throw's power eased at the falling rate both ways, 7 the throw's
+/// fraction 0.5 (BeginThrowItem's wait), 8 func_005499E0's segment not asked (the way taken clear),
+/// 9 the launch at full power.
 /// (The reload's anim chosen for the other hand's item is no control: the push takes either to the
 /// held item's variant.)
 pub fn set_control(k: u8) {
@@ -260,6 +315,9 @@ pub fn kit_diff(k: &Kit, l: &crate::record::KitLine) -> Option<String> {
             (l.waiting_to_raise, l.burst_count, l.m_81c, l.tracer_count)
         ));
     }
+    if k.throw_k.is_some() && k.waiting_to_fire != l.waiting_to_fire {
+        return Some(format!("m_waiting_to_fire {} vs {}", k.waiting_to_fire, l.waiting_to_fire));
+    }
     if let Some(t) = &l.trigger
         && t.trigger != k.trigger
     {
@@ -287,6 +345,29 @@ pub fn kit_diff(k: &Kit, l: &crate::record::KitLine) -> Option<String> {
                 k.fire_modes[i], k.cur_mag[i], k.reloads[i], it.id, it.fire_mode, it.cur_mag, it.reloads
             ));
         }
+    }
+    None
+}
+
+/// What the throw's state is compared on against a `Wt` line (lane S23): `m_throwing`,
+/// `m_justthrew`, `m_trigger_power`, `m_124` once set here, `m_firetime`, `m_last_selected`.
+pub fn throw_diff(k: &Kit, l: &crate::record::ThrowLine) -> Option<String> {
+    if (k.throwing, k.just_threw) != (l.throwing, l.just_threw) {
+        return Some(format!("m_throwing/m_justthrew {:?} vs {:?}", (k.throwing, k.just_threw), (l.throwing, l.just_threw)));
+    }
+    if k.power.to_bits() != l.power.to_bits() {
+        return Some(format!("m_trigger_power {:e} vs {:e}", k.power, l.power));
+    }
+    if let Some(m) = k.m_124
+        && m != l.m_124
+    {
+        return Some(format!("m_124 {m} vs {}", l.m_124));
+    }
+    if k.fire_time.to_bits() != l.fire_time.to_bits() {
+        return Some(format!("m_firetime {:e} vs {:e}", k.fire_time, l.fire_time));
+    }
+    if k.last_selected != l.last_selected {
+        return Some(format!("m_last_selected {} vs {}", k.last_selected, l.last_selected));
     }
     None
 }
@@ -377,6 +458,8 @@ impl Kit {
             m_81c: l.m_81c,
             tracer_count: l.tracer_count,
             wep: l.wep.as_ref().and_then(WeaponUp::of),
+            waiting_to_fire: l.waiting_to_fire,
+            last_selected: -1,
             ..Default::default()
         }
     }
@@ -752,6 +835,9 @@ impl Body {
             return Ok(());
         }
         self.kit.selected = i;
+        // (lane S23) the controller told: SetThrowing(false), func_00592D40 (the power 0)
+        self.kit.throwing = false;
+        self.kit.power = 0.0;
         let class = self.kit.items[i as usize].0;
         // (lane S22) the weapon-up's wait by the item's type: on for a primary, a sidearm or a
         // launcher (WepWaitOn), off for the rest (WepWaitOff)
@@ -1179,7 +1265,14 @@ impl Body {
                 let w = self.kit.wep.as_mut().unwrap();
                 w.timer[2] = period(w)?;
                 if grenade && self.kit.cur_item_has_ammo() {
-                    return Err("a grenade's pull (the throw begun): not written");
+                    // (lane S23) the pull: m_throwing, the trigger let go twice -- no weapon state
+                    if self.kit.throw_k.is_none() {
+                        return Err("a grenade's pull (the throw begun): not written");
+                    }
+                    self.kit.throwing = true;
+                    self.kit.set_trigger(false);
+                    self.kit.set_trigger(false);
+                    return Ok(());
                 }
                 self.set_weapon_state(1, may)?;
             }
@@ -1213,6 +1306,82 @@ impl Body {
             _ => return Err("a trigger state outside 0..3"),
         }
         Ok(())
+    }
+
+    /// `func_0059D830(seal)` (OVL2 0x59D830): alive, the top blend none of the throws (IsNoJumpAnim:
+    /// IsThrowing(false)'s set), CanFire(true, true), on the ground and not in the air's state.
+    pub(crate) fn f59d830(&self, cx: &Ctx) -> R<bool> {
+        if !self.alive {
+            return Ok(false);
+        }
+        if self.is_throwing(cx, false)? {
+            return Ok(false);
+        }
+        if !self.can_fire(cx, true, true)? {
+            return Ok(false);
+        }
+        Ok(!(self.airborne || self.stack.state == 6))
+    }
+
+    /// Whether CSealCtrl::PreTick takes its throw branch this frame (lane S23): throwing or just
+    /// thrown, and func_0059D830 -- else the trigger and the weapon state as ever.
+    pub fn in_throw(&self, cx: &Ctx) -> R<bool> {
+        if !self.kit.on || !(self.kit.throwing || self.kit.just_threw) {
+            return Ok(false);
+        }
+        self.f59d830(cx)
+    }
+
+    /// CSealCtrl::PreTick's throw (lane S23): the fire button's pressure (func_002C6350, scaled);
+    /// before the let-go, the power eased toward it while it stays above the power's share
+    /// (Eased: faster rising), else the let-go -- SetWeaponState(1), the trigger down, m_justthrew,
+    /// m_124 1; after it, nothing while the throw's anim plays, then all put back (the weapon state
+    /// 2, the power 0, the trigger up).
+    pub fn throw_ctrl(&mut self, cx: &Ctx, dt: f32, may: bool) -> R<()> {
+        let k = self.kit.throw_k.ok_or("the throw's constants")?;
+        let mut p = self.kit.raw;
+        p *= k.scale;
+        if !self.kit.just_threw {
+            if p > self.kit.power * k.release {
+                let cur = self.kit.power;
+                let r = if p > cur { dt * k.ease_up } else { dt * k.ease_down };
+                let r = if control() == 6 { dt * k.ease_down } else { r };
+                self.kit.power = cur * (1.0 - r) + p * r;
+            } else {
+                self.set_weapon_state(1, may)?;
+                self.kit.set_trigger(true);
+                self.kit.just_threw = true;
+                self.kit.m_124 = Some(1);
+            }
+        } else if self.is_throwing(cx, false)? {
+        } else {
+            self.kit.throwing = false;
+            self.kit.just_threw = false;
+            self.set_weapon_state(2, may)?;
+            self.kit.power = 0.0;
+            self.kit.set_trigger(false);
+        }
+        Ok(())
+    }
+
+    /// `CZSealBody::BeginThrowItem(power, out)` (OVL2 0x5802B0): GetThrowAnim's anim pushed in the
+    /// body's state, the time into it its fraction makes (`base` 0 + frac x LoopTime of the pushed
+    /// blend's representative). `None`: no throw anim (the kit clears its wait).
+    fn begin_throw_item(&mut self, cx: &Ctx, power: f32, aim_y: f32) -> R<Option<f32>> {
+        let k = self.kit.throw_k.ok_or("the throw's constants")?;
+        let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y };
+        let Some(a) = crate::throw::throw_anim(&k.params, &t, power)? else {
+            return Ok(None);
+        };
+        let ty = Self::ty(cx, a.anim)?;
+        let state = self.stack.state;
+        if !self.push(cx, ty, state, false)? {
+            return Err("the throw's push refused (the game reads the null blend's representative)");
+        }
+        let s = self.top()?.rep().script.ok_or("no script")?;
+        let lt = cx.common(s)?.loop_time();
+        let frac = if control() == 7 { 0.5 } else { a.frac };
+        Ok(Some(0.0 + frac * lt))
     }
 
     /// `CZSealBody::WeaponsTick(dT)` (OVL2 0x5DFC80) as far as the weapon-up: busy, a draw holds
@@ -1421,7 +1590,7 @@ impl Body {
     /// and a fire mode 0 put right. `inp` what the shot reads that this side does not hold: the
     /// weapon sequence's weight, the fire point set, the aim's validity and its direction against
     /// its goal, m_258's bit 0, infinite ammunition (the record's).
-    pub fn kit_tick(&mut self, cx: &Ctx, dt: f32, inp: &FireInputs) -> R<()> {
+    pub fn kit_tick(&mut self, cx: &Ctx, dt: f32, inp: &FireInputs, clear: &mut dyn FnMut(&Self, [f32; 3], [f32; 3]) -> R<bool>) -> R<()> {
         if !self.kit.on {
             return Ok(());
         }
@@ -1436,11 +1605,15 @@ impl Body {
             }
             return Ok(());
         }
+        // (lane S23) TickExplosives: the wait after a throw's pull run down, the grenade let go
+        if !self.tick_explosives(inp, dt)? {
+            return Ok(());
+        }
         let i = self.kit.selected.max(0) as usize;
         let fire = self.will_fire(cx, inp)?;
         if fire {
             let b = self.kit.get_fire_delay();
-            self.handle_fire(cx, b, inp)?;
+            self.handle_fire(cx, b, inp, clear)?;
             self.kit.waiting_to_raise = false;
         } else if let Some(w) = self.kit.weapons.get(i).copied().flatten()
             && !self.kit.cur_mag_has_ammo(inp.infinite)
@@ -1487,6 +1660,54 @@ impl Body {
         Ok(())
     }
 
+    /// `CZKit::TickExplosives(dT)` (OVL2 0x5C1970) for a grenade (lane S23): the wait after the pull
+    /// run down (while not below 0) and, out, the grenade let go -- the burst counted, a round taken
+    /// (unless infinite), `m_81c` 0, the launch asked of the pose (`launch`: CDynGrenade from the
+    /// hand, CZKit::Fire), the item put back when one was saved. False with no item in hand. The
+    /// explosives placed (the C4, the satchel, the mines) refused.
+    fn tick_explosives(&mut self, inp: &FireInputs, dt: f32) -> R<bool> {
+        let i = self.kit.selected.max(0) as usize;
+        let Some(w) = self.kit.weapons.get(i).copied().flatten() else {
+            return Ok(false);
+        };
+        if self.kit.waiting_to_fire && !(self.kit.fire_time < 0.0) {
+            self.kit.fire_time -= dt;
+        }
+        if !(self.kit.waiting_to_fire && self.kit.fire_time <= 0.0) {
+            return Ok(true);
+        }
+        if matches!(w.id, 151 | 152 | 153 | 154 | 158) {
+            return Err("an explosive placed (TickExplosives' place and floor): not written");
+        }
+        self.kit.waiting_to_fire = false;
+        self.kit.fire_time = 0.0;
+        self.kit.burst_count += 1;
+        if !inp.infinite {
+            let m = self.kit.cur_mag[i].max(0) as usize;
+            if self.kit.reloads[i][m] > 0 {
+                self.kit.reloads[i][m] -= 1;
+            }
+        }
+        self.kit.m_81c = 0.0;
+        // (data_00650948, the launch's switch: the image's word) the player's grenade fired from
+        // the hand -- the left for a peek's left toss (refused before here) -- and the item saved
+        // put back
+        let k = self.kit.throw_k.ok_or("the throw's constants")?;
+        if k.launch_on {
+            self.kit.launch = Some(LaunchAsk {
+                power: self.kit.power,
+                state: self.stack.state,
+                left: false,
+                index: i as i32,
+            });
+            self.fire_round(i, w)?;
+            if self.kit.last_selected >= 0 {
+                return Err("the item saved before an explosive put back (m_last_selected): not written");
+            }
+        }
+        Ok(true)
+    }
+
     /// `CZKit::WillFireWeapon()`: the trigger up or let go ends the burst; held (or a raise waited
     /// on) a direct-fire weapon not yet up waits for its raise; up, the burst not spent, the SEAL able
     /// (CanFire with the kit's tests, timed but for a thrown item) and the wait after the last pull
@@ -1523,7 +1744,9 @@ impl Body {
             && self.kit.m_81c <= 0.0
             && (self.kit.cur_mag_has_ammo(inp.infinite) || !uses_ammo(w.id))
         {
-            if matches!(t, 121 | 151 | 171 | 185) {
+            // (offline the explosives' count is not asked: a grenade's pull fires -- lane S23 -- and
+            // the explosives' and launchers' rounds are refused where they are handled)
+            if matches!(t, 151 | 171 | 185) || (t == 121 && self.kit.throw_k.is_none()) {
                 return Err("a throwable's or an explosive's pull (the explosives' count): not written");
             }
             if self.kit.launcher_mode()? && !self.kit.cur_item_has_ammo() {
@@ -1539,9 +1762,39 @@ impl Body {
     /// goal, or prone; else the player shoots nothing), m_258's bit 0; then each projectile of the
     /// ammunition fired (`fire`) and a round taken from the current magazine. The laser, the
     /// explosives, the throws, a turret's and the grenade launcher's are refused.
-    fn handle_fire(&mut self, cx: &Ctx, b: f32, inp: &FireInputs) -> R<()> {
+    fn handle_fire(&mut self, cx: &Ctx, b: f32, inp: &FireInputs, clear: &mut dyn FnMut(&Self, [f32; 3], [f32; 3]) -> R<bool>) -> R<()> {
         let index = self.kit.selected.max(0) as usize;
         let w = self.kit.weapons[index].ok_or("no item")?;
+        if w.id_type == 121 && !matches!(w.id, 11 | 151 | 152 | 153 | 154 | 158 | 193) && self.kit.throw_k.is_some() {
+            // (lane S23) a grenade's throw: func_0059D830 and func_005499E0 (the throw's way clear),
+            // the power under the abort threshold or no way -- func_00592D40 (the power 0) -- else
+            // BeginThrowItem's anim and wait; no burst counted
+            let k = self.kit.throw_k.unwrap();
+            let a = self.kit.power;
+            let aim_y = inp.aim_goal.ok_or("the aim's goal (GetThrowAnim)")?[1];
+            let mut can = self.f59d830(cx)?;
+            if can {
+                let m = inp.node.ok_or("the node's matrix (func_005499E0)")?;
+                let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y };
+                can = match crate::throw::clear_segment(&k.params, &t, a, &m)? {
+                    None => true,
+                    Some(None) => false,
+                    Some(Some((from, to))) => control() == 8 || clear(self, from, to)?,
+                };
+            }
+            if a < k.params.abort || !can {
+                self.kit.power = 0.0;
+                self.kit.aborts += 1;
+            } else if let Some(t) = self.begin_throw_item(cx, a, aim_y)? {
+                self.kit.fire_time = t;
+                self.kit.waiting_to_fire = true;
+                self.kit.throws += 1;
+            } else {
+                self.kit.waiting_to_fire = false;
+                self.kit.fire_time = 0.0;
+            }
+            return Ok(());
+        }
         if matches!(w.id, 11 | 151 | 152 | 153 | 154 | 158 | 193) || w.id_type == 121 {
             return Err("the laser's, an explosive's or a throw's pull (HandleFireWeapon): not written");
         }

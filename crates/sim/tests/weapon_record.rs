@@ -27,6 +27,11 @@
 //! request, the hand's item kept and the parts saved), L1 back, its five-second close; prone with
 //! the aim swept (the prone aim's AimAttainable on m_1344; the blocked reticle met on 62 frames);
 //! stood and swept along the wall east of the insertion.
+//! Lane S23: `s23-weapon-6` (socom-port test/sim_weapon6.pad, the port's `[sim] Wt` / `Wf` lines: the
+//! throw's state, the rounds fired), SOCOM_WEAPON_REC5 -- the flashbang pulled and thrown crouched,
+//! a tap aborted and a throw standing, a light pull prone, the selector's L2 assignment and triangle
+//! close, the hot swaps to it and a throw from it: the throw's state (`sim::kit`), func_005499E0's
+//! segments, and in the posed run each launch (`sim::throw::initalize` from the posed hand).
 mod common;
 use sim::{machine, mrun, record};
 
@@ -34,21 +39,21 @@ use sim::{machine, mrun, record};
 fn weapon_swap() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("SOCOM_WEAPON_REC").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s8-weapon-1"));
-    weapon_record(&dir, true, false, false);
+    weapon_record(&dir, true, false, false, false);
 }
 
 #[test]
 fn weapon_moving() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("SOCOM_WEAPON_REC2").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s18-weapon-2"));
-    weapon_record(&dir, false, true, false);
+    weapon_record(&dir, false, true, false, false);
 }
 
 #[test]
 fn weapon_reload_cut() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("SOCOM_WEAPON_REC3").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s20-weapon-4"));
-    weapon_record(&dir, false, false, false);
+    weapon_record(&dir, false, false, false, false);
 }
 
 /// Lane S22: the weapon selector (socom-port test/sim_weapon5.pad: R2, up to the pistol and R2,
@@ -58,13 +63,23 @@ fn weapon_reload_cut() {
 fn weapon_selector() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("SOCOM_WEAPON_REC4").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s22-weapon-5"));
-    weapon_record(&dir, false, false, true);
+    weapon_record(&dir, false, false, true, false);
+}
+
+/// Lane S23: the grenade's pull and throw (socom-port test/sim_weapon6.pad: the flashbang thrown
+/// crouched, a tap and a throw standing, a light pull prone; the selector's L2 assignment of the
+/// flashbang, its triangle close, the hot swaps L1 and L2 to it, a throw from it).
+#[test]
+fn weapon_throw() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::env::var("SOCOM_WEAPON_REC5").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s23-weapon-6"));
+    weapon_record(&dir, false, false, true, true);
 }
 
 /// `one`: the first record (s8-weapon-1) and its own marks (the shots and reloads by the pad).
 /// `saves`: the record shows the kit Tick's saves (a push with the body blending: s18-weapon-2's
 /// 1461) -- its negative control must differ.
-fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
+fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool) {
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -184,8 +199,25 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
     for w in kit_weapons(false).iter().filter(|w| w.id == 62 || w.id == 16) {
         println!("  weapon {w:?}");
     }
+    // (lane S23) the throw: dynamics.rdr's THROW_PARAMS and OVL2's pressure scale, let-go ratio,
+    // ease rates and launch switch
+    let rd2 = |a: u32| f32::from_le_bytes(ovl.zsealetc.at(a, 4).expect("OVL2").try_into().unwrap());
+    let throw_k = sim::kit::ThrowK {
+        params: sim::throw::ThrowParams::read(&r),
+        scale: rd2(0x650660),
+        release: rd2(0x650668),
+        ease_up: rd2(0x6505E0),
+        ease_down: rd2(0x6505D8),
+        launch_on: ovl.zsealetc.at(0x650948, 1).expect("OVL2")[0] != 0,
+    };
+    println!("  the throw's constants {throw_k:?}");
+    mrun::set_throw(thr.then_some(throw_k));
     mrun::set_kit(true);
     let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    println!(
+        "  the throw: {} of {} Wt lines equal, first diff {:?}; segments {} of {}; throws {} aborts {}",
+        free.throw_same, free.throw_n, free.first_throw_diff, free.throw_rays_same, free.throw_rays, free.throws, free.aborts
+    );
     println!(
         "  the selector: {} of {} HudTick lines equal, first diff {:?}",
         free.sel_same, free.sel_n, free.first_sel_diff
@@ -193,11 +225,18 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
     if sel {
         // negative controls: the scroll at the opening's speed; the walk taking every item; the
         // five-second close left out
-        for (k, what) in [(1u8, "the scroll at the opening's speed"), (2, "every item selectable"), (3, "no five-second close")] {
+        // (lane S23's record closes by triangle, not the clock, and assigns a hot-swap slot)
+        let controls: &[(u8, &str)] = if thr {
+            &[(1u8, "the scroll at the opening's speed"), (4, "no hot-swap assignment"), (5, "no triangle close"), (6, "the hot swaps under the open selector")]
+        } else {
+            &[(1u8, "the scroll at the opening's speed"), (2, "every item selectable"), (3, "no five-second close")]
+        };
+        for &(k, what) in controls {
             sim::wsel::set_control(k);
             let n = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
             sim::wsel::set_control(0);
-            let first = n.first_sel_diff.as_ref().map(|d| d.0).or(n.first_refused.map(|d| d.0));
+            // (lane S23: the kit's difference too -- the hot swap taken under the open selector)
+            let first = n.first_sel_diff.as_ref().map(|d| d.0).or(n.first_refused.map(|d| d.0)).or(n.first_kit_diff.as_ref().map(|d| d.0));
             println!("  negative control ({what}): the selector {} of {}, first {first:?}", n.sel_same, n.sel_n);
             assert!(first.is_some(), "the selector's control {k} made no difference");
         }
@@ -339,7 +378,8 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
         np.points_n,
         np.first_points_diff.as_ref().map(|d| d.0)
     );
-    assert!(np.points_same != np.points_n, "the points' negative control made no difference");
+    // (lane S23's record changes no gun: the flashbang's selection keeps the rifle's node)
+    assert!(thr || np.points_same != np.points_n, "the points' negative control made no difference");
     println!(
         "{dir} posed: the recoil's kick (m_recoilParam before Tick_0) {} of {}, first diff {:?}",
         posed.kick_same, posed.kick_n, posed.first_kick_diff
@@ -350,7 +390,8 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
     let nk = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
     sim::kit::set_control(0);
     println!("  negative control (the shot's kick left out): {} of {}, first {:?}", nk.kick_same, nk.kick_n, nk.first_kick_diff.as_ref().map(|d| d.0));
-    assert!(nk.kick_same != nk.kick_n, "the kick's negative control made no difference");
+    // (lane S23's record fires no gun: a grenade's RecoilPct is 0)
+    assert!(thr || nk.kick_same != nk.kick_n, "the kick's negative control made no difference");
     println!(
         "{dir} posed: CheckDIShoot {} of {} frames equal (the calls, the aim, m_retblocked, the reticle's hit), camera rays {} of {}, the probe on {}, blocked on {}; first diff {:?}",
         posed.shoot_same,
@@ -451,13 +492,74 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool) {
         posed.ticked,
         posed.first_refused
     );
-    assert!(pistol_frames > 100, "the record's frames with the pistol slotted: {pistol_frames}");
+    assert!(thr || pistol_frames > 100, "the record's frames with the pistol slotted: {pistol_frames}");
     // (the kit Tick's saves show only where its push comes with the body blending: s18-weapon-2's
     // standing reload cut by the move, 1461; s8-weapon-1's reloads save what func_005762E0 saved)
     assert!(
-        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1)),
+        // (lane S23's record: no pistol to slot, no reload's push, no gun's kick -- the pitch's control
+        // alone can differ there)
+        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1) || (thr && k != 2)),
         "a pose negative control made no difference: {neg:?}"
     );
+    if thr {
+        // (lane S23) the throw's record: the pull, the power, the let-go, the throw's anim and wait,
+        // the launch -- crouched, standing (a tap and a throw), prone (a light pull), from the hot
+        // swap's flashbang -- every Wt line equal in the free run, every launch in the posed run
+        println!(
+            "{dir} (throw): Wt lines {} of {}, first diff {:?}; func_005499E0's segments {} of {}; throws {} aborts {}; posed: launches {} of {}, first diff {:?}",
+            free.throw_same, free.throw_n, free.first_throw_diff, free.throw_rays_same, free.throw_rays, free.throws, free.aborts,
+            posed.launch_same, posed.launch_n, posed.first_launch_diff
+        );
+        assert!(free.throw_n > 1000 && free.throw_same == free.throw_n, "the throw's state");
+        assert!(free.throws >= 3 && free.throw_rays >= 3 && free.throw_rays_same == free.throw_rays, "the throws and their segments");
+        assert!(posed.launch_n >= 3 && posed.launch_same == posed.launch_n, "the launches");
+        assert!(
+            end.is_none() || free.first_refused.is_some_and(|r| r.1 == "a turn in place's root travel without both poses" && Some(r.0) == end),
+            "the run's first difference or refusal: {end:?} {:?}",
+            free.first_refused
+        );
+        assert!(free.sel_n > 50 && free.sel_same == free.sel_n, "the selector: {} of {}", free.sel_same, free.sel_n);
+        // negative controls: the power eased at the falling rate; the throw's fraction 0.5; the launch
+        // at full power (posed); the throw not modelled (the pull refused)
+        mrun::set_kit(true);
+        let mut firsts = vec![];
+        for (k, what) in [(6u8, "the power eased at the falling rate"), (7, "the throw's fraction 0.5")] {
+            sim::kit::set_control(k);
+            let n = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+            sim::kit::set_control(0);
+            let first = n.first_throw_diff.as_ref().map(|d| d.0).or(n.first_refused.map(|d| d.0));
+            println!("  negative control ({what}): Wt lines {} of {}, first {first:?}", n.throw_same, n.throw_n);
+            firsts.push(first);
+        }
+        sim::kit::set_control(8);
+        let n8 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+        sim::kit::set_control(0);
+        println!(
+            "  control (func_005499E0's segment not asked): Wt lines {} of {}, first {:?} (reported: no throw here meets anything)",
+            n8.throw_same, n8.throw_n, n8.first_throw_diff
+        );
+        mrun::set_kit(true);
+        mrun::set_weapon_points(Some(sim::aim::Points::read(&eng.assets, &items, &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()))));
+        mrun::set_recoil_kick(true);
+        mrun::set_shoot(Some(&mats));
+        mrun::set_aim_limits(Some(sim::aim::Limits::read(&dyr)));
+        sim::kit::set_control(9);
+        let n9 = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
+        sim::kit::set_control(0);
+        println!("  negative control (the launch at full power): launches {} of {}, first {:?}", n9.launch_same, n9.launch_n, n9.first_launch_diff.as_ref().map(|d| d.0));
+        mrun::set_weapon_points(None);
+        mrun::set_recoil_kick(false);
+        mrun::set_shoot(None);
+        mrun::set_aim_limits(None);
+        mrun::set_throw(None);
+        let n0 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+        println!("  negative control (the throw not modelled): refused {:?}", n0.first_refused);
+        mrun::set_kit(false);
+        assert!(firsts.iter().all(|f| f.is_some()), "a throw control made no difference: {firsts:?}");
+        assert!(n9.launch_same < n9.launch_n, "the launch's control made no difference");
+        assert!(n0.first_refused.is_some(), "the throw not modelled made no difference");
+        return;
+    }
     if sel {
         // (lane S22) the selector's record: nothing differs or is refused to its end -- the
         // selector's picks (the pistol by R2, the rifle by X, the flashbang: fire class 3, the

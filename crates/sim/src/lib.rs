@@ -50,6 +50,7 @@ pub mod stack;
 pub mod stance;
 pub mod step;
 pub mod target;
+pub mod throw;
 pub mod tick;
 pub mod vis;
 pub mod wsel;

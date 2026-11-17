@@ -3,7 +3,10 @@
 //! default ~/.cache/socom-sim/s8-{walk,turn,stance,move,slope}-1 (lane S8: the newlib rand); the
 //! staged test also s8-weapon-1 and s18-weapon-2 (lane S18: their pose lines file each part by its
 //! slot and the weapons' parents, every stage asserted there -- the run free with the kit is
-//! `weapon_record`'s).
+//! `weapon_record`'s). Lane S23: s22-weapon-5 staged as well (the selector, the flashbang's selection,
+//! prone: 3,167 / 3,168 / 3,168 / 3,167 of as many, every stage), with a control of its own -- the tilt
+//! told the SEAL is not prone (the d stage differs from 2043) -- where the d line's interpolation can
+//! change nothing (no frame's b and d lines disagree on m_interp1 > 0: reported, not asserted).
 //!
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
@@ -19,7 +22,8 @@ fn pose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     // (lane S18: the weapon records too -- the pistol's frames staged, asserted)
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-weapon-1", "s18-weapon-2"]
+        // (lane S23: s22-weapon-5 -- the selector, the flashbang's selection, prone, the blocked reticle)
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-weapon-1", "s18-weapon-2", "s22-weapon-5"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -56,7 +60,10 @@ fn pose_records() {
         // m_interp1 (after the kit's push: lane S16's staging), pass 2 the kit Tick's push leaving the
         // parts unsaved -- which only a push with the body blending shows: s18-weapon-2's 1461)
         let weapons = rec.parts.iter().any(|p| p.2 == "pistol");
-        for pass in 0..if weapons { 3 } else { 1 } {
+        // (lane S23: a record with prone frames -- s22-weapon-5 -- also runs pass 3, the tilt told the SEAL is
+        // not prone: func_00548090's prone tilt left out must differ)
+        let prone = rec.frames.iter().any(|f| f.phases[3].as_ref().is_some_and(|d| d.st == 2));
+        for pass in 0..if weapons { if prone { 4 } else { 3 } } else { 1 } {
             let mut n = [0usize; 4];
             let mut same = [0usize; 4];
             let mut first: [Option<(usize, String)>; 4] = Default::default();
@@ -225,7 +232,7 @@ fn pose_records() {
                         marks: c.tune.normalize,
                         ef08: is(rec.types["EF08"]),
                         blend_19_25: is(19) || is(25),
-                        prone: dd.st == 2,
+                        prone: dd.st == 2 && pass != 3,
                         norm: dd.alt_norm,
                         quat: dd.quat,
                     };
@@ -252,7 +259,7 @@ fn pose_records() {
                     last_aim = Some(l.after.aim);
                 }
             }
-            println!("{dir}{}: stages q r b d: {same:?} of {n:?}; refused {refused:?}", ["", " (negative control: the d line's interpolation)", " (negative control: the kit Tick's save dropped)"][pass]);
+            println!("{dir}{}: stages q r b d: {same:?} of {n:?}; refused {refused:?}", ["", " (negative control: the d line's interpolation)", " (negative control: the kit Tick's save dropped)", " (negative control: the tilt not prone)"][pass]);
             for (k, fd) in first.iter().enumerate() {
                 if let Some((fr, d)) = fd {
                     println!("  stage {}: first diff frame {fr}: {d}", ["q", "r", "b", "d"][k]);
@@ -262,7 +269,21 @@ fn pose_records() {
                 assert!(same == n && refused.is_empty(), "{dir}: the staged pose differs");
             }
             if pass == 1 {
-                assert!(same[3] < n[3], "{dir}: the d line's interpolation made no difference");
+                // (lane S23: the control changes func_005762E0's test only on a frame whose b and d lines
+                // disagree on m_interp1 > 0 -- a push blending in during the kit's Tick, a reload's: s22-weapon-5
+                // has none, so there it can change nothing and is reported, not asserted)
+                let moved = rec
+                    .frames
+                    .iter()
+                    .filter(|f| matches!((f.pose('b'), f.pose('d')), (Some(b), Some(d)) if (b.interp1 > 0.0) != (d.interp1 > 0.0)))
+                    .count();
+                println!("  frames whose b and d lines' m_interp1 > 0 differ: {moved}");
+                if moved > 0 {
+                    assert!(same[3] < n[3], "{dir}: the d line's interpolation made no difference");
+                }
+            }
+            if pass == 3 {
+                assert!(same[3] < n[3], "{dir}: the tilt not prone made no difference");
             }
             if pass == 2 && dir.ends_with("s18-weapon-2") {
                 assert!(same[3] < n[3], "{dir}: the kit Tick's save dropped made no difference");

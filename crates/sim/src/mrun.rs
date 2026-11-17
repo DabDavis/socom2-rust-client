@@ -32,6 +32,20 @@ pub struct Report {
     pub sel_n: usize,
     pub sel_same: usize,
     pub first_sel_diff: Option<(usize, String)>,
+    /// Lane S23: the throw's state held to the `Wt` lines (after PreTick and PrePostTick), equal, the
+    /// first difference; func_005499E0's segments held to their `[di]` lines (the segment and its
+    /// hits), equal; the grenades let go held to the `Wf` lines (the launch's place and velocity),
+    /// equal, the first difference; throws begun and aborted here.
+    pub throw_n: usize,
+    pub throw_same: usize,
+    pub first_throw_diff: Option<(usize, String)>,
+    pub throw_rays: usize,
+    pub throw_rays_same: usize,
+    pub launch_n: usize,
+    pub launch_same: usize,
+    pub first_launch_diff: Option<(usize, String)>,
+    pub throws: u32,
+    pub aborts: u32,
     /// Lane S8: the record brackets PickVariant (its draws are taken from it, not the stacks);
     /// weighted picks made here from the port's draws, equal to the port's, the port's draws not
     /// made here; the first difference.
@@ -646,6 +660,16 @@ pub fn set_pose_control(k: u8) {
     POSE_CONTROL.with(|c| c.set(k));
 }
 
+thread_local! {
+    static THROW: std::cell::Cell<Option<crate::kit::ThrowK>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S23: the grenade's pull and throw modelled with the kit (`crate::kit::ThrowK`: the
+/// controller's pull, the kit's throw, TickExplosives; the launch from the posed hand in a posed run).
+pub fn set_throw(k: Option<crate::kit::ThrowK>) {
+    THROW.with(|c| c.set(k));
+}
+
 /// Lane S22: the weapon selector modelled (`crate::wsel`) with the kit, `Some(s_fRowY)`.
 pub fn set_selector(row_y: Option<f32>) {
     SELECTOR.with(|c| c.set(row_y));
@@ -840,22 +864,36 @@ fn frame(
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
-        // the controller's PreTick: the hot swaps (lane S10)
-        s.hot_swap(cx, &pad.state, g.zoom > 1.01 || g.scope || g.binocs)?;
+        // the controller's PreTick: the hot swaps (lane S10) -- inside `m_menustate != 1` (lane S23:
+        // with the weapon selector open its L1 / L2 assign the slots, the controller swaps nothing;
+        // the menu state this side's when the selector is modelled)
+        let ms = if s.kit.wsel.on { s.kit.wsel.menu_state } else { g.menustate };
+        if ms != 1 || crate::wsel::control() == 6 {
+            s.hot_swap(cx, &pad.state, g.zoom > 1.01 || g.scope || g.binocs)?;
+        }
         // the reload asked (lane S14: the kit's fire delay set to the item's ReloadDelay)
         s.kit.binocs = g.binocs;
         s.kit.zoom = g.zoom;
         s.kit.zoomed_gate = g.zoom > 1.01 || g.scope || g.binocs;
         s.reload_ask(cx, &pad.state)?;
-        // the trigger (lane S14: SetTrigger by the Fire button held)
-        s.trigger_tick(&pad.state);
-        // the weapon state by the trigger (lane S16: SetWeaponState; m_targetSum, the kit's scope and
-        // m_258's bit 0 the record's after PreTick)
         let wa = f.kit[0].as_ref();
         let may = wa.and_then(|k| k.trigger.as_ref()).is_some_and(|t| t.may_fire);
-        if let Some(w) = wa.and_then(|k| k.wep.as_ref()) {
-            let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
-            s.weapon_ctrl(f.dt, w.target_sum, w.zoomed && !g.binocs, may, gate)?;
+        // (lane S23) the fire button's pressure (func_002C6350: the pad's, fed from the Wt line)
+        if s.kit.throw_k.is_some() {
+            s.kit.raw = f.throw[0].as_ref().map_or(0.0, |t| t.raw);
+        }
+        if s.kit.throw_k.is_some() && s.in_throw(cx)? {
+            // (lane S23) the throw's branch in place of the trigger and the weapon state
+            s.throw_ctrl(cx, f.dt, may)?;
+        } else {
+            // the trigger (lane S14: SetTrigger by the Fire button held)
+            s.trigger_tick(&pad.state);
+            // the weapon state by the trigger (lane S16: SetWeaponState; m_targetSum, the kit's scope and
+            // m_258's bit 0 the record's after PreTick)
+            if let Some(w) = wa.and_then(|k| k.wep.as_ref()) {
+                let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
+                s.weapon_ctrl(f.dt, w.target_sum, w.zoomed && !g.binocs, may, gate)?;
+            }
         }
         let saved0 = s.stack.saved;
         let inner = env_for(cx, a, f, 0, world);
@@ -917,6 +955,18 @@ fn frame(
             diff.get_or_insert_with(|| format!("PreTick's cuts {cuts:?}, the port's {:?}", a.sthr));
         }
         [s.m_23c, s.m_240, s.m_244] = cuts;
+    }
+    if s.kit.throw_k.is_some()
+        && let Some(t) = &f.throw[0]
+    {
+        r.throw_n += 1;
+        match crate::kit::throw_diff(&s.kit, t) {
+            None => r.throw_same += 1,
+            Some(d) => {
+                note(&mut r.first_throw_diff, f.n, || format!("after PreTick: {d}"));
+                diff.get_or_insert(format!("the throw after PreTick: {d}"));
+            }
+        }
     }
     if s.kit.on
         && let Some(w) = &f.kit[0]
@@ -1294,7 +1344,16 @@ fn frame(
         // what the shot reads that this side does not hold: the record's after PrePostTick
         let d = f.phases[3].as_ref();
         let tr = f.kit[3].as_ref().and_then(|k| k.trigger.as_ref());
+        // (lane S23) the node's matrix as PrePostTick has it (the record's place and m_quat after
+        // Tick: the c line's) and the aim's goal (this side's, else the record's am group)
+        let node = f.phases[2].as_ref().map(|c| crate::throw::node_matrix(&c.quat, c.pos));
+        let aim_goal = match my_aim {
+            Some(a) => Some(a.goal),
+            None => f.kit[0].as_ref().and_then(|k| k.aim.as_ref()).map(|a| a.goal),
+        };
         let inp = crate::kit::FireInputs {
+            node,
+            aim_goal,
             wep_w: match s.wep_weight() {
                 Some(w) => w,
                 None => d.and_then(|d| d.ws.as_ref()).map_or(s.wep_w, |w| w.wep_weight),
@@ -1318,7 +1377,91 @@ fn frame(
             eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
         };
         let logged = s.stack.log.0.len();
-        s.kit_tick(cx, f.dt, &inp)?;
+        // (lane S23) func_005499E0's segment through the world (the characters left out: CWorld's
+        // GetIntersect with `true`), held to the frame's [di] line before the d line
+        let mut rays = (0usize, 0usize);
+        let mut wd = world.as_mut().map(|w| (&mut *w.0, &mut *w.1));
+        let mut clear = |_: &Body, from: [f32; 3], to: [f32; 3]| -> R<bool> {
+            let (col, vu0) = wd.as_mut().ok_or("func_005499E0's segment without the world")?;
+            let mut set = crate::collide::Set { word0: 0x40000, tail: from, tip: to, buf: 256, mask: 0xFFFF_FFFF, ignore: None, hits: vec![] };
+            col.intersect(vu0, &mut set, std::ptr::null());
+            let bits3 = |p: [f32; 3]| p.map(f32::to_bits);
+            if let Some(d) = f
+                .di
+                .iter()
+                .filter(|(n, _)| *n == 3)
+                .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                .find(|d| d.kind == b'I' && bits3(d.set.tail) == bits3(from))
+            {
+                rays.0 += 1;
+                if bits3(d.set.tip) == bits3(to)
+                    && d.set.word0 == set.word0
+                    && d.hits.len() == set.hits.len()
+                    && d.hits.iter().zip(&set.hits).all(|(a, b)| bits3(a.pos) == bits3(b.pos) && a.node == b.node)
+                {
+                    rays.1 += 1;
+                } else if d.hits.iter().any(|h| !col.knows(&h.node)) {
+                    return Err("the throw's segment met a node the mission made (a SEAL, an entity): not in the world");
+                }
+            } else {
+                rays.0 += 1;
+            }
+            Ok(set.hits.is_empty())
+        };
+        s.kit_tick(cx, f.dt, &inp, &mut clear)?;
+        r.throw_rays += rays.0;
+        r.throw_rays_same += rays.1;
+        // (lane S23) a grenade let go: CDynGrenade from the hand's point (PartInSpace of the right
+        // hand at (2, 0, 0)) through the node's matrix, at the reach by the state, the power and the
+        // aim's goal -- held to the frame's Wf line
+        if let Some(l) = s.kit.launch.take() {
+            r.launch_n += 1;
+            let theirs = f.fires.iter().find(|w| w.phase == 3 && w.id >= 0 && gamez::chars::fire_class(w.id as u8) == 3);
+            let ours = match (ps.as_deref(), world.as_mut(), node, aim_goal) {
+                (Some(ps), Some(w), Some(m), Some(aim)) => {
+                    let hand = crate::pose::named(&ps.parts, if l.left { "lhand" } else { "rhand" }).ok_or("the hand's part")?;
+                    let (p, _) = ps.parts.part_in_space(&mut *w.1, hand, Some([2.0, 0.0, 0.0]))?;
+                    let k = s.kit.throw_k.ok_or("the throw's constants")?;
+                    let dist = if l.state == 0 { k.params.dist_stand } else { k.params.dist_crouch };
+                    let power = if crate::kit::control() == 9 { 1.0 } else { l.power };
+                    Some(crate::throw::initalize(&m, aim, dist, power, p))
+                }
+                _ => None,
+            };
+            match (ours, theirs) {
+                (Some(o), Some(t)) => {
+                    let b = |p: [f32; 3]| p.map(f32::to_bits);
+                    if b(o.pos) == b(t.pos) && b(o.vel) == b(t.vel) && t.index == l.index && t.v.is_some_and(|v| v == [0.0; 3]) {
+                        r.launch_same += 1;
+                    } else {
+                        note(&mut r.first_launch_diff, f.n, || format!("the launch {:?} {:?}, the port's {:?} {:?}", o.pos, o.vel, t.pos, t.vel));
+                        diff.get_or_insert_with(|| format!("the grenade's launch {:?} {:?}, the port's {:?} {:?}", o.pos, o.vel, t.pos, t.vel));
+                    }
+                }
+                (None, Some(_)) => {}
+                (_, None) => {
+                    note(&mut r.first_launch_diff, f.n, || "a launch the port's record has no Wf line for".to_string());
+                    diff.get_or_insert_with(|| "a grenade let go where the port fired none".to_string());
+                }
+            }
+        } else if f.fires.iter().any(|w| w.phase == 3 && w.id >= 0 && gamez::chars::fire_class(w.id as u8) == 3 && s.kit.throw_k.is_some()) {
+            note(&mut r.first_launch_diff, f.n, || "the port let a grenade go, this side none".to_string());
+            diff.get_or_insert_with(|| "the port let a grenade go, this side none".to_string());
+        }
+        r.throws = s.kit.throws;
+        r.aborts = s.kit.aborts;
+        if s.kit.throw_k.is_some()
+            && let Some(t) = &f.throw[3]
+        {
+            r.throw_n += 1;
+            match crate::kit::throw_diff(&s.kit, t) {
+                None => r.throw_same += 1,
+                Some(d) => {
+                    note(&mut r.first_throw_diff, f.n, || format!("after PrePostTick: {d}"));
+                    diff.get_or_insert(format!("the throw after PrePostTick: {d}"));
+                }
+            }
+        }
         if POSE_CONTROL.with(|c| c.get()) == 2 {
             let mut k = 0;
             s.stack.log.0.retain(|e| {
@@ -1769,6 +1912,17 @@ fn run_with_turn(
                     }),
                     None => crate::kit::Kit::rifle_pistol(st.0.item - 1, b),
                 };
+                // (lane S23) the throw as the record's last frame left it
+                if let Some(k) = THROW.with(|c| c.get()) {
+                    st.0.kit.throw_k = Some(k);
+                    if let Some(t) = prev.and_then(|p| p.throw[3].as_ref()) {
+                        st.0.kit.throwing = t.throwing;
+                        st.0.kit.just_threw = t.just_threw;
+                        st.0.kit.power = t.power;
+                        st.0.kit.fire_time = t.fire_time;
+                        st.0.kit.last_selected = t.last_selected;
+                    }
+                }
                 // (lane S22) the weapon selector, shut, on the layout's Select and Inventory buttons
                 if let (Some(row_y), Some(sb)) =
                     (SELECTOR.with(|c| c.get()), rec.layout.as_deref().and_then(crate::wsel::buttons_of))

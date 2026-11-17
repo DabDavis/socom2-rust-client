@@ -28,11 +28,14 @@ thread_local! {
 }
 
 /// A negative control for the tests: 1 the scroll at the opening's speed (not twice it); 2 the walk
-/// taking every item (isSelectableItem not asked); 3 the five-second close left out; 0 none.
+/// taking every item (isSelectableItem not asked); 3 the five-second close left out; (lane S23) 4
+/// the hot-swap slots' assignment left out (L1 / L2 taken by nothing), 5 triangle's close left out, 6
+/// the controller's hot swaps taken with the selector open (PreTick's `m_menustate != 1` left out); 0
+/// none.
 pub fn set_control(k: u8) {
     CONTROL.with(|c| c.set(k));
 }
-fn control() -> u8 {
+pub(crate) fn control() -> u8 {
     CONTROL.with(|c| c.get())
 }
 
@@ -243,7 +246,7 @@ impl Body {
                     w.gx = 0.0;
                     w.gy = w.y[2] - w.y[1];
                     w.num[3] = prev;
-                } else if st(PAD_L1) == KEY_FALLING || st(PAD_L2) == KEY_FALLING {
+                } else if control() != 4 && (st(PAD_L1) == KEY_FALLING || st(PAD_L2) == KEY_FALLING) {
                     // the item into a hot-swap slot (the other slot's item the error sound)
                     let k = if st(PAD_L1) == KEY_FALLING { 0 } else { 1 };
                     let n = self.kit.items.len() as i32;
@@ -253,7 +256,7 @@ impl Body {
                     } else {
                         self.kit.hotswap[k] = item as f32;
                     }
-                } else if st(PAD_TRIANGLE) == KEY_FALLING {
+                } else if control() != 5 && st(PAD_TRIANGLE) == KEY_FALLING {
                     self.sel_on_close();
                 } else {
                     restart = false;

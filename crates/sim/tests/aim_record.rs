@@ -2,7 +2,8 @@
 //! (socom-port lane S18: SetAimPointW, UpdateAimDir, AimWeapon, UpdateAimParams, each with the aim's
 //! state before and after) -- staged: each call from the record's state before it, its state after
 //! compared whole, bit for bit. AimWeapon and UpdateAimParams read the posed parts: the last frame's
-//! `d` pose line (PreTick's WeaponsTick) and this frame's (PrePostTick). SOCOM_AIM_RECS, default
+//! `d` pose line (PreTick's WeaponsTick) and this frame's (PrePostTick). (Lane S23 adds s23-weapon-6.)
+//! SOCOM_AIM_RECS, default
 //! ~/.cache/socom-sim/s8-weapon-1 and s18-weapon-2 (socom-port `PLAT_POSE_TRACE=1
 //! tools/sim_record.sh` on test/sim_weapon.pad, test/sim_weapon2.pad).
 mod common;
@@ -154,7 +155,7 @@ fn run(rec: &record::Record, lim: &Limits, vu0: &mut sim::body::Vu0, control: u8
 fn aim_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AIM_RECS").unwrap_or_else(|_| {
-        ["s8-weapon-1", "s18-weapon-2", "s20-weapon-4", "s22-weapon-5"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
+        ["s8-weapon-1", "s18-weapon-2", "s20-weapon-4", "s22-weapon-5", "s23-weapon-6"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":")
     });
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
@@ -192,7 +193,9 @@ fn aim_records() {
             // (4 only where the record has the aim prone; 5 reported, not required: s22-weapon-5's
             // m_1344 and altitude normal differ on 53 of 3,268 e lines, none where a still prone
             // aim's test turns on it)
-            negs.push(n.same != n.n || c == 4 && t.prone == 0 || c == 5);
+            // (lane S23: s23-weapon-6's prone stretch -- 1,455 calls, the aim pitched down then left still --
+            // keeps every still prone aim attainable: control 4 reported there, not required)
+            negs.push(n.same != n.n || c == 4 && (t.prone == 0 || dir.ends_with("s23-weapon-6")) || c == 5);
         }
         sim::aim::set_control(0);
         assert!(t.same == t.n && t.n.iter().all(|&n| n > 0), "{dir}: the aim differs");
