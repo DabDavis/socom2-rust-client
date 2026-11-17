@@ -6,9 +6,15 @@
 //! effect unequal. Lane M11 (records with `[ms] Rg`/`Hw`/`Zp`/`Jb`/`Zn`): ai::INREGION computed (each
 //! entity's m_mapLoc held to the game's), the ripple node from HandleWater's, the rand stream held
 //! at every particle tick and overlay, the jukebox's draws -- and four more negative controls. MZ_RECS
-//! (colon-separated) names the records, default ~/.cache/socom-mstart/rec19v (made by
-//! `PAD=test/mstart_walk.pad RUN_TIMEOUT=12000 tools/mstart_record.sh ~/.cache/socom-mstart/rec19v
-//! <fields 8000-11902 every 300>`, ~3 h).
+//! (colon-separated) names the records, default ~/.cache/socom-mstart/rec20v (lane M11's rec19v was
+//! made by `PAD=test/mstart_walk.pad RUN_TIMEOUT=12000 tools/mstart_record.sh ... <fields 8000-11902
+//! every 300>`, ~3 h; superseded and deleted).
+//! Lane M12 (records with `[ms] Js/Ji/Jw/Jp`): the jukebox whole (picks, sequences, the music cue),
+//! INREGION true on real ticks (rec20v's walk into Wake2 and Rendezvous), the particles, rand stream,
+//! jukebox and instances held up to the record's first shot (`first_shot`) -- the firefight's weapon
+//! sources are not modelled -- and two more negative controls (jbplace, jbzero). The default record
+//! is rec20v (`PAD=test/mstart_region.pad RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 tools/mstart_record.sh
+//! ~/.cache/socom-mstart/rec20v <rec19v's fields, then 12500-14300 every 600>`, ~3.3 h, ~3.9 GB).
 //! Missing records FAIL the test (SIM_ALLOW_SKIP=1: a skip).
 
 struct Run {
@@ -25,6 +31,8 @@ struct Run {
     z: client::mzanim::ZStats,
     hw_unbound: usize,
     census: bool,
+    hold: Option<u32>,
+    unheld: usize,
 }
 
 fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
@@ -44,8 +52,13 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).ok()?);
+        m.set_playlists(client::jukebox::load(&mut files, "m51").ok()?);
     }
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
+    // lane M12: the particles, the rand stream, the jukebox and the instances held up to the record's
+    // first shot (rec20v's firefight: the weapons' sources are not modelled); the walks, INREGION and
+    // the post effect to the end
+    m.hold_until = client::mzanim::first_shot(&rec);
     let census = rec.iter().any(|f| !f.census.is_empty());
     let mut r = Run {
         walks: rec.len(),
@@ -61,6 +74,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         z: Default::default(),
         hw_unbound: 0,
         census,
+        hold: m.hold_until,
+        unheld: 0,
     };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
@@ -73,7 +88,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         }
         r.agreed += 1;
         r.lines += f.lines.len();
-        if !f.zinst.is_empty() || !m.nodes.added.is_empty() {
+        if (!f.zinst.is_empty() || !m.nodes.added.is_empty()) && m.hold_until.is_none_or(|h| f.frame < h) {
             let (e, b) = client::mzanim::compare_instances(&world.tree, &f);
             r.inst_eq += e;
             r.inst_bad += b.len();
@@ -92,13 +107,14 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     r.r = m.rstats.clone();
     r.z = m.zstats.clone();
     r.hw_unbound = m.hw_unbound;
+    r.unheld = m.unheld;
     Some(r)
 }
 
 #[test]
 fn mzanim_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec19v"));
+    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec20v"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
@@ -120,6 +136,7 @@ fn mzanim_record() {
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
+        println!("{d}: held to the first shot {:?} ({} frames past it not held)", r.hold, r.unheld);
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
         // rand stream's census at every overlay
         let p = &r.p;
@@ -155,7 +172,36 @@ fn mzanim_record() {
             assert!(rs.ticks.len() == 3 && rs.locs.0 > 0 && rs.locs.1 == 0, "{d}: INREGION / m_mapLoc");
             assert!(p.seals_bound > 0 && r.hw_unbound == 0, "{d}: the ripple nodes");
             assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 1, "{d}: the rand stream by frame");
-            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0, "{d}: the jukebox's draws");
+            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0 && z.jb_refused == 0, "{d}: the jukebox's draws");
+            // lane M12: the whole jukebox -- its state before and after each tick, the weights after
+            // each pick, the first draw's place, the walk's music cues
+            println!(
+                "{d}: jukebox (M12): state before {}/{}, after {}/{}, weights {}/{}, place {}/{} computed ({} from the record), {} picks, cues {}/{} ({} without Jp), dT the walk's {} / the line's {}",
+                z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1,
+                z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1
+            );
+            assert!(z.jb_state.1 == 0 && z.jb_after.1 == 0 && z.jb_weights.1 == 0 && z.jb_place.1 == 0 && z.jb_cues.1 == 0, "{d}: the jukebox's state");
+            let m12 = z.jb_after.0 > 0;
+            if m12 {
+                // lane M12's walk enters the regions: INREGION answers true on real ticks
+                println!("{d}: INREGION true on {} ticks; asked {:?}", rs.true_ticks, rs.asked_true);
+                assert!(rs.true_ticks > 0, "{d}: the walk should enter a region");
+                unsafe { std::env::set_var("MZ_NC", "infalse") };
+                let n = run(dir, false, false).unwrap();
+                unsafe { std::env::remove_var("MZ_NC") };
+                println!("{d}: negative control infalse: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
+                assert!(n.agreed < n.walks, "{d}: the infalse control should diverge");
+                assert!(z.jb_picks > 0 && z.jb_weights.0 > 0 && z.jb_place.0 > 0, "{d}: the jukebox's picks");
+                // negative controls: each pick's draw one place early; the weights zero (lane M11's port)
+                for nc in ["jbplace", "jbzero"] {
+                    unsafe { std::env::set_var("MZ_NC", nc) };
+                    let n = run(dir, false, false).unwrap();
+                    let bad = n.z.jb.1 + n.z.jb_after.1 + n.z.jb_weights.1 + n.z.jb_state.1;
+                    println!("{d}: negative control {nc}: jukebox ticks {} draws differ, {} states after, {} weights, {} before", n.z.jb.1, n.z.jb_after.1, n.z.jb_weights.1, n.z.jb_state.1);
+                    assert!(bad > 0, "{d}: the {nc} control should differ");
+                }
+                unsafe { std::env::remove_var("MZ_NC") };
+            }
             // negative controls: a team's test passing any live entity (the enemies stand in the
             // SEALs' regions); GetLocation over the first map alone; the others' draws all after
             // the overlay; the ripple node a frame early

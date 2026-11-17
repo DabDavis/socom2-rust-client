@@ -561,9 +561,16 @@ impl Scene {
             // ai::INREGION's regions and GetLocation (lane M11)
             m.set_aimaps(a.clone());
         }
+        // the jukebox's playlists (lane M12)
+        if let Ok(p) = client::jukebox::load(&mut self.files, db) {
+            m.set_playlists(p);
+        }
         match client::mzanim::read_record(&log, &m.names) {
             Ok(r) => {
                 eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
+                // lane M12: the particles held up to the record's first shot (the weapons' sources are
+                // not modelled: past it the record's particles are drawn)
+                m.hold_until = client::mzanim::first_shot(&r);
                 self.mz_rec = r;
             }
             Err(e) => {

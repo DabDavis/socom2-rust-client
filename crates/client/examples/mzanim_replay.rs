@@ -21,6 +21,7 @@ fn main() {
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("overlays");
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
+        m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
     }
     m.feed_types = std::env::var("MZ_FEED")
         .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
@@ -28,12 +29,21 @@ fn main() {
     let t0 = std::time::Instant::now();
     let rec = client::mzanim::read_record(&dir.join("run.log"), &m.names).expect("run.log");
     eprintln!("[mz] {} walks read ({:.1} s); {} anims in the mission's sets", rec.len(), t0.elapsed().as_secs_f32(), m.names.len());
+    // lane M12: the particles, the rand stream, the jukebox and the instances held up to the first
+    // shot (MZ_HOLD=all: past it too)
+    if std::env::var("MZ_HOLD").as_deref() != Ok("all") {
+        m.hold_until = client::mzanim::first_shot(&rec);
+    }
+    eprintln!("[mz] held up to the first shot: {:?}", m.hold_until);
     let verbose = std::env::var_os("MZ_VERBOSE").is_some();
     let shift = std::env::var("MZ_DT").is_ok_and(|v| v == "shift");
     let (mut ieq, mut ibad, mut iframes) = (0usize, 0usize, 0usize);
     let (mut peq, mut pbad, mut prefused) = (0usize, 0usize, 0usize);
     let mut ran = 0;
-    for (k, f) in rec.iter().enumerate().take(max) {
+    // MZ_UNTIL=frame: the walks up to that frame (lane M12: rec20v's firefight from 6562 on -- the
+    // weapons' particle sources and drops -- is not modelled)
+    let until: u32 = std::env::var("MZ_UNTIL").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+    for (k, f) in rec.iter().enumerate().take(max).take_while(|(_, f)| f.frame <= until) {
         let mut f = f.clone();
         if shift {
             if let Some(n) = rec.get(k + 1) {
@@ -46,7 +56,7 @@ fn main() {
         }
         ran += 1;
         // the instances (lane M8's [ms] I: before RenderWorld, after the walk)
-        if !f.zinst.is_empty() || !m.nodes.added.is_empty() {
+        if (!f.zinst.is_empty() || !m.nodes.added.is_empty()) && m.hold_until.is_none_or(|h| f.frame < h) {
             let (e, b) = client::mzanim::compare_instances(&world.tree, &f);
             iframes += 1;
             ieq += e;
@@ -91,6 +101,7 @@ fn main() {
         }
     }
     let s = &m.stats;
+    println!("[mz] the walk's order first differs: {:?}", m.stats.order_first);
     println!(
         "[mz] {ran} of {} walks agree; {} lines ({} in the walk's order), {} commands computed or fed; fed {:?}",
         rec.len().min(max),
@@ -161,6 +172,9 @@ fn main() {
         r.ents_fed,
         r.pickups_fed
     );
+    for (q, n) in &r.asked {
+        println!("[mz]   INREGION {q}: {n} ticks, {} true", r.asked_true.get(q).copied().unwrap_or(0));
+    }
     for l in &r.first {
         println!("[mz]   {l}");
     }
@@ -168,6 +182,10 @@ fn main() {
     println!(
         "[mz] rand by frame (Zp): particle tick's place {}/{} equal, overlay's {}/{}; others fed {} before the wind, {} after the overlay ({} splits negative); jukebox ticks {}/{} draws equal ({} refused), state {}/{} equal, {} fed (mode/stopped), windows {}/{} equal to Zp's PlayRandom ({} draws computed)",
         z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
+    );
+    println!(
+        "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}, {} sounds unresolved (fed)",
+        z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed
     );
     for l in &z.first {
         println!("[mz]   {l}");

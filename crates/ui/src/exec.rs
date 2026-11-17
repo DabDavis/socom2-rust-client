@@ -106,6 +106,9 @@ pub trait Host {
         None
     }
     /// A begin this module does not run: whether the host took it (else refused).
+    /// A SOUND command's tick (`zAnimSoundTick`, the anim `a`'s record at `pc`): nothing here --
+    /// a host that models the music hears its cues (flags 0x400/0x800: CSndJukebox::Play).
+    fn sound(&mut self, _z: &mut Zanim, _a: usize, _pc: usize) {}
     fn other_begin(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) -> bool {
         false
     }
@@ -1551,7 +1554,12 @@ impl Zanim {
     fn cmd(&mut self, host: &mut dyn Host, ty: u16, pc: usize, dt: &mut f32) -> bool {
         let a = self.cur_anim.unwrap();
         match ty {
-            ty::QUAD_ALIGN | ty::SOUND | ty::DEBUG => true,
+            ty::QUAD_ALIGN | ty::DEBUG => true,
+            ty::SOUND => {
+                // zAnimSoundTick: always done; the host hears the command (lane M12: its music cues)
+                host.sound(self, a, pc);
+                true
+            }
             ty::FAIL => false,
             ty::IF => self.if_tick(host, dt),
             ty::ELSEIF | ty::ELSE => {
@@ -2275,7 +2283,14 @@ impl Zanim {
         let b = &self.anims[a].seq;
         let mut o = 0;
         for _ in 0..k {
-            o += rd32(b, o + 0xC) as usize;
+            if o + 0x1C > b.len() {
+                return None;
+            }
+            let n = rd32(b, o + 0xC) as usize;
+            if n == 0 {
+                return None;
+            }
+            o += n;
         }
         (o + 0x1C <= b.len()).then_some(o)
     }
@@ -2283,6 +2298,25 @@ impl Zanim {
     /// Whether the anim's k-th sequence runs (its state 2-4).
     pub fn seq_running(&self, a: usize, k: usize) -> bool {
         self.seq_at(a, k).is_some_and(|o| running((rd32(&self.anims[a].seq, o + 4) >> 8) as u8))
+    }
+
+    /// `CZAnim::PauseSequence` for one sequence (the game's code pausing it by name: an AI script's
+    /// own sequence when a response sequence starts, CAiSScript::ActivateSequence): its paused flag
+    /// set when it runs; whether it did.
+    pub fn pause_seq(&mut self, a: usize, k: usize) -> bool {
+        let Some(o) = self.seq_at(a, k) else { return false };
+        if !self.seq_running(a, k) {
+            return false;
+        }
+        let b = &mut self.anims[a].seq;
+        let w = rd32(b, o + 4) | 1;
+        b[o + 4..o + 8].copy_from_slice(&w.to_le_bytes());
+        true
+    }
+
+    /// Whether the anim's k-th sequence is paused.
+    pub fn seq_is_paused(&self, a: usize, k: usize) -> bool {
+        self.seq_at(a, k).is_some_and(|o| rd32(&self.anims[a].seq, o + 4) & 1 != 0)
     }
 
     /// `CZAnim::ActivateSequence` for one sequence (the game's code starting it by name):
