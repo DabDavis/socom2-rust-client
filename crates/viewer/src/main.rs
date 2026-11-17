@@ -557,6 +557,10 @@ impl Scene {
         let world = self.world.as_mut().unwrap();
         let mut m = client::mzanim::Mission::new(&mz, &cz, &valves, &mut world.tree, &mut self.engine.assets);
         m.set_image(&self.ovl.ftscore);
+        if let Some(a) = &self.aimaps {
+            // ai::INREGION's regions and GetLocation (lane M11)
+            m.set_aimaps(a.clone());
+        }
         match client::mzanim::read_record(&log, &m.names) {
             Ok(r) => {
                 eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
@@ -1324,6 +1328,14 @@ impl Scene {
                 "[ms] particles computed (lane M10): {} frames' buffers equal to the record's, {} differ ({} elements equal, {} differ); the sky {} frames equal, {} differ",
                 p.frames.0, p.frames.1, p.elems.0, p.elems.1, self.sky_check.0, self.sky_check.1
             );
+            let (r, z) = (&m.rstats, &m.zstats);
+            println!(
+                "[ms] lane M11: INREGION ticks {:?}, m_mapLoc {}/{}; ripple places {}; rand at the particle tick {}/{}, set from the record {}; jukebox ticks {}/{}",
+                r.ticks, r.locs.0, r.locs.0 + r.locs.1, p.seals_bound, z.zp.0, z.zp.0 + z.zp.1, p.rand_fed, z.jb.0, z.jb.0 + z.jb.1
+            );
+            for l in p.first.iter().chain(&z.first).take(8) {
+                println!("[ms]   {l}");
+            }
         }
         println!("[ms] fields: {drawn} drawn, {exact} with GS memory equal");
     }
