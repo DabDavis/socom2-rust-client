@@ -22,6 +22,9 @@ pub struct Material {
     pub penetration: f32,
     /// PICKUP.
     pub pickup: bool,
+    /// `m_opacity` (OPACITY; the constructor's and UNKNOWN's 1, PARTICLE_SYSTEM's 0): lane S11, the
+    /// line of sight's (func_0060B120).
+    pub opacity: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -38,6 +41,7 @@ impl Materials {
         let mut list = vec![
             Material {
                 name: b"UNKNOWN".to_vec(),
+                opacity: 1.0,
                 ..Default::default()
             },
             Material {
@@ -53,9 +57,13 @@ impl Materials {
             };
             let mut m = Material {
                 name: name.to_vec(),
+                opacity: 1.0,
                 ..Default::default()
             };
             let mut v = [0f32];
+            if rdr::find_real(item, b"OPACITY", &mut v) {
+                m.opacity = v[0];
+            }
             if rdr::find_real(item, b"FOOT_STEP_OFFSET", &mut v) {
                 m.foot_step_offset = v[0];
             }
