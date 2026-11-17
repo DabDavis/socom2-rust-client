@@ -114,6 +114,17 @@ fn main() {
         }
         println!();
     }
+    // FE_VALVES=a,b,...: those valves' values where the run stopped (lane S23: the launchers' Enable_LAW,
+    // Enable_RPG -- whether the equipment's picks may offer them)
+    if let Ok(names) = std::env::var("FE_VALVES") {
+        for n in names.split(',') {
+            match fe.z.valve_by_name(n.as_bytes()) {
+                Some(v) => print!(" {n}={}", fe.z.valves[v].value),
+                None => print!(" {n}=(none)"),
+            }
+        }
+        println!();
+    }
     let m = &fe.s.menu;
     let focus = m.buttons.get(m.active_button).and_then(|&o| m.objs[o].obj.as_ref()).map(|o| String::from_utf8_lossy(&o.name).into_owned());
     println!(
