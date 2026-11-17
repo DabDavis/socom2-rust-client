@@ -763,6 +763,13 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     Ok(out)
 }
 
+/// The record's first shot (lane M12): the first frame whose ZAnim instances (`[ms] I`) hold a
+/// weapon's muzzle flash -- from there the weapons' own particle sources, their rand draws and their
+/// instances run, none of which this side models.
+pub fn first_shot(rec: &[RecFrame]) -> Option<u32> {
+    rec.iter().find(|f| f.zinst.iter().any(|z| z.1.starts_with("muzzle_flash"))).map(|f| f.frame)
+}
+
 /// The valves as the front end's frames left them (`[fe] V`: each change at a menu frame's end,
 /// a new valve's first value), in their first appearance's order -- what CValve::m_list holds when
 /// the mission's sets load (the load's own changes, made outside a menu frame, are not in them).
@@ -1052,6 +1059,8 @@ pub struct Stats {
     /// Lines in the frames run, and those equal in the walk's own order.
     pub lines: usize,
     pub in_order: usize,
+    /// The first walk whose order across anims differs (each anim's own lines equal).
+    pub order_first: Option<String>,
 }
 
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
@@ -1370,6 +1379,17 @@ impl Host for MHost<'_> {
                 if l.pc == 28 && z.anims[a].state == 4 && !z.seq_running(a, l.seq) && !z.anims[a].paused {
                     z.start_seq(a, l.seq);
                     *self.stats.seqs_fed.entry(format!("{name} {}", l.seq)).or_default() += 1;
+                    // lane M12: an AI script's response (CAiSScript::ActivateSequence) pauses the AI's
+                    // own sequence first -- a running, unpaused sequence of the anim past the main one
+                    // that the record's walk no longer ticks (fed with the start, counted)
+                    for k in 1..64 {
+                        if k == l.seq || !z.seq_running(a, k) || z.seq_is_paused(a, k) || lines.iter().any(|x| x.seq == k) {
+                            continue;
+                        }
+                        if z.pause_seq(a, k) {
+                            *self.stats.seqs_fed.entry(format!("{name} {k} paused")).or_default() += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1595,6 +1615,8 @@ impl MHost<'_> {
             }
             k => return Err(format!("INREGION of kind {k} (a database node's: not modelled)")),
         };
+        // MZ_NC=infalse: every INREGION answers false (a negative control: the walk's true answers)
+        let r = r && !std::env::var("MZ_NC").is_ok_and(|v| v == "infalse");
         if r {
             self.rstats.true_ticks += 1;
             *self.rstats.asked_true.entry(format!("{} {kind} {subject}", region.name)).or_default() += 1;
@@ -1640,7 +1662,7 @@ pub struct Mission {
     pub names: std::collections::HashSet<String>,
     /// Types fed although modelled (negative controls).
     pub feed_types: Vec<u16>,
-    /// Anims fed whole (but their flow): `MZ_FEED_ANIMS`, default camera_jiggle.
+    /// Anims fed whole (but their flow): `MZ_FEED_ANIMS`, default camera_jiggle and drop_item (lane M12: a dropped weapon's, activated by the game on the pickup's node).
     pub feed_anims: Vec<String>,
     /// The first divergence (frame, what).
     pub diverged: Option<(u32, String)>,
@@ -1686,6 +1708,8 @@ pub struct Mission {
     /// those bound to a `#seal` stand-in, and each SEAL's ripple node matrix (the latest HandleWater).
     pub hw_owner: Vec<(u32, String, String)>,
     pub hw_bound: std::collections::HashSet<u32>,
+    /// Lane M12: each bound copy's anim and the pointer it was bound by (a stop frees it).
+    pub bound_anim: BTreeMap<usize, u32>,
     pub seal_mat: BTreeMap<String, [f32; 16]>,
     pub hw_unbound: usize,
     /// The last frame's `[ms] Hw` lines that came after its particle tick.
@@ -1697,6 +1721,10 @@ pub struct Mission {
     pub playlists: Option<[Vec<crate::jukebox::Seq>; 4]>,
     pub cues: Vec<(i8, Option<String>)>,
     pub cue_at: usize,
+    /// Lane M12: the frame the particles, the rand stream and the jukebox stop being held (the
+    /// record's first shot: `first_shot`), and the frames past it.
+    pub hold_until: Option<u32>,
+    pub unheld: usize,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -1733,6 +1761,8 @@ pub struct ZStats {
     pub jb_cues_unheld: usize,
     /// The tick's dT: the walk's, and the line's where they differ (fed).
     pub jb_dt: (usize, usize),
+    /// Sequence entries whose sound the record shows unresolved (GetSoundByName's 0: fed).
+    pub jb_sounds_fed: usize,
     pub first: Vec<String>,
 }
 
@@ -1814,6 +1844,9 @@ impl Mission {
             playlists: None,
             cues: vec![],
             cue_at: 0,
+            hold_until: None,
+            bound_anim: BTreeMap::new(),
+            unheld: 0,
             zstats: ZStats::default(),
             hw_owner: vec![],
             hw_bound: Default::default(),
@@ -1826,7 +1859,7 @@ impl Mission {
             drawn: None,
             others_after_overlay: 0,
             feed_anims: std::env::var("MZ_FEED_ANIMS")
-                .unwrap_or_else(|_| "camera_jiggle".into())
+                .unwrap_or_else(|_| "camera_jiggle,drop_item".into())
                 .split(',')
                 .filter(|x| !x.is_empty())
                 .map(str::to_string)
@@ -2065,6 +2098,10 @@ impl Mission {
                             if !keep.contains(&a) {
                                 self.z.stop(&mut host, a);
                                 *host.stats.stopped.entry(n.to_string()).or_default() += 1;
+                                // lane M12: its SEAL's anim free to be bound again (a SEAL back in the water)
+                                if let Some(p) = self.bound_anim.remove(&a) {
+                                    self.hw_bound.remove(&p);
+                                }
                             }
                         }
                     }
@@ -2075,25 +2112,52 @@ impl Mission {
                         // on the SEAL's m_wateranimnode: its node argument (250), here a stand-in --
                         // bound to the SEAL whose `[ms] Hw` first held a copy of this anim not yet
                         // bound (records with Hw lines), else by place at its sources' first tick
+                        let mut bound = None;
                         let args = n.contains("ripple_anim").then(|| {
                             let name = format!("#seal{}", self.seal_arg_n).into_bytes();
                             self.seal_arg_n += 1;
                             if let Some(&(p, ref seal, _)) = self.hw_owner.iter().find(|o| o.2 == n && !self.hw_bound.contains(&o.0)) {
                                 self.hw_bound.insert(p);
+                                bound = Some(p);
                                 self.seal_args.insert(name.clone(), seal.clone());
                             } else if !self.hw_owner.is_empty() {
                                 self.hw_unbound += 1;
+                                if std::env::var_os("MZ_HWDBG").is_some() {
+                                    eprintln!("[mz] frame {}: {n} activated, no SEAL's Hw holds a copy not yet bound", rec.frame);
+                                }
                             }
                             host.nodes.named.insert(name.clone(), crate::particles::IDENTITY);
                             vec![exec::Arg::Node(250, host.nodes.id(Place::Named(name)))]
                         });
-                        if self.z.activate(&mut host, a, args).is_some() {
+                        if let Some(c) = self.z.activate(&mut host, a, args) {
                             *host.stats.activated.entry(n.to_string()).or_default() += 1;
+                            if let Some(p) = bound {
+                                self.bound_anim.insert(c, p);
+                            }
                         }
                     }
                 }
                 if !fresh.is_empty() || ours.len() > old {
                     seen.insert(n.to_string());
+                }
+            }
+        }
+        // lane M12: an anim the record's walk ticks no copy of at all -- the game stopped every copy (a
+        // SEAL's ripple when it leaves the water, an AI's script anim when the AI dies: CAiSScript's
+        // leave). Fed, counted (stats.stopped)
+        if !rec.tasks.is_empty() {
+            let mut names: Vec<String> = running.iter().cloned().collect();
+            names.sort();
+            for n in names {
+                if rec.tasks.iter().any(|t| t.0 == n) || called.contains(&n) {
+                    continue;
+                }
+                for a in self.z.task_anims(&n) {
+                    self.z.stop(&mut host, a);
+                    *host.stats.stopped.entry(n.clone()).or_default() += 1;
+                    if let Some(p) = self.bound_anim.remove(&a) {
+                        self.hw_bound.remove(&p);
+                    }
                 }
             }
         }
@@ -2127,7 +2191,11 @@ impl Mission {
         // the lines: per anim in order, and the walk's order
         let theirs: Vec<String> = rec.lines.iter().map(RecLine::key).collect();
         self.stats.lines += theirs.len();
-        self.stats.in_order += mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        let ord = mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+        self.stats.in_order += ord;
+        if ord < theirs.len() && self.stats.order_first.is_none() {
+            self.stats.order_first = Some(format!("frame {}: line {ord} here {:?}, the record's {:?}", rec.frame, mine.get(ord), theirs.get(ord)));
+        }
         let mut per: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
         for l in &mine {
             per.entry(l.split(' ').next().unwrap_or("")).or_default().0.push(l);
@@ -2386,6 +2454,7 @@ impl Mission {
                 _ => None,
             };
             let (pd, mut st) = match here {
+                Some(p) if l.d1 == l.d0 => p,
                 Some(p) => {
                     if p.0 == l.d0 {
                         self.zstats.jb_place.0 += 1;
@@ -2443,6 +2512,23 @@ impl Mission {
                     }
                     total += n as u64;
                     if l.dt.is_some() {
+                        // a SNDNAME CSnd::GetSoundByName did not find (the mission's sound list --
+                        // its LoadSounds sections -- is not modelled): the entry has no sound, a pause
+                        // of 0 -- the same one tick a sound's entry takes here. Taken from the record
+                        // the first time the entry plays (fed, counted)
+                        if let (Some((li, ii)), Some(JsLine::Seq { entry: Some((0, ..)), .. })) =
+                            (j.sequence, l.after.iter().find(|x| matches!(x, JsLine::Seq { .. })))
+                        {
+                            let q = &mut j.playlists[li][ii];
+                            if let Ok(c) = usize::try_from(q.current)
+                                && c < q.entries.len()
+                                && q.entries[c].sound.is_some()
+                            {
+                                q.entries[c].sound = None;
+                                q.voices[c] = None;
+                                self.zstats.jb_sounds_fed += 1;
+                            }
+                        }
                         match Self::jukebox_differs(j, l, &l.after, true) {
                             None => self.zstats.jb_after.0 += 1,
                             Some(d) => {
@@ -2625,6 +2711,12 @@ impl Mission {
     /// The frame's particles after its walk: Particle::Render (RenderWorld's) against `[ms] Pe`,
     /// then Particle::Tick (CCoreState's: the instances, then every source) against `[pt] M`.
     pub fn particle_frame(&mut self, tree: &mut Node, _assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        // lane M12: past the first shot (`first_shot`) the frame's particles, rand stream and jukebox are
+        // not held -- the weapons' sources (muzzle flashes, impacts) and their draws are not modelled
+        if self.hold_until.is_some_and(|h| rec.frame >= h) {
+            self.unheld += 1;
+            return Ok(());
+        }
         use crate::particles::off;
         // the SEALs' ripple nodes (`[ms] Hw`): the last frame's lines that followed its particle
         // tick, then this frame's that precede this one; the anims they hold, for the binding
@@ -2650,7 +2742,11 @@ impl Mission {
         // window's start and the census's A -- the draws before it in the frame)
         if !rec.jb.is_empty() && !self.zn.is_empty() {
             let chain = rec.zp.is_some() && !std::env::var("MZ_RAND").is_ok_and(|v| v == "rec") && self.rand_chain;
-            let a = if chain { self.zp_split(rec).map(|x| x.0) } else { None };
+            // a sound group's pick in the window (CSndGroup::PickSound): the vocal queue's, after the
+            // jukebox in the sound task, or an AI's sound before it -- the census's caller is the same,
+            // so the jukebox's place in such a window is the record's (fed, counted)
+            let picks = rec.zp.as_ref().is_some_and(|(_, _, c)| c.iter().any(|(a, n)| *n > 0 && self.zn.get(a).is_some_and(|x| x.starts_with("_ZN9CSndGroup"))));
+            let a = if chain && !picks { self.zp_split(rec).map(|x| x.0) } else { None };
             self.jb_pending += self.jukebox_frame(rec, a);
         }
         let Some(cam) = rec.cam else { return Ok(()) };
