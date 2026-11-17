@@ -1,126 +1,465 @@
-//! The music's jukebox (lane M11): `CSndJukebox::Tick` (gamez/zsnd/zsnd_jukebox.cpp) as far as its
-//! rand draws go -- `PlayRandom` draws once each call, whether or not a playlist answers, so the
-//! stream's count depends on how often Tick, PlayQueued and Play reach it. Modelled with nothing
-//! playing (no `m_sequence`, no `m_instance`): a branch that would start a sound or a sequence is
-//! refused, and so is a pick: PlayRandom's `sum > r` reads the playlist's weights and the draw's
-//! value, whose place among the frame's other draws (the AI's, before the wind) is not known here.
-//! The weights' sum is fed ([`Jukebox::weight_sum`]): every record so far was made by a port whose
-//! vector<float> push_back stored 0 (decomp ef48ecbd8 fixed it: a const-reference cast bound to a
-//! converted temporary), so its weights were all zero and no pick ever happened -- two draws a tick.
+//! The music's jukebox: `CSndJukebox` (gamez/zsnd/zsnd_jukebox.cpp) with its playlists' sequences
+//! (`CSndSequence`, `CSndSequenceEntry`: zsnd_csndsequence.cpp, zsnd_csndsequenceentry.cpp).
+//!
+//! Lane M11 counted PlayRandom's draws with nothing playing (every record before decomp ef48ecbd8
+//! stored the weights as 0: no pick ever happened). Lane M12 models the whole jukebox: the
+//! playlists read from the mission's `sndjukeboxm.rdr` (`LoadPlaylists`/`LoadMusicLists`: four
+//! intensities, each sequence weighted `1 / n`), PlayRandom's pick from its draw's value (the
+//! caller hands the value: its place in the frame's stream is the census's), the weight cut to a
+//! tenth and NormalizeWeights (f32, in the code's order), the sequence's Tick (pauses run down by
+//! dT, sounds played), Play from a ZAnim music cue (queued behind a sequence, faded), and the
+//! voices as the port's silent sound server answers them: a voice's play command returns handle 0
+//! before the next tick, so `IsPlaying` answers false there -- the IsPlaying branch.
 
-/// The jukebox's statics (`CSndJukebox`): stopped, the intensity's mode, the current mode, the
-/// queued mode and sound, the mode-changed flag, what plays, the playlists' weights' sizes.
+/// One step of a sequence (`CSndSequenceEntry`): a sound played to its end, or a pause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub sound: Option<String>,
+    pub pause: f32,
+}
+
+/// A voice (`CSndInstance`) as the jukebox holds it: its fade time (`IsFading`: above 0) and
+/// whether its play command's reply has come (the handle no longer -1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Voice {
+    pub fade: f32,
+    pub pending: bool,
+}
+
+impl Voice {
+    /// `IsPlaying`: the handle not 0 -- -1 while the play command waits for the server, 0 after
+    /// the port's silent server answers (no voice ever sounds).
+    fn is_playing(&self) -> bool {
+        self.pending
+    }
+    fn is_fading(&self) -> bool {
+        self.fade > 0.0
+    }
+    /// `FadeOut(time)`: the fade time stored (the volume's command needs the handle: the code
+    /// flushes the queue first, which answers it).
+    fn fade_out(&mut self, time: f32) {
+        self.fade = time;
+        self.pending = false;
+    }
+}
+
+/// A sequence (`CSndSequence`): its entries, the current one (-1 before the first), done and
+/// fading; each entry's timer and voice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seq {
+    pub name: String,
+    pub entries: Vec<Entry>,
+    pub current: i32,
+    pub done: bool,
+    pub fading: bool,
+    pub timers: Vec<f32>,
+    pub voices: Vec<Option<Voice>>,
+}
+
+impl Seq {
+    pub fn new(name: String, entries: Vec<Entry>) -> Seq {
+        let n = entries.len();
+        Seq { name, entries, current: -1, done: false, fading: false, timers: vec![0.0; n], voices: vec![None; n] }
+    }
+
+    /// `CSndSequenceEntry::Tick`.
+    fn entry_tick(&mut self, i: usize, dt: f32) -> bool {
+        if self.entries[i].sound.is_some() {
+            match &self.voices[i] {
+                Some(v) if v.is_playing() => false,
+                _ => {
+                    self.voices[i] = None;
+                    true
+                }
+            }
+        } else {
+            self.timers[i] += dt;
+            if self.timers[i] > self.entries[i].pause {
+                self.timers[i] = 0.0;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// `CSndSequenceEntry::Play`: a sound's voice made, its play command queued.
+    fn entry_play(&mut self, i: usize) {
+        if self.entries[i].sound.is_some() {
+            self.voices[i] = Some(Voice { fade: 0.0, pending: true });
+        }
+    }
+
+    /// `CSndSequence::Tick`: whether it is done.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if self.done {
+            return true;
+        }
+        let n = self.entries.len() as i32;
+        if n <= self.current {
+            self.current = 0;
+            self.done = true;
+            return true;
+        }
+        let mut next = true;
+        if self.current != -1 {
+            next = self.entry_tick(self.current as usize, dt);
+        }
+        if next {
+            self.current += 1;
+            if self.current >= n || self.fading {
+                self.done = true;
+                return true;
+            }
+            self.entry_play(self.current as usize);
+        }
+        false
+    }
+
+    pub fn play(&mut self) {
+        self.current = -1;
+        self.done = false;
+        self.fading = false;
+    }
+
+    pub fn stop(&mut self) {
+        if self.current != -1 {
+            // the entry's Stop: its voice stopped and released
+            self.voices[self.current as usize] = None;
+        }
+        self.current = -1;
+        self.done = true;
+        self.fading = false;
+    }
+
+    pub fn is_fading(&self) -> bool {
+        self.current != -1 && self.voices[self.current as usize].as_ref().is_some_and(|v| v.is_fading())
+    }
+
+    pub fn fade_out(&mut self) {
+        if self.current != -1 {
+            let i = self.current as usize;
+            match &mut self.voices[i] {
+                Some(v) => v.fade_out(2.0),
+                None => self.timers[i] = self.entries[i].pause,
+            }
+            self.fading = true;
+        } else {
+            self.stop();
+        }
+    }
+
+    /// The current entry as the record prints it: whether it is a sound, its timer and pause, and
+    /// whether it holds a voice.
+    pub fn current_entry(&self) -> Option<(bool, f32, f32, bool)> {
+        let i = usize::try_from(self.current).ok().filter(|&i| i < self.entries.len())?;
+        Some((self.entries[i].sound.is_some(), self.timers[i], self.entries[i].pause, self.voices[i].is_some()))
+    }
+}
+
+/// The jukebox's statics (`CSndJukebox`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Jukebox {
     pub stopped: bool,
     pub mode: i8,
     pub current: i8,
     pub queued_mode: i8,
-    pub queued: i32,
+    /// The queued sound (`m_queued`): its name, `Some("")` for a sound not named.
+    pub queued: Option<String>,
     pub changed: bool,
-    pub sequence: u32,
-    pub instance: u32,
-    pub weights: [u32; 4],
-    /// The playlists' weights summed (fed: 0.0 for the records made before decomp ef48ecbd8).
-    pub weight_sum: [f32; 4],
+    /// The sequence playing (`m_sequence`): its list and index.
+    pub sequence: Option<(usize, usize)>,
+    /// The jukebox's own voice (`m_instance`: a cue's sound).
+    pub instance: Option<Voice>,
+    pub playlists: [Vec<Seq>; 4],
+    pub weights: [Vec<f32>; 4],
 }
 
+/// What a tick needs from outside: PlayRandom's draws' values, in order (`None`: not known here).
+pub type Draw<'a> = &'a mut dyn FnMut() -> Option<i32>;
+
 impl Jukebox {
-    /// `PlayRandom(mode)`: one draw, then the mode's weights walked for the pick.
-    fn play_random(&mut self, mode: i8, draws: &mut u32) -> Result<(), String> {
+    /// The four intensities' playlists (`LoadPlaylists`: STEALTH, FIGHT, MED_FIGHT, HEAVY_FIGHT
+    /// as 0-3) and their weights (`LoadMusicLists`: `1.0f / size`).
+    pub fn with_playlists(playlists: [Vec<Seq>; 4]) -> Jukebox {
+        let weights = std::array::from_fn(|m| {
+            let n = playlists[m].len();
+            vec![1.0f32 / n as f32; n]
+        });
+        Jukebox { stopped: true, current: -1, queued_mode: -1, playlists, weights, ..Default::default() }
+    }
+
+    fn seq(&mut self) -> Option<&mut Seq> {
+        let (l, i) = self.sequence?;
+        self.playlists[l].get_mut(i)
+    }
+
+    /// `NormalizeWeights(mode)`.
+    fn normalize(&mut self, m: usize) {
+        let w = &mut self.weights[m];
+        let mut total = 0.0f32;
+        for x in w.iter() {
+            total += *x;
+        }
+        if total == 0.0 {
+            let v = 1.0f32 / w.len() as f32;
+            w.iter_mut().for_each(|x| *x = v);
+        } else {
+            let scale = 1.0f32 / total;
+            w.iter_mut().for_each(|x| *x *= scale);
+        }
+    }
+
+    /// `PlayRandom(mode)`: one draw, the weights walked for the pick.
+    fn play_random(&mut self, mode: i8, draws: &mut u32, draw: Draw) -> Result<(), String> {
         *draws += 1;
+        let v = draw().ok_or("PlayRandom's draw: its value not known")?;
+        let r = 4.656613e-10f32 * v as f32;
         let m = mode as usize;
-        // `sum > r` for some weight: r is in [0, 1), so weights summing to 0 never pick
-        if self.weights.get(m).copied().unwrap_or(0) != 0 && self.weight_sum.get(m).copied().unwrap_or(0.0) > 0.0 {
-            return Err(format!("PlayRandom({mode}) over weights summing to {} (the pick reads the draw's value)", self.weight_sum[m]));
+        let mut sum = 0.0f32;
+        for i in 0..self.weights[m].len() {
+            sum += self.weights[m][i];
+            if sum > r {
+                self.weights[m][i] *= 0.1f32;
+                self.normalize(m);
+                if i < self.playlists[m].len() {
+                    self.playlists[m][i].play();
+                    self.instance = None;
+                    self.sequence = Some((m, i));
+                    self.current = if mode > 0 { 2 } else { 0 };
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
 
-    /// `FadeOut`: what plays faded (nothing here).
-    fn fade_out(&mut self) {}
+    /// `FadeOut`.
+    pub fn fade_out(&mut self) {
+        if let Some(s) = self.seq() {
+            if !s.is_fading() {
+                s.fade_out();
+            }
+            return;
+        }
+        if let Some(v) = &mut self.instance
+            && !v.is_fading()
+        {
+            v.fade_out(2.0);
+        }
+    }
 
-    fn clear_queue(&mut self) {
-        self.queued = 0;
+    pub fn clear_queue(&mut self) {
+        self.queued = None;
         self.queued_mode = -1;
     }
 
-    /// `Play(mode, sound)`.
-    fn play(&mut self, m: i8, draws: &mut u32) -> Result<(), String> {
+    /// `Play(mode, sound)`: `sound` the cue's sound by name (None: Play's null, PlayQueued's own).
+    pub fn play(&mut self, m: i8, sound: Option<String>, draws: &mut u32, draw: Draw) -> Result<(), String> {
         if self.current < m {
             self.fade_out();
         }
-        if self.sequence != 0 || self.instance != 0 {
-            return Err("Play while music plays".into());
+        if let Some(s) = self.seq() {
+            if !s.is_fading() {
+                s.fade_out();
+            }
+            if m >= self.queued_mode {
+                self.queued_mode = m;
+                self.queued = sound;
+            }
+            return Ok(());
+        }
+        if let Some(v) = &mut self.instance {
+            if !v.is_fading() {
+                v.fade_out(2.0);
+            }
+            if m >= self.queued_mode {
+                self.queued_mode = m;
+                self.queued = sound;
+            }
+            return Ok(());
         }
         match m {
             0 => {
                 if self.current < 0 {
-                    self.play_random(0, draws)?;
+                    self.play_random(0, draws, draw)?;
                 }
             }
-            1 => {
-                if self.current <= 0 {
-                    return Err("Play(1): a sound would play".into());
+            1 | 3 => {
+                if m == 3 || self.current <= 0 {
+                    if let Some(s) = self.seq() {
+                        s.stop();
+                    }
+                    self.sequence = None;
+                    // the sound's PlaySound: a voice, its play command queued
+                    if sound.is_none() {
+                        return Err(format!("Play({m}) of no sound"));
+                    }
+                    self.instance = Some(Voice { fade: 0.0, pending: true });
+                    self.current = m;
                 }
             }
             2 => {
                 if self.current < 2 {
-                    self.play_random(self.mode, draws)?;
+                    self.play_random(self.mode, draws, draw)?;
                 }
             }
-            3 => return Err("Play(3): a sound would play".into()),
             _ => {}
         }
         Ok(())
     }
 
     /// `PlayQueued`.
-    fn play_queued(&mut self, draws: &mut u32) -> Result<(), String> {
+    fn play_queued(&mut self, draws: &mut u32, draw: Draw) -> Result<(), String> {
         if self.queued_mode > 2 {
-            self.play(self.queued_mode, draws)?;
+            let (m, s) = (self.queued_mode, self.queued.clone());
+            self.play(m, s, draws, draw)?;
             self.clear_queue();
         } else if self.mode > 0 {
-            self.play(2, draws)?;
+            self.play(2, None, draws, draw)?;
         } else if self.queued_mode > 0 {
             if self.queued_mode != 2 {
                 self.fade_out();
-                self.play(self.queued_mode, draws)?;
+                let (m, s) = (self.queued_mode, self.queued.clone());
+                self.play(m, s, draws, draw)?;
                 self.clear_queue();
             } else {
                 self.clear_queue();
             }
         } else if self.mode == 0 {
             self.fade_out();
-            self.play(0, draws)?;
+            self.play(0, None, draws, draw)?;
         }
         Ok(())
     }
 
+    /// The voices' play commands answered (the sound task's flush before the jukebox's tick: the
+    /// port's server replies with handle 0).
+    pub fn answer_voices(&mut self) {
+        if let Some(v) = &mut self.instance {
+            v.pending = false;
+        }
+        for l in self.playlists.iter_mut() {
+            for s in l.iter_mut() {
+                for v in s.voices.iter_mut().flatten() {
+                    v.pending = false;
+                }
+            }
+        }
+    }
+
     /// `Tick(dT)`: the draws it made.
-    pub fn tick(&mut self) -> Result<u32, String> {
+    pub fn tick(&mut self, dt: f32, draw: Draw) -> Result<u32, String> {
         let mut draws = 0;
         if self.stopped {
             return Ok(0);
         }
-        if self.sequence != 0 {
-            return Err("a sequence plays (its Tick not modelled)".into());
-        } else if self.instance != 0 {
-            return Err("an instance plays (IsPlaying not modelled)".into());
-        } else {
+        if let Some(s) = self.seq() {
+            if s.tick(dt) {
+                self.sequence = None;
+                self.current = -1;
+                self.play_queued(&mut draws, draw)?;
+            }
+        } else if self.instance.as_ref().is_some_and(|v| !v.is_playing()) {
             self.current = -1;
-            self.play_queued(&mut draws)?;
+            self.instance = None;
+            self.play_queued(&mut draws, draw)?;
+        } else if self.instance.is_none() {
+            self.current = -1;
+            self.play_queued(&mut draws, draw)?;
         }
         if self.current == 1 && self.mode != 0 {
-            self.play_queued(&mut draws)?;
+            self.play_queued(&mut draws, draw)?;
         }
         if (self.current == -1 || self.current == 0 || (self.current == 2 && self.changed)) && self.mode != 0 {
-            self.play_queued(&mut draws)?;
+            self.play_queued(&mut draws, draw)?;
             self.changed = false;
         } else if (self.current == 2 || self.current == -1) && self.mode == 0 {
             self.fade_out();
-            self.play_queued(&mut draws)?;
+            self.play_queued(&mut draws, draw)?;
         }
         Ok(draws)
+    }
+}
+
+/// The mission's playlists out of its `sndjukeboxm.rdr` (CSndSequence::CreateSequence: each
+/// sequence's items from the third on, a PAUSETIME's real or a SNDNAME's sound).
+pub fn playlists(rdr: &gamez::rdr::Value) -> Result<[Vec<Seq>; 4], String> {
+    use gamez::rdr::Data;
+    let items = |v: &gamez::rdr::Value| -> Vec<gamez::rdr::Value> {
+        match &v.data {
+            Data::Array(a) => a.clone(),
+            _ => vec![],
+        }
+    };
+    let find = |v: &[gamez::rdr::Value], tag: &str| -> Option<gamez::rdr::Value> {
+        let k = v.iter().position(|x| matches!(&x.data, Data::Str(s) if s.eq_ignore_ascii_case(tag.as_bytes())))?;
+        v.get(k + 1).cloned()
+    };
+    let top = items(rdr);
+    let jb = find(&top, "JUKEBOX").ok_or("no JUKEBOX")?;
+    let jb = items(&jb);
+    let mut out: [Vec<Seq>; 4] = Default::default();
+    for (m, tag) in ["STEALTH_MUSIC", "FIGHT_MUSIC", "MED_FIGHT_MUSIC", "HEAVY_FIGHT_MUSIC"].iter().enumerate() {
+        let Some(list) = find(&jb, tag) else { continue };
+        for s in items(&list) {
+            let it = items(&s);
+            let name = find(&it, "SEQ_NAME")
+                .and_then(|v| items(&v).first().cloned())
+                .and_then(|v| if let Data::Str(t) = v.data { Some(String::from_utf8_lossy(&t).into_owned()) } else { None })
+                .unwrap_or_default();
+            let mut entries = vec![];
+            for item in it.iter().skip(2) {
+                let e = items(item);
+                let val = |tag: &str| find(&e, tag).and_then(|v| items(&v).first().cloned());
+                let pause = match val("PAUSETIME") {
+                    Some(v) => match v.data {
+                        Data::Word(w) if v.ty == 2 => f32::from_bits(w),
+                        Data::Word(w) => w as i32 as f32,
+                        _ => 0.0,
+                    },
+                    None => 0.0,
+                };
+                let sound = val("SNDNAME").and_then(|v| if let Data::Str(t) = v.data { Some(String::from_utf8_lossy(&t).into_owned()) } else { None });
+                entries.push(Entry { sound, pause });
+            }
+            out[m].push(Seq::new(name, entries));
+        }
+    }
+    Ok(out)
+}
+
+/// The mission's `sndjukeboxm.rdr` (CMission::Open's: the map's reader archive `readerm.zar`) read
+/// into its playlists.
+pub fn load(files: &mut gamez::files::Files, db: &str) -> Result<[Vec<Seq>; 4], String> {
+    let dir = if db.starts_with("mp") { "mp" } else { "sp" };
+    let b = files.open(&format!("/run/{dir}/{db}/readerm.zar")).ok_or("no readerm.zar")?;
+    let z = gamez::zar::Zar::open(&b, 0, 1).ok_or("readerm.zar")?;
+    let key = z.root.find(b"sndjukeboxm.rdr").ok_or("no sndjukeboxm.rdr")?;
+    let r = gamez::rdr::create(z.fetch(key).ok_or("sndjukeboxm.rdr's data")?).ok_or("sndjukeboxm.rdr")?;
+    playlists(&r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PlayRandom's cut and NormalizeWeights over ten weights of 1/10, the third picked: the port's
+    /// `[ms] Jw` after its first pick (lane M12's trial) -- 0x3de10e10 each, 0x3c340b41 the cut one.
+    #[test]
+    fn cut_and_normalize() {
+        let seqs: Vec<Seq> = (0..10).map(|i| Seq::new(format!("s{i}"), vec![Entry { sound: None, pause: 1.0 }])).collect();
+        let mut j = Jukebox::with_playlists([seqs, vec![], vec![], vec![]]);
+        j.stopped = false;
+        j.mode = 0;
+        // a value whose r lands in the third weight: r = 0.25
+        let v = (0.25f32 / 4.656613e-10f32) as i32;
+        let mut n = 0;
+        j.play(0, None, &mut n, &mut || Some(v)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(j.sequence, Some((0, 2)));
+        let bits: Vec<u32> = j.weights[0].iter().map(|x| x.to_bits()).collect();
+        assert_eq!(bits[2], 0x3c340b41);
+        assert!(bits.iter().enumerate().all(|(i, &b)| i == 2 || b == 0x3de10e10), "{bits:08x?}");
     }
 }

@@ -21,6 +21,7 @@ fn main() {
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("overlays");
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
+        m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
     }
     m.feed_types = std::env::var("MZ_FEED")
         .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
@@ -161,6 +162,9 @@ fn main() {
         r.ents_fed,
         r.pickups_fed
     );
+    for (q, n) in &r.asked {
+        println!("[mz]   INREGION {q}: {n} ticks, {} true", r.asked_true.get(q).copied().unwrap_or(0));
+    }
     for l in &r.first {
         println!("[mz]   {l}");
     }
@@ -168,6 +172,10 @@ fn main() {
     println!(
         "[mz] rand by frame (Zp): particle tick's place {}/{} equal, overlay's {}/{}; others fed {} before the wind, {} after the overlay ({} splits negative); jukebox ticks {}/{} draws equal ({} refused), state {}/{} equal, {} fed (mode/stopped), windows {}/{} equal to Zp's PlayRandom ({} draws computed)",
         z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
+    );
+    println!(
+        "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}",
+        z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1
     );
     for l in &z.first {
         println!("[mz]   {l}");

@@ -197,6 +197,8 @@ pub struct RecFrame {
     pub zp: Option<(u64, u64, Vec<(u32, u64)>)>,
     /// `[ms] Jb` (lane M11): the jukebox's tick: its state and the draws before and after it.
     pub jb: Vec<JbLine>,
+    /// `[ms] Jp` (lane M12): the music asked for during the walk.
+    pub jp: Vec<JpLine>,
     /// The record's command type names (`[fe] C`'s fifth word) and its callers' names (`[ms] Zn`),
     /// gathered into the first walk.
     pub cmd_names: BTreeMap<u16, String>,
@@ -260,6 +262,82 @@ pub struct JbLine {
     pub weights: [u32; 4],
     pub d0: u64,
     pub d1: u64,
+    /// Lane M12: the tick's dT and the queued sound after it (records from rec20v on).
+    pub dt: Option<f32>,
+    pub queued_after: Option<u32>,
+    /// Lane M12: the sequence's and the voice's state before the tick (`[ms] Js`/`Ji` b) and after
+    /// it (a), and every list's weights after a tick that drew (`[ms] Jw`).
+    pub before: Vec<JsLine>,
+    pub after: Vec<JsLine>,
+    pub weights_after: Vec<(usize, Vec<u32>)>,
+}
+
+/// A voice as the jukebox trace prints it: its pointer, handle (-1 while its play command is
+/// queued), flag bits (0x1C) and fade time; `ptr` 0 for none.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct JVoice {
+    pub ptr: u32,
+    pub handle: u32,
+    pub flags: u32,
+    pub fade: f32,
+}
+
+/// `[ms] Js` (the sequence: list, index, m_current, m_done, m_fading, entries; the current entry's
+/// sound pointer, timer, pause and voice) or `[ms] Ji` (the jukebox's own voice).
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsLine {
+    Seq { list: i32, idx: i32, current: i32, done: bool, fading: bool, n: usize, entry: Option<(u32, f32, f32, JVoice)> },
+    Voice(JVoice),
+}
+
+/// `[ms] Jp`: CSndJukebox::Play outside the jukebox's tick (the ZAnim SOUND command's music cue):
+/// the mode, the sound, and the jukebox after it (current mode, queued mode, queued sound, sequence,
+/// voice); `at` the walk's line it followed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JpLine {
+    pub at: usize,
+    /// The frame's jukebox ticks before it (`[ms] Jb` lines of the frame).
+    pub jb_at: usize,
+    pub frame: u32,
+    pub mode: i32,
+    pub sound: u32,
+    pub current: i32,
+    pub queued_mode: i32,
+    pub queued: u32,
+    pub sequence: u32,
+    pub instance: u32,
+}
+
+fn jvoice(w: &[&str]) -> Option<JVoice> {
+    if w.first() == Some(&"0") {
+        return Some(JVoice::default());
+    }
+    Some(JVoice { ptr: hexw(w.first()?)?, handle: hexw(w.get(1)?)?, flags: hexw(w.get(2)?)?, fade: f32::from_bits(hexw(w.get(3)?)?) })
+}
+
+fn js_line(w: &[&str]) -> Option<(char, JsLine)> {
+    // w: [frame, when, ...]
+    let when = w.get(1)?.chars().next()?;
+    if w.len() >= 9 {
+        let entry = if w.get(8) == Some(&"-") || w.len() < 12 {
+            None
+        } else {
+            Some((hexw(w[8])?, f32::from_bits(hexw(w[9])?), f32::from_bits(hexw(w[10])?), jvoice(&w[11..]).unwrap_or_default()))
+        };
+        return Some((
+            when,
+            JsLine::Seq {
+                list: w[2].parse().ok()?,
+                idx: w[3].parse().ok()?,
+                current: w[4].parse().ok()?,
+                done: w[5] == "1",
+                fading: w[6] == "1",
+                n: w[7].parse().ok()?,
+                entry,
+            },
+        ));
+    }
+    None
 }
 
 /// `[pt] M`: the source's pointer, the rand draws before, the dT, its 78 words before; the draws
@@ -326,6 +404,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut cmd_names: BTreeMap<u16, String> = BTreeMap::new();
     let mut zn: BTreeMap<u32, String> = BTreeMap::new();
     let mut zp_seen = false;
+    let mut js_pending: Vec<JsLine> = vec![];
     let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
         buf.clear();
@@ -400,6 +479,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if !started {
                 // the front end's frames: what they gathered is not the mission's
                 cur.jb.clear();
+                cur.jp.clear();
                 cur.hw.clear();
                 cur.census.clear();
                 continue;
@@ -542,6 +622,55 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                     .collect();
                 out.last_mut().unwrap().zp = Some((d, st, callers));
             }
+        } else if let Some(r) = l.strip_prefix("[ms] Js ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if let Some((when, js)) = js_line(&w) {
+                match when {
+                    'b' => js_pending.push(js),
+                    'a' => {
+                        if let Some(j) = cur.jb.last_mut() {
+                            j.after.push(js)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] Ji ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() >= 3
+                && let Some(v) = jvoice(&w[2..])
+            {
+                match w[1] {
+                    "b" => js_pending.push(JsLine::Voice(v)),
+                    "a" => {
+                        if let Some(j) = cur.jb.last_mut() {
+                            j.after.push(JsLine::Voice(v))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] Jw ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if let (Some(j), Some(list)) = (cur.jb.last_mut(), w.get(1).and_then(|x| x.parse().ok())) {
+                j.weights_after.push((list, w[2..].iter().filter_map(|x| hexw(x)).collect()));
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] Jp ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() >= 9 {
+                cur.jp.push(JpLine {
+                    at: cur.lines.len(),
+                    jb_at: cur.jb.len(),
+                    frame: w[0].parse().unwrap_or(0),
+                    mode: w[1].parse().unwrap_or(0),
+                    sound: hexw(w[2]).unwrap_or(0),
+                    current: w[4].parse().unwrap_or(0),
+                    queued_mode: w[5].parse().unwrap_or(0),
+                    queued: hexw(w[6]).unwrap_or(0),
+                    sequence: hexw(w[7]).unwrap_or(0),
+                    instance: hexw(w[8]).unwrap_or(0),
+                });
+            }
         } else if let Some(r) = l.strip_prefix("[ms] Jb ") {
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() >= 14 {
@@ -556,6 +685,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                     weights: std::array::from_fn(|k| w[8 + k].parse().unwrap_or(0)),
                     d0: u64::from_str_radix(w[12], 16).unwrap_or(0),
                     d1: u64::from_str_radix(w[13], 16).unwrap_or(0),
+                    dt: w.get(14).and_then(|x| hexw(x)).map(f32::from_bits),
+                    queued_after: w.get(15).and_then(|x| hexw(x)),
+                    before: std::mem::take(&mut js_pending),
+                    after: vec![],
+                    weights_after: vec![],
                 });
             }
         } else if let Some(r) = l.strip_prefix("[ms] Zn ") {
@@ -952,6 +1086,9 @@ pub struct MHost<'a> {
     pub inregion: Option<u16>,
     pub wind: u16,
     pub rstats: &'a mut RStats,
+    /// Lane M12: the walk's music cues (a SOUND command's CSndJukebox::Play: the mode, the sound's
+    /// name), handed to the jukebox after the walk.
+    pub cues: Vec<(i8, Option<String>)>,
 }
 
 impl MHost<'_> {
@@ -1244,6 +1381,17 @@ impl Host for MHost<'_> {
         let Some(a) = z.cur_anim else { return false };
         z.anim_name(a).is_some_and(|n| self.feed_anims.iter().any(|f| f.as_bytes() == n))
     }
+    fn sound(&mut self, z: &mut Zanim, a: usize, pc: usize) {
+        // zAnimSoundTick's music: flag 0x80 starts the sound (GetSoundRef: flag 1 takes a node
+        // instead), 0x400 as CSndJukebox::Play(1), 0x800 as Play(3)
+        let b = &z.anims[a].seq;
+        let flags = u16::from_le_bytes([b[pc + 4], b[pc + 5]]);
+        if flags & 1 != 0 || flags & 0x80 == 0 || flags & 0xC00 == 0 {
+            return;
+        }
+        let name = z.name(a, b[pc + 6] as usize).map(|n| String::from_utf8_lossy(n).into_owned());
+        self.cues.push((if flags & 0x400 != 0 { 1 } else { 3 }, name));
+    }
     fn other_begin(&mut self, z: &mut Zanim, ty: u16, pc: usize) -> bool {
         // a begin that draws from rand (WAIT's range): the record's drawn value, from its [fe] R
         let Some((name, seq, rel)) = z.cur_cmd() else { return false };
@@ -1355,6 +1503,11 @@ pub struct RStats {
     /// Census inputs fed: entities' places, teams and life, pickups' places and weapons.
     pub ents_fed: usize,
     pub pickups_fed: usize,
+    /// What the ticks asked: "<region> <kind> <subject>" and how often (the subject the entity's
+    /// name, the team mask or the weapon's id).
+    pub asked: BTreeMap<String, usize>,
+    /// Those that answered true, and how often.
+    pub asked_true: BTreeMap<String, usize>,
     pub first: Vec<String>,
 }
 
@@ -1390,6 +1543,11 @@ impl MHost<'_> {
         let c = &self.rec.census[ci];
         let locs = &self.census[ci];
         *self.rstats.ticks.entry(kind).or_default() += 1;
+        let subject = match kind {
+            1 => z.name(a, u16::from_le_bytes([rec[0x12], rec[0x13]]) as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
+            _ => format!("{:#x}", w(0x10)),
+        };
+        *self.rstats.asked.entry(format!("{} {kind} {subject}", region.name)).or_default() += 1;
         let r = match kind {
             1 => {
                 let ni = u16::from_le_bytes([rec[0x12], rec[0x13]]) as usize;
@@ -1439,6 +1597,7 @@ impl MHost<'_> {
         };
         if r {
             self.rstats.true_ticks += 1;
+            *self.rstats.asked_true.entry(format!("{} {kind} {subject}", region.name)).or_default() += 1;
         }
         Ok(r)
     }
@@ -1533,6 +1692,11 @@ pub struct Mission {
     pub hw_pending: Vec<HwLine>,
     /// The jukebox's draws since the last particle tick.
     pub jb_pending: u64,
+    /// Lane M12: the mission's playlists (`set_playlists`: sndjukeboxm.rdr), the walk's music cues
+    /// not yet handed to the jukebox, the record's Jp lines seen.
+    pub playlists: Option<[Vec<crate::jukebox::Seq>; 4]>,
+    pub cues: Vec<(i8, Option<String>)>,
+    pub cue_at: usize,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -1556,6 +1720,19 @@ pub struct ZStats {
     pub jb_fed: usize,
     pub jb_window: (usize, usize),
     pub jb_draws: u64,
+    /// Lane M12: the state after each tick (sequence, entry, voice, queue) equal / differing; the
+    /// weights after a draw (`[ms] Jw`, per list); the first draw's place computed equal /
+    /// differing, and taken from the record (a window of several frames); the picks made; the
+    /// walk's music cues (Play) held to `[ms] Jp`.
+    pub jb_after: (usize, usize),
+    pub jb_weights: (usize, usize),
+    pub jb_place: (usize, usize),
+    pub jb_place_fed: usize,
+    pub jb_picks: usize,
+    pub jb_cues: (usize, usize),
+    pub jb_cues_unheld: usize,
+    /// The tick's dT: the walk's, and the line's where they differ (fed).
+    pub jb_dt: (usize, usize),
     pub first: Vec<String>,
 }
 
@@ -1634,6 +1811,9 @@ impl Mission {
             zp_b: BTreeMap::new(),
             zp_pending: BTreeMap::new(),
             jukebox: None,
+            playlists: None,
+            cues: vec![],
+            cue_at: 0,
             zstats: ZStats::default(),
             hw_owner: vec![],
             hw_bound: Default::default(),
@@ -1674,6 +1854,7 @@ impl Mission {
             inregion: None,
             wind: u16::MAX,
             rstats: &mut m.rstats,
+            cues: vec![],
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -1815,6 +1996,7 @@ impl Mission {
             inregion,
             wind,
             rstats: &mut self.rstats,
+            cues: vec![],
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
@@ -1930,6 +2112,7 @@ impl Mission {
         let _ = start;
         self.z.sched_tick(&mut host, rec.dt);
         let made = std::mem::take(&mut host.new_sources);
+        self.cues.extend(std::mem::take(&mut host.cues));
         let mine = std::mem::take(self.z.trace.as_mut().unwrap());
         self.feed_types = feed;
         self.feed_anims = fanims;
@@ -2046,49 +2229,211 @@ impl Mission {
         o
     }
 
-    /// The jukebox's ticks of the frame (`[ms] Jb`): the model's state held to the line's before
-    /// each tick -- the mode and the stopped flag the game's code sets fed where they differ -- then
-    /// `Jukebox::tick`'s draws against the line's. The draws modelled (refused ticks: the record's).
-    fn jukebox_frame(&mut self, rec: &RecFrame) -> u64 {
+    /// The jukebox as the record's state lines show it, against this side's: `None` when they
+    /// agree, else what differs. `lines` a tick's `[ms] Js`/`Ji` (before or after it).
+    fn jukebox_differs(j: &crate::jukebox::Jukebox, l: &JbLine, lines: &[JsLine], after: bool) -> Option<String> {
+        let seq_line = lines.iter().find_map(|x| if let JsLine::Seq { .. } = x { Some(x) } else { None });
+        let voice_line = lines.iter().find_map(|x| if let JsLine::Voice(v) = x { Some(v) } else { None });
+        if !after && (j.current as i32 != l.current || j.queued_mode as i32 != l.queued || j.sequence.is_some() != (l.sequence != 0) || j.instance.is_some() != (l.instance != 0)) {
+            return Some(format!(
+                "current {} queued {} sequence {:?} voice {} here, {} {} {:x} {:x} the record's",
+                j.current, j.queued_mode, j.sequence, j.instance.is_some(), l.current, l.queued, l.sequence, l.instance
+            ));
+        }
+        if l.dt.is_none() {
+            // lane M11's records: no Js / Ji lines
+            return None;
+        }
+        if after && j.queued.is_some() != l.queued_after.is_some_and(|q| q != 0) {
+            return Some(format!("queued {:?} here, {:x?} the record's", j.queued, l.queued_after));
+        }
+        match (j.sequence, seq_line) {
+            (None, None) => {}
+            (Some((li, ii)), Some(JsLine::Seq { list, idx, current, done, fading, n, entry })) => {
+                let q = &j.playlists[li][ii];
+                if li as i32 != *list || ii as i32 != *idx || q.current != *current || q.done != *done || q.fading != *fading || q.entries.len() != *n {
+                    return Some(format!(
+                        "sequence {li}:{ii} at {} done {} fading {} of {} here, {list}:{idx} at {current} done {done} fading {fading} of {n} the record's",
+                        q.current, q.done, q.fading, q.entries.len()
+                    ));
+                }
+                match (q.current_entry(), entry) {
+                    (None, None) => {}
+                    (Some((snd, t, p, v)), Some((sp, rt, rp, rv))) => {
+                        let rvoice = rv.ptr != 0;
+                        if snd != (*sp != 0) || t.to_bits() != rt.to_bits() || p.to_bits() != rp.to_bits() || v != rvoice {
+                            return Some(format!("entry sound {snd} timer {t} pause {p} voice {v} here, {sp:x} {rt} {rp} {rvoice} the record's"));
+                        }
+                        if let Some(vv) = q.voices[q.current as usize].as_ref() {
+                            if vv.pending != (rv.handle == 0xffff_ffff) || vv.fade.to_bits() != rv.fade.to_bits() {
+                                return Some(format!("entry voice {vv:?} here, {rv:?} the record's"));
+                            }
+                        }
+                    }
+                    (m, r) => return Some(format!("entry {m:?} here, {r:?} the record's")),
+                }
+            }
+            (m, r) => return Some(format!("sequence {m:?} here, {r:?} the record's")),
+        }
+        match (&j.instance, voice_line) {
+            (None, None) => {}
+            (Some(v), Some(rv)) if v.pending == (rv.handle == 0xffff_ffff) && v.fade.to_bits() == rv.fade.to_bits() => {}
+            (m, r) => return Some(format!("voice {m:?} here, {r:?} the record's")),
+        }
+        None
+    }
+
+    /// The walk's music cues before the jukebox's tick `k` of the frame (the record's `[ms] Jp`
+    /// lines say where), each held to its Jp line.
+    fn jukebox_cues(&mut self, rec: &RecFrame, k: usize) {
+        if rec.jp.is_empty() {
+            // a record without Jp lines (lane M11's): the cues played before the frame's first tick
+            while !self.cues.is_empty() && k == 0 {
+                let (m, name) = self.cues.remove(0);
+                if let Some(j) = self.jukebox.as_mut() {
+                    let mut n = 0;
+                    if let Err(e) = j.play(m, name, &mut n, &mut || None) {
+                        self.zstats.note(format!("frame {}: the cue Play({m}): {e}", rec.frame));
+                        self.zstats.jb_cues.1 += 1;
+                    } else {
+                        self.zstats.jb_cues_unheld += 1;
+                    }
+                }
+            }
+            return;
+        }
+        while self.cue_at < rec.jp.len() && rec.jp[self.cue_at].jb_at <= k && !self.cues.is_empty() {
+            let (m, name) = self.cues.remove(0);
+            let jp = &rec.jp[self.cue_at];
+            self.cue_at += 1;
+            let Some(j) = self.jukebox.as_mut() else { continue };
+            let mut n = 0;
+            let r = j.play(m, name, &mut n, &mut || None);
+            let ok = r.is_ok()
+                && jp.mode == m as i32
+                && j.current as i32 == jp.current
+                && j.queued_mode as i32 == jp.queued_mode
+                && j.queued.is_some() == (jp.queued != 0)
+                && j.sequence.is_some() == (jp.sequence != 0)
+                && j.instance.is_some() == (jp.instance != 0);
+            if ok {
+                self.zstats.jb_cues.0 += 1;
+            } else {
+                self.zstats.jb_cues.1 += 1;
+                let f = format!("frame {}: the cue Play({m}) {r:?} left current {} queued {} here, the record's {jp:?}", rec.frame, j.current, j.queued_mode);
+                self.zstats.note(f);
+            }
+        }
+    }
+
+    /// The jukebox's ticks of the frame (`[ms] Jb`), lane M12: the jukebox made at its first line
+    /// (the mission's playlists, weighted `1 / n` -- zero for a record whose port stored every float
+    /// weight as 0, lane M11's: it has no dT on its lines), the mode and the stopped flag the game's
+    /// code sets (SetIntensity, Start/Stop) fed where they differ, the walk's music cues played
+    /// (`jukebox_cues`), the voices answered (the sound task's flush before the tick), its state held
+    /// to the record's (`[ms] Js`/`Ji`), then `Jukebox::tick` -- PlayRandom's draws given their
+    /// values from the stream at their place: `a` the draws of others before the jukebox in this
+    /// window (the census's split, `zp_split`), known when the window is this frame's alone; else
+    /// the place is the record's (fed, counted). After the tick the draws, the state, the weights
+    /// (`[ms] Jw`) and the place against the record's. MZ_NC=jbplace: every draw one place early.
+    fn jukebox_frame(&mut self, rec: &RecFrame, a: Option<u64>) -> u64 {
         let mut total = 0;
-        for l in &rec.jb {
-            let line = crate::jukebox::Jukebox {
-                stopped: l.stopped,
-                mode: l.mode as i8,
-                current: l.current as i8,
-                queued_mode: l.queued as i8,
-                queued: 0,
-                changed: l.changed,
-                sequence: l.sequence,
-                instance: l.instance,
-                weights: l.weights,
-                // the records' port stored every float weight as 0 (fed; decomp ef48ecbd8)
-                weight_sum: [0.0; 4],
-            };
-            let j = self.jukebox.get_or_insert_with(|| {
+        let nc_place = std::env::var("MZ_NC").is_ok_and(|v| v == "jbplace");
+        let mut place: Option<(u64, u64)> = a.filter(|_| self.jb_pending == 0).map(|a| (self.ps.rand.draws + a, crate::tick::lcg_jump(self.ps.rand.state, a)));
+        let mut prev_d1: Option<u64> = None;
+        for (k, l) in rec.jb.iter().enumerate() {
+            if self.jukebox.is_none() {
+                let mut j = crate::jukebox::Jukebox::with_playlists(self.playlists.clone().unwrap_or_default());
+                if l.dt.is_none() || std::env::var("MZ_NC").is_ok_and(|v| v == "jbzero") {
+                    // lane M11's records: the port's push_back stored 0 for every weight (MZ_NC=jbzero:
+                    // so on any record, a negative control)
+                    j.weights = std::array::from_fn(|m| vec![0.0; j.weights[m].len()]);
+                }
+                let sizes: [u32; 4] = std::array::from_fn(|m| j.weights[m].len() as u32);
+                if sizes != l.weights {
+                    self.zstats.note(format!("frame {}: the playlists' sizes {sizes:?} here, {:?} the record's", rec.frame, l.weights));
+                    self.zstats.jb_state.1 += 1;
+                }
+                j.stopped = l.stopped;
+                j.mode = l.mode as i8;
+                j.current = l.current as i8;
+                j.queued_mode = l.queued as i8;
+                j.changed = l.changed;
                 self.zstats.jb_fed += 1;
-                line.clone()
-            });
-            if j.mode != line.mode || j.stopped != line.stopped || j.changed != line.changed {
+                self.jukebox = Some(j);
+            }
+            self.jukebox_cues(rec, k);
+            let j = self.jukebox.as_mut().unwrap();
+            if j.mode as i32 != l.mode || j.stopped != l.stopped || j.changed != l.changed {
                 // SetIntensity (the mode, its changed flag), Start / Stop
-                j.mode = line.mode;
-                j.stopped = line.stopped;
-                j.changed = line.changed;
+                j.mode = l.mode as i8;
+                j.stopped = l.stopped;
+                j.changed = l.changed;
                 self.zstats.jb_fed += 1;
             }
-            let mut mine = j.clone();
-            mine.queued = 0;
-            if mine == line {
-                self.zstats.jb_state.0 += 1;
-            } else {
-                self.zstats.jb_state.1 += 1;
-                let f = format!("frame {}: the jukebox before its tick {:?} here, {:?} the record's", rec.frame, j, line);
-                self.zstats.note(f);
-                *j = line.clone();
+            j.answer_voices();
+            match Self::jukebox_differs(j, l, &l.before, false) {
+                None => self.zstats.jb_state.0 += 1,
+                Some(d) => {
+                    self.zstats.jb_state.1 += 1;
+                    self.zstats.note(format!("frame {}: the jukebox before its tick: {d}", rec.frame));
+                }
+            }
+            // the place of the tick's first draw
+            let here = match (place, prev_d1) {
+                (Some(p), Some(d1)) if k > 0 && d1 == l.d0 => Some(p),
+                (Some(p), None) if k == 0 => Some(p),
+                _ => None,
+            };
+            let (pd, mut st) = match here {
+                Some(p) => {
+                    if p.0 == l.d0 {
+                        self.zstats.jb_place.0 += 1;
+                    } else {
+                        self.zstats.jb_place.1 += 1;
+                        self.zstats.note(format!("frame {}: the jukebox's first draw at {} here, {} the record's", rec.frame, p.0, l.d0));
+                    }
+                    p
+                }
+                None => {
+                    // the place is the record's (a window of several frames: the others' order
+                    // among them is not split)
+                    if l.d1 > l.d0 {
+                        self.zstats.jb_place_fed += 1;
+                    }
+                    (l.d0, crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws)))
+                }
+            };
+            if nc_place {
+                st = crate::tick::lcg_jump(st, u64::MAX);
             }
             let want = l.d1 - l.d0;
-            match j.tick() {
+            // CSnd::Tick's dT: the walk's (the frame's dT), else the line's (fed, counted)
+            let dt = match l.dt {
+                Some(d) if d.to_bits() == rec.dt.to_bits() => {
+                    self.zstats.jb_dt.0 += 1;
+                    rec.dt
+                }
+                Some(d) => {
+                    self.zstats.jb_dt.1 += 1;
+                    d
+                }
+                None => rec.dt,
+            };
+            let mut drawn = 0u64;
+            let r = {
+                let mut draw = || {
+                    st = st.wrapping_mul(crate::tick::LCG_A).wrapping_add(1);
+                    drawn += 1;
+                    Some(((st >> 32) & 0x7FFF_FFFF) as i32)
+                };
+                j.tick(dt, &mut draw)
+            };
+            place = Some((pd + drawn, st));
+            prev_d1 = Some(l.d1);
+            match r {
                 Ok(n) => {
+                    self.zstats.jb_picks += j.sequence.is_some() as usize * n.min(1) as usize;
                     if n as u64 == want {
                         self.zstats.jb.0 += 1;
                     } else {
@@ -2097,16 +2442,36 @@ impl Mission {
                         self.zstats.note(f);
                     }
                     total += n as u64;
+                    if l.dt.is_some() {
+                        match Self::jukebox_differs(j, l, &l.after, true) {
+                            None => self.zstats.jb_after.0 += 1,
+                            Some(d) => {
+                                self.zstats.jb_after.1 += 1;
+                                self.zstats.note(format!("frame {}: the jukebox after its tick: {d}", rec.frame));
+                            }
+                        }
+                        for (list, w) in &l.weights_after {
+                            let mine: Vec<u32> = j.weights.get(*list).map(|v| v.iter().map(|x| x.to_bits()).collect()).unwrap_or_default();
+                            if &mine == w {
+                                self.zstats.jb_weights.0 += 1;
+                            } else {
+                                self.zstats.jb_weights.1 += 1;
+                                self.zstats.note(format!("frame {}: list {list}'s weights {mine:08x?} here, {w:08x?} the record's", rec.frame));
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     self.zstats.jb_refused += 1;
                     let f = format!("frame {}: the jukebox refused: {e}", rec.frame);
                     self.zstats.note(f);
-                    *j = line;
                     total += want;
                 }
             }
         }
+        // cues after the frame's last tick
+        self.jukebox_cues(rec, rec.jb.len());
+        self.cue_at = 0;
         self.zstats.jb_draws += total;
         total
     }
@@ -2131,6 +2496,43 @@ impl Mission {
     /// overlay window (Zc: B of the last overlay frame, every frame's since, A of this one) less
     /// the earlier windows' are this frame's A, its Zp count less A its B. MZ_NC=zporder: the
     /// others all placed after the wind (a negative control).
+    /// The census's split of a window's others (`zp_window`'s algebra, unchanged): the draws
+    /// before the wind (A), after the overlay (B), the next window's B by caller, the callers whose
+    /// split came out negative. MZ_NC=zporder: the others all after the wind.
+    fn zp_split(&self, rec: &RecFrame) -> Option<(u64, u64, Option<BTreeMap<String, u64>>, Vec<String>)> {
+        let (_, _, callers) = rec.zp.as_ref()?;
+        let zp = self.zp_others(callers);
+        let (mut a, mut b) = (0u64, 0u64);
+        let mut bad = vec![];
+        let mut nbo = None;
+        if rec.zr.is_some() {
+            let zc = self.zp_others(&rec.zc);
+            let mut nb = BTreeMap::new();
+            let keys: std::collections::BTreeSet<String> = zp.keys().chain(zc.keys()).chain(self.zp_b.keys()).chain(self.zp_pending.keys()).cloned().collect();
+            for k in keys {
+                let g = |m: &BTreeMap<String, u64>| m.get(&k).copied().unwrap_or(0) as i64;
+                let ac = g(&zc) - g(&self.zp_b) - g(&self.zp_pending);
+                let bc = g(&zp) - ac;
+                if ac < 0 || bc < 0 {
+                    bad.push(format!("frame {}: {k}: {ac} draws before the wind, {bc} after the overlay", rec.frame));
+                }
+                a += ac.max(0) as u64;
+                b += bc.max(0) as u64;
+                if bc > 0 {
+                    nb.insert(k, bc as u64);
+                }
+            }
+            nbo = Some(nb);
+        } else {
+            a = zp.values().sum();
+        }
+        if std::env::var("MZ_NC").is_ok_and(|v| v == "zporder") {
+            b += a;
+            a = 0;
+        }
+        Some((a, b, nbo, bad))
+    }
+
     fn zp_window(&mut self, rec: &RecFrame) {
         let Some((zd, zst, callers)) = rec.zp.clone() else { return };
         let zp = self.zp_others(&callers);
@@ -2145,37 +2547,21 @@ impl Mission {
             let f = format!("frame {}: the jukebox's draws {jb} here, Zp's {jb_rec}", rec.frame);
             self.zstats.note(f);
         }
-        let (mut a, mut b) = (0u64, 0u64);
-        if rec.zr.is_some() {
-            let zc = self.zp_others(&rec.zc);
-            let mut nb = BTreeMap::new();
-            let keys: std::collections::BTreeSet<String> = zp.keys().chain(zc.keys()).chain(self.zp_b.keys()).chain(self.zp_pending.keys()).cloned().collect();
-            for k in keys {
-                let g = |m: &BTreeMap<String, u64>| m.get(&k).copied().unwrap_or(0) as i64;
-                let ac = g(&zc) - g(&self.zp_b) - g(&self.zp_pending);
-                let bc = g(&zp) - ac;
-                if ac < 0 || bc < 0 {
-                    self.zstats.split_bad += 1;
-                    let f = format!("frame {}: {k}: {ac} draws before the wind, {bc} after the overlay", rec.frame);
-                    self.zstats.note(f);
-                }
-                a += ac.max(0) as u64;
-                b += bc.max(0) as u64;
-                if bc > 0 {
-                    nb.insert(k, bc as u64);
-                }
-            }
-            self.zp_b = nb;
-            self.zp_pending.clear();
-        } else {
-            for (k, v) in &zp {
-                *self.zp_pending.entry(k.clone()).or_default() += v;
-            }
-            a = zp.values().sum();
+        let (a, b, nb, bad) = self.zp_split(rec).unwrap();
+        for f in bad {
+            self.zstats.split_bad += 1;
+            self.zstats.note(f);
         }
-        if std::env::var("MZ_NC").is_ok_and(|v| v == "zporder") {
-            b += a;
-            a = 0;
+        match nb {
+            Some(nb) => {
+                self.zp_b = nb;
+                self.zp_pending.clear();
+            }
+            None => {
+                for (k, v) in &zp {
+                    *self.zp_pending.entry(k.clone()).or_default() += v;
+                }
+            }
         }
         self.zstats.fed_a += a;
         self.zstats.fed_b += b;
@@ -2225,6 +2611,11 @@ impl Mission {
         self.aimaps = Some(m);
     }
 
+    /// The mission's jukebox playlists (`crate::jukebox::playlists` of its sndjukeboxm.rdr).
+    pub fn set_playlists(&mut self, p: [Vec<crate::jukebox::Seq>; 4]) {
+        self.playlists = Some(p);
+    }
+
     /// The image's tables the particles read: func_0032AB20's range defaults, SetDynamicLOD's.
     pub fn set_image(&mut self, ftscore: &overlay::Overlay) {
         self.ps.defaults = crate::particles::range_defaults(ftscore);
@@ -2255,8 +2646,12 @@ impl Mission {
         }
         self.hw_pending = hw_after;
         // the jukebox's ticks (`[ms] Jb`, the sound task's: before this frame's RenderWorld)
+        // (lane M12: with the window this frame's alone, the place of its first draw is the
+        // window's start and the census's A -- the draws before it in the frame)
         if !rec.jb.is_empty() && !self.zn.is_empty() {
-            self.jb_pending += self.jukebox_frame(rec);
+            let chain = rec.zp.is_some() && !std::env::var("MZ_RAND").is_ok_and(|v| v == "rec") && self.rand_chain;
+            let a = if chain { self.zp_split(rec).map(|x| x.0) } else { None };
+            self.jb_pending += self.jukebox_frame(rec, a);
         }
         let Some(cam) = rec.cam else { return Ok(()) };
         if std::env::var("MZ_PT").is_ok_and(|v| v == "0") {

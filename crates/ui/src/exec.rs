@@ -106,6 +106,9 @@ pub trait Host {
         None
     }
     /// A begin this module does not run: whether the host took it (else refused).
+    /// A SOUND command's tick (`zAnimSoundTick`, the anim `a`'s record at `pc`): nothing here --
+    /// a host that models the music hears its cues (flags 0x400/0x800: CSndJukebox::Play).
+    fn sound(&mut self, _z: &mut Zanim, _a: usize, _pc: usize) {}
     fn other_begin(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) -> bool {
         false
     }
@@ -1551,7 +1554,12 @@ impl Zanim {
     fn cmd(&mut self, host: &mut dyn Host, ty: u16, pc: usize, dt: &mut f32) -> bool {
         let a = self.cur_anim.unwrap();
         match ty {
-            ty::QUAD_ALIGN | ty::SOUND | ty::DEBUG => true,
+            ty::QUAD_ALIGN | ty::DEBUG => true,
+            ty::SOUND => {
+                // zAnimSoundTick: always done; the host hears the command (lane M12: its music cues)
+                host.sound(self, a, pc);
+                true
+            }
             ty::FAIL => false,
             ty::IF => self.if_tick(host, dt),
             ty::ELSEIF | ty::ELSE => {

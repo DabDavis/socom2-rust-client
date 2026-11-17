@@ -44,6 +44,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).ok()?);
+        m.set_playlists(client::jukebox::load(&mut files, "m51").ok()?);
     }
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
     let census = rec.iter().any(|f| !f.census.is_empty());
@@ -155,7 +156,31 @@ fn mzanim_record() {
             assert!(rs.ticks.len() == 3 && rs.locs.0 > 0 && rs.locs.1 == 0, "{d}: INREGION / m_mapLoc");
             assert!(p.seals_bound > 0 && r.hw_unbound == 0, "{d}: the ripple nodes");
             assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 1, "{d}: the rand stream by frame");
-            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0, "{d}: the jukebox's draws");
+            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0 && z.jb_refused == 0, "{d}: the jukebox's draws");
+            // lane M12: the whole jukebox -- its state before and after each tick, the weights after
+            // each pick, the first draw's place, the walk's music cues
+            println!(
+                "{d}: jukebox (M12): state before {}/{}, after {}/{}, weights {}/{}, place {}/{} computed ({} from the record), {} picks, cues {}/{} ({} without Jp), dT the walk's {} / the line's {}",
+                z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1,
+                z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1
+            );
+            assert!(z.jb_state.1 == 0 && z.jb_after.1 == 0 && z.jb_weights.1 == 0 && z.jb_place.1 == 0 && z.jb_cues.1 == 0, "{d}: the jukebox's state");
+            let m12 = z.jb_after.0 > 0;
+            if m12 {
+                // lane M12's walk enters the regions: INREGION answers true on real ticks
+                println!("{d}: INREGION true on {} ticks; asked {:?}", rs.true_ticks, rs.asked_true);
+                assert!(rs.true_ticks > 0, "{d}: the walk should enter a region");
+                assert!(z.jb_picks > 0 && z.jb_weights.0 > 0 && z.jb_place.0 > 0, "{d}: the jukebox's picks");
+                // negative controls: each pick's draw one place early; the weights zero (lane M11's port)
+                for nc in ["jbplace", "jbzero"] {
+                    unsafe { std::env::set_var("MZ_NC", nc) };
+                    let n = run(dir, false, false).unwrap();
+                    let bad = n.z.jb.1 + n.z.jb_after.1 + n.z.jb_weights.1 + n.z.jb_state.1;
+                    println!("{d}: negative control {nc}: jukebox ticks {} draws differ, {} states after, {} weights, {} before", n.z.jb.1, n.z.jb_after.1, n.z.jb_weights.1, n.z.jb_state.1);
+                    assert!(bad > 0, "{d}: the {nc} control should differ");
+                }
+                unsafe { std::env::remove_var("MZ_NC") };
+            }
             // negative controls: a team's test passing any live entity (the enemies stand in the
             // SEALs' regions); GetLocation over the first map alone; the others' draws all after
             // the overlay; the ripple node a frame early
