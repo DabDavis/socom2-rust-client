@@ -82,6 +82,11 @@ struct Scene {
     chars: Option<chars::Chars>,
     /// The HUD's draws from the record's `[hd]` leaves (`hud.rs`).
     hud: hud::Hud,
+    /// The mission's AI maps (`sim::aimap`: the shade's GetInterpolatedShadow), read at the load.
+    aimaps: Option<sim::aimap::AiMaps>,
+    /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
+    /// the frame's move reaches the node).
+    seal_prev: std::collections::HashMap<String, [f32; 3]>,
 }
 
 /// Seconds spent in each stage of a frame.
@@ -129,6 +134,8 @@ impl Scene {
             from_menus: false,
             rec_frame: None,
             hud: hud::Hud::default(),
+            aimaps: None,
+            seal_prev: Default::default(),
             chars: None,
         };
         s.hook();
@@ -207,6 +214,10 @@ impl Scene {
             }
         }
         self.chars = chars::Chars::new(&mut self.files, &self.ovl, &self.engine.assets, &db);
+        self.aimaps = sim::aimap::AiMaps::load(&mut self.files, &db, &self.ovl.zsealetc)
+            .map_err(|e| eprintln!("{name}: the AI maps: {e}"))
+            .ok();
+        self.seal_prev.clear();
         self.gpu.lock().unwrap().reset();
         self.hook();
         Ok(self.default_camera())
@@ -446,9 +457,18 @@ impl Scene {
                 eprintln!("[ms] frame {}: {}: {e}", f.frame_number, r.name);
                 continue;
             }
-            // the shade the tick's ground test left (tick state: the record's; MSTART_SHADE=name:v
-            // overrides one SEAL's)
-            p.0.seal.node.shade = r.shade.unwrap_or(-1);
+            // the shade the tick's ground test left: computed (client::tick::seal_shade, the AI
+            // map's GetInterpolatedShadow at the node's place on the frame before) on a frame the
+            // record says the SEAL's ground test has run (a0 not -1: which entities tick is the
+            // simulation's, not this side's); MSTART_A0=rec the record's value; MSTART_SHADE=name:v
+            // overrides one SEAL's
+            let pos = [r.matrix[12], r.matrix[13], r.matrix[14]];
+            let prev = self.seal_prev.insert(r.name.clone(), pos).unwrap_or(pos);
+            let fed = std::env::var("MSTART_A0").is_ok_and(|v| v == "rec");
+            p.0.seal.node.shade = match (r.shade, self.aimaps.as_ref()) {
+                (Some(a0), Some(maps)) if a0 != -1 && !fed => client::tick::seal_shade(&maps.first, prev, false).unwrap_or(0),
+                (s, _) => s.unwrap_or(-1),
+            };
             if let Ok(o) = std::env::var("MSTART_SHADE")
                 && let Some((n, v)) = o.split_once(':')
                 && n == r.name

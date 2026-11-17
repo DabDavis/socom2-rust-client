@@ -15,6 +15,7 @@ gs.workspace = true
 render.workspace = true
 client.workspace = true
 ui = { path = "../ui" }
+sim = { path = "../sim" }
 texmgr.workspace = true
 wgpu = "30.0.1"
 winit = "0.30.13"
