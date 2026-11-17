@@ -8,8 +8,11 @@
 //! pressure, the let-go) and the kit's part (HandleFireWeapon's throw, TickExplosives' wait and
 //! launch) are `crate::kit`'s; this module is the geometry they read.
 //!
-//! Refused: a peeking SEAL's toss (statePeek: the lean's blends), any other state (GetThrowAnim's
-//! none: the kit then clears its wait -- not met).
+//! Lane S26: a peeking SEAL's toss (statePeek: TossGrenadePeekRight under blend 30 or 32 -- the
+//! fraction 0.55 from the right lean's point --, TossGrenadePeekLeft under 29 or 31 at 0.87 from the
+//! left's); func_005499E0 asks no segment of a peek (clear without a look).
+//! Refused: GetThrowAnim's none (any other state, a peek under none of the four: the kit then
+//! clears its wait -- not met).
 
 type R<T> = Result<T, &'static str>;
 type P = [f32; 3];
@@ -61,6 +64,9 @@ pub struct Thrower {
     pub vel_m: P,
     /// `m_aim_goal.y`.
     pub aim_y: f32,
+    /// (lane S26) a peek's lean as GetThrowAnim asks IsCurrentBlend: 1 under 30 or 32 (right), -1
+    /// under 29 or 31 (left), 0 under neither (read only in state 3).
+    pub lean: i32,
 }
 
 /// GetThrowAnim's answer: the anim's `AnimTypes` name, the fraction into it the item leaves at and
@@ -78,7 +84,8 @@ fn toss(tp: &ThrowParams, power: f32, aim_y: f32) -> bool {
 
 /// `CZSealBody::GetThrowAnim(power, ...)`: by the state -- standing a throw or (below both toss
 /// thresholds) a toss; crouched a throw, standing's when moving (velM squared past 225); prone a
-/// throw or a toss. `None`: any other state (GetThrowAnim's false). A peek refused.
+/// throw or a toss; peeking the side's toss by the lean (lane S26). `None`: any other state, or a
+/// peek under none of the lean's blends (GetThrowAnim's false).
 pub fn throw_anim(tp: &ThrowParams, s: &Thrower, power: f32) -> R<Option<ThrowAnim>> {
     let toss = toss(tp, power, s.aim_y);
     const STAND_THROW: P = [3.343816, 19.34775, 3.913763];
@@ -110,7 +117,19 @@ pub fn throw_anim(tp: &ThrowParams, s: &Thrower, power: f32) -> R<Option<ThrowAn
                 ThrowAnim { anim: "ProneThrowGrenade", frac: 0.66, p: PRONE_THROW }
             }
         }
-        3 => return Err("a peeking SEAL's toss (GetThrowAnim's lean by the blends): not written"),
+        3 => match s.lean {
+            1 => ThrowAnim {
+                anim: "TossGrenadePeekRight",
+                frac: 0.55,
+                p: [7.8, 10.13, -5.31],
+            },
+            -1 => ThrowAnim {
+                anim: "TossGrenadePeekLeft",
+                frac: 0.87,
+                p: [-8.83, 11.47, -6.48],
+            },
+            _ => return Ok(None),
+        },
         _ => return Ok(None),
     }))
 }

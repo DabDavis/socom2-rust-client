@@ -13,7 +13,7 @@
 //! slope's throttle turn, the posed root -- each refused where it is not written.
 //!
 //! Refused (`Err`), never guessed: the special anim sets (0x44D3F8 defuse, 0x44D408, 0x44D410
-//! turret), the pistol and the item anims, the overlay (`m_overlay`), a carry, a peek, a climb's
+//! turret), the pistol and the item anims, the overlay (`m_overlay`), a carry, a climb's
 //! or ladder's or fall's blend (ClimbOver, 44, 46, 0x3DEF40/50/60, the CQB and death families),
 //! the hang, the ladder and the air (InStateHang, InStateClimbLadder, InAirControl), the jump and
 //! the action button, a blend callback's run, the homing, stunned, a weighted variant.
@@ -98,6 +98,10 @@ pub struct Body {
     /// IsChangingWeapons(true) as Tick_0 leaves the top blend (the pose's weapon slots; `None`
     /// refused there).
     pub changing_now: Option<bool>,
+    /// Lane S26: peeks begun here (func_0057D810's pushes), for the report; the root part's height
+    /// at PreTick from the record's last `d` pose (func_00596D60's, a run not posed).
+    pub peeks_begun: u32,
+    pub root_y_fed: Option<f32>,
 }
 
 /// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
@@ -1419,11 +1423,63 @@ impl Body {
         Ok(())
     }
 
-    /// `func_0057D810`: the peek's base step -- with no peek asked and not peeking, nothing.
-    pub fn peek_step(&mut self) -> R<()> {
-        if self.stack.state == 3 || self.desired_stance != STANCE_NONE {
-            return Err("a peek (func_0057D810): not written");
+    /// `func_0057D810` (lane S26): the peek undone or begun. In state 3, once the top blend is done
+    /// forward (flag 0x10, not reversed), a side's peek anims popped when the other side or none is
+    /// asked (the state told 3 again) and the top's control cleared; out of it, a side asked
+    /// (`m_desiredStance` -1 left, 1 right; 2 none) pushes the side's anim reversed in the base state
+    /// and again in state 3 (its control 1) -- 31 / 32 crouched, 0x3DEB00 / 0x3DEB08 prone, 29 / 30
+    /// standing --, 0x3DEAE8's blend first cleared to the base. The controller's OnStateChange is
+    /// CSealCtrl's empty one (the AI's override is not the player's).
+    pub fn peek_step(&mut self, cx: &Ctx) -> R<()> {
+        let (eb00, eb08) = (cx.t("EB00"), cx.t("EB08"));
+        if self.stack.state == 3 {
+            let top = self.top()?;
+            let anim = top.anim_type as i32;
+            let done = top.flags & flag::F10 != 0 && top.flags & flag::REVERSE == 0;
+            if done || crate::peek::control() == 4 {
+                let s = self.desired_stance;
+                if s == STANCE_NONE
+                    || (s == -1 && anim != 31 && anim != 29 && anim != eb00)
+                    || (s == 1 && anim != 32 && anim != 30 && anim != eb08)
+                {
+                    if (29..=32).contains(&anim) || anim == eb00 || anim == eb08 {
+                        if !self.pop(cx)? {
+                            return Err("the peek's pop emptied the stack (the game reads the null top)");
+                        }
+                        self.stack.state = 3;
+                    }
+                    self.top_mut()?.ctrl = 0;
+                }
+            }
+            return Ok(());
         }
+        if self.desired_stance == STANCE_NONE {
+            return Ok(());
+        }
+        self.last_foot = 2;
+        if self.is_current(cx, cx.t("EAE8")) {
+            self.clear_to_base(cx, false)?;
+        }
+        let side = self.desired_stance;
+        if side == -1 || side == 1 {
+            let (crouch, prone, stand) = if side == -1 { (31, eb00, 29) } else { (32, eb08, 30) };
+            let (ty, st) = match self.stack.state {
+                1 => (crouch, 1),
+                2 => (prone, 2),
+                _ => (stand, 0),
+            };
+            if ty < 0 {
+                return Err("a prone peek's anim (0x3DEB00 / 0x3DEB08) the sets do not name");
+            }
+            let rev = crate::peek::control() != 3;
+            if !self.push(cx, ty, st, rev)? || !self.push(cx, ty, 3, false)? {
+                return Err("the peek's push refused (the game reads the null blend)");
+            }
+            self.stack.state = 3;
+            self.top_mut()?.ctrl = 1;
+        }
+        self.stack.state = 3;
+        self.peeks_begun += 1;
         Ok(())
     }
 

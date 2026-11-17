@@ -27,6 +27,16 @@ type R<T> = Result<T, &'static str>;
 #[derive(Debug, Default)]
 pub struct Report {
     pub frames: usize,
+    /// Lane S26: the peek asked (`crate::peek`) held to the stance group's `m_desiredStance` after
+    /// PreTick, equal, the first difference; func_00596D60's segments held to their `[di]` lines
+    /// (tail, tip, the hits), equal, those found clear; peeks begun (func_0057D810's pushes).
+    pub peek_n: usize,
+    pub peek_same: usize,
+    pub first_peek_diff: Option<(usize, String)>,
+    pub peek_rays: usize,
+    pub peek_rays_same: usize,
+    pub peek_room: usize,
+    pub peeks: u32,
     /// Lane S22: the weapon selector's ticks held to a `Ws` line (the model or the port open), equal,
     /// the first difference (its state, or the controller's menu state after it).
     pub sel_n: usize,
@@ -663,6 +673,17 @@ pub fn set_pose_control(k: u8) {
 }
 
 thread_local! {
+    static PEEK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S26: the peek asked computed (`crate::peek::controller`: the d-pad's hold, func_00596D60's
+/// segment through the world) -- `Some(the layout's function 0 button)`; `None` the record's
+/// `m_desiredStance` fed after UpdateStance, as before.
+pub fn set_peek(action: Option<u8>) {
+    PEEK.with(|c| c.set(action));
+}
+
+thread_local! {
     static THROW: std::cell::Cell<Option<crate::kit::ThrowK>> = const { std::cell::Cell::new(None) };
 }
 
@@ -873,6 +894,75 @@ fn frame(
         if ms != 1 || crate::wsel::control() == 6 {
             s.hot_swap(cx, &pad.state, g.zoom > 1.01 || g.scope || g.binocs)?;
         }
+        // (lane S26) the peek asked: the d-pad's hold, func_00596D60's segment from the node as
+        // PreTick has it (the a line's place and m_quat) at the root part's height (this side's
+        // posed root, else the record's last d pose), held to the frame's camera-flagged [di] line
+        if let Some(action) = PEEK.with(|c| c.get()) {
+            let root_y = match ps.as_deref() {
+                Some(ps) => crate::pose::named(&ps.parts, "skel_root")
+                    .and_then(|i| ps.parts.parts[i].as_ref())
+                    .map(|p| p.pos[1]),
+                None => s.root_y_fed,
+            };
+            let m = crate::throw::node_matrix(&a.quat, a.pos);
+            let mut wd = world.as_mut().map(|w| (&mut *w.0, &mut *w.1));
+            let mut rays = (0usize, 0usize, 0usize);
+            let mut room = |b: &Body, dir: i8, reach: f32| -> R<bool> {
+                // func_005B4340(seal, 1)
+                if !b.act_ok(cx, 1)? {
+                    return Ok(false);
+                }
+                let y = root_y.ok_or("func_00596D60's root part height (no pose)")?;
+                let (from, to) = crate::peek::room_segment(&m, y, dir, reach);
+                let (col, vu0) = wd.as_mut().ok_or("func_00596D60's segment without the world")?;
+                let mut set = crate::collide::Set {
+                    word0: 0x50000,
+                    tail: from,
+                    tip: to,
+                    buf: 256,
+                    mask: 0xFFFF_FFFF,
+                    ignore: None,
+                    hits: vec![],
+                };
+                col.camera_flag = true;
+                col.intersect(vu0, &mut set, std::ptr::null());
+                col.camera_flag = false;
+                let bits3 = |p: [f32; 3]| p.map(f32::to_bits);
+                rays.0 += 1;
+                if let Some(d) =
+                    f.di.iter()
+                        .filter(|(n, _)| *n == 0)
+                        .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                        .find(|d| d.kind == b'I' && d.cam == Some(true) && bits3(d.set.tail) == bits3(from))
+                    && bits3(d.set.tip) == bits3(to)
+                    && d.hits.len() == set.hits.len()
+                    && d.hits
+                        .iter()
+                        .zip(&set.hits)
+                        .all(|(x, y)| bits3(x.pos) == bits3(y.pos) && x.node == y.node)
+                {
+                    rays.1 += 1;
+                }
+                let clear = match set.nearest() {
+                    Some(hit) => (hit.flags >> 18) & 3 == 1,
+                    None => true,
+                };
+                if clear {
+                    rays.2 += 1;
+                }
+                Ok(clear)
+            };
+            let pin = crate::peek::PadIn {
+                state: &pad.state,
+                action,
+                menustate: g.menustate,
+                pressure: 1.0,
+            };
+            crate::peek::controller(s, cx, &pin, &mut room)?;
+            r.peek_rays += rays.0;
+            r.peek_rays_same += rays.1;
+            r.peek_room += rays.2;
+        }
         // the reload asked (lane S14: the kit's fire delay set to the item's ReloadDelay)
         s.kit.binocs = g.binocs;
         s.kit.zoom = g.zoom;
@@ -927,8 +1017,23 @@ fn frame(
         r.ray_diff += st[1];
         r.root_from_ray += st[2];
         out?;
-        s.desired_stance = sa.desired_stance;
-        s.peek_step()?;
+        let peek_on = PEEK.with(|c| c.get()).is_some();
+        if !peek_on {
+            s.desired_stance = sa.desired_stance;
+        }
+        s.peek_step(cx)?;
+        r.peeks = s.peeks_begun;
+        if peek_on {
+            r.peek_n += 1;
+            if s.desired_stance == sa.desired_stance {
+                r.peek_same += 1;
+            } else {
+                note(&mut r.first_peek_diff, f.n, || {
+                    format!("m_desiredStance {}, the port's {}", s.desired_stance, sa.desired_stance)
+                });
+                diff.get_or_insert_with(|| format!("m_desiredStance {}, the port's {}", s.desired_stance, sa.desired_stance));
+            }
+        }
         // WeaponsTick (lane S16: the weapon-up), its last call the kit's PreTick (lane S10)
         // (lane S18: its UpdateAimDir and AimWeapon on this side's aim and parts)
         if let (Some(ps), Some(vu0)) = (ps.as_deref_mut(), world.as_mut().map(|w| &mut *w.1)) {
@@ -1346,9 +1451,18 @@ fn frame(
         // what the shot reads that this side does not hold: the record's after PrePostTick
         let d = f.phases[3].as_ref();
         let tr = f.kit[3].as_ref().and_then(|k| k.trigger.as_ref());
-        // (lane S23) the node's matrix as PrePostTick has it (the record's place and m_quat after
-        // Tick: the c line's) and the aim's goal (this side's, else the record's am group)
-        let node = f.phases[2].as_ref().map(|c| crate::throw::node_matrix(&c.quat, c.pos));
+        // (lane S23) the node's matrix as PrePostTick has it and the aim's goal (this side's, else
+        // the record's am group). Lane S26: the d line's m_quat, not the c line's -- PrePostTick's
+        // steps before the kit's Tick (func_00550A80, func_005483D0) can leave the quat a bit off
+        // the c line's (the peek's toss, s24-weapon-7 3170: the launch's velocity a few ulps off
+        // from the c line's matrix, bit for bit from the d line's; the earlier launches' c and d
+        // quats are equal)
+        let node = if crate::peek::control() == 6 {
+            f.phases[2].as_ref()
+        } else {
+            f.phases[3].as_ref().or(f.phases[2].as_ref())
+        }
+        .map(|c| crate::throw::node_matrix(&c.quat, c.pos));
         let aim_goal = match my_aim {
             Some(a) => Some(a.goal),
             None => f.kit[0].as_ref().and_then(|k| k.aim.as_ref()).map(|a| a.goal),
@@ -1888,7 +2002,17 @@ fn run_with_turn(
     let mut stretch: Option<(usize, usize)> = None;
     let mut prev: Option<&Frame> = None;
     let mut ps: Option<PoseState> = None;
+    // (lane S26) the root part's height the record's last d pose leaves (func_00596D60's, unposed)
+    let root_id = rec.parts.iter().find(|p| p.2 == "skel_root").map(|p| p.0);
+    let mut root_fed: Option<f32> = None;
     for f in &rec.frames {
+        let fed_now = root_fed;
+        if let Some(d) = f.pose('d')
+            && let Some(p) = d.parts.iter().find(|p| Some(p.id) == root_id)
+        {
+            root_fed = Some(p.pos[1]);
+        }
+        let root_fed = fed_now;
         let (Some(a), Some(b)) = (&f.phases[0], &f.phases[1]) else {
             prev = None;
             continue;
@@ -1966,6 +2090,7 @@ fn run_with_turn(
         prev = Some(f);
         let Some((s, btn)) = &mut state else { continue };
         r.frames += 1;
+        s.root_y_fed = root_fed;
         let out = frame(&mut world, s, btn, cx, f, a, b, &mut r, ps.as_mut());
         let ended = match out {
             Ok(None) => false,
