@@ -84,6 +84,17 @@ fn pose_records() {
                 }
                 continue;
             };
+            // (lane S16: a frame whose lines list other parts than the PN line's -- the pistol in
+            // hand slotted, the rifle out of its slot -- is not staged: the record lacks the pistol's
+            // name and the unslotted rifle's pose)
+            let listed = |l: &record::PoseLine| {
+                l.parts.len() == rec.parts.len() && rec.parts.iter().all(|(id, _, _)| l.parts.iter().any(|p| p.id == *id))
+            };
+            if !['q', 'r', 'b', 'd'].iter().all(|&k| f.pose(k).is_none_or(listed)) || prev_d.is_some_and(|d| !listed(d)) {
+                *refused.entry("the frame's parts other than the PN line's (the pistol slotted)").or_default() += 1;
+                prev_d = f.pose('d');
+                continue;
+            }
             let mut note = |k: usize, d: Option<String>| {
                 n[k] += 1;
                 match d {
@@ -129,7 +140,12 @@ fn pose_records() {
                         );
                     }
                 }
-                match pose::pose(&mut bl, &cx, &mut parts, top, kb.overlay, kb.animset & 8 != 0) {
+                let posed = if kb.overlay && kb.ov.is_none() {
+                    Err("the body's overlay without its anim (a record without the ov group)")
+                } else {
+                    pose::pose(&mut bl, &cx, &mut parts, top, kb.ov.as_ref(), kb.animset & 8 != 0)
+                };
+                match posed {
                     Ok(()) => note(0, parts.diff(q)),
                     Err(e) => *refused.entry(e).or_default() += 1,
                 }

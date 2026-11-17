@@ -95,6 +95,9 @@ pub struct Body {
     pub ov_saves: u32,
     /// The overlays begun here by type (for the report).
     pub ov_begun: std::collections::BTreeMap<i32, u32>,
+    /// IsChangingWeapons(true) as Tick_0 leaves the top blend (the pose's weapon slots; `None`
+    /// refused there).
+    pub changing_now: Option<bool>,
 }
 
 /// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
@@ -596,6 +599,10 @@ pub trait Env {
     }
     /// What the world answered (rays cast, rays whose hits differ from a reference's, root tests
     /// taken from a reference): for the reports.
+    /// `func_005765F0` (lane S16): the twenty parts' poses saved -- the pose's (nothing without one).
+    fn save_overlay_parts(&mut self) -> R<()> {
+        Ok(())
+    }
     fn stats(&self) -> [usize; 3] {
         [0; 3]
     }
@@ -2353,7 +2360,12 @@ impl Body {
         let (m, dt) = (cx.motion, self.m_2e0);
         let t = self.top()?.tfrac;
         let t1 = self.top_mut()?.propagate(m, dt, false)?;
-        if self.overlay_trigger(cx, t, t1)? {
+        let saves = self.ov_saves;
+        let changed = self.overlay_trigger(cx, t, t1)?;
+        if self.ov_saves != saves {
+            env.save_overlay_parts()?;
+        }
+        if changed {
             // SealTop, SealAnim(false): the swap's overlay made the item the pistol's
             self.seal_anim(cx, env, false)?;
         }
@@ -2368,9 +2380,14 @@ impl Body {
             return Ok(());
         }
         // func_00579EF0: the body's overlay run on (lane S16: crate::overlay)
+        let saves = self.ov_saves;
         self.overlay_tick(cx)?;
+        if self.ov_saves != saves {
+            env.save_overlay_parts()?;
+        }
         // the item's overlays on each anim of the top blend (func_0058C9E0; lane S10: crate::kit)
         self.item_overlays(cx)?;
+        self.changing_now = self.is_changing_weapons(cx, true).ok();
         let m = cx.motion;
         let dt = self.m_2e0;
         let top = self.top_mut()?;

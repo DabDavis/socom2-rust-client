@@ -154,12 +154,16 @@ impl PoseEnv<'_, '_> {
             motion: self.motion,
             interpolate: self.interpolate,
             item: b.item as u8,
-            changing: false,
+            // (lane S16: IsChangingWeapons(true) as Tick_0 leaves the top blend)
+            changing: b.changing_now.ok_or("IsChangingWeapons for the pose (refused in Tick_0)")?,
         };
-        if b.item != 1 {
-            return Err("the pose with an item other than the rifle: not written");
+        if b.item != 1 && b.item != 2 {
+            return Err("the pose with an item other than the rifle or the pistol: not written");
         }
-        crate::pose::pose(&mut self.ps.bl, &cx, &mut self.ps.parts, top, b.overlay, b.animset & 8 != 0)
+        if b.overlay && b.ov.is_none() {
+            return Err("the body's overlay in the pose without its anim (a record without the ov group)");
+        }
+        crate::pose::pose(&mut self.ps.bl, &cx, &mut self.ps.parts, top, b.ov.as_ref(), b.animset & 8 != 0)
     }
     fn root(&self) -> R<[f32; 3]> {
         let i = crate::pose::named(&self.ps.parts, "skel_root").ok_or("no root")?;
@@ -194,6 +198,10 @@ impl Env for PoseEnv<'_, '_> {
             return Err(e);
         }
         self.root()
+    }
+    fn save_overlay_parts(&mut self) -> R<()> {
+        self.ps.parts.save_overlay_parts();
+        Ok(())
     }
     fn root_below(&mut self, b: &Body, y: f32) -> R<bool> {
         let mine = self.root()?[1] < y;
@@ -826,7 +834,6 @@ fn frame(
             s.airborne = kb.airborne;
         }
         let saved0 = s.stack.saved;
-        let ov_saves0 = s.ov_saves;
         let turns0 = s.turn_setups;
         let inner = env_for(cx, a, f, 1, world);
         let st;
@@ -850,9 +857,6 @@ fn frame(
             s.prevz = s.m_240;
             env.posed = false;
             s.tick0(cx, &mut env)?;
-            if s.ov_saves != ov_saves0 {
-                return Err("func_005765F0's twenty parts saved (the overlay's start or end, interpolating): not written in the pose");
-            }
             if !env.posed {
                 env.posed = true;
                 let top = s.stack.top().ok_or("an empty stack")?.clone();

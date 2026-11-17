@@ -11,9 +11,14 @@
 //! (`a * s + b`), `CQuat::Slerp` (`gamez::motion::slerp`), `CQuat::Mul` / `Normalize`
 //! (`crate::body::Quat`).
 //!
-//! Refused where it is not written: an anim's overlays (the pistol's item anims, the weapon up's
-//! fire pose), the body's overlay (reload, swap: `m_overlay`, func_00576700's eased parts), the
-//! 0x44D400 set's pickup anim, a carry, the look turning (CLook::LookTick while not done, the look
+//! Lane S16 writes the overlays: an anim's (the pistol's item anims, the weapon up's fire pose: each
+//! pushed at the anim's fraction and laid over at its weight, AnimOverlay), the body's (`m_overlay`
+//! once started, laid over whole), func_005765F0's saves and func_00576700's easing by `m_10d0`, the
+//! pistol's weapon slot -- not yet held to a record: every frame they touch has the pistol in hand,
+//! and the pose lines list the slots' parts, which the PN line (the pistol not among them) does not
+//! name (`tests/pose_record.rs` skips those frames).
+//!
+//! Refused where it is not written: the 0x44D400 set's pickup anim, a carry, the look turning (CLook::LookTick while not done, the look
 //! anims' tables for a look off straight ahead), the prone look (anim 82), the pitch (the weapon
 //! up), the recoil's kick, the fast (nearest-frame) readers.
 
@@ -137,6 +142,59 @@ impl Parts {
         });
         p.pos = v;
         p.rot = slerp(&p.rot, &p.saved_rot, t);
+    }
+
+    /// The part in the slot of a named part's own id (`m_body_parts[part->m_id]`).
+    fn slotted(&mut self, name: &str) -> Option<&mut Part> {
+        let i = self.id(name)?;
+        let id = self.part(i)?.id;
+        let j = (*self.slots.get(usize::try_from(id).ok()?)?)?;
+        self.part_mut(j)
+    }
+
+    /// The twenty parts func_005765F0 saves and func_00576700 eases, in their order (lane S16).
+    const OVERLAY_PARTS: [&'static str; 20] = [
+        "skel_root",
+        "aimnodes",
+        "lhand",
+        "rhand",
+        "hips",
+        "head",
+        "neck",
+        "spinehi",
+        "spinelo",
+        "rbicep",
+        "rforearm",
+        "lbicep",
+        "lforearm",
+        "lscap",
+        "rscap",
+        "lshoulder_wgt",
+        "rshoulder_wgt",
+        "rifle",
+        "pistol",
+        "weapon",
+    ];
+
+    /// `func_005765F0` (lane S16): the twenty parts' poses saved (`CBody::SavePart`, each through
+    /// its id's slot).
+    pub fn save_overlay_parts(&mut self) {
+        for n in Self::OVERLAY_PARTS {
+            if let Some(p) = self.slotted(n) {
+                p.saved_pos = p.pos;
+                p.saved_rot = p.rot;
+            }
+        }
+    }
+
+    /// `func_00576700` (lane S16): the twenty parts eased toward their saved poses by `m_10d0`
+    /// itself (`CBody::SmoothPart(m_10d0, part)`: a live part only).
+    fn smooth_overlay_parts(&mut self, t: f32) {
+        for n in Self::OVERLAY_PARTS {
+            if let Some(p) = self.slotted(n) {
+                Parts::smooth_one(p, t);
+            }
+        }
     }
 
     /// `CBody::SmoothAnims(t)`: every live part in the parts' order.
@@ -355,6 +413,48 @@ impl Blender {
         self.count -= 1;
     }
 
+    /// `CSealAnim::AnimOverlay(t)` (lane S16): the top frame laid over the one under it at `t` --
+    /// each record the top animates takes its slot, its position (unless neither keeps one) and
+    /// its rotation eased toward the top's (`sceVu0InterVectorXYZ(rb, rb, ra, 1 - t)`, a slerp at
+    /// `t`; whole past 0.999, none under 0.001) -- the top frame dropped.
+    fn overlay(&mut self, t: f32) {
+        let top = self.count - 1;
+        let r = 1.0f32 - t;
+        let (lo, hi) = self.frames.split_at_mut(top);
+        let fb = &mut lo[top - 1];
+        let fa = &hi[0];
+        for i in 0..N {
+            let ra = fa.recs[i];
+            let rb = &mut fb.recs[i];
+            if ra.id > -1 {
+                rb.id = ra.id;
+                if !rb.nopos || !ra.nopos {
+                    if t >= 0.999 {
+                        rb.pos = ra.pos;
+                    } else if t > 0.001 {
+                        let s = 1.0f32 - r;
+                        rb.pos = std::array::from_fn(|c| {
+                            let acc = rb.pos[c] * r;
+                            acc + ra.pos[c] * s
+                        });
+                    }
+                }
+            }
+        }
+        for i in 0..N {
+            let ra = fa.recs[i];
+            let rb = &mut fb.recs[i];
+            if ra.id > -1 {
+                if rb.id == -1 || t >= 0.999 {
+                    rb.rot = ra.rot;
+                } else if t > 0.001 {
+                    rb.rot = slerp(&rb.rot, &ra.rot, t);
+                }
+            }
+        }
+        self.count = top;
+    }
+
     /// `CSealAnim::CombineRotations(a, b)`.
     fn combine(&mut self, a: usize, b: usize) {
         let sum = self.frames[a].wt + self.frames[b].wt;
@@ -465,7 +565,7 @@ fn weapon_slot(parts: &mut Parts, item: u8, c: &Common) -> R<()> {
     let has = |id: usize| c.for_body.get(id).is_some_and(|o| o.is_some());
     let (own, part) = match item {
         1 => (RIFLE, parts.id("rifle")),
-        2 => return Err("the pistol's parts (func_005763E0 with item 2): not written"),
+        2 => (PISTOL, parts.id("pistol")),
         _ => return Ok(()),
     };
     if has(own) {
@@ -481,7 +581,14 @@ fn weapon_slot(parts: &mut Parts, item: u8, c: &Common) -> R<()> {
 /// func_00577EA0: the SEAL posed from the top blend's anims -- each pushed (its weapon put on its
 /// slot first unless the weapons are changing), the anims blended, the pose popped onto the parts.
 /// `overlay` the body's overlay running (`m_overlay`'s anim and state), `pickup_set` the 0x44D400 set.
-pub fn pose(bl: &mut Blender, cx: &Ctx, parts: &mut Parts, top: &Blend, overlay: bool, pickup_set: bool) -> R<()> {
+pub fn pose(
+    bl: &mut Blender,
+    cx: &Ctx,
+    parts: &mut Parts,
+    top: &Blend,
+    overlay: Option<&crate::overlay::BlendOverlay>,
+    pickup_set: bool,
+) -> R<()> {
     bl.count = 0;
     let mut n = 0;
     for a in &top.anims {
@@ -491,13 +598,28 @@ pub fn pose(bl: &mut Blender, cx: &Ctx, parts: &mut Parts, top: &Blend, overlay:
         }
         bl.push(cx, parts, c, a.ffrac, a.wt, a.frame as i32)?;
         n += 1;
-        if !a.overlays.is_empty() {
-            return Err("an anim's overlays in the pose (AnimOverlay): not written");
+        // (lane S16) each overlay hung on the anim -- Synch placed it at the anim's own fraction --
+        // pushed and laid over at its weight (AnimOverlay)
+        for (s, w) in &a.overlays {
+            let s = s.ok_or("an anim's overlay without its script")?;
+            let oc = s.get(cx.motion).ok_or("a script the archives lack")?;
+            let mut o = ActiveAnim::new(s, -1);
+            o.set_frac(oc, a.tfrac);
+            if !cx.changing {
+                weapon_slot(parts, cx.item, oc)?;
+            }
+            bl.push(cx, parts, oc, o.ffrac, *w, o.frame as i32)?;
+            bl.overlay(*w);
         }
     }
     bl.blend(n);
-    if overlay {
-        return Err("the body's overlay in the pose (reload, swap): not written");
+    // (lane S16) the body's overlay once it has started, laid over whole
+    if let Some(o) = overlay
+        && o.state != 0
+    {
+        let c = common(cx.motion, &o.anim)?;
+        bl.push(cx, parts, c, o.anim.ffrac, o.anim.wt, o.anim.frame as i32)?;
+        bl.overlay(1.0);
     }
     if pickup_set {
         return Err("the 0x44D400 set's pickup anim over the pose: not written");
@@ -538,13 +660,13 @@ pub fn smooth(parts: &mut Parts, before: (f32, f32), after: (f32, f32), interp2:
         if w_over() == 0.0 {
             done = true;
         } else {
-            return Err("the overlay's parts eased (func_00576700): not written");
+            parts.smooth_overlay_parts(d0);
         }
     } else if i1 <= 0.0 {
         if w_over() == 0.0 {
             done = true;
         } else {
-            return Err("the overlay's parts eased (func_00576700): not written");
+            parts.smooth_overlay_parts(d0);
         }
     } else {
         let w = w_anims();
