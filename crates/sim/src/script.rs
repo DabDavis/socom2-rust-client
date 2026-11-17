@@ -170,6 +170,323 @@ pub fn parse(log: &str) -> Vec<Line> {
     v
 }
 
+/// Lane S21: a write to the script's words between its ticks (socom-port lane S21's lines): ActivateSequence (`SA`:
+/// the name, the flags, m_active, the anim set, SequenceExists(name), the anim paused), OnSignal (`SG`: the signal,
+/// the anim set), the anim's events (`SV`: the signal, whether the anim is the script's own) -- each with the words
+/// before and after (the hold, held once, the mode, the sequence, m_5f, m_60, a response name set, m_flags).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Activate {
+        flags: u32,
+        named: bool,
+        active: bool,
+        anim: bool,
+        exists: i32,
+        paused: i32,
+        r: bool,
+    },
+    Signal {
+        sig: i32,
+        anim: bool,
+    },
+    AnimEvent {
+        sig: i32,
+        own: bool,
+    },
+}
+
+/// The words with the two the tick does not print: a response name set (`m_seqName[0] != 0`) and m_flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Full {
+    pub w: Words,
+    pub named: bool,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub frame: usize,
+    pub id: u32,
+    pub op: Op,
+    pub before: Full,
+    pub after: Full,
+}
+
+/// The write an [`Op`] makes on the words (seal_aistate.cpp): ActivateSequence -- with a name, running, unheld (or
+/// flags bit 3), the anim set and holding the sequence; bit 2 only on a paused anim (the state's flag 4 set, the
+/// dirty bit with it) -- held by bit 0, the mode cleared (255) by bit 1, the name kept; OnSignal 4 (the reset) and 0
+/// (an entry) clear the hold, the mode, the sequence and m_5f (255), set held-once, zero m_60 (4 also the name); 3
+/// (back on top) with the anim: a held response (flag 4) let go -- its name cleared, held-once and the hold off, the
+/// flag 4 traded for the dirty bit -- then held-once and m_60 0; the anim's own events 2 and 3 hold and let go
+/// (m_5f 255). Returns the answer for ActivateSequence.
+pub fn apply(f: &mut Full, op: &Op) -> bool {
+    match *op {
+        Op::Activate {
+            flags,
+            named,
+            active,
+            anim,
+            exists,
+            paused,
+            ..
+        } => {
+            if !(named && active && (flags & 8 != 0 || !f.w.hold) && anim && exists == 1) {
+                return false;
+            }
+            if flags & 4 != 0 {
+                if paused != 1 {
+                    return false;
+                }
+                f.flags |= 0x8000_0000;
+                f.flags |= 4;
+            }
+            f.w.hold = flags & 1 != 0;
+            if flags & 2 != 0 {
+                f.w.mode = 255;
+            }
+            f.named = true;
+            true
+        }
+        Op::Signal { sig, anim } => {
+            match sig {
+                4 | 0 => {
+                    if sig == 4 {
+                        f.named = false;
+                    }
+                    f.w.hold = false;
+                    f.w.held_once = true;
+                    f.w.mode = 255;
+                    f.w.seq = 255;
+                    f.w.m5f = 255;
+                    f.w.m60 = 0.0;
+                }
+                3 if anim => {
+                    if f.flags & 4 != 0 {
+                        if f.named {
+                            f.w.held_once = false;
+                            f.w.hold = false;
+                            f.named = false;
+                        }
+                        f.flags |= 0x8000_0000;
+                        f.flags &= !4;
+                    }
+                    f.w.held_once = true;
+                    f.w.m60 = 0.0;
+                }
+                _ => {}
+            }
+            false
+        }
+        Op::AnimEvent { sig, own } => {
+            if own {
+                match sig {
+                    2 => {
+                        f.w.hold = true;
+                        f.w.m5f = 255;
+                    }
+                    3 => {
+                        f.w.hold = false;
+                        f.w.m5f = 255;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+fn parse_full(t: &[&str], from: usize) -> Option<Full> {
+    let at = |k: &str| t.iter().skip(from).position(|x| *x == k).map(|i| i + from);
+    let int = |i: usize| t.get(i).and_then(|x| x.parse::<i32>().ok());
+    let h = at("held")?;
+    let m = at("m")?;
+    Some(Full {
+        w: Words {
+            hold: int(h + 1)? != 0,
+            held_once: int(h + 2)? != 0,
+            mode: int(m + 1)?,
+            seq: int(m + 2)?,
+            m5f: int(m + 3)?,
+            m60: hexf(t.get(m + 4)?)?,
+        },
+        named: int(at("sn")? + 1)? != 0,
+        flags: u32::from_str_radix(t.get(at("fl")? + 1)?, 16).ok()?,
+    })
+}
+
+/// The record's `SA`, `SG` and `SV` lines in order (records before lane S21 have none).
+pub fn parse_events(log: &str) -> Vec<Event> {
+    let mut v = Vec::new();
+    let mut frame = 0usize;
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[sim] F ") {
+            frame = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("[ai] ") else { continue };
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        let Some(kind @ ("SA" | "SG" | "SV")) = t.get(1).copied() else {
+            continue;
+        };
+        let p = || -> Option<Event> {
+            let int = |i: usize| t.get(i).and_then(|x| x.parse::<i32>().ok());
+            let arrow = t.iter().position(|x| *x == "->")?;
+            let op = match kind {
+                // SA <name> <flags> act <a> an <x> ex <e> pz <p> held .. -> r <r> held ..
+                "SA" => Op::Activate {
+                    named: t.get(2)? != &"-",
+                    flags: t.get(3)?.parse().ok()?,
+                    active: int(5)? != 0,
+                    anim: int(7)? != 0,
+                    exists: int(9)?,
+                    paused: int(11)?,
+                    r: int(arrow + 2)? != 0,
+                },
+                // SG <sig> an <x> held .. -> held ..
+                "SG" => Op::Signal {
+                    sig: int(2)?,
+                    anim: int(4)? != 0,
+                },
+                // SV <sig> <own> held .. -> held ..
+                _ => Op::AnimEvent {
+                    sig: int(2)?,
+                    own: int(3)? != 0,
+                },
+            };
+            Some(Event {
+                frame,
+                id: t.first()?.parse().ok()?,
+                op,
+                before: parse_full(&t[..arrow], 0)?,
+                after: parse_full(&t, arrow)?,
+            })
+        };
+        if let Some(e) = p() {
+            v.push(e);
+        }
+    }
+    v
+}
+
+/// Lane S21: the script's words carried tick to tick with the writes between them ours ([`apply`] on each event, in
+/// the record's order), against each event's words after and each next tick's words before. `skip` (a negative
+/// control) leaves the events out.
+#[derive(Clone, Debug, Default)]
+pub struct CarryReport {
+    pub events: usize,
+    pub event_same: usize,
+    pub activate_answer_same: usize,
+    pub activates: usize,
+    pub ticks: usize,
+    pub tick_before_same: usize,
+    pub first_diff: Option<String>,
+    pub by_op: std::collections::BTreeMap<String, usize>,
+}
+
+pub fn carry(log: &str, wait: &[f32; 5], skip: bool) -> CarryReport {
+    let mut r = CarryReport::default();
+    // the record's SS lines and events merged in the log's order
+    let mut ours: std::collections::HashMap<u32, Full> = Default::default();
+    let ticks = parse(log);
+    let events = parse_events(log);
+    // order: by line position -- re-scan the log, taking the next of either kind
+    let (mut ti, mut ei) = (0usize, 0usize);
+    for line in log.lines() {
+        let Some(rest) = line.strip_prefix("[ai] ") else { continue };
+        let mut it = rest.split_whitespace();
+        let _ = it.next();
+        match it.next() {
+            Some("SS") if ti < ticks.len() => {
+                let l = &ticks[ti];
+                ti += 1;
+                if let Some(f) = ours.get_mut(&l.id) {
+                    r.ticks += 1;
+                    if f.w == l.before || words_eq(&f.w, &l.before) {
+                        r.tick_before_same += 1;
+                    } else {
+                        r.first_diff.get_or_insert(format!(
+                            "{} seal {}: tick before ours {:?}, the line's {:?}",
+                            l.frame, l.id, f.w, l.before
+                        ));
+                        f.w = l.before;
+                    }
+                    let mut w = f.w;
+                    tick(&mut w, &l.inp, wait, Neg::default());
+                    // the tick's own writes beside the words: a response done (ResponseDone) clears the name
+                    if l.inp.anim && l.inp.running == 1 && l.inp.has_resp && l.inp.resp_running != 1 {
+                        f.named = false;
+                    }
+                    f.w = if words_eq(&w, &l.after) { w } else { l.after };
+                } else {
+                    ours.insert(
+                        l.id,
+                        Full {
+                            w: l.after,
+                            named: l.inp.has_resp,
+                            flags: 0,
+                        },
+                    );
+                }
+            }
+            Some("SA" | "SG" | "SV") if ei < events.len() => {
+                let e = &events[ei];
+                ei += 1;
+                let key = match e.op {
+                    Op::Activate { .. } => "activate",
+                    Op::Signal { .. } => "signal",
+                    Op::AnimEvent { .. } => "anim event",
+                };
+                *r.by_op.entry(key.to_string()).or_default() += 1;
+                r.events += 1;
+                // the words before: ours where carried (m_flags the line's: the state's other writers not traced)
+                let mut f = match ours.get(&e.id) {
+                    Some(o) => Full {
+                        flags: e.before.flags,
+                        ..*o
+                    },
+                    None => e.before,
+                };
+                if !(words_eq(&f.w, &e.before.w) && f.named == e.before.named) {
+                    r.first_diff.get_or_insert(format!(
+                        "{} seal {}: {:?} before ours {f:?}, the line's {:?}",
+                        e.frame, e.id, e.op, e.before
+                    ));
+                    f = e.before;
+                }
+                let ans = if skip { false } else { apply(&mut f, &e.op) };
+                if let Op::Activate { r: rr, .. } = e.op {
+                    r.activates += 1;
+                    if ans == rr {
+                        r.activate_answer_same += 1;
+                    }
+                }
+                if words_eq(&f.w, &e.after.w) && f.named == e.after.named && f.flags == e.after.flags {
+                    r.event_same += 1;
+                } else {
+                    r.first_diff.get_or_insert(format!(
+                        "{} seal {}: {:?} ours {f:?}, the line's {:?}",
+                        e.frame, e.id, e.op, e.after
+                    ));
+                    f = e.after;
+                }
+                ours.insert(e.id, f);
+            }
+            _ => {}
+        }
+    }
+    r
+}
+
+fn words_eq(a: &Words, b: &Words) -> bool {
+    a.hold == b.hold
+        && a.held_once == b.held_once
+        && a.mode == b.mode
+        && a.seq == b.seq
+        && a.m5f == b.m5f
+        && a.m60.to_bits() == b.m60.to_bits()
+}
+
 /// What [`check`] found.
 #[derive(Clone, Debug, Default)]
 pub struct Report {

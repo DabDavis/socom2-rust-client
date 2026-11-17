@@ -27,6 +27,12 @@ fn stack_record() {
         let mut p_diff: Option<String> = None;
         let mut q_diff: Option<String> = None;
         let mut frame = 0usize;
+        // lane S21: func_005F7470's updates (`Wu`): ours from the states against the line's words after; each state's
+        // CanAttack and Virtual40 ours against the line's; the negative controls' (CanAttack all true, the hold
+        // not read) words
+        let (mut w_n, mut w_same, mut w_states, mut w_ca, mut w_v40, mut w_kinds, mut w_neg_ca, mut w_neg_hold, mut w_grp) =
+            (0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut w_diff: Option<String> = None;
         for line in log.lines() {
             if let Some(r) = line.strip_prefix("[sim] F ") {
                 frame = r.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
@@ -120,7 +126,77 @@ fn stack_record() {
                         }
                     }
                 }
+                "Wu" => {
+                    let Some(w) = stack::parse_w(&t[1..]) else {
+                        w_diff.get_or_insert(format!("f{frame} seal {id}: unparsed {rest}"));
+                        w_n += 1;
+                        continue;
+                    };
+                    w_n += 1;
+                    // the stack the P lines left (the top first), bottom up as the update walks it (reported: an op's own
+                    // update prints before its P line)
+                    if let Some(st) = by_id.get(&id) {
+                        let ours: Vec<i32> = st.main.st.kinds.iter().rev().copied().collect();
+                        let line_kinds: Vec<i32> = w.states.iter().map(|x| x.kind).collect();
+                        if ours == line_kinds {
+                            w_kinds += 1;
+                        }
+                    }
+                    for x in &w.states {
+                        w_states += 1;
+                        if stack::can_attack(x) == x.can_attack {
+                            w_ca += 1;
+                        } else {
+                            w_diff.get_or_insert(format!(
+                                "f{frame} seal {id}: CanAttack ours {}, the port's {x:?}",
+                                stack::can_attack(x)
+                            ));
+                        }
+                        if stack::virtual40(x) == x.v40 {
+                            w_v40 += 1;
+                        } else {
+                            w_diff.get_or_insert(format!(
+                                "f{frame} seal {id}: Virtual40 ours {}, the port's {x:?}",
+                                stack::virtual40(x)
+                            ));
+                        }
+                    }
+                    // the group's cameras (m_c 0x100) the line's: fed, counted
+                    let plain = stack::update_word(&w.states, w.focus, false);
+                    let grp = w.after[0] == 0x100 && plain[0] != 0x100;
+                    if grp {
+                        w_grp += 1;
+                    }
+                    let ours = stack::update_word(&w.states, w.focus, grp);
+                    if ours == w.after {
+                        w_same += 1;
+                    } else {
+                        w_diff.get_or_insert(format!("f{frame} seal {id}: ours {ours:x?}, the port's {w:?}"));
+                    }
+                    let all_ca: Vec<stack::WState> = w.states.iter().map(|x| stack::WState { kind: 0, ..*x }).collect();
+                    let n1 = stack::update_word(&all_ca, w.focus, grp);
+                    if n1[2] != w.after[2] {
+                        w_neg_ca += 1;
+                    }
+                    let unheld: Vec<stack::WState> = w.states.iter().map(|x| stack::WState { hold: 0, ..*x }).collect();
+                    if stack::update_word(&unheld, w.focus, grp)[2] != w.after[2] {
+                        w_neg_hold += 1;
+                    }
+                }
                 _ => {}
+            }
+        }
+        if w_n > 0 {
+            println!(
+                "{dir}: W {w_same}/{w_n} (the stack's kinds {w_kinds}; CanAttack {w_ca}/{w_states}, Virtual40 {w_v40}/{w_states}; the group's m_c fed {w_grp}; negative controls: CanAttack all true parts {w_neg_ca}, the script's hold not read parts {w_neg_hold}) first {w_diff:?}"
+            );
+            if w_same != w_n || w_ca != w_states || w_v40 != w_states {
+                failed.push(format!(
+                    "{dir}: W {w_same}/{w_n}, kinds {w_kinds}, CanAttack {w_ca}/{w_states}, Virtual40 {w_v40}/{w_states}"
+                ));
+            }
+            if w_neg_ca == 0 {
+                failed.push(format!("{dir}: W's negative control (CanAttack all true) agrees everywhere"));
             }
         }
         println!("{dir}: P {p_same}/{p_n} (words compared {p_words}; the top's mask alone differs on {p_neg}) first {p_diff:?}");

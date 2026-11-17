@@ -2,7 +2,8 @@
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
 //! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} and lane S19's s19-meet{C,D}),
-//! SOCOM_AI_IDS (default 6,8,23,3,4,5).
+//! SOCOM_AI_IDS (default 6,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
+//! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written.
 use sim::{ai, aimap};
 
 #[test]
@@ -109,6 +110,48 @@ fn ai_brain_drive() {
                 d.pos_first_diff,
                 d.pft_leg_first_diff
             );
+            println!(
+                "{dir} seal {id}: the slide (mode 5) calls {} pushes {} starts {:?} refused {}; step {} of {} body frames moved as the record (velW fudged {})",
+                d.slides,
+                d.slide_pushes,
+                d.slide_starts,
+                d.slide_refused,
+                d.step_same,
+                d.frames - d.body_idle,
+                d.velw_fudged
+            );
+            if d.slides > 0 {
+                // lane S21's negative controls: the slide's push left off the step; its timer not run down
+                for (what, neg) in [
+                    (
+                        "the push left off",
+                        ai::Neg {
+                            slide_off: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "the timer held at 0.4",
+                        ai::Neg {
+                            slide_timer_fixed: true,
+                            ..Default::default()
+                        },
+                    ),
+                ] {
+                    let bn = ai::Brain { neg, ..brain };
+                    let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
+                    println!(
+                        "{dir} seal {id}: negative control (the slide's {what}): pos {}/{} first {:?}",
+                        n.pos_same, n.frames, n.pos_first_diff
+                    );
+                    if n.pos_same == n.frames {
+                        failed.push(format!("{dir} seal {id}: the slide's negative control ({what}) agrees"));
+                    }
+                }
+                if d.slide_refused != 0 {
+                    failed.push(format!("{dir} seal {id}: {} slides refused", d.slide_refused));
+                }
+            }
             if !holds.is_empty() {
                 // and its negative control: the hold left out (the throttles ramp under the anim)
                 let bh = ai::Brain { holds: None, ..brain };
@@ -217,6 +260,13 @@ fn ai_brain_drive() {
             }
             if d.thr_same != d.frames {
                 failed.push(format!("{dir} seal {id}: the throttles {}/{}", d.thr_same, d.frames));
+            }
+            // lane S21: the place on every frame (the slide's push written: SEAL 6 from s19-meetC frame 1084)
+            if d.pos_same != d.frames {
+                failed.push(format!(
+                    "{dir} seal {id}: the place {}/{} first {:?}",
+                    d.pos_same, d.frames, d.pos_first_diff
+                ));
             }
             if d.quat_same != d.frames {
                 failed.push(format!("{dir} seal {id}: the quaternion {}/{}", d.quat_same, d.frames));

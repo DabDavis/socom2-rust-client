@@ -193,12 +193,24 @@ impl Look {
 pub struct LookConsts {
     pub infinite: f32,
     pub min_dist_sq: f32,
+    /// lane S21, the base CreepTick's drops (the goal carried between frames): data_006501D8 (nearer than
+    /// this the point is not yet "arrived" for the turn), data_006501E0 / 006501E8 (the turn's goal and its
+    /// tolerance: the direction dropped)
+    pub creep_near: f32,
+    pub dir_goal: f32,
+    pub dir_eps: f32,
 }
 
 impl LookConsts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<LookConsts> {
         let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-        Some(LookConsts { infinite: w(0x0065_A858)?, min_dist_sq: w(0x0065_0DA0)? })
+        Some(LookConsts {
+            infinite: w(0x0065_A858)?,
+            min_dist_sq: w(0x0065_0DA0)?,
+            creep_near: w(0x0065_01D8)?,
+            dir_goal: w(0x0065_01E0)?,
+            dir_eps: w(0x0065_01E8)?,
+        })
     }
 }
 
@@ -488,6 +500,11 @@ pub struct GoalRecord {
     pub bad: usize,
     /// every SEAL's `p` (PreTick's entry), call and `t` line in the record's order
     pub seq: Vec<Seq>,
+    /// lane S21: the `p` lines' mode per (frame, id); the base CreepTick's entries (`K`: the SEAL, walk, m_posW)
+    /// and PreTick's returns (`g`: the SEAL, the mode, the turn throttle's goal thg[2])
+    pub entry_mode: std::collections::BTreeMap<(usize, u32), u8>,
+    pub creeps: Vec<(u32, bool, V3)>,
+    pub returns: Vec<(u32, u8, f32)>,
 }
 
 /// A line in the record's order: PreTick's entry (`p`, a key into `entry`), a call (an index into
@@ -497,6 +514,9 @@ pub enum Seq {
     Entry(usize, u32),
     Call(usize),
     After(usize),
+    /// lane S21: an index into `creeps`, into `returns`
+    Creep(usize),
+    Return(usize),
 }
 
 fn words19(t: &[&str]) -> Option<[u32; 19]> {
@@ -649,7 +669,30 @@ pub fn parse(log: &str) -> GoalRecord {
                 let parsed = (|| Some((Goal::parse(after_kw(&t, "gl")?)?, after_kw(&t, "look")?.first()?.parse().ok()?)))();
                 if let Some(e) = parsed {
                     r.entry.insert((frame, id), e);
+                    if let Some(m) = after_kw(&t, "mode").and_then(|m| m.first()?.parse().ok()) {
+                        r.entry_mode.insert((frame, id), m);
+                    }
                     r.seq.push(Seq::Entry(frame, id));
+                }
+            }
+            "K" => {
+                let parsed = (|| Some((*t.get(2)? == "1", [hexf(t.get(5)?)?, hexf(t.get(6)?)?, hexf(t.get(7)?)?])))();
+                match parsed {
+                    Some((walk, pos)) => {
+                        r.seq.push(Seq::Creep(r.creeps.len()));
+                        r.creeps.push((id, walk, pos));
+                    }
+                    None => r.bad += 1,
+                }
+            }
+            "g" => {
+                let parsed = (|| Some((after_kw(&t, "mode")?.first()?.parse().ok()?, hexf(after_kw(&t, "thg")?.get(2)?)?)))();
+                match parsed {
+                    Some((mode, thg2)) => {
+                        r.seq.push(Seq::Return(r.returns.len()));
+                        r.returns.push((id, mode, thg2));
+                    }
+                    None => r.bad += 1,
                 }
             }
             _ => {}
@@ -691,17 +734,111 @@ pub struct WordsReport {
     pub calls_run: usize,
     /// ours at each `t` line, by (frame, SEAL): the goal and the look mode
     pub ours: std::collections::HashMap<(usize, u32), (Goal, i32)>,
+    /// lane S21: the goal and look mode carried from the last frame (the calls after StateTick -- the move's,
+    /// ScanTick's, the zanim's -- run on ours) against each `p` line after the first: agreeing, and the first
+    /// that does not (the `p` line's taken there)
+    pub entries: usize,
+    pub entry_same: usize,
+    pub entry_look_same: usize,
+    pub first_entry: Option<String>,
+    /// the frames whose entry parted, by what parted
+    pub entry_diffs: Vec<(usize, String)>,
 }
 
 /// The goal and look mode StateTick leaves, ours: from the `p` line's words, every outermost call between
 /// it and the `t` line run on this side's words (a look call on the line's other words, our mode in them),
 /// the arguments the line's. `skip_clear` (a negative control) leaves ClearGoal out.
 pub fn state_tick_words(rec: &GoalRecord, k: &LookConsts, id: u32, skip_clear: bool) -> WordsReport {
+    state_tick_words_with(rec, k, id, skip_clear, false)
+}
+
+/// [`state_tick_words`] with `carry_off` (lane S21's negative control): the move's own writes between StateTick
+/// and the next entry (the creep's drops, CTMove's tolerance) left out of the carried goal.
+pub fn state_tick_words_with(rec: &GoalRecord, k: &LookConsts, id: u32, skip_clear: bool, carry_off: bool) -> WordsReport {
     let mut w = WordsReport::default();
     let mut cur: Option<(Goal, i32)> = None;
+    // lane S21: the mode StateTick left (the creep's turn test: mode 7), the mode PreTick returned in (CTMove's
+    // mode 5 set between the frames), the creep's turn test awaiting its throttle (the `g` line's)
+    let mut t_mode: u8 = 0;
+    let mut ret_mode: Option<u8> = None;
+    let mut pending_turn = false;
     for s in &rec.seq {
         match *s {
-            Seq::Entry(f, i) if i == id => cur = rec.entry.get(&(f, i)).copied(),
+            Seq::Creep(ci) => {
+                let (cid, walk, pos) = rec.creeps[ci];
+                if cid != id {
+                    continue;
+                }
+                let Some((g, _)) = cur.as_mut() else { continue };
+                pending_turn = false;
+                if carry_off {
+                    continue;
+                }
+                // the base CreepTick's own writes (not calls): the point dropped within its tolerance (walking),
+                // the turn's test -- the direction dropped once the turn throttle is close to its goal (below)
+                if !(g.pos_valid || g.dir_valid) {
+                    continue;
+                }
+                let mut arrived = true;
+                if g.pos_valid && walk {
+                    let dx = g.pos[0] - pos[0];
+                    let dz = g.pos[2] - pos[2];
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    if dist < k.creep_near {
+                        arrived = false;
+                    }
+                    if dist <= g.tolerance {
+                        g.pos_valid = false;
+                        arrived = true;
+                    }
+                }
+                pending_turn = g.dir_valid && (!g.pos_valid || arrived || t_mode == 7);
+            }
+            Seq::Return(ri) => {
+                let (rid, mode, thg2) = rec.returns[ri];
+                if rid != id {
+                    continue;
+                }
+                ret_mode = Some(mode);
+                if pending_turn && let Some((g, _)) = cur.as_mut() {
+                    let d = thg2 - k.dir_goal;
+                    if d >= -k.dir_eps && d <= k.dir_eps {
+                        g.dir_valid = false;
+                    }
+                }
+                pending_turn = false;
+            }
+            Seq::Entry(f, i) if i == id => {
+                let rec_e = rec.entry.get(&(f, i)).copied();
+                // CTMove::Begin (the zanim's ai::MOVE, between the frames: mode 5 on this entry and not on the last
+                // return) writes the tolerance 1 after its calls
+                if !carry_off
+                    && rec.entry_mode.get(&(f, i)) == Some(&5)
+                    && ret_mode.is_some_and(|m| m != 5)
+                    && let Some((g, _)) = cur.as_mut()
+                {
+                    g.tolerance = 1.0;
+                }
+                match (cur, rec_e) {
+                    (Some((g, m)), Some((rg, rm))) => {
+                        w.entries += 1;
+                        let gs = g.bits() == rg.bits();
+                        if gs {
+                            w.entry_same += 1;
+                        }
+                        if m == rm {
+                            w.entry_look_same += 1;
+                        }
+                        if !gs || m != rm {
+                            let d = format!("ours {g:?} look {m}, the port's {rg:?} look {rm}");
+                            w.first_entry.get_or_insert(format!("{f}: {d}"));
+                            w.entry_diffs.push((f, d));
+                        }
+                        cur = rec_e;
+                    }
+                    _ => cur = rec_e,
+                }
+            }
             Seq::Call(ci) => {
                 let c = &rec.calls[ci];
                 if c.id != id || c.depth != 0 {
@@ -736,6 +873,7 @@ pub fn state_tick_words(rec: &GoalRecord, k: &LookConsts, id: u32, skip_clear: b
                     continue;
                 }
                 let Some((g, mode)) = cur.as_mut() else { continue };
+                t_mode = a.mode;
                 w.t_lines += 1;
                 w.ours.insert((a.frame, id), (*g, *mode));
                 if g.bits() == a.goal.bits() {

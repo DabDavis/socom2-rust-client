@@ -35,6 +35,35 @@ fn ai_script() {
         if r.same != r.lines || r.lines == 0 {
             failed.push(dir.to_string());
         }
+        // lane S21: the words carried tick to tick with the writes between (ActivateSequence, OnSignal, the anim's
+        // events: socom-port lane S21's SA/SG/SV lines) ours; records before lane S21 have none
+        let c = script::carry(&log, &wait, false);
+        if c.events > 0 {
+            let nc = script::carry(&log, &wait, true);
+            println!(
+                "{dir}: the script's words carried: events {}/{} ({:?}; ActivateSequence's answer {}/{}), ticks' words before {}/{} first {:?} || negative control (the events left out): events {}/{}, ticks {}/{}",
+                c.event_same,
+                c.events,
+                c.by_op,
+                c.activate_answer_same,
+                c.activates,
+                c.tick_before_same,
+                c.ticks,
+                c.first_diff,
+                nc.event_same,
+                nc.events,
+                nc.tick_before_same,
+                nc.ticks
+            );
+            if c.event_same != c.events || c.tick_before_same != c.ticks || c.activate_answer_same != c.activates {
+                failed.push(format!("{dir}: the carried words"));
+            }
+            if nc.event_same == nc.events && nc.tick_before_same == nc.ticks {
+                failed.push(format!("{dir}: the carry's negative control agrees"));
+            }
+        } else {
+            println!("{dir}: no SA/SG/SV lines (a record before lane S21's trace): the carry not checked");
+        }
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
