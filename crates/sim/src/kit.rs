@@ -40,19 +40,154 @@ pub struct Kit {
     /// `m_requested_item`, `m_bit13`.
     pub requested: bool,
     pub bit13: bool,
-    /// A shot asked: the kit's fire timing from then on is not written.
+    /// The Fire button seen down (lane S10's mark; lane S14 models the shot, see `trigger`).
     pub fired: bool,
+    /// Lane S14: the controller's `m_trigger` (0 up, 1 down, 2 falling, 3 rising: SetTrigger by
+    /// the Fire button held), the kit's `m_waiting_to_raise`, `m_burst_count`, `m_81c` (the wait
+    /// after a pull: GetFireDelay) and `m_tracercount`; shots fired here (for the report).
+    pub trigger: i32,
+    pub waiting_to_raise: bool,
+    pub burst_count: i32,
+    pub m_81c: f32,
+    pub tracer_count: i32,
+    pub shots: u32,
     /// Swaps made here (for the report).
     pub swaps: u32,
+    /// Lane S14: each item's weapon as the kit's fire and reload read it (`m_item[i]`; `None` an
+    /// empty slot), by item index.
+    pub weapons: Vec<Option<KitWeapon>>,
+    /// `m_firemode[i]`, `m_currentmag[i]`, `m_reloads[i][0..10]` by item index.
+    pub fire_modes: Vec<i32>,
+    pub cur_mag: Vec<i32>,
+    pub reloads: Vec<[i32; 10]>,
+    /// `m_fire_delay`, `m_alt_firedelay`.
+    pub fire_delay: f32,
+    pub alt_fire_delay: bool,
+    /// The pad button of Reload (the layout's function 6: `func_002C64E0(6, pad)`).
+    pub reload_button: u8,
+    /// The binoculars in use and the kit's zoom (the record's gate: CZKit::IsUsingBinocs,
+    /// GetCurZoom -- inputs here).
+    pub binocs: bool,
+    pub zoom: f32,
+    /// Reloads asked (the controller's) and pushed (the body's) here, for the report.
+    pub reloads_asked: u32,
+    pub reloads_made: u32,
+}
+
+/// A ZWEAPON entry as the kit's fire delay and the body's reload read it (lane S14:
+/// `ZWepReader::ReadWeapon`, `ui::equip::Weapon`'s fields): `m_ID`, `GetIDType`, `m_reloadtime`
+/// (ReloadTime), func_003D2C40's wait (ReloadDelay), func_003D2C20's (ReloadDelayAfterShot) and
+/// `m_firewait`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KitWeapon {
+    pub id: u8,
+    pub id_type: u8,
+    pub reload_time: f32,
+    pub reload_delay: f32,
+    pub reload_delay_after_shot: f32,
+    pub fire_wait: f32,
+    /// `m_reloadAfterShot` and the default ammunition's `NumProjectilesFired` (the kit's m_ammo:
+    /// the loadout's own ammunition is taken to be the default).
+    pub reload_after_shot: bool,
+    pub projectiles: i32,
+    /// `m_maxfiremode` and `m_hasFireModes` (CycleFireMode's).
+    pub max_fire_mode: i32,
+    pub has_fire_modes: [bool; 5],
+    /// The weapon list has the id (else only `id` is known: what reads the rest refuses).
+    pub known: bool,
+}
+
+/// What the kit's shot reads that this side does not hold (lane S14), from the record: the weapon
+/// sequence's weight (WeaponsTick: not written), `m_curr_firept` set, `m_aim_point_valid`,
+/// func_005DEE90 (the aim's direction against its goal), m_258's bit 0, `m_infiniteammo`, `m_eb8`.
+#[derive(Clone, Debug, Default)]
+pub struct FireInputs {
+    pub wep_w: f32,
+    pub firept: bool,
+    pub aim_valid: bool,
+    pub aim_dot: Option<f32>,
+    pub may_fire: bool,
+    pub infinite: bool,
+    pub eb8: bool,
+}
+
+thread_local! {
+    static CONTROL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The tests' negative controls (lane S14): 0 none; 1 the reload made at the controller's ask (in
+/// PreTick, no wait); 2 the trigger down on the press's own frame (KEY_FALLING taken for KEY_DOWN).
+/// (The reload's anim chosen for the other hand's item is no control: the push takes either to the
+/// held item's variant.)
+pub fn set_control(k: u8) {
+    CONTROL.with(|c| c.set(k));
+}
+fn control() -> u8 {
+    CONTROL.with(|c| c.get())
+}
+
+/// `CZWeapon::IsDirectFire()` by the item's class.
+fn direct_fire(id_type: u8) -> bool {
+    !matches!(id_type, 171 | 185 | 121 | 151 | 190 | 230)
+}
+
+/// `CZKit::UsesAmmo` by the item's id.
+fn uses_ammo(id: u8) -> bool {
+    !matches!(id, 190 | 193 | 11 | 146 | 141 | 145 | 194 | 195 | 254 | 255)
+}
+
+/// What the kit's state is compared on against a `W` line (lane S14): the selected item, the
+/// fire delay and its kind, the request, every item's id, fire mode, current magazine and rounds.
+pub fn kit_diff(k: &Kit, l: &crate::record::KitLine) -> Option<String> {
+    if k.selected != l.selected {
+        return Some(format!("m_selected_item {} vs {}", k.selected, l.selected));
+    }
+    if k.fire_delay.to_bits() != l.fire_delay.to_bits() {
+        return Some(format!("m_fire_delay {:e} vs {:e}", k.fire_delay, l.fire_delay));
+    }
+    if k.alt_fire_delay != l.alt_fire_delay {
+        return Some(format!("m_alt_firedelay {} vs {}", k.alt_fire_delay, l.alt_fire_delay));
+    }
+    if k.requested != l.requested {
+        return Some(format!("m_requested_item {} vs {}", k.requested, l.requested));
+    }
+    if (k.waiting_to_raise, k.burst_count, k.m_81c.to_bits(), k.tracer_count)
+        != (l.waiting_to_raise, l.burst_count, l.m_81c.to_bits(), l.tracer_count)
+    {
+        return Some(format!(
+            "raise/burst/81c/tracers {:?} vs {:?}",
+            (k.waiting_to_raise, k.burst_count, k.m_81c, k.tracer_count),
+            (l.waiting_to_raise, l.burst_count, l.m_81c, l.tracer_count)
+        ));
+    }
+    if let Some(t) = &l.trigger
+        && t.trigger != k.trigger
+    {
+        return Some(format!("m_trigger {} vs {}", k.trigger, t.trigger));
+    }
+    if k.weapons.len() != l.items.len() {
+        return Some(format!("{} items vs {}", k.weapons.len(), l.items.len()));
+    }
+    for (i, it) in l.items.iter().enumerate() {
+        let id = k.weapons[i].map_or(-1, |w| w.id as i32);
+        if id != it.id || k.fire_modes[i] != it.fire_mode || k.cur_mag[i] != it.cur_mag || k.reloads[i] != it.reloads {
+            return Some(format!(
+                "item {i}: id {id} mode {} mag {} rounds {:?} vs id {} mode {} mag {} rounds {:?}",
+                k.fire_modes[i], k.cur_mag[i], k.reloads[i], it.id, it.fire_mode, it.cur_mag, it.reloads
+            ));
+        }
+    }
+    None
 }
 
 impl Kit {
     /// The player's M51 kit: the rifle in hand (item index `selected`), the hot swaps 0 and 1,
     /// `buttons` the layout's SwapWeapon1 / SwapWeapon2 pad buttons.
-    pub fn rifle_pistol(selected: i32, buttons: [u8; 3]) -> Kit {
+    pub fn rifle_pistol(selected: i32, buttons: [u8; 4]) -> Kit {
         Kit {
             on: true,
             fire: buttons[2],
+            reload_button: buttons[3],
             items: vec![(1, true), (2, true)],
             selected,
             hotswap: [0.0, 1.0],
@@ -62,18 +197,217 @@ impl Kit {
     }
 
     /// The layout's SwapWeapon1 / SwapWeapon2 buttons from the record's `K` bytes (0xc-0x1e: six
-    /// stick bytes, then the 13 functions' buttons) and Fire's.
-    pub fn buttons_of(k: &[u8]) -> Option<[u8; 3]> {
-        Some([*k.get(6 + 9)?, *k.get(6 + 10)?, *k.get(6 + 2)?])
+    /// stick bytes, then the 13 functions' buttons), Fire's and Reload's (function 6).
+    pub fn buttons_of(k: &[u8]) -> Option<[u8; 4]> {
+        Some([*k.get(6 + 9)?, *k.get(6 + 10)?, *k.get(6 + 2)?, *k.get(6 + 6)?])
     }
 
     fn wrap(&self, i: i32) -> i32 {
         let n = self.items.len() as i32;
-        if n == 0 {
+        // (kit.h's wrap: -1 for the count itself or an empty kit, else taken round the count)
+        if i == n || n == 0 {
             return -1;
         }
-        // (the kit's wrap: an index taken round its count)
         ((i % n) + n) % n
+    }
+
+    /// The kit as a record's first `W` line holds it (lane S14): its items' weapons (`of` the
+    /// EQUIP id's ZWEAPON entry; an id the list lacks refused where read), fire modes, magazines
+    /// and fire delay; the fire classes (`gamez::chars::fire_class`), the hot swaps' L1 0 and L2 1,
+    /// the selector willing to take items 0 and 1 only (isSelectableItem past them: not written);
+    /// `buttons` the layout's SwapWeapon1, SwapWeapon2, Fire and Reload.
+    pub fn from_line(l: &crate::record::KitLine, of: &dyn Fn(u8) -> Option<KitWeapon>, buttons: [u8; 4]) -> Kit {
+        let weapons: Vec<Option<KitWeapon>> = l
+            .items
+            .iter()
+            .map(|it| {
+                if it.id < 0 {
+                    None
+                } else {
+                    Some(of(it.id as u8).unwrap_or(KitWeapon {
+                        id: it.id as u8,
+                        ..Default::default()
+                    }))
+                }
+            })
+            .collect();
+        Kit {
+            on: true,
+            fire: buttons[2],
+            reload_button: buttons[3],
+            items: l
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    (
+                        if it.id < 0 {
+                            0
+                        } else {
+                            gamez::chars::fire_class(it.id as u8) as i32
+                        },
+                        i < 2,
+                    )
+                })
+                .collect(),
+            selected: l.selected,
+            hotswap: [0.0, 1.0],
+            buttons: [buttons[0], buttons[1]],
+            requested: l.requested,
+            weapons,
+            fire_modes: l.items.iter().map(|it| it.fire_mode).collect(),
+            cur_mag: l.items.iter().map(|it| it.cur_mag).collect(),
+            reloads: l.items.iter().map(|it| it.reloads).collect(),
+            fire_delay: l.fire_delay,
+            alt_fire_delay: l.alt_fire_delay,
+            trigger: l.trigger.as_ref().map_or(0, |t| t.trigger),
+            waiting_to_raise: l.waiting_to_raise,
+            burst_count: l.burst_count,
+            m_81c: l.m_81c,
+            tracer_count: l.tracer_count,
+            ..Default::default()
+        }
+    }
+
+    /// `CSealCtrl::SetTrigger(down)`: the trigger's edge state stepped by the button.
+    pub fn set_trigger(&mut self, down: bool) {
+        self.trigger = match (self.trigger, down) {
+            (0, d) => {
+                if d {
+                    2
+                } else {
+                    0
+                }
+            }
+            (1, d) | (2, d) => {
+                if d {
+                    1
+                } else {
+                    3
+                }
+            }
+            (3, d) => {
+                if d {
+                    2
+                } else {
+                    0
+                }
+            }
+            (t, _) => t,
+        };
+    }
+
+    /// `CurItemHasAmmo()` (ItemHasAmmo under the item's fire mode: a launcher's mode refused by the
+    /// callers) and `CurMagHasAmmo()` (infinite ammunition: always).
+    fn cur_item_has_ammo(&self) -> bool {
+        self.item_has_ammo(self.selected.max(0) as usize)
+    }
+    fn cur_mag_has_ammo(&self, infinite: bool) -> bool {
+        if infinite {
+            return true;
+        }
+        let i = self.selected.max(0) as usize;
+        self.reloads
+            .get(i)
+            .zip(self.cur_mag.get(i))
+            .is_some_and(|(r, &m)| r.get(m.max(0) as usize).copied().unwrap_or(0) > 0)
+    }
+
+    /// `GetShotCount()`: one without ammunition, none on safety, three in burst, all in automatic.
+    fn shot_count(&self) -> i32 {
+        if !self.cur_item_has_ammo() {
+            return 1;
+        }
+        match self.fire_modes[self.selected.max(0) as usize] {
+            0 => 0,
+            1 => 1,
+            m if m > 3 => 1,
+            2 => 3,
+            3 => 10000,
+            _ => 0,
+        }
+    }
+
+    /// `GetFireDelay()`: the item's FireWait (0.1 without one), 1 on safety, 0.8 of it in burst and
+    /// automatic.
+    fn get_fire_delay(&self) -> f32 {
+        let delay = self.cur().map_or(0.1, |w| w.fire_wait);
+        match self.fire_modes[self.selected.max(0) as usize] {
+            0 => 1.0,
+            1 => delay,
+            m if m > 3 => delay,
+            2 | 3 => 0.8 * delay,
+            _ => 0.2 * delay,
+        }
+    }
+
+    /// `GetCurItem()`: the selected item's weapon.
+    fn cur(&self) -> Option<KitWeapon> {
+        self.weapons.get(self.selected.max(0) as usize).copied().flatten()
+    }
+
+    /// `ItemHasAmmo(index)`: a magazine of the item holding rounds.
+    fn item_has_ammo(&self, i: usize) -> bool {
+        i < self.reloads.len() && self.reloads[i].iter().any(|&r| r > 0)
+    }
+
+    /// A launcher's fire mode on the selected item (`m_firemode > AUTOFIRE`: CurWeaponIsM203Mode,
+    /// CurWeaponIsLauncherMode and CurWeaponIsGrenadeLauncherMode ask the weapon's kind past it --
+    /// not written: refused).
+    fn launcher_mode(&self) -> R<bool> {
+        match self.fire_modes.get(self.selected.max(0) as usize) {
+            Some(&m) if m > 3 => Err("a launcher's fire mode (CurWeaponIsM203Mode / LauncherMode): not written"),
+            _ => Ok(false),
+        }
+    }
+
+    /// `CycleFireMode()`: zoomed past 1.01 nothing; else the selected item's mode stepped -- past
+    /// its last back to 1 (a launcher's next mode: refused) -- and stepped again over a mode the
+    /// weapon lacks. The hand's mode and item it keeps are not compared.
+    fn cycle_fire_mode(&mut self, depth: u32) -> R<()> {
+        let i = self.selected.max(0) as usize;
+        let Some(w) = self.weapons.get(i).copied().flatten() else {
+            return Ok(());
+        };
+        if depth > 8 {
+            return Err("CycleFireMode's recursion over modes the weapon lacks");
+        }
+        if !w.known {
+            return Err("an item the weapon list lacks (its fire modes)");
+        }
+        if self.zoom <= 1.01 {
+            self.fire_modes[i] += 1;
+            if w.max_fire_mode < self.fire_modes[i] {
+                if w.id_type == 145 || w.id_type == 141 {
+                    return Err("a launcher's next fire mode (NextFireMode): not written");
+                } else if w.max_fire_mode != 0 {
+                    self.fire_modes[i] = 1;
+                }
+            }
+            let m = self.fire_modes[i];
+            let has = m > 4 || (m >= 0 && w.has_fire_modes[m as usize]);
+            if !has {
+                return self.cycle_fire_mode(depth + 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// `SetFireDelay(delay, alt)`: -1 the current item's reload wait -- its ReloadDelayAfterShot
+    /// when `alt`, else its ReloadDelay -- (none: the delay kept), else the delay given.
+    fn set_fire_delay(&mut self, delay: f32, alt: bool) -> R<()> {
+        if delay == -1.0 {
+            if let Some(w) = self.cur() {
+                if !w.known {
+                    return Err("an item the weapon list lacks (its reload wait)");
+                }
+                self.fire_delay = if alt { w.reload_delay_after_shot } else { w.reload_delay };
+            }
+        } else {
+            self.fire_delay = delay;
+        }
+        self.alt_fire_delay = alt;
+        Ok(())
     }
 }
 
@@ -107,7 +441,15 @@ impl Body {
     /// `IsThrowing(started)`.
     pub(crate) fn is_throwing(&self, cx: &Ctx, started: bool) -> R<bool> {
         let t = self.top_type()?;
-        for n in ["ThrowGrenade", "CrouchThrowGrenade", "ProneThrowGrenade", "TossGrenade", "PistolTossGrenade", "ProneTossGrenade", "PistolProneTossGrenade"] {
+        for n in [
+            "ThrowGrenade",
+            "CrouchThrowGrenade",
+            "ProneThrowGrenade",
+            "TossGrenade",
+            "PistolTossGrenade",
+            "ProneTossGrenade",
+            "PistolProneTossGrenade",
+        ] {
             if t == Self::ty(cx, n)? {
                 return Ok(true);
             }
@@ -123,13 +465,25 @@ impl Body {
     /// `IsReloading()`: the kit's fire delay (refused once a shot was asked), a reload's anim on
     /// top or anywhere on the stack, a moving reload's overlay.
     pub(crate) fn is_reloading(&self, cx: &Ctx) -> R<bool> {
-        if self.kit.fired {
-            return Err("the kit's fire delay after a shot: not written");
+        // IsFireDelayed (lane S14: the kit's fire delay is this side's)
+        if self.kit.fire_delay > 0.0 {
+            return Ok(true);
         }
         let t = self.top_type()?;
         let names = [
-            "RifleReload", "PistolReload", "RifleCrouchReload", "PistolCrouchReload", "RifleProneReload",
-            "PistolProneReload", "RifleM203Reload", "F0B8", "F0C0", "F0C8", "F098", "F0A0", "F0A8",
+            "RifleReload",
+            "PistolReload",
+            "RifleCrouchReload",
+            "PistolCrouchReload",
+            "RifleProneReload",
+            "PistolProneReload",
+            "RifleM203Reload",
+            "F0B8",
+            "F0C0",
+            "F0C8",
+            "F098",
+            "F0A0",
+            "F0A8",
         ];
         for n in names {
             if t == Self::ty(cx, n)? {
@@ -152,7 +506,15 @@ impl Body {
         if kit && self.kit.requested {
             return Ok(true);
         }
-        for t in [53, 54, 55, Self::ty(cx, "F0E0")?, Self::ty(cx, "F0E8")?, Self::ty(cx, "F108")?, Self::ty(cx, "F110")?] {
+        for t in [
+            53,
+            54,
+            55,
+            Self::ty(cx, "F0E0")?,
+            Self::ty(cx, "F0E8")?,
+            Self::ty(cx, "F108")?,
+            Self::ty(cx, "F110")?,
+        ] {
             if self.is_current(cx, t) {
                 return Ok(true);
             }
@@ -198,57 +560,19 @@ impl Body {
         // first anim and its overlay chain)
         let rev = top.flags & crate::blend::flag::REVERSE != 0;
         let tf = top.tfrac;
+        // (the first anim, then its overlays: the last one's answer)
         let a = top.anims.first().ok_or("an empty blend")?;
-        if !a.overlays.is_empty() {
-            return Err("CanFire's fire point over an anim's overlays: not written");
-        }
-        let at = cx.common(a.script.ok_or("no script")?)?.tune.no_fire;
+        let last = match a.overlays.last() {
+            Some((s, _)) => s.ok_or("an overlay without its script")?,
+            None => a.script.ok_or("no script")?,
+        };
+        let at = cx.common(last)?.tune.no_fire;
         Ok(if rev { tf < 1.0 - at } else { !(tf <= at) })
     }
 
-    /// `func_005B4340(seal, 4)`: the change of an item.
+    /// `func_005B4340(seal, 4)`: the change of an item (`act_ok`).
     fn can_act_4(&self, cx: &Ctx) -> R<bool> {
-        if !self.alive || self.stack.state == 8 {
-            return Ok(false);
-        }
-        if self.f588030(cx) || self.f587fe0(cx) {
-            return Ok(false);
-        }
-        if self.is_current(cx, cx.t("EAE0")) {
-            return Ok(false);
-        }
-        let ts = self.top()?.state as i32;
-        if self.stack.state == 5 || ts == 5 || self.is_current(cx, cx.t("EF08")) {
-            return Ok(false);
-        }
-        // kinds 2-8
-        if self.stack.state == 8 || ts == 8 || self.stack.state == 9 || self.stack.state == 10 || self.fall.carry {
-            return Ok(false);
-        }
-        if self.is_changing_weapons(cx, true)? || self.is_reloading(cx)? {
-            return Ok(false);
-        }
-        let t = self.top_type()?;
-        for n in ["CQB", "PistolCQB", "PistolStab", "Stab", "ApplyRestraints", "PistolApplyRestraints"] {
-            if t == Self::ty(cx, n)? {
-                return Ok(false);
-            }
-        }
-        if self.stunned || self.animset & 4 != 0 {
-            return Ok(false);
-        }
-        // kinds 3-8
-        if self.stack.state == 4 || ts == 4 {
-            return Ok(false);
-        }
-        // kind 4
-        if self.stack.state == 3 || ts == 3 || self.airborne || self.stack.state == 6 {
-            return Ok(false);
-        }
-        if self.f587f50(cx) || self.f587f10(cx) || !(self.fall.m_1340 <= 0.001) {
-            return Ok(false);
-        }
-        Ok(true)
+        self.act_ok(cx, 4)
     }
 
     /// `CZSealBody::CanChangeItem()` (the network's test aside: a mission).
@@ -282,9 +606,8 @@ impl Body {
             if zoomed {
                 return Err("a zoomed SEAL's hot swap (m_iszooming, the scope's view): not written");
             }
-            if self.kit.fired {
-                return Err("the kit's CanChangeItem after a shot (m_waiting_to_fire, m_firetime): not written");
-            }
+            // (CZKit::CanChangeItem: m_waiting_to_fire and m_firetime, which a gun's shot never
+            // sets -- an explosive's or a throw's is refused where it would be made)
             let hs = self.kit.hotswap[k];
             let i = self.kit.wrap(hs as i32);
             let selectable = i >= 0 && self.kit.items[i as usize].1;
@@ -313,6 +636,10 @@ impl Body {
             }
             3 | 4 => return Err("a throwable's or a launcher's selection (ChangeItemModel 3, 4): not written"),
             _ => return Err("an item with no fire class (AttachItemNode): not written"),
+        }
+        // (lane S14) a fire mode chosen when the item has none: one CycleFireMode
+        if self.kit.fire_modes.get(i as usize) == Some(&0) {
+            self.kit.cycle_fire_mode(0)?;
         }
         Ok(())
     }
@@ -469,9 +796,12 @@ impl Body {
     }
 
     /// Tick_0's item overlays (`func_0058C9E0(type, m_item)` on each anim of the top blend): the
-    /// item's own type where it differs -- its script hung on the anim as an overlay (AddOverlay:
-    /// refused) -- else the anim's overlays cleared; with the top blend looping and the weapon-up's
-    /// sequence weighing in, the first-person overlays (refused).
+    /// item's own type where it differs -- its script hung on the anim as an overlay (AddOverlay at
+    /// 1.0, lane S14) -- else the anim's overlays cleared; with the top blend looping and the
+    /// weapon-up's sequence weighing in (`m_wep_seq`'s weight, the record's: WeaponsTick not written)
+    /// outside the throwables' set, the first-person overlay (lane S14): the type's rifle base
+    /// (func_0058C820(type, 1)) taken to the item's first-person variant (func_0058C970: RifleFPAnim,
+    /// PistolFPAnim), its script hung at the sequence's weight -- none, the chain cut there.
     pub(crate) fn item_overlays(&mut self, cx: &Ctx) -> R<()> {
         let looped = self.top()?.flags & crate::blend::flag::LOOPED != 0;
         let item = self.item;
@@ -487,15 +817,505 @@ impl Body {
                 _ => id,
             };
             let script = if t as i16 as i32 == id { None } else { cx.script(t, 0)? };
-            if script.is_some() {
-                return Err("an anim's item overlay (func_0058C9E0's type: AddOverlay): not written");
-            }
+            // the item's script hung on the anim at 1.0 (AddOverlay), else the anim's overlays cut
             self.top_mut()?.anims[k].overlays.clear();
+            if let Some(sc) = script {
+                self.top_mut()?.anims[k].overlays.push((Some(sc), 1.0));
+            }
             if looped && self.wep_w > 0.0 && self.animset & 8 == 0 {
-                return Err("the weapon-up's overlays (m_wep_seq's weight: func_0058C820 / func_0058C970): not written");
+                // func_0058C820(type, 1): the rifle's base anim, else the type
+                let b = cx.base(id);
+                let t1 = if b >= 0 { b } else { id };
+                let t2 = match item {
+                    1 => cx.sets.rifle_fp_anim(cx.set, t1)?,
+                    2 => cx.sets.pistol_fp_anim(cx.set, t1)?,
+                    _ => t1,
+                };
+                let fp = if t2 < 0 { None } else { cx.script(t2, 0)? };
+                if let Some(fp) = fp {
+                    let w = self.wep_w;
+                    self.top_mut()?.anims[k].overlays.push((Some(fp), w));
+                }
             }
         }
         Ok(())
+    }
+
+    // ---- lane S14: the reload (the controller's ask, the kit's Tick, CZKit::Reload, CZSealBody::Reload)
+
+    /// `func_005A78D0`: a climb's or step's anim on top (42, 33, 44, ClimbMedium, ClimbOver, StepUp).
+    fn f5a78d0(&self, cx: &Ctx) -> R<bool> {
+        for t in [
+            42,
+            Self::ty(cx, "ClimbMedium")?,
+            33,
+            Self::ty(cx, "ClimbOver")?,
+            Self::ty(cx, "StepUp")?,
+            44,
+        ] {
+            if self.is_current(cx, t) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `PeekBaseState()`: the first blend's state from the top that is not a peek (3), else 0.
+    fn peek_base_state(&self) -> i32 {
+        self.stack
+            .blends
+            .iter()
+            .rev()
+            .map(|b| b.state as i32)
+            .find(|&s| s != 3)
+            .unwrap_or(0)
+    }
+
+    /// `func_005B4340(seal, kind)` (OVL2 0x5B4340): whether the SEAL may start an action of a kind --
+    /// alive, out of state 8, no dead-carry anim, not in 0x3DEAE0, off a ladder, not in 0x3DEF08; then
+    /// each kind's tests. Kinds 2-8 and 11 (1 and 10: not written, refused).
+    pub(crate) fn act_ok(&self, cx: &Ctx, kind: u8) -> R<bool> {
+        if !self.alive || self.stack.state == 8 {
+            return Ok(false);
+        }
+        if self.f588030(cx) || self.f587fe0(cx) {
+            return Ok(false);
+        }
+        if self.is_current(cx, cx.t("EAE0")) {
+            return Ok(false);
+        }
+        let ts = self.top()?.state as i32;
+        if self.stack.state == 5 || ts == 5 {
+            return Ok(false);
+        }
+        if self.is_current(cx, cx.t("EF08")) {
+            return Ok(false);
+        }
+        if kind == 1 || kind == 10 {
+            return Err("func_005B4340's kinds 1 and 10: not written");
+        }
+        let st = self.stack.state;
+        if (2..=8).contains(&kind) {
+            if st == 8 || ts == 8 || st == 9 || st == 10 || self.fall.carry {
+                return Ok(false);
+            }
+            if self.is_changing_weapons(cx, true)? || self.is_reloading(cx)? {
+                return Ok(false);
+            }
+            let t = self.top_type()?;
+            for n in ["CQB", "PistolCQB", "PistolStab", "Stab", "ApplyRestraints", "PistolApplyRestraints"] {
+                if t == Self::ty(cx, n)? {
+                    return Ok(false);
+                }
+            }
+            // m_am_stunned; m_animset == data_0044D3F8 (the k line's animset bit 2)
+            if self.stunned || self.animset & 4 != 0 {
+                return Ok(false);
+            }
+        }
+        if (3..=8).contains(&kind) && (st == 4 || ts == 4) {
+            return Ok(false);
+        }
+        // kinds 2, 6, 7, 8, 11: not prone, not in the sets 0x44D408 / 0x44D410 (bits 3, 4)
+        if matches!(kind, 2 | 6 | 7 | 8 | 11) && (st == 2 || self.animset & (8 | 16) != 0) {
+            return Ok(false);
+        }
+        if kind == 4 {
+            if st == 3 || ts == 3 || self.airborne || st == 6 {
+                return Ok(false);
+            }
+            if self.f587f50(cx) || self.f587f10(cx) || !(self.fall.m_1340 <= 0.001) {
+                return Ok(false);
+            }
+        }
+        if kind == 3 {
+            if self.is_current(cx, 46) {
+                return Ok(false);
+            }
+            if self.top()?.flags & 4 != 0 || self.f588030(cx) || self.f587fe0(cx) || self.f587f90(cx) {
+                return Ok(false);
+            }
+            let m203 = self.kit.launcher_mode()?;
+            if !m203 && (self.airborne || st == 6) {
+                return Ok(false);
+            }
+            if (self.f587f50(cx) || self.f587f10(cx)) && !m203 {
+                return Ok(false);
+            }
+            // func_0057B510: the top blend's representative's script takes UseVelY
+            let rep = self.top()?.rep();
+            if cx.common(rep.script.ok_or("no script")?)?.tune.use_vel_y {
+                return Ok(false);
+            }
+        }
+        if kind == 7 && (self.f587f50(cx) || self.f587f10(cx)) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// CSealCtrl::PreTick's reload (the layout's function 6 pressed: KEY_STATE 1) unless reloading:
+    /// the kit's fire delay set to the item's reload wait (`SetFireDelay(-1, false)`).
+    pub fn reload_ask(&mut self, cx: &Ctx, pad: &[u8]) -> R<()> {
+        if !self.kit.on || pad.get(self.kit.reload_button as usize).copied().unwrap_or(0) != 1 {
+            return Ok(());
+        }
+        if !self.is_reloading(cx)? {
+            if control() == 1 {
+                self.kit_reload(cx)?;
+                return Ok(());
+            }
+            self.kit.set_fire_delay(-1.0, false)?;
+            self.kit.reloads_asked += 1;
+        }
+        Ok(())
+    }
+
+    /// The controller's trigger (CSealCtrl::PreTick, not throwing: SetTrigger by the Fire button
+    /// held -- KEY_DOWN, the press's own frame not).
+    pub fn trigger_tick(&mut self, pad: &[u8]) {
+        if !self.kit.on {
+            return;
+        }
+        let st = pad.get(self.kit.fire as usize).copied().unwrap_or(0);
+        let down = if control() == 2 { st == 1 || st == 2 } else { st == 2 };
+        self.kit.set_trigger(down);
+    }
+
+    /// `CZKit::Tick(dT)` (PrePostTick's, after the controller's PostTick) as far as it touches the
+    /// body or the kit's compared state: the reticle, the laser, the waits and the projectile's flash
+    /// are the HUD's and the parts'; the fire delay run down (TickFireDelay) -- its end the reload
+    /// (or, `m_alt_firedelay`, the launcher's next round: refused); with no delay, the explosives
+    /// (none placed: the player's kit places none in the records), the trigger answered
+    /// (WillFireWeapon, HandleFireWeapon), an empty magazine's click and reload, `m_81c` run down
+    /// and a fire mode 0 put right. `inp` what the shot reads that this side does not hold: the
+    /// weapon sequence's weight, the fire point set, the aim's validity and its direction against
+    /// its goal, m_258's bit 0, infinite ammunition (the record's).
+    pub fn kit_tick(&mut self, cx: &Ctx, dt: f32, inp: &FireInputs) -> R<()> {
+        if !self.kit.on {
+            return Ok(());
+        }
+        if self.kit.fire_delay != 0.0 {
+            self.kit.fire_delay -= dt;
+            if self.kit.fire_delay < 0.0 {
+                if self.kit.alt_fire_delay {
+                    return Err("the launcher's next round (ChamberLauncherRound): not written");
+                }
+                self.kit_reload(cx)?;
+                self.kit.fire_delay = 0.0;
+            }
+            return Ok(());
+        }
+        let i = self.kit.selected.max(0) as usize;
+        let fire = self.will_fire(cx, inp)?;
+        if fire {
+            let b = self.kit.get_fire_delay();
+            self.handle_fire(cx, b, inp)?;
+            self.kit.waiting_to_raise = false;
+        } else if let Some(w) = self.kit.weapons.get(i).copied().flatten()
+            && !self.kit.cur_mag_has_ammo(inp.infinite)
+        {
+            if uses_ammo(w.id) && direct_fire(w.id_type) {
+                let shots = self.kit.shot_count();
+                let more = self.kit.burst_count < shots;
+                let click = more && (self.kit.trigger == 1 || self.kit.trigger == 2);
+                // (offline: no refill)
+                if click {
+                    if more && self.kit.cur_item_has_ammo() {
+                        self.kit_reload(cx)?;
+                    } else if more {
+                        self.kit.burst_count += 1;
+                    }
+                }
+            }
+        }
+        self.kit.m_81c -= dt;
+        if self.kit.m_81c <= 0.0 {
+            self.kit.m_81c = 0.0;
+        }
+        if let Some(w) = self.kit.weapons.get(i).copied().flatten() {
+            if !self.kit.item_has_ammo(i) && (w.id_type == 145 || w.id_type == 141) {
+                return Err("a launcher's empty mode cycled (the kit's Tick): not written");
+            }
+            if self.kit.fire_modes[i] == 0 {
+                // the fire mode put right: stepped to the weapon's own (1-3), else once
+                let def = w.max_fire_mode;
+                if def < 4 && def > 0 {
+                    let mut n = 0;
+                    while self.kit.fire_modes[i] != def {
+                        self.kit.cycle_fire_mode(0)?;
+                        n += 1;
+                        if n > 16 {
+                            return Err("CycleFireMode never reaching the weapon's mode (the game's loop would not end)");
+                        }
+                    }
+                } else {
+                    self.kit.cycle_fire_mode(0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `CZKit::WillFireWeapon()`: the trigger up or let go ends the burst; held (or a raise waited
+    /// on) a direct-fire weapon not yet up waits for its raise; up, the burst not spent, the SEAL able
+    /// (CanFire with the kit's tests, timed but for a thrown item) and the wait after the last pull
+    /// out, a round in the magazine (or none used). The explosives' online count aside (a mission).
+    fn will_fire(&mut self, cx: &Ctx, inp: &FireInputs) -> R<bool> {
+        let i = self.kit.selected.max(0) as usize;
+        let Some(w) = self.kit.weapons.get(i).copied().flatten() else {
+            return Ok(false);
+        };
+        if !w.known {
+            return Err("an item the weapon list lacks (its kind)");
+        }
+        let t = w.id_type;
+        let not_thrown = t != 121 && t != 151;
+        let trig = self.kit.trigger;
+        if trig == 0 || trig == 3 {
+            self.kit.burst_count = 0;
+            return Ok(false);
+        }
+        let shots = self.kit.shot_count();
+        let mut go = true;
+        if !(trig == 1 || trig == 2) && !self.kit.waiting_to_raise {
+            go = false;
+        }
+        let direct = direct_fire(t);
+        if go && !self.kit.waiting_to_raise && inp.wep_w < 1.0 && direct {
+            self.kit.waiting_to_raise = true;
+            return Ok(false);
+        }
+        if go
+            && (!(direct && inp.wep_w < 1.0) || t == 205)
+            && self.kit.burst_count < shots
+            && self.can_fire(cx, true, not_thrown)?
+            && self.kit.m_81c <= 0.0
+            && (self.kit.cur_mag_has_ammo(inp.infinite) || !uses_ammo(w.id))
+        {
+            if matches!(t, 121 | 151 | 171 | 185) {
+                return Err("a throwable's or an explosive's pull (the explosives' count): not written");
+            }
+            if self.kit.launcher_mode()? && !self.kit.cur_item_has_ammo() {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// `CZKit::HandleFireWeapon(index, a, b)` for a gun: the burst counted and the wait after the
+    /// pull set; the fire point (the record's: `m_curr_firept`), the aim (valid and within 0.9 of its
+    /// goal, or prone; else the player shoots nothing), m_258's bit 0; then each projectile of the
+    /// ammunition fired (`fire`) and a round taken from the current magazine. The laser, the
+    /// explosives, the throws, a turret's and the grenade launcher's are refused.
+    fn handle_fire(&mut self, cx: &Ctx, b: f32, inp: &FireInputs) -> R<()> {
+        let index = self.kit.selected.max(0) as usize;
+        let w = self.kit.weapons[index].ok_or("no item")?;
+        if matches!(w.id, 11 | 151 | 152 | 153 | 154 | 158 | 193) || w.id_type == 121 {
+            return Err("the laser's, an explosive's or a throw's pull (HandleFireWeapon): not written");
+        }
+        let _ = cx;
+        self.kit.burst_count += 1;
+        self.kit.m_81c = b;
+        self.kit.launcher_mode()?;
+        if inp.eb8 {
+            return Err("a turret's shot (m_eb8): not written");
+        }
+        if !inp.firept {
+            return Err("the fire point from the model (GetFirepointPos, no m_curr_firept): not written");
+        }
+        let aim = inp.aim_dot.ok_or("the aim against its goal (func_005DEE90): not in the record")?;
+        if !(inp.aim_valid && (aim > 0.9 || self.stack.state == 2)) {
+            // the player shoots along nothing: no round fired
+            return Ok(());
+        }
+        if !inp.may_fire {
+            return Ok(());
+        }
+        let shots = w.projectiles.max(1);
+        let t = w.id_type;
+        let mut k = 0;
+        while k < shots {
+            self.fire_round(index, w)?;
+            if (t != 81 || k == 0) && !inp.infinite {
+                let m = self.kit.cur_mag[index].max(0) as usize;
+                if self.kit.reloads[index][m] > 0 {
+                    self.kit.reloads[index][m] -= 1;
+                }
+            }
+            k += 1;
+        }
+        self.kit.shots += 1;
+        Ok(())
+    }
+
+    /// `CZKit::Fire(index, ...)` as far as the kit holds it: the tracer counted for an unsilenced
+    /// automatic, the reload asked on the last round (`GetAmmoCount == 0`: SetFireDelay(ReloadDelay))
+    /// or a bolt's wait (ReloadAfterShot: refused). The projectile, its sounds, the threat arrows, the
+    /// fire anim and the recoil are not the kit's compared state.
+    fn fire_round(&mut self, index: usize, w: KitWeapon) -> R<()> {
+        if matches!(w.id_type, 31 | 51 | 91 | 141 | 205) && !matches!(w.id, 67 | 33 | 105 | 62 | 16) && w.id != 255 {
+            self.kit.tracer_count += 1;
+        }
+        let m = self.kit.cur_mag[index].max(0) as usize;
+        let last = self.kit.reloads[index][m] == 0;
+        if uses_ammo(w.id) && last {
+            self.kit.set_fire_delay(w.reload_delay, false)?;
+        } else if w.reload_after_shot {
+            return Err("a bolt's wait after the shot (ReloadAfterShot): not written");
+        }
+        Ok(())
+    }
+
+    /// `CZKit::Reload()`: not airborne, dead, throwing, reloading, climbing (func_005A78D0) or
+    /// carrying; func_005B4340(3); not through binoculars; with rounds in another magazine the body's
+    /// reload run and that magazine the current one. Offline an item with no other magazine
+    /// holding rounds reloads nothing (but is answered true).
+    fn kit_reload(&mut self, cx: &Ctx) -> R<bool> {
+        if self.airborne
+            || !self.alive
+            || self.is_throwing(cx, false)?
+            || self.is_reloading(cx)?
+            || self.f5a78d0(cx)?
+            || self.stack.state == 9
+        {
+            return Ok(false);
+        }
+        if !self.act_ok(cx, 3)? {
+            return Ok(false);
+        }
+        if self.kit.binocs {
+            return Ok(false);
+        }
+        let index = self.kit.selected.max(0) as usize;
+        self.kit.launcher_mode()?;
+        if !self.kit.item_has_ammo(index) {
+            return Ok(false);
+        }
+        let cur = self.kit.cur_mag[index];
+        let mut mag = cur + 1;
+        let mut found = false;
+        if mag > 9 {
+            mag = 0;
+        }
+        while mag != cur && !found {
+            if self.kit.reloads[index][mag as usize] > 0 {
+                found = true;
+            } else {
+                mag += 1;
+                if mag > 9 {
+                    mag = 0;
+                }
+            }
+        }
+        if found {
+            if !self.body_reload(cx, false)? {
+                return Ok(false);
+            }
+            self.kit.cur_mag[index] = mag;
+        }
+        Ok(true)
+    }
+
+    /// `CZSealBody::Reload(b)` (OVL2 0x5A82E0): func_005B4340(3) willing, a reload's blend pushed by
+    /// the stance the blends rest in (PeekBaseState) -- a launcher's, an item of kind 81 when asked,
+    /// item 84 or a pistol-kind (101) item but 104-106, the rifle, else the pistol; moving or still --
+    /// in the air only a launcher's; the stack cleared to its base first when still in the state it
+    /// rests in; still, the representative's rate made the script's time over the weapon's
+    /// ReloadTime. The throwables' set (0x44D408) refused.
+    fn body_reload(&mut self, cx: &Ctx, b: bool) -> R<bool> {
+        let w = self.kit.cur();
+        if w.is_some_and(|w| !w.known) {
+            return Err("an item the weapon list lacks (its kind and reload time)");
+        }
+        let (kind, id) = w.map_or((255u8, 255u8), |w| (w.id_type, w.id));
+        let rifle = self.item == crate::machine::ITEM_RIFLE;
+        if !self.act_ok(cx, 3)? {
+            return Ok(false);
+        }
+        let v = self.vel_m;
+        let moving = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0;
+        let launcher = self.kit.launcher_mode()?;
+        let pistolkind = kind == 101 && (id as u32).wrapping_sub(104) > 2;
+        let state = self.stack.state;
+        let base = self.peek_base_state();
+        if self.animset & 8 != 0 {
+            return Err("the throwables' set's reload (0x3DF0D8, its ShowProjectile callback): not written");
+        }
+        let n = |s: &str| Self::ty(cx, s);
+        let (mv, still) = (moving, !moving);
+        let anim = match base {
+            0 | 1 => {
+                if launcher {
+                    if mv { n("MovingRifleReload")? } else { n("RifleM203Reload")? }
+                } else if b && kind == 81 {
+                    if mv {
+                        n("F0D0")?
+                    } else if base == 0 {
+                        n("F0B8")?
+                    } else {
+                        n("F0C0")?
+                    }
+                } else if id == 84 || pistolkind {
+                    if mv {
+                        n("F0B0")?
+                    } else if base == 0 {
+                        n("F098")?
+                    } else {
+                        n("F0A0")?
+                    }
+                } else if rifle {
+                    if mv {
+                        n("MovingRifleReload")?
+                    } else if base == 0 {
+                        n("RifleReload")?
+                    } else {
+                        n("RifleCrouchReload")?
+                    }
+                } else if mv {
+                    n("MovingPistolReload")?
+                } else if base == 0 {
+                    n("PistolReload")?
+                } else {
+                    n("PistolCrouchReload")?
+                }
+            }
+            2 => {
+                if launcher {
+                    n("RifleM203Reload")?
+                } else if b && kind == 81 {
+                    n("F0C8")?
+                } else if id == 84 || pistolkind {
+                    n("F0A8")?
+                } else if rifle {
+                    n("RifleProneReload")?
+                } else {
+                    n("PistolProneReload")?
+                }
+            }
+            6 if launcher => n("MovingRifleReload")?,
+            _ => return Ok(true),
+        };
+        if anim != -1 {
+            if still && state == base {
+                self.clear_to_base(cx, false)?;
+            }
+            let pushed = self.push(cx, anim, state, false)?;
+            if still {
+                if !pushed {
+                    return Err("the reload's push refused (the game reads the null blend's representative)");
+                }
+                let t = w.map_or(0.0, |w| w.reload_time);
+                if !(t <= 0.0) {
+                    let s = self.top()?.rep().script.ok_or("no script")?;
+                    let time = cx.common(s)?.time;
+                    self.top_mut()?.anims[0].script_wt = time / t;
+                }
+            }
+            self.kit.reloads_made += 1;
+        }
+        Ok(true)
     }
 }
 
@@ -568,10 +1388,7 @@ pub fn var_types(sets: &gamez::animset::AnimSets, vars: &[(u32, Vec<u8>)]) -> st
 
 /// The item variants defined on `sets` (`AnimSet::DefineFPAnims`, from `InitializeAnimNames` read off
 /// OVL2) and the statics by name ([`var_types`]).
-pub fn item_variants(
-    sets: &mut gamez::animset::AnimSets,
-    zsealetc: &overlay::Overlay,
-) -> R<std::collections::HashMap<String, i32>> {
+pub fn item_variants(sets: &mut gamez::animset::AnimSets, zsealetc: &overlay::Overlay) -> R<std::collections::HashMap<String, i32>> {
     let vars = gamez::animset::anim_type_vars(&|a, n| zsealetc.at(a, n).map(|b| b.to_vec()))
         .ok_or("InitializeAnimNames' code is not of the shape read")?;
     sets.define_fp_anims(&vars)?;

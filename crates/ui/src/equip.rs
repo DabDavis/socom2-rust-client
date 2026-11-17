@@ -37,6 +37,22 @@ pub struct Weapon {
     pub default_ammo: Option<Vec<u8>>,
     /// `ModelName` ("NOT FOUND" when absent): what `CZKit::InitItemModel` asks the world for.
     pub model: Vec<u8>,
+    /// What the kit's fire and reload read (lane S14): `FireWait` (`m_firewait`, 0.1 absent:
+    /// GetFireDelay's), `ReloadTime` (`m_reloadtime`, 0 absent: CZSealBody::Reload's rate),
+    /// `ReloadDelay` (func_003D2C30 / 2C40, 0.01 absent: SetFireDelay(-1, false)),
+    /// `ReloadDelayAfterShot` (func_003D2C10 / 2C20, 0.01 absent), the `ReloadAfterShot` tag
+    /// (`m_reloadAfterShot`) and `RecoilPct` (0 absent).
+    pub fire_wait: f32,
+    pub reload_time: f32,
+    pub reload_delay: f32,
+    pub reload_delay_after_shot: f32,
+    pub reload_after_shot: bool,
+    pub recoil_pct: f32,
+    /// `MaxFireMode` (0 absent: `m_maxfiremode`) and `m_hasFireModes` as the constructor, then
+    /// SetMaxFireMode (every mode up to it) and the `BurstMode` / `SingleMode` / `AutoMode` tags
+    /// leave them (HasFireMode: true past mode 4).
+    pub max_fire_mode: i32,
+    pub has_fire_modes: [bool; 5],
 }
 
 /// `CZWeapon::m_listWeapons`, in the file's order.
@@ -45,6 +61,8 @@ pub struct Weapons {
     pub list: Vec<Weapon>,
     /// `CZAmmo::m_ammolist`: each `ZAMMO` entry's `InternalName` and `ID`, in the file's order.
     pub ammo: Vec<(Vec<u8>, u8)>,
+    /// Each ZAMMO entry's `NumProjectilesFired` (1 absent: ReadAmmo), parallel to `ammo`.
+    pub ammo_projectiles: Vec<i32>,
 }
 
 impl Weapons {
@@ -53,6 +71,7 @@ impl Weapons {
         let mut list = vec![];
         // ReadAmmo: the ZAMMO entries first (ZWepReader::Read), each InternalName ("NOT FOUND") and ID
         let mut ammo = vec![];
+        let mut ammo_projectiles = vec![];
         if let Some(arr) = rdr::findtag(rdr, b"ZAMMO").and_then(|f| f.value()) {
             for e in arr.items() {
                 let name = rdr::find_string(e, b"InternalName").flatten().map_or(b"NOT FOUND".to_vec(), <[u8]>::to_vec);
@@ -61,6 +80,11 @@ impl Weapons {
                     id[0] = 0;
                 }
                 ammo.push((name, id[0] as u8));
+                let mut np = [1i32];
+                if !rdr::find_int(e, b"NumProjectilesFired", &mut np) {
+                    np[0] = 1;
+                }
+                ammo_projectiles.push(np[0]);
             }
         }
         if let Some(arr) = rdr::findtag(rdr, b"ZWEAPON").and_then(|f| f.value()) {
@@ -86,6 +110,30 @@ impl Weapons {
                     .and_then(|t| t.item(0))
                     .map(|t| rdr::find_string(t, b"NAME").flatten().map_or(b"NOT FOUND".to_vec(), <[u8]>::to_vec));
                 let default_ammo = first.filter(|n| ammo.iter().any(|(a, _)| a == n));
+                // MaxFireMode (SetMaxFireMode: modes 0 to it), then the three tags
+                let mut max_mode = [0i32];
+                if !rdr::find_int(e, b"MaxFireMode", &mut max_mode) {
+                    max_mode[0] = 0;
+                }
+                let mut modes = [true, false, false, false, false];
+                for m in 0..=max_mode[0].clamp(-1, 4) {
+                    if m >= 0 {
+                        modes[m as usize] = true;
+                    }
+                }
+                for (tag, m) in [(&b"BurstMode"[..], 2), (b"SingleMode", 1), (b"AutoMode", 3)] {
+                    if rdr::findtag(e, tag).is_some() {
+                        modes[m] = true;
+                    }
+                }
+                // ReadWeapon's reals, each with its default when the tag is absent
+                let real = |tag: &[u8], d: f32| {
+                    let mut v = [d];
+                    if !rdr::find_real(e, tag, &mut v) {
+                        v[0] = d;
+                    }
+                    v[0]
+                };
                 list.push(Weapon {
                     name: s(b"InternalName"),
                     display: s(b"DisplayName"),
@@ -96,10 +144,18 @@ impl Weapons {
                     num_mags: mags[0],
                     default_ammo,
                     model: s(b"ModelName"),
+                    fire_wait: real(b"FireWait", 0.1),
+                    reload_time: real(b"ReloadTime", 0.0),
+                    reload_delay: real(b"ReloadDelay", 0.01),
+                    reload_delay_after_shot: real(b"ReloadDelayAfterShot", 0.01),
+                    reload_after_shot: rdr::findtag(e, b"ReloadAfterShot").is_some(),
+                    recoil_pct: real(b"RecoilPct", 0.0),
+                    max_fire_mode: max_mode[0],
+                    has_fire_modes: modes,
                 });
             }
         }
-        Weapons { list, ammo }
+        Weapons { list, ammo, ammo_projectiles }
     }
 
     /// `CZWeapon::GetWeaponId`: the goggles' two ids of their own, else the list's first of the name.

@@ -313,7 +313,7 @@ fn bits_blend(b: &Blend) -> String {
     );
     for a in &b.anims {
         s += &format!(
-            " {} {:?} {:x} {:x} {:x} {:x} {} {:x} {:x} {} {} {}",
+            " {} {:?} {:x} {:x} {:x} {:x} {} {:x} {:x} {} {} {:?}",
             a.id,
             a.script.map(|s| (s.arch, s.rdr)),
             f(a.wt),
@@ -325,7 +325,8 @@ fn bits_blend(b: &Blend) -> String {
             f(a.playback),
             a.bit0,
             a.bit1,
-            a.overlays.len()
+            // (lane S14: each overlay's script and weight, the record's archive unknown)
+            a.overlays.iter().map(|(s, w)| (s.map(|s| s.rdr), f(*w))).collect::<Vec<_>>()
         );
     }
     s
@@ -573,28 +574,11 @@ impl Body {
         Ok(if b >= 0 { b } else { ty })
     }
 
-    /// `func_005B4340(seal, kind)` for the jump's kind 11: alive, out of state 8, no dead-carry blend
-    /// (func_00588030 / func_00587FE0: refused when they would answer), not in 0x3DEAE0 nor 0x3DEF08,
-    /// no ladder state; the kind's own tests (kind 11 has none past the common ones).
+    /// `func_005B4340(seal, 11)`, the jump's kind (lane S14: `crate::kit`'s `act_ok`, the whole
+    /// function -- with kind 11's own tests, which lane S8's skipped: not prone, not in the anim sets
+    /// 0x44D408 / 0x44D410).
     fn can_act_11(&self, cx: &Ctx) -> R<bool> {
-        if !self.alive || self.stack.state == 8 {
-            return Ok(false);
-        }
-        for n in ["EED0", "EED8", "EEE8", "EEF0", "EF00", "EEF8"] {
-            if self.is_current(cx, cx.t(n)) {
-                return Err("func_005B4340's dead and carry anims (func_00588030 / func_00587FE0): not written");
-            }
-        }
-        if self.is_current(cx, cx.t("EAE0")) {
-            return Ok(false);
-        }
-        if self.stack.state == 5 || self.top()?.state == 5 {
-            return Ok(false);
-        }
-        if self.is_current(cx, cx.t("EF08")) {
-            return Ok(false);
-        }
-        Ok(true)
+        self.act_ok(cx, 11)
     }
 
     /// `func_0054F6E0(seal, 1, 1, 1)`: on a ladder -- by its state, the top blend's, anim 46 or the
@@ -1057,7 +1041,7 @@ impl Body {
     }
 
     /// `ClearToBase(pop)`: popped down to the base stance's (1, 18 or 26), one more when asked.
-    fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
+    pub(crate) fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
         let mut n = 12;
         while self.count() > 1 && n > 0 {
             if self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26) {
@@ -1352,10 +1336,12 @@ impl Body {
         }
         let back = top.flags & flag::REVERSE != 0;
         let t = top.tfrac;
-        let x = cx.common(rep.script.ok_or("no script")?)?.tune.no_interrupt;
-        if !rep.overlays.is_empty() {
-            return Err("CanInterrupt over an anim's overlays: not written");
-        }
+        // (the first anim, then its overlays: the last one's cut-in point)
+        let last = match rep.overlays.last() {
+            Some((s, _)) => s.ok_or("an overlay without its script")?,
+            None => rep.script.ok_or("no script")?,
+        };
+        let x = cx.common(last)?.tune.no_interrupt;
         Ok(if back { t < 1.0 - x } else { t > x })
     }
 

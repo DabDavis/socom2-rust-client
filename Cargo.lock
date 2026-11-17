@@ -1725,6 +1725,7 @@ dependencies = [
  "oracle",
  "overlay",
  "pkt",
+ "ui",
  "vu",
 ]
 

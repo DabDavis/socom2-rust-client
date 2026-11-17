@@ -301,6 +301,95 @@ pub struct Frame {
     /// Lane S8's `V` lines (the port's CAnimTypeRec::PickVariant bracketed under the player's
     /// entity ticks): every call, in order, with the `[rand]` draw made inside it (PLAT_RAND_TRACE).
     pub variants: Vec<Variant>,
+    /// Lane S14's `W<phase>` lines (socom-port lane S14): the player's kit after PreTick (`a`) and
+    /// PrePostTick (`d`, the kit's Tick).
+    pub kit: [Option<KitLine>; 5],
+}
+
+/// The kit as a `W<phase>` line prints it: `m_num_items`, `m_selected_item`, `m_fire_delay`,
+/// `m_alt_firedelay`, `m_waiting_to_fire`, `m_waiting_to_raise`, `m_requested_item`,
+/// `m_burst_count`, `m_81c`, `m_shot`, `m_tracercount`, then each item (EQUIP id or -1, fire mode,
+/// current magazine, the ten magazines' rounds).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitLine {
+    pub num_items: i32,
+    pub selected: i32,
+    pub fire_delay: f32,
+    pub alt_fire_delay: bool,
+    pub waiting_to_fire: bool,
+    pub waiting_to_raise: bool,
+    pub requested: bool,
+    pub burst_count: i32,
+    pub m_81c: f32,
+    pub shot: i32,
+    pub tracer_count: i32,
+    pub items: Vec<KitItem>,
+    /// The `tr` group (when the line has it): the controller's `m_trigger` (0 up, 1 down, 2
+    /// falling, 3 rising), `m_aim_point_valid`, `m_258`'s bit 0, func_005DEE90 (the aim's direction
+    /// against its goal) and `m_infiniteammo` (the last two when printed).
+    pub trigger: Option<KitTrigger>,
+}
+
+/// A [`KitLine`]'s `tr` group.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitTrigger {
+    pub trigger: i32,
+    pub aim_valid: bool,
+    pub may_fire: bool,
+    pub aim_dot: Option<f32>,
+    pub infinite: Option<bool>,
+}
+
+/// One item of a [`KitLine`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitItem {
+    pub id: i32,
+    pub fire_mode: i32,
+    pub cur_mag: i32,
+    pub reloads: [i32; 10],
+}
+
+fn kit_line(t: &[&str]) -> Option<KitLine> {
+    let i = |k: usize| t.get(k)?.parse::<i32>().ok();
+    let mut l = KitLine {
+        num_items: i(0)?,
+        selected: i(1)?,
+        fire_delay: hexf(t.get(2)?)?,
+        alt_fire_delay: i(3)? != 0,
+        waiting_to_fire: i(4)? != 0,
+        waiting_to_raise: i(5)? != 0,
+        requested: i(6)? != 0,
+        burst_count: i(7)?,
+        m_81c: hexf(t.get(8)?)?,
+        shot: i(9)?,
+        tracer_count: i(10)?,
+        items: vec![],
+        trigger: None,
+    };
+    let mut k = 11;
+    while t.get(k) == Some(&"i") {
+        let mut it = KitItem {
+            id: i(k + 1)?,
+            fire_mode: i(k + 2)?,
+            cur_mag: i(k + 3)?,
+            reloads: [0; 10],
+        };
+        for j in 0..10 {
+            it.reloads[j] = i(k + 4 + j)?;
+        }
+        l.items.push(it);
+        k += 14;
+    }
+    if t.get(k) == Some(&"tr") {
+        l.trigger = Some(KitTrigger {
+            trigger: i(k + 1)?,
+            aim_valid: i(k + 2)? != 0,
+            may_fire: i(k + 3)? != 0,
+            aim_dot: t.get(k + 4).and_then(|x| hexf(x)),
+            infinite: i(k + 5).map(|v| v != 0),
+        });
+    }
+    Some(l)
 }
 
 /// One PickVariant call of the player's tick (`[sim] Vb`, its `[rand]` lines, `[sim] V <kind>
@@ -599,7 +688,12 @@ fn phase(t: &[&str]) -> Option<Phase> {
             m_1340: f(4)?,
             ef4: c.get(5)?.parse().ok()?,
             ef8: c.get(6)?.parse().ok()?,
-            held: [held.first()? == &b'1', held.get(1)? == &b'1', held.get(2)? == &b'1', held.get(3)? == &b'1'],
+            held: [
+                held.first()? == &b'1',
+                held.get(1)? == &b'1',
+                held.get(2)? == &b'1',
+                held.get(3)? == &b'1',
+            ],
             gunner_pos: [f(8)?, f(9)?, f(10)?],
             bit9: b1(c.get(11)?),
             fix_skel_y: b1(c.get(12)?),
@@ -764,6 +858,12 @@ pub fn parse(log: &str) -> Record {
                 let i = (kind.as_bytes()[0] - b'a') as usize;
                 if let Some(f) = r.frames.last_mut() {
                     f.phases[i] = phase(t);
+                }
+            }
+            "Wa" | "Wb" | "Wc" | "Wd" | "We" => {
+                let i = (kind.as_bytes()[1] - b'a') as usize;
+                if let Some(f) = r.frames.last_mut() {
+                    f.kit[i] = kit_line(t);
                 }
             }
             "ka" | "kb" | "kc" | "kd" | "ke" => {

@@ -288,10 +288,9 @@ impl Blend {
                 t = 0.0;
             }
             let c = a.script.ok_or("no script")?.get(m).ok_or("a script the archives lack")?;
+            // (its overlays placed at the same fraction: their frames are not held here -- the
+            // pose, which reads them, refuses an anim's overlays)
             a.set_frac(c, t);
-            if !a.overlays.is_empty() {
-                return Err("an anim's overlays placed (SetFrac on the item's anims: not written)");
-            }
         }
         Ok(())
     }

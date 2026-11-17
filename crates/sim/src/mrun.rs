@@ -48,6 +48,15 @@ pub struct Report {
     pub first_b_diff: Option<(usize, String)>,
     pub first_vel_diff: Option<(usize, String)>,
     pub first_cut_diff: Option<(usize, String)>,
+    /// Lane S14: the kit against the record's `W` lines (after PreTick and PrePostTick) and the
+    /// machine against `kd` (after PrePostTick: the kit's Tick pushes the reload there), with the
+    /// kit modelled; the first differences.
+    pub kit_n: usize,
+    pub kit_same: usize,
+    pub first_kit_diff: Option<(usize, String)>,
+    pub d_n: usize,
+    pub d_same: usize,
+    pub first_d_diff: Option<(usize, String)>,
     pub refused: BTreeMap<&'static str, usize>,
     pub first_refused: Option<(usize, &'static str)>,
     /// Resynced runs: (first frame, frames run) of each stretch the machine ran on its own.
@@ -458,6 +467,16 @@ thread_local! {
     static KIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static KIT_WEAPONS: std::cell::RefCell<Vec<crate::kit::KitWeapon>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lane S14: the weapon list the kit's items are looked up in (ZWEAPON's entries as
+/// `crate::kit::KitWeapon`s, each `known`).
+pub fn set_kit_weapons(w: Vec<crate::kit::KitWeapon>) {
+    KIT_WEAPONS.with(|k| *k.borrow_mut() = w);
+}
+
 /// Lane S10: the player's kit modelled (`crate::kit::Kit::rifle_pistol`, its buttons from the
 /// record's layout) from the run's first taken frame on.
 pub fn set_kit(on: bool) {
@@ -496,13 +515,14 @@ pub fn to_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
     ]
 }
 
-/// `CanTurn()`: the first anim's last overlay's script turns.
+/// `CanTurn()`: the first anim's last overlay's script turns (the anim's own without overlays).
 fn can_turn(m: &gamez::motion::Motion, top: &Blend) -> R<bool> {
     let a = top.anims.first().ok_or("an empty blend")?;
-    if !a.overlays.is_empty() {
-        return Err("CanTurn over an anim's overlays: not written");
-    }
-    Ok(a.script.and_then(|s| s.get(m)).ok_or("no script")?.turn)
+    let s = match a.overlays.last() {
+        Some((s, _)) => s.ok_or("an overlay without its script")?,
+        None => a.script.ok_or("no script")?,
+    };
+    Ok(s.get(m).ok_or("no script")?.turn)
 }
 
 fn note(slot: &mut Option<(usize, String)>, n: usize, s: impl FnOnce() -> String) {
@@ -639,6 +659,12 @@ fn frame(
         r.pre += 1;
         // the controller's PreTick: the hot swaps (lane S10)
         s.hot_swap(cx, &pad.state, g.zoom > 1.01 || g.scope || g.binocs)?;
+        // the reload asked (lane S14: the kit's fire delay set to the item's ReloadDelay)
+        s.kit.binocs = g.binocs;
+        s.kit.zoom = g.zoom;
+        s.reload_ask(cx, &pad.state)?;
+        // the trigger (lane S14: SetTrigger by the Fire button held)
+        s.trigger_tick(&pad.state);
         let saved0 = s.stack.saved;
         let inner = env_for(cx, a, f, 0, world);
         let out;
@@ -691,6 +717,18 @@ fn frame(
             diff.get_or_insert_with(|| format!("PreTick's cuts {cuts:?}, the port's {:?}", a.sthr));
         }
         [s.m_23c, s.m_240, s.m_244] = cuts;
+    }
+    if s.kit.on
+        && let Some(w) = &f.kit[0]
+    {
+        r.kit_n += 1;
+        match crate::kit::kit_diff(&s.kit, w) {
+            None => r.kit_same += 1,
+            Some(d) => {
+                note(&mut r.first_kit_diff, f.n, || format!("after PreTick: {d}"));
+                diff.get_or_insert(format!("the kit after PreTick: {d}"));
+            }
+        }
     }
     match s.diff(ka) {
         None => r.a_same += 1,
@@ -821,13 +859,7 @@ fn frame(
                 if s.is_current(cx, cx.t("EAE0")) {
                     return Err("the blend 0x3DEAE0 holds velR (Tick leaves it)");
                 }
-                let t23c = crate::body::tick_turn_cut(
-                    s.m_23c,
-                    top.anim_type as i32,
-                    s.stack.state,
-                    top.state as i32,
-                    s.is_current(cx, 46),
-                );
+                let t23c = crate::body::tick_turn_cut(s.m_23c, top.anim_type as i32, s.stack.state, top.state as i32, s.is_current(cx, 46));
                 let vel_r = [0.0f32, rate * t23c, 0.0];
                 r.velr_n += 1;
                 let want = b.mv.as_ref().map_or([0.0; 3], |m| m.vel_r);
@@ -919,8 +951,26 @@ fn frame(
             r.fall_n += 1;
             let fno = f.n;
             let f = &s.fall;
-            let mine = (s.airborne, f.m_133c.to_bits(), f.m_alt.to_bits(), f.m_135c.to_bits(), f.m_1360.to_bits(), f.bit9, f.bit10, f.jumped);
-            let theirs = (pq.airborne, fl.m_133c.to_bits(), fl.alt.to_bits(), fl.m_135c.to_bits(), fl.m_1360.to_bits(), fl.bit9, fl.bit10, fl.jumped);
+            let mine = (
+                s.airborne,
+                f.m_133c.to_bits(),
+                f.m_alt.to_bits(),
+                f.m_135c.to_bits(),
+                f.m_1360.to_bits(),
+                f.bit9,
+                f.bit10,
+                f.jumped,
+            );
+            let theirs = (
+                pq.airborne,
+                fl.m_133c.to_bits(),
+                fl.alt.to_bits(),
+                fl.m_135c.to_bits(),
+                fl.m_1360.to_bits(),
+                fl.bit9,
+                fl.bit10,
+                fl.jumped,
+            );
             let mut mine = mine;
             if f.bit9 && fl.bit9 && mine.2 != theirs.2 {
                 // bit 9: Tick_0's func_0059B870 moves m_alt with the root part (the pose's root
@@ -958,6 +1008,42 @@ fn frame(
             Some(d) => {
                 note(&mut r.first_b_diff, f.n, || d.clone());
                 diff.get_or_insert(format!("after Tick: {d}"));
+            }
+        }
+    }
+    if tick && s.kit.on {
+        // PrePostTick's kit Tick (lane S14): the fire delay run down, the reload
+        // what the shot reads that this side does not hold: the record's after PrePostTick
+        let d = f.phases[3].as_ref();
+        let tr = f.kit[3].as_ref().and_then(|k| k.trigger.as_ref());
+        let inp = crate::kit::FireInputs {
+            wep_w: d.and_then(|d| d.ws.as_ref()).map_or(s.wep_w, |w| w.wep_weight),
+            firept: d.and_then(|d| d.ws.as_ref()).is_some_and(|w| w.firept),
+            aim_valid: tr.is_some_and(|t| t.aim_valid),
+            aim_dot: tr.and_then(|t| t.aim_dot),
+            may_fire: tr.is_some_and(|t| t.may_fire),
+            infinite: tr.and_then(|t| t.infinite).unwrap_or(false),
+            eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
+        };
+        s.kit_tick(cx, f.dt, &inp)?;
+        if let Some(w) = &f.kit[3] {
+            r.kit_n += 1;
+            match crate::kit::kit_diff(&s.kit, w) {
+                None => r.kit_same += 1,
+                Some(d) => {
+                    note(&mut r.first_kit_diff, f.n, || format!("after PrePostTick: {d}"));
+                    diff.get_or_insert(format!("the kit after PrePostTick: {d}"));
+                }
+            }
+        }
+        if let Some(kd) = &f.machine[3] {
+            r.d_n += 1;
+            match s.diff(kd) {
+                None => r.d_same += 1,
+                Some(d) => {
+                    note(&mut r.first_d_diff, f.n, || d.clone());
+                    diff.get_or_insert(format!("after PrePostTick: {d}"));
+                }
             }
         }
     }
@@ -1056,7 +1142,15 @@ fn run_with_turn(
                 && let Some(st) = &mut state
                 && let Some(b) = rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of)
             {
-                st.0.kit = crate::kit::Kit::rifle_pistol(st.0.item - 1, b);
+                // lane S14: the kit as the record's last frame left it (its `W` line after
+                // PrePostTick), its weapons from the list set_kit_weapons gave; else lane S10's
+                st.0.kit = match prev.and_then(|p| p.kit[3].as_ref()) {
+                    Some(w) => KIT_WEAPONS.with(|k| {
+                        let k = k.borrow();
+                        crate::kit::Kit::from_line(w, &|id| k.iter().find(|x| x.id == id).copied(), b)
+                    }),
+                    None => crate::kit::Kit::rifle_pistol(st.0.item - 1, b),
+                };
             }
             if posed && let Some(st) = &mut state {
                 // the parts as the record's last frame left them

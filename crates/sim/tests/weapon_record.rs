@@ -18,7 +18,12 @@ fn weapon_swap() {
     };
     common::require_records("weapon_record", &dir);
     let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { return };
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
@@ -54,8 +59,12 @@ fn weapon_swap() {
     let mut jf = [0f32];
     assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf));
     let g = dy.gravity;
-    let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
-        .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+    let ls = [
+        real(b"FALLING_DAMAGE_LIGHT", 1.3),
+        real(b"FALLING_DAMAGE_HEAVY", 2.6),
+        real(b"FALLING_DAMAGE_DEATH", 8.0),
+    ]
+    .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
     mrun::set_fall_dynamics(mrun::FallDyn {
         max_slope_cos: dy.max_slope_cos,
         jump_factor: jf[0],
@@ -82,11 +91,101 @@ fn weapon_swap() {
     let mut col = sim::collide::Collide::new(&world, &eng.assets);
     col.materials = Some(&mats);
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+    // lane S14: the weapon list (RUN/ZWEAPON.ZAR's zweapon.rdr, ZWepReader::ReadWeapon) the kit's
+    // items are looked up in
+    let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
+    let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
+    // (`fire_wait_for_delay`: the negative control's reload wait, the weapon's FireWait)
+    let kit_weapons = |fire_wait_for_delay: bool| -> Vec<sim::kit::KitWeapon> {
+        wl.list
+            .iter()
+            .map(|w| sim::kit::KitWeapon {
+                id: w.id,
+                id_type: ui::equip::id_type(w.id),
+                reload_time: w.reload_time,
+                reload_delay: if fire_wait_for_delay { w.fire_wait } else { w.reload_delay },
+                reload_delay_after_shot: w.reload_delay_after_shot,
+                fire_wait: w.fire_wait,
+                reload_after_shot: w.reload_after_shot,
+                projectiles: w
+                    .default_ammo
+                    .as_ref()
+                    .and_then(|n| wl.ammo.iter().position(|(a, _)| a == n))
+                    .map_or(1, |i| wl.ammo_projectiles[i]),
+                max_fire_mode: w.max_fire_mode,
+                has_fire_modes: w.has_fire_modes,
+                known: true,
+            })
+            .collect()
+    };
+    mrun::set_kit_weapons(kit_weapons(false));
+    for w in kit_weapons(false).iter().filter(|w| w.id == 62 || w.id == 16) {
+        println!("  weapon {w:?}");
+    }
     mrun::set_kit(true);
     let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
     println!(
         "{dir} (kit): frames {} ticked {}, after PreTick {} after Tick {} velM {} same; refused {:?}; first diffs a {:?} b {:?} velM {:?}",
-        free.frames, free.ticked, free.a_same, free.b_same, free.vel_same, free.refused, free.first_a_diff, free.first_b_diff, free.first_vel_diff
+        free.frames,
+        free.ticked,
+        free.a_same,
+        free.b_same,
+        free.vel_same,
+        free.refused,
+        free.first_a_diff,
+        free.first_b_diff,
+        free.first_vel_diff
+    );
+    println!(
+        "  the kit: {} of {} W lines equal, first diff {:?}; after PrePostTick {} of {} equal, first diff {:?}",
+        free.kit_same, free.kit_n, free.first_kit_diff, free.d_same, free.d_n, free.first_d_diff
+    );
+    // the first frame anything differs or is refused
+    let first_any = |r: &mrun::Report| -> Option<usize> {
+        [
+            &r.first_a_diff,
+            &r.first_b_diff,
+            &r.first_vel_diff,
+            &r.first_kit_diff,
+            &r.first_d_diff,
+        ]
+        .iter()
+        .filter_map(|d| d.as_ref().map(|d| d.0))
+        .chain(r.first_refused.map(|d| d.0))
+        .min()
+    };
+    // the record's own marks: the frames R3 (Reload) and R1 (Fire) were pressed
+    let (reload_b, fire_b) = rec
+        .layout
+        .as_deref()
+        .and_then(sim::kit::Kit::buttons_of)
+        .map(|b| (b[3], b[2]))
+        .unwrap();
+    let pressed = |b: u8| -> Vec<usize> {
+        rec.frames
+            .iter()
+            .filter(|f| f.pad.as_ref().is_some_and(|p| p.state.get(b as usize) == Some(&1)))
+            .map(|f| f.n)
+            .collect()
+    };
+    let (reloads, fires) = (pressed(reload_b), pressed(fire_b));
+    println!("  R3 pressed at {reloads:?}, R1 at {fires:?}");
+    // negative controls: the reload's wait the weapon's FireWait; the reload made at the ask (no
+    // wait); the trigger down on the press's own frame; the kit off
+    mrun::set_kit_weapons(kit_weapons(true));
+    let n1 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    mrun::set_kit_weapons(kit_weapons(false));
+    sim::kit::set_control(1);
+    let n2 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    sim::kit::set_control(2);
+    let n3 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    sim::kit::set_control(0);
+    println!(
+        "  negative controls: FireWait as the reload's wait {:?}; the reload at the ask {:?}; the trigger on the press {:?} ({:?})",
+        first_any(&n1),
+        first_any(&n2),
+        first_any(&n3),
+        n3.first_kit_diff.as_ref()
     );
     mrun::set_kit(false);
     let n = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
@@ -94,12 +193,53 @@ fn weapon_swap() {
         "{dir} negative control (the kit off): first diffs a {:?}, refused {:?}",
         n.first_a_diff, n.first_refused
     );
-    // the swap (1082) through its end (1131) on to the reload's push (1211, not written)
-    assert!(free.refused.is_empty(), "refused {:?}", free.first_refused);
-    let first = free.first_a_diff.as_ref().map(|d| d.0);
-    assert_eq!(first, Some(1211), "the first difference after PreTick: {:?}", free.first_a_diff);
-    assert!(free.first_b_diff.as_ref().is_none_or(|d| d.0 >= 1211), "after Tick {:?}", free.first_b_diff);
-    assert!(free.first_vel_diff.as_ref().is_none_or(|d| d.0 >= 1211), "velM {:?}", free.first_vel_diff);
+    let end = first_any(&free);
+    println!("  the run's first difference or refusal: {end:?} {:?}", free.first_refused);
+    // the swap (1082), the reload standing (the first R3: the kit's Tick pushes it in PrePostTick),
+    // both pistol shots (R1) and the walk with the pistol drawn -- every frame equal after PreTick,
+    // Tick, PrePostTick, in velM and every W line -- to the second R3, a reload on the move, whose
+    // MovingPistolReload is a blend overlay (AddBlendOverlay: not written), refused there
+    let r3 = *reloads.first().expect("an R3 in the record");
+    assert!(
+        free.first_a_diff.is_none() && free.first_b_diff.is_none() && free.first_vel_diff.is_none(),
+        "a difference"
+    );
+    assert!(
+        free.first_kit_diff.is_none() && free.first_d_diff.is_none(),
+        "a kit or PrePostTick difference"
+    );
+    assert!(
+        fires.iter().all(|&f| end.is_none_or(|e| e > f + 10)),
+        "the shots {fires:?}: first difference {end:?}"
+    );
+    match reloads.get(1) {
+        Some(&r) => assert_eq!(
+            free.first_refused,
+            Some((r, "a blend overlay (AddBlendOverlay): not written")),
+            "the moving reload"
+        ),
+        None => assert!(end.is_none_or(|e| e > r3 + 30), "the reload: first difference {end:?}"),
+    }
+    assert!(
+        first_any(&n1).is_some_and(|f| f == r3),
+        "FireWait as the reload's wait: {:?}",
+        first_any(&n1)
+    );
+    assert!(
+        first_any(&n2).is_some_and(|f| f == r3),
+        "the reload at the ask: {:?}",
+        first_any(&n2)
+    );
+    if let Some(&f1) = fires.first() {
+        assert!(
+            first_any(&n3).is_some_and(|f| f == f1),
+            "the trigger on the press: {:?}",
+            first_any(&n3)
+        );
+    }
     let neg = n.first_a_diff.as_ref().map(|d| d.0).or(n.first_refused.as_ref().map(|d| d.0));
-    assert!(neg.is_some_and(|f| f <= 1083), "the kit off made no difference at the swap: {neg:?}");
+    assert!(
+        neg.is_some_and(|f| f <= 1083),
+        "the kit off made no difference at the swap: {neg:?}"
+    );
 }
