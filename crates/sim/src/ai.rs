@@ -1678,6 +1678,8 @@ pub struct DriveReport {
     /// lane S17: the frames of those
     pub thr_stop_frames: Vec<usize>,
     pub thr_stop_taken: usize,
+    /// lane S19: the frames the anim hold stopped the throttles
+    pub held: usize,
     /// goals this side made, and those taken from the record (the brain not written for that frame)
     pub goals_ours: usize,
     pub goals_record: usize,
@@ -1758,6 +1760,9 @@ pub struct Brain<'a> {
     /// lane S17: the goal and look mode StateTick leaves, ours (`crate::goal::state_tick_words` over the
     /// record's calls, by frame and SEAL); None takes them from the `g` line
     pub words: Option<&'a std::collections::HashMap<(usize, u32), (crate::goal::Goal, i32)>>,
+    /// lane S19: the frames func_0056C550's anim hold stops the throttles (`crate::hold`: the sound word and the
+    /// clock ours), by (frame, SEAL); None leaves the hold out (the throttles ramp)
+    pub holds: Option<&'a std::collections::BTreeSet<(usize, u32)>>,
 }
 
 /// Lane S17: a written piece of the brain turned back into what it replaced, each a negative control
@@ -2202,8 +2207,16 @@ pub fn drive_with(
         if early {
             r.held_no_tick += 1;
         }
+        // lane S19: func_005712F0's hold on the AI's anim (an anim it made still on top): all four throttles 0,
+        // the ramp not run
+        let held = !early && brain.and_then(|b| b.holds).is_some_and(|h| h.contains(&(f.n, id)));
+        if held {
+            r.held += 1;
+        }
         let t = if early {
             prev
+        } else if held {
+            [0.0; 4]
         } else if g.stamp & 1 != 0 {
             // the creep's stamp turns the throttles (not written): the record's
             g.thr

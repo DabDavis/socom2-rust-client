@@ -209,14 +209,14 @@ pub struct Draws<'a> {
 }
 
 impl Draws<'_> {
-    fn next(&mut self) -> Result<i32, &'static str> {
+    pub fn next(&mut self) -> Result<i32, &'static str> {
         let r = *self.v.get(self.used).ok_or("a draw the record does not have")?;
         self.used += 1;
         Ok(r)
     }
     /// Rfloat's `operator float` / CAiTimer::Period: the minimum, plus a random part of the range when
     /// there is one (`4.656613e-10f * (float)rand()`)
-    fn rfloat(&mut self, min: f32, range: f32) -> Result<f32, &'static str> {
+    pub fn rfloat(&mut self, min: f32, range: f32) -> Result<f32, &'static str> {
         if range == 0.0 {
             return Ok(min);
         }
