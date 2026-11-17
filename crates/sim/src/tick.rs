@@ -532,13 +532,26 @@ pub const AVOID: i32 = 3;
 pub const PATHRECOVER: i32 = 16;
 
 /// `func_00556370` from the L line's inputs: `way` func_00557190's answer (None: refused when asked),
-/// `pushed(kind)` whether a push took (the record's: the stack after).
+/// whether a push took is the record's (the stack after): [`alert_tick_with`] makes it ours.
 pub fn alert_tick(
     k: &TickConsts,
     l: &TickLine,
     dt: f32,
     way: Option<bool>,
     ak: &alert::Consts,
+) -> Result<TickOut, &'static str> {
+    alert_tick_with(k, l, dt, way, ak, None)
+}
+
+/// [`alert_tick`] with the push's answer ours (lane S15): `can_push(kind)` is CanPushAiState(kind, 0)
+/// (`crate::stack::can_push` over the stack before the tick) -- None takes the record's stack after.
+pub fn alert_tick_with(
+    k: &TickConsts,
+    l: &TickLine,
+    dt: f32,
+    way: Option<bool>,
+    ak: &alert::Consts,
+    can_push: Option<&dyn Fn(i32) -> Result<bool, &'static str>>,
 ) -> Result<TickOut, &'static str> {
     let mut a = l.before;
     let mut o = TickOut {
@@ -562,7 +575,12 @@ pub fn alert_tick(
     let mut reset = false;
     let avoid = a.avoid;
     // the state stack's answer to a push: what the record's stack holds after
-    let pushed = |kind: i32| l.top_after == kind && l.stack_after.len() > l.stack.len();
+    let pushed = |kind: i32| -> Result<bool, &'static str> {
+        match can_push {
+            Some(f) => f(kind),
+            None => Ok(l.top_after == kind && l.stack_after.len() > l.stack.len()),
+        }
+    };
     match a.level {
         1 => {
             if a.who != 0 {
@@ -591,7 +609,7 @@ pub fn alert_tick(
                 if !done {
                     if avoid != 0 {
                         if !(t <= limit) {
-                            let ok = pushed(AVOID);
+                            let ok = pushed(AVOID)?;
                             o.push = Some((AVOID, ok));
                             if ok {
                                 o.r = true;
@@ -624,7 +642,7 @@ pub fn alert_tick(
         _ => {}
     }
     if recover {
-        let ok = pushed(PATHRECOVER);
+        let ok = pushed(PATHRECOVER)?;
         o.push = Some((PATHRECOVER, ok));
         if ok {
             if matches!(a.mode, 3 | 6) {
