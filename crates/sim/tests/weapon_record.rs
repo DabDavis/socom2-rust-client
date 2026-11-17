@@ -1,5 +1,9 @@
 //! Lane S10: the hot swap held to the port's weapon record (socom-port `tools/sim_record.sh` on
 //! test/sim_weapon.pad: the pistol on L2 at frame 1082, its reload on R3 at 1211, the shots after).
+//! Lane S16: the record re-made with the port's `ov` (the body's blend overlay) and `ws`/`am` (the
+//! weapon-up, the aim) groups; the moving reload's overlay (MovingPistolReload, 1533) and the
+//! weapon-up (SetWeaponState by the trigger, WeaponsTick) are this side's -- every frame to the
+//! record's end agrees: the rifle swap back, its reload and its shot (1982) included.
 //! The kit modelled (`sim::kit`): the swap's PreTick push (func_005A64C0's 53, func_0057D5E0's
 //! pistol types), Tick_0's item overlays, the swap's callback and its end must agree on every frame
 //! up to the reload, which is not written (the kit's fire delay, weapons.rdr's ReloadDelay): the
@@ -179,7 +183,24 @@ fn weapon_swap() {
     let n2 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
     sim::kit::set_control(2);
     let n3 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    // lane S16: the overlay started on its push's own frame; the weapon-up's weight unsmoothed
+    sim::kit::set_control(3);
+    let n4 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    sim::kit::set_control(4);
+    let n5 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
     sim::kit::set_control(0);
+    println!(
+        "  lane S16: the weapon-up's weight {} of {} equal (first diff {:?}); overlays begun {:?}, {} ticked frames with one; negative controls: the overlay started at its push {:?} ({:?}); the weight linear {:?} ({:?})",
+        free.wep_same,
+        free.wep_n,
+        free.first_wep_diff,
+        free.ov_begun,
+        free.ov_frames,
+        first_any(&n4),
+        n4.first_d_diff,
+        first_any(&n5),
+        n5.first_wep_diff
+    );
     println!(
         "  negative controls: FireWait as the reload's wait {:?}; the reload at the ask {:?}; the trigger on the press {:?} ({:?})",
         first_any(&n1),
@@ -215,14 +236,30 @@ fn weapon_swap() {
         before.iter().all(|&f| end.is_none_or(|e| e > f + 10)),
         "the shots {before:?}: first difference {end:?}"
     );
-    match reloads.get(1) {
-        Some(&r) => assert_eq!(
-            free.first_refused,
-            Some((r, "a blend overlay (AddBlendOverlay): not written")),
-            "the moving reload"
-        ),
-        None => assert!(end.is_none_or(|e| e > r3 + 30), "the reload: first difference {end:?}"),
-    }
+    // lane S16: nothing differs or is refused to the record's end -- the moving reload's overlay,
+    // the rifle swap, its reload and the rifle's shot
+    assert_eq!(end, None, "the run's first difference or refusal");
+    assert!(free.first_refused.is_none(), "refused: {:?}", free.first_refused);
+    assert!(fires.len() >= 3 && reloads.len() >= 3, "the record's shots {fires:?} and reloads {reloads:?}");
+    let moving_reload = cx.types["MovingPistolReload"];
+    assert!(
+        free.ov_begun.get(&moving_reload).is_some_and(|&n| n >= 1) && free.ov_frames > 10,
+        "the moving reload's overlay: {:?}, {} frames",
+        free.ov_begun,
+        free.ov_frames
+    );
+    assert!(free.wep_n > 500 && free.wep_same == free.wep_n, "the weapon-up's weight");
+    let r2 = *reloads.get(1).expect("the moving reload's R3");
+    assert!(
+        first_any(&n4).is_some_and(|f| f == r2),
+        "the overlay started at its push: {:?}",
+        first_any(&n4)
+    );
+    assert!(
+        first_any(&n5).is_some_and(|f| fires.first().is_some_and(|&f1| f <= f1 + 2)),
+        "the weight linear: {:?}",
+        first_any(&n5)
+    );
     assert!(
         first_any(&n1).is_some_and(|f| f == r3),
         "FireWait as the reload's wait: {:?}",

@@ -72,6 +72,85 @@ pub struct Kit {
     /// Reloads asked (the controller's) and pushed (the body's) here, for the report.
     pub reloads_asked: u32,
     pub reloads_made: u32,
+    /// Lane S16: the weapon-up (`None`: the record's line has no `ws` group -- the sequence's weight
+    /// then the record's).
+    pub wep: Option<WeaponUp>,
+    /// Lane S16: `m_shot` as HandleFireWeapon's loop leaves it (`None` before this side's first
+    /// shot: the constructor never sets it -- the heap's word, 1.0f's bits on the port).
+    pub shot: Option<i32>,
+}
+
+/// The weapon-up's state (lane S16): the body's `m_weapon_state` (bit 4 busy), `m_wep_seq` (up,
+/// hold, down, current: a `CSequence`), the wait's times (MW 0xEE4-0xEF0: up, hold, down, their
+/// sum -- WepWaitOn's 0.1, 100000, 0.5, 100000.6), the controller's `m_wep_state` timer (min,
+/// range, timer).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WeaponUp {
+    pub state: u32,
+    pub seq: [f32; 4],
+    pub times: [f32; 4],
+    pub timer: [f32; 3],
+}
+
+/// `CSequence::LinearWeight()`: the current time clamped to the whole (written back), then rising,
+/// held at 1, falling.
+pub fn seq_linear_weight(q: &mut [f32; 4]) -> f32 {
+    let total = q[0] + q[1] + q[2];
+    q[3] = if q[3] < total { q[3] } else { total };
+    if q[3] <= 0.0 {
+        0.0
+    } else if q[3] > q[1] + q[2] {
+        (total - q[3]) / q[0]
+    } else if q[3] >= q[2] {
+        1.0
+    } else {
+        q[3] / q[2]
+    }
+}
+
+/// `CSequence::Weight()`: the linear weight eased (quadW).
+pub fn seq_weight(q: &mut [f32; 4]) -> f32 {
+    let w = seq_linear_weight(q);
+    if control() == 4 {
+        return w;
+    }
+    crate::pose::quad_w(w)
+}
+
+/// `CSequence::Tick(dT)`: the time left run down, held at 0.
+fn seq_tick(q: &mut [f32; 4], dt: f32) {
+    q[3] -= dt;
+    if q[3] < 0.0 {
+        q[3] = 0.0;
+    }
+}
+
+impl WeaponUp {
+    /// From a `W` line's `ws` group.
+    pub fn of(w: &crate::record::KitWep) -> Option<WeaponUp> {
+        Some(WeaponUp {
+            state: w.state,
+            seq: w.seq,
+            times: w.times,
+            timer: w.timer?,
+        })
+    }
+}
+
+/// The weapon-up compared with a `W` line's `ws` group.
+pub fn wep_diff(k: &WeaponUp, w: &crate::record::KitWep) -> Option<String> {
+    let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    if k.state != w.state
+        || b(&k.seq) != b(&w.seq)
+        || b(&k.times) != b(&w.times)
+        || w.timer.is_some_and(|t| b(&t) != b(&k.timer))
+    {
+        return Some(format!(
+            "weapon-up state {} seq {:?} times {:?} timer {:?} vs {} {:?} {:?} {:?}",
+            k.state, k.seq, k.times, k.timer, w.state, w.seq, w.times, w.timer
+        ));
+    }
+    None
 }
 
 /// A ZWEAPON entry as the kit's fire delay and the body's reload read it (lane S14:
@@ -116,13 +195,15 @@ thread_local! {
 }
 
 /// The tests' negative controls (lane S14): 0 none; 1 the reload made at the controller's ask (in
-/// PreTick, no wait); 2 the trigger down on the press's own frame (KEY_FALLING taken for KEY_DOWN).
+/// PreTick, no wait); 2 the trigger down on the press's own frame (KEY_FALLING taken for KEY_DOWN);
+/// (lane S16) 3 the blend overlay started on its push's own frame (AddBlendOverlay triggering it);
+/// 4 the weapon-up's weight the linear one (quadW left out).
 /// (The reload's anim chosen for the other hand's item is no control: the push takes either to the
 /// held item's variant.)
 pub fn set_control(k: u8) {
     CONTROL.with(|c| c.set(k));
 }
-fn control() -> u8 {
+pub(crate) fn control() -> u8 {
     CONTROL.with(|c| c.get())
 }
 
@@ -164,6 +245,17 @@ pub fn kit_diff(k: &Kit, l: &crate::record::KitLine) -> Option<String> {
         && t.trigger != k.trigger
     {
         return Some(format!("m_trigger {} vs {}", k.trigger, t.trigger));
+    }
+    // (lane S16: m_shot once this side's shot set it; before, the heap's word -- not compared)
+    if let Some(s) = k.shot
+        && s != l.shot
+    {
+        return Some(format!("m_shot {s} vs {}", l.shot));
+    }
+    if let (Some(m), Some(w)) = (&k.wep, &l.wep)
+        && let Some(d) = wep_diff(m, w)
+    {
+        return Some(d);
     }
     if k.weapons.len() != l.items.len() {
         return Some(format!("{} items vs {}", k.weapons.len(), l.items.len()));
@@ -265,6 +357,7 @@ impl Kit {
             burst_count: l.burst_count,
             m_81c: l.m_81c,
             tracer_count: l.tracer_count,
+            wep: l.wep.as_ref().and_then(WeaponUp::of),
             ..Default::default()
         }
     }
@@ -495,8 +588,12 @@ impl Body {
                 return Ok(true);
             }
         }
-        if self.overlay {
-            return Err("IsReloading over the body's overlay (m_overlay's anim): not written");
+        // (lane S16) the overlay a moving reload's
+        if let Some(id) = self.overlay_id() {
+            return Ok(id == Self::ty(cx, "MovingRifleReload")? || id == Self::ty(cx, "MovingPistolReload")?);
+        }
+        if self.overlay && !self.ov_traced {
+            return Err("IsReloading over the record's overlay (no ov group: its anim unknown)");
         }
         Ok(false)
     }
@@ -519,8 +616,12 @@ impl Body {
                 return Ok(true);
             }
         }
-        if self.overlay {
-            return Err("IsChangingWeapons over the body's overlay (m_overlay's anim): not written");
+        // (lane S16) the overlay the walking swap's or SOCOM II's 0x3DF0F0 / 0x3DF0F8
+        if let Some(id) = self.overlay_id() {
+            return Ok(id == Self::ty(cx, "MovingRifle2Pistol")? || id == Self::ty(cx, "F0F0")? || id == Self::ty(cx, "F0F8")?);
+        }
+        if self.overlay && !self.ov_traced {
+            return Err("IsChangingWeapons over the record's overlay (no ov group: its anim unknown)");
         }
         Ok(false)
     }
@@ -687,7 +788,10 @@ impl Body {
         let moving = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0;
         match to {
             1 if from != 1 && from != 3 => match self.stack.state {
-                0 | 1 if moving => return Err("a moving swap (MovingRifle2Pistol: the body's overlay): not written"),
+                // (lane S16) the walking swap: MovingRifle2Pistol's push, the body's overlay
+                s @ (0 | 1) if moving => {
+                    self.push(cx, Self::ty(cx, "MovingRifle2Pistol")?, s, false)?;
+                }
                 0 => {
                     self.to_pistol_mode();
                     self.push(cx, 53, 0, true)?;
@@ -710,7 +814,9 @@ impl Body {
                 self.change_mode(cx, 1)?;
             }
             2 if from != 2 && from != 3 => match self.stack.state {
-                0 | 1 if moving => return Err("a moving swap (MovingRifle2Pistol: the body's overlay): not written"),
+                s @ (0 | 1) if moving => {
+                    self.push(cx, Self::ty(cx, "MovingRifle2Pistol")?, s, false)?;
+                }
                 0 => {
                     self.to_pistol_mode();
                     self.take_over(cx, ITEM_PISTOL)?;
@@ -839,6 +945,174 @@ impl Body {
             }
         }
         Ok(())
+    }
+
+    // ---- lane S16: the weapon-up (the controller's SetWeaponState by the trigger, WeaponsTick)
+
+    /// `CZSealBody::SetWeaponState(state)` (OVL2 0x5DFE30): nothing for the state it is in (bit 4
+    /// aside), 16 or 4; drawing (1) -- with `m_258`'s bit 0 (`may`) -- the busy draw (17), the
+    /// sequence started from rest (the wait's times) unless item 190 is in hand, or the busy bit
+    /// cleared once past the rise; putting away (2) the sequence run back from its weight (at most
+    /// 0.99) over the fall, the busy put-away (18).
+    fn set_weapon_state(&mut self, state: u32, may: bool) -> R<()> {
+        let id = self.kit.cur().map(|w| w.id);
+        let Some(w) = self.kit.wep.as_mut() else {
+            return Ok(());
+        };
+        if state == w.state & !0x10 {
+            return Ok(());
+        }
+        let mut t = w.seq[3];
+        if t > 0.0 {
+            t = w.times[3] - t;
+        }
+        match state {
+            16 | 4 => {}
+            1 => {
+                if may {
+                    w.state = 17;
+                    if t == 0.0 {
+                        if id.is_some_and(|i| i != 190) {
+                            // CSequence::Start(up, hold, down)
+                            let [up, hold, down, _] = w.times;
+                            w.seq = [up, hold, down, down + (up + hold)];
+                        }
+                    } else if !(t < w.times[0]) && t < w.times[0] + w.times[1] {
+                        w.state &= !0x10;
+                    }
+                }
+            }
+            2 => {
+                let lw = seq_linear_weight(&mut w.seq);
+                let x = if 0.99 < lw { 0.99 } else { lw };
+                w.seq[3] = x * w.times[2];
+                w.state = 18;
+            }
+            _ => return Err("SetWeaponState with a state the switch does not name"),
+        }
+        Ok(())
+    }
+
+    /// CSealCtrl::PreTick's weapon state (after SetTrigger, not throwing): `ws` 2, or 1 with targets
+    /// in view (`m_targetSum`) or zoomed in a scope; the trigger pulled (falling) or held draws (a
+    /// grenade's pull with ammunition starts the throw: refused), the timer restarted; let go
+    /// (rising) restarts it; up, a grenade puts away, else `ws` 2 waits the timer out (5 s) before 1,
+    /// any other restarts the timer -- SetWeaponState(`ws`). `gate` the input off or a menu up
+    /// (SetWeaponState(2), the trigger let go -- refused).
+    pub fn weapon_ctrl(&mut self, dt: f32, target_sum: u32, scoped: bool, may: bool, gate: bool) -> R<()> {
+        if !self.kit.on || self.kit.wep.is_none() {
+            return Ok(());
+        }
+        if gate {
+            return Err("the controller's input off or a menu up (SetWeaponState(2), the trigger let go): not written");
+        }
+        let mut ws = 2u32;
+        if target_sum as i32 > 0 || scoped {
+            ws = 1;
+        }
+        let grenade = self.kit.cur().is_some_and(|w| w.id_type == 0x79);
+        let period = |w: &WeaponUp| -> R<f32> {
+            // CAiTimer::Period: the minimum, plus a draw over the range when there is one
+            if w.timer[1] != 0.0 {
+                return Err("the weapon timer's random period (rand()): not written");
+            }
+            Ok(w.timer[0])
+        };
+        match self.kit.trigger {
+            2 => {
+                let w = self.kit.wep.as_mut().unwrap();
+                w.timer[2] = period(w)?;
+                if grenade && self.kit.cur_item_has_ammo() {
+                    return Err("a grenade's pull (the throw begun): not written");
+                }
+                self.set_weapon_state(1, may)?;
+            }
+            1 => {
+                self.set_weapon_state(1, may)?;
+                let w = self.kit.wep.as_mut().unwrap();
+                w.timer[2] = period(w)?;
+            }
+            3 => {
+                let w = self.kit.wep.as_mut().unwrap();
+                w.timer[2] = period(w)?;
+            }
+            0 => {
+                let w = self.kit.wep.as_mut().unwrap();
+                if grenade {
+                    ws = 2;
+                } else if ws == 2 {
+                    // TickWepTimer (the never-expiring period: refused -- never set on the player's)
+                    if w.timer[2] > 1.0e9 {
+                        return Err("the weapon timer at CAiTimer::infinite: not written");
+                    }
+                    w.timer[2] -= dt;
+                    if !(w.timer[2] <= 0.0) {
+                        ws = 1;
+                    }
+                } else {
+                    w.timer[2] = period(w)?;
+                }
+                self.set_weapon_state(ws, may)?;
+            }
+            _ => return Err("a trigger state outside 0..3"),
+        }
+        Ok(())
+    }
+
+    /// `CZSealBody::WeaponsTick(dT)` (OVL2 0x5DFC80) as far as the weapon-up: busy, a draw holds
+    /// until the sequence is past its rise (then idle), a put-away runs out (then cleared); idle, a
+    /// draw whose weight fell from 1 draws again, a put-away whose weight is not 0 puts away again.
+    /// State 16 busy returns at once (false: UpdateAimDir, AimWeapon and the kit's PreTick skipped).
+    pub fn weapons_tick(&mut self, dt: f32, may: bool) -> R<bool> {
+        let Some(w) = self.kit.wep.as_mut() else {
+            return Ok(true);
+        };
+        let ws = w.state & !0x10;
+        if w.state & 0x10 != 0 {
+            match ws {
+                16 => return Ok(false),
+                4 => {}
+                1 => {
+                    let hold = w.times[1];
+                    if w.seq[3] <= w.times[2] + hold {
+                        w.seq[3] = w.times[2] + hold;
+                        w.state &= !0x10;
+                    } else {
+                        seq_tick(&mut w.seq, dt);
+                    }
+                }
+                2 => {
+                    seq_tick(&mut w.seq, dt);
+                    if w.seq[3] <= 0.0 {
+                        w.state &= !0x10;
+                        w.seq = [0.0; 4];
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            match ws {
+                1 => {
+                    if seq_weight(&mut w.seq) != 1.0 {
+                        w.state = 2;
+                        self.set_weapon_state(1, may)?;
+                    }
+                }
+                2 => {
+                    if seq_weight(&mut w.seq) != 0.0 {
+                        w.state = 1;
+                        self.set_weapon_state(2, may)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// `m_wep_seq.Weight()` as this side holds it (the record's when the weapon-up is not modelled).
+    pub fn wep_weight(&mut self) -> Option<f32> {
+        self.kit.wep.as_mut().map(|w| seq_weight(&mut w.seq))
     }
 
     // ---- lane S14: the reload (the controller's ask, the kit's Tick, CZKit::Reload, CZSealBody::Reload)
@@ -1146,6 +1420,8 @@ impl Body {
             }
             k += 1;
         }
+        // (`for (m_shot = 0; m_shot < shots; m_shot++)`: left at the count)
+        self.kit.shot = Some(k);
         self.kit.shots += 1;
         Ok(())
     }
