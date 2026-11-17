@@ -1364,12 +1364,25 @@ impl Body {
         Ok(())
     }
 
+    /// (lane S26) GetThrowAnim's lean in a peek: IsCurrentBlend(30) or (32) right (1), (29) or (31)
+    /// left (-1), else 0.
+    fn peek_lean(&self, cx: &Ctx) -> i32 {
+        let k = if crate::peek::control() == 5 { -1 } else { 1 };
+        k * if self.is_current(cx, 30) || self.is_current(cx, 32) {
+            1
+        } else if self.is_current(cx, 29) || self.is_current(cx, 31) {
+            -1
+        } else {
+            0
+        }
+    }
+
     /// `CZSealBody::BeginThrowItem(power, out)` (OVL2 0x5802B0): GetThrowAnim's anim pushed in the
     /// body's state, the time into it its fraction makes (`base` 0 + frac x LoopTime of the pushed
     /// blend's representative). `None`: no throw anim (the kit clears its wait).
     fn begin_throw_item(&mut self, cx: &Ctx, power: f32, aim_y: f32) -> R<Option<f32>> {
         let k = self.kit.throw_k.ok_or("the throw's constants")?;
-        let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y };
+        let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y, lean: self.peek_lean(cx) };
         let Some(a) = crate::throw::throw_anim(&k.params, &t, power)? else {
             return Ok(None);
         };
@@ -1472,7 +1485,7 @@ impl Body {
 
     /// `func_005B4340(seal, kind)` (OVL2 0x5B4340): whether the SEAL may start an action of a kind --
     /// alive, out of state 8, no dead-carry anim, not in 0x3DEAE0, off a ladder, not in 0x3DEF08; then
-    /// each kind's tests. Kinds 2-8 and 11 (1 and 10: not written, refused).
+    /// each kind's tests. Kinds 1-8 and 11 (10: not written, refused; 1 lane S26's).
     pub(crate) fn act_ok(&self, cx: &Ctx, kind: u8) -> R<bool> {
         if !self.alive || self.stack.state == 8 {
             return Ok(false);
@@ -1490,8 +1503,48 @@ impl Body {
         if self.is_current(cx, cx.t("EF08")) {
             return Ok(false);
         }
-        if kind == 1 || kind == 10 {
-            return Err("func_005B4340's kinds 1 and 10: not written");
+        if kind == 1 {
+            // (lane S26: the controller's side-room check, func_00596D60) standing, crouched, prone
+            // or peeking; carrying nothing; out of a peek the top blend interruptible; on the
+            // ground, off the ladders; not in 0x3DEAE8, a throw (IsThrowAnim: the peek's tosses are
+            // not among them) or 0x3DF130 (func_0057DF10); the top blend's state not 4, 5 or 7
+            let st = self.stack.state;
+            if !(0..=3).contains(&st) || self.fall.carry {
+                return Ok(false);
+            }
+            if st != 3 && !self.can_interrupt(cx)? {
+                return Ok(false);
+            }
+            if self.airborne || self.f587f50(cx) || self.f587f10(cx) {
+                return Ok(false);
+            }
+            if self.is_current(cx, cx.t("EAE8")) {
+                return Ok(false);
+            }
+            let t = self.top_type()?;
+            for n in [
+                "ThrowGrenade",
+                "CrouchThrowGrenade",
+                "ProneThrowGrenade",
+                "TossGrenade",
+                "PistolTossGrenade",
+                "ProneTossGrenade",
+                "PistolProneTossGrenade",
+            ] {
+                if t == Self::ty(cx, n)? {
+                    return Ok(false);
+                }
+            }
+            if cx.t("F130") == -2 {
+                return Err("func_0057DF10's anim type (0x3DF130) the context lacks");
+            }
+            if self.is_current(cx, cx.t("F130")) {
+                return Ok(false);
+            }
+            return Ok(!matches!(ts, 4 | 5 | 7));
+        }
+        if kind == 10 {
+            return Err("func_005B4340's kind 10: not written");
         }
         let st = self.stack.state;
         if (2..=8).contains(&kind) {
@@ -1775,7 +1828,7 @@ impl Body {
             let mut can = self.f59d830(cx)?;
             if can {
                 let m = inp.node.ok_or("the node's matrix (func_005499E0)")?;
-                let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y };
+                let t = crate::throw::Thrower { state: self.stack.state, vel_m: self.vel_m, aim_y, lean: self.peek_lean(cx) };
                 can = match crate::throw::clear_segment(&k.params, &t, a, &m)? {
                     None => true,
                     Some(None) => false,

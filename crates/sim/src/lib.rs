@@ -37,6 +37,7 @@ pub mod mrun;
 pub mod pad;
 pub mod players;
 pub mod overlay;
+pub mod peek;
 pub mod pose;
 pub mod ppt;
 pub mod proj;

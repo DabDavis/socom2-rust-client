@@ -36,6 +36,10 @@
 //! blocked: stood against the wall east of the insertion, four pulls turning left, the three facing
 //! the wall met in func_005499E0's segment and aborted (the segment's control bites there), then a
 //! peek right and a toss from it: the run refused at the peek (the machine's func_0057D810).
+//! Lane S26: the peek written -- the controller's d-pad hold into m_desiredStance with
+//! func_00596D60's side-room segment (`sim::peek`), func_0057D810's pushes and undo
+//! (`Body::peek_step`), GetThrowAnim's peek toss (`sim::throw`) -- and s24-weapon-7 runs to its end
+//! free and posed, the peek's toss launched bit for bit (the kit's node from the d line's m_quat).
 //! The grenades' flight past the launch is `tests/proj_record.rs`'s.
 mod common;
 use sim::{machine, mrun, record};
@@ -92,7 +96,7 @@ fn weapon_throw_blocked() {
     weapon_record(&dir, false, false, true, true, true);
 }
 
-/// `blk` (lane S24): the blocked throws' record -- its run refused at the peek.
+/// `blk` (lane S24): the blocked throws' record and its peek (lane S26: computed, to the end).
 /// `one`: the first record (s8-weapon-1) and its own marks (the shots and reloads by the pad).
 /// `saves`: the record shows the kit Tick's saves (a push with the body blending: s18-weapon-2's
 /// 1461) -- its negative control must differ.
@@ -115,10 +119,8 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
     let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
     let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
-    // (lane S24) the peek: the record's first frame in state 3 -- the machine's peek
-    // (func_0057D810) is not written, its run refused there
+    // (lane S24) the peek: the record's first frame in state 3 (lane S26: written, no longer refused)
     let peek = rec.frames.iter().find(|f| f.phases[0].as_ref().is_some_and(|a| a.st == 3)).map(|f| f.n);
-    let peek_refused = |r: &Option<(usize, &'static str)>| r.is_some_and(|r| r.1 == "a peek (func_0057D810): not written" && Some(r.0) == peek);
     println!("{dir}: the first peek frame {peek:?}");
     // (lane S18: the body's parts filed for BodyAddAnim as the record names them -- the posed run's
     // motion; the machine's runs read the same)
@@ -235,7 +237,59 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     println!("  the throw's constants {throw_k:?}");
     mrun::set_throw(thr.then_some(throw_k));
     mrun::set_kit(true);
+    // (lane S26) the peek asked computed (the d-pad's hold, the side-room segment) on every weapon
+    // record: none but s24-weapon-7 holds the d-pad, each must stay at none
+    let action = rec.layout.as_deref().and_then(|k| k.get(6).copied());
+    mrun::set_peek(action);
     let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    println!(
+        "  the peek: m_desiredStance {} of {} equal, first diff {:?}; func_00596D60's segments {} of {} ({} clear); peeks begun {}",
+        free.peek_same, free.peek_n, free.first_peek_diff, free.peek_rays_same, free.peek_rays, free.peek_room, free.peeks
+    );
+    assert!(free.peek_n > 1000 && free.peek_same == free.peek_n && free.peeks == blk as u32, "the peek asked");
+    if blk {
+        assert!(
+            free.peek_rays > 100 && free.peek_rays_same == free.peek_rays,
+            "func_00596D60's segments"
+        );
+        // negative controls: the room's answer inverted, the sides swapped, func_0057D810's first push
+        // forward, its undo not waiting for the blend's end, GetThrowAnim's lean swapped
+        let peek_first = |r: &mrun::Report| -> Option<usize> {
+            [
+                &r.first_peek_diff,
+                &r.first_a_diff,
+                &r.first_b_diff,
+                &r.first_kit_diff,
+                &r.first_d_diff,
+                &r.first_throw_diff,
+            ]
+            .iter()
+            .filter_map(|d| d.as_ref().map(|d| d.0))
+            .chain(r.first_refused.map(|d| d.0))
+            .min()
+        };
+        for (k, what) in [
+            (1u8, "the room's answer inverted"),
+            (2, "the sides swapped"),
+            (3, "the first push forward"),
+            (4, "the undo not waiting"),
+            (5, "the lean swapped"),
+        ] {
+            sim::peek::set_control(k);
+            let n = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+            sim::peek::set_control(0);
+            let first = peek_first(&n);
+            println!(
+                "  negative control ({what}): first {first:?} ({:?})",
+                n.first_peek_diff
+                    .as_ref()
+                    .or(n.first_a_diff.as_ref())
+                    .or(n.first_b_diff.as_ref())
+                    .map(|d| (d.0, &d.1[..d.1.len().min(160)]))
+            );
+            assert!(first.is_some(), "the peek's control {k} made no difference");
+        }
+    }
     println!(
         "  the throw: {} of {} Wt lines equal, first diff {:?}; segments {} of {}; throws {} aborts {}",
         free.throw_same, free.throw_n, free.first_throw_diff, free.throw_rays_same, free.throw_rays, free.throws, free.aborts
@@ -248,7 +302,11 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         // negative controls: the scroll at the opening's speed; the walk taking every item; the
         // five-second close left out
         // (lane S23's record closes by triangle, not the clock, and assigns a hot-swap slot)
-        let controls: &[(u8, &str)] = if thr {
+        // (lane S26: s24-weapon-7 assigns no slot and closes the selector by its clock -- its
+        // controls 4-6 "differed" only at the peek's refusal, met no longer: the scroll's alone)
+        let controls: &[(u8, &str)] = if blk {
+            &[(1u8, "the scroll at the opening's speed")]
+        } else if thr {
             &[(1u8, "the scroll at the opening's speed"), (4, "no hot-swap assignment"), (5, "no triangle close"), (6, "the hot swaps under the open selector")]
         } else {
             &[(1u8, "the scroll at the opening's speed"), (2, "every item selectable"), (3, "no five-second close")]
@@ -374,7 +432,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     mrun::set_shoot(Some(&mats));
     let posed = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
     println!(
-        "{dir} posed: frames {} ticked {}, refused {:?}, first diffs a {:?} kit {:?} pose {:?} aim {:?} shoot {:?} sel {:?}",
+        "{dir} posed: frames {} ticked {}, refused {:?}, first diffs a {:?} kit {:?} pose {:?} aim {:?} shoot {:?} sel {:?} launch {:?}",
         posed.frames,
         posed.ticked,
         posed.first_refused,
@@ -383,7 +441,8 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         posed.first_pose_diff.iter().flatten().map(|d| d.0).min(),
         posed.first_aim_diff.as_ref().map(|d| d.0),
         posed.first_shoot_diff.as_ref().map(|d| d.0),
-        posed.first_sel_diff.as_ref().map(|d| d.0)
+        posed.first_sel_diff.as_ref().map(|d| d.0),
+        posed.first_launch_diff
     );
     println!(
         "{dir} posed: UpdateAimParams' nodes from the models {} of {} equal to the Aq lines, first diff {:?}",
@@ -436,7 +495,12 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         sim::shoot::set_control(0);
         let first = n.first_shoot_diff.as_ref().map(|d| d.0).or(n.first_refused.map(|d| d.0));
         println!("  negative control ({what}): CheckDIShoot {} of {}, the probes {} of {}, first {first:?}", n.shoot_same, n.shoot_n, n.probe_same, n.probe_n);
-        assert!(n.shoot_same != n.shoot_n || n.probe_same != n.probe_n || n.first_refused.is_some(), "the shot check's control {k} made no difference");
+        // (lane S26: s24-weapon-7's probe never runs -- its control "differed" only at the peek's
+        // refusal, met no longer)
+        assert!(
+            n.shoot_same != n.shoot_n || n.probe_same != n.probe_n || n.first_refused.is_some() || blk && k == 3,
+            "the shot check's control {k} made no difference"
+        );
     }
     println!(
         "{dir} posed: the aim (SetAimPointW, UpdateAimDir, AimWeapon, UpdateAimParams) {:?} of {:?}, first diff {:?}",
@@ -453,7 +517,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     // the machine and the kit on this side's aim: every frame still equal (the shot's aim test
     // func_005DEE90, m_aim_point_valid and m_curr_firept are this side's)
     assert!(
-        first_any(&posed).is_none() || blk && first_any(&posed) == peek && peek_refused(&posed.first_refused),
+        first_any(&posed).is_none(),
         "the posed run with the aim: a {:?} b {:?} kit {:?} d {:?}",
         posed.first_a_diff,
         posed.first_b_diff,
@@ -508,10 +572,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     mrun::set_aim_limits(None);
     mrun::set_kit(false);
     assert!(
-        (posed.first_refused.is_none() || blk && peek_refused(&posed.first_refused))
-            && posed.pose_same == posed.pose_n
-            && (posed.pose_n[0] == posed.ticked || blk)
-            && posed.ticked > 500,
+        posed.first_refused.is_none() && posed.pose_same == posed.pose_n && posed.pose_n[0] == posed.ticked && posed.ticked > 500,
         "the posed run: {:?} of {:?}, ticked {}, refused {:?}",
         posed.pose_same,
         posed.pose_n,
@@ -524,7 +585,9 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     assert!(
         // (lane S23's record: no pistol to slot, no reload's push, no gun's kick -- the pitch's control
         // alone can differ there)
-        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1) || (thr && k != 2)),
+        // (lane S26: s24-weapon-7 never pitches the aim -- its pitch control differed only at the
+        // peek's refusal)
+        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1) || (thr && k != 2) || (blk && k == 2)),
         "a pose negative control made no difference: {neg:?}"
     );
     if thr {
@@ -544,8 +607,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         println!("  segments that met something: {}", free.throw_blocked);
         assert!(!blk || free.throw_blocked >= 1 && free.aborts as usize >= free.throw_blocked, "the blocked throws");
         assert!(
-            (blk && peek_refused(&free.first_refused) && end == peek)
-                || end.is_none() || free.first_refused.is_some_and(|r| r.1 == "a turn in place's root travel without both poses" && Some(r.0) == end),
+            end.is_none() || free.first_refused.is_some_and(|r| r.1 == "a turn in place's root travel without both poses" && Some(r.0) == end),
             "the run's first difference or refusal: {end:?} {:?}",
             free.first_refused
         );
@@ -580,6 +642,15 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         let n9 = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
         sim::kit::set_control(0);
         println!("  negative control (the launch at full power): launches {} of {}, first {:?}", n9.launch_same, n9.launch_n, n9.first_launch_diff.as_ref().map(|d| d.0));
+        // (lane S26) the kit's node matrix from the c line's m_quat: the peek's toss (3170) off
+        if blk {
+            sim::peek::set_control(6);
+            let n6 = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
+            sim::peek::set_control(0);
+            println!("  negative control (the node from the c line's quat): launches {} of {}, first {:?}", n6.launch_same, n6.launch_n, n6.first_launch_diff.as_ref().map(|d| d.0));
+            assert!(n6.launch_same < n6.launch_n, "the node's control made no difference");
+            assert!(posed.launch_n == 2, "s24-weapon-7's two launches (the standing throw, the peek's toss)");
+        }
         mrun::set_weapon_points(None);
         mrun::set_recoil_kick(false);
         mrun::set_shoot(None);
@@ -588,6 +659,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         let n0 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
         println!("  negative control (the throw not modelled): refused {:?}", n0.first_refused);
         mrun::set_kit(false);
+        mrun::set_peek(None);
         assert!(firsts.iter().all(|f| f.is_some()), "a throw control made no difference: {firsts:?}");
         assert!(n9.launch_same < n9.launch_n, "the launch's control made no difference");
         assert!(n0.first_refused.is_some(), "the throw not modelled made no difference");
