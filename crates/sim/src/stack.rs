@@ -433,3 +433,130 @@ pub fn push_answer(kind: i32, before: &[i32], qs: &[QLine]) -> Result<bool, &'st
     let top = st.top();
     can_push(kind, q.flags, &st, &q.i, || own_can_push(top, kind, q.i.script))
 }
+
+/// Lane S21: one state as func_005F7470 reads it (an `[ai] <id> Wu` line's group): its kind, m_flags, the line's
+/// own CanAttack and Virtual40 answers (the port's, to hold ours to), the action's m_84 and the script's m_hold
+/// (-1 for other kinds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WState {
+    pub kind: i32,
+    pub flags: u32,
+    pub can_attack: bool,
+    pub v40: bool,
+    pub m84: i32,
+    pub hold: i32,
+}
+
+/// Lane S21: one `[ai] <id> Wu` line -- func_005F7470 on the controller's own stack, when it updated (`x`, or the
+/// word's bit 0): the word before, the states bottom up, the focus (m_660's kind, its entity set), the three
+/// words after (m_c, m_10, m_14).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WLine {
+    pub x: i32,
+    pub m14_before: u32,
+    pub states: Vec<WState>,
+    pub focus: (i32, bool),
+    pub after: [u32; 3],
+}
+
+/// `Wu <x> <m14> n <k> [<kind> <flags> <ca> <v40> <m84> <hold>]... fo <kind> <set> -> <c> <m10> <m14>` (after the id).
+pub fn parse_w(t: &[&str]) -> Option<WLine> {
+    let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+    let int = |s: &str| s.parse::<i32>().ok();
+    if *t.first()? != "Wu" {
+        return None;
+    }
+    let x = int(t.get(1)?)?;
+    let m14_before = hex(t.get(2)?)?;
+    if *t.get(3)? != "n" {
+        return None;
+    }
+    let n = int(t.get(4)?)? as usize;
+    let mut states = Vec::with_capacity(n);
+    let mut k = 5;
+    for _ in 0..n {
+        states.push(WState {
+            kind: int(t.get(k)?)?,
+            flags: hex(t.get(k + 1)?)?,
+            can_attack: *t.get(k + 2)? == "1",
+            v40: *t.get(k + 3)? == "1",
+            m84: int(t.get(k + 4)?)?,
+            hold: int(t.get(k + 5)?)?,
+        });
+        k += 6;
+    }
+    if *t.get(k)? != "fo" || *t.get(k + 3)? != "->" {
+        return None;
+    }
+    let focus = (int(t.get(k + 1)?)?, *t.get(k + 2)? == "1");
+    let after = [hex(t.get(k + 4)?)?, hex(t.get(k + 5)?)?, hex(t.get(k + 6)?)?];
+    Some(WLine {
+        x,
+        m14_before,
+        states,
+        focus,
+        after,
+    })
+}
+
+/// A state's CanAttack (slot 0x24) by its kind and flags, as the classes write it (ai_states.h, seal_aistate.cpp):
+/// false for the CQB attack (14), the suspended state (18), the deploy (4), the surrender (6), the hostage (23), the
+/// path recovery (16), the rescued (17), the stun response (28), the no-ammunition (21) and the reload (20) states;
+/// the action (11) while it waits on no object (`m_84 == 0`); the pursuit (12) without its flag 1; the event (25)
+/// without its flags 4 and 8; every other kind the base's true.
+pub fn can_attack(s: &WState) -> bool {
+    match s.kind {
+        4 | 6 | 14 | 16 | 17 | 18 | 20 | 21 | 23 | 28 => false,
+        11 => s.m84 == 0,
+        12 => s.flags & 1 == 0,
+        25 => s.flags & 0xC == 0,
+        _ => true,
+    }
+}
+
+/// A state's slot 0x40 (the focus): the goto (8) always, the hold (2) until its flag 0x100; the rest the base's false.
+pub fn virtual40(s: &WState) -> bool {
+    match s.kind {
+        8 => true,
+        2 => s.flags & 0x100 == 0,
+        _ => false,
+    }
+}
+
+/// func_005F7470's update (seal_aistate.cpp): from the bottom state up, m_14's bit 1 ("may attack") kept while
+/// every state can attack, bit 0x10 for a state with a focus while the controller's focus (m_660) has a place --
+/// kind 1 with its entity, or kind 2 -- the breach clearing it, bit 4 for a held script; every state's push mask
+/// ANDed into m_c, its kind's bit into m_10; a group with cameras leaves m_c 0x100. Returns (m_c, m_10, m_14).
+pub fn update_word(states: &[WState], focus: (i32, bool), group_cams: bool) -> [u32; 3] {
+    let mut m14 = 2u32;
+    let mut c = u32::MAX;
+    let mut m10 = 0u32;
+    let has_focus = match focus.0 {
+        1 => focus.1,
+        2 => true,
+        _ => false,
+    };
+    for s in states {
+        if !can_attack(s) {
+            m14 &= !2;
+        }
+        if virtual40(s) && has_focus {
+            m14 |= 0x10;
+        }
+        match s.kind {
+            10 => m14 &= !0x10,
+            SCRIPT => {
+                if s.hold > 0 {
+                    m14 |= 4;
+                }
+            }
+            _ => {}
+        }
+        c &= push_mask(s.kind);
+        m10 |= 1u32.wrapping_shl(s.kind as u32);
+    }
+    if group_cams {
+        c = 0x100;
+    }
+    [c, m10, m14]
+}

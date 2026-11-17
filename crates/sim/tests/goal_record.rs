@@ -1,14 +1,18 @@
 //! Lane S17: CSealCtrl's goal and look calls ([`sim::goal`]) held to socom-port lane S17's `[ai] <id> G|H|X|l`
 //! lines (each call's words before and after, its answer and draws): every call replayed from the line's
 //! words before, ours after against the line's, bit for bit. SOCOM_GOAL_RECS (default
-//! ~/.cache/socom-ai/s17-meet{C,D}). Negative controls: SetGoalDir's direction left unnormalised, SetDefaultLookParams' first wait not drawn.
+//! ~/.cache/socom-ai/s17-meet{C,D}, s19-meet{C,D}, s21-meet{C,D}). Lane S21: the goal and look mode carried frame to frame
+//! (each next `p` line held to ours, the move's own writes in). Negative controls: SetGoalDir's direction left unnormalised, SetDefaultLookParams' first wait not drawn.
 use sim::goal::{self, Call, Draws, GoalOp, LookOp};
 
 #[test]
 fn goal_and_look_calls() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("SOCOM_GOAL_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+    let recs = std::env::var("SOCOM_GOAL_RECS").unwrap_or_else(|_| {
+        ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"]
+            .map(|r| format!("{home}/.cache/socom-ai/{r}"))
+            .join(":")
+    });
     let Some(mut disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -16,6 +20,7 @@ fn goal_and_look_calls() {
     let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
     let k = goal::LookConsts::new(&ovl.zsealetc).expect("the look's constants");
     let mut failed = Vec::new();
+    let mut neg_carry_parted = false;
     let mut ran = 0;
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
@@ -132,11 +137,37 @@ fn goal_and_look_calls() {
                 "{dir} seal {id}: StateTick's words over {} t lines ({} calls): goal {} look mode {} first {:?} {:?} refused {:?} | negative control (ClearGoal left out): goal {}",
                 w.t_lines, w.calls_run, w.goal_same, w.look_same, w.first_goal, w.first_look, w.refused, n.goal_same
             );
+            // lane S21: the goal carried frame to frame (the calls after StateTick, the creep's drops, CTMove's
+            // tolerance), against each next entry; its negative control: the move's own writes left out
+            let nc = goal::state_tick_words_with(&rec, &k, id, false, true);
+            println!(
+                "{dir} seal {id}: carried to the next entry {}/{} (look {}) first {:?} | negative control (the move's writes left out): {}/{}",
+                w.entry_same, w.entries, w.entry_look_same, w.first_entry, nc.entry_same, nc.entries
+            );
+            if w.entry_same != w.entries || w.entry_look_same != w.entries {
+                failed.push(format!(
+                    "{dir} seal {id}: the carried goal {}/{} (look {})",
+                    w.entry_same, w.entries, w.entry_look_same
+                ));
+            }
+            if w.entries > 0 && nc.entry_same != nc.entries {
+                neg_carry_parted = true;
+            }
+            if std::env::var("GOAL_DIFFS").is_ok() {
+                for (f, d) in w.entry_diffs.iter().take(40) {
+                    println!("  {f}: {d}");
+                }
+            }
         }
         if rec.bad != 0 {
             failed.push(format!("{dir}: {} lines unparsed", rec.bad));
         }
     }
     assert!(ran > 0 || std::env::var("SIM_ALLOW_SKIP").is_ok());
+    // the carried goal's negative control parts somewhere (s19-meet's SEAL 6: CTMove's tolerance at 1084, the
+    // creep's turn drop at 1094)
+    if !neg_carry_parted && ran > 0 {
+        failed.push("the carried goal's negative control (the move's writes left out) agrees everywhere".into());
+    }
     assert!(failed.is_empty(), "{failed:#?}");
 }

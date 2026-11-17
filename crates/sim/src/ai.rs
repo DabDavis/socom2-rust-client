@@ -58,6 +58,8 @@ pub struct Consts {
     pub turn_max: f32,
     /// data_0065C700: the alert bands' ceilings
     pub bands: [f32; 5],
+    /// lane S21: CAiTimer::infinite (OVL2 data 0x65A858): the goal timer ClearGoal leaves, never run down
+    pub timer_infinite: f32,
     /// PathFollowTick's: data_006501B0 (a leg's near end), 006501B8 (a point reached), 006501C0 /
     /// 006501C8 (the pull's cone and reach), 006501D0 (the facing-away cap), 00650138 (PullTo's k),
     /// 0064FDA8 (the fudge push's cap), 0064FDC0 (a Navy SEAL's slow speed)
@@ -108,6 +110,7 @@ impl Consts {
             dir_eps: one(0x0065_01E8)?,
             turn_max: one(0x0064_FD98)?,
             bands: f32s(zsealetc, 0x0065_C700)?,
+            timer_infinite: one(0x0065_A858)?,
             leg_near: one(0x0065_01B0)?,
             strafe_end: one(0x0065_0180)?,
             strafe_wait: one(0x0065_0188)?,
@@ -945,6 +948,49 @@ impl Lcg {
     }
 }
 
+/// CTMove::Begin's goal timer (seal_tasks.cpp: its `static float timeout = 0.4f`) and CAiSAction::Tick's
+/// first step's (seal_aistate.cpp: 0.25) -- the two setters of mode 5.
+pub const SLIDE_TIMEOUT_MOVE: f32 = 0.4;
+pub const SLIDE_TIMEOUT_ACTION: f32 = 0.25;
+
+/// TickGoalTimer (seal_ai.cpp's inline): a timer other than CAiTimer::infinite run down by dT, expired
+/// once at or under 0.
+pub fn tick_goal_timer(timer: &mut f32, infinite: f32, dt: f32) -> bool {
+    if *timer != infinite {
+        *timer -= dt;
+        *timer <= 0.0
+    } else {
+        false
+    }
+}
+
+/// Lane S21: CSealCtrl::SlideTick's push (seal_ai.cpp, OVL2 0x566CF0's base): the goal timer run down
+/// (TickGoalTimer: `left` read first; done once run out, or when `left` < dT -- CAiTimer::infinite among them, a
+/// cleared goal's), the
+/// scale dT / left (1 when done), and with a goal point the fudge velW across the ground toward it,
+/// `unit(goal - pos) * (1/dT * (dist * scale))` -- the whole way over the time left. Returns the push
+/// (None with no goal point: m_fudge_velW not written) and whether the slide ended. The turn (the goal
+/// direction's m_fudge_velR) is not written here: the drive takes the record's velR where a fudge rides
+/// on it.
+pub fn slide_tick(timer: &mut f32, infinite: f32, goal: Option<[f32; 3]>, pos: [f32; 3], dt: f32) -> (Option<[f32; 3]>, bool) {
+    let inv_dt = 1.0f32 / dt;
+    let left = *timer;
+    let expired = tick_goal_timer(timer, infinite, dt);
+    let (scale, done) = if expired || left < dt { (1.0f32, true) } else { (dt / left, false) };
+    let push = goal.map(|g| {
+        let mut d = [g[0] - pos[0], 0.0f32, g[2] - pos[2]];
+        let dist = (d[0] * d[0] + d[2] * d[2]).sqrt();
+        if dist != 0.0 {
+            let inv = 1.0 / dist;
+            d[0] *= inv;
+            d[2] *= inv;
+        }
+        let k = inv_dt * (dist * scale);
+        [d[0] * k, d[1] * k, d[2] * k]
+    });
+    (push, done)
+}
+
 /// The controller's state as an `[ai] <id> p|g` line prints it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
@@ -1638,6 +1684,8 @@ pub struct DriveReport {
     pub follow_disp: usize,
     pub follow_stops: usize,
     pub follow_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// lane S21: the hold's stops where SetHideLook was refused and the record ran no creep after it (its false, fed)
+    pub follow_hide_stops: usize,
     /// lane S12: mode-6 frames the alert tick took (no dispatch, mode 4's creep: the record's), whose
     /// creep stopped the throttles
     pub alert_creep_stops: usize,
@@ -1737,6 +1785,13 @@ pub struct DriveReport {
     pub coll_in_same: usize,
     pub coll_first_diff: Option<(usize, String)>,
     pub coll_refused: usize,
+    /// lane S21: the slide's fudge velW (mode 5, [`slide_tick`]: CSealCtrl::SlideTick's push to the goal
+    /// point) on the step -- SlideTick's calls, those with a point, the starts by setter (CTMove::Begin's
+    /// 0.4 s, CAiSAction's 0.25 s), the calls whose timer was not known (refused: the step unpushed)
+    pub slides: usize,
+    pub slide_pushes: usize,
+    pub slide_starts: [usize; 2],
+    pub slide_refused: usize,
 }
 
 /// What the brain reads beyond the record: the AI map, the climb's anim types (OVL1
@@ -1781,6 +1836,10 @@ pub struct Neg {
     pub susp_kept: bool,
     /// PathFollowTick's empty-path arm after the state tick's route not written
     pub empty_path_kept: bool,
+    /// lane S21: SlideTick's push (mode 5's fudge velW) left off the step
+    pub slide_off: bool,
+    /// lane S21: SlideTick's push with its timer not counted down (the scale dT / 0.4 throughout)
+    pub slide_timer_fixed: bool,
 }
 
 impl Brain<'_> {
@@ -1827,6 +1886,9 @@ pub fn drive_with(
     let mut last_e_quat: Option<[f32; 4]> = None;
     let mut last_e_pos: Option<[f32; 3]> = None;
     let mut last_g_mode: Option<u8> = None;
+    // lane S21: the slide's goal timer (m_goal_timer while in mode 5): set by its two setters, run down by SlideTick
+    let mut slide_timer: Option<f32> = None;
+    let mut last_g_slide = false;
     let mut susp_after = false;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
     // records with the alert tick's `L` lines (lane S13 on) say where PreTick reached its brain
@@ -1868,6 +1930,10 @@ pub fn drive_with(
                 // before the move: walker 23's level 2 dropped at s12-meetC frame 2512) and the line
                 // walk's raise inside the move
                 stamp: g.stamp,
+                // lane S21: the speed factor the follow set before the move (CAiSFollow::Tick's `s` lines, mode 6:
+                // teammate 3's 0.25 at s21-meetC frame 1747), the last -- other states' sets may come after the move
+                // (walker 23 at s17-meetC 2014, SEAL 6 at s19-meetC 1204, mode 3): not taken
+                speed: if p.mode == 6 && sf.follow.is_some() { sf.speeds.last().map_or(p.speed, |s| s.2) } else { p.speed },
                 ..p.clone()
             }
         } else {
@@ -2041,7 +2107,7 @@ pub fn drive_with(
                         leg_done: p.leg_done,
                         leg_dot: p.leg_dot,
                         strafe_time: p.strafe_time,
-                        speed: p.speed,
+                        speed: pg.speed,
                         thr: [prev[0], prev[1]],
                         last: p.path_len == 1,
                         cur_width: p.path_tail[0].1,
@@ -2097,7 +2163,7 @@ pub fn drive_with(
                     goal_pos: p.goal_pos,
                     goal_dir: p.goal_dir,
                     tolerance: p.tolerance,
-                    speed: p.speed,
+                    speed: pg.speed,
                     pos: [0.0; 3],
                     face: p.face,
                     thr: [prev[0], prev[1]],
@@ -2180,7 +2246,17 @@ pub fn drive_with(
                         ours = true;
                     }
                 }
-                Err(e) => *r.follow_refused.entry(e).or_default() += 1,
+                Err(e) => {
+                    *r.follow_refused.entry(e).or_default() += 1;
+                    // lane S21: SetHideLook's answer the record's (not written): no CreepTick after it (no `k` line)
+                    // is its false -- StopThrottles(false) (teammate 4 at s21-meetC frame 2134)
+                    if e == "SetHideLook" && sf.ai_creeps == 0 {
+                        r.follow_hide_stops += 1;
+                        goal = [0.0; 3];
+                        prev = [0.0; 4];
+                        ours = true;
+                    }
+                }
             }
         } else if let (true, true, 6, Some((walk, gp, gd))) = (goals, alert_on, p.mode, sf.ai_creep_first) {
             // mode 6 and the alert tick (func_00556370) answered true: PreTick ran mode 4's CreepTick(dT,
@@ -2206,6 +2282,59 @@ pub fn drive_with(
         let early = has_l && sf.ticks.is_empty() && !brain.is_some_and(|b| b.neg.early_return_ramped);
         if early {
             r.held_no_tick += 1;
+        }
+        // lane S21: mode 5's SlideTick (the dispatch after StateTick: the `t` line's mode). Its goal timer comes
+        // from the setter that put the AI in mode 5: CTMove::Begin (the zanim's ai::MOVE, run outside PreTick --
+        // the mode 5 on this frame's entry, not on the last frame's return) sets 0.4 s, CAiSAction::Tick's first
+        // step (inside StateTick: the mode 5 after StateTick, not on entry) 0.25 s
+        let disp_mode = sf.t_mode.unwrap_or(p.mode);
+        if p.mode == 5 && !last_g_slide {
+            slide_timer = Some(SLIDE_TIMEOUT_MOVE);
+            r.slide_starts[0] += 1;
+        } else if p.mode != 5 && disp_mode == 5 {
+            slide_timer = Some(SLIDE_TIMEOUT_ACTION);
+            r.slide_starts[1] += 1;
+        }
+        last_g_slide = g.mode == 5;
+        let mut slide_push: Option<[f32; 3]> = None;
+        let inf = c.timer_infinite;
+        let fixed = brain.is_some_and(|b| b.neg.slide_timer_fixed);
+        // (the alert's answer turns the dispatch to mode 4: CreepTick in the slide's place)
+        if disp_mode == 5 && !early && !alert_on {
+            r.slides += 1;
+            // no goal (a creep's expired timer cleared it): SlideTick returns false at once, nothing pushed
+            if p.pos_valid || p.dir_valid {
+                match slide_timer.as_mut() {
+                    Some(t) => {
+                        let mut tt = if fixed { SLIDE_TIMEOUT_MOVE } else { *t };
+                        let goal = p.pos_valid.then_some(p.goal_pos);
+                        let (push, done) = slide_tick(&mut tt, inf, goal, pos.unwrap_or(a.pos), f.dt);
+                        if !fixed {
+                            // done: ClearGoal (the timer infinite)
+                            *t = if done { inf } else { tt };
+                        }
+                        if push.is_some() {
+                            r.slide_pushes += 1;
+                        }
+                        if !brain.is_some_and(|b| b.neg.slide_off) {
+                            slide_push = push;
+                        }
+                    }
+                    None => r.slide_refused += 1,
+                }
+            }
+        } else if disp_mode != 5 {
+            // the timer is followed only from a mode-5 setter while the mode stays (its other writers not traced)
+            slide_timer = None;
+        }
+        // the base CreepTick (the `K` line: the alert's mode 4 in the slide's place) runs the same goal timer down
+        // first (TickGoalTimer); an expired one clears the goal (ClearGoal: the timer infinite)
+        if let (Some(t), Some((_, gp, gd, _))) = (slide_timer.as_mut(), sf.creep_base)
+            && (gp || gd)
+            && !fixed
+            && tick_goal_timer(t, inf, f.dt)
+        {
+            *t = inf;
         }
         // lane S19: func_005712F0's hold on the AI's anim (an anim it made still on top): all four throttles 0,
         // the ramp not run
@@ -2342,6 +2471,11 @@ pub fn drive_with(
             if (a.pos[0] + mv.f44[0]).to_bits() != e.pos[0].to_bits() || (a.pos[2] + mv.f44[2]).to_bits() != e.pos[2].to_bits() {
                 r.step_moved += 1;
             }
+            // lane S21: the slide's fudge velW added to m_next_velw before the step (ComputeNextPosition)
+            let nv = match slide_push {
+                Some(v) => [nv[0] + v[0], nv[1] + v[1], nv[2] + v[2]],
+                None => nv,
+            };
             let f44 = nv.map(|x| x * f.dt);
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
