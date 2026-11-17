@@ -1103,6 +1103,8 @@ pub struct SealFrame {
     pub ticks: Vec<crate::tick::TickLine>,
     pub ways: Vec<crate::tick::WayLine>,
     pub stack_ops: Vec<(char, i32, Vec<i32>)>,
+    /// lane S15: every CanPushAiState (`[ai] <id> Q`), in order
+    pub qs: Vec<crate::stack::QLine>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1231,6 +1233,11 @@ pub fn parse(log: &str) -> AiRecord {
                     }
                 }
                 "fg" => sf.gate = crate::tick::parse_fg(&t[2..]),
+                "Q" => {
+                    if let Some(q) = crate::stack::parse_q(&t[2..]) {
+                        sf.qs.push(q);
+                    }
+                }
                 "L" => {
                     if let Some(l) = crate::tick::parse_l(&t[2..]) {
                         sf.ticks.push(l);
@@ -2000,7 +2007,12 @@ pub fn drive_with(
             let mut l = l.clone();
             l.thr = [entry_thr[0], entry_thr[1]];
             let way = sf.ways.first().map(|y| crate::tick::way_past(y).r);
-            Some(crate::tick::alert_tick(tk, &l, f.dt, way, ak).map(|o| o.r))
+            // lane S15: the pushes' answers ours where the record has CanPushAiState's lines
+            let qs = &sf.qs;
+            let before = l.stack.clone();
+            let can = move |kind: i32| crate::stack::push_answer(kind, &before, qs);
+            let can_ref: Option<&dyn Fn(i32) -> Result<bool, &'static str>> = if qs.is_empty() { None } else { Some(&can) };
+            Some(crate::tick::alert_tick_with(tk, &l, f.dt, way, ak, can_ref).map(|o| o.r))
         });
         let alert_on = match alert_ours {
             Some(Ok(a)) => {

@@ -2,7 +2,8 @@
 //! (func_00556370) and the way past another SEAL (func_00557190) -- [`sim::tick`] -- held to the port's
 //! `[ai] <id> M` / `L` / `Y` lines (socom-port lane S13: `RUN_TIMEOUT=1800 PLAT_FPE_TRAP=1 PLAT_AI_TRACE=1
 //! PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_PT_TRACE=1 SIM=2 tools/sim_record.sh OUT test/sim_ai_meet5.pad`).
-//! SOCOM_TICK_RECS (default ~/.cache/socom-ai/s13-meet{C,D}). Records missing fail unless SIM_ALLOW_SKIP=1.
+//! SOCOM_TICK_RECS (default ~/.cache/socom-ai/s15-meet{C,D}: lane S15's, with the `[ai] Q` lines -- the pushes'
+//! answers ours -- and decomp e42ca05c's tracers). Records missing fail unless SIM_ALLOW_SKIP=1.
 use sim::{ai, alert, tick};
 
 fn bits(a: &alert::Alert) -> (u32, u32, u8, i32, u32, u8, u32, u32, u8) {
@@ -23,7 +24,7 @@ fn bits(a: &alert::Alert) -> (u32, u32, u8, i32, u32, u8, u32, u32, u8) {
 fn tick_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_TICK_RECS")
-        .unwrap_or_else(|_| ["s13-meetC", "s13-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s15-meetC", "s15-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let Some(mut disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -50,7 +51,7 @@ fn tick_record() {
             ..sk
         };
         // the way past
-        let (mut y_n, mut y_same) = (0, 0);
+        let (mut y_n, mut y_same, mut y_neg_swap, mut y_neg_ai) = (0, 0, 0, 0);
         let mut y_diff: Option<String> = None;
         // the tick
         let (mut l_n, mut l_same, mut l_neg, mut l_acted) = (0, 0, 0, 0);
@@ -64,6 +65,9 @@ fn tick_record() {
         };
         let hasty = tick::TickConsts { wait1: 0.0, ..tk };
         let mut l_neg_r = 0;
+        let pushes_ours = std::cell::Cell::new(0usize);
+        let pushes_differ = std::cell::Cell::new(0usize);
+        let has_q = rec.frames.iter().any(|f| f.seals.values().any(|sf| !sf.qs.is_empty()));
         for f in &rec.frames {
             for (id, sf) in &f.seals {
                 for m in &sf.sights {
@@ -88,6 +92,25 @@ fn tick_record() {
                     y_n += 1;
                     let thg_ok = w.thg0.is_none_or(|t| t.to_bits() == y.thg0.to_bits());
                     let fv_ok = w.fudge.is_none_or(|v| v.map(f32::to_bits) == y.fudge.map(f32::to_bits));
+                    // lane S15's negative controls: the two SEALs' roles swapped (places and velocities), and the
+                    // player met taken as an AI
+                    let swapped = tick::WayLine {
+                        mv: y.ov,
+                        ov: y.mv,
+                        mp: y.op,
+                        op: y.mp,
+                        ..y.clone()
+                    };
+                    let s = tick::way_past(&swapped);
+                    if s.r != y.r || s.thg0.is_some_and(|t| t.to_bits() != y.thg0.to_bits()) || s.fudge.is_some_and(|v| v.map(f32::to_bits) != y.fudge.map(f32::to_bits)) {
+                        y_neg_swap += 1;
+                    }
+                    if y.player {
+                        let a = tick::way_past(&tick::WayLine { player: false, ai: true, ..y.clone() });
+                        if a != *w {
+                            y_neg_ai += 1;
+                        }
+                    }
                     if w.r == y.r && thg_ok && fv_ok {
                         y_same += 1;
                     } else {
@@ -98,7 +121,32 @@ fn tick_record() {
                 for l in &sf.ticks {
                     l_n += 1;
                     let way = ways.get(wi).map(|w| w.r);
-                    match tick::alert_tick(&tk, l, f.dt, way, &ak) {
+                    // lane S15: the pushes' answers ours (CanPushAiState over the stack before the tick, its other
+                    // inputs the frame's Q line for that kind) where the record has Q lines
+                    let qs = &sf.qs;
+                    let can = |kind: i32| -> Result<bool, &'static str> {
+                        let q = qs.iter().find(|q| q.state == kind).ok_or("no Q line for the push")?;
+                        if q.stack != l.stack {
+                            return Err("the Q line's stack is not the L line's");
+                        }
+                        let mut st = sim::stack::Stack { kinds: l.stack.clone(), ..Default::default() };
+                        st.update(q.group == Some(true));
+                        let top = st.top();
+                        let ours = sim::stack::can_push(kind, q.flags, &st, &q.i, || {
+                            sim::stack::own_can_push(top, kind, q.i.script)
+                        })?;
+                        pushes_ours.set(pushes_ours.get() + 1);
+                        if ours != q.r {
+                            pushes_differ.set(pushes_differ.get() + 1);
+                        }
+                        Ok(ours)
+                    };
+                    let res = if !has_q {
+                        tick::alert_tick(&tk, l, f.dt, way, &ak)
+                    } else {
+                        tick::alert_tick_with(&tk, l, f.dt, way, &ak, Some(&can))
+                    };
+                    match res {
                         Ok(o) => {
                             if o.way {
                                 wi += 1;
@@ -133,12 +181,15 @@ fn tick_record() {
                 }
             }
         }
+        let (l_pushes_ours, l_pushes_differ) = (pushes_ours.get(), pushes_differ.get());
         println!(
             "{dir}: sight {m_same}/{m_n} (the wedge asked {m_wedge}; negative controls -- spread x1.25 or the view turned about -- differ on {m_neg}) first {m_diff:?}"
         );
-        println!("{dir}: way past {y_same}/{y_n} first {y_diff:?}");
         println!(
-            "{dir}: alert tick {l_same}/{l_n} (acted {l_acted}) per level [ticks, agree] {by_level:?} refused {l_refused:?}; negative controls: the limit's ends swapped differs on {l_neg}, level 1's wait 0 acts otherwise on {l_neg_r}; first {l_diff:?}"
+            "{dir}: way past {y_same}/{y_n} (negative controls: the roles swapped differ on {y_neg_swap}, the player taken as an AI on {y_neg_ai}) first {y_diff:?}"
+        );
+        println!(
+            "{dir}: alert tick {l_same}/{l_n} (acted {l_acted}; the pushes' answers ours {l_pushes_ours}, against the Q line's differ {l_pushes_differ}) per level [ticks, agree] {by_level:?} refused {l_refused:?}; negative controls: the limit's ends swapped differs on {l_neg}, level 1's wait 0 acts otherwise on {l_neg_r}; first {l_diff:?}"
         );
         if m_same != m_n {
             failed.push(format!("{dir}: the sight test {m_same}/{m_n}"));
@@ -146,7 +197,13 @@ fn tick_record() {
         if y_same != y_n {
             failed.push(format!("{dir}: the way past {y_same}/{y_n}"));
         }
+        if y_n > 0 && y_neg_swap == 0 {
+            failed.push(format!("{dir}: the way past's negative control (roles swapped) rejected nothing"));
+        }
         let refused: usize = l_refused.values().sum();
+        if l_pushes_differ > 0 {
+            failed.push(format!("{dir}: the pushes' answers differ on {l_pushes_differ}"));
+        }
         if l_same + refused != l_n {
             failed.push(format!("{dir}: the alert tick {l_same}/{l_n}"));
         }
