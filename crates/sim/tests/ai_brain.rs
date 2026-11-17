@@ -2,7 +2,7 @@
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
 //! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} lane S19's s19-meet{C,D} and lane S21's s21-meet{C,D}),
-//! SOCOM_AI_IDS (default 6,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
+//! SOCOM_AI_IDS (default 6,7,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
 //! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written. Lane S25: s21-meet{C,D} in the
 //! defaults -- the follow's PathFollowTick only on its dispatch, the body in the air (PostCheckDIDown's turn
 //! cut, Tick's m_1350 push and its run-down), CreepTick's SetAiMode(1) on StateTick's mode, OnDeath's
@@ -15,7 +15,7 @@ fn ai_brain_drive() {
     let recs = std::env::var("SOCOM_AI_RECS")
         .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
-        .unwrap_or_else(|_| "6,8,23,3,4,5".into())
+        .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
         .filter_map(|x| x.parse().ok())
         .collect();
@@ -143,6 +143,14 @@ fn ai_brain_drive() {
                 d.hide_ours, d.hide_same, d.hide_first_diff, d.follow_hide_stops,
                 d.mark_same, d.mark_same + usize::from(d.mark_first_diff.is_some()), d.mark_fed, d.marks, d.mark_first_diff
             );
+            // lane S27: the dive's take-off (func_0057E540: m_1350 = m_velW level) ours
+            println!(
+                "{dir} seal {id}: the take-off (lane S27) ours {} agreeing {} first {:?}; fed {}; the foot pin's steps fed {}; dispatch creeps of their own {}; speeds set after the move {}; creep alertness moved {}",
+                d.air_takeoffs_ours, d.air_takeoff_same, d.air_takeoff_first_diff, d.air_takeoffs, d.pins_fed, d.creep_disp_own, d.speed_after_move, d.creep_alert_moved
+            );
+            if d.air_takeoff_same != d.air_takeoffs_ours || d.air_takeoffs != 0 {
+                failed.push(format!("{dir} seal {id}: the take-off {}/{} (fed {}) first {:?}", d.air_takeoff_same, d.air_takeoffs_ours, d.air_takeoffs, d.air_takeoff_first_diff));
+            }
             if d.mark_first_diff.is_some() {
                 failed.push(format!("{dir} seal {id}: MasterSees' mark first {:?}", d.mark_first_diff));
             }
@@ -159,16 +167,21 @@ fn ai_brain_drive() {
                 ("OnDeath's zeroing not written", d.deaths, ai::Neg { death_kept: true, ..Default::default() }),
                 ("SetHideLook's look test passing", d.hide_ours, ai::Neg { hide_look_any: true, ..Default::default() }),
                 ("MasterSees' mark never set", d.marks, ai::Neg { mark_unset: true, ..Default::default() }),
+                ("the take-off's velocity from velM, the dive's zeroed (lane S27)", d.air_takeoffs_ours, ai::Neg { takeoff_velm: true, ..Default::default() }),
+                ("the dispatch's creep read from the frame's first CreepTick (lane S27)", d.creep_disp_own, ai::Neg { creep_first_in: true, ..Default::default() }),
+                ("the follow's speed the frame's last set, after the move too (lane S27)", d.speed_after_move, ai::Neg { speed_last_any: true, ..Default::default() }),
+                ("the foot pin's step not taken (lane S27)", d.pins_fed, ai::Neg { pin_off: true, ..Default::default() }),
+                ("the base creep's alertness the p line's (lane S27)", d.creep_alert_moved, ai::Neg { creep_alert_p: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;
                 }
                 let bn = ai::Brain { neg, ..brain };
                 let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
-                let parted = n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
+                let parted = n.air_takeoff_same != n.air_takeoffs_ours || n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
                 println!(
-                    "{dir} seal {id}: negative control ({what}, ran {ran}): legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
-                    n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
+                    "{dir} seal {id}: negative control ({what}, ran {ran}): take-offs {}/{} first {:?} | legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
+                    n.air_takeoff_same, n.air_takeoffs_ours, n.air_takeoff_first_diff, n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
                     n.thr_stop_frames, n.quat_same, n.pos_same, n.pos_first_diff.as_ref().map(|x| x.0)
                 );
                 *s25_parted.entry(what).or_insert(false) |= parted;
@@ -330,9 +343,9 @@ fn ai_brain_drive() {
     }
     // each lane S25 piece that ran parts from the record without it somewhere
     for (what, parted) in &s25_parted {
-        println!("lane S25 negative control ({what}): parts {parted}");
+        println!("negative control ({what}): parts {parted}");
         if !parted {
-            failed.push(format!("lane S25's negative control ({what}) agrees everywhere"));
+            failed.push(format!("the negative control ({what}) agrees everywhere"));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");

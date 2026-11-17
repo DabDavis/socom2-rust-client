@@ -1135,12 +1135,18 @@ pub struct SealFrame {
     /// lane S12: CSealCtrlAi::CreepTick's first entry this frame (`k`): walk, goal point valid, goal
     /// direction valid -- its inputs
     pub ai_creep_first: Option<(bool, bool, bool)>,
+    /// lane S27: the first CreepTick after func_005FAE70's entry (the dispatch's own creep): a state's Tick may
+    /// creep first and clear the goal (walker 7's follow of an AI master, s21-meetC frame 85: `k 0 0 1` in the
+    /// state, ClearGoal, then the dispatch's `k 0 0 0` -- neither goal valid, the throttles stopped)
+    pub ai_creep_disp: Option<(bool, bool, bool)>,
     /// lane S12: CAiSFollow::Tick on its return (`[ai] <id> F`), the last this frame
     pub follow: Option<crate::follow::FollowLine>,
     /// lane S12: func_005FAE70's entry (`[ai] <id> f`): follow on top, m_7c, m_7d, goal point valid
     pub follow_disp: Option<(bool, bool, bool, bool)>,
     /// lane S12: each speed factor set (`[ai] <id> s`): t, m_speed before, after
     pub speeds: Vec<(f32, f32, f32)>,
+    /// lane S27: how many of them came before the `a` line (PreTick's end: the move reads the last of these)
+    pub speeds_pre_a: usize,
     /// lane S13: func_005FD150's calls (`[ai] <id> M`), MasterSees' gate (`fg`, after `f`), the alert
     /// record's tick (`L`), the way past another (`Y`), the state stack's changes (`P`: the op, the kind,
     /// the stack after)
@@ -1280,9 +1286,14 @@ pub fn parse(log: &str) -> AiRecord {
                 }
                 "k" => {
                     sf.ai_creeps += 1;
-                    if sf.ai_creep_first.is_none() && t.len() >= 5 {
+                    if t.len() >= 5 {
                         let b = |k: usize| t.get(k) == Some(&"1");
-                        sf.ai_creep_first = Some((b(2), b(3), b(4)));
+                        if sf.ai_creep_first.is_none() {
+                            sf.ai_creep_first = Some((b(2), b(3), b(4)));
+                        }
+                        if sf.follow_disp.is_some() && sf.ai_creep_disp.is_none() {
+                            sf.ai_creep_disp = Some((b(2), b(3), b(4)));
+                        }
                     }
                 }
                 "F" => sf.follow = crate::follow::parse_f(&t[2..]),
@@ -1335,6 +1346,9 @@ pub fn parse(log: &str) -> AiRecord {
                         t.get(4).and_then(|x| hexf(x)),
                     ) {
                         sf.speeds.push((a, b, c));
+                        if sf.pos_a.is_none() {
+                            sf.speeds_pre_a = sf.speeds.len();
+                        }
                     }
                 }
                 "v" => {
@@ -1792,6 +1806,22 @@ pub struct DriveReport {
     pub creep_rest_entered: usize,
     pub air_1350_same: usize,
     pub air_1350_first_diff: Option<(usize, String)>,
+    /// lane S27: m_1350's take-off ours (func_0057E540, the dive into the air: `m_1350 = m_velW`, its y 0) at
+    /// the frame the 0x3DEF08 anim comes on (the `a` line's ib bit, not the `b` line's before): ours from the
+    /// last frame's velW as this side stepped it; the take-offs agreeing with the record's `a` line, the first not;
+    /// the take-offs left fed (no velW of ours: the last frame idle or not driven)
+    pub air_takeoffs_ours: usize,
+    /// lane S27: frames the foot pin's step (func_0054EA80) was taken from the record (its gate open on the `b`
+    /// line, its step not Apply(velM) * dT)
+    pub pins_fed: usize,
+    /// lane S27: base creeps whose alertness moved between the `p` and `g` lines (the `g` line's taken)
+    pub creep_alert_moved: usize,
+    /// lane S27: follow dispatches whose own CreepTick read other goals than the frame's first, and mode-6 frames
+    /// whose last speed factor came after the move
+    pub creep_disp_own: usize,
+    pub speed_after_move: usize,
+    pub air_takeoff_same: usize,
+    pub air_takeoff_first_diff: Option<(usize, String)>,
     pub step_moved: usize,
     pub refused: Option<(usize, &'static str)>,
     /// lane S7, PathFollowTick whole ([`path_follow_tick`], with a [`Brain`]): frames it answered,
@@ -1887,6 +1917,16 @@ pub struct Neg {
     pub hide_look_any: bool,
     /// lane S25: MasterSees' mark never set (the range flag left as it started)
     pub mark_unset: bool,
+    /// lane S27: the take-off's m_1350 from the move's own velocity (velM, the model frame) instead of velW
+    pub takeoff_velm: bool,
+    /// lane S27: the dispatch's creep read from the frame's first CreepTick (a state's) instead of its own
+    pub creep_first_in: bool,
+    /// lane S27: the follow's speed factor the frame's last set, before the move or after it
+    pub speed_last_any: bool,
+    /// lane S27: the foot pin's step not taken (Apply(velM) * dT on a pinned turn in place)
+    pub pin_off: bool,
+    /// lane S27: the base creep's alertness the `p` line's (before the sensors' raise)
+    pub creep_alert_p: bool,
 }
 
 impl Brain<'_> {
@@ -1937,6 +1977,10 @@ pub fn drive_with(
     let mut slide_timer: Option<f32> = None;
     // lane S25: the body's push m_1350 carried frame to frame (Tick's run-down)
     let mut m1350: Option<[f32; 3]> = None;
+    // lane S27: the velW this side stepped the last frame with (m_next_velw: Apply(velM) and the slide's push), and
+    // whether the last frame's `b` line had the 0x3DEF08 anim (the dive) on
+    let mut last_velw: Option<[f32; 3]> = None;
+    let mut last_ef08 = false;
     let mut last_aware: Option<[f32; 2]> = None;
     // lane S25: the follow's m_6c bit 2 (MasterSees' mark) carried, and whether the last frame had the follow
     let mut mark: Option<bool> = None;
@@ -2002,7 +2046,17 @@ pub fn drive_with(
                 // lane S21: the speed factor the follow set before the move (CAiSFollow::Tick's `s` lines, mode 6:
                 // teammate 3's 0.25 at s21-meetC frame 1747), the last -- other states' sets may come after the move
                 // (walker 23 at s17-meetC 2014, SEAL 6 at s19-meetC 1204, mode 3): not taken
-                speed: if p.mode == 6 && sf.follow.is_some() { sf.speeds.last().map_or(p.speed, |s| s.2) } else { p.speed },
+                // lane S27: the last set before the move (PreTick's: before the `a` line) -- a state pushed after it sets
+                // its own (walker 7's suspension at s21-meetC frame 842: 1.0 after the follow's 0.142)
+                speed: if p.mode == 6 && sf.follow.is_some() {
+                    if sf.speeds_pre_a < sf.speeds.len() && sf.speeds[..sf.speeds_pre_a].last() != sf.speeds.last() {
+                        r.speed_after_move += 1;
+                    }
+                    let n = if brain.is_some_and(|b| b.neg.speed_last_any) { sf.speeds.len() } else { sf.speeds_pre_a };
+                    sf.speeds[..n].last().map_or(p.speed, |s| s.2)
+                } else {
+                    p.speed
+                },
                 ..p.clone()
             }
         } else {
@@ -2283,7 +2337,17 @@ pub fn drive_with(
                     }
                 }
             } else if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
-                let o = creep(c, &creep_in_of(p, g, k, [prev[0], prev[1]]), f.dt);
+                let mut ci = creep_in_of(p, g, k, [prev[0], prev[1]]);
+                // lane S27: the alertness the creep's turn rate reads is the one the sensors left before the move
+                // (walker 7 made aware between its p and g lines at s21-meetC frame 1475, the band past 1: the full
+                // turn rate) -- the `g` line's (nothing after the creep writes it on these frames), not the `p` line's
+                if g.aware[0].to_bits() != p.aware[0].to_bits() {
+                    r.creep_alert_moved += 1;
+                    if !brain.is_some_and(|b| b.neg.creep_alert_p) {
+                        ci.alert = g.aware[0];
+                    }
+                }
+                let o = creep(c, &ci, f.dt);
                 if let Some(t) = o.goal {
                     goal = t;
                     ours = true;
@@ -2383,7 +2447,11 @@ pub fn drive_with(
                     }
                     let creeping = matches!(m, crate::follow::Move::Creep { .. } | crate::follow::Move::HideCreep);
                     // the goal as CSealCtrlAi::CreepTick found it (its `k` line: the creep may clear it after)
-                    let (gp, gd) = sf.ai_creep_first.map_or((p.pos_valid, p.dir_valid), |k| (k.1, k.2));
+                    if sf.ai_creep_disp.is_some() && sf.ai_creep_disp != sf.ai_creep_first {
+                        r.creep_disp_own += 1;
+                    }
+                    let creep_in = if brain.is_some_and(|b| b.neg.creep_first_in) { sf.ai_creep_first } else { sf.ai_creep_disp.or(sf.ai_creep_first) };
+                    let (gp, gd) = creep_in.map_or((p.pos_valid, p.dir_valid), |k| (k.1, k.2));
                     if m == crate::follow::Move::Stop || (creeping && crate::follow::creep_stops(gp, gd)) {
                         r.follow_stops += 1;
                         goal = [0.0; 3];
@@ -2644,6 +2712,8 @@ pub fn drive_with(
         if idle {
             r.body_idle += 1;
             m1350 = None;
+            last_velw = None;
+            last_ef08 = b.ib.unwrap_or(0) & crate::record::ib::EF08 != 0;
             pos = Some([here[0], e.pos[1], here[2]]);
         } else {
             let Some(nv) = vu0.apply(&q, b.vel_m) else {
@@ -2663,6 +2733,24 @@ pub fn drive_with(
                 None => nv,
             };
             let mut f44 = nv.map(|x| x * f.dt);
+            let nv_prev = last_velw.replace(nv);
+            // lane S27: func_0054EA80, the foot pinned through a turn in place (ComputeNextPosition's: the
+            // footsteps animated, a looping top blend, m_is_turning, standing, no weapon, the draw's linear
+            // weight 0 -- the `b` line's ws group): the step made what keeps the planted foot's spot, off the
+            // posed skeleton (this side does not pose an AI SEAL: the record's step, the `c` line's, taken and
+            // counted). Walker 7's turns in place, s21-meetC from frame 1328
+            let pin_gate = b.ws.as_ref().is_some_and(|w| {
+                w.animate_footsteps && w.is_turning && w.weapon_id == 0 && w.wep_linear_weight == 0.0
+            }) && b.st == 0
+                && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0);
+            if pin_gate && !brain.is_some_and(|b| b.neg.pin_off) {
+                if let Some(cm) = f.phases[2].as_ref().and_then(|c| c.mv.as_ref()) {
+                    if bits3(&cm.f44) != bits3(&f44) {
+                        r.pins_fed += 1;
+                        f44 = cm.f44;
+                    }
+                }
+            }
             // lane S25: Tick's push m_1350 in the air, held (anim 8 or 9, func_00588030), on 0x3DEF08 or
             // func_00587F10: m_f44's x and z gain m_1350 * dT (the jump's velocity, kept from its take-off:
             // the `fl` group's, fed)
@@ -2672,8 +2760,24 @@ pub fn drive_with(
             if let Some(fa) = a.fl.as_ref() {
                 // the push as Tick starts: ours carried; its take-off (the jump's m_1350 = m_velW, before
                 // Tick: not written) the record's, counted
+                // lane S27: the dive's take-off ours -- func_0057E540 (UpdateStance's, the grenade state's) pushes the
+                // 0x3DEF08 anim unless it plays already, and keeps the velocity level: m_1350 = m_velW, y 0, the
+                // velW the last frame stepped with (its velM zeroed after: the a line's)
+                let a_ef08 = a.ib.unwrap_or(0) & ib::EF08 != 0;
+                let takeoff = a_ef08 && !last_ef08 && !matches!(m1350, Some(m) if m != [0.0; 3]);
                 let m = match m1350 {
                     Some(m) if m != [0.0; 3] => m,
+                    _ if takeoff && nv_prev.is_some() => {
+                        let v = if brain.is_some_and(|b| b.neg.takeoff_velm) { a.vel_m } else { nv_prev.unwrap() };
+                        let ours = [v[0], 0.0, v[2]];
+                        r.air_takeoffs_ours += 1;
+                        if bits3(&ours) == bits3(&fa.m_1350) {
+                            r.air_takeoff_same += 1;
+                        } else {
+                            r.air_takeoff_first_diff.get_or_insert((f.n, format!("ours {ours:?}, the a line's {:?}", fa.m_1350)));
+                        }
+                        ours
+                    }
                     _ => {
                         if fa.m_1350 != [0.0; 3] {
                             r.air_takeoffs += 1;
@@ -2715,6 +2819,7 @@ pub fn drive_with(
                 }
                 m1350 = Some(m);
             }
+            last_ef08 = ibw & ib::EF08 != 0;
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
             }
