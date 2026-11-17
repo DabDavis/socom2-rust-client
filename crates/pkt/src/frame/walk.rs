@@ -73,6 +73,8 @@ pub struct WorldFrame {
     /// The clip word (`data_004B4E58`) as the frame left it: the next frame's shadow pass reads it
     /// before any FOV test (VuObjectSetup), so a frame hands it on as it does the in-view bits.
     pub clip_word: u32,
+    /// The nodes the walk counted a visual of ([`Frame::rendered`]).
+    pub rendered: Vec<Vec<u8>>,
 }
 
 /// A translucent visual's part of the alpha pass's list: its `m_dynTexList`'s handles -- its views'
@@ -336,6 +338,7 @@ impl<'a> Frame<'a> {
         self.take();
         out.kicks = std::mem::take(&mut self.all);
         out.trace = std::mem::take(&mut self.trace);
+        out.rendered = std::mem::take(&mut self.rendered);
         out.in_view = self.in_view.clone();
         out.palettes = self.palettes.clone();
         out.lods = self.lods.clone();

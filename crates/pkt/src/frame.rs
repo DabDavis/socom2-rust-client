@@ -349,6 +349,9 @@ pub struct Frame<'a> {
     world_mode: bool,
     all: Vec<Vec<Q>>,
     trace: Vec<(u8, usize, Option<Vec<u8>>)>,
+    /// The nodes RenderVisual counted a visual of (past its LOD band): `m_frameRendered` set
+    /// (CNode::Rendered, the water ripples' MarkNodes), by name in walk order.
+    pub rendered: Vec<Vec<u8>>,
     /// The next RenderNode's own opacity (a clutter prop's fade, `m_Opacity` lowered for its
     /// draw); the atom's (`m_node->m_Opacity`, 0x3B6B20's scale).
     node_opacity: Option<f32>,
@@ -525,6 +528,7 @@ impl<'a> Frame<'a> {
             world_mode: false,
             all: vec![],
             trace: vec![],
+            rendered: vec![],
             node_opacity: None,
             atom_opacity: 1.0,
             draw_list: vec![],
@@ -1581,6 +1585,16 @@ impl<'a> Frame<'a> {
 
     /// `RenderVisual(node, fov)`.
     fn visuals(&mut self, atom: &Node, node: &Node, fov: u32) -> R<()> {
+        let n0 = self.recs.len();
+        let r = self.visuals_counted(atom, node, fov);
+        // RenderVisual's count: a visual past its LOD band (drawn, kept or too faint)
+        if self.recs[n0..].iter().any(|r| matches!(r, Rec::Visual { state, .. } if *state != 0)) {
+            self.rendered.push(node.name.clone());
+        }
+        r
+    }
+
+    fn visuals_counted(&mut self, atom: &Node, node: &Node, fov: u32) -> R<()> {
         let m = self.top();
         let mut opacity = *self.opacity.last().unwrap();
         for (vi, vr) in node.visuals.iter().enumerate() {

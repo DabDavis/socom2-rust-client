@@ -87,6 +87,18 @@ struct Scene {
     /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
     /// the frame's move reaches the node).
     seal_prev: std::collections::HashMap<String, [f32; 3]>,
+    /// The water ripples (lane M7), made from the MZANIM at the mission's start.
+    ripples: Option<client::tick::Ripples>,
+    /// The record carries `[ms] Wt` lines (the ripples' ticks).
+    rec_has_wt: bool,
+    /// The frame number of the last RenderWorld this side ran, and the nodes it drew.
+    last_render: Option<u32>,
+    /// RandomizeOverlay's last pixels (computed), the clock zSysInit seeded rand from
+    /// (PLAT_CLOCK, the record script's 1068508800), and the computed frames equal to the
+    /// record's [ms] Z / compared.
+    noise_prev: Option<Vec<u8>>,
+    rand_clock: i64,
+    noise_check: (usize, usize),
 }
 
 /// Seconds spent in each stage of a frame.
@@ -136,6 +148,12 @@ impl Scene {
             hud: hud::Hud::default(),
             aimaps: None,
             seal_prev: Default::default(),
+            ripples: None,
+            rec_has_wt: false,
+            last_render: None,
+            noise_prev: None,
+            rand_clock: std::env::var("PLAT_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1068508800),
+            noise_check: (0, 0),
             chars: None,
         };
         s.hook();
@@ -539,7 +557,10 @@ impl Scene {
             self.pipe.set_visible = (!f.sets.is_empty() && std::env::var("MSTART_VISIBLE").map_or(true, |v| v != "0"))
                 .then(|| f.sets.iter().map(|s| s.visible).collect());
             // the overlay's pixels as RandomizeOverlay left them (the record's)
-            if let (Some(px), Some(o)) = (f.noise.as_ref(), tm.overlay)
+            // (lane M7: computed, the pixels this side's RandomizeOverlay left last frame, where
+            // the record carries the stream's place -- [ms] Zr; MSTART_NOISE=rec the record's)
+            let px_before = if std::env::var("MSTART_NOISE").is_ok_and(|v| v == "rec") { None } else { self.noise_prev.clone() };
+            if let (Some(px), Some(o)) = (px_before.as_ref().or(f.noise.as_ref()), tm.overlay)
                 && let Some((l, i)) = tm.tex[o].lib
                 && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
             {
@@ -579,7 +600,24 @@ impl Scene {
         // phases' loads
         // RandomizeOverlay (after RenderWorld, the tick running): the overlay's pixels the loads
         // queued after it send are the next frame's record (`noise_after`)
-        if let (Some(px), Some(tm)) = (self.rec_frame.as_ref().and_then(|f| f.noise_after.clone()), self.pipe.textures.texmgr())
+        // (lane M7: computed from the rand stream's place, [ms] Zr: the state from zSysInit's seed
+        // -- PLAT_CLOCK's BCD clock -- jumped the draws on; MSTART_NOISE=rec the record's pixels)
+        let computed = self.rec_frame.as_ref().and_then(|f| f.rand_at).filter(|_| !std::env::var("MSTART_NOISE").is_ok_and(|v| v == "rec")).map(|(draws, st, n)| {
+            let s0 = client::tick::lcg_jump(client::tick::rand_seeded(client::tick::bcd_clock(self.rand_clock)), draws - 1);
+            if s0 != st {
+                eprintln!("[ms] noise: the stream's state from the seed {s0:016x}, the record's {st:016x}");
+            }
+            client::tick::overlay_noise(s0, n).0
+        });
+        if let (Some(c), Some(r)) = (computed.as_ref(), self.rec_frame.as_ref().and_then(|f| f.noise_after.as_ref())) {
+            let n = r.len().min(c.len());
+            self.noise_check.0 += (c[..n] == r[..n]) as usize;
+            self.noise_check.1 += 1;
+        }
+        if computed.is_some() {
+            self.noise_prev = computed.clone();
+        }
+        if let (Some(px), Some(tm)) = (computed.or_else(|| self.rec_frame.as_ref().and_then(|f| f.noise_after.clone())), self.pipe.textures.texmgr())
             && let Some(o) = tm.overlay
             && let Some((l, i)) = tm.tex[o].lib
             && let Some(t) = self.engine.assets.libs.get_mut(l).and_then(|lib| lib.texdata.get_mut(i))
@@ -671,6 +709,113 @@ impl Scene {
         st
     }
 
+    /// A world node by name (CWorld::FindChild(name, true): preorder), with its world matrix
+    /// (BuildMTW: its own matrix times its parents' up to the world's node).
+    fn find_surface(&self, name: &[u8]) -> Option<(gamez::node::Node, [f32; 16])> {
+        fn walk(n: &gamez::node::Node, name: &[u8], m: [f32; 16], top: bool) -> Option<(gamez::node::Node, [f32; 16])> {
+            let mm = if top { m } else { pkt::vu0::mul(&n.matrix(), &m) };
+            if !top && n.name == name {
+                return Some((n.clone(), mm));
+            }
+            n.children.iter().find_map(|c| walk(c, name, mm, false))
+        }
+        let w = self.world.as_ref()?;
+        walk(&w.tree, name, pkt::vu0::unit(), true)
+    }
+
+    /// The ripples made from the mission's MZANIM (`ui::zanim`), their rest heights read from the
+    /// surfaces as loaded.
+    fn ripples_start(&mut self, db: &str) {
+        let Some(sets) = ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")) else {
+            eprintln!("[ms] ripples: no mzanim.zar");
+            return;
+        };
+        let (mut r, refused) = client::tick::Ripples::from_zanim(&sets);
+        for x in &refused {
+            eprintln!("[ms] ripples: refused {x}");
+        }
+        let firsts: Vec<(Vec<u8>, Option<(usize, usize, usize)>)> = r
+            .list
+            .iter()
+            .filter_map(|x| x.nodes.first().cloned())
+            .map(|n| {
+                let v = self.find_surface(&n).and_then(|(node, _)| {
+                    let w = self.world.as_ref()?;
+                    let (zi, st) = gamez::texfx::mesh_strips(&w.mdls, node.visuals.first()?, 0)?;
+                    st.first().map(|&(o, v, _)| (zi, o, v))
+                });
+                (n, v)
+            })
+            .collect();
+        let w = self.world.as_ref().unwrap();
+        r.set_rest(&w.mdls, &|n| firsts.iter().find(|x| x.0 == n).and_then(|x| x.1));
+        for x in &r.list {
+            eprintln!(
+                "[ms] ripple {:?} over {} surfaces at {:?}: speed {} amp {} freq {} level {} rest {} radius {}/{}",
+                x.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()),
+                x.nodes.len(),
+                x.pos,
+                x.speed,
+                x.amp,
+                x.freq,
+                x.height,
+                x.rest_y,
+                x.radius,
+                x.radius_max
+            );
+        }
+        self.ripples = Some(r);
+    }
+
+    /// CWaterRippleManager::Tick(dt) before this frame's RenderWorld (dt None: not ticked).
+    fn ripple_frame(&mut self, frame: u32, dt: Option<f32>) {
+        let Some(dt) = dt else { return };
+        let Some(mut r) = self.ripples.take() else { return };
+        let drawn: std::collections::HashSet<Vec<u8>> =
+            if self.last_render == Some(frame.wrapping_sub(1)) { self.pipe.rendered.iter().cloned().collect() } else { Default::default() };
+        let nodes = r.update(dt, &|n| drawn.contains(n));
+        if std::env::var_os("MSTART_RIPPLE_TRACE").is_some() {
+            eprintln!("[rip] frame {frame} dt {dt} drawn {} last {:?} nodes {:?} vis {:?}", drawn.len(), self.last_render, nodes.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>(), r.list.iter().map(|x| (x.visible, x.phase, x.radius)).collect::<Vec<_>>());
+        }
+        for n in nodes {
+            let Some((node, mtw)) = self.find_surface(&n) else { continue };
+            let w = self.world.as_mut().unwrap();
+            let strips = node.visuals.iter().filter_map(|v| gamez::texfx::mesh_strips(&w.mdls, v, 0)).collect();
+            let s = client::tick::Surface { name: &n, mtw, bbox: node.bbox(), strips };
+            r.ripple(&s, &mut w.mdls);
+        }
+        self.ripples = Some(r);
+    }
+
+    /// The record's [ms] Wv arrays against this side's: the meshes that differ, printed.
+    fn ripple_check(&self, f: &mission::Frame) {
+        let w = self.world.as_ref().unwrap();
+        let (mut eq, mut ne) = (0, 0);
+        for (name, vi, k, bytes) in &f.ripples {
+            let Some((node, _)) = self.find_surface(name.as_bytes()) else { continue };
+            let Some((zi, st)) = node.visuals.get(*vi).and_then(|v| gamez::texfx::mesh_strips(&w.mdls, v, 0)) else { continue };
+            let Some(&(_, at, nv)) = st.get(*k) else { continue };
+            let mine = &w.mdls[zi].data[at..at + 16 * nv];
+            if mine == bytes.as_slice() {
+                eq += 1;
+            } else {
+                ne += 1;
+                let i = mine.iter().zip(bytes).position(|(a, b)| a != b).unwrap_or(0);
+                if ne <= 4 {
+                    eprintln!(
+                        "[ms] frame {}: ripple {name} vis {vi} mesh {k}: first difference at vertex {} byte {}: port {:02x?} here {:02x?}",
+                        f.frame_number,
+                        i / 16,
+                        i % 16,
+                        &bytes[i / 16 * 16..i / 16 * 16 + 16],
+                        &mine[i / 16 * 16..i / 16 * 16 + 16]
+                    );
+                }
+            }
+        }
+        eprintln!("[ms] frame {}: rippled meshes {eq} equal, {ne} differ", f.frame_number);
+    }
+
     /// The mission's recorded fields (`MSTART_FIELDS`: socom-port's tools/mstart_record.sh's
     /// directory, whose run.log `rec` is): every record frame from the first drawn here in turn
     /// (its camera and poses), the GS not rasterising, and at each recorded field (the frame's
@@ -698,6 +843,9 @@ impl Scene {
             }
         }
         let (mut drawn, mut exact) = (0, 0);
+        self.rec_has_wt = rec.iter().any(|f| f.ripple_dt.is_some());
+        let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
+        self.ripples_start(&db);
         for (k, f) in rec.iter().enumerate() {
             // the field the frame went out in (the record's [frame] lines), else its number + shift
             let at = f.field.map_or((f.frame_number as i64 + shift) as u32, |x| (x as i64 + shift) as u32);
@@ -727,9 +875,23 @@ impl Scene {
                 self.pipe.settle();
                 self.pipe.forget_reads();
             }
-            // the water ripples' surfaces as the record has them (`[ms] Wv`: tick state) -- the
-            // vertex arrays as RenderWorld finds them, so after the texture effects' scrolls
-            if !f.ripples.is_empty() && std::env::var("MSTART_RIPPLES").map_or(true, |v| v != "0") {
+            // the water ripples (lane M7: client::tick::Ripples) -- CWaterRippleManager::Tick on
+            // the frames the record's [ms] Wt says it ran (else, a record before the line, on every
+            // frame with the texture effects' dt), the surfaces drawn by the last frame's
+            // RenderWorld; each recorded [ms] Wv array compared with this side's. MSTART_RIPPLES=rec
+            // writes the record's arrays instead, =0 neither
+            let rmode = std::env::var("MSTART_RIPPLES").unwrap_or_default();
+            if rmode != "rec" && rmode != "0" {
+                let has_wt = self.rec_has_wt;
+                let dt = if has_wt { f.ripple_dt } else { f.ticks.last().map(|t| t.1).filter(|_| k > 0) };
+                self.ripple_frame(f.frame_number, dt);
+                if !f.ripples.is_empty() {
+                    self.ripple_check(f);
+                }
+                self.pipe.settle();
+                self.pipe.forget_reads();
+            }
+            if !f.ripples.is_empty() && rmode == "rec" {
                 let world = self.world.as_mut().unwrap();
                 fn find<'n>(n: &'n gamez::node::Node, name: &[u8]) -> Option<&'n gamez::node::Node> {
                     if n.name == name {
@@ -755,6 +917,7 @@ impl Scene {
             let Some((from, st)) = start else {
                 self.pipe.gs.rasterize = false;
                 self.mission_frame(&f.matrix, f.see_regions);
+                self.last_render = Some(f.frame_number);
                 self.pipe.settle();
                 continue;
             };
@@ -794,6 +957,7 @@ impl Scene {
             self.pipe.keep_kicks = probe_line.is_some();
             self.pipe.kicks.clear();
             let ws = self.mission_frame(&f.matrix, f.see_regions);
+            self.last_render = Some(f.frame_number);
             self.pipe.settle();
             if let Some(n) = probe_line {
                 let mut lines = 0usize;
@@ -848,6 +1012,9 @@ impl Scene {
                 ws.refused.as_ref().map_or(String::new(), |r| format!(" (stopped: {r})")),
                 png.display()
             );
+        }
+        if self.noise_check.1 > 0 {
+            println!("[ms] noise: {} of {} computed overlays equal to the record's", self.noise_check.0, self.noise_check.1);
         }
         println!("[ms] fields: {drawn} drawn, {exact} with GS memory equal");
     }
