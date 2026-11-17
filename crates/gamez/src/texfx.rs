@@ -308,3 +308,32 @@ pub fn write_mesh_vertices(mdls: &mut [Mdl], vis: &crate::node::VisRef, view: us
     }
     None
 }
+
+/// `CVisData::SelectVertexStrips(vis, view, 0)` then `NextVertex()` to the end, as places in the
+/// visual's archive: the archive's index in `mdls`, and per mesh select (kinds 2 and 10, in the
+/// block's order) the strip's origin (`m_14`: three floats at the mesh data's 0x38), its vertex
+/// array (16 bytes a vertex at 0x50) and its vertex count (`m_numVerts`, the MESH's word at 0x30).
+/// The water ripples' walk (CWaterRippleManager::Ripple, CWaterRipple::SetLevel).
+pub fn mesh_strips(mdls: &[Mdl], vis: &VisRef, view: usize) -> Option<(usize, Vec<(usize, usize, usize)>)> {
+    let v = vis.borrow();
+    let zi = mdls.iter().position(|m| Some(m.id) == v.mdl)?;
+    let z = &mdls[zi];
+    let head = (*v.views.get(view)?)?;
+    let count = u16_at(&z.data, head)? as usize;
+    let mut out = vec![];
+    let mut cur = head + 16;
+    while cur <= head + 16 * count {
+        let kind = *z.data.get(cur + 2)?;
+        if kind == 2 || kind == 10 {
+            let block = *z.relocated.get(&(cur + 4))?;
+            let p = block.checked_add(u32_at(&z.data, cur + 4)? as usize)?;
+            let nv = u32_at(&z.data, p + 0x30)? as usize;
+            if z.data.len() < p + 0x50 + 16 * nv {
+                return None;
+            }
+            out.push((p + 0x38, p + 0x50, nv));
+        }
+        cur += 16;
+    }
+    Some((zi, out))
+}

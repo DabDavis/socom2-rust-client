@@ -46,9 +46,15 @@ pub struct Frame {
     /// The next frame's `[ms] Z`: the pixels this frame's RandomizeOverlay leaves (after
     /// RenderWorld) -- what the loads CCoreState::Tick queues after it send.
     pub noise_after: Option<Vec<u8>>,
+    /// `[ms] Zr` (lane M7): RandomizeOverlay's entry this frame -- rand's draws since the seed,
+    /// its state, the overlay's pixel count.
+    pub rand_at: Option<(u64, u64, usize)>,
     /// `[ms] Wv` (lane M6): the rippled surfaces' vertex arrays before this frame's RenderWorld
     /// (node, visual, mesh select, the bytes) -- every surface a ripple has touched so far.
     pub ripples: Vec<(String, usize, usize, Vec<u8>)>,
+    /// `[ms] Wt` (lane M7): CWaterRippleManager::Tick ran before this frame's RenderWorld, with
+    /// this dT (the mission running, the HUD not pausing it); records before the line: `None`.
+    pub ripple_dt: Option<f32>,
     /// `[ms] E` (lane M4): CCoreState::Tick's post effect as func_0033B5B0 / func_0033B570 found
     /// it -- zVid's renderBuf and displayBuf, then the pipe's words 0x6D0-0x71F (the effect's
     /// colour: the kick count, the RGBAQ word, the ALPHA word; m_color0 the same; m_color1; the
@@ -294,6 +300,7 @@ pub fn read(log: &str) -> Vec<Frame> {
     let mut out: Vec<Frame> = vec![];
     let mut after = false;
     let mut ticks: Vec<(u32, f32)> = vec![];
+    let mut ripple_dt: Option<f32> = None;
     for l in log.lines() {
         if l.starts_with("[fe] D ") {
             after = true;
@@ -324,18 +331,33 @@ pub fn read(log: &str) -> Vec<Frame> {
                     field: None,
                     vblank,
                     ticks: std::mem::take(&mut ticks),
+                    ripple_dt: ripple_dt.take(),
                     letterbox: None,
                     alpha: None,
                     overlay: None,
                     particles: vec![],
                     noise: None,
                     noise_after: None,
+                    rand_at: None,
                     ripples: vec![],
                     post: None,
                     sets: vec![],
                     pbuf: None,
                     hud: None,
                 });
+            }
+            (Some("[ms]"), Some("Zr")) => {
+                let _n = it.next();
+                let draws = it.next().and_then(|d| d.split_once(':')).and_then(|(h, l)| Some(u64::from_str_radix(h, 16).ok()? << 32 | u64::from_str_radix(l, 16).ok()?));
+                let st = it.next().and_then(|x| u64::from_str_radix(x, 16).ok());
+                let px = it.next().and_then(|x| x.parse::<usize>().ok());
+                if let (Some(d), Some(st), Some(px), Some(f)) = (draws, st, px, out.last_mut()) {
+                    f.rand_at = Some((d, st, px));
+                }
+            }
+            (Some("[ms]"), Some("Wt")) => {
+                let _n = it.next();
+                ripple_dt = it.next().and_then(|s| u32::from_str_radix(s, 16).ok()).map(f32::from_bits);
             }
             (Some("[ms]"), Some("X")) => {
                 let (Some(n), Some(dt)) = (it.next().and_then(|s| s.parse().ok()), it.next().and_then(|s| u32::from_str_radix(s, 16).ok())) else {
