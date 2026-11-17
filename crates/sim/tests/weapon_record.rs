@@ -208,9 +208,12 @@ fn weapon_swap() {
         free.first_kit_diff.is_none() && free.first_d_diff.is_none(),
         "a kit or PrePostTick difference"
     );
+    // (the pistol's two shots come before the moving reload; the rifle's after it)
+    let before: Vec<usize> = fires.iter().copied().filter(|&f| reloads.get(1).is_none_or(|&r| f < r)).collect();
+    assert!(before.len() >= 2, "the pistol's shots before the moving reload: {fires:?}");
     assert!(
-        fires.iter().all(|&f| end.is_none_or(|e| e > f + 10)),
-        "the shots {fires:?}: first difference {end:?}"
+        before.iter().all(|&f| end.is_none_or(|e| e > f + 10)),
+        "the shots {before:?}: first difference {end:?}"
     );
     match reloads.get(1) {
         Some(&r) => assert_eq!(
