@@ -304,6 +304,138 @@ pub struct Frame {
     /// Lane S14's `W<phase>` lines (socom-port lane S14): the player's kit after PreTick (`a`) and
     /// PrePostTick (`d`, the kit's Tick).
     pub kit: [Option<KitLine>; 5],
+    /// Lane S18's `A<p|u|w|q>` lines (socom-port lane S18): SetAimPointW, UpdateAimDir, AimWeapon
+    /// and UpdateAimParams on the player, in their order, nested calls first.
+    pub aim: Vec<AimLine>,
+}
+
+/// The aim's state and the body's place as an `A` line prints them (before or after the call).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimState {
+    pub aim: crate::aim::Aim,
+    pub pos_w: [f32; 3],
+    pub quat: [f32; 4],
+    pub state: i32,
+    pub base_state: i32,
+    pub vel_m: [f32; 3],
+}
+
+impl AimState {
+    pub fn body(&self) -> crate::aim::Body {
+        crate::aim::Body {
+            pos_w: self.pos_w,
+            quat: self.quat,
+            state: self.state,
+            base_state: self.base_state,
+            vel_m: self.vel_m,
+        }
+    }
+}
+
+/// Lane S18's `[sim] A<kind>` line: `p` SetAimPointW (the point, the normal, keep, the answer), `u`
+/// UpdateAimDir (keep, the answer), `w` AimWeapon (m_item, the gear part's id), `q`
+/// UpdateAimParams (the aim and fire points' node translations); the state before and after.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimLine {
+    pub kind: char,
+    /// The phase lines (`a`..`e`) seen before it this frame.
+    pub phase: usize,
+    pub pt: Option<[f32; 3]>,
+    pub norm: Option<[f32; 3]>,
+    pub keep: bool,
+    pub ret: bool,
+    pub item: i32,
+    pub gear: i32,
+    pub aim_node: Option<[f32; 3]>,
+    pub fire_node: Option<[f32; 3]>,
+    pub before: AimState,
+    pub after: AimState,
+}
+
+fn aim_state(t: &[&str], i: &mut usize) -> Option<AimState> {
+    let mut nx = || {
+        let v = t.get(*i).copied();
+        *i += 1;
+        v
+    };
+    let mut a = crate::aim::Aim::default();
+    let b = |s: &str| s == "1";
+    a.point_valid = b(nx()?);
+    a.have_norm = b(nx()?);
+    a.goal_valid = b(nx()?);
+    let mut v = [[0f32; 3]; 8];
+    for x in v.iter_mut() {
+        *x = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    }
+    [a.dir, a.goal, a.point, a.reticle, a.norm, a.prev_point, a.prev_reticle, a.prev_norm] = v;
+    a.prev_have_norm = b(nx()?);
+    a.aimpt = b(nx()?);
+    a.aimpos = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    a.firept = b(nx()?);
+    a.firepos = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    let pos_w = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    let quat = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    let state = nx()?.parse().ok()?;
+    let base_state = nx()?.parse().ok()?;
+    let vel_m = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+    Some(AimState {
+        aim: a,
+        pos_w,
+        quat,
+        state,
+        base_state,
+        vel_m,
+    })
+}
+
+fn aim_line(kind: char, t: &[&str]) -> Option<AimLine> {
+    let mut l = AimLine {
+        kind,
+        ..Default::default()
+    };
+    let mut i = 0;
+    let v3 = |t: &[&str], i: &mut usize| -> Option<Option<[f32; 3]>> {
+        let w = *t.get(*i)?;
+        *i += 3;
+        if w == "-" {
+            Some(None)
+        } else {
+            Some(Some([hexf(w)?, hexf(t.get(*i - 2)?)?, hexf(t.get(*i - 1)?)?]))
+        }
+    };
+    let word = |t: &[&str], i: &mut usize| -> Option<String> {
+        let w = t.get(*i)?.to_string();
+        *i += 1;
+        Some(w)
+    };
+    match kind {
+        'p' => {
+            l.pt = v3(t, &mut i)?;
+            l.norm = v3(t, &mut i)?;
+            l.keep = word(t, &mut i)? == "1";
+            (word(t, &mut i)? == "r").then_some(())?;
+            l.ret = word(t, &mut i)? == "1";
+        }
+        'u' => {
+            l.keep = word(t, &mut i)? == "1";
+            (word(t, &mut i)? == "r").then_some(())?;
+            l.ret = word(t, &mut i)? == "1";
+        }
+        'w' => {
+            l.item = word(t, &mut i)?.parse().ok()?;
+            l.gear = word(t, &mut i)?.parse().ok()?;
+        }
+        'q' => {
+            l.aim_node = v3(t, &mut i)?;
+            l.fire_node = v3(t, &mut i)?;
+        }
+        _ => return None,
+    }
+    (word(t, &mut i)? == "b").then_some(())?;
+    l.before = aim_state(t, &mut i)?;
+    (word(t, &mut i)? == "a").then_some(())?;
+    l.after = aim_state(t, &mut i)?;
+    Some(l)
 }
 
 /// The kit as a `W<phase>` line prints it: `m_num_items`, `m_selected_item`, `m_fire_delay`,
@@ -490,6 +622,11 @@ pub struct Look {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PosePart {
     pub id: i32,
+    /// Lane S18: the slot of `m_body_parts` that holds it -- its own id's unless the line says
+    /// `<id>@<slot>`, and `None` for the rifle, the pistol or the weapon in no slot (`<id>@-`).
+    pub slot: Option<i32>,
+    /// Lane S18: the part's parent's id when the line prints it (`^<id>`: the rifle and the pistol).
+    pub parent: Option<i32>,
     pub active: bool,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -517,6 +654,8 @@ pub struct PoseLine {
     pub look_dir: [f32; 3],
     pub aim_goal: [f32; 3],
     pub parts: Vec<PosePart>,
+    /// Lane S18: the record traces the parts' slots (its PN line names the pistol).
+    pub slots_traced: bool,
 }
 
 fn pose_line(t: &[&str]) -> Option<PoseLine> {
@@ -567,7 +706,20 @@ fn pose_line(t: &[&str]) -> Option<PoseLine> {
         if w != "p" {
             return None;
         }
-        let id = nx()?.parse().ok()?;
+        let w0 = nx()?;
+        // (lane S18: the rifle's and the pistol's parent after a caret)
+        let (w, parent) = match w0.split_once('^') {
+            Some((a, p)) => (a, Some(p.parse().ok()?)),
+            None => (w0, None),
+        };
+        let (id, slot) = match w.split_once('@') {
+            None => {
+                let id: i32 = w.parse().ok()?;
+                (id, Some(id))
+            }
+            Some((i, "-")) => (i.parse().ok()?, None),
+            Some((i, s)) => (i.parse().ok()?, Some(s.parse().ok()?)),
+        };
         let active = b(nx()?);
         let mut f = || hexf(nx()?);
         let pos = [f()?, f()?, f()?];
@@ -584,6 +736,8 @@ fn pose_line(t: &[&str]) -> Option<PoseLine> {
         };
         l.parts.push(PosePart {
             id,
+            slot,
+            parent,
             active,
             pos,
             rot,
@@ -889,6 +1043,12 @@ pub fn parse(log: &str) -> Record {
                     r.stick_types[i] = Some(st);
                 }
             }
+            "Ap" | "Au" | "Aw" | "Aq" => {
+                if let (Some(f), Some(mut l)) = (r.frames.last_mut(), aim_line(kind.as_bytes()[1] as char, t)) {
+                    l.phase = seen;
+                    f.aim.push(l);
+                }
+            }
             "F" => {
                 let mut f = Frame::default();
                 f.n = t.first().and_then(|x| x.parse().ok()).unwrap_or(r.frames.len());
@@ -999,6 +1159,14 @@ pub fn parse(log: &str) -> Record {
                 }
             }
             _ => {}
+        }
+    }
+    // lane S18: a record whose PN line names the pistol traces the slots (`<id>@<slot>`); before
+    // it a part's slot is not known (the rifle sat in the weapon's slot unmarked)
+    let traced = r.parts.iter().any(|p| p.2 == "pistol");
+    for f in &mut r.frames {
+        for (_, l) in &mut f.pose {
+            l.slots_traced = traced;
         }
     }
     r

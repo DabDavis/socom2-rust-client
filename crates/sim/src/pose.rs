@@ -14,13 +14,12 @@
 //! Lane S16 writes the overlays: an anim's (the pistol's item anims, the weapon up's fire pose: each
 //! pushed at the anim's fraction and laid over at its weight, AnimOverlay), the body's (`m_overlay`
 //! once started, laid over whole), func_005765F0's saves and func_00576700's easing by `m_10d0`, the
-//! pistol's weapon slot -- not yet held to a record: every frame they touch has the pistol in hand,
-//! and the pose lines list the slots' parts, which the PN line (the pistol not among them) does not
-//! name (`tests/pose_record.rs` skips those frames).
+//! pistol's weapon slot. Lane S18 holds them (the record's slots, `Parts::slots`; the machine's part
+//! events, `Parts::apply`) and writes the weapon up's pitch (PitchAnim) and the recoil's kick.
 //!
 //! Refused where it is not written: the 0x44D400 set's pickup anim, a carry, the look turning (CLook::LookTick while not done, the look
-//! anims' tables for a look off straight ahead), the prone look (anim 82), the pitch (the weapon
-//! up), the recoil's kick, the fast (nearest-frame) readers.
+//! anims' tables for a look off straight ahead), the prone look (anim 82), the fast (nearest-frame)
+//! readers, PitchAnim without the aim's points, Recoil on a turret.
 
 use crate::blend::{ActiveAnim, Blend};
 use crate::body::Quat;
@@ -56,6 +55,22 @@ pub struct Part {
 pub struct Parts {
     pub parts: Vec<Option<Part>>,
     pub slots: [Option<usize>; N],
+    /// Lane S18: the rifle's and the pistol's gear (`m_item_gear[1..2].m_gear`: character.rdr's
+    /// `rifle` and `pistol`, their offset and QFromRot of their rotation) -- SetPartAsGear's pose.
+    pub gear: [Option<([f32; 3], [f32; 4])>; 3],
+}
+
+/// The rifle's and the pistol's gear as SetupGear finds them (FindGear("rifle"), FindGear("pistol"):
+/// the first of character.rdr's gears by name), for [`Parts::gear`].
+pub fn gear_of(chars: &gamez::chars::Characters) -> [Option<([f32; 3], [f32; 4])>; 3] {
+    let find = |n: &[u8]| {
+        chars
+            .gears
+            .iter()
+            .find(|g| g.name == n)
+            .map(|g| (g.offset, gamez::chars::quat_from_rot(&g.rotation)))
+    };
+    [None, find(b"rifle"), find(b"pistol")]
 }
 
 /// The ids of the named parts the code reads (`m_root`, `m_hips`, ...).
@@ -64,17 +79,22 @@ pub fn named(p: &Parts, name: &str) -> Option<usize> {
 }
 
 impl Parts {
-    /// The parts as a record's `PN` line names them and a pose line leaves them (each part in its
-    /// own id's slot).
+    /// The parts as a record's `PN` line names them and a pose line leaves them, each in the slot
+    /// the line files it in (lane S18: `<id>@<slot>`, its own id's when the line says none, in no
+    /// slot for `<id>@-`).
     pub fn from_record(names: &[(i32, i32, String)], line: &PoseLine) -> Option<Parts> {
         let mut parts: Vec<Option<Part>> = vec![None; N];
         let mut slots = [None; N];
         for (id, parent, name) in names {
             let p = line.parts.iter().find(|p| p.id == *id)?;
             let i = usize::try_from(*id).ok().filter(|&i| i < N)?;
+            if let Some(s) = p.slot {
+                slots[usize::try_from(s).ok().filter(|&s| s < N)?] = Some(i);
+            }
             parts[i] = Some(Part {
                 id: *id,
-                parent: *parent,
+                // (lane S18: the line's parent when it prints one -- the weapons move)
+                parent: p.parent.unwrap_or(*parent),
                 name: name.clone(),
                 active: p.active,
                 pos: p.pos,
@@ -85,9 +105,79 @@ impl Parts {
                 // (a part's node turns with it: OrientParts, and the root's tilt sets both)
                 node_r: p.node_t.map(|_| p.rot),
             });
-            slots[i] = Some(i);
         }
-        Some(Parts { parts, slots })
+        Some(Parts {
+            parts,
+            slots,
+            gear: [None; 3],
+        })
+    }
+
+    /// The rifle's (1) or the pistol's (2) part.
+    fn item_part(&self, item: u8) -> R<usize> {
+        let n = match item {
+            1 => "rifle",
+            2 => "pistol",
+            _ => return Err("a part event for an item other than the rifle or the pistol"),
+        };
+        self.id(n).ok_or("the rifle's or the pistol's part not named by the record")
+    }
+
+    /// One of the machine's part events (lane S18, `crate::blend::PartEv`) done on the parts: the
+    /// saves, and the weapons' parenting -- each guarded by the part's node as the game's are.
+    pub fn apply(&mut self, e: crate::blend::PartEv) -> R<()> {
+        use crate::blend::{Hang, PartEv::*};
+        match e {
+            Save => self.save(),
+            SaveOverlay => self.save_overlay_parts(),
+            NoWeapon => self.slots[WEAPON] = None,
+            Unknown => return Err("a blend's callback taken from the record (its function not traced)"),
+            Hang(item, h) => {
+                let i = self.item_part(item)?;
+                let to = self
+                    .id(match h {
+                        Hang::Spinelo => "spinelo",
+                        Hang::RHand => "rhand",
+                        Hang::RThigh => "rthigh",
+                    })
+                    .ok_or("a weapon's new parent not named by the record")?;
+                let p = self.part_mut(i).unwrap();
+                if p.node_t.is_some() {
+                    p.parent = to as i32;
+                }
+            }
+            Slot(item, on) => {
+                let i = self.item_part(item)?;
+                let p = self.part(i).unwrap();
+                if p.node_t.is_some() {
+                    let id = p.id as usize;
+                    self.slots[id] = on.then_some(i);
+                }
+            }
+            Inactive(item) => {
+                let i = self.item_part(item)?;
+                let p = self.part_mut(i).unwrap();
+                if p.node_t.is_some() {
+                    p.active = false;
+                }
+            }
+            AsGear(item) => {
+                let i = self.item_part(item)?;
+                let g = self.gear[item as usize];
+                let p = self.part_mut(i).unwrap();
+                let (o, q) = g.ok_or("SetPartAsGear without the gear's pose (Parts::gear)")?;
+                p.pos = o;
+                p.rot = q;
+                // (Orient: the node placed on the part)
+                if p.node_t.is_some() {
+                    p.node_t = Some(p.pos);
+                    p.node_r = Some(p.rot);
+                }
+                let id = p.id as usize;
+                self.slots[id] = None;
+            }
+        }
+        Ok(())
     }
 
     fn part(&self, id: usize) -> Option<&Part> {
@@ -108,18 +198,30 @@ impl Parts {
         Some([m[4], m[5], m[6]])
     }
 
-    /// `CBody::SaveParts()`: every part's pose saved.
+    /// The parts in `m_body_parts`' slots, in the slots' order (a part in no slot -- the weapon
+    /// not in hand -- is not among them).
+    fn in_slots(&mut self) -> impl Iterator<Item = &mut Part> {
+        let mut take = [false; N];
+        for i in self.slots.iter().flatten() {
+            take[*i] = true;
+        }
+        // (a part is in one slot at most: SetBodyPart moves the weapon in hand between two)
+        self.parts.iter_mut().enumerate().filter(move |(i, _)| take[*i]).filter_map(|(_, p)| p.as_mut())
+    }
+
+    /// `CBody::SaveParts()`: the slots' parts' poses saved (lane S18: by the slots -- the weapon out
+    /// of hand keeps its saved pose).
     pub fn save(&mut self) {
-        for p in self.parts.iter_mut().flatten() {
+        for p in self.in_slots() {
             p.saved_pos = p.pos;
             p.saved_rot = p.rot;
         }
     }
 
-    /// OrientParts as func_005762E0 runs it: every part with an id and a node placed on it (the
-    /// node's translation the part's position).
+    /// OrientParts as func_005762E0 runs it: every slot's part with an id and a node placed on it
+    /// (the node's translation the part's position).
     pub fn orient(&mut self) {
-        for p in self.parts.iter_mut().flatten() {
+        for p in self.in_slots() {
             if p.id >= 0
                 && let Some(t) = &mut p.node_t
             {
@@ -146,8 +248,16 @@ impl Parts {
 
     /// The part in the slot of a named part's own id (`m_body_parts[part->m_id]`).
     fn slotted(&mut self, name: &str) -> Option<&mut Part> {
-        let i = self.id(name)?;
-        let id = self.part(i)?.id;
+        // (lane S18: the weapons' parts by their fixed ids when the record's PN line does not name
+        // them -- `m_weapon` (31) is never in a slot of its own, yet SetPartActive(m_weapon) reaches
+        // the rifle or the pistol filed there)
+        let id = match (self.id(name), name) {
+            (Some(i), _) => self.part(i)?.id,
+            (None, "rifle") => RIFLE as i32,
+            (None, "pistol") => PISTOL as i32,
+            (None, "weapon") => WEAPON as i32,
+            _ => return None,
+        };
         let j = (*self.slots.get(usize::try_from(id).ok()?)?)?;
         self.part_mut(j)
     }
@@ -210,9 +320,9 @@ impl Parts {
 
     /// `CBody::SetPartActive(1, part)` for the named parts.
     fn set_active(&mut self, name: &str) {
-        if let Some(i) = self.id(name)
-            && let Some(p) = self.part_mut(i)
-        {
+        // (lane S18: through the slot of the part's id -- `m_body_parts[part->m_id]`: the pistol out
+        // of its slot is not touched)
+        if let Some(p) = self.slotted(name) {
             p.active = true;
         }
     }
@@ -245,6 +355,15 @@ impl Parts {
             let Some(p) = self.part(rp.id as usize) else {
                 return Some(format!("part {} not here", rp.id));
             };
+            let slot = (0..N).find(|&k| self.slots[k] == Some(rp.id as usize)).map(|k| k as i32);
+            if let Some(pp) = rp.parent
+                && pp != p.parent
+            {
+                return Some(format!("part {} ({}) parent {}, the port's {pp}", p.id, p.name, p.parent));
+            }
+            if line.slots_traced && slot != rp.slot {
+                return Some(format!("part {} ({}) in slot {slot:?}, the port's {:?}", p.id, p.name, rp.slot));
+            }
             let PosePart {
                 active,
                 pos,
@@ -718,6 +837,148 @@ pub struct After {
     pub recoil: f32,
     /// CanHeadLook / CanPitch (their anims' Headlooks and pitch flags: not read here).
     pub can_head_look: Option<bool>,
+    /// Lane S18: CanPitch (`crate::machine::Body::can_pitch`) and PitchAnim's inputs -- `None`
+    /// refuses the weapon up's pitch.
+    pub pitch: Option<(bool, Pitch)>,
+    /// Lane S18: Recoil's inputs (`None`: refused past a kick).
+    pub recoil_in: Option<RecoilIn>,
+}
+
+/// What PitchAnim reads besides the parts (lane S18).
+#[derive(Clone, Copy, Debug)]
+pub struct Pitch {
+    /// `m_aim_goal` (Tick_0 hands it).
+    pub goal: [f32; 3],
+    /// `m_quat` and `m_posW`; the node's matrix is the quaternion's.
+    pub quat: [f32; 4],
+    pub pos_w: [f32; 3],
+    /// The aim (m_1464, its last frame's copy, the normal, the aim and fire points).
+    pub aim: crate::aim::Aim,
+    /// theCharacterDynamics' `m_maxSlopeCos`.
+    pub max_slope_cos: f32,
+    /// The kit's current weapon in its M203 mode (`CurWeaponIsM203Mode`).
+    pub m203: bool,
+}
+
+/// PitchAnim's answer: the aim it may have put back (m_1464) and whether it cleared `m_258` bit 0.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PitchOut {
+    pub reticle: Option<[f32; 3]>,
+    pub cleared_258: bool,
+    /// Lane S18: `m_recoilParam` after Recoil's decay (when run).
+    pub recoil: Option<f32>,
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `CZSealBody::PitchAnim(goal)` (OVL2 0x5ACA70; lane S18): the player's aim direction in the
+/// body's frame -- from the aim point (or the fire point) to m_1464, which a fire point too near a
+/// wall puts back to the last frame's or pulls in front of him -- and the low and high spine turned
+/// toward it by 0.1 and 0.4 of the weapon's weight. The player's path only (an AI's goal kept,
+/// a remote SEAL's: not written).
+pub fn pitch_anim(parts: &mut Parts, vu0: &mut crate::body::Vu0, state: i32, w: f32, p: &Pitch) -> R<PitchOut> {
+    let mut out = PitchOut::default();
+    if state == 2 || w <= 0.0 {
+        return Ok(out);
+    }
+    let mut dir = p.goal;
+    let inv = Quat([-p.quat[0], -p.quat[1], -p.quat[2], p.quat[3]]);
+    let a = &p.aim;
+    let add = |x: [f32; 3], y: [f32; 3]| [x[0] + y[0], x[1] + y[1], x[2] + y[2]];
+    let sub = |x: [f32; 3], y: [f32; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
+    // GetAP, else the fire point
+    let ap = if a.aimpt {
+        Some(add(a.aimpos, p.pos_w))
+    } else if p.m203 {
+        return Err("PitchAnim's fire point in the M203's mode (GetFirepointPos by name): not written");
+    } else if a.firept {
+        Some(add(a.firepos, p.pos_w))
+    } else {
+        return Err("PitchAnim without the aim or fire point's node (GetFirepointPos by name): not written");
+    };
+    if let Some(ap) = ap {
+        let mut at = a.reticle;
+        let mut m = [0.0f32; 16];
+        gamez::chars::quat_to_matrix(&p.quat, &mut m);
+        let row2 = [m[8], m[9], m[10]];
+        let root_y = parts.part(parts.id("skel_root").ok_or("no root")?).ok_or("no root")?.pos[1];
+        if a.firept {
+            let mut d = p.pos_w;
+            d[1] += root_y;
+            d = sub(at, d);
+            let dt = dot3(row2, d);
+            let ahead = dt > 1.0;
+            if dot3(d, d) < 900.0 && ahead {
+                let fire = add(a.firepos, p.pos_w);
+                let fire = sub(fire, at);
+                let fire = [-fire[0], -fire[1], -fire[2]];
+                let norm = a.have_norm;
+                if norm && !(a.norm[1] < p.max_slope_cos) {
+                    if !(dot3(row2, fire) <= 0.7) {
+                        out.reticle = Some(a.prev_reticle);
+                        at = a.prev_reticle;
+                    }
+                } else if norm && a.norm[1] < p.max_slope_cos {
+                    let mut back = [-row2[0], -row2[1], -row2[2]];
+                    let reach = dot3(a.firepos, back) * 1.06f32;
+                    back = back.map(|v| v * reach);
+                    if !(reach <= dt) {
+                        out.reticle = Some(a.prev_reticle);
+                        at = a.prev_reticle;
+                    }
+                    let mut d = p.pos_w;
+                    d[1] += root_y;
+                    d = sub(at, d);
+                    if !(reach <= dot3(row2, d)) {
+                        let root = parts.part(parts.id("skel_root").unwrap()).unwrap().pos;
+                        let b2 = add(add(back, p.pos_w), root);
+                        out.reticle = Some(b2);
+                        at = b2;
+                        out.cleared_258 = true;
+                    }
+                }
+            }
+        }
+        let d = sub(at, ap);
+        let d = vu0.apply(&inv, d).ok_or("CQuat::Apply")?;
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        dir = if len != 0.0 {
+            let k = 1.0f32 / len;
+            [d[0] * k, d[1] * k, d[2] * k]
+        } else {
+            d
+        };
+    }
+    let lo_i = parts.id("spinelo").ok_or("no spinelo")?;
+    let hi_i = parts.id("spinehi").ok_or("no spinehi")?;
+    let (_, lo) = parts.part_in_space(vu0, lo_i, None)?;
+    let lo = Quat([-lo[0], -lo[1], -lo[2], lo[3]]);
+    let (_, hi) = parts.part_in_space(vu0, hi_i, None)?;
+    let hi = Quat([-hi[0], -hi[1], -hi[2], hi[3]]);
+    let nz = [0.0, 0.0, -1.0];
+    let lofwd = vu0.apply(&lo, nz).ok_or("CQuat::Apply")?;
+    let hifwd = vu0.apply(&hi, nz).ok_or("CQuat::Apply")?;
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        let x = a[1] * b[2] - b[1] * a[2];
+        let y = a[2] * b[0] - b[2] * a[0];
+        let z = a[0] * b[1] - b[0] * a[1];
+        [x, y, z]
+    };
+    let lorot = Quat(parts.part(lo_i).unwrap().rot);
+    let hirot = Quat(parts.part(hi_i).unwrap().rot);
+    let d = vu0.apply(&lo, dir).ok_or("CQuat::Apply")?;
+    let k = 0.1f32 * w;
+    let turn = cross(lofwd, d).map(|v| v * k);
+    let m = lorot.mul(&Quat::exp(turn));
+    parts.part_mut(lo_i).unwrap().rot = m.0;
+    let d = vu0.apply(&hi, dir).ok_or("CQuat::Apply")?;
+    let k = 0.4f32 * w;
+    let turn = cross(hifwd, d).map(|v| v * k);
+    let m2 = hirot.mul(&Quat::exp(turn));
+    parts.part_mut(hi_i).unwrap().rot = m2.0;
+    Ok(out)
 }
 
 /// `GetFractionalRotations(v)`: (yaw, pitch) -- only straight ahead written.
@@ -730,6 +991,12 @@ fn straight_ahead(v: [f32; 3]) -> bool {
 /// (straight ahead: every look quaternion the identity, the parts unchanged), the pitch (the weapon
 /// down), the recoil (no kick), the lean into turns.
 pub fn after_pose(parts: &mut Parts, a: &After) -> R<[f32; 3]> {
+    after_pose_pitched(parts, a, None).map(|(p, _)| p)
+}
+
+/// [`after_pose`] with VU0 for the weapon up's pitch (lane S18: PitchAnim, `a.pitch`).
+pub fn after_pose_pitched(parts: &mut Parts, a: &After, vu0: Option<&mut crate::body::Vu0>) -> R<([f32; 3], PitchOut)> {
+    let mut pout = PitchOut::default();
     let root = parts.id("skel_root").ok_or("no root")?;
     let prev = parts.part(root).ok_or("no root")?.pos;
     if a.eae0 {
@@ -742,7 +1009,7 @@ pub fn after_pose(parts: &mut Parts, a: &After) -> R<[f32; 3]> {
     }
     // func_0059B870: the root's move kept in m_alt (the step's: crate::step)
     if !a.animate_me {
-        return Ok(prev);
+        return Ok((prev, pout));
     }
     if a.top_state != 8 {
         let w = a.wep_weight;
@@ -759,11 +1026,21 @@ pub fn after_pose(parts: &mut Parts, a: &After) -> R<[f32; 3]> {
         }
         // the eyes and the blink turn parts the body's table lacks (the eyeballs and lids)
         if !(w <= 0.0) {
-            return Err("the pitch (PitchAnim: the weapon up): not written");
+            match (&a.pitch, vu0) {
+                (Some((true, p)), Some(vu0)) => pout = pitch_anim(parts, vu0, a.state, w, p)?,
+                (Some((false, _)), _) => {}
+                _ => return Err("the pitch (PitchAnim: the weapon up) without its inputs"),
+            }
         }
     }
-    if a.recoil_on && !(a.recoil < 0.01) {
-        return Err("the recoil's kick (CZSealBody::Recoil): not written");
+    match &a.recoil_in {
+        Some(ri) => {
+            let mut k = a.recoil;
+            recoil(parts, &mut k, ri)?;
+            pout.recoil = Some(k);
+        }
+        None if a.recoil_on && !(a.recoil < 0.01) => return Err("the recoil's kick (CZSealBody::Recoil) without its inputs"),
+        None => {}
     }
     if a.lean
         && !a.airborne
@@ -777,7 +1054,7 @@ pub fn after_pose(parts: &mut Parts, a: &After) -> R<[f32; 3]> {
         let p = parts.part_mut(sl).unwrap();
         p.rot = q.mul(&Quat(p.rot)).normalize().0;
     }
-    Ok(prev)
+    Ok((prev, pout))
 }
 
 /// `CQuat::Align(from, to)` (zmath_main.cpp): about the cross of `from` and the half-way vector.
@@ -968,4 +1245,235 @@ mod tests {
         assert_eq!(quad_w(1.0), 1.0);
         assert_eq!(quad_w(0.5), 0.5);
     }
+}
+/// Recoil's tables (seal_body.cpp's CZSealBody::Recoil, transcribed by script): per stance and
+/// item, each part's offset (`true`, RecoilScale) or rotation axis (`false`, `CQuat::Exp(axis, w)`);
+/// any part not listed keeps the identity and no offset.
+const RECOIL: [(&str, u8, &[(bool, &str, [f32; 3])]); 6] = [
+    ("crouch", 1, &[
+        (true, "hips", [-0.000467, 0.0, 0.094615]),
+        (true, "rbicep", [-0.082743, -0.071263, -0.025372]),
+        (true, "rshoulder_wgt", [-0.082744, -0.071263, -0.025372]),
+        (false, "spinelo", [0.026072, 0.000632, -0.005229]),
+        (false, "spinehi", [-0.006573, -0.009303, 0.01548]),
+        (false, "lbicep", [0.007432, -0.007066, 0.008696]),
+        (false, "lforearm", [0.0, 0.0, -0.037121]),
+        (false, "lhand", [0.002951, -0.002902, 0.022555]),
+        (false, "rbicep", [-0.003263, 0.000732, -0.000108]),
+        (false, "rforearm", [0.0, 0.0, -0.004036]),
+        (false, "rshoulder_wgt", [-0.005449, 0.035174, -0.007502]),
+        (false, "lshoulder_wgt", [0.006184, -0.010409, 0.006705]),
+        (false, "rscap", [-0.017693, 0.022068, -0.004278]),
+        (false, "lthigh", [0.003437, 0.000612, -0.002599]),
+        (false, "lcalf", [0.0, 0.000001, -0.007748]),
+        (false, "lfoot", [0.000595, 0.000743, 0.011995]),
+        (false, "rthigh", [0.009803, 0.0066, -0.007671]),
+        (false, "rcalf", [0.0, 0.0, 0.009801]),
+        (false, "rfoot", [0.000158, 0.00011, 0.004287]),
+    ]),
+    ("crouch", 2, &[
+        (true, "hips", [0.0, -0.000001, 0.131876]),
+        (false, "spinelo", [0.007025, -0.002077, 0.00019]),
+        (false, "spinehi", [-0.005202, -0.000631, 0.000199]),
+        (false, "lbicep", [0.016825, 0.02406, -0.019762]),
+        (false, "lforearm", [0.000001, 0.0, -0.012323]),
+        (false, "lhand", [0.050053, -0.038887, -0.02299]),
+        (false, "rbicep", [-0.009803, 0.0115, -0.010364]),
+        (false, "rforearm", [-0.000002, 0.0, -0.035221]),
+        (false, "rhand", [-0.01896, 0.075736, -0.019627]),
+        (false, "rshoulder_wgt", [-0.010802, 0.009695, -0.011523]),
+        (false, "lshoulder_wgt", [0.014205, 0.011816, -0.032678]),
+        (false, "lthigh", [0.004688, -0.000415, -0.001454]),
+        (false, "lcalf", [-0.000001, -0.000001, -0.010688]),
+        (false, "lfoot", [-0.000518, -0.000633, 0.015546]),
+        (false, "rthigh", [0.012607, 0.00614, -0.007235]),
+        (false, "rcalf", [0.0, 0.0, 0.014621]),
+        (false, "rfoot", [0.001681, 0.001706, 0.000976]),
+    ]),
+    ("prone", 1, &[
+        (true, "hips", [0.0, 0.0, 0.031129]),
+        (true, "rbicep", [-0.032738, -0.002479, -0.016733]),
+        (true, "rshoulder_wgt", [-0.032737, -0.002479, -0.016733]),
+        (false, "lbicep", [0.007835, -0.007862, -0.007845]),
+        (false, "lforearm", [0.0, 0.0, -0.042349]),
+        (false, "lhand", [0.007701, -0.002592, 0.031954]),
+        (false, "rbicep", [-0.00023, -0.000164, -0.009173]),
+        (false, "rforearm", [0.0, 0.0, -0.015064]),
+        (false, "rshoulder_wgt", [0.000055, 0.001005, -0.009372]),
+        (false, "lshoulder_wgt", [0.016509, 0.003302, -0.00267]),
+        (false, "rscap", [-0.002128, 0.008386, 0.002922]),
+        (false, "neck", [0.002319, -0.000692, -0.00198]),
+        (false, "head", [0.003897, 0.001094, -0.010441]),
+        (false, "lthigh", [0.006298, -0.005139, -0.003464]),
+        (false, "lcalf", [0.0, 0.0, 0.017269]),
+        (false, "lfoot", [0.000057, 0.000501, -0.008447]),
+        (false, "rthigh", [0.00297, 0.000321, 0.002151]),
+        (false, "rcalf", [0.0, 0.0, 0.003491]),
+        (false, "rfoot", [-0.000277, -0.000238, 0.000171]),
+    ]),
+    ("prone", 2, &[
+        (true, "hips", [0.0, 0.0, 0.036443]),
+        (true, "rbicep", [-0.041599, 0.000939, -0.023483]),
+        (true, "rshoulder_wgt", [-0.041599, 0.000939, -0.023483]),
+        (false, "lbicep", [0.004498, -0.005562, -0.008127]),
+        (false, "lforearm", [0.0, 0.0, -0.01812]),
+        (false, "lhand", [0.06044, -0.031837, -0.02536]),
+        (false, "rbicep", [0.0027, -0.001746, 0.000973]),
+        (false, "rforearm", [-0.000001, 0.0, -0.012243]),
+        (false, "rhand", [-0.033487, 0.019365, -0.068799]),
+        (false, "rshoulder_wgt", [0.005535, 0.001265, 0.001057]),
+        (false, "lshoulder_wgt", [0.006141, -0.00396, -0.007437]),
+        (false, "rscap", [-0.001878, 0.011042, 0.003769]),
+        (false, "lthigh", [0.007315, -0.005974, -0.004027]),
+        (false, "lcalf", [0.0, -0.000001, 0.020069]),
+        (false, "lfoot", [0.000068, 0.000586, -0.00982]),
+        (false, "rthigh", [0.003478, 0.000376, 0.002519]),
+        (false, "rcalf", [0.0, 0.0, 0.004086]),
+        (false, "rfoot", [-0.000324, -0.000279, 0.000203]),
+    ]),
+    ("stand", 1, &[
+        (true, "hips", [0.011489, 0.0, 0.075324]),
+        (true, "rbicep", [-0.102813, -0.130555, -0.039765]),
+        (true, "rshoulder_wgt", [-0.102813, -0.130555, -0.039766]),
+        (false, "spinelo", [0.005387, -0.012874, 0.006357]),
+        (false, "spinehi", [-0.005118, -0.000446, 0.00003]),
+        (false, "lbicep", [0.007894, -0.004139, 0.001756]),
+        (false, "lforearm", [0.0, 0.0, -0.018294]),
+        (false, "lhand", [0.002943, 0.009859, 0.022242]),
+        (false, "rbicep", [0.001201, 0.009856, -0.015212]),
+        (false, "rforearm", [0.0, 0.0, 0.020098]),
+        (false, "rhand", [0.02925, -0.006348, -0.021838]),
+        (false, "rshoulder_wgt", [0.000557, 0.031965, -0.016739]),
+        (false, "lshoulder_wgt", [0.007853, -0.003765, 0.002166]),
+        (false, "rscap", [-0.0349, 0.02906, -0.005172]),
+        (false, "lthigh", [-0.001482, -0.000474, -0.003307]),
+        (false, "lcalf", [0.0, 0.0, -0.005571]),
+        (false, "lfoot", [0.000292, 0.003642, 0.005507]),
+        (false, "rthigh", [0.007847, 0.001516, -0.002758]),
+        (false, "rcalf", [0.0, 0.0, 0.012274]),
+        (false, "rfoot", [-0.000168, 0.004046, -0.004852]),
+    ]),
+    ("stand", 2, &[
+        (true, "root", [0.005375, 0.059233, 0.075169]),
+        (true, "rshoulder_wgt", [-0.033543, -0.095054, -0.053353]),
+        (true, "rbicep", [-0.033543, -0.095054, -0.053353]),
+        (false, "spinelo", [-0.000163, -0.000066, -0.000185]),
+        (false, "spinehi", [0.000039, -0.000079, 0.000142]),
+        (false, "lbicep", [0.008493, 0.040414, -0.045407]),
+        (false, "lforearm", [-0.000002, 0.0, -0.014087]),
+        (false, "lhand", [0.007872, -0.008518, -0.015933]),
+        (false, "rbicep", [-0.001706, 0.015955, -0.04503]),
+        (false, "rforearm", [0.0, 0.0, -0.001521]),
+        (false, "rhand", [-0.001086, 0.043668, -0.004971]),
+        (false, "rshoulder_wgt", [-0.006629, -0.01915, -0.062511]),
+        (false, "lshoulder_wgt", [0.01061, 0.074667, -0.023115]),
+        (false, "rscap", [-0.03003, 0.008851, 0.00311]),
+        (false, "lthigh", [-0.007393, 0.001074, -0.000452]),
+        (false, "lcalf", [0.0, 0.0, -0.020223]),
+        (false, "lfoot", [0.000168, 0.001642, 0.012923]),
+        (false, "rthigh", [-0.002807, -0.002019, -0.004672]),
+        (false, "rcalf", [0.0, 0.0, -0.013229]),
+        (false, "rfoot", [0.000326, 0.004175, 0.009199]),
+    ]),
+];
+
+/// `CQuat::Exp(axis, t)`: about the axis by `t` times its length.
+fn exp_t(axis: [f32; 3], t: f32) -> Quat {
+    let len2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+    if len2 == 0.0 {
+        return Quat::IDENTITY;
+    }
+    let len = len2.sqrt();
+    let a = t * len;
+    let (sn, w) = (a.sin(), a.cos());
+    let k = sn / len;
+    Quat([axis[0] * k, axis[1] * k, axis[2] * k, w])
+}
+
+/// What Recoil reads (lane S18).
+#[derive(Clone, Copy, Debug)]
+pub struct RecoilIn {
+    pub on: bool,
+    /// `m_2e0`, CBody::m_state, `m_desiredState`, `m_item`, `m_eb8` set (a turret takes the kick).
+    pub dt: f32,
+    pub state: i32,
+    pub desired: i32,
+    pub item: i32,
+    pub eb8: bool,
+}
+
+/// `CZSealBody::Recoil()` (OVL2 0x57B550; lane S18): the kick (`m_recoilParam`) decays by the time
+/// step (dropped under 0.01); then, standing, crouched or prone (else the stance wanted), for the
+/// rifle or the pistol, the 21 parts each turned by `CQuat::Exp(axis, kick)` (the identity where the
+/// tables give none: the product still normalised) and moved by `kick * offset`.
+pub fn recoil(parts: &mut Parts, param: &mut f32, i: &RecoilIn) -> R<()> {
+    if !i.on {
+        return Ok(());
+    }
+    if *param < 0.01 {
+        *param = 0.0;
+        return Ok(());
+    }
+    *param += -1.1f32 * *param * i.dt;
+    if *param < 0.01 {
+        *param = 0.0;
+        return Ok(());
+    }
+    let w = *param;
+    if i.eb8 {
+        return Err("the recoil with m_eb8 set (a turret takes the kick): not written");
+    }
+    let st = match i.state {
+        0 => "stand",
+        1 => "crouch",
+        2 => "prone",
+        _ => match i.desired {
+            0 => "stand",
+            1 => "crouch",
+            2 => "prone",
+            _ => return Ok(()),
+        },
+    };
+    if !(1..=2).contains(&i.item) {
+        return Ok(());
+    }
+    let (_, _, table) = RECOIL.iter().find(|(s, it, _)| *s == st && *it as i32 == i.item).unwrap();
+    for n in [
+        "skel_root",
+        "hips",
+        "spinelo",
+        "spinehi",
+        "lbicep",
+        "lforearm",
+        "lhand",
+        "rbicep",
+        "rforearm",
+        "rhand",
+        "lshoulder_wgt",
+        "rshoulder_wgt",
+        "rscap",
+        "neck",
+        "head",
+        "lthigh",
+        "lcalf",
+        "lfoot",
+        "rthigh",
+        "rcalf",
+        "rfoot",
+    ] {
+        let key = if n == "skel_root" { "root" } else { n };
+        let q = table
+            .iter()
+            .find(|(t, p, _)| !*t && *p == key)
+            .map_or(Quat::IDENTITY, |(_, _, a)| exp_t(*a, w));
+        let t = table
+            .iter()
+            .find(|(t, p, _)| *t && *p == key)
+            .map_or([0.0f32; 3], |(_, _, o)| [w * o[0], w * o[1], w * o[2]]);
+        let Some(id) = parts.id(n) else { continue };
+        let p = parts.part_mut(id).unwrap();
+        p.rot = q.mul(&Quat(p.rot)).normalize().0;
+        p.pos = [p.pos[0] + t[0], p.pos[1] + t[1], p.pos[2] + t[2]];
+    }
+    Ok(())
 }

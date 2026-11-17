@@ -112,6 +112,11 @@ pub struct Report {
     pub quat_same: usize,
     pub first_velr_diff: Option<(usize, String)>,
     pub first_quat_diff: Option<(usize, String)>,
+    /// Lane S18: the aim's calls computed here (`set_aim_limits`): each call's aim against the
+    /// record's after it, by kind (SetAimPointW, UpdateAimDir, AimWeapon, UpdateAimParams).
+    pub aim_n: [usize; 4],
+    pub aim_same: [usize; 4],
+    pub first_aim_diff: Option<(usize, String)>,
     /// The parts after each frame's Tick (ComputeNextPosition's foot pin and PostPreTick's probes
     /// read them).
     pub parts: BTreeMap<usize, crate::pose::Parts>,
@@ -132,6 +137,26 @@ pub struct PoseState {
     /// `m_23c`, not taken from the record; and the quaternion so far.
     pub turn_rate: Option<f32>,
     pub quat: Option<crate::body::Quat>,
+    /// Lane S18: how far into the machine's part log (`Stack::log`) the parts have been taken.
+    pub cursor: usize,
+    /// Lane S18: the aim as the record's last `A` line left it (PitchAnim's inputs; fed).
+    pub aim: Option<crate::aim::Aim>,
+}
+
+impl PoseState {
+    /// The machine's part events since the last sync done on the parts, in order (lane S18).
+    pub fn sync(&mut self, log: &crate::blend::PartLog) -> R<()> {
+        let drop_slots = POSE_CONTROL.with(|c| c.get()) == 1;
+        while self.cursor < log.0.len() {
+            let e = log.0[self.cursor];
+            self.cursor += 1;
+            if drop_slots && matches!(e, crate::blend::PartEv::Slot(..) | crate::blend::PartEv::NoWeapon) {
+                continue;
+            }
+            self.parts.apply(e)?;
+        }
+        Ok(())
+    }
 }
 
 /// An [`Env`] whose root is this side's pose: `root_pos` poses the top blend (func_00577EA0) on the
@@ -150,6 +175,8 @@ struct PoseEnv<'a, 'p> {
 
 impl PoseEnv<'_, '_> {
     fn pose(&mut self, b: &Body, top: &Blend) -> R<()> {
+        // (lane S18: the machine's part events up to now first -- the saves, the weapons' slots)
+        self.ps.sync(&b.stack.log)?;
         let cx = crate::pose::Ctx {
             motion: self.motion,
             interpolate: self.interpolate,
@@ -200,7 +227,7 @@ impl Env for PoseEnv<'_, '_> {
         self.root()
     }
     fn save_overlay_parts(&mut self) -> R<()> {
-        self.ps.parts.save_overlay_parts();
+        // (lane S18: logged -- `PartEv::SaveOverlay` -- and done at the next sync)
         Ok(())
     }
     fn root_below(&mut self, b: &Body, y: f32) -> R<bool> {
@@ -493,6 +520,40 @@ pub fn set_kit_weapons(w: Vec<crate::kit::KitWeapon>) {
     KIT_WEAPONS.with(|k| *k.borrow_mut() = w);
 }
 
+thread_local! {
+    static GEAR: std::cell::Cell<[Option<([f32; 3], [f32; 4])>; 3]> = const { std::cell::Cell::new([None; 3]) };
+}
+
+/// Lane S18: the rifle's and the pistol's gear poses (`crate::pose::gear_of`) a posed run's parts
+/// take for SetPartAsGear.
+pub fn set_gear(g: [Option<([f32; 3], [f32; 4])>; 3]) {
+    GEAR.with(|c| c.set(g));
+}
+
+thread_local! {
+    static AIM_LIMITS: std::cell::Cell<Option<crate::aim::Limits>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lane S18: the aim computed in a posed run (`crate::aim`, dynamics.rdr's limits): SetAimPointW
+/// from the camera's reticle (the record's `Ap` inputs), WeaponsTick's UpdateAimDir and AimWeapon off
+/// this side's parts, PrePostTick's UpdateAimParams -- PitchAnim and the kit's shot read it. Unset,
+/// the aim is the record's.
+pub fn set_aim_limits(l: Option<crate::aim::Limits>) {
+    AIM_LIMITS.with(|c| c.set(l));
+}
+
+thread_local! {
+    static POSE_CONTROL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Lane S18's negative controls for the posed run: 1 the weapons' slot events dropped (the pistol
+/// never filed in its slot or the weapon's), 2 PrePostTick's kit Tick's saves dropped (the reload's
+/// push leaves the parts' saved poses as func_005762E0 left them), 3 the weapon up's pitch left out
+/// (CanPitch false), 4 Recoil's decay left out (the kick at its undecayed value); 0 none.
+pub fn set_pose_control(k: u8) {
+    POSE_CONTROL.with(|c| c.set(k));
+}
+
 /// Lane S10: the player's kit modelled (`crate::kit::Kit::rifle_pistol`, its buttons from the
 /// record's layout) from the run's first taken frame on.
 pub fn set_kit(on: bool) {
@@ -655,6 +716,7 @@ fn frame(
     // (m_curr_firepos as PreTick leaves it: the aim's, set at the last frame's end)
     s.firepos = a.pq.as_ref().map_or([0.0; 3], |q| q.firepos);
     let mut diff = None;
+    let mut tilted = false;
     // the stance button (the controller's PreTick)
     let sb = crate::stance::Body {
         desired: s.desired_state,
@@ -716,9 +778,8 @@ fn frame(
             st = env.stats();
             r.root_tests += env.root_tests;
             r.root_tests_agree += env.root_agree;
-            if s.stack.saved != saved0 {
-                env.ps.parts.save();
-            }
+            let _ = saved0;
+            env.ps.sync(&s.stack.log)?;
         } else {
             let mut env = inner;
             out = s.update_stance(cx, &mut *env);
@@ -731,6 +792,10 @@ fn frame(
         s.desired_stance = sa.desired_stance;
         s.peek_step()?;
         // WeaponsTick (lane S16: the weapon-up), its last call the kit's PreTick (lane S10)
+        // (lane S18: its UpdateAimDir and AimWeapon on this side's aim and parts)
+        if let (Some(ps), Some(vu0)) = (ps.as_deref_mut(), world.as_mut().map(|w| &mut *w.1)) {
+            aim_calls(ps, f, 0, vu0, s, r)?;
+        }
         if s.weapons_tick(f.dt, may)? {
             s.kit_pre_tick(cx)?;
         }
@@ -850,9 +915,8 @@ fn frame(
                 root_agree: 0,
             };
             s.tick_anim(cx, &mut env)?;
-            if s.stack.saved != saved0 {
-                env.ps.parts.save();
-            }
+            let _ = saved0;
+            env.ps.sync(&s.stack.log)?;
             s.prevx = s.m_244;
             s.prevz = s.m_240;
             env.posed = false;
@@ -883,6 +947,7 @@ fn frame(
         if let Some(ps) = ps.as_deref_mut() {
             r.posed += 1;
             pose_note(r, 0, f.n, f.pose('q'), &ps.parts);
+            ps.sync(&s.stack.log)?;
             let top = s.stack.top().ok_or("an empty stack")?;
             let q = f.pose('q').ok_or("a ticked frame without its pose lines")?;
             let after = crate::pose::After {
@@ -901,8 +966,38 @@ fn frame(
                 recoil_on: q.recoil_on,
                 recoil: q.recoil,
                 can_head_look: None,
+                pitch: None,
+                // (lane S18) Recoil: the kick the record's (m_recoilParam before Tick_0's decay)
+                recoil_in: Some(crate::pose::RecoilIn {
+                    on: q.recoil_on,
+                    dt: if POSE_CONTROL.with(|c| c.get()) == 4 { 0.0 } else { s.m_2e0 },
+                    state: s.stack.state,
+                    desired: s.desired_state,
+                    item: s.item,
+                    eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
+                }),
             };
             let mut after = after;
+            // (lane S18) the weapon up's pitch: CanPitch, and PitchAnim's aim the record's as the
+            // last A line before Tick left it
+            if AIM_LIMITS.with(|c| c.get()).is_none()
+                && let Some(l) = f.aim.iter().rev().find(|l| l.phase <= 1)
+            {
+                ps.aim = Some(l.after.aim);
+            }
+            if let (Some(aim), Some(fd)) = (ps.aim, FALL_DYN.with(|d| d.get())) {
+                after.pitch = Some((
+                    can_pitch(cx, s)? && POSE_CONTROL.with(|c| c.get()) != 3,
+                    crate::pose::Pitch {
+                        goal: aim.goal,
+                        quat: a.quat,
+                        pos_w: a.pos,
+                        aim,
+                        max_slope_cos: fd.max_slope_cos,
+                        m203: false,
+                    },
+                ));
+            }
             if let Some(rate) = ps.turn_rate {
                 // Tick's turn: m_velR = (0, turn_maxrate * the turn cut of m_23c, 0)
                 if s.is_current(cx, cx.t("EAE0")) {
@@ -921,7 +1016,12 @@ fn frame(
                 let q0 = ps.quat.ok_or("no quaternion to start from")?;
                 ps.quat = Some(crate::body::next_quat(&q0, vel_r, f.dt));
             }
-            crate::pose::after_pose(&mut ps.parts, &after)?;
+            let vu = world.as_mut().map(|w| &mut *w.1);
+            let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, vu)?;
+            if let (Some(t), Some(aim)) = (pout.reticle, ps.aim.as_mut()) {
+                // (PitchAnim put the reticle's point back)
+                aim.reticle = t;
+            }
             pose_note(r, 1, f.n, f.pose('r'), &ps.parts);
         }
         let before = (s.stack.interp1, s.m_10d0);
@@ -961,6 +1061,7 @@ fn frame(
             }
             // PrePostTick (the step's quaternion and ground the record's: crate::step's)
             if let (Some(dd), Some(vu0)) = (&f.phases[3], world.as_mut().map(|w| &mut *w.1)) {
+                ps.sync(&s.stack.log)?;
                 let up = ps.parts.root_up().ok_or("the root's node")?;
                 if !(s.stack.interp1 > 0.0) {
                     ps.parts.save();
@@ -991,7 +1092,7 @@ fn frame(
                     },
                 };
                 crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
-                pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
+                tilted = true;
             }
         }
         if s.fall.gravity != 0.0
@@ -1064,6 +1165,13 @@ fn frame(
             }
         }
     }
+    // (lane S18) PrePostTick's UpdateAimParams off this side's posed parts, before the kit's Tick
+    if tick
+        && let (Some(ps), Some(vu0)) = (ps.as_deref_mut(), world.as_mut().map(|w| &mut *w.1))
+    {
+        aim_calls(ps, f, 3, vu0, s, r)?;
+    }
+    let my_aim = ps.as_deref().and_then(|p| p.aim).filter(|_| AIM_LIMITS.with(|c| c.get()).is_some());
     if tick && s.kit.on {
         // PrePostTick's kit Tick (lane S14): the fire delay run down, the reload
         // what the shot reads that this side does not hold: the record's after PrePostTick
@@ -1074,14 +1182,33 @@ fn frame(
                 Some(w) => w,
                 None => d.and_then(|d| d.ws.as_ref()).map_or(s.wep_w, |w| w.wep_weight),
             },
-            firept: d.and_then(|d| d.ws.as_ref()).is_some_and(|w| w.firept),
-            aim_valid: tr.is_some_and(|t| t.aim_valid),
-            aim_dot: tr.and_then(|t| t.aim_dot),
+            // (lane S18: this side's aim when computed -- func_005DEE90 its direction against
+            // its goal)
+            firept: match my_aim {
+                Some(a) => a.firept,
+                None => d.and_then(|d| d.ws.as_ref()).is_some_and(|w| w.firept),
+            },
+            aim_valid: match my_aim {
+                Some(a) => a.point_valid,
+                None => tr.is_some_and(|t| t.aim_valid),
+            },
+            aim_dot: match my_aim {
+                Some(a) => Some(a.dir[0] * a.goal[0] + a.dir[1] * a.goal[1] + a.dir[2] * a.goal[2]),
+                None => tr.and_then(|t| t.aim_dot),
+            },
             may_fire: tr.is_some_and(|t| t.may_fire),
             infinite: tr.and_then(|t| t.infinite).unwrap_or(false),
             eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
         };
+        let logged = s.stack.log.0.len();
         s.kit_tick(cx, f.dt, &inp)?;
+        if POSE_CONTROL.with(|c| c.get()) == 2 {
+            let mut k = 0;
+            s.stack.log.0.retain(|e| {
+                k += 1;
+                k <= logged || *e != crate::blend::PartEv::Save
+            });
+        }
         if let Some(w) = &f.kit[3] {
             r.kit_n += 1;
             match crate::kit::kit_diff(&s.kit, w) {
@@ -1103,6 +1230,24 @@ fn frame(
             }
         }
     }
+    // (lane S18) PrePostTick's pose after its kit Tick -- a reload's push saves the parts -- and the
+    // frame's part events all taken: the log starts again
+    if let Some(ps) = ps.as_deref_mut() {
+        ps.sync(&s.stack.log)?;
+        if tilted {
+            pose_note(r, 3, f.n, f.pose('d'), &ps.parts);
+        }
+        ps.cursor = 0;
+        if AIM_LIMITS.with(|c| c.get()).is_none() {
+            if let Some(l) = f.aim.last() {
+                ps.aim = Some(l.after.aim);
+            }
+        } else if let Some(vu0) = world.as_mut().map(|w| &mut *w.1) {
+            // the camera's CheckDIShoot: SetAimPointW after every entity's tick
+            aim_calls(ps, f, 5, vu0, s, r)?;
+        }
+    }
+    s.stack.log.0.clear();
     r.ov_begun = s.ov_begun.clone();
     if let Some(ke) = &f.machine[4] {
         if s.diff(ke).is_none() {
@@ -1110,6 +1255,76 @@ fn frame(
         }
     }
     Ok(diff)
+}
+
+/// The record's aim calls at a phase done on this side's aim (lane S18): which calls the game made
+/// is the record's (the camera's reticle point and normal with them, the body's place and the
+/// weapon's aim and fire nodes' offsets); what they leave is computed and compared whole.
+fn aim_calls(ps: &mut PoseState, f: &Frame, phase: usize, vu0: &mut crate::body::Vu0, s: &Body, r: &mut Report) -> R<()> {
+    let Some(lim) = AIM_LIMITS.with(|c| c.get()) else { return Ok(()) };
+    let Some(mut aim) = ps.aim else {
+        return Err("the aim computed without its first state");
+    };
+    let lines: Vec<&crate::record::AimLine> = f.aim.iter().filter(|l| l.phase == phase).collect();
+    for (i, l) in lines.iter().enumerate() {
+        // (an UpdateAimDir printed just before its SetAimPointW is that call's own)
+        if l.kind == 'u' && lines.get(i + 1).is_some_and(|n| n.kind == 'p') {
+            continue;
+        }
+        let b = l.before.body();
+        let k = match l.kind {
+            'p' => {
+                aim.set_aim_point_w(vu0, &lim, &b, l.pt, l.norm, l.keep)?;
+                0
+            }
+            'u' => {
+                aim.update_aim_dir(vu0, &lim, &b)?;
+                1
+            }
+            'w' => {
+                aim.aim_weapon(vu0, &ps.parts, s.item as u8)?;
+                2
+            }
+            _ => {
+                aim.keep_prev();
+                let fc = s.cur_fire_class().ok_or("UpdateAimParams without the kit's item")?;
+                aim.update_aim_params(vu0, &ps.parts, fc, b.quat, l.aim_node, l.fire_node)?;
+                3
+            }
+        };
+        r.aim_n[k] += 1;
+        let bits = |a: &crate::aim::Aim| {
+            let mut v = vec![a.point_valid as u32, a.have_norm as u32, a.goal_valid as u32, a.prev_have_norm as u32, a.aimpt as u32, a.firept as u32];
+            for p in [a.dir, a.goal, a.point, a.reticle, a.norm, a.prev_point, a.prev_reticle, a.prev_norm, a.aimpos, a.firepos] {
+                v.extend(p.map(f32::to_bits));
+            }
+            v
+        };
+        if bits(&aim) == bits(&l.after.aim) {
+            r.aim_same[k] += 1;
+        } else {
+            note(&mut r.first_aim_diff, f.n, || format!("{}: {aim:?}, the port's {:?}", l.kind, l.after.aim));
+        }
+    }
+    ps.aim = Some(aim);
+    Ok(())
+}
+
+/// `CZSealBody::CanPitch()` (seal_body.cpp; lane S18): not in states 4, 5, 8, 9, 10 (nor the top
+/// blend in 4, 5, 8); else the top blend's first anim's overlay chain's last script's
+/// `NoPitchtwist` absent.
+fn can_pitch(cx: &Ctx, s: &Body) -> R<bool> {
+    let top = s.stack.top().ok_or("an empty stack")?;
+    let (st, ts) = (s.stack.state, top.state as i32);
+    if st == 8 || ts == 8 || st == 9 || st == 10 || st == 5 || ts == 5 || st == 4 || ts == 4 {
+        return Ok(false);
+    }
+    let a = top.anims.first().ok_or("a blend without anims")?;
+    let last = match a.overlays.last() {
+        Some((sc, _)) => sc.ok_or("an overlay without its script")?,
+        None => a.script.ok_or("an anim without its script")?,
+    };
+    Ok(cx.common(last)?.pitchtwist)
 }
 
 fn pose_note(r: &mut Report, k: usize, n: usize, line: Option<&crate::record::PoseLine>, parts: &crate::pose::Parts) {
@@ -1213,14 +1428,18 @@ fn run_with_turn(
                 // the parts as the record's last frame left them
                 let d = prev.and_then(|p| p.pose('d'));
                 ps = d.and_then(|d| {
+                    let mut parts = crate::pose::Parts::from_record(&rec.parts, d)?;
+                    parts.gear = GEAR.with(|c| c.get());
                     Some(PoseState {
-                        parts: crate::pose::Parts::from_record(&rec.parts, d)?,
+                        parts,
                         bl: Default::default(),
                         pin: Default::default(),
                         along,
                         names: rec.parts.clone(),
                         turn_rate,
                         quat: prev.and_then(|p| p.phases[4].as_ref()).map(|e| crate::body::Quat(e.quat)),
+                        cursor: 0,
+                        aim: prev.and_then(|p| p.aim.last()).map(|l| l.after.aim),
                     })
                 });
                 if let Some(ps) = &ps {

@@ -13,3 +13,35 @@ pub fn require_records(test: &str, recs: &str) {
         panic!("{test}: none of its records exist ({recs}); make them (socom-port tools/sim_record.sh, see the test's header) or set SIM_ALLOW_SKIP=1");
     }
 }
+
+/// The motion archives with the body's parts added as the record names them (lane S6's
+/// `pose_record`, shared since lane S18).
+#[allow(dead_code)]
+pub fn motion_for(files: &mut gamez::files::Files, rec: &sim::record::Record) -> gamez::motion::Motion {
+    motion_with(files, rec, true)
+}
+
+/// `weapons` false: the negative control -- the weapon's and pistol's parts not filed for BodyAddAnim.
+#[allow(dead_code)]
+pub fn motion_with(files: &mut gamez::files::Files, rec: &sim::record::Record, weapons: bool) -> gamez::motion::Motion {
+    let mut motion = gamez::motion::Motion::load(files, "m51").expect("the motion archives");
+    // the body's parts as the record names them, the ids handed out as Seal::make does
+    let mut ids = gamez::chars::BodyIds::default();
+    let mut named: Vec<(i32, Vec<u8>)> = vec![];
+    for (id, _, name) in &rec.parts {
+        let got = ids.part(name.as_bytes());
+        assert_eq!(got, *id, "the part {name}'s id");
+        named.push((*id, name.as_bytes().to_vec()));
+    }
+    // AddWeapon's rifle and pistol, NewBodyPart's launcher (not filed) and the weapon's part: each
+    // part filed with its node made under its name
+    for n in [&b"rifle"[..], b"pistol", b"launcher", b"weapon"] {
+        let id = ids.part(n);
+        if weapons && n != b"launcher" && !named.iter().any(|(i, _)| *i == id) {
+            named.push((id, n.to_vec()));
+        }
+    }
+    motion.add_body_named(&named, &mut ids);
+    motion
+}
+

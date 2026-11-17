@@ -19,6 +19,7 @@
 //! machine by `mrun::run_posed`.
 
 pub mod ai;
+pub mod aim;
 pub mod aimap;
 pub mod alert;
 pub mod blend;

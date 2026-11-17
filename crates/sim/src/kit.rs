@@ -745,6 +745,11 @@ impl Body {
         Ok(())
     }
 
+    /// `m_kit.GetCurItemFireClass()` (lane S18: UpdateAimParams' item).
+    pub fn cur_fire_class(&self) -> Option<u8> {
+        self.kit.items.get(usize::try_from(self.kit.selected).ok()?).map(|i| i.0 as u8)
+    }
+
     /// `CZKit::PreTick` (WeaponsTick's last call): an item asked for handed to the body with its
     /// fire class (func_005A64C0), the request bits cleared.
     pub fn kit_pre_tick(&mut self, cx: &Ctx) -> R<()> {
@@ -761,13 +766,54 @@ impl Body {
         Ok(())
     }
 
-    /// `ChangeToPistolMode(hand)` / `ChangeToRifleMode(holster)`: the parts' parenting and the
-    /// item in hand.
-    fn to_pistol_mode(&mut self) {
+    /// A part event for the pose (lane S18: `crate::blend::PartEv`).
+    fn part_ev(&mut self, e: crate::blend::PartEv) {
+        self.stack.log.0.push(e);
+    }
+
+    /// `ChangeToPistolMode(hand)` (OVL2 0x5A7260): the pistol into the right hand when asked
+    /// (func_005A7690), the rifle slung on the lower spine -- still in its slot, made inactive --,
+    /// the weapon's slot cleared, the pistol the item in hand (lane S18: the parts' work logged).
+    pub(crate) fn change_to_pistol_mode(&mut self, hand: bool) {
+        use crate::blend::{Hang, PartEv::*};
+        if hand {
+            self.parenting_pistol_rhand();
+        }
+        for e in [Hang(1, Hang::Spinelo), Slot(1, true), Inactive(1), NoWeapon] {
+            self.part_ev(e);
+        }
         self.item = ITEM_PISTOL;
     }
-    fn to_rifle_mode(&mut self) {
+
+    /// `ChangeToRifleMode(holster)` (OVL2 0x5A70F0): the rifle into the right hand (func_005A7480),
+    /// the pistol holstered as gear when asked, the weapon's slot cleared, the rifle the item in
+    /// hand.
+    pub(crate) fn change_to_rifle_mode(&mut self, holster: bool) {
+        use crate::blend::{Hang, PartEv::*};
+        for e in [Hang(1, Hang::RHand), Slot(1, true), Inactive(1)] {
+            self.part_ev(e);
+        }
+        if holster {
+            self.parenting_pistol_thigh();
+        }
+        self.part_ev(NoWeapon);
         self.item = ITEM_RIFLE;
+    }
+
+    /// ParentPistolToRHandCallback / func_005A7690: the pistol into the right hand, in its slot.
+    fn parenting_pistol_rhand(&mut self) {
+        use crate::blend::{Hang, PartEv::*};
+        for e in [Hang(2, Hang::RHand), Slot(2, true), Inactive(2)] {
+            self.part_ev(e);
+        }
+    }
+
+    /// ParentPistolToRThighAsGearCallback: the pistol holstered on the right thigh as gear.
+    fn parenting_pistol_thigh(&mut self) {
+        use crate::blend::{Hang, PartEv::*};
+        for e in [Hang(2, Hang::RThigh), Slot(2, false), Inactive(2), AsGear(2)] {
+            self.part_ev(e);
+        }
     }
 
     /// `func_005A64C0(from, to, now)`: an item in hand changed -- the swap's anim by the stance,
@@ -793,24 +839,24 @@ impl Body {
                     self.push(cx, Self::ty(cx, "MovingRifle2Pistol")?, s, false)?;
                 }
                 0 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.push(cx, 53, 0, true)?;
                 }
                 1 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.push(cx, 54, 1, true)?;
                 }
                 2 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.push(cx, 55, 2, true)?;
                 }
                 _ => {
-                    self.to_rifle_mode();
+                    self.change_to_rifle_mode(true);
                     self.change_mode(cx, 1)?;
                 }
             },
             1 => {
-                self.to_rifle_mode();
+                self.change_to_rifle_mode(true);
                 self.change_mode(cx, 1)?;
             }
             2 if from != 2 && from != 3 => match self.stack.state {
@@ -818,28 +864,28 @@ impl Body {
                     self.push(cx, Self::ty(cx, "MovingRifle2Pistol")?, s, false)?;
                 }
                 0 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.take_over(cx, ITEM_PISTOL)?;
                     self.push(cx, 53, 0, false)?;
                 }
                 1 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.take_over(cx, ITEM_PISTOL)?;
                     self.push(cx, 54, 1, false)?;
                 }
                 2 => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(false);
                     self.take_over(cx, ITEM_PISTOL)?;
                     self.push(cx, 55, 2, false)?;
                 }
                 _ => {
-                    self.to_pistol_mode();
+                    self.change_to_pistol_mode(true);
                     self.take_over(cx, ITEM_PISTOL)?;
                     self.change_mode(cx, 2)?;
                 }
             },
             2 => {
-                self.to_pistol_mode();
+                self.change_to_pistol_mode(true);
                 self.change_mode(cx, 2)?;
             }
             _ => unreachable!(),
@@ -850,9 +896,16 @@ impl Body {
     /// `func_005A60D0(item, 0)`: to the pistol the rifle stowed (parts only); to the rifle its
     /// mode, every blend taken over to it.
     pub(crate) fn change_mode(&mut self, cx: &Ctx, item: i32) -> R<()> {
-        if item == ITEM_RIFLE {
-            self.to_rifle_mode();
+        use crate::blend::{Hang, PartEv::*};
+        if item == ITEM_PISTOL {
+            // (lane S18) the rifle slung on the lower spine as gear
+            for e in [Hang(1, Hang::Spinelo), Inactive(1), AsGear(1)] {
+                self.part_ev(e);
+            }
+        } else if item == ITEM_RIFLE {
+            self.change_to_rifle_mode(false);
             self.take_over(cx, ITEM_RIFLE)?;
+            self.part_ev(AsGear(2));
         }
         Ok(())
     }
@@ -897,7 +950,29 @@ impl Body {
     /// The weapons' parenting a blend's callback runs (ParentPistolToRHandCallback,
     /// ParentPistolToRThighAsGearCallback, func_005A7520, func_005A73C0): the parts' nodes moved
     /// between the hands, the thigh and the spine -- nothing the machine holds.
-    pub(crate) fn run_parenting(&mut self, _func: u32) -> R<()> {
+    pub(crate) fn run_parenting(&mut self, func: u32) -> R<()> {
+        use crate::blend::{Hang, PartEv::*};
+        // (lane S18: logged for the pose) 1 ParentPistolToRThighAsGearCallback, 2
+        // ParentPistolToRHandCallback, 3 func_005A7520 (the rifle into the right hand), 4
+        // func_005A73C0 (the rifle slung on the lower spine as gear)
+        match func {
+            1 => self.parenting_pistol_thigh(),
+            2 => self.parenting_pistol_rhand(),
+            3 => {
+                for e in [Hang(1, Hang::RHand), Slot(1, true), Inactive(1)] {
+                    self.part_ev(e);
+                }
+            }
+            4 => {
+                for e in [Hang(1, Hang::Spinelo), Slot(1, false), Inactive(1), AsGear(1)] {
+                    self.part_ev(e);
+                }
+            }
+            // (a callback taken from a record, whose function the record does not name: the pose
+            // refuses it)
+            0 => self.part_ev(Unknown),
+            _ => return Err("a parenting callback the kit does not know"),
+        }
         Ok(())
     }
 

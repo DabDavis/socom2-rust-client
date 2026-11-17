@@ -11,8 +11,8 @@
 //! once it has started (func_00577EA0) -- `crate::pose` refuses it. Its events' item changes
 //! (func_005A60D0, ChangeToPistolMode, func_0057D5E0) are the kit's; their parenting callbacks are
 //! the parts' (`Body::run_parenting`). func_005765F0 (the overlay's start and end with the body
-//! interpolating: twenty parts' poses saved) is the pose's: counted here (`ov_saves`), refused by a
-//! posed run.
+//! interpolating: twenty parts' poses saved) is the pose's: counted here (`ov_saves`) and logged
+//! (`PartEv::SaveOverlay`, lane S18) for a posed run.
 
 use crate::blend::{ActiveAnim, Callback};
 use crate::machine::{Body, Ctx};
@@ -196,12 +196,12 @@ impl Body {
         let mut r = false;
         let cb = match ev {
             5 => {
-                self.item = crate::machine::ITEM_PISTOL;
+                self.change_to_pistol_mode(false);
                 self.ov_mut()?.trigger(true);
                 Some((CB_THIGH, 0.79))
             }
             6 => {
-                self.item = crate::machine::ITEM_PISTOL;
+                self.change_to_pistol_mode(false);
                 self.take_over(cx, crate::machine::ITEM_PISTOL)?;
                 r = true;
                 self.ov_mut()?.trigger(false);
@@ -222,6 +222,7 @@ impl Body {
         };
         if !(self.stack.interp1 <= 0.0) {
             self.ov_saves += 1;
+            self.stack.log.0.push(crate::blend::PartEv::SaveOverlay);
         }
         self.m_10d0 = 0.4;
         if let Some((func, tfrac)) = cb {
@@ -267,6 +268,7 @@ impl Body {
         }
         if !(self.stack.interp1 <= 0.0) {
             self.ov_saves += 1;
+            self.stack.log.0.push(crate::blend::PartEv::SaveOverlay);
         }
         self.m_10d0 = 0.4;
         Ok(())

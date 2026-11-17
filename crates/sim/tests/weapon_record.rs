@@ -9,6 +9,12 @@
 //! up to the reload, which is not written (the kit's fire delay, weapons.rdr's ReloadDelay): the
 //! first difference is at 1211. Negative control: the kit off (the item the record's, the swap never
 //! pushed) differs at the swap's frame. SOCOM_WEAPON_REC, default ~/.cache/socom-sim/s8-weapon-1.
+//! Lane S18: the record re-made with the pose's slots (`p <id>@<slot>`, the rifle and the pistol
+//! out of every slot as `@-`, the PN line naming them) and the aim's lines; the run posed with the
+//! kit (`mrun::run_posed`: every pose stage on every ticked frame, the pistol's included -- the
+//! weapons' parenting and slots logged by the machine, `PartEv`). A second record,
+//! `s18-weapon-2` (socom-port test/sim_weapon2.pad: the swaps on the move, a reload and a swap cut
+//! by the move), SOCOM_WEAPON_REC2.
 mod common;
 use sim::{machine, mrun, record};
 
@@ -16,11 +22,23 @@ use sim::{machine, mrun, record};
 fn weapon_swap() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("SOCOM_WEAPON_REC").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s8-weapon-1"));
+    weapon_record(&dir, true);
+}
+
+#[test]
+fn weapon_moving() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::env::var("SOCOM_WEAPON_REC2").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s18-weapon-2"));
+    weapon_record(&dir, false);
+}
+
+/// `one`: the first record (s8-weapon-1) and its own marks (the shots and reloads by the pad).
+fn weapon_record(dir: &str, one: bool) {
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
     };
-    common::require_records("weapon_record", &dir);
+    common::require_records("weapon_record", dir);
     let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { return };
     let game = disc
         .entries()
@@ -33,7 +51,10 @@ fn weapon_swap() {
     let mut eng = gamez::world::Engine::new();
     let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
     let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
-    let motion = gamez::motion::Motion::load(&mut files, "m51").expect("the motion archives");
+    let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+    // (lane S18: the body's parts filed for BodyAddAnim as the record names them -- the posed run's
+    // motion; the machine's runs read the same)
+    let motion = common::motion_for(&mut files, &rec);
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
@@ -42,7 +63,6 @@ fn weapon_swap() {
     let (ease, water) = machine::dynamics(&mut files).expect("dynamics.rdr");
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
-    let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
     let mut types = rec.types.clone();
     for (k, v) in &vars {
         if let Some(t) = rec.types.get(k) {
@@ -216,6 +236,109 @@ fn weapon_swap() {
     );
     let end = first_any(&free);
     println!("  the run's first difference or refusal: {end:?} {:?}", free.first_refused);
+    // lane S18: the run posed, the kit on -- every stage of the pose (q after func_00577EA0, r after
+    // Tick_0, b after the smoothing, d after PrePostTick: its kit Tick's saves included) on every
+    // ticked frame, the frames with the pistol in hand among them
+    let rdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
+    let chars = gamez::chars::Characters::open(&rdr, &mut gamez::chars::BodyIds::default());
+    mrun::set_gear(sim::pose::gear_of(&chars));
+    mrun::set_kit(true);
+    let along = Some(rd(0x3F3430));
+    // (lane S18: the aim computed -- SetAimPointW from the camera's reticle, WeaponsTick's
+    // UpdateAimDir and AimWeapon, UpdateAimParams -- PitchAnim and the shot reading it)
+    let dyr = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+    mrun::set_aim_limits(Some(sim::aim::Limits::read(&dyr)));
+    let posed = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
+    println!(
+        "{dir} posed: the aim (SetAimPointW, UpdateAimDir, AimWeapon, UpdateAimParams) {:?} of {:?}, first diff {:?}",
+        posed.aim_same,
+        posed.aim_n,
+        posed.first_aim_diff.as_ref().map(|(n, d)| (n, &d[..d.len().min(600)]))
+    );
+    assert!(
+        posed.aim_same == posed.aim_n && posed.aim_n.iter().all(|&n| n > 100),
+        "the aim computed: {:?} of {:?}",
+        posed.aim_same,
+        posed.aim_n
+    );
+    // the machine and the kit on this side's aim: every frame still equal (the shot's aim test
+    // func_005DEE90, m_aim_point_valid and m_curr_firept are this side's)
+    assert!(
+        first_any(&posed).is_none(),
+        "the posed run with the aim: a {:?} b {:?} kit {:?} d {:?}",
+        posed.first_a_diff,
+        posed.first_b_diff,
+        posed.first_kit_diff,
+        posed.first_d_diff
+    );
+    // negative control: UpdateAimDir keeping the aim point's own x and z
+    sim::aim::set_control(1);
+    let na = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
+    sim::aim::set_control(0);
+    println!("  negative control (the aim point's x and z kept): the aim {:?} of {:?}, first {:?}", na.aim_same, na.aim_n, na.first_aim_diff.as_ref().map(|d| d.0));
+    assert!(na.aim_same != na.aim_n, "the aim's negative control made no difference");
+    let pistol_frames = rec
+        .frames
+        .iter()
+        .filter(|f| f.pose('q').is_some_and(|q| q.parts.iter().any(|p| p.id == 29 && p.slot.is_some())))
+        .count();
+    println!(
+        "{dir} posed: frames {} ticked {}, posed {}: stages q r b d {:?} of {:?} ({} frames with the pistol slotted); refused {:?} first {:?}",
+        posed.frames,
+        posed.ticked,
+        posed.posed,
+        posed.pose_same,
+        posed.pose_n,
+        pistol_frames,
+        posed.refused,
+        posed.first_refused
+    );
+    for (k, d) in posed.first_pose_diff.iter().enumerate() {
+        if let Some((n, d)) = d {
+            println!("  stage {}: first diff frame {n}: {d}", ["q", "r", "b", "d"][k]);
+        }
+    }
+    // negative controls: the weapons' slot events dropped; PrePostTick's kit Tick's saves dropped
+    let mut neg = vec![];
+    for k in [1u8, 2, 3, 4] {
+        mrun::set_pose_control(k);
+        let n = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
+        let first = n.first_pose_diff.iter().flatten().map(|d| d.0).chain(n.first_refused.map(|d| d.0)).min();
+        println!(
+            "  negative control {k} ({}): stages {:?} of {:?}, first {first:?}",
+            ["", "the slots' events dropped", "the kit Tick's saves dropped", "the pitch left out", "the recoil undecayed"][k as usize],
+            n.pose_same,
+            n.pose_n
+        );
+        neg.push(first);
+    }
+    mrun::set_pose_control(0);
+    mrun::set_aim_limits(None);
+    mrun::set_kit(false);
+    assert!(
+        posed.first_refused.is_none() && posed.pose_same == posed.pose_n && posed.pose_n[0] == posed.ticked && posed.ticked > 500,
+        "the posed run: {:?} of {:?}, ticked {}, refused {:?}",
+        posed.pose_same,
+        posed.pose_n,
+        posed.ticked,
+        posed.first_refused
+    );
+    assert!(pistol_frames > 100, "the record's frames with the pistol slotted: {pistol_frames}");
+    // (the kit Tick's saves show only where its push comes with the body blending: s18-weapon-2's
+    // standing reload cut by the move, 1461; s8-weapon-1's reloads save what func_005762E0 saved)
+    assert!(
+        neg.iter().enumerate().all(|(k, f)| f.is_some() || (one && k == 1)),
+        "a pose negative control made no difference: {neg:?}"
+    );
+    if !one {
+        // the second record: nothing differs or is refused to its end; the walking swap's overlay
+        // both ways and the moving cuts' overlays begun
+        assert_eq!(end, None, "the run's first difference or refusal");
+        let m2p = cx.types["MovingRifle2Pistol"];
+        assert!(free.ov_begun.get(&m2p).is_some_and(|&n| n >= 2), "the walking swaps: {:?}", free.ov_begun);
+        assert!(first_any(&n4).is_some(), "the overlay started at its push made no difference");
+        return;
+    }
     // the swap (1082), the reload standing (the first R3: the kit's Tick pushes it in PrePostTick),
     // both pistol shots (R1) and the walk with the pistol drawn -- every frame equal after PreTick,
     // Tick, PrePostTick, in velM and every W line -- to the second R3, a reload on the move, whose

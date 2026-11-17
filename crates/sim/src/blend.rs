@@ -25,6 +25,15 @@ impl ScriptRef {
         let a = match self.arch {
             1 => &m.common,
             2 => m.map.as_ref()?,
+            // (lane S18: a record's overlay names its script by motion.rdr index alone -- the
+            // archive Register marked it in last, the map's over the common's)
+            0 => {
+                let i = self.rdr as usize;
+                return match m.map.as_ref().and_then(|a| a.by_rdr.get(i).copied().flatten().map(|k| &a.commons[k])) {
+                    Some(c) => Some(c),
+                    None => m.common.commons.get((*m.common.by_rdr.get(i)?)?),
+                };
+            }
             _ => return None,
         };
         a.commons.get((*a.by_rdr.get(self.rdr as usize)?)?)
@@ -397,6 +406,48 @@ pub fn renorm(list: &mut [ActiveAnim], scale: f32) {
     }
 }
 
+/// Where a weapon hangs (lane S18): the lower spine (slung), the right hand, the right thigh
+/// (holstered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hang {
+    Spinelo,
+    RHand,
+    RThigh,
+}
+
+/// What the machine does to the body's parts (lane S18), in its order, for the pose to replay
+/// (`crate::pose::Parts::apply`). Items: 1 the rifle (`m_rifle`), 2 the pistol (`m_pistol`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PartEv {
+    /// `CBody::SaveParts()` (PushBlend, PopBlend, the quadrant's snap).
+    Save,
+    /// `func_005765F0`: the twenty parts' poses saved (the overlay's start and end).
+    SaveOverlay,
+    /// The item's part reparented (DeleteChild / AddChild: its node moves with it).
+    Hang(u8, Hang),
+    /// `SetBodyPart(the item's own id, the item's part or none)`.
+    Slot(u8, bool),
+    /// `SetBodyPart(the weapon's id, 0)`.
+    NoWeapon,
+    /// `SetActive(false)` on the item's part.
+    Inactive(u8),
+    /// `SetPartAsGear(m_item_gear[item].m_part, its gear)`: the gear's offset and rotation, the
+    /// node placed, its own slot cleared.
+    AsGear(u8),
+    /// A callback taken from a record (its function not named there).
+    Unknown,
+}
+
+/// The parts' events since the pose last took them (equal to any other: not the machine's state).
+#[derive(Clone, Debug, Default)]
+pub struct PartLog(pub Vec<PartEv>);
+
+impl PartialEq for PartLog {
+    fn eq(&self, _: &PartLog) -> bool {
+        true
+    }
+}
+
 /// The body's side of the blends (`CBody`): the stack and the two interpolation times.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stack {
@@ -407,9 +458,16 @@ pub struct Stack {
     pub state: i32,
     /// SaveParts calls (the pose's: counted, not done).
     pub saved: u32,
+    /// Lane S18: SaveParts and the weapons' part changes, in order, for the pose.
+    pub log: PartLog,
 }
 
 impl Stack {
+    /// `CBody::SaveParts()`: counted, and logged for the pose.
+    pub fn note_save(&mut self) {
+        self.saved += 1;
+        self.log.0.push(PartEv::Save);
+    }
     pub fn top(&self) -> Option<&Blend> {
         self.blends.last()
     }
@@ -454,7 +512,7 @@ impl Stack {
         }
         self.blends.push(b);
         if self.interp1 > 0.0 {
-            self.saved += 1;
+            self.note_save();
         }
         self.interp1 = c.tune.blend_time;
         self.interp2 = c.tune.blend_time;
@@ -465,10 +523,13 @@ impl Stack {
     /// both loop, else held once; the interpolations set to its first anim's blend-in time. False
     /// when the stack is left empty.
     pub fn pop(&mut self, m: &Motion) -> Result<bool, &'static str> {
-        let b = self.blends.last().ok_or("a pop of an empty stack")?;
-        if self.interp1 > 0.0 {
-            self.saved += 1;
+        if self.blends.is_empty() {
+            return Err("a pop of an empty stack");
         }
+        if self.interp1 > 0.0 {
+            self.note_save();
+        }
+        let b = self.blends.last().ok_or("a pop of an empty stack")?;
         let looped = b.looped();
         let tfrac = b.tfrac;
         self.blends.pop();

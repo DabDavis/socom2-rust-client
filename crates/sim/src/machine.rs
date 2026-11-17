@@ -1045,10 +1045,18 @@ impl Body {
                     return Ok(true);
                 }
             }
-            for (n, at) in [("F0E0", 0.27f32), ("F0E8", 0.13), ("F108", 0.5), ("F110", 0.4)] {
+            // (lane S18: 0x3DF0E0 and 0x3DF108 take the rifle -- func_005A7520 backwards, else
+            // func_005A73C0 --, 0x3DF0E8 and 0x3DF110 the pistol -- ParentPistolToRHandCallback
+            // backwards, else ParentPistolToRThighAsGearCallback)
+            for (n, at, rifle) in [("F0E0", 0.27f32, true), ("F0E8", 0.13, false), ("F108", 0.5, true), ("F110", 0.4, false)] {
                 if self.is_current(cx, cx.t(n)) {
                     self.top_mut()?.callback = Some(blend::Callback {
-                        func: if rev { 3 } else { 4 },
+                        func: match (rifle, rev) {
+                            (true, true) => 3,
+                            (true, false) => 4,
+                            (false, true) => 2,
+                            (false, false) => 1,
+                        },
                         tfrac: at,
                     });
                     return Ok(true);
@@ -1600,7 +1608,7 @@ impl Body {
             snap = true;
         }
         if snap {
-            self.stack.saved += 1;
+            self.stack.note_save();
             self.stack.interp1 = 0.2;
             self.stack.interp2 = 0.2;
         }
@@ -1963,7 +1971,7 @@ impl Body {
         self.top_mut()?.set_blend_anims(m, list);
         let last = self.lastquadrant;
         if last >= 0 && last != self.quadrant {
-            self.stack.saved += 1;
+            self.stack.note_save();
             let t = cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.blend_time;
             self.stack.interp1 = t;
             self.stack.interp2 = t;
@@ -2212,7 +2220,7 @@ impl Body {
         }
         self.set_rep_wt(1.0)?;
         if self.lastquadrant >= 0 && self.lastquadrant != self.quadrant {
-            self.stack.saved += 1;
+            self.stack.note_save();
             let bt = cx.common(self.top()?.anims[0].script.ok_or("no script")?)?.tune.blend_time;
             self.stack.interp1 = bt;
             self.stack.interp2 = bt;

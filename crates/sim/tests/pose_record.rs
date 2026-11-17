@@ -1,6 +1,9 @@
 //! The pose (lane S6, `sim::pose`) held to the port's records made with the pose's lines
 //! (socom-port `PLAT_POSE_TRACE=1 tools/sim_record.sh`: `[sim] PN`, `P<q|r|b|d>`). SOCOM_POSE_RECS,
-//! default ~/.cache/socom-sim/s8-{walk,turn,stance,move,slope}-1 (lane S8: the newlib rand).
+//! default ~/.cache/socom-sim/s8-{walk,turn,stance,move,slope}-1 (lane S8: the newlib rand); the
+//! staged test also s8-weapon-1 and s18-weapon-2 (lane S18: their pose lines file each part by its
+//! slot and the weapons' parents, every stage asserted there -- the run free with the kit is
+//! `weapon_record`'s).
 //!
 //! Staged: each stage from the record's state before it -- the pose of the top blend (`q`, from the
 //! last frame's `d` and this frame's top blend, `kb`), Tick_0 after it (`r` from `q`), the smoothing
@@ -9,38 +12,14 @@ mod common;
 use sim::pose::{self, Blender, Parts};
 use sim::record;
 
-pub fn motion_for(files: &mut gamez::files::Files, rec: &record::Record) -> gamez::motion::Motion {
-    motion_with(files, rec, true)
-}
-
-/// `weapons` false: the negative control -- the weapon's and pistol's parts not filed for BodyAddAnim.
-pub fn motion_with(files: &mut gamez::files::Files, rec: &record::Record, weapons: bool) -> gamez::motion::Motion {
-    let mut motion = gamez::motion::Motion::load(files, "m51").expect("the motion archives");
-    // the body's parts as the record names them, the ids handed out as Seal::make does
-    let mut ids = gamez::chars::BodyIds::default();
-    let mut named: Vec<(i32, Vec<u8>)> = vec![];
-    for (id, _, name) in &rec.parts {
-        let got = ids.part(name.as_bytes());
-        assert_eq!(got, *id, "the part {name}'s id");
-        named.push((*id, name.as_bytes().to_vec()));
-    }
-    // AddWeapon's rifle and pistol, NewBodyPart's launcher (not filed) and the weapon's part: each
-    // part filed with its node made under its name
-    for n in [&b"rifle"[..], b"pistol", b"launcher", b"weapon"] {
-        let id = ids.part(n);
-        if weapons && n != b"launcher" && !named.iter().any(|(i, _)| *i == id) {
-            named.push((id, n.to_vec()));
-        }
-    }
-    motion.add_body_named(&named, &mut ids);
-    motion
-}
+use common::{motion_for, motion_with};
 
 #[test]
 fn pose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
+    // (lane S18: the weapon records too -- the pistol's frames staged, asserted)
     let recs = std::env::var("SOCOM_POSE_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-weapon-1", "s18-weapon-2"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -72,155 +51,221 @@ fn pose_records() {
         let mut d2 = oracle::disc().unwrap();
         let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        let mut n = [0usize; 4];
-        let mut same = [0usize; 4];
-        let mut first: [Option<(usize, String)>; 4] = Default::default();
-        let mut refused = std::collections::BTreeMap::<&str, usize>::new();
-        let mut prev_d: Option<&record::PoseLine> = None;
-        for f in &rec.frames {
-            let (Some(q), Some(kb), Some(b)) = (f.pose('q'), &f.machine[1], &f.phases[1]) else {
-                if let Some(d) = f.pose('d') {
-                    prev_d = Some(d);
+        // (lane S18: a weapon record -- its PN line names the pistol -- is asserted, every stage on
+        // every frame; its negative controls: pass 1 func_005762E0's save tested on the d line's
+        // m_interp1 (after the kit's push: lane S16's staging), pass 2 the kit Tick's push leaving the
+        // parts unsaved -- which only a push with the body blending shows: s18-weapon-2's 1461)
+        let weapons = rec.parts.iter().any(|p| p.2 == "pistol");
+        for pass in 0..if weapons { 3 } else { 1 } {
+            let mut n = [0usize; 4];
+            let mut same = [0usize; 4];
+            let mut first: [Option<(usize, String)>; 4] = Default::default();
+            let mut refused = std::collections::BTreeMap::<&str, usize>::new();
+            let mut prev_d: Option<&record::PoseLine> = None;
+            let mut last_aim: Option<sim::aim::Aim> = None;
+            let max_slope_cos = sim::step::dynamics(&mut files).expect("dynamics.rdr").max_slope_cos;
+            for f in &rec.frames {
+                if let Some(l) = f.aim.iter().rev().find(|l| l.phase <= 1) {
+                    last_aim = Some(l.after.aim);
                 }
-                continue;
-            };
-            // (lane S16: a frame whose lines list other parts than the PN line's -- the pistol in
-            // hand slotted, the rifle out of its slot -- is not staged: the record lacks the pistol's
-            // name and the unslotted rifle's pose)
-            let listed = |l: &record::PoseLine| {
-                l.parts.len() == rec.parts.len() && rec.parts.iter().all(|(id, _, _)| l.parts.iter().any(|p| p.id == *id))
-            };
-            if !['q', 'r', 'b', 'd'].iter().all(|&k| f.pose(k).is_none_or(listed)) || prev_d.is_some_and(|d| !listed(d)) {
-                *refused.entry("the frame's parts other than the PN line's (the pistol slotted)").or_default() += 1;
-                prev_d = f.pose('d');
-                continue;
-            }
-            let mut note = |k: usize, d: Option<String>| {
-                n[k] += 1;
-                match d {
-                    None => same[k] += 1,
-                    Some(d) => {
-                        first[k].get_or_insert((f.n, d));
+                let (Some(q), Some(kb), Some(b)) = (f.pose('q'), &f.machine[1], &f.phases[1]) else {
+                    if let Some(d) = f.pose('d') {
+                        prev_d = Some(d);
                     }
-                }
-            };
-            // q: the pose of kb's top blend from the last frame's end
-            if let Some(pd) = prev_d {
-                let mut parts = Parts::from_record(&rec.parts, pd).expect("the parts");
-                // (SaveParts in the anim step: the saved pose is the record's)
-                for p in parts.parts.iter_mut().flatten() {
-                    let r = q.parts.iter().find(|r| r.id == p.id).unwrap();
-                    p.saved_pos = r.saved_pos;
-                    p.saved_rot = r.saved_rot;
-                    p.active = r.active;
-                }
-                let cx = pose::Ctx {
-                    motion: &motion,
-                    interpolate: q.interpolate,
-                    item: kb.item as u8,
-                    changing: false,
+                    continue;
                 };
-                let top = kb.stack.top().expect("a top blend");
-                if std::env::var("POSE_DUMP").ok().and_then(|v| v.parse::<usize>().ok()) == Some(f.n) {
-                    for a in &top.anims {
-                        let c = a.script.unwrap().get(&motion).unwrap();
-                        eprintln!(
-                            "anim {} {:?} wt {} frame {} ffrac {} body_objects {} objects {:?} for_body {:?}",
-                            a.id,
-                            String::from_utf8_lossy(&c.name),
-                            a.wt,
-                            a.frame,
-                            a.ffrac,
-                            c.body_objects,
-                            c.objects
-                                .iter()
-                                .map(|o| String::from_utf8_lossy(&o.name).into_owned())
-                                .collect::<Vec<_>>(),
-                            c.for_body
-                        );
+                let mut note = |k: usize, d: Option<String>| {
+                    n[k] += 1;
+                    match d {
+                        None => same[k] += 1,
+                        Some(d) => {
+                            first[k].get_or_insert((f.n, d));
+                        }
                     }
-                }
-                let posed = if kb.overlay && kb.ov.is_none() {
-                    Err("the body's overlay without its anim (a record without the ov group)")
-                } else {
-                    pose::pose(&mut bl, &cx, &mut parts, top, kb.ov.as_ref(), kb.animset & 8 != 0)
                 };
-                match posed {
-                    Ok(()) => note(0, parts.diff(q)),
-                    Err(e) => *refused.entry(e).or_default() += 1,
-                }
-            }
-            // r: Tick_0 after the pose, from q
-            if let Some(r) = f.pose('r') {
-                let mut parts = Parts::from_record(&rec.parts, q).unwrap();
-                let a = pose::After {
-                    eae0: kb.stack.top().is_some_and(|t| rec.types.get("EAE0") == Some(&(t.anim_type as i32))),
-                    animate_me: q.animate_me,
-                    top_state: kb.stack.top().map_or(0, |t| t.state as i32),
-                    wep_weight: b.ws.as_ref().map_or(0.0, |w| w.wep_weight),
-                    state: b.st,
-                    blend_26: false,
-                    look_dir: q.look_dir,
-                    look_done: q.looks[0].done,
-                    lean: q.lean,
-                    airborne: kb.airborne,
-                    vel_r_y: b.mv.as_ref().map_or(0.0, |m| m.vel_r[1]),
-                    vel_m_z: b.vel_m[2],
-                    recoil_on: q.recoil_on,
-                    recoil: q.recoil,
-                    can_head_look: None,
-                };
-                match pose::after_pose(&mut parts, &a) {
-                    Ok(_) => note(1, parts.diff(r)),
-                    Err(e) => *refused.entry(e).or_default() += 1,
-                }
-                // b: the smoothing, from r
-                if let Some(pb) = f.pose('b') {
-                    let mut parts = Parts::from_record(&rec.parts, r).unwrap();
-                    match pose::smooth(&mut parts, (r.interp1, r.m_10d0), (pb.interp1, pb.m_10d0), r.interp2) {
-                        Ok(()) => note(2, parts.diff(pb)),
+                // q: the pose of kb's top blend from the last frame's end
+                if let Some(pd) = prev_d {
+                    let mut parts = Parts::from_record(&rec.parts, pd).expect("the parts");
+                    // (SaveParts in the anim step: the saved pose is the record's)
+                    for p in parts.parts.iter_mut().flatten() {
+                        let r = q.parts.iter().find(|r| r.id == p.id).unwrap();
+                        p.saved_pos = r.saved_pos;
+                        p.saved_rot = r.saved_rot;
+                        p.active = r.active;
+                    }
+                    // (lane S18: the weapons' slots and parents as the pose leaves them -- the machine's
+                    // part events in this frame's tick and func_005763E0 are the free run's, `weapon_record`)
+                    let qp = Parts::from_record(&rec.parts, q).expect("the parts");
+                    parts.slots = qp.slots;
+                    // (and a weapon in no slot as the machine left it: SetPartAsGear's pose)
+                    for (p, r) in parts.parts.iter_mut().zip(qp.parts.iter()) {
+                        if let (Some(p), Some(r)) = (p, r)
+                            && !qp.slots.iter().any(|s| *s == Some(r.id as usize))
+                        {
+                            p.pos = r.pos;
+                            p.rot = r.rot;
+                            p.node_t = r.node_t;
+                            p.node_r = r.node_r;
+                        }
+                    }
+                    for (p, r) in parts.parts.iter_mut().zip(qp.parts.iter()) {
+                        if let (Some(p), Some(r)) = (p, r) {
+                            p.parent = r.parent;
+                        }
+                    }
+                    let cx = pose::Ctx {
+                        motion: &motion,
+                        interpolate: q.interpolate,
+                        item: kb.item as u8,
+                        // (the slots the q line's: func_005763E0 not run again)
+                        changing: rec.parts.iter().any(|p| p.2 == "pistol"),
+                    };
+                    let top = kb.stack.top().expect("a top blend");
+                    if std::env::var("POSE_DUMP").ok().and_then(|v| v.parse::<usize>().ok()) == Some(f.n) {
+                        for a in &top.anims {
+                            let c = a.script.unwrap().get(&motion).unwrap();
+                            eprintln!(
+                                "anim {} {:?} wt {} frame {} ffrac {} body_objects {} objects {:?} for_body {:?}",
+                                a.id,
+                                String::from_utf8_lossy(&c.name),
+                                a.wt,
+                                a.frame,
+                                a.ffrac,
+                                c.body_objects,
+                                c.objects
+                                    .iter()
+                                    .map(|o| String::from_utf8_lossy(&o.name).into_owned())
+                                    .collect::<Vec<_>>(),
+                                c.for_body
+                            );
+                        }
+                    }
+                    let posed = if kb.overlay && kb.ov.is_none() {
+                        Err("the body's overlay without its anim (a record without the ov group)")
+                    } else {
+                        pose::pose(&mut bl, &cx, &mut parts, top, kb.ov.as_ref(), kb.animset & 8 != 0)
+                    };
+                    match posed {
+                        Ok(()) => note(0, parts.diff(q)),
                         Err(e) => *refused.entry(e).or_default() += 1,
                     }
                 }
-            }
-            if let (Some(pb), Some(pd), Some(dd), Some(kd), Some(prev)) = (f.pose('b'), f.pose('d'), &f.phases[3], &f.machine[3], prev_d) {
-                let mut parts = Parts::from_record(&rec.parts, pb).unwrap();
-                // the root's node as the last frame left it
-                let r0 = prev.parts.iter().find(|p| p.id == 0).unwrap().rot;
-                let root = pose::named(&parts, "skel_root").unwrap();
-                parts.parts[root].as_mut().unwrap().node_r = Some(r0);
-                let up = parts.root_up().unwrap();
-                if !(pd.interp1 > 0.0) {
-                    parts.save();
+                // r: Tick_0 after the pose, from q
+                if let Some(r) = f.pose('r') {
+                    let mut parts = Parts::from_record(&rec.parts, q).unwrap();
+                    let a = pose::After {
+                        eae0: kb.stack.top().is_some_and(|t| rec.types.get("EAE0") == Some(&(t.anim_type as i32))),
+                        animate_me: q.animate_me,
+                        top_state: kb.stack.top().map_or(0, |t| t.state as i32),
+                        wep_weight: b.ws.as_ref().map_or(0.0, |w| w.wep_weight),
+                        state: b.st,
+                        blend_26: false,
+                        look_dir: q.look_dir,
+                        look_done: q.looks[0].done,
+                        lean: q.lean,
+                        airborne: kb.airborne,
+                        vel_r_y: b.mv.as_ref().map_or(0.0, |m| m.vel_r[1]),
+                        vel_m_z: b.vel_m[2],
+                        recoil_on: q.recoil_on,
+                        recoil: q.recoil,
+                        can_head_look: None,
+                        // lane S18: CanPitch from the top blend's first anim's overlay chain, PitchAnim's
+                        // aim the record's last A line's before Tick; Recoil's kick the q line's
+                        pitch: last_aim.zip(kb.stack.top()).map(|(aim, top)| {
+                            let a0 = &top.anims[0];
+                            let last = a0.overlays.last().and_then(|o| o.0).or(a0.script);
+                            let (st, ts) = (kb.stack.state, top.state as i32);
+                            let barred = [8, 9, 10, 5, 4].contains(&st) || [8, 5, 4].contains(&ts);
+                            let can = !barred && last.and_then(|s| s.get(&motion)).is_some_and(|c| c.pitchtwist);
+                            let a = f.phases[0].as_ref().unwrap();
+                            (can, pose::Pitch { goal: aim.goal, quat: a.quat, pos_w: a.pos, aim, max_slope_cos, m203: false })
+                        }),
+                        recoil_in: Some(pose::RecoilIn {
+                            on: q.recoil_on,
+                            dt: f.phases[0].as_ref().and_then(|a| a.mv.as_ref()).map_or(f.dt, |m| m.m_2e0),
+                            state: kb.stack.state,
+                            desired: kb.desired_state,
+                            item: kb.item,
+                            eb8: f.phases[0].as_ref().and_then(|a| a.gate.as_ref()).is_some_and(|g| g.eb8),
+                        }),
+                    };
+                    match pose::after_pose_pitched(&mut parts, &a, Some(&mut vu0)) {
+                        Ok(_) => note(1, parts.diff(r)),
+                        Err(e) => *refused.entry(e).or_default() += 1,
+                    }
+                    // b: the smoothing, from r
+                    if let Some(pb) = f.pose('b') {
+                        let mut parts = Parts::from_record(&rec.parts, r).unwrap();
+                        match pose::smooth(&mut parts, (r.interp1, r.m_10d0), (pb.interp1, pb.m_10d0), r.interp2) {
+                            Ok(()) => note(2, parts.diff(pb)),
+                            Err(e) => *refused.entry(e).or_default() += 1,
+                        }
+                    }
                 }
-                parts.orient();
-                let top = kd.stack.top().unwrap();
-                let c = top.anims[0].script.unwrap().get(&motion).unwrap();
-                let is = |t: i32| top.anim_type as i32 == t;
-                let t = pose::Tilt {
-                    airborne: kd.airborne,
-                    top_state: top.state as i32,
-                    tfrac: top.tfrac,
-                    marks: c.tune.normalize,
-                    ef08: is(rec.types["EF08"]),
-                    blend_19_25: is(19) || is(25),
-                    prone: dd.st == 2,
-                    norm: dd.alt_norm,
-                    quat: dd.quat,
-                };
-                match pose::tilt(&mut parts, &mut vu0, &t, up) {
-                    Ok(()) => note(3, parts.diff(pd)),
-                    Err(e) => *refused.entry(e).or_default() += 1,
+                if let (Some(pb), Some(pd), Some(dd), Some(kd), Some(prev)) = (f.pose('b'), f.pose('d'), &f.phases[3], &f.machine[3], prev_d) {
+                    let mut parts = Parts::from_record(&rec.parts, pb).unwrap();
+                    // the root's node as the last frame left it
+                    let r0 = prev.parts.iter().find(|p| p.id == 0).unwrap().rot;
+                    let root = pose::named(&parts, "skel_root").unwrap();
+                    parts.parts[root].as_mut().unwrap().node_r = Some(r0);
+                    let up = parts.root_up().unwrap();
+                    // (func_005762E0's test reads m_interp1 before the kit's Tick: the b line's -- lane
+                    // S18: the d line's is the reload push's blend-in when one came)
+                    if !((if pass == 1 { pd.interp1 } else { pb.interp1 }) > 0.0) {
+                        parts.save();
+                    }
+                    parts.orient();
+                    let top = kd.stack.top().unwrap();
+                    let c = top.anims[0].script.unwrap().get(&motion).unwrap();
+                    let is = |t: i32| top.anim_type as i32 == t;
+                    let t = pose::Tilt {
+                        airborne: kd.airborne,
+                        top_state: top.state as i32,
+                        tfrac: top.tfrac,
+                        marks: c.tune.normalize,
+                        ef08: is(rec.types["EF08"]),
+                        blend_19_25: is(19) || is(25),
+                        prone: dd.st == 2,
+                        norm: dd.alt_norm,
+                        quat: dd.quat,
+                    };
+                    match pose::tilt(&mut parts, &mut vu0, &t, up) {
+                        Ok(()) => {
+                            // (lane S18) the kit's Tick after func_00548090: a reload pushed (or a blend
+                            // popped) with the body blending saves the parts (PushBlend / PopBlend:
+                            // SaveParts when m_interp1 > 0) -- the stack before it the c line's
+                            if let Some(kc) = &f.machine[2] {
+                                let key = |k: &sim::machine::Body| k.stack.blends.iter().map(|b| (b.anim_type, b.state)).collect::<Vec<_>>();
+                                if key(kc) != key(kd) && pb.interp1 > 0.0 && pass != 2 {
+                                    parts.save();
+                                }
+                            }
+                            note(3, parts.diff(pd))
+                        }
+                        Err(e) => *refused.entry(e).or_default() += 1,
+                    }
+                }
+                if let Some(d) = f.pose('d') {
+                    prev_d = Some(d);
+                }
+                if let Some(l) = f.aim.last() {
+                    last_aim = Some(l.after.aim);
                 }
             }
-            if let Some(d) = f.pose('d') {
-                prev_d = Some(d);
+            println!("{dir}{}: stages q r b d: {same:?} of {n:?}; refused {refused:?}", ["", " (negative control: the d line's interpolation)", " (negative control: the kit Tick's save dropped)"][pass]);
+            for (k, fd) in first.iter().enumerate() {
+                if let Some((fr, d)) = fd {
+                    println!("  stage {}: first diff frame {fr}: {d}", ["q", "r", "b", "d"][k]);
+                }
             }
-        }
-        println!("{dir}: stages q r b d: {same:?} of {n:?}; refused {refused:?}");
-        for (k, fd) in first.iter().enumerate() {
-            if let Some((fr, d)) = fd {
-                println!("  stage {}: first diff frame {fr}: {d}", ["q", "r", "b", "d"][k]);
+            if weapons && pass == 0 {
+                assert!(same == n && refused.is_empty(), "{dir}: the staged pose differs");
+            }
+            if pass == 1 {
+                assert!(same[3] < n[3], "{dir}: the d line's interpolation made no difference");
+            }
+            if pass == 2 && dir.ends_with("s18-weapon-2") {
+                assert!(same[3] < n[3], "{dir}: the kit Tick's save dropped made no difference");
             }
         }
     }
