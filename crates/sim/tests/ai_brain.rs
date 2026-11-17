@@ -43,6 +43,12 @@ fn ai_brain_drive() {
         meet: std::env::var("AI_COLLIDE")
             .map_or(true, |v| v != "0")
             .then(|| sim::players::meet_consts(&ovl.zsealetc).expect("0x64FCC0").0),
+        tick: std::env::var("AI_TICK").map_or(true, |v| v != "0").then(|| {
+            (
+                sim::tick::TickConsts::new(&ovl.zsealetc).expect("the tick's tunings"),
+                sim::alert::Consts::new(&ovl.zsealetc).expect("the alert's constants"),
+            )
+        }),
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -88,8 +94,8 @@ fn ai_brain_drive() {
                 d.pft_leg_first_diff
             );
             println!(
-                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}",
-                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed
+                "{dir} seal {id}: follow dispatches {} stops {} refused {:?}; the alert's creeps stopped {}; mode 6/2 entered (throttles zeroed) {}; mode-4 creeps done {}; alert tick (mode 6) agree {} first {:?} refused {:?}",
+                d.follow_disp, d.follow_stops, d.follow_refused, d.alert_creep_stops, d.mode_zeroed, d.creep_rest, d.alert_agree, d.alert_first_diff, d.alert_refused
             );
             // negative control: the first map's x origin 0.01 on -- the legs RouteLegBack sets move
             let mut m2 = maps.clone();
@@ -100,6 +106,7 @@ fn ai_brain_drive() {
                 repel: brain.repel,
                 meet: brain.meet,
                 alert: brain.alert,
+                tick: brain.tick,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
