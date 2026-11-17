@@ -106,6 +106,8 @@ pub struct RecLine {
     pub pc: usize,
     pub ty: u16,
     pub done: bool,
+    /// The record's task (`[fe] T`, by its index in the walk) the line ran in, when it has them.
+    pub task: Option<usize>,
     /// `[fe] R`: the dT given and left, the sequence's header words, the record's words.
     pub r: Option<(f32, f32, [u32; 7], Vec<u32>)>,
 }
@@ -128,6 +130,8 @@ pub struct RecFrame {
     /// `[fe] T`: each task's anim, dT and paused flag, in the walk's order; for each, the `[fe] v`
     /// lines before it.
     pub tasks: Vec<(String, f32, bool, Vec<(String, i32)>)>,
+    /// Each `[fe] T`'s anim state (2: activated since the last walk, its ActivateBegin pending).
+    pub task_state: Vec<u8>,
     /// `[fe] v` lines after the walk's last task (before the next walk's first).
     pub valves_after: Vec<(String, i32)>,
     /// `[ms] I` (lane M8): the world's ZAnim instances before RenderWorld: per node (depth, name,
@@ -216,6 +220,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 pc: w[2].parse().unwrap_or(0),
                 ty: u16::from_str_radix(w[3], 16).unwrap_or(0),
                 done: w[5] == "1",
+                task: cur.tasks.len().checked_sub(1),
                 r: None,
             });
         } else if let Some(r) = l.strip_prefix("[fe] R ") {
@@ -245,6 +250,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let dt = hexf(w[1]).unwrap_or(0.0);
             let paused = w.get(3).is_some_and(|p| *p == "1");
             cur.tasks.push((w[0].to_string(), dt, paused, std::mem::take(&mut pending_v)));
+            cur.task_state.push(w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0));
         } else if let Some(r) = l.strip_prefix("[fe] v ") {
             if let Some((n, v)) = r.rsplit_once(' ') {
                 pending_v.push((n.to_string(), v.parse().unwrap_or(0)));
@@ -860,6 +866,8 @@ pub struct Stats {
     pub fed: BTreeMap<String, usize>,
     /// Anims activated as the record first ticks them (the game's code's activations).
     pub activated: BTreeMap<String, usize>,
+    /// Anims the game's code stopped (by name).
+    pub stopped: BTreeMap<String, usize>,
     /// Sequences the game's code started (by anim and index).
     pub seqs_fed: BTreeMap<String, usize>,
     /// Anims paused or resumed as the record's `[fe] T` has them (the game's code: an AI's).
@@ -1147,7 +1155,8 @@ impl Host for MHost<'_> {
         let k = self.task_seen.entry(name.clone()).or_default();
         let nth = *k;
         *k += 1;
-        let Some(t) = self.rec.tasks.iter().filter(|t| t.0 == name).nth(nth) else { return };
+        let Some(ti) = self.rec.tasks.iter().enumerate().filter(|t| t.1.0 == name).nth(nth).map(|t| t.0) else { return };
+        let t = &self.rec.tasks[ti];
         // the valves the game (or the tasks before) set: the record's where they differ here
         for (n, v) in &t.3 {
             let i = match z.valve_by_name(n.as_bytes()) {
@@ -1167,7 +1176,7 @@ impl Host for MHost<'_> {
         // on_aware ...): a sequence the record runs from its first command this walk that runs
         // not here and no CALL_SEQUENCE of the anim's lines names
         if let Some(q) = self.queues.get(&name) {
-            let lines: Vec<&RecLine> = q.iter().map(|&i| &self.rec.lines[i]).collect();
+            let lines: Vec<&RecLine> = q.iter().map(|&i| &self.rec.lines[i]).filter(|l| l.task.is_none_or(|k| k == ti)).collect();
             let called: Vec<usize> = lines
                 .iter()
                 .filter(|l| l.ty == exec::ty::CALL_SEQUENCE)
@@ -1300,7 +1309,7 @@ pub struct Mission {
     pub sources: BTreeMap<(usize, u8), PSource>,
     pub source_ptr: BTreeMap<(usize, u8), u32>,
     pub ptrs_seen: std::collections::HashSet<u32>,
-    pub source_check: (usize, usize, usize),
+    pub source_check: (usize, usize, usize, usize),
     pub source_diffs: Vec<String>,
 }
 
@@ -1351,7 +1360,7 @@ impl Mission {
             sources: BTreeMap::new(),
             source_ptr: BTreeMap::new(),
             ptrs_seen: Default::default(),
-            source_check: (0, 0, 0),
+            source_check: (0, 0, 0, 0),
             source_diffs: vec![],
             feed_anims: std::env::var("MZ_FEED_ANIMS")
                 .unwrap_or_else(|_| "camera_jiggle".into())
@@ -1434,7 +1443,63 @@ impl Mission {
             .map(|n| String::from_utf8_lossy(&n).into_owned())
             .collect();
         let mut seen = std::collections::HashSet::new();
-        for l in &rec.lines {
+        // with [fe] T: a copy the record runs more of than here (the SEALs' ripples, one per SEAL
+        // in the water) is the game's activation too
+        if !rec.tasks.is_empty() {
+            let mut names: Vec<&str> = vec![];
+            for t in &rec.tasks {
+                if !names.contains(&t.0.as_str()) {
+                    names.push(&t.0);
+                }
+            }
+            for n in names {
+                if called.contains(n) {
+                    continue;
+                }
+                let want = rec.tasks.iter().filter(|t| t.0 == n).count();
+                let fresh: Vec<usize> = (0..rec.tasks.len()).filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2).collect();
+                let old = want - fresh.len();
+                let ours = self.z.task_anims(n);
+                if ours.len() > old {
+                    // copies the game stopped (a SEAL out of the water): each record task of the
+                    // name not new matched, in order, to a copy here whose running sequence stands
+                    // where the task's first line runs; the copies left over stopped
+                    let mut keep = vec![];
+                    let mut at = 0;
+                    for (ti, _) in rec.tasks.iter().enumerate().filter(|t| t.1.0 == n && !fresh.contains(&t.0)) {
+                        let first = rec.lines.iter().find(|l| l.task == Some(ti));
+                        while at < ours.len() {
+                            let a = ours[at];
+                            at += 1;
+                            let fits = first.is_none_or(|l| self.z.seq_running(a, l.seq) && self.z.seq_pc(a, l.seq) == Some(l.pc));
+                            if fits {
+                                keep.push(a);
+                                break;
+                            }
+                        }
+                    }
+                    if keep.len() == old {
+                        for &a in &ours {
+                            if !keep.contains(&a) {
+                                self.z.stop(&mut host, a);
+                                *host.stats.stopped.entry(n.to_string()).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(a) = self.z.get_anim(n.as_bytes()) {
+                    for _ in 0..fresh.len() {
+                        if self.z.activate(&mut host, a, None).is_some() {
+                            *host.stats.activated.entry(n.to_string()).or_default() += 1;
+                        }
+                    }
+                }
+                if !fresh.is_empty() || ours.len() > old {
+                    seen.insert(n.to_string());
+                }
+            }
+        }
+        for l in rec.lines.iter().filter(|_| rec.tasks.is_empty()) {
             if !seen.insert(l.anim.clone()) || running.contains(&l.anim) || called.contains(&l.anim) {
                 continue;
             }
@@ -1474,6 +1539,9 @@ impl Mission {
         for (a, (m, t)) in &per {
             if m != t {
                 let k = m.iter().zip(t).take_while(|(x, y)| x == y).count();
+                if std::env::var_os("MZ_TAIL").is_some() {
+                    eprintln!("  here {m:?}\n  there {t:?}");
+                }
                 return Err(format!(
                     "anim {a}: line {k} here {:?}, the record's {:?} ({} here, {} there)",
                     m.get(k),
@@ -1488,6 +1556,13 @@ impl Mission {
         self.stats.computed += mine.len();
 
         set_valves(&mut self.z, &mut self.stats, &rec.valves_after);
+        // an anim stopped lets go of its sources (State(5)/State(1): deleted, shut off): a later
+        // activation makes new ones
+        let gone: Vec<(usize, u8)> = self.sources.keys().filter(|k| !matches!(self.z.anims[k.0].state, 2..=4)).copied().collect();
+        for k in gone {
+            self.sources.remove(&k);
+            self.source_ptr.remove(&k);
+        }
         // the sources made this walk are the record's new pointers this frame, in order
         let mut fresh: Vec<u32> = vec![];
         for (p, ..) in &rec.pt {
@@ -1506,6 +1581,16 @@ impl Mission {
         self.ptrs_seen.extend(fresh);
         for (k, p) in &self.source_ptr {
             for (q, _, _, words) in rec.pt.iter().filter(|x| x.0 == *p) {
+                if words.first().is_some_and(|w| w & 0xFF == 0) {
+                    // the source off: Source::Tick (not modelled) resets a spent source to the
+                    // defaults (func_0032AB20) -- this side's settings follow, not compared
+                    let s = self.sources.get_mut(k).unwrap();
+                    if s.active {
+                        *s = PSource::new();
+                        self.source_check.3 += 1;
+                    }
+                    continue;
+                }
                 let d = self.sources[k].differs(words, first.contains(q));
                 if d.is_empty() {
                     self.source_check.0 += 1;

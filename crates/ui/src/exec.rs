@@ -2329,6 +2329,31 @@ impl Zanim {
             .collect()
     }
 
+    /// The anims the scheduler's tasks of this name run, in the scheduler's order.
+    pub fn task_anims(&self, name: &str) -> Vec<usize> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.remove && self.anim_name(t.anim).is_some_and(|n| n == name.as_bytes()))
+            .map(|t| t.anim)
+            .collect()
+    }
+
+    /// The anim's k-th sequence's command offset (`cmd_pc` less the sequence's start).
+    pub fn seq_pc(&self, a: usize, k: usize) -> Option<usize> {
+        let o = self.seq_at(a, k)?;
+        Some(rd32(&self.anims[a].seq, o + 8) as usize - o)
+    }
+
+    /// `func_002707C0`: a running anim stopped (the game's code: its owner's), off the scheduler.
+    pub fn stop(&mut self, host: &mut dyn Host, a: usize) {
+        self.stop_anim(host, a, false);
+    }
+
+    /// How many of the scheduler's tasks run an anim of this name.
+    pub fn task_count(&self, name: &str) -> usize {
+        self.tasks.iter().filter(|t| !t.remove && self.anim_name(t.anim).is_some_and(|n| n == name.as_bytes())).count()
+    }
+
     /// Whether any anim is on the scheduler.
     pub fn busy(&self) -> bool {
         !self.tasks.is_empty()

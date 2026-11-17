@@ -318,6 +318,24 @@ offline, precisely:
   box (LoadGameOnListBox);
 - a port record of that path (a pad script from a card holding the save) to hold them to.
 
+### The mission's ZAnim
+
+```bash
+# the port's record (socom-port, branch mstart: PLAT_ZANIM_REC=1 and PLAT_MS_PT=1 are on in the
+# script): ~3 h, ~2.6 GB, game-derived -- keep it out of every repository
+PAD=test/mstart_walk.pad RUN_TIMEOUT=12000 tools/mstart_record.sh ~/.cache/socom-mstart/rec18v \
+  8000:3,8300:3,8600:3,8900:3,9200:3,9500:3,9800:3,10100:3,10400:3,10700:3,11000:3,11300:3,11600:3,11900:3
+# every walk against the record: lines per anim and in order, the instances ([ms] I), the post
+# effect ([ms] Ep), the particle sources' settings ([pt] M); MZ_DT=shift / MZ_POST=stale the
+# negative controls, MZ_POST=zero the unset target as 0.0, MZ_FEED=hex,.. types fed, MZ_FEED_ANIMS
+cargo run --release -p client --example mzanim_replay -- ~/.cache/socom-mstart/rec18v
+TMPDIR=$HOME/.cache/tmp cargo test --release -p client --test mzanim_record -- --nocapture
+# the fields with the arrow and the post effect computed (MSTART_ZANIM=rec: the record's, lane M8's)
+SOCOM_ISO=... MSTART_FIELDS=~/.cache/socom-mstart/rec18v cargo run --release -p viewer -- \
+  --mission-from ~/.cache/socom-mstart/rec18v/run.log --out ~/.cache/socom-mstart/m9/r18
+cargo run --release -p client --example mzanim_dump -- draw_arrow     # ZAR=/run/czanim.zar: the common set
+```
+
 ### The GS
 
 ```bash
