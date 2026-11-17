@@ -38,3 +38,4 @@ pub mod replay;
 pub mod sense;
 pub mod stance;
 pub mod step;
+pub mod vis;
