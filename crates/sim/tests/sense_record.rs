@@ -2,14 +2,14 @@
 //! enemy's fade) and its alert raises ([`sim::alert`]: func_00558030 / func_00558440 from the record
 //! before each) against the port's records with lane S9's second trace (`[ai] <id> T` with the
 //! ` | ` groups, `[ai] A` with ` b ... ck .. md .. sa .. wl ..`): socom-port `PLAT_AI_TRACE=1
-//! PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh OUT test/sim_ai_meet3.pad`.
-//! SOCOM_SENSE_RECS (default ~/.cache/socom-ai/s9-meet{C,D}).
+//! PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh OUT test/sim_ai_meet4.pad` (after decomp 6b6c0d96: the camera's plane at the host's offset, traced).
+//! SOCOM_SENSE_RECS (default ~/.cache/socom-ai/s9-meet{E,F}).
 mod common;
 use sim::{alert, sense};
 
 fn recs() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    std::env::var("SOCOM_SENSE_RECS").unwrap_or_else(|_| ["s9-meetC", "s9-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"))
+    std::env::var("SOCOM_SENSE_RECS").unwrap_or_else(|_| ["s9-meetE", "s9-meetF"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"))
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn sense_record() {
                 Some((t.first()?.parse().ok()?, sim::record::hexf(t.get(2)?)?))
             })
             .collect();
-        let (mut fades, mut fades_same) = (0usize, 0usize);
+        let (mut fades, mut fades_same, mut fades_live, mut fades_neg) = (0usize, 0usize, 0usize, 0usize);
         for s in &senses {
             let e = per.entry(s.id).or_default();
             for t in &s.targets {
@@ -84,6 +84,13 @@ fn sense_record() {
                         {
                             fades += 1;
                             let (aw, v) = sense::fade(pv, dt);
+                            // a visibility not yet 0 (the rest fade 0 to 0); negative control: the decay -0.16
+                            if pv != 0.0 {
+                                fades_live += 1;
+                                if (-0.16f32 * pv * dt + pv).to_bits() != t.visibility.to_bits() {
+                                    fades_neg += 1;
+                                }
+                            }
                             if aw.to_bits() == t.aware.to_bits() && v.to_bits() == t.visibility.to_bits() {
                                 fades_same += 1;
                                 e[4] += 1;
@@ -96,7 +103,7 @@ fn sense_record() {
         }
         let seen_total: usize = per.values().map(|x| x[1]).sum();
         println!(
-            "{dir}: {} sensing passes; per SEAL [targets, perceived, agree, refused, fades agree]: {per:?}; fades {fades_same}/{fades}; perceived {seen_total}; negative control (the cone halved) changes {neg}; first {first:?}",
+            "{dir}: {} sensing passes; per SEAL [targets, perceived, agree, refused, fades agree]: {per:?}; fades {fades_same}/{fades} ({fades_live} from a visibility not 0; negative control -0.16 differs on {fades_neg}); perceived {seen_total}; negative control (the cone halved) changes {neg}; first {first:?}",
             senses.len()
         );
         assert!(!senses.is_empty(), "{dir}: no T lines with the perception's inputs");

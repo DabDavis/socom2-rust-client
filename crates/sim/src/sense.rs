@@ -11,9 +11,8 @@
 //! ground speed). A perceived target leaves the pass with its ray pending, an unperceived enemy
 //! with none: the record's ray flag is the answer.
 //!
-//! Refused: a turret target (its bits 2 and 0x10 are not traced), the camera's far plane (the
-//! range is the view range alone: the far plane is assumed the larger -- a frame where it is not
-//! would show as a difference). Not written: the ray itself (the DI pool, func_0060AA20's visibility
+//! Refused: a turret target (its bits 2 and 0x10 are not traced), a record without the camera's
+//! plane (`far`, the word at the host's 0xFC: MW's 0xEC, m_mid_plane). Not written: the ray itself (the DI pool, func_0060AA20's visibility
 //! from its hit), the threat (func_0060B7F0), OnSetTargetVisible's reactions, hearing (EventTick).
 use crate::record::hexf;
 
@@ -66,6 +65,9 @@ pub struct Sense {
     pub visrange: f32,
     pub team: u32,
     pub navy: bool,
+    /// the camera's plane _GetTargetPerception caps the range by (`far`: records after decomp
+    /// 6b6c0d96's trace); None in older records
+    pub far: Option<f32>,
     pub targets: Vec<Target>,
 }
 
@@ -86,7 +88,16 @@ pub fn perceives(s: &Sense, t: &Target, dozing: bool) -> Result<bool, &'static s
     if dozing {
         return Ok(false);
     }
-    let range = s.visrange * s.visrange;
+    let mut range = s.visrange * s.visrange;
+    match s.far {
+        Some(f) => {
+            let far = f * f;
+            if far < range {
+                range = far;
+            }
+        }
+        None => return Err("the camera's plane (not in the record)"),
+    }
     if !(t.dist_sq <= range) {
         return Ok(false);
     }
@@ -177,6 +188,7 @@ pub fn senses(log: &str) -> Vec<Sense> {
                 visrange: f(vr + 1)?,
                 team: u32::from_str_radix(t.get(at("tm")? + 1)?, 16).ok()?,
                 navy: t.get(at("ns")? + 1)? == &"1",
+                far: at("far").and_then(|i| f(i + 1)),
                 targets,
             })
         };
