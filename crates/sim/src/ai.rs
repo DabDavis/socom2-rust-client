@@ -1810,7 +1810,7 @@ pub fn drive_with(
         // before the frame's ramp, func_0056C550 -- the state stack's switch inside StateTick (teammate 5's AI
         // kind 3 -> the follow, s12-meet frame 578) or between the frames
         let entered = |from: u8, to: u8| from != to && matches!(to, 2 | 6);
-        if goals && (entered(p.mode, g.mode) || last_g_mode.is_some_and(|m| entered(m, p.mode))) {
+        if (entered(p.mode, g.mode) || last_g_mode.is_some_and(|m| entered(m, p.mode))) {
             prev = [0.0; 4];
             r.mode_zeroed += 1;
         }
@@ -1818,7 +1818,7 @@ pub fn drive_with(
         // PathFollowTick on a path still planning (mode 3, no points yet: the planner's): StopThrottles(false)
         // -- the throttles 0 -- then CreepTick(dT, true) (its k line); not a Navy SEAL's creep in mode 3
         // (PreTick's follow test). Walker 23, s12-meetC frame 2650
-        if goals && g.mode == 3 && g.path_len == 0 && p.bits & 2 == 0 && sf.ai_creep_first.is_some_and(|k| k.0) {
+        if g.mode == 3 && g.path_len == 0 && p.bits & 2 == 0 && sf.ai_creep_first.is_some_and(|k| k.0) {
             prev = [0.0; 4];
             r.planning_stops += 1;
         }
