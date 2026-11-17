@@ -25,6 +25,12 @@ pub struct Material {
     /// `m_opacity` (OPACITY; the constructor's and UNKNOWN's 1, PARTICLE_SYSTEM's 0): lane S11, the
     /// line of sight's (func_0060B120).
     pub opacity: f32,
+    /// Lane S24, what a projectile's bounce reads: `m_elasticity` (ELASTICITY_COEFF; the
+    /// constructor's 0, UNKNOWN's 0.3), UNDERWATER, `m_impact_radius_mod` (IMPACT_RADIUS_MOD; the
+    /// constructor's 1 -- the default's copy over the first entry leaves it out).
+    pub elasticity: f32,
+    pub underwater: bool,
+    pub impact_radius_mod: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -42,12 +48,15 @@ impl Materials {
             Material {
                 name: b"UNKNOWN".to_vec(),
                 opacity: 1.0,
+                elasticity: 0.3,
+                impact_radius_mod: 1.0,
                 ..Default::default()
             },
             Material {
                 name: b"PARTICLE_SYSTEM".to_vec(),
                 volumetric: true,
                 penetration: 1.0,
+                impact_radius_mod: 1.0,
                 ..Default::default()
             },
         ];
@@ -58,6 +67,7 @@ impl Materials {
             let mut m = Material {
                 name: name.to_vec(),
                 opacity: 1.0,
+                impact_radius_mod: 1.0,
                 ..Default::default()
             };
             let mut v = [0f32];
@@ -70,6 +80,13 @@ impl Materials {
             if rdr::find_real(item, b"PENETRATION", &mut v) {
                 m.penetration = v[0];
             }
+            if rdr::find_real(item, b"ELASTICITY_COEFF", &mut v) {
+                m.elasticity = v[0];
+            }
+            if rdr::find_real(item, b"IMPACT_RADIUS_MOD", &mut v) {
+                m.impact_radius_mod = v[0];
+            }
+            m.underwater = rdr::findtag(item, b"UNDERWATER").is_some();
             m.pickup = rdr::findtag(item, b"PICKUP").is_some();
             m.volumetric = rdr::findtag(item, b"VOLUMETRIC").is_some();
             m.liquid = rdr::findtag(item, b"LIQUID").is_some();
@@ -79,7 +96,10 @@ impl Materials {
         let index = |n: &[u8]| list.iter().rposition(|m| m.name == n).unwrap_or(0);
         let default = default_name.map_or(0, index);
         if default != 0 {
+            // (CMaterialEx::operator=: every field but the impact radius's modifier)
+            let keep = list[0].impact_radius_mod;
             list[0] = list[default].clone();
+            list[0].impact_radius_mod = keep;
         }
         Some(Materials { list, default })
     }
@@ -100,6 +120,12 @@ impl Materials {
             rdr::create(z.fetch(k)?)
         })?;
         Materials::read(&rdr, default_name)
+    }
+
+    /// `CMaterialExArray::ResolveMaterialIndex(name)`: the last index the name was listed under, 0
+    /// for none (lane S24: zwep::personMaterialId, CZWeapon::Open's).
+    pub fn resolve(&self, name: &[u8]) -> usize {
+        self.list.iter().rposition(|m| m.name == name).unwrap_or(0)
     }
 
     /// `IntersectStruct::GetMaterial` for a polygon's material byte: 0 is the default's index.
