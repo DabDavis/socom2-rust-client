@@ -1,6 +1,6 @@
 //! Lane S19: CAiSScript::Tick ([`sim::script`]) held to socom-port lane S19's `SS` lines: the script's words
 //! after (m_hold, m_held_once, m_mode, m_seq, m_5f, m_60) ours from the words before, every frame (chained frame to
-//! frame they part where ActivateSequence and the zanim's signals write the words between ticks: reported). SOCOM_SCRIPT_RECS (default ~/.cache/socom-ai/s19-meet{C,D}). Negative controls: the band's
+//! frame they part where ActivateSequence and the zanim's signals write the words between ticks: reported). SOCOM_SCRIPT_RECS (default ~/.cache/socom-ai/s19-meet{C,D}, and lane S21's s21-meet{C,D} with the `SA`/`SG`/`SV` lines). Negative controls: the band's
 //! wait not read, the hold not read.
 mod common;
 use sim::script;
@@ -9,7 +9,7 @@ use sim::script;
 fn ai_script() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_SCRIPT_RECS")
-        .unwrap_or_else(|_| ["s19-meetC", "s19-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("ai_script", &recs);
     let Some(mut disc) = oracle::disc() else {
         println!("SKIP: no disc");

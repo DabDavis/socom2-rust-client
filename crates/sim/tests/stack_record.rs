@@ -2,7 +2,7 @@
 //! controller's stack or a state's own, the stack and its words after it) and `[ai] <id> Q` lines (every
 //! CanPushAiState with what it decides from) -- socom-port lane S15: `RUN_TIMEOUT=1800 PLAT_FPE_TRAP=1
 //! PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_PT_TRACE=1 SIM=2 tools/sim_record.sh OUT
-//! test/sim_ai_meet5.pad`. SOCOM_STACK_RECS (default ~/.cache/socom-ai/s17-meet{C,D}). Records missing
+//! test/sim_ai_meet5.pad`. SOCOM_STACK_RECS (default ~/.cache/socom-ai/s17-meet{C,D}; lane S21: s21-meet{C,D}, with the `Wu` lines). Records missing
 //! fail unless SIM_ALLOW_SKIP=1.
 use sim::stack::{self, Stacks};
 mod common;
@@ -11,7 +11,7 @@ mod common;
 fn stack_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STACK_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("stack_record", &recs);
     let mut failed = Vec::new();
     for dir in recs.split(':') {
@@ -33,6 +33,10 @@ fn stack_record() {
         let (mut w_n, mut w_same, mut w_states, mut w_ca, mut w_v40, mut w_kinds, mut w_neg_ca, mut w_neg_hold, mut w_grp) =
             (0, 0, 0, 0, 0, 0, 0, 0, 0);
         let mut w_diff: Option<String> = None;
+        // and the word carried to each PreTick's entry (`p` lines' `ss`): ours from the last update
+        let mut m14_ours: std::collections::BTreeMap<u32, u32> = Default::default();
+        let (mut ss_n, mut ss_same) = (0, 0);
+        let mut ss_diff: Option<String> = None;
         for line in log.lines() {
             if let Some(r) = line.strip_prefix("[sim] F ") {
                 frame = r.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
@@ -126,6 +130,17 @@ fn stack_record() {
                         }
                     }
                 }
+                "p" if w_n > 0 => {
+                    let ss = t.iter().position(|x| *x == "ss").and_then(|i| u32::from_str_radix(t.get(i + 1)?, 16).ok());
+                    if let (Some(ss), Some(o)) = (ss, m14_ours.get(&id)) {
+                        ss_n += 1;
+                        if ss == *o {
+                            ss_same += 1;
+                        } else {
+                            ss_diff.get_or_insert(format!("f{frame} seal {id}: ours {o:x}, the p line's {ss:x}"));
+                        }
+                    }
+                }
                 "Wu" => {
                     let Some(w) = stack::parse_w(&t[1..]) else {
                         w_diff.get_or_insert(format!("f{frame} seal {id}: unparsed {rest}"));
@@ -168,6 +183,7 @@ fn stack_record() {
                         w_grp += 1;
                     }
                     let ours = stack::update_word(&w.states, w.focus, grp);
+                    m14_ours.insert(id, ours[2]);
                     if ours == w.after {
                         w_same += 1;
                     } else {
@@ -194,6 +210,10 @@ fn stack_record() {
                 failed.push(format!(
                     "{dir}: W {w_same}/{w_n}, kinds {w_kinds}, CanAttack {w_ca}/{w_states}, Virtual40 {w_v40}/{w_states}"
                 ));
+            }
+            println!("{dir}: the stack word at PreTick's entry (`ss`) ours from the last update: {ss_same}/{ss_n} first {ss_diff:?}");
+            if ss_same != ss_n {
+                failed.push(format!("{dir}: the stack word at the p lines {ss_same}/{ss_n}"));
             }
             if w_neg_ca == 0 {
                 failed.push(format!("{dir}: W's negative control (CanAttack all true) agrees everywhere"));

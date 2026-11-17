@@ -1684,6 +1684,8 @@ pub struct DriveReport {
     pub follow_disp: usize,
     pub follow_stops: usize,
     pub follow_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// lane S21: the hold's stops where SetHideLook was refused and the record ran no creep after it (its false, fed)
+    pub follow_hide_stops: usize,
     /// lane S12: mode-6 frames the alert tick took (no dispatch, mode 4's creep: the record's), whose
     /// creep stopped the throttles
     pub alert_creep_stops: usize,
@@ -1928,6 +1930,10 @@ pub fn drive_with(
                 // before the move: walker 23's level 2 dropped at s12-meetC frame 2512) and the line
                 // walk's raise inside the move
                 stamp: g.stamp,
+                // lane S21: the speed factor the follow set before the move (CAiSFollow::Tick's `s` lines, mode 6:
+                // teammate 3's 0.25 at s21-meetC frame 1747), the last -- other states' sets may come after the move
+                // (walker 23 at s17-meetC 2014, SEAL 6 at s19-meetC 1204, mode 3): not taken
+                speed: if p.mode == 6 && sf.follow.is_some() { sf.speeds.last().map_or(p.speed, |s| s.2) } else { p.speed },
                 ..p.clone()
             }
         } else {
@@ -2101,7 +2107,7 @@ pub fn drive_with(
                         leg_done: p.leg_done,
                         leg_dot: p.leg_dot,
                         strafe_time: p.strafe_time,
-                        speed: p.speed,
+                        speed: pg.speed,
                         thr: [prev[0], prev[1]],
                         last: p.path_len == 1,
                         cur_width: p.path_tail[0].1,
@@ -2157,7 +2163,7 @@ pub fn drive_with(
                     goal_pos: p.goal_pos,
                     goal_dir: p.goal_dir,
                     tolerance: p.tolerance,
-                    speed: p.speed,
+                    speed: pg.speed,
                     pos: [0.0; 3],
                     face: p.face,
                     thr: [prev[0], prev[1]],
@@ -2240,7 +2246,17 @@ pub fn drive_with(
                         ours = true;
                     }
                 }
-                Err(e) => *r.follow_refused.entry(e).or_default() += 1,
+                Err(e) => {
+                    *r.follow_refused.entry(e).or_default() += 1;
+                    // lane S21: SetHideLook's answer the record's (not written): no CreepTick after it (no `k` line)
+                    // is its false -- StopThrottles(false) (teammate 4 at s21-meetC frame 2134)
+                    if e == "SetHideLook" && sf.ai_creeps == 0 {
+                        r.follow_hide_stops += 1;
+                        goal = [0.0; 3];
+                        prev = [0.0; 4];
+                        ours = true;
+                    }
+                }
             }
         } else if let (true, true, 6, Some((walk, gp, gd))) = (goals, alert_on, p.mode, sf.ai_creep_first) {
             // mode 6 and the alert tick (func_00556370) answered true: PreTick ran mode 4's CreepTick(dT,

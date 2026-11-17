@@ -1,7 +1,7 @@
 //! Lane S17: CSealCtrl's goal and look calls ([`sim::goal`]) held to socom-port lane S17's `[ai] <id> G|H|X|l`
 //! lines (each call's words before and after, its answer and draws): every call replayed from the line's
 //! words before, ours after against the line's, bit for bit. SOCOM_GOAL_RECS (default
-//! ~/.cache/socom-ai/s17-meet{C,D} and s19-meet{C,D}). Lane S21: the goal and look mode carried frame to frame
+//! ~/.cache/socom-ai/s17-meet{C,D}, s19-meet{C,D}, s21-meet{C,D}). Lane S21: the goal and look mode carried frame to frame
 //! (each next `p` line held to ours, the move's own writes in). Negative controls: SetGoalDir's direction left unnormalised, SetDefaultLookParams' first wait not drawn.
 use sim::goal::{self, Call, Draws, GoalOp, LookOp};
 
@@ -9,7 +9,7 @@ use sim::goal::{self, Call, Draws, GoalOp, LookOp};
 fn goal_and_look_calls() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_GOAL_RECS").unwrap_or_else(|_| {
-        ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD"]
+        ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"]
             .map(|r| format!("{home}/.cache/socom-ai/{r}"))
             .join(":")
     });
