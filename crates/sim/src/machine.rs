@@ -87,6 +87,17 @@ pub struct Body {
     /// `m_wep_seq.Weight()` as Tick_0 reads it (the tick's input: the weapon-up's sequence is not
     /// written).
     pub wep_w: f32,
+    /// Lane S16: the blend overlay (`m_overlay`: `crate::overlay`) and whether the k line carried
+    /// it (socom-port lane S16's `ov` group: then `overlay` is this side's, not the record's);
+    /// func_005765F0's saves made here (the pose's: counted).
+    pub ov: Option<crate::overlay::BlendOverlay>,
+    pub ov_traced: bool,
+    pub ov_saves: u32,
+    /// The overlays begun here by type (for the report).
+    pub ov_begun: std::collections::BTreeMap<i32, u32>,
+    /// IsChangingWeapons(true) as Tick_0 leaves the top blend (the pose's weapon slots; `None`
+    /// refused there).
+    pub changing_now: Option<bool>,
 }
 
 /// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
@@ -204,6 +215,49 @@ impl Body {
                     let _n = int(nx())?;
                     b.stack.blends.push(bl);
                 }
+                "ov" => {
+                    b.ov_traced = true;
+                    let id = nx()?;
+                    if id == "-" {
+                        continue;
+                    }
+                    let id = id.parse::<i32>().ok()? as i16;
+                    let sid = int(nx())?;
+                    let arch = int(nx())?;
+                    let mut a = ActiveAnim::new(
+                        ScriptRef {
+                            arch: arch as u8,
+                            rdr: sid as u16,
+                        },
+                        id,
+                    );
+                    if sid < 0 {
+                        a.script = None;
+                    }
+                    a.wt = fl(nx())?;
+                    a.dfrac = fl(nx())?;
+                    a.tfrac = fl(nx())?;
+                    a.script_wt = fl(nx())?;
+                    a.frame = int(nx())? as i16;
+                    a.ffrac = fl(nx())?;
+                    a.playback = fl(nx())?;
+                    a.bit0 = int(nx())? != 0;
+                    a.bit1 = int(nx())? != 0;
+                    let trigger_t = fl(nx())?;
+                    let ovly_t = fl(nx())?;
+                    let state = int(nx())? as i16;
+                    let event = int(nx())? as i16;
+                    let cb = int(nx())? != 0;
+                    let cbt = fl(nx())?;
+                    b.ov = Some(crate::overlay::BlendOverlay {
+                        anim: a,
+                        trigger_t,
+                        ovly_t,
+                        state,
+                        event,
+                        callback: cb.then_some(blend::Callback { func: 0, tfrac: cbt }),
+                    });
+                }
                 "aa" => {
                     let id = int(nx())? as i16;
                     let sid = int(nx())?;
@@ -290,6 +344,43 @@ impl Body {
         c!(f68);
         c!(f6c);
         c!(turnip);
+        if o.ov_traced {
+            c!(overlay);
+            // lane S16: the overlay whole (its callback's function aside), and m_10d0 (its starts
+            // and ends set it)
+            let strip = |b: &Body| {
+                b.ov.clone().map(|mut x| {
+                    if let Some(c) = &mut x.callback {
+                        c.func = 0;
+                    }
+                    let f = |v: f32| v.to_bits();
+                    let a = &x.anim;
+                    format!(
+                        "{} {:?} {:x} {:x} {:x} {:x} {} {:x} {:x} {} {} {:x} {:x} {} {} {:?}",
+                        a.id,
+                        a.script.map(|s| (s.arch, s.rdr)),
+                        f(a.wt),
+                        f(a.dfrac),
+                        f(a.tfrac),
+                        f(a.script_wt),
+                        a.frame,
+                        f(a.ffrac),
+                        f(a.playback),
+                        a.bit0,
+                        a.bit1,
+                        f(x.trigger_t),
+                        f(x.ovly_t),
+                        x.state,
+                        x.event,
+                        x.callback.map(|c| f(c.tfrac))
+                    )
+                })
+            };
+            if strip(self) != strip(o) {
+                return Some(format!("the overlay {:?}, the port's {:?}", strip(self), strip(o)));
+            }
+            c!(m_10d0);
+        }
         None
     }
 }
@@ -508,6 +599,10 @@ pub trait Env {
     }
     /// What the world answered (rays cast, rays whose hits differ from a reference's, root tests
     /// taken from a reference): for the reports.
+    /// `func_005765F0` (lane S16): the twenty parts' poses saved -- the pose's (nothing without one).
+    fn save_overlay_parts(&mut self) -> R<()> {
+        Ok(())
+    }
     fn stats(&self) -> [usize; 3] {
         [0; 3]
     }
@@ -885,7 +980,9 @@ impl Body {
             return Ok(false);
         };
         if cx.common(common)?.blend_overlay {
-            return Err("a blend overlay (AddBlendOverlay): not written");
+            // lane S16: the overlay put in the blend's place (`crate::overlay`); SetLimp stays
+            self.clear_blend_overlay();
+            return self.add_blend_overlay(cx, ty);
         }
         let base = cx.base(ty);
         let base = self.for_item(cx, base)?;
@@ -2201,9 +2298,6 @@ impl Body {
         if self.stack.state == 8 {
             return Err("a dead SEAL");
         }
-        if self.overlay {
-            return Err("the body's overlay (a reload's or the swap's): not written");
-        }
         // (Tick reads the top blend's type before the jump: a jump's push skips the anim step's
         // end tests below)
         let ty0 = self.top()?.anim_type;
@@ -2233,41 +2327,48 @@ impl Body {
         if !looped {
             if ty == self.top()?.anim_type {
                 let mut moving = false;
+                // (lane S16: the blend's time and direction kept for the moving overlay)
+                let mut over: Option<(f32, bool)> = None;
                 let dead = self.top()?.state == 8;
                 if (self.can_interrupt(cx)? && !dead) || ty == 53 {
                     if !(self.m_240.abs() <= 0.1) || !(self.m_244.abs() <= 0.1) || !(self.m_23c.abs() <= 0.1) {
                         moving = true;
-                        let reload = [
-                            cx.t("RifleReload"),
-                            cx.t("RifleCrouchReload"),
-                            cx.t("RifleM203Reload"),
-                            cx.t("PistolReload"),
-                            cx.t("PistolCrouchReload"),
-                            53,
-                        ];
-                        if reload.contains(&(ty as i32)) {
-                            return Err("a reload's or the swap's move onto the moving overlay: not written");
-                        }
-                        if ty == 17 {
-                            // the carry let go: none here
-                        }
+                        let top = self.top()?;
+                        over = Some((top.tfrac, top.flags & flag::REVERSE != 0));
                     }
                 }
                 if !moving {
                     moving = self.check_anim(cx)?;
                 }
                 if moving {
+                    if over.is_some() && ty == 17 && self.fall.carry {
+                        return Err("a carry let go by the move (m_carry): not written");
+                    }
                     self.top_mut()?.ctrl = 0;
                     self.seal_anim(cx, env, moving)?;
+                    // a reload or the swap cut by the move goes on as the body's overlay (lane S16)
+                    if let Some((t, rifle)) = over {
+                        self.overlay_from_moving(cx, ty as i32, t, rifle)?;
+                    }
                 }
             }
         } else {
             self.seal_anim(cx, env, false)?;
         }
-        // func_0057A010(t, top->Propagate(dT, false)): the overlay's trigger (none: refused above);
+        // func_0057A010(t, top->Propagate(dT, false)): the overlay's trigger (lane S16: crate::overlay);
         // its argument's Propagate clears the top's hold (flag 8) though it keeps the fraction
         let (m, dt) = (cx.motion, self.m_2e0);
-        self.top_mut()?.propagate(m, dt, false)?;
+        let t = self.top()?.tfrac;
+        let t1 = self.top_mut()?.propagate(m, dt, false)?;
+        let saves = self.ov_saves;
+        let changed = self.overlay_trigger(cx, t, t1)?;
+        if self.ov_saves != saves {
+            env.save_overlay_parts()?;
+        }
+        if changed {
+            // SealTop, SealAnim(false): the swap's overlay made the item the pistol's
+            self.seal_anim(cx, env, false)?;
+        }
         Ok(())
     }
 
@@ -2278,8 +2379,15 @@ impl Body {
         if self.stack.top().is_none() {
             return Ok(());
         }
+        // func_00579EF0: the body's overlay run on (lane S16: crate::overlay)
+        let saves = self.ov_saves;
+        self.overlay_tick(cx)?;
+        if self.ov_saves != saves {
+            env.save_overlay_parts()?;
+        }
         // the item's overlays on each anim of the top blend (func_0058C9E0; lane S10: crate::kit)
         self.item_overlays(cx)?;
+        self.changing_now = self.is_changing_weapons(cx, true).ok();
         let m = cx.motion;
         let dt = self.m_2e0;
         let top = self.top_mut()?;
@@ -2338,6 +2446,8 @@ impl Body {
             self.run_parenting(cb.func)?;
             self.top_mut()?.callback = None;
         }
+        // the overlay's callback (lane S16)
+        self.overlay_callback_tick(cx)?;
         if self.is_current(cx, cx.t("EAE0")) {
             self.vel_m = [0.0; 3];
         }

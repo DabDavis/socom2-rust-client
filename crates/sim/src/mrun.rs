@@ -57,6 +57,14 @@ pub struct Report {
     pub d_n: usize,
     pub d_same: usize,
     pub first_d_diff: Option<(usize, String)>,
+    /// Lane S16: the weapon-up's weight this side's against the `b` line's `ws` (before Tick).
+    pub wep_n: usize,
+    pub wep_same: usize,
+    pub first_wep_diff: Option<(usize, String)>,
+    /// Lane S16: ticked frames ending with this side's blend overlay set, and the overlays begun
+    /// (by type).
+    pub ov_frames: usize,
+    pub ov_begun: BTreeMap<i32, u32>,
     pub refused: BTreeMap<&'static str, usize>,
     pub first_refused: Option<(usize, &'static str)>,
     /// Resynced runs: (first frame, frames run) of each stretch the machine ran on its own.
@@ -146,12 +154,16 @@ impl PoseEnv<'_, '_> {
             motion: self.motion,
             interpolate: self.interpolate,
             item: b.item as u8,
-            changing: false,
+            // (lane S16: IsChangingWeapons(true) as Tick_0 leaves the top blend)
+            changing: b.changing_now.ok_or("IsChangingWeapons for the pose (refused in Tick_0)")?,
         };
-        if b.item != 1 {
-            return Err("the pose with an item other than the rifle: not written");
+        if b.item != 1 && b.item != 2 {
+            return Err("the pose with an item other than the rifle or the pistol: not written");
         }
-        crate::pose::pose(&mut self.ps.bl, &cx, &mut self.ps.parts, top, b.overlay, b.animset & 8 != 0)
+        if b.overlay && b.ov.is_none() {
+            return Err("the body's overlay in the pose without its anim (a record without the ov group)");
+        }
+        crate::pose::pose(&mut self.ps.bl, &cx, &mut self.ps.parts, top, b.ov.as_ref(), b.animset & 8 != 0)
     }
     fn root(&self) -> R<[f32; 3]> {
         let i = crate::pose::named(&self.ps.parts, "skel_root").ok_or("no root")?;
@@ -186,6 +198,10 @@ impl Env for PoseEnv<'_, '_> {
             return Err(e);
         }
         self.root()
+    }
+    fn save_overlay_parts(&mut self) -> R<()> {
+        self.ps.parts.save_overlay_parts();
+        Ok(())
     }
     fn root_below(&mut self, b: &Body, y: f32) -> R<bool> {
         let mine = self.root()?[1] < y;
@@ -624,9 +640,17 @@ fn frame(
     }
     s.weapon_id = ka.weapon_id;
     s.wep_w = a.ws.as_ref().map_or(0.0, |w| w.wep_weight);
+    if let Some(w) = s.wep_weight() {
+        // lane S16: the weapon-up's weight this side's (WeaponsTick in PreTick changes it: taken
+        // again before Tick)
+        s.wep_w = w;
+    }
     s.alive = ka.alive;
     s.animset = ka.animset;
-    s.overlay = ka.overlay;
+    if !ka.ov_traced {
+        // (a record without lane S16's `ov` group: the overlay bit the record's)
+        s.overlay = ka.overlay;
+    }
     s.stunned = cut.stunned;
     // (m_curr_firepos as PreTick leaves it: the aim's, set at the last frame's end)
     s.firepos = a.pq.as_ref().map_or([0.0; 3], |q| q.firepos);
@@ -665,6 +689,14 @@ fn frame(
         s.reload_ask(cx, &pad.state)?;
         // the trigger (lane S14: SetTrigger by the Fire button held)
         s.trigger_tick(&pad.state);
+        // the weapon state by the trigger (lane S16: SetWeaponState; m_targetSum, the kit's scope and
+        // m_258's bit 0 the record's after PreTick)
+        let wa = f.kit[0].as_ref();
+        let may = wa.and_then(|k| k.trigger.as_ref()).is_some_and(|t| t.may_fire);
+        if let Some(w) = wa.and_then(|k| k.wep.as_ref()) {
+            let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
+            s.weapon_ctrl(f.dt, w.target_sum, w.zoomed && !g.binocs, may, gate)?;
+        }
         let saved0 = s.stack.saved;
         let inner = env_for(cx, a, f, 0, world);
         let out;
@@ -698,8 +730,13 @@ fn frame(
         out?;
         s.desired_stance = sa.desired_stance;
         s.peek_step()?;
-        // WeaponsTick's last call: the kit's PreTick (lane S10)
-        s.kit_pre_tick(cx)?;
+        // WeaponsTick (lane S16: the weapon-up), its last call the kit's PreTick (lane S10)
+        if s.weapons_tick(f.dt, may)? {
+            s.kit_pre_tick(cx)?;
+        }
+        if s.kit.wep.is_some() && !(cut.m_f7c <= 4.0) {
+            return Err("PreTick's m_f7c past 4 (the weapon put away, its sequence cleared): not written");
+        }
         // PreTick's cuts over this side's stack
         let top = s.stack.top().ok_or("an empty stack")?;
         let mut c = cut.clone();
@@ -738,6 +775,18 @@ fn frame(
         }
     }
     let tick = pre && b.switch == Some(true) && b.do_post_tick == Some(true);
+    if let Some(w) = s.wep_weight() {
+        s.wep_w = w;
+        if let Some(ws) = &b.ws {
+            r.wep_n += 1;
+            if w.to_bits() == ws.wep_weight.to_bits() {
+                r.wep_same += 1;
+            } else {
+                note(&mut r.first_wep_diff, f.n, || format!("m_wep_seq.Weight() {w:e}, the port's {:e}", ws.wep_weight));
+                diff.get_or_insert_with(|| format!("m_wep_seq.Weight() {w:e}, the port's {:e}", ws.wep_weight));
+            }
+        }
+    }
     if tick {
         r.ticked += 1;
         *cx.picks.borrow_mut() = picks(kb);
@@ -991,6 +1040,10 @@ fn frame(
             }
         }
         s.cnp_vel(cx)?;
+        if let Some(o) = &s.ov {
+            r.ov_frames += 1;
+            let _ = o;
+        }
         if dump {
             eprintln!("frame {} after tick: {s:#?}", f.n);
         }
@@ -1017,7 +1070,10 @@ fn frame(
         let d = f.phases[3].as_ref();
         let tr = f.kit[3].as_ref().and_then(|k| k.trigger.as_ref());
         let inp = crate::kit::FireInputs {
-            wep_w: d.and_then(|d| d.ws.as_ref()).map_or(s.wep_w, |w| w.wep_weight),
+            wep_w: match s.wep_weight() {
+                Some(w) => w,
+                None => d.and_then(|d| d.ws.as_ref()).map_or(s.wep_w, |w| w.wep_weight),
+            },
             firept: d.and_then(|d| d.ws.as_ref()).is_some_and(|w| w.firept),
             aim_valid: tr.is_some_and(|t| t.aim_valid),
             aim_dot: tr.and_then(|t| t.aim_dot),
@@ -1047,6 +1103,7 @@ fn frame(
             }
         }
     }
+    r.ov_begun = s.ov_begun.clone();
     if let Some(ke) = &f.machine[4] {
         if s.diff(ke).is_none() {
             r.e_same += 1;

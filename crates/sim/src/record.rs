@@ -328,6 +328,40 @@ pub struct KitLine {
     /// falling, 3 rising), `m_aim_point_valid`, `m_258`'s bit 0, func_005DEE90 (the aim's direction
     /// against its goal) and `m_infiniteammo` (the last two when printed).
     pub trigger: Option<KitTrigger>,
+    /// Lane S16's `ws` group: the weapon-up's state.
+    pub wep: Option<KitWep>,
+    /// Lane S16's `am` group: the aim.
+    pub aim: Option<KitAim>,
+}
+
+/// A [`KitLine`]'s `ws` group (socom-port lane S16): `m_weapon_state`, `m_wep_seq` (up, hold, down,
+/// current), the wait's times (MW 0xEE4-0xEF0: up, hold, down, their sum), the controller's
+/// `m_wep_state` timer (min, range, timer: `None` without a controller), `m_targetSum` and the kit's
+/// IsZoomed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitWep {
+    pub state: u32,
+    pub seq: [f32; 4],
+    pub times: [f32; 4],
+    pub timer: Option<[f32; 3]>,
+    pub target_sum: u32,
+    pub zoomed: bool,
+}
+
+/// A [`KitLine`]'s `am` group (socom-port lane S16): `m_have_aim_norm`, the aim goal's flag,
+/// `m_aim_dir`, `m_aim_goal`, the aim point (`m_1458`), the reticle's point (`m_1464`), the aim
+/// normal (`m_1470`), `m_curr_aimpt` set, `m_curr_aimpos`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KitAim {
+    pub have_norm: bool,
+    pub goal_valid: bool,
+    pub dir: [f32; 3],
+    pub goal: [f32; 3],
+    pub point: [f32; 3],
+    pub reticle: [f32; 3],
+    pub norm: [f32; 3],
+    pub aimpt: bool,
+    pub aimpos: [f32; 3],
 }
 
 /// A [`KitLine`]'s `tr` group.
@@ -365,6 +399,8 @@ fn kit_line(t: &[&str]) -> Option<KitLine> {
         tracer_count: i(10)?,
         items: vec![],
         trigger: None,
+        wep: None,
+        aim: None,
     };
     let mut k = 11;
     while t.get(k) == Some(&"i") {
@@ -387,6 +423,34 @@ fn kit_line(t: &[&str]) -> Option<KitLine> {
             may_fire: i(k + 3)? != 0,
             aim_dot: t.get(k + 4).and_then(|x| hexf(x)),
             infinite: i(k + 5).map(|v| v != 0),
+        });
+        k += 6;
+    }
+    let f = |k: usize| hexf(t.get(k)?);
+    let v3 = |k: usize| Some([f(k)?, f(k + 1)?, f(k + 2)?]);
+    if t.get(k) == Some(&"ws") {
+        let u = |k: usize| t.get(k)?.parse::<u32>().ok();
+        l.wep = Some(KitWep {
+            state: u(k + 1)?,
+            seq: [f(k + 2)?, f(k + 3)?, f(k + 4)?, f(k + 5)?],
+            times: [f(k + 6)?, f(k + 7)?, f(k + 8)?, f(k + 9)?],
+            timer: (|| Some([f(k + 10)?, f(k + 11)?, f(k + 12)?]))(),
+            target_sum: u(k + 13).unwrap_or(0),
+            zoomed: i(k + 14).is_some_and(|v| v != 0),
+        });
+        k += 15;
+    }
+    if t.get(k) == Some(&"am") {
+        l.aim = Some(KitAim {
+            have_norm: i(k + 1)? != 0,
+            goal_valid: i(k + 2)? != 0,
+            dir: v3(k + 3)?,
+            goal: v3(k + 6)?,
+            point: v3(k + 9)?,
+            reticle: v3(k + 12)?,
+            norm: v3(k + 15)?,
+            aimpt: i(k + 18)? != 0,
+            aimpos: v3(k + 19)?,
         });
     }
     Some(l)
