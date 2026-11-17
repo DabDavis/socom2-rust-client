@@ -1031,6 +1031,15 @@ pub struct SealFrame {
     pub collide: Option<crate::players::Call>,
     /// lane S9: the alert raises this AI made this frame (`[ai] A 1|2` with the before group), in order
     pub raises: Vec<crate::alert::Raise>,
+    /// lane S12: CSealCtrlAi::CreepTick's first entry this frame (`k`): walk, goal point valid, goal
+    /// direction valid -- its inputs
+    pub ai_creep_first: Option<(bool, bool, bool)>,
+    /// lane S12: CAiSFollow::Tick on its return (`[ai] <id> F`), the last this frame
+    pub follow: Option<crate::follow::FollowLine>,
+    /// lane S12: func_005FAE70's entry (`[ai] <id> f`): follow on top, m_7c, m_7d, goal point valid
+    pub follow_disp: Option<(bool, bool, bool, bool)>,
+    /// lane S12: each speed factor set (`[ai] <id> s`): t, m_speed before, after
+    pub speeds: Vec<(f32, f32, f32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1145,7 +1154,29 @@ pub fn parse(log: &str) -> AiRecord {
                     sf.occ = occ.iter().filter(|e| *e.1).map(|e| *e.0).collect();
                 }
                 "g" => sf.g = group(&t[2..]),
-                "k" => sf.ai_creeps += 1,
+                "k" => {
+                    sf.ai_creeps += 1;
+                    if sf.ai_creep_first.is_none() && t.len() >= 5 {
+                        let b = |k: usize| t.get(k) == Some(&"1");
+                        sf.ai_creep_first = Some((b(2), b(3), b(4)));
+                    }
+                }
+                "F" => sf.follow = crate::follow::parse_f(&t[2..]),
+                "f" => {
+                    let b = |k: usize| t.get(k) == Some(&"1");
+                    if t.len() >= 6 {
+                        sf.follow_disp = Some((b(2), b(3), b(4), b(5)));
+                    }
+                }
+                "s" => {
+                    if let (Some(a), Some(b), Some(c)) = (
+                        t.get(2).and_then(|x| hexf(x)),
+                        t.get(3).and_then(|x| hexf(x)),
+                        t.get(4).and_then(|x| hexf(x)),
+                    ) {
+                        sf.speeds.push((a, b, c));
+                    }
+                }
                 "v" => {
                     if let (Some(tl), Some(v)) = (t.get(2), t.get(3).and_then(|x| u32::from_str_radix(x, 16).ok())) {
                         sf.veh.push((*tl == "1", v));
@@ -1482,6 +1513,15 @@ pub fn leg_in_of(p: &Group, sf: &SealFrame, thr: [f32; 2]) -> LegIn {
 #[derive(Clone, Debug, Default)]
 pub struct DriveReport {
     pub frames: usize,
+    /// lane S12: frames the follow's dispatch (func_005FAE70, `[ai] f`) decided: the throttles stopped
+    /// (a creep with no goal: CSealCtrlAi::CreepTick's StopThrottles, or the hold's own), and why a
+    /// dispatch was refused
+    pub follow_disp: usize,
+    pub follow_stops: usize,
+    pub follow_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// lane S12: mode-6 frames the alert tick took (no dispatch, mode 4's creep: the record's), whose
+    /// creep stopped the throttles
+    pub alert_creep_stops: usize,
     /// the controller's throttles run free (this side's goals where written -- the leg walk, the
     /// creep -- else the record's `thg`, each frame's ramp from this side's last) against the `a` line's
     pub thr_same: usize,
@@ -1773,6 +1813,42 @@ pub fn drive_with(
                     goal = t;
                     ours = true;
                 }
+            }
+        }
+        // lane S12: the follow's dispatch (mode 6: func_005FAE70 after CAiSFollow::Tick) -- a creep with
+        // neither goal valid, or the hold with the master not seeing, stops the throttles outright
+        if let (true, Some((has, creep, hold, gpv))) = (goals, sf.follow_disp) {
+            // MasterSees is true unless the master is the player (func_005FD150's sight test, not
+            // written): the master an AI when the record traces it as one this frame
+            let af = by_n.get(&f.n);
+            let sees = sf
+                .follow
+                .as_ref()
+                .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true));
+            match crate::follow::dispatch(has, creep, hold, gpv, sees, None) {
+                Ok(m) => {
+                    r.follow_disp += 1;
+                    let creeping = matches!(m, crate::follow::Move::Creep { .. } | crate::follow::Move::HideCreep);
+                    // the goal as CSealCtrlAi::CreepTick found it (its `k` line: the creep may clear it after)
+                    let (gp, gd) = sf.ai_creep_first.map_or((p.pos_valid, p.dir_valid), |k| (k.1, k.2));
+                    if m == crate::follow::Move::Stop || (creeping && crate::follow::creep_stops(gp, gd)) {
+                        r.follow_stops += 1;
+                        goal = [0.0; 3];
+                        prev = [0.0; 4];
+                        ours = true;
+                    }
+                }
+                Err(e) => *r.follow_refused.entry(e).or_default() += 1,
+            }
+        } else if let (true, None, 6, Some((walk, gp, gd))) = (goals, sf.follow_disp, p.mode, sf.ai_creep_first) {
+            // mode 6 with no dispatch: the alert tick (func_00556370, not written) answered true and
+            // PreTick ran mode 4's CreepTick(dT, false) instead -- that it did is the record's (the `k`
+            // line with no `f`); with neither goal valid CSealCtrlAi::CreepTick stops the throttles
+            if !walk && sf.creeps == 0 && crate::follow::creep_stops(gp, gd) {
+                r.alert_creep_stops += 1;
+                goal = [0.0; 3];
+                prev = [0.0; 4];
+                ours = true;
             }
         }
         if ours {
