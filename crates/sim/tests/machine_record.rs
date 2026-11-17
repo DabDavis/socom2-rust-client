@@ -33,7 +33,11 @@ fn machine_records() {
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
-    let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+    let mut sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+    // (lane S10: DefineFPAnims -- the pistol's and the first-person variants -- with the AnimTypes
+    // statics InitializeAnimNames sets, read off OVL2; the kit modelled)
+    let vars = sim::kit::item_variants(&mut sets, &ovl.zsealetc).expect("the item variants");
+    sim::mrun::set_kit(std::env::var("SIM_KIT").as_deref() != Ok("0"));
     let (ease, water) = machine::dynamics(&mut files).expect("dynamics.rdr");
     // the slacks: OVL1 data 0x3F3428 and 0x3F3420
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
@@ -49,6 +53,14 @@ fn machine_records() {
         // the player's set (character.rdr's SEAL types: "Seal anim set" first)
         let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
         let csl = rec.types["CrouchStrafeLeft"];
+        // the decoded statics against the record's T line, then the rest added
+        let mut types = rec.types.clone();
+        for (k, v) in &vars {
+            if let Some(t) = rec.types.get(k) {
+                assert_eq!(t, v, "{dir}: the static {k}: InitializeAnimNames' {v}, the record's {t}");
+            }
+            types.entry(k.clone()).or_insert(*v);
+        }
         assert_eq!(
             rec.slack.map(|s| (s.0.to_bits(), s.1.to_bits())),
             Some((slack.to_bits(), slack_t.to_bits())),
@@ -89,7 +101,7 @@ fn machine_records() {
             sets: &sets,
             set,
             moves: sets.move_blends(set, &motion, csl),
-            types: rec.types.clone(),
+            types,
             slack,
             slack_t,
             ease,

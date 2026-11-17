@@ -81,6 +81,12 @@ pub struct Body {
     /// Lane S8: the jump's and the fall's state (the record's `fl` and `pq` groups; the tick's
     /// inputs until the fall is written here).
     pub fall: Fall,
+    /// Lane S10: the player's kit as the hot swap and the reload read it (`crate::kit`; off for a
+    /// body the caller gives none -- the AI's).
+    pub kit: crate::kit::Kit,
+    /// `m_wep_seq.Weight()` as Tick_0 reads it (the tick's input: the weapon-up's sequence is not
+    /// written).
+    pub wep_w: f32,
 }
 
 /// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
@@ -253,6 +259,7 @@ impl Body {
         c!(was_turning);
         c!(limp);
         c!(curblend);
+        c!(item);
         c!(quadrant);
         c!(lastquadrant);
         c!(last_foot);
@@ -425,11 +432,11 @@ impl Ctx<'_> {
     pub(crate) fn t(&self, name: &str) -> i32 {
         self.types.get(name).copied().unwrap_or(-2)
     }
-    fn base(&self, ty: i32) -> i32 {
+    pub(crate) fn base(&self, ty: i32) -> i32 {
         self.sets.base_anim(self.set, ty)
     }
     /// `GetScript(type, kind)`; a weighted draw from [`Ctx::picks`].
-    fn script(&self, ty: i32, kind: i32) -> R<Option<ScriptRef>> {
+    pub(crate) fn script(&self, ty: i32, kind: i32) -> R<Option<ScriptRef>> {
         if self.draws.borrow().is_some() && self.sets.weighted(self.set, ty, kind) {
             let mut d = self.draws.borrow_mut();
             let d = d.as_mut().unwrap();
@@ -510,13 +517,14 @@ const CROUCH: i32 = 1;
 const PRONE: i32 = 2;
 /// `STANCE_PRONE` as ClearStack sets `m_desiredStance` (the peek's "none").
 const STANCE_NONE: i32 = 2;
-const ITEM_RIFLE: i32 = 1;
+pub(crate) const ITEM_RIFLE: i32 = 1;
+pub(crate) const ITEM_PISTOL: i32 = 2;
 
 impl Body {
-    fn top(&self) -> R<&Blend> {
+    pub(crate) fn top(&self) -> R<&Blend> {
         self.stack.top().ok_or("an empty stack")
     }
-    fn top_mut(&mut self) -> R<&mut Blend> {
+    pub(crate) fn top_mut(&mut self) -> R<&mut Blend> {
         self.stack.top_mut().ok_or("an empty stack")
     }
     fn count(&self) -> usize {
@@ -543,7 +551,7 @@ impl Body {
     }
 
     /// `func_0058C820(type, item)`: the rifle's base type (the type itself when none).
-    fn for_item(&self, cx: &Ctx, ty: i32) -> R<i32> {
+    pub(crate) fn for_item(&self, cx: &Ctx, ty: i32) -> R<i32> {
         let item = if self.item != 1 && self.item != 2 {
             match self.stack.blends.first() {
                 Some(b) if b.anim_type == 1 => ITEM_RIFLE,
@@ -554,7 +562,12 @@ impl Body {
             self.item
         };
         if item != ITEM_RIFLE {
-            return Err("the pistol's anim types (TypeBit1, CAnimsByFP::PistolAnim): not written");
+            // the pistol's own where the set marks the type (TypeBit1), else the type
+            let mut r = -1;
+            if cx.sets.type_bit1(cx.set, ty)? {
+                r = cx.sets.pistol_anim(cx.set, ty)?;
+            }
+            return Ok(if r >= 0 { r } else { ty });
         }
         let b = cx.base(ty);
         Ok(if b >= 0 { b } else { ty })
@@ -877,7 +890,7 @@ impl Body {
     /// `func_00588BC0(type, state, flag, kind)`: an anim pushed -- the type for the item, the
     /// blends it replaces popped, the push, the base anim kept in `m_curblend`, reversed when asked,
     /// a pistol anim's callback timed. False when refused by the game (nothing pushed).
-    fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
+    pub(crate) fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
         self.limp = true;
         if !self.can_go_on(cx)? {
             self.limp = false;
@@ -1328,7 +1341,7 @@ impl Body {
     // ---- Tick's anim step
 
     /// `CanInterrupt()`.
-    fn can_interrupt(&self, cx: &Ctx) -> R<bool> {
+    pub(crate) fn can_interrupt(&self, cx: &Ctx) -> R<bool> {
         let top = self.top()?;
         if top.is_done(cx.motion, self.m_2e0)? {
             return Ok(false);
@@ -1365,10 +1378,15 @@ impl Body {
         if top.ctrl == 2 {
             return Ok(false);
         }
+        let back = top.flags & flag::REVERSE != 0;
         match top.rep().id {
-            44 | 53 | 54 | 55 => return Err("CheckAnim's end of 44 or the pistol's 53-55: not written"),
+            44 => return Err("CheckAnim's end of 44 (func_005B3890): not written"),
+            // lane S10: the swap's end -- back to the rifle (func_005A60D0(1, 0)) or on with the
+            // pistol (func_005A60D0(2, 0): the rifle stowed, the parts' work)
+            53..=55 => self.change_mode(cx, if back { 1 } else { 2 })?,
             _ => {}
         }
+        let top = self.top()?;
         if top.m_20 {
             return Err("a climb blend's end (func_005781C0): not written");
         }
@@ -1385,8 +1403,13 @@ impl Body {
                 return Ok(false);
             }
         }
-        if self.top()?.callback.is_some() {
-            return Err("a blend's callback run at its end (the pistol's parenting): not written");
+        if let Some(cb) = self.top()?.callback {
+            // RunCallback (lane S10: the weapons' parenting), then CheckAnim's answer so far: true
+            // only past a stab's or a restraint's end
+            self.run_parenting(cb.func)?;
+            self.top_mut()?.callback = None;
+            let r = self.is_current(cx, cx.t("Stab")) || self.is_current(cx, cx.t("ApplyRestraints"));
+            return Ok(r);
         }
         Ok(true)
     }
@@ -2269,9 +2292,8 @@ impl Body {
         if self.stack.top().is_none() {
             return Ok(());
         }
-        if self.item != ITEM_RIFLE {
-            return Err("Tick_0's item overlays for the pistol (func_0058C9E0): not written");
-        }
+        // the item's overlays on each anim of the top blend (func_0058C9E0; lane S10: crate::kit)
+        self.item_overlays(cx)?;
         let m = cx.motion;
         let dt = self.m_2e0;
         let top = self.top_mut()?;
@@ -2325,7 +2347,10 @@ impl Body {
         if let Some(cb) = top.callback
             && top.is_trigger_time(cb.tfrac, t0, t1)
         {
-            return Err("a blend's callback run (the pistol's parenting): not written");
+            // RunCallback: the weapons' parenting (lane S10: crate::kit -- the parts' work only),
+            // then the callback cleared
+            self.run_parenting(cb.func)?;
+            self.top_mut()?.callback = None;
         }
         if self.is_current(cx, cx.t("EAE0")) {
             self.vel_m = [0.0; 3];

@@ -454,6 +454,16 @@ pub struct FallDyn {
     pub land_hard_fall_rate: f32,
 }
 
+thread_local! {
+    static KIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane S10: the player's kit modelled (`crate::kit::Kit::rifle_pistol`, its buttons from the
+/// record's layout) from the run's first taken frame on.
+pub fn set_kit(on: bool) {
+    KIT.with(|c| c.set(on));
+}
+
 /// Lane S8: the dynamics for the jump and the fall -- set, every ticked frame of a record with the
 /// `fl` group runs PostCheckDIDown here (the fall's state the record's at Tick's start); unset, a
 /// jump asked or an airborne SEAL is refused.
@@ -588,8 +598,12 @@ fn frame(
     s.m_2e0 = a.mv.as_ref().map_or(f.dt, |m| m.m_2e0);
     s.inwater = ka.inwater;
     s.waterdepth = ka.waterdepth;
-    s.item = ka.item;
+    if !s.kit.on {
+        // (lane S10: with the kit modelled the item is the body's own)
+        s.item = ka.item;
+    }
     s.weapon_id = ka.weapon_id;
+    s.wep_w = a.ws.as_ref().map_or(0.0, |w| w.wep_weight);
     s.alive = ka.alive;
     s.animset = ka.animset;
     s.overlay = ka.overlay;
@@ -623,6 +637,8 @@ fn frame(
     let pre = a.do_post_tick == Some(true);
     if pre {
         r.pre += 1;
+        // the controller's PreTick: the hot swaps (lane S10)
+        s.hot_swap(cx, &pad.state, g.zoom > 1.01 || g.scope || g.binocs)?;
         let saved0 = s.stack.saved;
         let inner = env_for(cx, a, f, 0, world);
         let out;
@@ -656,6 +672,8 @@ fn frame(
         out?;
         s.desired_stance = sa.desired_stance;
         s.peek_step()?;
+        // WeaponsTick's last call: the kit's PreTick (lane S10)
+        s.kit_pre_tick(cx)?;
         // PreTick's cuts over this side's stack
         let top = s.stack.top().ok_or("an empty stack")?;
         let mut c = cut.clone();
@@ -1033,6 +1051,12 @@ fn run_with_turn(
             state = prev.and_then(|p| take(p, cx.motion));
             if state.is_some() {
                 stretch = Some((f.n, 0));
+            }
+            if KIT.with(|c| c.get())
+                && let Some(st) = &mut state
+                && let Some(b) = rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of)
+            {
+                st.0.kit = crate::kit::Kit::rifle_pistol(st.0.item - 1, b);
             }
             if posed && let Some(st) = &mut state {
                 // the parts as the record's last frame left them

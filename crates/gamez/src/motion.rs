@@ -65,6 +65,9 @@ pub struct Tuning {
     pub scale: f32,
     pub blend_time: f32,
     pub no_interrupt: f32,
+    /// `m_2c`: motion.rdr's `NoFire` (CanFire's fire point: its value, 1 bare, 0 absent; -1 a
+    /// script motion.rdr does not name).
+    pub no_fire: f32,
     pub flag7: bool,
     pub vertical: bool,
     pub speed_a: f32,
@@ -93,6 +96,7 @@ impl Default for Tuning {
             scale: 1.0,
             blend_time: -1.0,
             no_interrupt: -1.0,
+            no_fire: -1.0,
             flag7: false,
             vertical: false,
             speed_a: 0.0,
@@ -457,6 +461,11 @@ fn tuning(anim: &Value, c: &Common, id: i32, maxv: f32, real: &dyn Fn(&[u8]) -> 
             }
             rdr::Found::Value(v) => Some(if v.count() > 0 { Some(v.item(0).map_or(0.0, |x| x.real())) } else { None }),
         }
+    };
+    t.no_fire = match first(b"NoFire") {
+        Some(Some(r)) => r,
+        Some(None) => 1.0,
+        None => 0.0,
     };
     t.no_interrupt = match first(b"NoInterrupt") {
         Some(Some(r)) => r,
