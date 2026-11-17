@@ -6,10 +6,11 @@
 //! `[sim] A<p|u|w|q>` lines (socom-port lane S18: SetAimPointW, UpdateAimDir, AimWeapon,
 //! UpdateAimParams with the aim's state before and after each).
 //!
-//! What it reads: the reticle's point and normal the camera's CheckDIShoot hands SetAimPointW (its
-//! ray through the world: the record's), the body's place, quaternion and state, its posed parts
-//! (`crate::pose::Parts`: PartInSpace of the gear part in hand) and the weapon model's
-//! `aimpoint` / `firepoint` nodes' translations.
+//! What it reads: the reticle's point and normal the camera's CheckDIShoot hands SetAimPointW (lane
+//! S20: `crate::shoot`, its ray through the world), the body's place, quaternion and state, its posed
+//! parts (`crate::pose::Parts`: PartInSpace of the gear part in hand) and the weapon model's
+//! `aimpoint` / `firepoint` nodes' translations (lane S20: [`Points`], off the kit's weapon models);
+//! prone, the camera's z axis and the ground's normal (AimAttainable).
 
 use crate::body::{Quat, Vu0};
 use crate::pose::Parts;
@@ -21,7 +22,7 @@ thread_local! {
 }
 
 /// A negative control for the tests: 1 UpdateAimDir keeps the aim point's own x and z (the game
-/// takes the body's); 0 none.
+/// takes the body's); 2 (lane S20) the prone aim always attainable; 0 none.
 pub fn set_control(k: u8) {
     CONTROL.with(|c| c.set(k));
 }
@@ -111,6 +112,11 @@ pub struct Body {
     /// PeekBaseState() (state 3's base).
     pub base_state: i32,
     pub vel_m: P,
+    /// Lane S20, for the prone aim (AimAttainable): the camera's z axis (`m_matrix` row 2, the
+    /// camera node's +0x20) and the ground's normal under the SEAL (`m_1344`). `None`: not known
+    /// (a prone UpdateAimDir refused).
+    pub cam_z: Option<P>,
+    pub ground: Option<P>,
 }
 
 /// CPnt3D::Normalize: unchanged when zero.
@@ -325,8 +331,25 @@ impl Aim {
         let d = [pt[0] - aimpos[0], pt[1] - aimpos[1], pt[2] - aimpos[2]];
         let mut dir = normalize(vu0.apply(&q, d).ok_or("CQuat::Apply")?);
         if b.state == 2 || (b.state == 3 && b.base_state == 2) {
-            let _ = &mut dir;
-            return Err("UpdateAimDir prone (AimAttainable: the camera's direction): not written");
+            // (lane S20) AimAttainable: still, the camera's reversed z against the ground's normal
+            // within the prone pitch's sines -- else the aim's point, normal and reticle put back
+            let v = b.vel_m;
+            if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 0.001 {
+                let (Some(c), Some(g)) = (b.cam_z, b.ground) else {
+                    return Err("UpdateAimDir prone without the camera's direction or the ground's normal");
+                };
+                let p = [-c[0], -c[1], -c[2]];
+                let d = p[0] * g[0] + p[1] * g[1] + p[2] * g[2];
+                if CONTROL.with(|c| c.get()) != 2 && (d < lim.cos_prone_min_pitch || !(d <= lim.cos_prone_max_pitch)) {
+                    self.point = self.prev_point;
+                    self.norm = self.prev_norm;
+                    self.reticle = self.prev_reticle;
+                    self.have_norm = self.prev_have_norm;
+                }
+            }
+            let pt = self.reticle;
+            let d = [pt[0] - aimpos[0], pt[1] - aimpos[1], pt[2] - aimpos[2]];
+            dir = normalize(vu0.apply(&q, d).ok_or("CQuat::Apply")?);
         }
         self.calc_aim_goal(vu0, lim, b, dir)
     }
@@ -419,9 +442,9 @@ impl Aim {
                 a + b + d
             }))
         };
-        // (the nodes looked up by name the first time: GetFirepointNode)
-        self.aimpt |= aim.is_some();
-        self.firept |= fire.is_some();
+        // (the nodes looked up by name the first time: GetFirepointNode -- the pointers kept)
+        self.aimpt = aim.is_some();
+        self.firept = fire.is_some();
         if let Some(o) = aim {
             self.aimpos = place(vu0, o)?;
         }
@@ -429,5 +452,50 @@ impl Aim {
             self.firepos = place(vu0, o)?;
         }
         Ok(())
+    }
+}
+
+/// The weapon models' aim and fire points (lane S20): for each fire class, the node of the gear
+/// part the kit hangs its item on (`m_item_gear[fc].m_part->m_node`: ReParentToRifle /
+/// ReParentToPistol hang the first primary's, pistol's and launcher's `CZKit::InitItemModel`
+/// instance there) and its direct children `aimpoint` and `firepoint` (`CNode::FindChild(name,
+/// false)`): their translations (`m_matrix` row 3). `None` where the class has no part or model,
+/// or the model no such child -- GetFirepointNode's null.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Points {
+    pub by_fc: [[Option<P>; 2]; 5],
+}
+
+impl Points {
+    /// From the kit's items' ids (`items`, -1 empty), each id's model name (`model`: zweapon.rdr's
+    /// `ModelName`) and the world's models: the first item of fire class 1, 2 and 4 (GetPrimaryIndex,
+    /// GetSecondaryIndex, GetClass145Index). The instance at the origin is the model's node and
+    /// children as they are (CreateInstance copies them).
+    pub fn read(assets: &gamez::world::Assets, items: &[i32], model: &dyn Fn(u8) -> Option<Vec<u8>>) -> Points {
+        let mut p = Points::default();
+        for fc in [1u8, 2, 4] {
+            let Some(id) = items.iter().find(|&&i| i >= 0 && gamez::chars::fire_class(i as u8) == fc) else { continue };
+            let Some(name) = model(*id as u8) else { continue };
+            let Some((l, m)) = assets.find_model(&name) else { continue };
+            let node = &assets.libs[l].models[m].node;
+            for (k, n) in [b"aimpoint".as_slice(), b"firepoint"].iter().enumerate() {
+                p.by_fc[fc as usize][k] = node.children.iter().find(|c| c.name == *n).map(|c| {
+                    let m = c.matrix();
+                    [m[12], m[13], m[14]]
+                });
+            }
+        }
+        p
+    }
+
+    /// `GetFirepointNode(name)` with the kit's current fire class: the class whose node it is
+    /// (`which` 0 the aim point, 1 the fire point), or none.
+    pub fn lookup(&self, fc: u8, which: usize) -> Option<u8> {
+        self.by_fc.get(fc as usize).and_then(|c| c[which]).map(|_| fc)
+    }
+
+    /// The translation of a looked-up node.
+    pub fn node(&self, at: Option<u8>, which: usize) -> Option<P> {
+        at.and_then(|fc| self.by_fc[fc as usize][which])
     }
 }

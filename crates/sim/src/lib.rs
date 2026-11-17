@@ -43,6 +43,7 @@ pub mod pursue;
 pub mod record;
 pub mod replay;
 pub mod scan;
+pub mod shoot;
 pub mod script;
 pub mod sense;
 pub mod stack;

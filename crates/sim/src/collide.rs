@@ -219,6 +219,21 @@ impl<'w> Collide<'w> {
         }
     }
 
+    /// Whether a node of that name is in this world (its tree or a library model's): a hit on
+    /// any other is the mission's (a SEAL's, an entity's).
+    pub fn knows(&self, name: &[u8]) -> bool {
+        let mut found = false;
+        self.world.tree.walk(&mut |n| found |= n.name == name);
+        for l in &self.assets.libs {
+            for m in &l.models {
+                if !found {
+                    m.node.walk(&mut |n| found |= n.name == name);
+                }
+            }
+        }
+        found
+    }
+
     fn top(&self) -> &M44 {
         self.stack.last().unwrap()
     }

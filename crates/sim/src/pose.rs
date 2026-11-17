@@ -132,6 +132,7 @@ impl Parts {
             SaveOverlay => self.save_overlay_parts(),
             NoWeapon => self.slots[WEAPON] = None,
             Unknown => return Err("a blend's callback taken from the record (its function not traced)"),
+            FindPoints(_) => {}
             Hang(item, h) => {
                 let i = self.item_part(item)?;
                 let to = self

@@ -307,6 +307,96 @@ pub struct Frame {
     /// Lane S18's `A<p|u|w|q>` lines (socom-port lane S18): SetAimPointW, UpdateAimDir, AimWeapon
     /// and UpdateAimParams on the player, in their order, nested calls first.
     pub aim: Vec<AimLine>,
+    /// Lane S20's `A<c|C|a|b>` lines (socom-port lane S20): the camera's CheckDIShoot -- its entry,
+    /// the aim's assist, the blocked-reticle probe, its return -- in their order.
+    pub shoot: Vec<ShootLine>,
+}
+
+/// A hit as a lane S20 line prints it (`IntersectStruct`: the point, the normal, the node's name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitLine {
+    pub pos: [f32; 3],
+    pub norm: [f32; 3],
+    pub node: String,
+}
+
+/// Lane S20's lines around the camera's shot check (socom-port `[sim] Ac/Aa/Ab/AC`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShootLine {
+    /// CheckDIShoot's entry: the camera's eye and matrix, its `m_mid_plane` and fog, theNetwork+1,
+    /// the kit's `m_retblocked`, `_AutoAim`, `GetCurReticule()`.
+    Enter {
+        from: [f32; 3],
+        mat: [f32; 16],
+        mid: f32,
+        fog: [f32; 2],
+        net: bool,
+        blocked: bool,
+        auto_aim: bool,
+        reticule: i32,
+    },
+    /// func_005AB1C0: the player's targets (the entity's id, the flags) and the answer's id (-1
+    /// none) and point.
+    Assist { targets: Vec<(i32, u32)>, ret: i32, out: [f32; 3] },
+    /// func_005B6240: the probe's ends and its hit.
+    Probe { from: [f32; 3], to: [f32; 3], hit: Option<HitLine> },
+    /// CheckDIShoot's return: `m_retblocked`, `m_autoaimed`, m_last_reticule, m_last_reticule_action.
+    Exit { blocked: bool, autoaimed: bool, last: Option<HitLine>, action: Option<HitLine> },
+}
+
+fn shoot_line(kind: char, t: &[&str]) -> Option<ShootLine> {
+    let f = |i: usize| hexf(t.get(i)?);
+    let v3 = |i: usize| Some([f(i)?, f(i + 1)?, f(i + 2)?]);
+    let word = |i: usize| t.get(i).copied();
+    let hit = |i: usize| -> Option<(Option<HitLine>, usize)> {
+        if word(i)? == "-" {
+            return Some((None, i + 1));
+        }
+        Some((Some(HitLine { pos: v3(i)?, norm: v3(i + 3)?, node: word(i + 6)?.to_string() }), i + 7))
+    };
+    match kind {
+        'c' => {
+            let mut mat = [0f32; 16];
+            for (k, m) in mat.iter_mut().enumerate() {
+                *m = f(3 + k)?;
+            }
+            (word(19)? == "mid" && word(21)? == "fog" && word(24)? == "net").then_some(())?;
+            Some(ShootLine::Enter {
+                from: v3(0)?,
+                mat,
+                mid: f(20)?,
+                fog: [f(22)?, f(23)?],
+                net: word(25)? != "0",
+                blocked: word(27)? != "0",
+                auto_aim: word(29)? != "0",
+                reticule: word(31)?.parse().ok()?,
+            })
+        }
+        'a' => {
+            (word(0)? == "n").then_some(())?;
+            let n: usize = word(1)?.parse().ok()?;
+            let mut targets = vec![];
+            let mut i = 2;
+            while word(i)? != "r" {
+                let (id, fl) = word(i)?.split_once(':')?;
+                targets.push((id.parse().ok()?, u32::from_str_radix(fl, 16).ok()?));
+                i += 1;
+            }
+            let _ = n;
+            Some(ShootLine::Assist { targets, ret: word(i + 1)?.parse().ok()?, out: v3(i + 2)? })
+        }
+        'b' => {
+            (word(6)? == "r").then_some(())?;
+            Some(ShootLine::Probe { from: v3(0)?, to: v3(3)?, hit: hit(7)?.0 })
+        }
+        'C' => {
+            (word(0)? == "blk" && word(2)? == "aut" && word(4)? == "lr").then_some(())?;
+            let (last, i) = hit(5)?;
+            (word(i)? == "la").then_some(())?;
+            Some(ShootLine::Exit { blocked: word(1)? != "0", autoaimed: word(3)? != "0", last, action: hit(i + 1)?.0 })
+        }
+        _ => None,
+    }
 }
 
 /// The aim's state and the body's place as an `A` line prints them (before or after the call).
@@ -328,6 +418,8 @@ impl AimState {
             state: self.state,
             base_state: self.base_state,
             vel_m: self.vel_m,
+            cam_z: None,
+            ground: None,
         }
     }
 }
@@ -1041,6 +1133,11 @@ pub fn parse(log: &str) -> Record {
                 })();
                 if let (Ok(i @ 0..=1), Some(st)) = (g(0).parse::<usize>(), st) {
                     r.stick_types[i] = Some(st);
+                }
+            }
+            "Ac" | "AC" | "Aa" | "Ab" => {
+                if let (Some(f), Some(l)) = (r.frames.last_mut(), shoot_line(kind.as_bytes()[1] as char, t)) {
+                    f.shoot.push(l);
                 }
             }
             "Ap" | "Au" | "Aw" | "Aq" => {

@@ -436,6 +436,10 @@ pub enum PartEv {
     AsGear(u8),
     /// A callback taken from a record (its function not named there).
     Unknown,
+    /// Lane S20: the aim and fire points looked up again (`GetFirepointNode("aimpoint")` and
+    /// `("firepoint")` at the end of func_005A64C0 and func_005A60D0) with the kit's current fire
+    /// class: the parts unchanged, the aim's nodes the class's.
+    FindPoints(u8),
 }
 
 /// The parts' events since the pose last took them (equal to any other: not the machine's state).
