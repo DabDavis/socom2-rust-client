@@ -62,6 +62,12 @@ pub struct Consts {
     /// 006501C8 (the pull's cone and reach), 006501D0 (the facing-away cap), 00650138 (PullTo's k),
     /// 0064FDA8 (the fudge push's cap), 0064FDC0 (a Navy SEAL's slow speed)
     pub leg_near: f32,
+    /// lane S13: the side step's limits (func_005698A0: data_00650180 the leg left under which it stops,
+    /// 00650188 the time between picks, 00650190 / 00650198 its least and greatest size)
+    pub strafe_end: f32,
+    pub strafe_wait: f32,
+    pub strafe_lo: f32,
+    pub strafe_hi: f32,
     pub reached: f32,
     pub pull_cone: f32,
     pub pull_reach: f32,
@@ -103,6 +109,10 @@ impl Consts {
             turn_max: one(0x0064_FD98)?,
             bands: f32s(zsealetc, 0x0065_C700)?,
             leg_near: one(0x0065_01B0)?,
+            strafe_end: one(0x0065_0180)?,
+            strafe_wait: one(0x0065_0188)?,
+            strafe_lo: one(0x0065_0190)?,
+            strafe_hi: one(0x0065_0198)?,
             reached: one(0x0065_01B8)?,
             pull_cone: one(0x0065_01C0)?,
             pull_reach: one(0x0065_01C8)?,
@@ -404,6 +414,11 @@ pub struct LegIn {
     /// the passed leg's test past the facing (`delta <= 1 || CanTravelLine(here, next)`), when the
     /// caller has it: None refuses there
     pub pass_back: Option<bool>,
+    /// lane S13: m_strafe (the side step's size) as the walk finds it, and the side step's pick when one is
+    /// made -- the record's (`g`'s m_strafe): func_005698A0 draws it from rand, whose stream the renderer
+    /// shares (the pick's timing and its form are this side's; None refuses a pick)
+    pub strafe: f32,
+    pub strafe_pick: Option<f32>,
 }
 
 /// The leg walked on: the throttles' goals and what it leaves.
@@ -415,6 +430,8 @@ pub struct LegOut {
     pub strafe_time: f32,
     /// the fudge velocity's push back onto the leg (added to m_fudge_velM.x)
     pub push: Option<f32>,
+    /// lane S13: m_strafe after the walk (the side step's size)
+    pub strafe: f32,
 }
 
 /// `CSealCtrlAi::PathFollowTick` (OVL2 0x567900) from its line walk on: the leg from `m_leg_from`
@@ -457,7 +474,6 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
             leg_done = (w[0] * w[0] + w[2] * w[2]).sqrt();
         }
     }
-    let _ = side;
     if on_leg && 0.1 * dist < i.cur_width as f32 && t <= c.leg_near {
         return Err("the leg's end (RouteLegBack: on the leg near its end)");
     }
@@ -491,9 +507,9 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         }
     }
     let strafe = !alerted && (i.bits & 8 != 0 || i.strafe_switch) && on_leg;
-    if strafe {
-        return Err("the side step (func_005698A0: rand)");
-    }
+    let mut strafe_val = i.strafe;
+    let mut strafe_time = i.strafe_time + dt;
+    let mut strafe_thr1 = None;
     let max = ai_turn_max(c, i.mode, navy, i.alert, i.look_mode, i.speed);
     let pull_along = |pos: f32, v: f32| -> f32 {
         let mut x = c.along_k * 0.0 - (c.along_k * -pos + c.along_d * v);
@@ -501,13 +517,51 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         x += v;
         saturate(x, -i.speed, i.speed)
     };
-    let pull_across = |pos: f32, v: f32| -> f32 {
+    let pull_across_to = |goal: f32, pos: f32, v: f32| -> f32 {
         let top = if i.speed < c.side_max { i.speed } else { c.side_max };
-        let mut z = c.across_k * 0.0 - (c.across_k * pos + c.across_d * v);
+        let mut z = c.across_k * goal - (c.across_k * pos + c.across_d * v);
         z *= dt;
         z += v;
         saturate(z, -top, top)
     };
+    let pull_across = |pos: f32, v: f32| pull_across_to(0.0, pos, v);
+    if strafe {
+        // func_005698A0: the side step -- none near the leg's end; past its time a pick (rand: the
+        // record's value, held to the forms the function can make), the time restarted
+        if !(i.leg_len - leg_done <= c.strafe_end) {
+            if !(strafe_time <= c.strafe_wait) {
+                let pick = i.strafe_pick.ok_or("the side step's pick (func_005698A0: rand)")?;
+                let side = if strafe_val >= 0.0 { 1.0f32 } else { -1.0 };
+                let ok = if strafe_val == 0.0 {
+                    pick == c.strafe_hi || pick == -c.strafe_hi
+                } else {
+                    let m = -side * pick;
+                    pick == 0.0 || (m >= c.strafe_lo && m <= c.strafe_hi)
+                };
+                if !ok {
+                    return Err("a side step's pick func_005698A0 cannot make");
+                }
+                strafe_val = pick;
+                strafe_time = 0.0;
+            }
+        } else {
+            strafe_val = 0.0;
+        }
+        let off = t * if side >= 0.0 { 1.0 } else { -1.0 };
+        strafe_thr1 = Some(side.abs() * pull_across_to(strafe_val, off, i.thr[1]));
+        let len = i.leg_len - leg_done;
+        let mut nd = sub(i.leg_to, proj);
+        nd[1] = 0.0;
+        if len != 0.0 {
+            let k = 1.0 / len;
+            nd = [nd[0] * k, nd[1] * k, nd[2] * k];
+        }
+        d = nd;
+        on_leg = false;
+    }
+    if let Some(v) = strafe_thr1 {
+        thr[1] = v;
+    }
     let mut push = None;
     if turn && i.dir_valid {
         let ahead = dist * along;
@@ -542,8 +596,9 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         thg: thr,
         leg_dot: along,
         leg_done,
-        strafe_time: i.strafe_time + dt,
+        strafe_time,
         push,
+        strafe: strafe_val,
     })
 }
 
@@ -1040,6 +1095,14 @@ pub struct SealFrame {
     pub follow_disp: Option<(bool, bool, bool, bool)>,
     /// lane S12: each speed factor set (`[ai] <id> s`): t, m_speed before, after
     pub speeds: Vec<(f32, f32, f32)>,
+    /// lane S13: func_005FD150's calls (`[ai] <id> M`), MasterSees' gate (`fg`, after `f`), the alert
+    /// record's tick (`L`), the way past another (`Y`), the state stack's changes (`P`: the op, the kind,
+    /// the stack after)
+    pub sights: Vec<crate::tick::SightLine>,
+    pub gate: Option<crate::tick::Gate>,
+    pub ticks: Vec<crate::tick::TickLine>,
+    pub ways: Vec<crate::tick::WayLine>,
+    pub stack_ops: Vec<(char, i32, Vec<i32>)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1162,6 +1225,33 @@ pub fn parse(log: &str) -> AiRecord {
                     }
                 }
                 "F" => sf.follow = crate::follow::parse_f(&t[2..]),
+                "M" => {
+                    if let Some(m) = crate::tick::parse_m(&t[2..]) {
+                        sf.sights.push(m);
+                    }
+                }
+                "fg" => sf.gate = crate::tick::parse_fg(&t[2..]),
+                "L" => {
+                    if let Some(l) = crate::tick::parse_l(&t[2..]) {
+                        sf.ticks.push(l);
+                    }
+                }
+                "Y" => {
+                    if let Some(y) = crate::tick::parse_y(&t[2..]) {
+                        sf.ways.push(y);
+                    }
+                }
+                "P" => {
+                    // P <op> <kind> <arg> r <answer> n <size> s <kinds>
+                    if let (Some(op), Some(k), Some(si)) = (
+                        t.get(2).and_then(|x| x.chars().next()),
+                        t.get(3).and_then(|x| x.parse::<i32>().ok()),
+                        t.iter().position(|x| *x == "s"),
+                    ) {
+                        let st = t[si + 1..].iter().filter_map(|x| x.parse().ok()).collect();
+                        sf.stack_ops.push((op, k, st));
+                    }
+                }
                 "f" => {
                     let b = |k: usize| t.get(k) == Some(&"1");
                     if t.len() >= 6 {
@@ -1363,6 +1453,8 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
                         pass_back: None,
+                        strafe: p.strafe,
+                        strafe_pick: Some(g.strafe),
                     };
                     match path_follow_leg(c, &i, f.dt) {
                         Err(why) => *r.leg_refused.entry(why).or_default() += 1,
@@ -1393,7 +1485,7 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
             // walked only where the AI map's line walk would not drop it (not modelled: refused when
             // the return lost the point short of its tolerance)
             if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
-                let i = creep_in_of(p, k, [p.thr[0], p.thr[1]]);
+                let i = creep_in_of(p, g, k, [p.thr[0], p.thr[1]]);
                 let o = creep(c, &i, f.dt);
                 r.creep_frames += 1;
                 let want = [g.thg[0], g.thg[1], g.thg[2]];
@@ -1455,13 +1547,20 @@ pub fn replay(rec: &AiRecord, c: &Consts, ids: &[u32]) -> std::collections::BTre
 
 /// The base creep's input on a frame the record shows it ran (`K`): the goal as the line walk left it,
 /// the throttles as the brain left them (`thr`: StopThrottles(false) first in PathFollowTick's planning).
-pub fn creep_in_of(p: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+///
+/// The goal's values are the `g` line's (lane S13): the frame's state tick may set a goal before the creep
+/// (the follow's hide steps: a goal point where the `p` line had a direction, s12-meetC teammate 5 at frame
+/// 2340; PURSUE's direction, teammate 3 at 1147), and what the creep does to it after only clears its bits
+/// and kind (ClearGoal / SetGoalPos(.., 0, ..) keep the point, the direction and the tolerance); the bits
+/// are the creep's own, its `k` line's.
+pub fn creep_in_of(p: &Group, g: &Group, k: &(bool, bool, bool, [f32; 3]), thr: [f32; 2]) -> CreepIn {
+    let q = g;
     CreepIn {
         pos_valid: k.1,
         dir_valid: k.2,
-        goal_pos: p.goal_pos,
-        goal_dir: p.goal_dir,
-        tolerance: p.tolerance,
+        goal_pos: q.goal_pos,
+        goal_dir: q.goal_dir,
+        tolerance: q.tolerance,
         speed: p.speed,
         pos: k.3,
         face: p.face,
@@ -1506,6 +1605,8 @@ pub fn leg_in_of(p: &Group, sf: &SealFrame, thr: [f32; 2]) -> LegIn {
         dot_limit: p.dot_limit,
         strafe_switch: p.strafe_switch,
         pass_back: None,
+        strafe: p.strafe,
+        strafe_pick: sf.g.as_ref().map(|g| g.strafe),
     }
 }
 
@@ -1522,6 +1623,18 @@ pub struct DriveReport {
     /// lane S12: mode-6 frames the alert tick took (no dispatch, mode 4's creep: the record's), whose
     /// creep stopped the throttles
     pub alert_creep_stops: usize,
+    /// lane S13: frames whose mode went to 6 or 2 (CSealCtrlAi::SetAiMode's ZeroThrottles: the goals and the
+    /// throttles 0 before the frame's ramp) -- in the frame (the p line's mode not the g line's) or between
+    /// frames (the last g line's not this p line's)
+    pub mode_zeroed: usize,
+    /// lane S13: mode-4 creeps that reached their goal (CreepTick's SetAiMode(1): the goals 0)
+    pub creep_rest: usize,
+    /// lane S13: PathFollowTick on a planning path (StopThrottles(false) before its creep)
+    pub planning_stops: usize,
+    /// lane S13: the alert tick's answer (ours, from the L line) against the record's in mode 6
+    pub alert_agree: usize,
+    pub alert_first_diff: Option<(usize, String)>,
+    pub alert_refused: std::collections::BTreeMap<&'static str, usize>,
     /// the controller's throttles run free (this side's goals where written -- the leg walk, the
     /// creep -- else the record's `thg`, each frame's ramp from this side's last) against the `a` line's
     pub thr_same: usize,
@@ -1601,6 +1714,9 @@ pub struct Brain<'a> {
     pub meet: Option<f32>,
     /// lane S9: the alert's constants (the line walk's raises, on the record's state before each)
     pub alert: Option<crate::alert::Consts>,
+    /// lane S13: the alert record's tick (func_00556370) and the raises' constants; None takes its answer
+    /// from the record
+    pub tick: Option<(crate::tick::TickConsts, crate::alert::Consts)>,
 }
 
 impl Brain<'_> {
@@ -1646,6 +1762,7 @@ pub fn drive_with(
     let mut pos: Option<[f32; 3]> = None;
     let mut last_e_quat: Option<[f32; 4]> = None;
     let mut last_e_pos: Option<[f32; 3]> = None;
+    let mut last_g_mode: Option<u8> = None;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
     for f in &srec.frames {
         let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else {
@@ -1655,6 +1772,29 @@ pub fn drive_with(
             continue;
         };
         let (Some(p), Some(g)) = (&sf.p, &sf.g) else { continue };
+        // the move's inputs as the frame's state tick left them (lane S13): StateTick runs before the mode's
+        // move and may set the goal, the look and the stack's word (teammate 4's PURSUE: a goal of kind 4
+        // with a direction, s12-meetC frame 1128) -- the g line's, which the move does not write; the mode
+        // unchanged
+        let pg = if p.mode == g.mode {
+            Group {
+                goal_type: g.goal_type,
+                pos_valid: g.pos_valid,
+                dir_valid: g.dir_valid,
+                goal_pos: g.goal_pos,
+                goal_dir: g.goal_dir,
+                tolerance: g.tolerance,
+                look_mode: g.look_mode,
+                ss: g.ss,
+                // the alert record's level word as the move reads it: after the alert tick (PreTick's,
+                // before the move: walker 23's level 2 dropped at s12-meetC frame 2512) and the line
+                // walk's raise inside the move
+                stamp: g.stamp,
+                ..p.clone()
+            }
+        } else {
+            p.clone()
+        };
         let (Some(cut), Some(top_a), Some(gate), Some(rthr)) = (&a.cut, &a.top, &a.gate, a.thr) else {
             r.refused.get_or_insert((f.n, "an a line without the cut/top/gate/thr groups"));
             continue;
@@ -1662,9 +1802,26 @@ pub fn drive_with(
         r.frames += 1;
         // the controller: this side's goals where written, the ramp from this side's last throttles
         let prev = thr.unwrap_or(p.thr);
+        let entry_thr = prev;
         let mut goal = [g.thg[0], g.thg[1], g.thg[2]];
         let mut ours = false;
         let mut prev = prev;
+        // SetAiMode into mode 6 (the follow) or 2 zeroes the throttles (ZeroThrottles: the goals and the values)
+        // before the frame's ramp, func_0056C550 -- the state stack's switch inside StateTick (teammate 5's AI
+        // kind 3 -> the follow, s12-meet frame 578) or between the frames
+        let entered = |from: u8, to: u8| from != to && matches!(to, 2 | 6);
+        if (entered(p.mode, g.mode) || last_g_mode.is_some_and(|m| entered(m, p.mode))) {
+            prev = [0.0; 4];
+            r.mode_zeroed += 1;
+        }
+        last_g_mode = Some(g.mode);
+        // PathFollowTick on a path still planning (mode 3, no points yet: the planner's): StopThrottles(false)
+        // -- the throttles 0 -- then CreepTick(dT, true) (its k line); not a Navy SEAL's creep in mode 3
+        // (PreTick's follow test). Walker 23, s12-meetC frame 2650
+        if g.mode == 3 && g.path_len == 0 && p.bits & 2 == 0 && sf.ai_creep_first.is_some_and(|k| k.0) {
+            prev = [0.0; 4];
+            r.planning_stops += 1;
+        }
         let pft_frame = goals
             && rec.occ_lines > 0
             && matches!(p.mode, 3 | 6)
@@ -1692,7 +1849,7 @@ pub fn drive_with(
                     .collect::<std::collections::VecDeque<u32>>(),
             );
             let ti = TickIn {
-                leg: leg_in_of(p, sf, [prev[0], prev[1]]),
+                leg: leg_in_of(&pg, sf, [prev[0], prev[1]]),
                 path_len: p.path_len,
                 tail: p.path_tail.clone(),
                 here: crate::aimap::Loc::from_word(p.here),
@@ -1767,20 +1924,22 @@ pub fn drive_with(
                         cur_flags: p.path_tail[0].2,
                         mode: p.mode,
                         path_tolerance: p.path_tolerance,
-                        goal_type: p.goal_type,
-                        pos_valid: p.pos_valid,
-                        dir_valid: p.dir_valid,
-                        goal_dir: p.goal_dir,
-                        ss: p.ss,
+                        goal_type: pg.goal_type,
+                        pos_valid: pg.pos_valid,
+                        dir_valid: pg.dir_valid,
+                        goal_dir: pg.goal_dir,
+                        ss: pg.ss,
                         bits: p.bits,
-                        look_mode: p.look_mode,
+                        look_mode: pg.look_mode,
                         stance: p.stance,
                         alert: p.aware[0],
-                        stamp: p.stamp,
+                        stamp: pg.stamp,
                         body_state: sf.st_a.unwrap_or(0),
                         dot_limit: p.dot_limit,
                         strafe_switch: p.strafe_switch,
                         pass_back: None,
+                        strafe: p.strafe,
+                        strafe_pick: Some(g.strafe),
                     };
                     if let Ok(o) = path_follow_leg(c, &li, f.dt) {
                         goal = o.thg;
@@ -1788,11 +1947,26 @@ pub fn drive_with(
                     }
                 }
             } else if let (Some(k), 1) = (&sf.creep_base, sf.creeps) {
-                if let Some(t) = creep(c, &creep_in_of(p, k, [prev[0], prev[1]]), f.dt).goal {
+                let o = creep(c, &creep_in_of(p, g, k, [prev[0], prev[1]]), f.dt);
+                if let Some(t) = o.goal {
                     goal = t;
                     ours = true;
                 }
-            } else if sf.creeps == 0 && matches!(g.mode, 2 | 4 | 6) && p.mode == g.mode && !p.pos_valid {
+                // CSealCtrlAi::CreepTick: the goal gone after the base's creep (reached), an AI in mode 4
+                // goes to mode 1 -- SetAiMode's RestThrottles: the goals 0 (walker 23, s12-meetC frame 1800)
+                if !o.pos_valid && !o.dir_valid && p.mode == 4 {
+                    goal = [0.0; 3];
+                    ours = true;
+                    r.creep_rest += 1;
+                }
+            } else if sf.creeps == 0
+                && matches!(g.mode, 2 | 4 | 6)
+                && p.mode == g.mode
+                && !p.pos_valid
+                // mode 2 creeps only toward a goal of kind 1 (PreTick's mode-2 arm), the kind the state
+                // tick left (walker 23's SCRIPT turned it to 4 at s12-meetC frame 1464: no creep)
+                && (g.mode != 2 || (pg.goal_type == 1 && (pg.dir_valid || pg.pos_valid)))
+            {
                 let ci = CreepIn {
                     pos_valid: false,
                     dir_valid: p.dir_valid,
@@ -1815,16 +1989,55 @@ pub fn drive_with(
                 }
             }
         }
+        // lane S13: the alert record's tick (func_00556370, PreTick's before StateTick) from its L line's
+        // inputs with this side's throttles as the tick found them; its answer against the record's sign
+        // of it in mode 6 (no dispatch, a creep)
+        // (the record's sign: mode 6 at both ends, no dispatch, a creep -- a state pushed before the tick
+        // may take the mode elsewhere, s13-meetC teammate 4 at frame 1125: PURSUE, mode 1, its own creep)
+        let alert_rec = p.mode == 6 && g.mode == 6 && sf.follow_disp.is_none() && sf.ai_creep_first.is_some();
+        let alert_ours = brain.and_then(|b| b.tick.as_ref()).and_then(|(tk, ak)| {
+            let l = sf.ticks.first()?;
+            let mut l = l.clone();
+            l.thr = [entry_thr[0], entry_thr[1]];
+            let way = sf.ways.first().map(|y| crate::tick::way_past(y).r);
+            Some(crate::tick::alert_tick(tk, &l, f.dt, way, ak).map(|o| o.r))
+        });
+        let alert_on = match alert_ours {
+            Some(Ok(a)) => {
+                if p.mode == 6 && g.mode == 6 {
+                    if a == alert_rec {
+                        r.alert_agree += 1;
+                    } else {
+                        r.alert_first_diff.get_or_insert((f.n, format!("ours {a}, the record's {alert_rec}")));
+                    }
+                }
+                a
+            }
+            Some(Err(e)) => {
+                *r.alert_refused.entry(e).or_default() += 1;
+                alert_rec
+            }
+            None => alert_rec,
+        };
         // lane S12: the follow's dispatch (mode 6: func_005FAE70 after CAiSFollow::Tick) -- a creep with
         // neither goal valid, or the hold with the master not seeing, stops the throttles outright
         if let (true, Some((has, creep, hold, gpv))) = (goals, sf.follow_disp) {
             // MasterSees is true unless the master is the player (func_005FD150's sight test, not
             // written): the master an AI when the record traces it as one this frame
             let af = by_n.get(&f.n);
-            let sees = sf
-                .follow
-                .as_ref()
-                .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true));
+            let sees = match sf.gate {
+                // lane S13: MasterSees' gate (`fg`) and func_005FD150 from its M line's inputs (ours)
+                Some(gt) if !gt.asks() => Some(true),
+                Some(_) => sf
+                    .sights
+                    .iter()
+                    .find(|m| m.caller == 1)
+                    .map(|m| crate::tick::sight(&crate::tick::SightConsts::default(), m)),
+                None => sf
+                    .follow
+                    .as_ref()
+                    .and_then(|fl| af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).map(|_| true)),
+            };
             match crate::follow::dispatch(has, creep, hold, gpv, sees, None) {
                 Ok(m) => {
                     r.follow_disp += 1;
@@ -1840,10 +2053,11 @@ pub fn drive_with(
                 }
                 Err(e) => *r.follow_refused.entry(e).or_default() += 1,
             }
-        } else if let (true, None, 6, Some((walk, gp, gd))) = (goals, sf.follow_disp, p.mode, sf.ai_creep_first) {
-            // mode 6 with no dispatch: the alert tick (func_00556370, not written) answered true and
-            // PreTick ran mode 4's CreepTick(dT, false) instead -- that it did is the record's (the `k`
-            // line with no `f`); with neither goal valid CSealCtrlAi::CreepTick stops the throttles
+        } else if let (true, true, 6, Some((walk, gp, gd))) = (goals, alert_on, p.mode, sf.ai_creep_first) {
+            // mode 6 and the alert tick (func_00556370) answered true: PreTick ran mode 4's CreepTick(dT,
+            // false) instead of the dispatch -- lane S13: the answer ours where the record has its L line,
+            // else the record's (the `k` line with no `f`); with neither goal valid CSealCtrlAi::CreepTick
+            // stops the throttles
             if !walk && sf.creeps == 0 && crate::follow::creep_stops(gp, gd) {
                 r.alert_creep_stops += 1;
                 goal = [0.0; 3];
