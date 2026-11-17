@@ -433,8 +433,8 @@ impl Scene {
     /// A recorded mission frame's poses on the SEALs made at the start (by name): each tree
     /// applied, its world child replaced, the pipeline's palette for it seeded again.
     /// The world's ZAnim instances (`[ms] I`, lane M8: CZAnim::CreateInstanceNode's
-    /// `<model>:zanim_instance`, a CreateXRef -- a new node with the model its child -- added to the
-    /// world): made here when the record first shows one (its model instanced under a node of
+    /// `<model>:zanim_instance`, a CreateInstance copy of the model renamed, or a CreateXRef -- a new
+    /// node with the model its child -- by the tree's size; added to the world): made here when the record first shows one (its model instanced under a node of
     /// that name, a world child placed in the grid), then every frame each node of its tree posed,
     /// switched and faded as the record has it (the ZAnim's tick: its sequence is not run here); a
     /// root the frame does not list is switched off. MSTART_ZINST=0: none made.
@@ -461,9 +461,21 @@ impl Scene {
                         eprintln!("[ms] {}: CreateInstance refused", tree[0].name);
                         continue;
                     };
-                    let mut n = gamez::node::Node::new(gamez::node::Kind::Node, name.to_vec(), [0; gamez::node::PARAMS]);
-                    n.set_ty(3);
-                    n.children.push(inst);
+                    let mut count = 0;
+                    inst.walk(&mut |_| count += 1);
+                    let n = if count == tree.len() {
+                        // m_copy_instance: CreateInstance's copy of the model, renamed (M51's arrow:
+                        // the copy over drop_arrow)
+                        let mut n = inst;
+                        n.name = name.to_vec();
+                        n
+                    } else {
+                        // CreateXRef: a type-3 node with the model its child
+                        let mut n = gamez::node::Node::new(gamez::node::Kind::Node, name.to_vec(), [0; gamez::node::PARAMS]);
+                        n.set_ty(3);
+                        n.children.push(inst);
+                        n
+                    };
                     world.tree.children.push(n);
                     eprintln!("[ms] frame {}: {} made (the port's child {} of {})", f.frame_number, tree[0].name, tree[0].index, tree[0].count);
                     world.tree.children.len() - 1
@@ -498,7 +510,8 @@ impl Scene {
                 n.opacity = z.opacity;
             }
             let node = &world.tree.children[at];
-            let (mm, bb) = (node.matrix(), node.children.first().map(|c| c.bbox()).unwrap_or([0.0; 6]));
+            let bb = if node.ty() == 3 { node.children.first().map(|c| c.bbox()).unwrap_or([0.0; 6]) } else { node.bbox() };
+            let mm = node.matrix();
             if old != mm || !world.cells.cells.iter().any(|c| c.atoms.contains(&at)) {
                 world.cells.remove(at);
                 world.cells.insert(at, &mm, &bb);
