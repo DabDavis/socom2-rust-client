@@ -68,6 +68,31 @@ pub struct Frame {
     /// `[hd]` (lane M6): the HUD's 2D leaves as CCoreState::Tick drew them after this frame's
     /// RenderWorld, in draw order (records near the recorded fields only).
     pub hud: Option<Vec<HudLeaf>>,
+    /// `[ms] I` (lane M8): the world's ZAnim instances before RenderWorld (CZAnim::CreateInstanceNode's
+    /// `<model>:zanim_instance`, added to the world: the objective's drop arrow) -- tick state.
+    pub zinst: Vec<ZInst>,
+    /// `[ms] Ct` (lane M8): CClutterAnimManager::l_Tick's dT for each tick since the last frame.
+    pub clutter_dt: Vec<f32>,
+    /// `[ms] Ce` (lane M8): zVid.frameTime and the clutter's effectors before RenderWorld.
+    pub clutter_fx: Option<(f32, Vec<pkt::frame::clutter::Effector>)>,
+    /// `[ms] Ca` (lane M8): the clutter's animations after RenderWorld (the prop's rows 0-2, the
+    /// lean, m_14, m_18, m_1c, m_20) -- checked.
+    pub clutter_anims: Option<Vec<[f32; 19]>>,
+}
+
+/// One node of a ZAnim instance's tree (`[ms] I`), in preorder.
+#[derive(Clone, Debug)]
+pub struct ZInst {
+    pub depth: usize,
+    /// The instance's index among the world's children and their count.
+    pub index: usize,
+    pub count: usize,
+    pub name: String,
+    pub active: bool,
+    pub opacity: f32,
+    pub has_visuals: bool,
+    pub has_mesh: bool,
+    pub matrix: [f32; 16],
 }
 
 /// One HUD draw call (`[hd]`, socom-port's modules/port_trace_hud.cpp): the state the leaf's
@@ -301,6 +326,7 @@ pub fn read(log: &str) -> Vec<Frame> {
     let mut after = false;
     let mut ticks: Vec<(u32, f32)> = vec![];
     let mut ripple_dt: Option<f32> = None;
+    let mut clutter_dt: Vec<f32> = vec![];
     for l in log.lines() {
         if l.starts_with("[fe] D ") {
             after = true;
@@ -332,6 +358,9 @@ pub fn read(log: &str) -> Vec<Frame> {
                     vblank,
                     ticks: std::mem::take(&mut ticks),
                     ripple_dt: ripple_dt.take(),
+                    clutter_dt: std::mem::take(&mut clutter_dt),
+                    clutter_fx: None,
+                    clutter_anims: None,
                     letterbox: None,
                     alpha: None,
                     overlay: None,
@@ -344,6 +373,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                     sets: vec![],
                     pbuf: None,
                     hud: None,
+                    zinst: vec![],
                 });
             }
             (Some("[ms]"), Some("Zr")) => {
@@ -353,6 +383,52 @@ pub fn read(log: &str) -> Vec<Frame> {
                 let px = it.next().and_then(|x| x.parse::<usize>().ok());
                 if let (Some(d), Some(st), Some(px), Some(f)) = (draws, st, px, out.last_mut()) {
                     f.rand_at = Some((d, st, px));
+                }
+            }
+            (Some("[ms]"), Some("Ct")) => {
+                if let Some(d) = it.next().and_then(|s| u32::from_str_radix(s, 16).ok()) {
+                    clutter_dt.push(f32::from_bits(d));
+                }
+            }
+            (Some("[ms]"), Some("Ce")) => {
+                let _n = it.next();
+                let (Some(ft), Some(n)) = (words(&mut it, 1), it.next().and_then(|s| s.parse::<usize>().ok())) else {
+                    continue;
+                };
+                let mut fx = vec![];
+                for _ in 0..n {
+                    let Some(_name) = it.next() else { break };
+                    let Some(w) = words(&mut it, 4) else { break };
+                    let mut look = it.clone();
+                    let vel = if look.next() == Some("-") {
+                        it.next();
+                        None
+                    } else {
+                        words(&mut it, 3).map(|v| [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])])
+                    };
+                    let Some(r) = words(&mut it, 6) else { break };
+                    let f = |k: usize, w: &[u32]| f32::from_bits(w[k]);
+                    fx.push(pkt::frame::clutter::Effector {
+                        pos: [f(0, &w), f(1, &w), f(2, &w)],
+                        radius: f(3, &w),
+                        vel,
+                        c: [f(0, &r), f(1, &r), f(2, &r)],
+                        v18: [f(3, &r), f(4, &r), f(5, &r)],
+                    });
+                }
+                if let Some(fr) = out.last_mut() {
+                    fr.clutter_fx = Some((f32::from_bits(ft[0]), fx));
+                }
+            }
+            (Some("[ms]"), Some("Ca")) => {
+                if let Some(fr) = out.last_mut() {
+                    fr.clutter_anims = Some(vec![]);
+                }
+            }
+            (Some("[ms]"), Some("Ca.")) => {
+                let Some(w) = words(&mut it, 19) else { continue };
+                if let Some(Some(v)) = out.last_mut().map(|f| f.clutter_anims.as_mut()) {
+                    v.push(std::array::from_fn(|i| f32::from_bits(w[i])));
                 }
             }
             (Some("[ms]"), Some("Wt")) => {
@@ -420,6 +496,28 @@ pub fn read(log: &str) -> Vec<Frame> {
                 }
                 if let Some(f) = out.last_mut() {
                     f.sets.push(SetTest { buffer: buffer.into(), visible: vis, nodes });
+                }
+            }
+            (Some("[ms]"), Some("I")) => {
+                let p = |x: Option<&str>| x.and_then(|x| x.parse::<usize>().ok());
+                let (Some(depth), Some(index), Some(count), Some(name), Some(a)) = (p(it.next()), p(it.next()), p(it.next()), it.next(), it.next()) else {
+                    continue;
+                };
+                let Some(w) = words(&mut it, 1) else { continue };
+                let (Some(hv), Some(hm)) = (it.next(), it.next()) else { continue };
+                let Some(m) = words(&mut it, 16) else { continue };
+                if let Some(f) = out.last_mut() {
+                    f.zinst.push(ZInst {
+                        depth,
+                        index,
+                        count,
+                        name: name.into(),
+                        active: a == "1",
+                        opacity: f32::from_bits(w[0]),
+                        has_visuals: hv == "1",
+                        has_mesh: hm == "1",
+                        matrix: m16(&m),
+                    });
                 }
             }
             (Some("[ms]"), Some("Pb")) => {

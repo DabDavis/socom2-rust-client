@@ -586,11 +586,11 @@ impl<'a> Frame<'a> {
     /// `CPipe::RenderAtom(node)` and `PrepareAtom` for a world entity.
     fn render_atom(&mut self, node: &'a Node) -> R<()> {
         self.tr(1, Some(&node.name));
-        // (m_Opacity: the constructor's 1.0 on every node here)
+        // (m_Opacity: the constructor's 1.0 on every node but a ZAnim's faded instance)
         let f = node.flags();
         self.atom_flags = f;
-        self.atom_opacity = 1.0;
-        if f & F_HAS_VISUALS == 0 {
+        self.atom_opacity = node.opacity;
+        if f & F_HAS_VISUALS == 0 || node.opacity < 0.007_812_5 {
             return Ok(());
         }
         if f & F_APPLY_CLIP != 0 && !self.cam.can_see_region(1 << (f >> 13 & 0x1F)) {
@@ -636,7 +636,8 @@ impl<'a> Frame<'a> {
 
     /// `CClutterList::Render(cell)`.
     fn clutter_list(&mut self, c: usize, l: usize, toggles: &mut HashMap<(usize, usize), bool>, props: &mut HashSet<usize>) -> R<()> {
-        let g = &self.world.cells;
+        let world = self.world;
+        let g = &world.cells;
         let list = &g.cells[c].lists[l];
         if list.items.is_empty() {
             return Ok(());
@@ -645,7 +646,12 @@ impl<'a> Frame<'a> {
         self.st.apply_local_lights = false;
         let m = self.cam.matrix;
         let cam_pos = vu0::transform3(&m, &[0.0, 0.0, 0.0]);
-        // (a repelling prop asks the effectors near the cell: the world has none)
+        // a list holding a repelling prop asks the effectors near the cell (TestCellMid: lane M8)
+        if list.repel {
+            let b = self.world.tree.children[c].bbox();
+            let mid = [b[0] + (b[3] - b[0]) * 0.5, b[1] + (b[4] - b[1]) * 0.5, b[2] + (b[5] - b[2]) * 0.5];
+            self.clutter.test_cell_mid(&mid, &cam_pos, g.dim);
+        }
         let t18 = toggles.entry((c, l)).or_insert(false);
         // the flag at 0x19 is on through both of RenderWorld's cell passes
         let (i0, n) = if *t18 {
@@ -694,8 +700,8 @@ impl<'a> Frame<'a> {
     /// `CClutter::Render(pos)`: once a frame, its region and fades, then its node drawn under its
     /// matrix with its colour and inverse scale.
     fn clutter(&mut self, id: usize, pos: &[f32; 3], props: &mut HashSet<usize>) -> R<()> {
-        let g = &self.world.cells;
-        let p = &g.clutter[id];
+        let world = self.world;
+        let p = &world.cells.clutter[id];
         let Some((l, mi)) = p.model else {
             return Ok(());
         };
@@ -704,8 +710,11 @@ impl<'a> Frame<'a> {
         if props.contains(&id) {
             return Ok(());
         }
-        // the rotation form's ClutterTick: no effector near (the world has none) and no animation
-        // running -- the prop's own node
+        // the rotation form's ClutterTick (lane M8: the effectors pushing it, its animation's
+        // lean; the node drawn is always the prop's own)
+        if p.quat() {
+            self.clutter.clutter_tick(id, p);
+        }
         let w = p.word();
         if w & (1 << 6) != 0 && !self.cam.can_see_region(1 << (w >> 7 & 0x1F)) {
             return Ok(());
@@ -748,7 +757,7 @@ impl<'a> Frame<'a> {
                 }
             }
         }
-        let mm = clutter_matrix(p);
+        let mm = clutter_matrix(p, self.clutter.row1(id, p));
         let top = vu0::mul(&self.top(), &mm);
         self.stack.push(top);
         let col = u32::from_le_bytes(p.raw[0x5C..0x60].try_into().unwrap());
@@ -913,8 +922,8 @@ impl<'a> Frame<'a> {
 /// `CClutter::GetMatrix`: its matrix, or in the rotation form the product of its two rotations
 /// (row 1's times row 0's, `CQuat::Mul` on the port's libvu0), normalised, as a matrix, scaled by
 /// row 2's w unless 1, translated by row 2.
-fn clutter_matrix(p: &gamez::grid::Clutter) -> M44 {
-    let row = |r: usize| [p.f(16 * r), p.f(16 * r + 4), p.f(16 * r + 8), p.f(16 * r + 12)];
+fn clutter_matrix(p: &gamez::grid::Clutter, row1: [f32; 4]) -> M44 {
+    let row = |r: usize| if r == 1 { row1 } else { [p.f(16 * r), p.f(16 * r + 4), p.f(16 * r + 8), p.f(16 * r + 12)] };
     if !p.quat() {
         let mut m = [0f32; 16];
         for (i, v) in m.iter_mut().enumerate() {

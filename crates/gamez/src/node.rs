@@ -166,6 +166,9 @@ pub struct Node {
     /// atom (`shade / 127`; negative: full). The constructor's -1; a SEAL's is its tick's
     /// (CZSealBody's ground test: 127 * (1 - the AI map's interpolated shadow)), tick state.
     pub shade: i8,
+    /// `m_Opacity` (0x9C): the constructor's 1.0 on every node the files make; a ZAnim's fade
+    /// writes it (tick state: the objective's drop arrow, lane M8).
+    pub opacity: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +200,7 @@ impl Node {
             light: None,
             unknown: false,
             shade: -1,
+            opacity: 1.0,
         }
     }
     pub fn ty(&self) -> u16 {

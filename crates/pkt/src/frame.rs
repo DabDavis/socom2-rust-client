@@ -30,6 +30,7 @@ use gamez::world::{Assets, World};
 use std::collections::HashMap;
 
 mod chars;
+pub mod clutter;
 pub mod particles;
 pub mod shadow;
 mod walk;
@@ -362,6 +363,9 @@ pub struct Frame<'a> {
     /// in buffer order; the sorted order (`bufferPtr`), the cursor (`pParticleBuf`, as an index
     /// + 1) and `m_lastTexture`.
     pub particles: Vec<PElem>,
+    /// The world's `CClutterAnimManager` (lane M8): the effectors, the props' animations and
+    /// their rotations -- handed in and taken back by the caller, as the particles are.
+    pub clutter: clutter::Manager,
     porder: Vec<usize>,
     pcursor: usize,
     plast: Option<u32>,
@@ -533,6 +537,7 @@ impl<'a> Frame<'a> {
             atom_opacity: 1.0,
             draw_list: vec![],
             particles: vec![],
+            clutter: clutter::Manager::default(),
             porder: vec![],
             pcursor: 0,
             plast: None,
@@ -1458,7 +1463,7 @@ impl<'a> Frame<'a> {
     /// `RenderNode(node, fov)` as op 15 walks it.
     fn node(&mut self, atom: &Node, node: &Node, parent_box: Option<[f32; 6]>, mut fov: u32, depth: i32) -> R<()> {
         self.tr(2, Some(&node.name));
-        let own_opacity = self.node_opacity.take().unwrap_or(1.0);
+        let own_opacity = self.node_opacity.take().unwrap_or(node.opacity);
         let f = node.flags();
         let rec = |status: i32, fov: i32, clip: u32, matrix: M44, opacity: f32| Rec::Node {
             atom: 0,
@@ -1477,7 +1482,11 @@ impl<'a> Frame<'a> {
             }
             s.recs.push(r);
         };
-        if f & F_ACTIVE == 0 || f & F_HAS_VISUALS == 0 || (f & F_APPLY_CLIP != 0 && !self.cam.can_see_region(1 << (f >> 13 & 0x1F))) {
+        if f & F_ACTIVE == 0
+            || f & F_HAS_VISUALS == 0
+            || (f & F_APPLY_CLIP != 0 && !self.cam.can_see_region(1 << (f >> 13 & 0x1F)))
+            || own_opacity < 1.0 / 128.0
+        {
             push(self, rec(1, -1, 0, [0.0; 16], 0.0));
             return Ok(());
         }

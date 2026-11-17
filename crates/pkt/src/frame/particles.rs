@@ -211,11 +211,14 @@ impl<'a> Frame<'a> {
     }
 
     fn draw_element(&mut self, e: usize) -> R<()> {
+        // zparticle.h's PT_BILLBOARD 0, PT_ROTATED 1, PT_XZ 2, PT_STREAKED 3 (lane M8: type 2 was
+        // drawn as DrawRotated -- waterspray's second source and wake01 lie in the ground plane)
         match self.particles[e].draw_type {
             0 => self.draw_billboard(e),
-            2 => self.draw_rotated(e),
+            1 => self.draw_rotated(e),
+            2 => self.draw_xz(e),
             3 => self.draw_streaked(e),
-            t => Err(format!("a particle source drawn as type {t} (XZ: not written)")),
+            t => Err(format!("a particle source drawn as type {t}")),
         }
     }
 
@@ -335,6 +338,65 @@ impl<'a> Frame<'a> {
         for (st, k) in verts {
             self.spr.set(p, st);
             self.spr.set(p + 1, q(ci));
+            self.spr.set(p + 2, pt(k));
+            p += 3;
+        }
+        let qwc = p - tag - 1;
+        self.spr.set(tag, q([qwc | 0x1000_0000, 0, 0x1100_0000, qwc | 0x5000_0000]));
+        self.spr.kick(p, false);
+        Ok(())
+    }
+
+    /// `BufferElement::DrawXZ(m)`: a particle lying in the ground plane -- its centre through the
+    /// view (z kept to 16 bits, nothing nearer than 1000 or near the range's edges), the altitude
+    /// fog there; its four corners the scale either way along x and z, each through the view and
+    /// tested (OffScreen, on the unshifted z); two textured triangles (0, 2, 3) and (0, 1, 2) at the
+    /// tinted colour, the fourth vertex at the element's own colour (`(float *)this`).
+    fn draw_xz(&mut self, e: usize) -> R<()> {
+        let el = self.particles[e].clone();
+        let p0 = self.spr.get_packet(true);
+        self.spr.packet = p0;
+        let m = self.w2screen();
+        let mut out = rot_trans_pers(&m, [el.pos[0], el.pos[1], el.pos[2], 1.0]);
+        out[2] >>= 4;
+        if out[2] < 1000 || out[0] < 16000 || out[0] > 0xC180 || out[1] < 16000 || out[1] > 0xC180 {
+            return Ok(());
+        }
+        let fogw = out[3];
+        let (x, y, z, s) = (el.pos[0], el.pos[1], el.pos[2], el.scale);
+        let corners = [[x - s, y, z - s, 1.0], [x + s, y, z - s, 1.0], [x + s, y, z + s, 1.0], [x - s, y, z + s, 1.0]];
+        let mut pts = [[0i32; 4]; 4];
+        for (k, c) in corners.iter().enumerate() {
+            let p = rot_trans_pers(&m, *c);
+            if p[2] < 1000 || p[0] < 16000 || p[0] > 0xC180 || p[1] < 16000 || p[1] > 0xC180 {
+                return Ok(());
+            }
+            pts[k] = p;
+        }
+        let fog = self.particle_fog(el.pos, fogw)?;
+        let tex = el.tex.ok_or("an XZ particle with no texture")?;
+        let mut p = self.particle_select(p0, tex)?;
+        let tag = p;
+        p += 1;
+        self.spr.set(p, q([0x0000_8006, 0x3039_C000, 0x412, 0]));
+        p += 1;
+        let c = self.particle_color(&el)?;
+        let ci = q(c.map(ftoi).map(|x| x as u32));
+        let own = q(el.color.map(ftoi).map(|x| x as u32));
+        let qf = 1.0f32 / out[2] as f32;
+        let qb = qf.to_bits();
+        let pt = |k: usize| q([pts[k][0] as u32, pts[k][1] as u32, pts[k][2] as u32, fog]);
+        let verts: [(Q, Q, usize); 6] = [
+            (q([0, 0, qb, 0]), ci, 0),
+            (q([qb, qb, qb, 0]), ci, 2),
+            (q([qb, 0, qb, 0]), ci, 3),
+            (q([0, 0, qb, 0]), own, 0),
+            (q([0, qb, qb, 0]), ci, 1),
+            (q([qb, qb, qb, 0]), ci, 2),
+        ];
+        for (st, col, k) in verts {
+            self.spr.set(p, st);
+            self.spr.set(p + 1, col);
             self.spr.set(p + 2, pt(k));
             p += 3;
         }

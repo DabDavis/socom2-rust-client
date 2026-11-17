@@ -432,7 +432,100 @@ impl Scene {
 
     /// A recorded mission frame's poses on the SEALs made at the start (by name): each tree
     /// applied, its world child replaced, the pipeline's palette for it seeded again.
+    /// The world's ZAnim instances (`[ms] I`, lane M8: CZAnim::CreateInstanceNode's
+    /// `<model>:zanim_instance`, a CreateInstance copy of the model renamed, or a CreateXRef -- a new
+    /// node with the model its child -- by the tree's size; added to the world): made here when the record first shows one (its model instanced under a node of
+    /// that name, a world child placed in the grid), then every frame each node of its tree posed,
+    /// switched and faded as the record has it (the ZAnim's tick: its sequence is not run here); a
+    /// root the frame does not list is switched off. MSTART_ZINST=0: none made.
+    fn zanim_instances(&mut self, f: &mission::Frame) {
+        if std::env::var("MSTART_ZINST").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let world = self.world.as_mut().unwrap();
+        let roots: Vec<usize> = (0..f.zinst.len()).filter(|&i| f.zinst[i].depth == 0).collect();
+        let mut seen = vec![];
+        for (k, &r) in roots.iter().enumerate() {
+            let end = roots.get(k + 1).copied().unwrap_or(f.zinst.len());
+            let tree = &f.zinst[r..end];
+            let name = tree[0].name.as_bytes();
+            let at = match world.tree.children.iter().position(|c| c.name == name) {
+                Some(i) => i,
+                None => {
+                    let model = name.strip_suffix(b":zanim_instance").unwrap_or(name);
+                    let Some(m) = self.engine.assets.find_model(model) else {
+                        eprintln!("[ms] {}: no model {}", tree[0].name, String::from_utf8_lossy(model));
+                        continue;
+                    };
+                    let Some(inst) = self.engine.assets.instance_of(m) else {
+                        eprintln!("[ms] {}: CreateInstance refused", tree[0].name);
+                        continue;
+                    };
+                    let mut count = 0;
+                    inst.walk(&mut |_| count += 1);
+                    let n = if count == tree.len() {
+                        // m_copy_instance: CreateInstance's copy of the model, renamed (M51's arrow:
+                        // the copy over drop_arrow)
+                        let mut n = inst;
+                        n.name = name.to_vec();
+                        n
+                    } else {
+                        // CreateXRef: a type-3 node with the model its child
+                        let mut n = gamez::node::Node::new(gamez::node::Kind::Node, name.to_vec(), [0; gamez::node::PARAMS]);
+                        n.set_ty(3);
+                        n.children.push(inst);
+                        n
+                    };
+                    world.tree.children.push(n);
+                    eprintln!("[ms] frame {}: {} made (the port's child {} of {})", f.frame_number, tree[0].name, tree[0].index, tree[0].count);
+                    world.tree.children.len() - 1
+                }
+            };
+            seen.push(at);
+            let node = &mut world.tree.children[at];
+            let old = node.matrix();
+            let mut nodes: Vec<&mut gamez::node::Node> = vec![];
+            fn pre<'n>(n: &'n mut gamez::node::Node, out: &mut Vec<&'n mut gamez::node::Node>) {
+                let p: *mut gamez::node::Node = n;
+                // SAFETY: each node is pushed once and its children are distinct nodes
+                out.push(unsafe { &mut *p });
+                for c in &mut n.children {
+                    pre(c, out);
+                }
+            }
+            pre(node, &mut nodes);
+            if nodes.len() != tree.len() {
+                eprintln!("[ms] frame {}: {}: {} nodes here, the record's {}", f.frame_number, tree[0].name, nodes.len(), tree.len());
+            }
+            for (n, z) in nodes.into_iter().zip(tree) {
+                if n.name != z.name.as_bytes() && z.depth > 0 {
+                    eprintln!("[ms] {}: node {} here, {} in the record", tree[0].name, String::from_utf8_lossy(&n.name), z.name);
+                }
+                n.set_matrix(&z.matrix);
+                let mut fl = n.flags() & !(gamez::node::F_ACTIVE | gamez::node::F_HAS_VISUALS | gamez::node::F_HAS_MESH);
+                fl |= if z.active { gamez::node::F_ACTIVE } else { 0 };
+                fl |= if z.has_visuals { gamez::node::F_HAS_VISUALS } else { 0 };
+                fl |= if z.has_mesh { gamez::node::F_HAS_MESH } else { 0 };
+                n.set_flags(fl);
+                n.opacity = z.opacity;
+            }
+            let node = &world.tree.children[at];
+            let bb = if node.ty() == 3 { node.children.first().map(|c| c.bbox()).unwrap_or([0.0; 6]) } else { node.bbox() };
+            let mm = node.matrix();
+            if old != mm || !world.cells.cells.iter().any(|c| c.atoms.contains(&at)) {
+                world.cells.remove(at);
+                world.cells.insert(at, &mm, &bb);
+            }
+        }
+        for (i, c) in world.tree.children.iter_mut().enumerate() {
+            if c.name.ends_with(b":zanim_instance") && !seen.contains(&i) {
+                c.set_flags(c.flags() & !gamez::node::F_ACTIVE);
+            }
+        }
+    }
+
     fn mission_pose(&mut self, f: &mission::Frame) {
+        self.zanim_instances(f);
         let world = self.world.as_mut().unwrap();
         world.camera = Some(Ok(f.params));
         // the character sets' other nodes as the frame's TestFOV found them (`[ms] V`: tick
@@ -816,6 +909,44 @@ impl Scene {
         eprintln!("[ms] frame {}: rippled meshes {eq} equal, {ne} differ", f.frame_number);
     }
 
+    /// The clutter's animations after this side's RenderWorld against the record's `[ms] Ca`
+    /// (each prop by its translation: its rotation row, lean and timers word for word).
+    fn clutter_check(&mut self, f: &mission::Frame) {
+        let Some(want) = &f.clutter_anims else { return };
+        let world = self.world.as_ref().unwrap();
+        let m = &self.pipe.clutter;
+        let (mut eq, mut ne, mut missing) = (0, 0, 0);
+        for w in want {
+            let Some(a) = m.anims.iter().find(|a| {
+                let t = world.cells.clutter[a.clutter].translate();
+                t[0].to_bits() == w[8].to_bits() && t[1].to_bits() == w[9].to_bits() && t[2].to_bits() == w[10].to_bits()
+            }) else {
+                missing += 1;
+                continue;
+            };
+            let p = &world.cells.clutter[a.clutter];
+            let r1 = m.row1(a.clutter, p);
+            let mine = [r1[0], r1[1], r1[2], r1[3], a.lean[0], a.lean[1], a.lean[2], a.m14, a.m18, a.m1c, a.m20];
+            let theirs = [w[4], w[5], w[6], w[7], w[12], w[13], w[14], w[15], w[16], w[17], w[18]];
+            if mine.iter().zip(&theirs).all(|(x, y)| x.to_bits() == y.to_bits()) {
+                eq += 1;
+            } else {
+                ne += 1;
+                if ne <= 3 {
+                    eprintln!("[ms] frame {}: clutter anim at {:?}: here {:?} port {:?}", f.frame_number, &w[8..11], mine, theirs);
+                }
+            }
+        }
+        if !want.is_empty() || !m.anims.is_empty() {
+            eprintln!(
+                "[ms] frame {}: clutter anims port {} here {}: {eq} equal, {ne} differ, {missing} not here",
+                f.frame_number,
+                want.len(),
+                m.anims.len()
+            );
+        }
+    }
+
     /// The mission's recorded fields (`MSTART_FIELDS`: socom-port's tools/mstart_record.sh's
     /// directory, whose run.log `rec` is): every record frame from the first drawn here in turn
     /// (its camera and poses), the GS not rasterising, and at each recorded field (the frame's
@@ -913,6 +1044,19 @@ impl Scene {
                 self.pipe.settle();
                 self.pipe.forget_reads();
             }
+            // the clutter's animation (lane M8: pkt::frame::clutter) -- l_Tick on each `[ms] Ct`
+            // since the last frame, the effectors (the SEALs' places and velocities, tick state)
+            // and zVid.frameTime from `[ms] Ce`; MSTART_CLUTTER=0 leaves every prop at rest
+            if std::env::var("MSTART_CLUTTER").map_or(true, |v| v != "0") {
+                let world = self.world.as_ref().unwrap();
+                for &dt in &f.clutter_dt {
+                    self.pipe.clutter.tick(dt, &world.cells);
+                }
+                if let Some((ft, fx)) = &f.clutter_fx {
+                    self.pipe.clutter.frame_time = *ft;
+                    self.pipe.clutter.effectors = fx.clone();
+                }
+            }
             let want = f.field.is_some() && fields.contains(&at) && only.is_none_or(|o| o == at);
             // the state before the field, and the recorded fields between it and this one
             let start = want.then(|| (1..=3).map(|d| at - d).find_map(|g| State::read(&recd.state_path(g)).ok().map(|s| (g, s)))).flatten();
@@ -921,6 +1065,7 @@ impl Scene {
                 self.mission_frame(&f.matrix, f.see_regions);
                 self.last_render = Some(f.frame_number);
                 self.pipe.settle();
+                self.clutter_check(f);
                 continue;
             };
             let mut port = gs::Gs::new();
@@ -961,6 +1106,7 @@ impl Scene {
             let ws = self.mission_frame(&f.matrix, f.see_regions);
             self.last_render = Some(f.frame_number);
             self.pipe.settle();
+            self.clutter_check(f);
             if let Some(n) = probe_line {
                 let mut lines = 0usize;
                 let mut xg = None;
