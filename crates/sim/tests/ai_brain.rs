@@ -1,16 +1,19 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} and lane S19's s19-meet{C,D}),
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} lane S19's s19-meet{C,D} and lane S21's s21-meet{C,D}),
 //! SOCOM_AI_IDS (default 6,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
-//! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written.
+//! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written. Lane S25: s21-meet{C,D} in the
+//! defaults -- the follow's PathFollowTick only on its dispatch, the body in the air (PostCheckDIDown's turn
+//! cut, Tick's m_1350 push and its run-down), CreepTick's SetAiMode(1) on StateTick's mode, OnDeath's
+//! zeroed throttles.
 use sim::{ai, aimap};
 
 #[test]
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,8,23,3,4,5".into())
         .split(',')
@@ -53,10 +56,12 @@ fn ai_brain_drive() {
         neg: ai::Neg::default(),
         words: None,
         holds: None,
+        stamps: None,
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
     let mut failed = Vec::new();
+    let mut s25_parted: std::collections::BTreeMap<&str, bool> = Default::default();
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
@@ -77,7 +82,19 @@ fn ai_brain_drive() {
             let srec = ai::seal_record(&log, id);
             let words = sim::goal::state_tick_words(&grec, &lk, id, false);
             let words_neg = sim::goal::state_tick_words(&grec, &lk, id, true);
-            let brain = ai::Brain { words: (words.t_lines > 0).then_some(&words.ours), holds: Some(&holds), ..brain };
+            // lane S25: the alert record ours (the stamp the move reads)
+            let tk = sim::tick::TickConsts::new(&ovl.zsealetc).expect("the tick's tunings");
+            let ak = sim::alert::Consts::new(&ovl.zsealetc).expect("the alert's constants");
+            let st = sim::alert::carry(&log, id, &tk, &ak, sim::alert::CarryNeg::default());
+            if st.same != st.checks {
+                failed.push(format!("{dir} seal {id}: the stamp {}/{} first {:?}", st.same, st.checks, st.first_diff));
+            }
+            let brain = ai::Brain {
+                words: (words.t_lines > 0).then_some(&words.ours),
+                holds: Some(&holds),
+                stamps: Some(&st.at),
+                ..brain
+            };
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
             let d = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&brain));
             println!(
@@ -120,6 +137,42 @@ fn ai_brain_drive() {
                 d.frames - d.body_idle,
                 d.velw_fudged
             );
+            println!(
+                "{dir} seal {id}: the air (lane S25) frames {} pushes {} take-offs fed {} m_1350 run down {} first {:?}; mode-6 PathFollowTicks the follow refused {}; the stamp ours on {} frames ({}/{} checks); SetHideLook ours {} (the record's sign {}) first {:?}; hold stops fed {}; MasterSees' mark {}/{} (fed {}, set {}) first {:?}",
+                d.air_frames, d.air_pushes, d.air_takeoffs, d.air_1350_same, d.air_1350_first_diff, d.follow_no_pft, d.stamps_ours, st.same, st.checks,
+                d.hide_ours, d.hide_same, d.hide_first_diff, d.follow_hide_stops,
+                d.mark_same, d.mark_same + usize::from(d.mark_first_diff.is_some()), d.mark_fed, d.marks, d.mark_first_diff
+            );
+            if d.mark_first_diff.is_some() {
+                failed.push(format!("{dir} seal {id}: MasterSees' mark first {:?}", d.mark_first_diff));
+            }
+            if d.hide_same != d.hide_ours {
+                failed.push(format!("{dir} seal {id}: SetHideLook {}/{} first {:?}", d.hide_same, d.hide_ours, d.hide_first_diff));
+            }
+            // lane S25's negative controls, each where its piece ran: the follow's PathFollowTick whatever its
+            // dispatch, the air's turn cut and m_1350 push left out, CreepTick's SetAiMode(1) on the entry mode,
+            // OnDeath's zeroed throttles not written
+            for (what, ran, neg) in [
+                ("the follow's PathFollowTick whatever the dispatch", d.follow_no_pft, ai::Neg { follow_pft_any: true, ..Default::default() }),
+                ("the air's turn cut and push left out", d.air_frames + d.air_pushes, ai::Neg { air_kept: true, ..Default::default() }),
+                ("CreepTick's SetAiMode(1) on the entry mode", d.creep_rest_entered, ai::Neg { creep_entry_mode: true, ..Default::default() }),
+                ("OnDeath's zeroing not written", d.deaths, ai::Neg { death_kept: true, ..Default::default() }),
+                ("SetHideLook's look test passing", d.hide_ours, ai::Neg { hide_look_any: true, ..Default::default() }),
+                ("MasterSees' mark never set", d.marks, ai::Neg { mark_unset: true, ..Default::default() }),
+            ] {
+                if ran == 0 {
+                    continue;
+                }
+                let bn = ai::Brain { neg, ..brain };
+                let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
+                let parted = n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
+                println!(
+                    "{dir} seal {id}: negative control ({what}, ran {ran}): legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
+                    n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
+                    n.thr_stop_frames, n.quat_same, n.pos_same, n.pos_first_diff.as_ref().map(|x| x.0)
+                );
+                *s25_parted.entry(what).or_insert(false) |= parted;
+            }
             if d.slides > 0 {
                 // lane S21's negative controls: the slide's push left off the step; its timer not run down
                 for (what, neg) in [
@@ -190,6 +243,7 @@ fn ai_brain_drive() {
                 neg: ai::Neg::default(),
                 words: None,
                 holds: None,
+                stamps: None,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -210,6 +264,7 @@ fn ai_brain_drive() {
                 neg: ai::Neg { planning_not_navy: true, ..Default::default() },
                 words: None,
                 holds: None,
+                stamps: None,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(
@@ -271,6 +326,13 @@ fn ai_brain_drive() {
             if d.quat_same != d.frames {
                 failed.push(format!("{dir} seal {id}: the quaternion {}/{}", d.quat_same, d.frames));
             }
+        }
+    }
+    // each lane S25 piece that ran parts from the record without it somewhere
+    for (what, parted) in &s25_parted {
+        println!("lane S25 negative control ({what}): parts {parted}");
+        if !parted {
+            failed.push(format!("lane S25's negative control ({what}) agrees everywhere"));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
