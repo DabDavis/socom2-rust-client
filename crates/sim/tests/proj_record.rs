@@ -89,6 +89,7 @@ struct Report {
     freed: usize,
     bounces: u32,
     rests: u32,
+    liquids: u32,
     unclaimed: usize,
     first_diff: Option<(usize, String)>,
     refused: Option<(usize, &'static str)>,
@@ -278,6 +279,7 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                         r.freed += 1;
                         r.bounces += p.bounces;
                         r.rests += p.rests;
+                        r.liquids += p.liquids;
                         continue;
                     }
                 }
@@ -412,10 +414,13 @@ fn projectile_record() {
                 n.first_diff.as_ref().map(|d| (d.0, &d.1[..d.1.len().min(200)])),
                 n.refused
             );
-            assert!(
-                n.first_diff.is_some() || n.refused.is_some(),
-                "{dir}: the control ({what}) made no difference"
-            );
+            // (a liquid's control has nothing to change where no flight meets one: reported)
+            if k != 2 || r.liquids > 0 {
+                assert!(
+                    n.first_diff.is_some() || n.refused.is_some(),
+                    "{dir}: the control ({what}) made no difference"
+                );
+            }
         }
     }
 }

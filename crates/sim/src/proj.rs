@@ -148,6 +148,8 @@ pub struct Proj {
     /// Bounces and rests here, for the report.
     pub bounces: u32,
     pub rests: u32,
+    /// Liquids passed through here, for the report.
+    pub liquids: u32,
 }
 
 fn add(a: P, b: P) -> P {
@@ -232,6 +234,7 @@ impl Proj {
             di2: false,
             bounces: 0,
             rests: 0,
+            liquids: 0,
         })
     }
 
@@ -467,6 +470,7 @@ impl Proj {
         let mat = hit.material;
         let ex = mats.ex(mat);
         if (ex.liquid || !(ex.penetration < 0.99)) && control() != 2 {
+            self.liquids += 1;
             self.vel = mul(self.vel, ex.elasticity);
             *pos = add(hit.pos, mul(self.vel, 0.0001f32));
             return 2;
