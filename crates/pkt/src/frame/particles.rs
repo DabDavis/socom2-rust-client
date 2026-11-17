@@ -213,8 +213,9 @@ impl<'a> Frame<'a> {
     fn draw_element(&mut self, e: usize) -> R<()> {
         match self.particles[e].draw_type {
             0 => self.draw_billboard(e),
+            2 => self.draw_rotated(e),
             3 => self.draw_streaked(e),
-            t => Err(format!("a particle source drawn as type {t} (rotated or XZ: not written)")),
+            t => Err(format!("a particle source drawn as type {t} (XZ: not written)")),
         }
     }
 
@@ -266,6 +267,81 @@ impl<'a> Frame<'a> {
         let n = t.select_qwc as u32;
         self.spr.set(p, [Word::V(n | 0x3000_0000), Word::P(Ptr::TexBlock { tex, off: 16 }), Word::V(0x1100_0000), Word::V(n | 0x5000_0000)]);
         Ok(p + 1)
+    }
+
+    /// `BufferElement::DrawRotated(m)` (lane M7): the centre through the view (z kept to 16 bits,
+    /// nothing nearer than 10), the half-size the scale over w times the view-to-screen's first
+    /// diagonal word, turned by the instance's angle (m_10's x: cosf, sinf) into two screen offsets;
+    /// the four corners the centre plus the offsets a quarter-turn apart, each off the 16000-0xC180
+    /// square (or z < 1000) dropping the particle; the altitude fog into each corner's w; two
+    /// textured triangles (0, 2, 3) and (0, 1, 2), one colour.
+    fn draw_rotated(&mut self, e: usize) -> R<()> {
+        let el = self.particles[e].clone();
+        let p0 = self.spr.get_packet(true);
+        self.spr.packet = p0;
+        let m = self.w2screen();
+        let mut out = rot_trans_pers(&m, [el.pos[0], el.pos[1], el.pos[2], 1.0]);
+        out[2] >>= 4;
+        if out[2] < 10 {
+            return Ok(());
+        }
+        let s = 256.0f32 * el.scale / out[3] as f32;
+        let r = s * self.cam.v2screen[0];
+        let angle = el.m10[0];
+        let (cs, sn) = (angle.cos(), angle.sin());
+        // (int) of a float as the host's cvttss2si: NaN or out of range the indefinite 0x80000000
+        // (an angle word that is NaN puts every corner off the screen: the particle not drawn)
+        let cvt = |f: f32| if f.is_nan() || f >= 2147483648.0 || f < -2147483648.0 { i32::MIN } else { f as i32 };
+        let dx = cvt(r * cs);
+        let dy = cvt(r * sn);
+        let fogw = out[3];
+        let (ox, oy) = (out[0] as f32, out[1] as f32);
+        let (fdx, fdy) = (dx as f32 * 1.0f32, dy as f32 * 1.0f32);
+        let z = out[2] << 4;
+        let corners = [
+            [cvt(ox + fdx), cvt(oy + fdy)],
+            [cvt(ox - fdy), cvt(oy + fdx)],
+            [cvt(ox - fdx), cvt(oy - fdy)],
+            [cvt(ox + fdy), cvt(oy - fdx)],
+        ];
+        for c in &corners {
+            if z < 1000 || c[0] < 16000 || c[0] > 0xC180 || c[1] < 16000 || c[1] > 0xC180 {
+                return Ok(());
+            }
+        }
+        let fog = self.particle_fog(el.pos, fogw)?;
+        if std::env::var_os("MSTART_PTRACE").is_some() {
+            eprintln!("[prot] e {e} out {:x?} corners {:x?} dx {dx} dy {dy} angle {:08x}", out, corners, angle.to_bits());
+        }
+        let tex = el.tex.ok_or("a rotated particle with no texture")?;
+        let mut p = self.particle_select(p0, tex)?;
+        let tag = p;
+        p += 1;
+        self.spr.set(p, q([0x0000_8006, 0x3039_C000, 0x412, 0]));
+        p += 1;
+        let c = self.particle_color(&el)?;
+        let ci = c.map(ftoi).map(|x| x as u32);
+        let qf = 1.0f32 / out[2] as f32;
+        let qb = qf.to_bits();
+        let pt = |k: usize| q([corners[k][0] as u32, corners[k][1] as u32, z as u32, fog]);
+        let verts: [(Q, usize); 6] = [
+            (q([0, 0, qb, 0]), 0),
+            (q([qb, qb, qb, 0]), 2),
+            (q([qb, 0, qb, 0]), 3),
+            (q([0, 0, qb, 0]), 0),
+            (q([0, qb, qb, 0]), 1),
+            (q([qb, qb, qb, 0]), 2),
+        ];
+        for (st, k) in verts {
+            self.spr.set(p, st);
+            self.spr.set(p + 1, q(ci));
+            self.spr.set(p + 2, pt(k));
+            p += 3;
+        }
+        let qwc = p - tag - 1;
+        self.spr.set(tag, q([qwc | 0x1000_0000, 0, 0x1100_0000, qwc | 0x5000_0000]));
+        self.spr.kick(p, false);
+        Ok(())
     }
 
     /// `BufferElement::DrawStreaked(m)`: a streak from the instance's last position (m_10) to
