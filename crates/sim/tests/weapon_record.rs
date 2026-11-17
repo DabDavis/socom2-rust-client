@@ -237,20 +237,17 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     println!("  the throw's constants {throw_k:?}");
     mrun::set_throw(thr.then_some(throw_k));
     mrun::set_kit(true);
-    // (lane S26) the peek asked computed on the record that peeks (the d-pad's hold, the side-room
-    // segment); elsewhere fed as before
+    // (lane S26) the peek asked computed (the d-pad's hold, the side-room segment) on every weapon
+    // record: none but s24-weapon-7 holds the d-pad, each must stay at none
     let action = rec.layout.as_deref().and_then(|k| k.get(6).copied());
-    mrun::set_peek(if blk { action } else { None });
+    mrun::set_peek(action);
     let free = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
+    println!(
+        "  the peek: m_desiredStance {} of {} equal, first diff {:?}; func_00596D60's segments {} of {} ({} clear); peeks begun {}",
+        free.peek_same, free.peek_n, free.first_peek_diff, free.peek_rays_same, free.peek_rays, free.peek_room, free.peeks
+    );
+    assert!(free.peek_n > 1000 && free.peek_same == free.peek_n && free.peeks == blk as u32, "the peek asked");
     if blk {
-        println!(
-            "  the peek: m_desiredStance {} of {} equal, first diff {:?}; func_00596D60's segments {} of {} ({} clear); peeks begun {}",
-            free.peek_same, free.peek_n, free.first_peek_diff, free.peek_rays_same, free.peek_rays, free.peek_room, free.peeks
-        );
-        assert!(
-            free.peek_n > 1000 && free.peek_same == free.peek_n && free.peeks == 1,
-            "the peek asked"
-        );
         assert!(
             free.peek_rays > 100 && free.peek_rays_same == free.peek_rays,
             "func_00596D60's segments"

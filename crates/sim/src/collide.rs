@@ -12,7 +12,9 @@
 //! ignore, is answered without it, and a comparison names the node it could not find.
 //!
 //! **Refused** ([`Refused`]): a prop in the rotation form (`CClutter::GetMatrix`'s quaternion: not
-//! written), a sphere set (type 4), a character's box. Under the camera's collision flag
+//! written), a sphere set (type 4) in `batch`, a character's box. Lane S26: a sphere set with bit 19
+//! over the mission's characters the caller places (`proximity`, [`Character`]: the world's nodes
+//! carry no node extension); one without bit 19 refused. Under the camera's collision flag
 //! (`cameraCollideFlagRequired`) a polygon's material is tested for VOLUMETRIC through
 //! [`crate::material`] when given (counted in `camera_material` when not).
 
@@ -54,6 +56,38 @@ impl Hit {
     }
     pub fn appflags(&self) -> u32 {
         (self.flags >> 20) & 7
+    }
+}
+
+/// Lane S26: a character in the grid (the mission's own node: a SEAL's, `CZSealBody::PostCreateSeal`'s
+/// box (-12, 0, -14)..(12, 20, 14) with its node extension set): its name, its node's matrix (the
+/// rows the axes, `crate::throw::node_matrix`), its box, whether its node is active.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Character {
+    pub name: Vec<u8>,
+    pub m: M44,
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub active: bool,
+}
+
+impl Character {
+    /// A SEAL's node at a place and quaternion (PostCreateSeal's box).
+    pub fn seal(name: &[u8], quat: &[f32; 4], pos: [f32; 3]) -> Character {
+        Character {
+            name: name.to_vec(),
+            m: crate::throw::node_matrix(quat, pos),
+            min: [-12.0, 0.0, -14.0],
+            max: [12.0, 20.0, 14.0],
+            active: true,
+        }
+    }
+
+    /// `GetBBox()->GetCenter` taken to the world (`TransformToWorld`: the node's matrix -- a world
+    /// child's): RegisterNextHit's far end.
+    pub fn center_w(&self) -> [f32; 3] {
+        let c: [f32; 3] = std::array::from_fn(|i| (self.min[i] + self.max[i]) * 0.5);
+        crate::throw::transform(&self.m, c)
     }
 }
 
@@ -637,6 +671,91 @@ impl<'w> Collide<'w> {
         s.tip = [s.tail[0], -50000.0, s.tail[2]];
         self.set_boundary(&[s.tail], false);
         self.walk_single(vu0.vu(), s, ignore);
+    }
+
+    /// Lane S26: `CGrid::GetIntersectBatch` for one proximity set (type 4: the sphere at the tail,
+    /// its radius in the tip's x) over the mission's characters, `chars` -- the world's own nodes
+    /// carry no node extension, and a set with bit 19 (the blast's: `m_socom2_bit19`) counts only
+    /// nodes with one; a set without it is refused (`Refused::Sphere`). The walk is the batch's: the
+    /// cells of the square the radius spans (cell_out passes every cell of a two-point non-line
+    /// boundary), rows of z then x, each cell's atoms in its list's order -- a character's atoms
+    /// first (Update links a node in after the cell's own: the last moved first, `chars`' order) --
+    /// each node once; a character is a hit when its box's centre lies in the cube of the radius
+    /// about the tail taken into its frame (`InCube` under `Vu0MatrixInverseWithUniformScale` of
+    /// its matrix), its subtree done either way. The hit's point and normal are never written by the
+    /// game (the port prints the buffer's leftovers): only the node is answered.
+    pub fn proximity(&mut self, s: &mut Set, chars: &[Character]) {
+        s.hits.clear();
+        if s.ty() != 4 || s.word0 >> 19 & 1 == 0 {
+            self.refused.get_or_insert(Refused::Sphere);
+            return;
+        }
+        let r = s.tip[0];
+        let t = s.tail;
+        let min = |a: f32, b: f32| if a < b { a } else { b };
+        let max = |a: f32, b: f32| if a > b { a } else { b };
+        let (lx, lz) = (min(t[0], t[0] - r), min(t[2], t[2] - r));
+        let (hx, hz) = (max(t[0], t[0] + r), max(t[2], t[2] + r));
+        self.set_extents(&[[lx, 0.0, lz], [hx, 0.0, hz]], false);
+        let (ix, iz, ixb, izb) = (self.t.ix, self.t.iz, self.t.ixb, self.t.izb);
+        let cells: Vec<[i32; 4]> = chars.iter().map(|c| self.char_cells(c)).collect();
+        let mut seen = vec![false; chars.len()];
+        for z in iz..izb {
+            for x in ix..ixb {
+                for (k, c) in chars.iter().enumerate() {
+                    let b = cells[k];
+                    if seen[k] || !c.active || x < b[0] || x > b[1] || z < b[2] || z > b[3] {
+                        continue;
+                    }
+                    seen[k] = true;
+                    let inv = m::inverse_uniform_scale(&c.m);
+                    let p = m::transform3(&inv, &t);
+                    let ctr: [f32; 3] = std::array::from_fn(|i| c.min[i] + (c.max[i] - c.min[i]) * 0.5);
+                    let inside = (0..3).all(|i| p[i] + r >= ctr[i] && p[i] - r <= ctr[i]);
+                    if inside && s.hits.len() < s.buf {
+                        s.hits.push(Hit {
+                            pos: [0.0; 3],
+                            norm: [0.0; 3],
+                            flags: 0,
+                            index: usize::MAX,
+                            node: c.name.clone(),
+                            node_ptr: std::ptr::null(),
+                            mtw: Some(c.m),
+                            points: vec![],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// `gridAddNodeToGrids`' cells for a character: its box's corners through its matrix, boxed
+    /// again, each side pulled in by a ten-thousandth of the box's size -- [x0, x1, z0, z1].
+    fn char_cells(&self, c: &Character) -> [i32; 4] {
+        let g = &self.world.cells;
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for k in 0..8 {
+            let v = [
+                if k & 1 == 0 { c.min[0] } else { c.max[0] },
+                if k & 2 == 0 { c.min[1] } else { c.max[1] },
+                if k & 4 == 0 { c.min[2] } else { c.max[2] },
+            ];
+            let w: [f32; 3] = std::array::from_fn(|i| c.m[i] * v[0] + c.m[4 + i] * v[1] + c.m[8 + i] * v[2] + c.m[12 + i]);
+            for i in 0..3 {
+                lo[i] = lo[i].min(w[i]);
+                hi[i] = hi[i].max(w[i]);
+            }
+        }
+        let tx = 0.0001f32 * (hi[0] - lo[0]);
+        let tz = 0.0001f32 * (hi[2] - lo[2]);
+        let idx = |d: f32, v: f32, o: f32, n: i32| ((g.inv * (d + (v - o))) as i32).max(0).min(n - 1);
+        [
+            idx(tx, lo[0], g.origin[0], g.cx),
+            idx(-tx, hi[0], g.origin[0], g.cx),
+            idx(tz, lo[2], g.origin[2], g.cy),
+            idx(-tz, hi[2], g.origin[2], g.cy),
+        ]
     }
 
     /// `CGrid::GetIntersectBatch`: every set's hits from one walk of the cells any of them marks

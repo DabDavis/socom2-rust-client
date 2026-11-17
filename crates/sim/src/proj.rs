@@ -189,7 +189,9 @@ thread_local! {
 
 /// The tests' negative controls: 0 none; 1 the first hit undamped (no three quarters off its
 /// elasticity); 2 a liquid stops the shot like a solid (no pass through); 3 the fuse counted from
-/// the launch frame (the timers run on the frame it was fired, whose PostTick returns before them).
+/// the launch frame (the timers run on the frame it was fired, whose PostTick returns before them);
+/// 4 (lane S26) the person material's PENETRATION taken as 0 in CheckHit (a SEAL's limb stops the
+/// blast).
 pub fn set_control(k: u8) {
     CONTROL.with(|c| c.set(k));
 }
@@ -310,6 +312,40 @@ impl Proj {
         }
         self.di2 = false;
         Reg::None
+    }
+
+    /// (lane S26) `CZProjectile::CheckHit(di2, hit)`: whether the blast reaches past the second
+    /// set's hits to the node the proximity hit (`target`) -- none counts for a flag-9 projectile,
+    /// nor a hit on the target's node; a material that stops blasts (PENETRATION under 0.0001) ends
+    /// it, each other shrinks the reach (the radius squared times each PENETRATION) until it falls
+    /// short of the set's length squared (`tail`, `tip`). An index past the list reads the first.
+    pub fn check_hit(&self, tail: P, tip: P, hits: &[PHit], target: &[u8], mats: &crate::material::Materials) -> bool {
+        if self.b9 {
+            return true;
+        }
+        let r = self.k.explosion_radius;
+        let mut reach = r * r;
+        let mut len: Option<f32> = None;
+        for h in hits {
+            if h.node == target {
+                continue;
+            }
+            let mat = if h.material >= mats.list.len() { 0 } else { h.material };
+            let resist = mats.ex(mat).penetration;
+            let resist = if control() == 4 && mat == self.k.person_material { 0.0 } else { resist };
+            if resist < 0.0001 {
+                return false;
+            }
+            let l = *len.get_or_insert_with(|| {
+                let d = [tip[0] - tail[0], tip[1] - tail[1], tip[2] - tail[2]];
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+            });
+            reach *= resist;
+            if reach < l {
+                return false;
+            }
+        }
+        true
     }
 
     /// `HandleNextHit`: with both sets the hit handed on (CheckHit, OnWeaponHit: not written) and
