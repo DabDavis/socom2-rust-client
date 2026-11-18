@@ -1054,7 +1054,7 @@ pub struct Group {
     pub alert_rec: Option<(f32, i32)>,
 }
 
-fn group(t: &[&str]) -> Option<Group> {
+pub fn group(t: &[&str]) -> Option<Group> {
     let at = |k: &str| t.iter().position(|x| *x == k).map(|i| &t[i + 1..]);
     let fs = |s: &[&str], n: usize| -> Option<Vec<f32>> { (0..n).map(|i| hexf(s.get(i)?)).collect() };
     let int = |s: &str| s.parse::<i64>().ok();
@@ -1831,6 +1831,12 @@ pub struct DriveReport {
     /// lane S27: frames the foot pin's step (func_0054EA80) was taken from the record (its gate open on the `b`
     /// line, its step not Apply(velM) * dT)
     pub pins_fed: usize,
+    /// lane S32: the pin's frames whose step was ours ([`Brain::pins`]), those equal to the `c` line's bit for
+    /// bit, the first not; the pin's frames ours had no step for (fed)
+    pub pins_ours: usize,
+    pub pins_same: usize,
+    pub pins_first_diff: Option<(usize, String)>,
+    pub pins_missing: usize,
     /// lane S27: base creeps whose alertness moved between the `p` and `g` lines (the `g` line's taken)
     pub creep_alert_moved: usize,
     /// lane S27: the follow back on top without a push (its mark kept)
@@ -1902,6 +1908,10 @@ pub struct Brain<'a> {
     /// lane S25: the alert record ours where the `p` and `g` lines read it ([`crate::alert::carry`]: m_level,
     /// m_amount, m_c), for the SEAL driven -- the move's `stamp` and AlertHeld's amount and count
     pub stamps: Option<&'a std::collections::BTreeMap<(usize, char), (u8, f32, i32)>>,
+    /// lane S32: the foot pin's steps ours (`crate::aipose::foot_pins` on this side's pose of the SEAL driven: a
+    /// record made with `PLAT_POSE_TRACE=2`), by frame; None (a record without the pose trace) takes the `c`
+    /// line's step on the pin's frames, as lane S27 did
+    pub pins: Option<&'a std::collections::BTreeMap<usize, [f32; 3]>>,
 }
 
 /// Lane S17: a written piece of the brain turned back into what it replaced, each a negative control
@@ -2787,17 +2797,46 @@ pub fn drive_with(
             // lane S27: func_0054EA80, the foot pinned through a turn in place (ComputeNextPosition's: the
             // footsteps animated, a looping top blend, m_is_turning, standing, no weapon, the draw's linear
             // weight 0 -- the `b` line's ws group): the step made what keeps the planted foot's spot, off the
-            // posed skeleton (this side does not pose an AI SEAL: the record's step, the `c` line's, taken and
-            // counted). Walker 7's turns in place, s21-meetC from frame 1328
+            // posed skeleton (lane S32: this side's pose's step, `Brain::pins`, where the record carries the pose
+            // trace; else the record's step, the `c` line's, taken and counted). Walker 7's turns in place,
+            // s21-meetC from frame 1328
             let pin_gate = b.ws.as_ref().is_some_and(|w| {
                 w.animate_footsteps && w.is_turning && w.weapon_id == 0 && w.wep_linear_weight == 0.0
             }) && b.st == 0
                 && b.top.as_ref().is_some_and(|t| t.flags & 0x40 != 0);
             if pin_gate && !brain.is_some_and(|b| b.neg.pin_off) {
-                if let Some(cm) = f.phases[2].as_ref().and_then(|c| c.mv.as_ref()) {
-                    if bits3(&cm.f44) != bits3(&f44) {
-                        r.pins_fed += 1;
-                        f44 = cm.f44;
+                let cm = f.phases[2].as_ref().and_then(|c| c.mv.as_ref());
+                // lane S32: the pin's step ours where the SEAL was posed (aipose::foot_pins), the record's else
+                match brain.and_then(|b| b.pins) {
+                    Some(pins) => match pins.get(&f.n) {
+                        Some(s) => {
+                            r.pins_ours += 1;
+                            if let Some(cm) = cm {
+                                if bits3(&cm.f44) == bits3(s) {
+                                    r.pins_same += 1;
+                                } else if r.pins_first_diff.is_none() {
+                                    r.pins_first_diff = Some((f.n, format!("ours {s:?}, the c line's {:?}", cm.f44)));
+                                }
+                            }
+                            f44 = *s;
+                        }
+                        None => {
+                            r.pins_missing += 1;
+                            if let Some(cm) = cm {
+                                if bits3(&cm.f44) != bits3(&f44) {
+                                    r.pins_fed += 1;
+                                    f44 = cm.f44;
+                                }
+                            }
+                        }
+                    },
+                    None => {
+                        if let Some(cm) = cm {
+                            if bits3(&cm.f44) != bits3(&f44) {
+                                r.pins_fed += 1;
+                                f44 = cm.f44;
+                            }
+                        }
                     }
                 }
             }
