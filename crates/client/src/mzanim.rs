@@ -52,6 +52,10 @@ pub struct Nodes {
     pub detached: std::collections::BTreeSet<usize>,
     /// Lane M13: a game node's chain of local matrices (root first), for TransformToWorld.
     pub chains: BTreeMap<Vec<u8>, Vec<[f32; 16]>>,
+    /// Lane M14: a game node's box (`[ms] Ab`: GetBBox at the activation that handed it), and the
+    /// game nodes an OBJECT_MOTION ground test moves here (their matrices computed, not fed).
+    pub bboxes: BTreeMap<Vec<u8>, [f32; 6]>,
+    pub moved: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl Nodes {
@@ -176,6 +180,11 @@ pub struct RecFrame {
     /// the task found them (`[fe] Ta`: type, node pointer, world matrix).
     pub task_ptr: Vec<u32>,
     pub task_nodes: Vec<Vec<(u8, u32, String, [f32; 16])>>,
+    /// Lane M14: each task's node arguments' chains (`[fe] Tc`: the node, whether the walk reached
+    /// the world's node, its matrix then each parent's -- the leaf's first).
+    pub task_chains: Vec<Vec<(u32, bool, Vec<[f32; 16]>)>>,
+    /// Lane M14: the game activations' node boxes (`[ms] Ab`: the node, min and max).
+    pub ab: Vec<(u32, [f32; 6])>,
     /// Lane M13: `[ms] T` (PLAT_MS_TREES: each SEAL's tree after the last world frame) -- the chain
     /// of local matrices (root first) down to each node named as a game activation's node argument
     /// was named: the root's name, the node's, the chain.
@@ -594,6 +603,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             cur.task_state.push(w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0));
             cur.task_ptr.push(w.get(4).and_then(|x| hexw(x)).unwrap_or(0));
             cur.task_nodes.push(vec![]);
+            cur.task_chains.push(vec![]);
             last_t_kept = true;
         } else if let Some(r) = l.strip_prefix("[fe] Ta ") {
             // lane M13: the task's node arguments
@@ -607,6 +617,29 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 .collect();
             if let Some(t) = cur.task_nodes.last_mut() {
                 *t = nodes;
+            }
+        } else if let Some(r) = l.strip_prefix("[fe] Tc ") {
+            // lane M14: a task's node argument's chain
+            if !last_t_kept {
+                continue;
+            }
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() < 3 {
+                continue;
+            }
+            let cnt: usize = w[2].parse().unwrap_or(0);
+            let ws: Vec<u32> = w[3..].iter().filter_map(|x| hexw(x)).collect();
+            if ws.len() != 16 * cnt {
+                continue;
+            }
+            let mats = ws.chunks(16).map(|c| std::array::from_fn(|i| f32::from_bits(c[i]))).collect();
+            if let Some(t) = cur.task_chains.last_mut() {
+                t.push((hexw(w[0]).unwrap_or(0), w[1] == "1", mats));
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] Ab ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() >= 7 {
+                cur.ab.push((hexw(w[0]).unwrap_or(0), std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0)))));
             }
         } else if let Some(r) = l.strip_prefix("[ms] Aa ") {
             let w: Vec<&str> = r.split(' ').collect();
@@ -1023,6 +1056,67 @@ fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
     l.task.map(|t| t + 1)
 }
 
+/// `ftsGetAltitudeApprox(pos, h, false)`'s AI-map half (lane M14): the cell under the point raised
+/// by `h` (CAiMaps::GetLocation), neither of bad altitude nor of soil 10; the height at the point
+/// itself on that cell's map (CAiMap::GetLocation, the cell blended when it asks -- GetBilinearAltitude
+/// -- its own else); the raised cell's extra data, whose byte 3 is the ground's material. `None`:
+/// the world's own altitude asked instead (not modelled).
+pub fn fts_altitude_approx(maps: &sim::aimap::AiMaps, pos: [f32; 3], h: f32) -> Option<(f32, u8)> {
+    let p = [pos[0], pos[1] + h, pos[2]];
+    let loc = maps.location(p)?;
+    let map = maps.map(loc.map)?;
+    let cell = map.cell(loc)?;
+    if cell >> 25 & 1 != 0 || cell & 0x1f == 10 {
+        return None;
+    }
+    let l2 = map.location(pos)?;
+    let c2 = map.cell(l2)?;
+    let alt = if c2 >> 27 & 1 != 0 { bilinear_altitude(map, l2, pos)? } else { map.altitude(c2) };
+    let ex = map.map_ex(loc)?;
+    Some((alt, *ex.get(3)?))
+}
+
+/// `CAiMap::GetBilinearAltitude(loc, pos)`: the cell and its three neighbours toward the point,
+/// each weighted by the point's nearness to its centre, a cell of bad altitude left out, the rest
+/// renormalised when their weights sum below 0.98.
+fn bilinear_altitude(map: &sim::aimap::Map, loc: sim::aimap::Loc, pos: [f32; 3]) -> Option<f32> {
+    if loc.y >= map.ny || loc.x >= map.nx {
+        return None;
+    }
+    let z = map.min[2] + loc.y as f32 * map.dy;
+    let x = map.min[0] + loc.x as f32 * map.dx;
+    let t = [map.idx * (pos[0] - x), map.idy * (pos[2] - z)];
+    let (s0, fx) = if t[0] > 0.5 { (1i32, 1.5 - t[0]) } else { (-1, 0.5 + t[0]) };
+    let (s1, fy) = if t[1] > 0.5 { (1i32, 1.5 - t[1]) } else { (-1, 0.5 + t[1]) };
+    let at = |dx: i32, dy: i32| {
+        let l = sim::aimap::Loc { map: loc.map, x: (loc.x as i32 + dx) as u32 & 0x1fff, y: (loc.y as i32 + dy) as u32 & 0x1fff };
+        map.cell(l).filter(|c| c >> 25 & 1 == 0)
+    };
+    let mut sum = 0.0f32;
+    let mut alt = 0.0f32;
+    let mut found = false;
+    for (c, w) in [
+        (at(0, 0), fx * fy),
+        (at(s0, 0), (1.0 - fx) * fy),
+        (at(0, s1), fx * (1.0 - fy)),
+        (at(s0, s1), (1.0 - fx) * (1.0 - fy)),
+    ] {
+        if let Some(c) = c {
+            sum += w;
+            let a = map.altitude(c);
+            found = true;
+            alt += w * a;
+        }
+    }
+    if !found {
+        return None;
+    }
+    if sum < 0.98 {
+        alt /= sum;
+    }
+    Some(alt)
+}
+
 /// Where the particles, the rand stream, the jukebox and the instances stop being held (lane
 /// M13): a record with the game's activations' arguments (`[ms] Aa`: rec21v on) is held to its
 /// end -- `None` (lane M14: past zVid's dropped frame too, SetDynamicLOD's level taken where the
@@ -1348,6 +1442,15 @@ pub struct Stats {
     pub node_args_fed: usize,
     /// Lane M13: the node arguments' chains found (`[ms] T`), not found.
     pub chains: (usize, usize),
+    /// Lane M14: chains from the task's own `[fe] Tc` lines.
+    pub chains_tc: usize,
+    /// Lane M14: OBJECT_MOTION's computed nodes at their next task (`[fe] Ta`): equal, differing
+    /// (set to the record's); its command's velocity and acceleration after each tick against
+    /// `[fe] R` (equal, differing); its ground tests by the answer (AI map, none, liquid).
+    pub motion_nodes: (usize, usize),
+    pub motion_r: (usize, usize),
+    pub ground: (usize, usize, usize),
+    pub motion_first: Vec<String>,
     /// Lane M13: game activations made in the walk before their task's first (`[ms] Aa`).
     pub aa_late: usize,
 }
@@ -1380,6 +1483,8 @@ pub struct MHost<'a> {
     /// m_mapLoc as computed here (by id), the command's id in the record (`[fe] C`'s names), the
     /// counts.
     pub aimaps: Option<&'a sim::aimap::AiMaps>,
+    /// Lane M14: the mission's materials (OBJECT_MOTION's ground: a liquid stops it).
+    pub materials: Option<&'a sim::material::Materials>,
     pub census: Vec<BTreeMap<u32, sim::aimap::Loc>>,
     pub inregion: Option<u16>,
     pub wind: u16,
@@ -1738,6 +1843,59 @@ impl Host for MHost<'_> {
         }
         self.node(n).map(|x| x.matrix())
     }
+    fn bbox(&self, n: NodeId) -> Option<[f32; 6]> {
+        if let Some(Place::Named(k)) = self.nodes.places.get(n) {
+            return self.nodes.bboxes.get(k).copied();
+        }
+        Some(self.node(n)?.bbox())
+    }
+    fn ground(&mut self, n: NodeId, pos: [f32; 3], h: f32) -> Result<Option<([f32; 3], [f32; 3], bool)>, String> {
+        // lane M14: a game node (a dropped weapon, an ammo box) whose matrix is its world one (the
+        // record's chain: one matrix, up to the world's node)
+        let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() else { return Err("a node not the game's".into()) };
+        if !self.nodes.chains.get(&k).is_some_and(|c| c.len() == 1) {
+            return Err("a node whose chain is not its own matrix alone (or unknown)".into());
+        }
+        self.nodes.moved.insert(k.clone());
+        let (Some(maps), Some(mats)) = (self.aimaps, self.materials) else { return Err("no AI maps or materials".into()) };
+        // MZ_NC=noground: the ground's test answers none (a negative control: the node falls on)
+        if std::env::var("MZ_NC").is_ok_and(|v| v == "noground") {
+            return Ok(None);
+        }
+        match fts_altitude_approx(maps, pos, h) {
+            Some((alt, mat)) => {
+                let liquid = mats.ex(mats.of_poly(mat as u32)).liquid;
+                if liquid {
+                    self.stats.ground.2 += 1;
+                } else {
+                    self.stats.ground.0 += 1;
+                }
+                Ok(Some(([pos[0], alt, pos[2]], [0.0, 1.0, 0.0], liquid)))
+            }
+            // the world's own altitude (CWorld::GetAltitude, LowestGround): not here
+            None => {
+                self.stats.ground.1 += 1;
+                Err(format!("the world's altitude at {pos:?} (the AI maps have none)"))
+            }
+        }
+    }
+    fn motion_after(&mut self, z: &Zanim, pc: usize) {
+        // the command's velocity and acceleration (0x3C..0x54) against the record's [fe] R
+        let Some(a) = z.cur_anim else { return };
+        let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else { return };
+        let Some(e) = self.expected(z, &name) else { return };
+        let Some((_, _, _, words)) = &e.r else { return };
+        let words = words.clone();
+        let mine: Vec<u32> = (0..6).map(|k| u32::from_le_bytes(z.anims[a].seq[pc + 0x3C + 4 * k..pc + 0x40 + 4 * k].try_into().unwrap())).collect();
+        if words.get(15..21).is_some_and(|w| w == mine.as_slice()) {
+            self.stats.motion_r.0 += 1;
+        } else {
+            self.stats.motion_r.1 += 1;
+            if self.stats.motion_first.len() < 10 {
+                self.stats.motion_first.push(format!("frame {}: {name}'s OBJECT_MOTION after its tick: {mine:08x?} here, {:08x?} the record's", self.rec.frame, words.get(15..21)));
+            }
+        }
+    }
     fn sources_live(&self, a: usize) -> bool {
         if std::env::var("MZ_NC").is_ok_and(|v| v == "srcidle") {
             return false;
@@ -1764,9 +1922,42 @@ impl Host for MHost<'_> {
         if let Some(ns) = self.rec.task_nodes.get(ti) {
             for (_, p, name, m) in ns {
                 let key = format!("#n{p:x}").into_bytes();
+                // lane M14: a node OBJECT_MOTION moves here: its matrix computed, held to the task's
+                // (its local one is its world one: the chain of one matrix)
+                if self.nodes.moved.contains(&key)
+                    && let Some(x) = self.nodes.named.get(&key)
+                {
+                    // BuildMTW: the node's matrix times the unit the port's trace starts from
+                    let w = mul(x, &crate::particles::IDENTITY);
+                    if w.iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        self.stats.motion_nodes.0 += 1;
+                    } else {
+                        self.stats.motion_nodes.1 += 1;
+                        if self.stats.motion_first.len() < 10 {
+                            self.stats.motion_first.push(format!(
+                                "frame {}: {name}'s node at its task: {:08x?} here, {:08x?} the record's",
+                                self.rec.frame,
+                                w.map(f32::to_bits),
+                                m.map(f32::to_bits)
+                            ));
+                        }
+                        self.nodes.named.insert(key.clone(), *m);
+                    }
+                    continue;
+                }
                 if let Some(x) = self.nodes.named.get_mut(&key) {
                     *x = *m;
                     self.stats.node_args_fed += 1;
+                    // lane M14: the task's own chain (`[fe] Tc`): each matrix TransformToWorld
+                    // walks, root first here
+                    if let Some(c) = self.rec.task_chains.get(ti).and_then(|cs| cs.iter().find(|c| c.0 == *p))
+                        && c.1
+                        && !std::env::var("MZ_NC").is_ok_and(|v| v == "nochain" || v == "notc")
+                    {
+                        self.nodes.chains.insert(key, c.2.iter().rev().copied().collect());
+                        self.stats.chains_tc += 1;
+                        continue;
+                    }
                     // the node's chain of local matrices (`[ms] T`, the trees before this walk) whose
                     // product is the task's world matrix: TransformToWorld through it (MZ_NC=nochain:
                     // through the world matrix)
@@ -2149,6 +2340,10 @@ pub struct Mission {
     /// Lane M11: the AI maps (`set_aimaps`), each entity's m_mapLoc as computed here (by id), the
     /// INREGION counts.
     pub aimaps: Option<sim::aimap::AiMaps>,
+    /// Lane M14: the mission's materials (`set_materials`).
+    pub materials: Option<sim::material::Materials>,
+    /// Lane M14: OBJECT_MOTION's ground computed (a record with `[ms] Ab`: drop_item no longer fed).
+    pub motion_on: bool,
     pub ent_locs: BTreeMap<u32, sim::aimap::Loc>,
     pub rstats: RStats,
     /// The record's command type names (its first walk's `cmd_names`).
@@ -2311,6 +2506,8 @@ impl Mission {
             seal_arg_n: 0,
             wind_dt: vec![],
             aimaps: None,
+            materials: None,
+            motion_on: false,
             ent_locs: BTreeMap::new(),
             rstats: RStats::default(),
             cmd_names: BTreeMap::new(),
@@ -2364,6 +2561,7 @@ impl Mission {
             sources: &mut m.sources,
             new_sources: vec![],
             aimaps: None,
+            materials: None,
             census: vec![],
             inregion: None,
             wind: u16::MAX,
@@ -2443,6 +2641,10 @@ impl Mission {
         // ai::INREGION's censuses: each entity's m_mapLoc computed (CZSealBody::UpdateAiMapLoc:
         // CAiMaps::GetLocation of m_posW, the cell kept while the point is off every map), held
         // to the game's m_mapLoc
+        // lane M14: the game activations' node boxes (`[ms] Ab`), by their stand-in's name
+        for (p, b) in &rec.ab {
+            self.nodes.bboxes.insert(format!("#n{p:x}").into_bytes(), *b);
+        }
         let mut census = vec![];
         // MZ_NC=map0: GetLocation over the first map alone (a negative control)
         let nc_map0 = std::env::var("MZ_NC").is_ok_and(|v| v == "map0");
@@ -2515,6 +2717,7 @@ impl Mission {
             sources: &mut self.sources,
             new_sources: vec![],
             aimaps: self.aimaps.as_ref(),
+            materials: self.materials.as_ref(),
             census,
             inregion,
             wind,
@@ -3283,6 +3486,26 @@ impl Mission {
     /// The mission's AI maps (ai::INREGION's regions and GetLocation).
     pub fn set_aimaps(&mut self, m: sim::aimap::AiMaps) {
         self.aimaps = Some(m);
+    }
+
+    /// What the record's lines allow (lane M14): a record with the game activations' node boxes
+    /// (`[ms] Ab`: rec22v on) has drop_item's OBJECT_MOTION computed (no longer fed, unless
+    /// MZ_FEED_ANIMS names it), and is made by a port whose rotated particles start at angle 0
+    /// (the decomp's Z_PORT fix: a fresh pool slot's m_10 cleared) -- computed, not fed.
+    pub fn prepare(&mut self, rec: &[RecFrame]) {
+        if rec.iter().any(|f| !f.ab.is_empty()) {
+            self.motion_on = true;
+            if std::env::var_os("MZ_FEED_ANIMS").is_none() {
+                self.feed_anims.retain(|a| a != "drop_item");
+            }
+            // MZ_NC=angle1: the fresh angle 1.0 (a negative control)
+            self.ps.fresh_angle = Some(if crate::particles::nc("angle1") { 1.0f32.to_bits() } else { 0 });
+        }
+    }
+
+    /// The mission's materials (lane M14: OBJECT_MOTION's ground).
+    pub fn set_materials(&mut self, m: sim::material::Materials) {
+        self.materials = Some(m);
     }
 
     /// The mission's jukebox playlists (`crate::jukebox::playlists` of its sndjukeboxm.rdr).

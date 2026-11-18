@@ -109,6 +109,15 @@ pub trait Host {
     fn matrix(&self, _n: NodeId) -> Option<[f32; 16]> {
         None
     }
+    /// Lane M14: `ftsGetAltitudeApprox(pos, h, false)` with OBJECT_MOTION's material test -- the
+    /// ground under `pos` raised by `h` (the node `n` out of the world's test): its point, normal
+    /// and whether its material is a liquid (`CMaterialEx::GetLiquid`); `Ok(None)` for none, `Err`
+    /// where the host cannot answer (refused).
+    fn ground(&mut self, _n: NodeId, _pos: [f32; 3], _h: f32) -> Result<Option<([f32; 3], [f32; 3], bool)>, String> {
+        Err("no ground here".into())
+    }
+    /// Lane M14: after an OBJECT_MOTION tick (the anim's record at `pc` as the tick left it).
+    fn motion_after(&mut self, _z: &Zanim, _pc: usize) {}
     /// The game's `rand()` (the one stream every caller draws from), `None` where the host has none.
     fn rand(&mut self) -> Option<i32> {
         None
@@ -328,6 +337,41 @@ fn wrf(b: &mut [u8], o: usize, v: f32) {
 }
 
 /// A point through a row-major matrix (the translation in the last row): `TransformToWorld`.
+/// `ZAnim.m_CurAnimSet->m_gravity`: CZAnimMain::Open's -98, copied into each set (lane M14).
+pub const SET_GRAVITY: f32 = -98.0;
+
+/// `CPnt3D * s` (Scale: each lane).
+fn vmul(v: [f32; 3], s: f32) -> [f32; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+/// `CPnt3D::Length`: sqrtf(x*x + y*y + z*z).
+fn vlen(v: [f32; 3]) -> f32 {
+    let d = v[0] * v[0] + v[1] * v[1];
+    (d + v[2] * v[2]).sqrt()
+}
+
+/// `CPnt3D::Reflect(n)`: n * (-2 * Dot(v, n)), then v added.
+fn reflect(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    let d = {
+        let a = v[0] * n[0] + v[1] * n[1];
+        a + v[2] * n[2]
+    };
+    let r = vmul(n, -2.0 * d);
+    [r[0] + v[0], r[1] + v[1], r[2] + v[2]]
+}
+
+/// `CZAnimMain::InvExp(x)`: the table Open fills (41 entries, x from 0 by 0.25:
+/// 1 - (expf(x) - 1) / (expf(10) - 1)), indexed by (int)(40 x), clamped.
+pub fn inv_exp(x: f32) -> f32 {
+    let i = ((40.0f32 * x) as i32).clamp(0, 40);
+    let mut v = 0.0f32;
+    for _ in 0..i {
+        v += 0.25;
+    }
+    1.0 - (v.exp() - 1.0) / (10.0f32.exp() - 1.0)
+}
+
 pub fn transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
     let mut o = [0.0; 3];
     for (k, x) in o.iter_mut().enumerate() {
@@ -1994,8 +2038,9 @@ impl Zanim {
     }
 
     /// `zAnimObjectMotionBegin` (zanim_cmd_motion): the time cleared unless kept (1); a velocity
-    /// as the record has it (8, no argument or reference node), gravity (2); the random spreads,
-    /// headings, arguments, spin, roll and scale refused.
+    /// as the record has it (8, no argument or reference node), gravity (2: the set's, ZAnim's
+    /// -98 copied in at Init and Load -- lane M14); the random spreads, headings, arguments, spin,
+    /// roll and scale refused.
     fn motion_begin(&mut self, host: &mut dyn Host, pc: usize) {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;
@@ -2007,7 +2052,7 @@ impl Zanim {
         if flags & 1 == 0 {
             wrf(&mut self.anims[a].seq, pc + 0x7C, 0.0);
         }
-        if spread > 0 || flags & !(1 | 2 | 8 | 0x100) != 0 || (flags & 8 != 0 && (flags & 0x7000 != 0 || rf != 0)) {
+        if spread > 0 || flags & !(1 | 2 | 8 | 0x40 | 0x100) != 0 || (flags & 8 != 0 && (flags & 0x7000 != 0 || rf != 0)) {
             self.refuse(format!("OBJECT_MOTION flags {flags:#x} spread {spread} ref {rf}"));
             return;
         }
@@ -2017,8 +2062,10 @@ impl Zanim {
             s[pc + 0x3C..pc + 0x54].copy_from_slice(&v);
         }
         if flags & 2 != 0 {
-            self.refuse("OBJECT_MOTION with gravity (the set's)".into());
-            return;
+            // cmd->cur_acc.y += cmd->gravity * CurSetGravity()
+            let s = &mut self.anims[a].seq;
+            let y = rdf(s, pc + 0x4C) + rdf(s, pc + 0x10) * SET_GRAVITY;
+            wrf(s, pc + 0x4C, y);
         }
         if flags & 0x100 != 0 {
             let q0 = rd16(&self.anims[a].seq, pc + 0x76) as usize;
@@ -2036,8 +2083,11 @@ impl Zanim {
         }
     }
 
-    /// `zAnimObjectMotionTick`: the node flown one step (no ground or walls: 0x40 / 0x80 refused
-    /// at the begin), its velocity stepped.
+    /// `zAnimObjectMotionTick`: the node flown one step, the ground (0x40) bouncing it -- lane
+    /// M14: ftsGetAltitudeApprox under it (the host's `ground`), sized by its box through its
+    /// matrix, the bounce off the ground's normal by the record's elasticity -- and its velocity
+    /// stepped, gravity's (2) drag by ZAnim's InvExp table. Walls (0x80), a surface list, a bounce's
+    /// sequence or sound, the spin, roll and scale refused.
     fn motion_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;
@@ -2046,7 +2096,7 @@ impl Zanim {
         let time = rdf(b, pc + 0x7C);
         let Some(n) = self.get_node(host, a, node, false) else { return true };
         let t = self.seq_f(0x14);
-        let (done, step);
+        let (mut done, step);
         if flags & 1 != 0 && !(*dt + t <= time) {
             step = time - t;
             done = true;
@@ -2056,19 +2106,134 @@ impl Zanim {
             step = *dt;
             *dt = 0.0;
         }
+        let mut left = step;
+        let mut vel_step = step;
         if flags & (8 | 0x10 | 0x800) != 0 {
             let s = &self.anims[a].seq;
-            let v = [rdf(s, pc + 0x3C), rdf(s, pc + 0x40), rdf(s, pc + 0x44)];
-            let acc = [rdf(s, pc + 0x48), rdf(s, pc + 0x4C), rdf(s, pc + 0x50)];
-            let delta = [v[0] * step, v[1] * step, v[2] * step];
-            let p = host.position(n);
-            host.set_position(n, [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]]);
-            let nv = [v[0] + acc[0] * step, v[1] + acc[1] * step, v[2] + acc[2] * step];
+            let r3 = |o: usize| [rdf(s, pc + o), rdf(s, pc + o + 4), rdf(s, pc + o + 8)];
+            let mut vel = r3(0x3C);
+            let mut acc = r3(0x48);
+            let (gravity, drag, bounce0, probe0) = (rdf(s, pc + 0x10), rdf(s, pc + 0x14), rdf(s, pc + 0x60), rdf(s, pc + 0x64));
+            let (seq0, surf_count, surfaces) = (s[pc + 0xA], s[pc + 0x1D] as i8, rd16(s, pc + 0x1E) as i16);
+            // delta = cmd->cur_vel * left, before the ground's test
+            let mut delta = vmul(vel, left);
+            let mut hit_ground = false;
+            // CPnt3D pos(0, 0, 0) unless the ground is tested: the node's own row 3
+            let mut pos = host.position(n);
+            if flags & (0x40 | 0x80) != 0 {
+                if flags & 0x80 != 0 {
+                    self.refuse("OBJECT_MOTION against walls (GetIntersect)".into());
+                    return true;
+                }
+                // the node's box through its matrix: half its height, the probe a part of it
+                let (Some(bb), Some(m)) = (host.bbox(n), host.matrix(n)) else {
+                    self.refuse("OBJECT_MOTION on a node whose box or matrix the host has not".into());
+                    return true;
+                };
+                let ext = [bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]];
+                let size: [f32; 3] = std::array::from_fn(|k| {
+                    let acc = m[k] * ext[0] + m[4 + k] * ext[1];
+                    acc + m[8 + k] * ext[2]
+                });
+                let mut half = size[1].abs();
+                let probe = half * probe0;
+                half *= 0.5;
+                while left > 0.01 {
+                    let mut moved = false;
+                    let mut stop = false;
+                    let steep = false;
+                    if flags & 0x40 != 0 && vel[1] < 0.0 && !steep {
+                        moved = true;
+                        let hit = match host.ground(n, pos, half) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                self.refuse(format!("OBJECT_MOTION's ground: {e}"));
+                                return true;
+                            }
+                        };
+                        match hit {
+                            Some((hp, norm, false)) => {
+                                let hy = hp[1] + probe;
+                                if pos[1] < hy - probe {
+                                    done = true;
+                                    left = 0.0;
+                                    pos = [hp[0], hy, hp[2]];
+                                    delta = [0.0; 3];
+                                } else if hy >= pos[1] + delta[1] {
+                                    hit_ground = true;
+                                    if surfaces > 0 && surf_count > 0 {
+                                        self.refuse("OBJECT_MOTION's surface list".into());
+                                        return true;
+                                    }
+                                    let len = vlen(vel);
+                                    if len == 0.0 {
+                                        self.refuse("OBJECT_MOTION's bounce at rest (Normalize leaves its out unwritten)".into());
+                                        return true;
+                                    }
+                                    let inv = 1.0 / len;
+                                    let nn = [vel[0] * inv, vel[1] * inv, vel[2] * inv];
+                                    let cosine = {
+                                        let d = nn[0] * norm[0] + nn[1] * norm[1];
+                                        (d + nn[2] * norm[2]).abs()
+                                    };
+                                    left *= 1.0 - (hy - pos[1]) / delta[1];
+                                    vel = reflect(vel, norm);
+                                    let mut bounce = bounce0;
+                                    if bounce < 1.0 {
+                                        bounce = (1.0 - bounce) * cosine;
+                                        vel = vmul(vel, 1.0 - bounce);
+                                    } else {
+                                        vel = vmul(vel, bounce);
+                                    }
+                                    pos = [hp[0], hy, hp[2]];
+                                    if vlen(vel) < 0.08 * vlen(acc) {
+                                        done = true;
+                                        delta = [0.0; 3];
+                                    } else {
+                                        delta = vmul(vel, left);
+                                        vel_step = left;
+                                        acc[1] = gravity * SET_GRAVITY;
+                                    }
+                                } else {
+                                    stop = true;
+                                    left = 0.0;
+                                }
+                            }
+                            _ => {
+                                stop = true;
+                                left = 0.0;
+                            }
+                        }
+                    }
+                    let _ = stop;
+                    if !moved {
+                        left = 0.0;
+                    }
+                }
+            }
+            let to = [pos[0] + delta[0], pos[1] + delta[1], pos[2] + delta[2]];
+            host.set_position(n, to);
+            if hit_ground && seq0 != 0 {
+                self.refuse("OBJECT_MOTION's bounce sequence".into());
+                return true;
+            }
+            if flags & 2 != 0 && vel[1] < 0.0 {
+                let e = inv_exp(vel[1] * drag);
+                vel[1] += step * (acc[1] * e);
+                vel[0] += acc[0] * step;
+                vel[2] += acc[2] * step;
+            } else {
+                for k in 0..3 {
+                    vel[k] += acc[k] * vel_step;
+                }
+            }
             let s = &mut self.anims[a].seq;
             for k in 0..3 {
-                wrf(s, pc + 0x3C + 4 * k, nv[k]);
+                wrf(s, pc + 0x3C + 4 * k, vel[k]);
+                wrf(s, pc + 0x48 + 4 * k, acc[k]);
             }
         }
+        host.motion_after(self, pc);
         done
     }
 

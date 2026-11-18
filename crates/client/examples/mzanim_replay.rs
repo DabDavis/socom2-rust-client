@@ -23,12 +23,18 @@ fn main() {
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
         m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
     }
+    // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
+    if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
+        m.set_materials(mats);
+    }
     m.feed_types = std::env::var("MZ_FEED")
         .map(|v| v.split(',').filter_map(|x| u16::from_str_radix(x, 16).ok()).collect())
         .unwrap_or_default();
     let t0 = std::time::Instant::now();
     let rec = client::mzanim::read_record(&dir.join("run.log"), &m.names).expect("run.log");
     eprintln!("[mz] {} walks read ({:.1} s); {} anims in the mission's sets", rec.len(), t0.elapsed().as_secs_f32(), m.names.len());
+    // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
+    m.prepare(&rec);
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the first
     // shot (MZ_HOLD=all: past it too)
     if std::env::var("MZ_HOLD").as_deref() != Ok("all") {
@@ -118,6 +124,11 @@ fn main() {
         println!("[mz] valves fed by name: {:?}", s.valves_fed);
     }
     println!("[mz] pauses fed: {:?}", s.paused_fed);
+    println!(
+        "[mz] lane M14: OBJECT_MOTION computed {} (drop_item fed: {}): nodes at their next task {}/{}, velocity and acceleration after each tick {}/{}; ground tests: AI map {}, none {}, liquid {}; chains from [fe] Tc {} (the [ms] T trees {} / not {}); rotated angles fed {}; {:?}",
+        m.motion_on, m.feed_anims.iter().any(|a| a == "drop_item"), s.motion_nodes.0, s.motion_nodes.0 + s.motion_nodes.1, s.motion_r.0, s.motion_r.0 + s.motion_r.1,
+        s.ground.0, s.ground.1, s.ground.2, s.chains_tc, s.chains.0, s.chains.1, m.pstats.angle_fed, s.motion_first
+    );
     println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");
     let p = &m.pstats;

@@ -719,6 +719,9 @@ pub struct System {
     pub live: VecDeque<usize>,
     pub rand: Rand,
     pub age_factor: f32,
+    /// Lane M14: a fresh slot's rotated angle (`m_10[0]`) where the port clears it (its bits);
+    /// `None`: the heap's, unknown.
+    pub fresh_angle: Option<u32>,
     pub frequency_factor: f32,
     pub distance_factor: f32,
     pub ref_pos: [f32; 3],
@@ -744,6 +747,7 @@ impl System {
             live: VecDeque::new(),
             rand: Rand { state: 0, draws: 0 },
             age_factor: 1.0,
+            fresh_angle: None,
             frequency_factor: 1.0,
             distance_factor: 1.0,
             ref_pos: [0.0; 3],
@@ -1021,7 +1025,13 @@ impl System {
         };
         let ty = self.sources[s].byte(off::DRAW_TYPE);
         let rot = [self.sources[s].f(off::MIN_ROT), self.sources[s].f(off::MIN_ROT + 4), self.sources[s].f(off::MIN_ROT + 8), self.sources[s].f(off::MIN_ROT + 12)];
+        let fresh_angle = self.fresh_angle;
         let it = &mut self.insts[i];
+        if it.m10[0].is_none() && let Some(a) = fresh_angle {
+            // lane M14: a slot whose m_10 nothing wrote since the pool made it (new, or a particle
+            // neither rotated nor streaked before): the port's Z_PORT 0
+            it.m10[0] = Some(a);
+        }
         it.source = Some(s);
         it.tex = tex;
         it.age = age;
