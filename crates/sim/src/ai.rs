@@ -643,6 +643,9 @@ pub struct TickIn<'a> {
     pub alert: Option<(&'a [crate::alert::Raise], &'a crate::alert::Consts)>,
     /// the frame's dT (the raise's amount)
     pub dt: f32,
+    /// lane S29's negative control: RouteLegBack's zeroed m_leg_dot and m_strafe not written (the next leg's
+    /// pass test on the old leg's dot)
+    pub neg_last_refused: bool,
 }
 
 /// What `PathFollowTick` ended in.
@@ -803,6 +806,13 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
                 tail.push(None);
                 *len -= 1;
                 leg.strafe_time = 0.0;
+                // lane S29: func_0056C080 zeroes m_60c -- the union's m_leg_dot -- and m_strafe, whichever arm: the
+                // next leg's pass test (m_leg_dot > 0) is off in the tick that set it (teammate 3 at s29-meetC 2197:
+                // passed again here, RouteLegBack twice where the port's once)
+                if !t.neg_last_refused {
+                    leg.leg_dot = 0.0;
+                    leg.strafe = 0.0;
+                }
                 if *len == 0 {
                     return Ok(None);
                 }
@@ -881,8 +891,13 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
         leg.last = last;
         leg.cur_width = cur.1;
         leg.cur_flags = cur.2;
+        // `delta <= 1 || (next && CanTravelLine(here, next))`: with no next point (the path's last, lane S29:
+        // teammate 3 at s29-meetC 2197, past its last leg's end, two cells off) no RouteLegBack -- refused only
+        // where a next point exists the record does not show
         leg.pass_back = if delta <= 1 {
             Some(true)
+        } else if len < 2 {
+            Some(false)
         } else {
             next.map(|n| t.maps.first.can_travel_line(t.here, Loc::from_word(n.0), t.maps.action_offset))
         };
@@ -1837,6 +1852,8 @@ pub struct DriveReport {
     pub pft_leg_first_diff: Option<(usize, String)>,
     pub pft_stops: usize,
     pub pft_refused: std::collections::BTreeMap<&'static str, usize>,
+    /// lane S29: PathFollowTicks that ran RouteLegBack (its m_leg_dot zeroed for the next leg)
+    pub pft_popped: usize,
     /// the AI map's repel (GetCellRepelParams from m_mapLocValid) on the step: frames it pushed
     pub repelled: usize,
     /// lane S9: CollidePlayers on this side's motion and place (the targets, their places and the
@@ -1891,6 +1908,8 @@ pub struct Brain<'a> {
 /// that must part from the record where the piece matters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Neg {
+    /// lane S29: RouteLegBack's zeroed m_leg_dot and m_strafe not written
+    pub last_leg_refused: bool,
     /// PathFollowTick's planning stop withheld from a Navy SEAL (lane S12's test: `p.bits & 2 == 0`)
     pub planning_not_navy: bool,
     /// CSealCtrlAi::CreepTick's stop with no goal (mode 2, 3, 4) not written: the creep or the record's goals
@@ -2261,8 +2280,13 @@ pub fn drive_with(
                 ai_present: true,
                 alert: br.alert.as_ref().map(|k| (&sf.raises[..], k)),
                 dt: f.dt,
+                neg_last_refused: br.neg.last_leg_refused,
             };
-            match path_follow_tick(c, &ti, f.dt) {
+            let pft_res = path_follow_tick(c, &ti, f.dt);
+            if matches!(&pft_res, Ok(TickOut::Leg { popped, .. } | TickOut::Stop { popped, .. }) if *popped > 0) {
+                r.pft_popped += 1;
+            }
+            match pft_res {
                 Ok(TickOut::Leg { .. }) | Ok(TickOut::Stop { mode1: false, .. }) if moved_to_1 => {
                     // the path not ended here: the mode went to 1 elsewhere (the state tick): not ours
                     r.pft_end_refused += 1;

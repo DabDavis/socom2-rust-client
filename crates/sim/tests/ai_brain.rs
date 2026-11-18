@@ -1,8 +1,8 @@
 //! Lane S7: the AI's PathFollowTick whole ([`sim::ai::path_follow_tick`]: the point's gates, the line
 //! walk, the leg walk, RouteLegBack over the AI map's centres) driving each AI SEAL's body, held to
 //! the port's records with `[ai] o` lines (socom-port lane S7's: `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1
-//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} lane S19's s19-meet{C,D} and lane S21's s21-meet{C,D}, lane S27's s27-hide{C,D}),
-//! SOCOM_AI_IDS (default 6,7,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
+//! PLAT_DI_TRACE=1 SIM=2 tools/sim_record.sh`). SOCOM_AI_RECS (default ~/.cache/socom-ai/s17-meet{C,D} lane S19's s19-meet{C,D} and lane S21's s21-meet{C,D}, lane S27's s27-hide{C,D},
+//! lane S29's s29-meet{C,D}), SOCOM_AI_IDS (default 6,7,8,23,3,4,5). Lane S21: the place asserted on every frame, with mode 5's slide
 //! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written. Lane S25: s21-meet{C,D} in the
 //! defaults -- the follow's PathFollowTick only on its dispatch, the body in the air (PostCheckDIDown's turn
 //! cut, Tick's m_1350 push and its run-down), CreepTick's SetAiMode(1) on StateTick's mode, OnDeath's
@@ -13,7 +13,7 @@ use sim::{ai, aimap};
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -148,6 +148,8 @@ fn ai_brain_drive() {
                 "{dir} seal {id}: the take-off (lane S27) ours {} agreeing {} first {:?}; fed {}; the follow back on top unpushed (its mark kept: vacuous on these records -- trial s27-t1's teammate 3 at 3815 parted without it) {}; the foot pin's steps fed {}; dispatch creeps of their own {}; speeds set after the move {}; creep alertness moved {}",
                 d.air_takeoffs_ours, d.air_takeoff_same, d.air_takeoff_first_diff, d.air_takeoffs, d.mark_resumed, d.pins_fed, d.creep_disp_own, d.speed_after_move, d.creep_alert_moved
             );
+            // lane S29: RouteLegBack in a PathFollowTick (func_0056C080 zeroes m_leg_dot: the next leg's pass test off)
+            println!("{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}", d.pft_popped);
             if d.air_takeoff_same != d.air_takeoffs_ours || d.air_takeoffs != 0 {
                 failed.push(format!("{dir} seal {id}: the take-off {}/{} (fed {}) first {:?}", d.air_takeoff_same, d.air_takeoffs_ours, d.air_takeoffs, d.air_takeoff_first_diff));
             }
@@ -173,6 +175,7 @@ fn ai_brain_drive() {
                 ("SetHideLook's look test failing, its true arms lost (lane S27)", d.hide_true, ai::Neg { hide_look_never: true, ..Default::default() }),
                 ("the foot pin's step not taken (lane S27)", d.pins_fed, ai::Neg { pin_off: true, ..Default::default() }),
                 ("the base creep's alertness the p line's (lane S27)", d.creep_alert_moved, ai::Neg { creep_alert_p: true, ..Default::default() }),
+                ("RouteLegBack's m_leg_dot and m_strafe not zeroed (lane S29)", d.pft_popped, ai::Neg { last_leg_refused: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;

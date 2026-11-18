@@ -20,6 +20,7 @@
 
 pub mod ai;
 pub mod aipose;
+pub mod airand;
 pub mod aim;
 pub mod aimap;
 pub mod alert;
