@@ -9,7 +9,7 @@ use sim::goal::{self, Call, Draws, GoalOp, LookOp};
 fn goal_and_look_calls() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_GOAL_RECS").unwrap_or_else(|_| {
-        ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"]
+        ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD"]
             .map(|r| format!("{home}/.cache/socom-ai/{r}"))
             .join(":")
     });

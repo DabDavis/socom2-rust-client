@@ -1796,6 +1796,8 @@ pub struct DriveReport {
     /// lane S25: SetHideLook's answers ours, those agreeing with the record's sign (a creep after it), the first not
     pub hide_ours: usize,
     pub hide_same: usize,
+    /// lane S27: SetHideLook's answers ours that were true (the hide creep)
+    pub hide_true: usize,
     pub hide_first_diff: Option<(usize, String)>,
     /// lane S25: MasterSees' mark carried: its first value fed, the frames it agrees with the F line, the marks set
     pub mark_fed: usize,
@@ -1816,6 +1818,8 @@ pub struct DriveReport {
     pub pins_fed: usize,
     /// lane S27: base creeps whose alertness moved between the `p` and `g` lines (the `g` line's taken)
     pub creep_alert_moved: usize,
+    /// lane S27: the follow back on top without a push (its mark kept)
+    pub mark_resumed: usize,
     /// lane S27: follow dispatches whose own CreepTick read other goals than the frame's first, and mode-6 frames
     /// whose last speed factor came after the move
     pub creep_disp_own: usize,
@@ -1927,6 +1931,10 @@ pub struct Neg {
     pub pin_off: bool,
     /// lane S27: the base creep's alertness the `p` line's (before the sensors' raise)
     pub creep_alert_p: bool,
+    /// lane S27: SetHideLook's look test failing always (LookAllowed(AIL_NORMAL) false)
+    pub hide_look_never: bool,
+    /// lane S27: MasterSees' mark cleared whenever the follow comes back on top (lane S25's rule)
+    pub mark_entry_on_top: bool,
 }
 
 impl Brain<'_> {
@@ -1985,6 +1993,8 @@ pub fn drive_with(
     // lane S25: the follow's m_6c bit 2 (MasterSees' mark) carried, and whether the last frame had the follow
     let mut mark: Option<bool> = None;
     let mut last_follow = false;
+    // lane S27: a follow pushed (its signal 0: m_6c = 8) since the last F line
+    let mut follow_pushed = false;
     let mut last_g_slide = false;
     let mut susp_after = false;
     let by_n: std::collections::HashMap<usize, &Frame> = rec.frames.iter().map(|f| (f.n, f)).collect();
@@ -2119,16 +2129,27 @@ pub fn drive_with(
         // lane S25: MasterSees' mark (the follow's m_6c bit 2: SetFlag(4, !sees) by the hold's MasterSees(mark), read
         // back as func_005FD150's range flag `!(m_6c & 4)`) carried frame to frame -- its first value the F line's,
         // the follow's entry (signal 0: m_6c = 8) clearing it -- and held to each F line's word
+        // lane S27: the entry is the follow's push (`P + 9`), not a frame after one without it on top -- a state
+        // pushed over the follow and popped resumes it with its m_6c kept (teammate 3, s27-t1 frame 3815: the
+        // mark set before state 19 came and kept after it went)
+        if sf.stack_ops.iter().any(|o| o.0 == '+' && o.1 == 9) {
+            follow_pushed = true;
+        }
         if let Some(fl) = sf.follow.as_ref() {
             let rec_mark = fl.m6c & 4 != 0;
+            let entered = if brain.is_some_and(|b| b.neg.mark_entry_on_top) { !last_follow } else { follow_pushed };
             match mark {
                 None => {
                     r.mark_fed += 1;
                     mark = Some(rec_mark);
                 }
-                Some(_) if !last_follow => mark = Some(false),
+                Some(_) if entered => mark = Some(false),
                 _ => {}
             }
+            if !last_follow && !follow_pushed && r.mark_fed > 0 {
+                r.mark_resumed += 1;
+            }
+            follow_pushed = false;
             if mark == Some(rec_mark) {
                 r.mark_same += 1;
             } else {
@@ -2165,6 +2186,8 @@ pub fn drive_with(
                     (Some(fl), Some(look), Some(gt)) => {
                         let master_ai = af.and_then(|af| af.seals.get(&fl.master)).and_then(|m| m.p.as_ref()).is_some();
                         let look = if brain.is_some_and(|b| b.neg.hide_look_any) { crate::follow::AIL_NORMAL } else { look };
+                        // lane S27's negative control: the look test failing whatever the mode (the true arms lost)
+                        let look = if brain.is_some_and(|b| b.neg.hide_look_never) { crate::follow::AIL_NORMAL + 1 } else { look };
                         crate::follow::hide_look(fl.m6c, look, gt.team, master_ai).ok()
                     }
                     _ => None,
@@ -2439,6 +2462,9 @@ pub fn drive_with(
                     // lane S25: SetHideLook ours -- the record's sign of its answer: a CreepTick after it (`k`)
                     if matches!(m, crate::follow::Move::HideCreep | crate::follow::Move::Stop) && sf.follow_disp.is_some_and(|x| x.0 && !x.1 && x.2) {
                         r.hide_ours += 1;
+                        if m == crate::follow::Move::HideCreep {
+                            r.hide_true += 1;
+                        }
                         if (m == crate::follow::Move::HideCreep) == (sf.ai_creeps > 0) {
                             r.hide_same += 1;
                         } else {
