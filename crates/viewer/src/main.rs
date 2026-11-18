@@ -608,9 +608,14 @@ impl Scene {
             // m_34 is the record's, [ms] Ep's after; without Ep the frame's colour is refused)
             let ring = r.ep.as_ref().map(|e| (e.ring, e.ring_index, e.frame_time)).or(r.e.map(|e| (e.2, e.1, r.dt)));
             if let Some((ring, idx, ft)) = ring {
+                // lane M13: the frame's overlay kicks the colour the last tick left (the tick runs
+                // after the world's frame: rec21v's 6792 kicks 0x4c, its tick leaves 0x4d for 6793)
+                let before = m.effect.out;
+                let had = self.mz_post.is_some();
                 let fed = r.ep.as_ref().map(|e| f32::from_bits(e.after[13]));
                 let ok = m.effect.tick_with(&ring, idx, ft, None, fed).is_some() || fed.is_some();
-                self.mz_post = ok.then_some((r.frame, m.effect.out));
+                let late = std::env::var("MSTART_POST").is_ok_and(|v| v == "after");
+                self.mz_post = if late { ok.then_some((r.frame, m.effect.out)) } else { (ok && had).then_some((r.frame, before)) };
             }
             if !r.zinst.is_empty() {
                 let (eq, bad) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, r);
