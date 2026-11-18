@@ -150,8 +150,12 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     Some(r)
 }
 
+/// The negative controls set MZ_NC, which every run in the process reads: the tests take turns.
+static NC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn mzanim_record() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec22v"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
@@ -380,6 +384,7 @@ fn mzanim_record() {
 /// a skip).
 #[test]
 fn mzanim_shells() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_SHELL_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
