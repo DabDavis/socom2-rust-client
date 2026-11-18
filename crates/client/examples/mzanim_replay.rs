@@ -35,6 +35,15 @@ fn main() {
     eprintln!("[mz] {} walks read ({:.1} s); {} anims in the mission's sets", rec.len(), t0.elapsed().as_secs_f32(), m.names.len());
     // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
     m.prepare(&rec);
+    // lane M15: the world's collision (OBJECT_MOTION's walls) on a record with the rays' [di] lines;
+    // MZ_WALLS=0: the record's answers (fed)
+    if std::env::var("MZ_WALLS").as_deref() != Ok("0") && rec.iter().any(|f| !f.di.is_empty()) {
+        let mut d2 = oracle::disc().expect("disc");
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("overlays");
+        if let Some(w) = client::mzanim::disc_walls(&mut files, "m51", &ovl.ftscore) {
+            m.set_walls(w);
+        }
+    }
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the first
     // shot (MZ_HOLD=all: past it too)
     if std::env::var("MZ_HOLD").as_deref() != Ok("all") {
@@ -128,6 +137,11 @@ fn main() {
         "[mz] lane M14: OBJECT_MOTION computed {} (drop_item fed: {}): nodes at their next task {}/{}, velocity and acceleration after each tick {}/{}; ground tests: AI map {}, none {}, liquid {}; chains from [fe] Tc {} (the [ms] T trees {} / not {}); rotated angles fed {}; {:?}",
         m.motion_on, m.feed_anims.iter().any(|a| a == "drop_item"), s.motion_nodes.0, s.motion_nodes.0 + s.motion_nodes.1, s.motion_r.0, s.motion_r.0 + s.motion_r.1,
         s.ground.0, s.ground.1, s.ground.2, s.chains_tc, s.chains.0, s.chains.1, m.pstats.angle_fed, s.motion_first
+    );
+    println!(
+        "[mz] lane M15: OBJECT_MOTION's whole record after each computed tick {}/{}; walk draws computed at the record's place {}/{} ({} without a [rand] line); wall rays' ends {}/{} ({} without a [di] line); walls computed {}/{}, fed {} ({} hits); bounce sounds {}",
+        s.motion_whole.0, s.motion_whole.0 + s.motion_whole.1, s.motion_rand.0, s.motion_rand.0 + s.motion_rand.1, s.motion_rand.2,
+        s.motion_rays.0, s.motion_rays.0 + s.motion_rays.1, s.motion_rays.2, s.motion_walls.0, s.motion_walls.0 + s.motion_walls.1, s.motion_walls.2, s.motion_wall_hits, s.motion_sounds
     );
     println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");

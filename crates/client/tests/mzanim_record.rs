@@ -73,6 +73,14 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
     // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
     m.prepare(&rec);
+    // lane M15: the world's collision (OBJECT_MOTION's walls) on a record with the rays' [di] lines
+    if rec.iter().any(|f| !f.di.is_empty()) {
+        let mut d2 = oracle::disc()?;
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
+        if let Some(w) = client::mzanim::disc_walls(&mut files, "m51", &ovl.ftscore) {
+            m.set_walls(w);
+        }
+    }
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the record's
     // first shot (rec20v's firefight: the weapons' sources are not modelled); the walks, INREGION and
     // the post effect to the end
@@ -349,5 +357,70 @@ fn mzanim_record() {
         let n = run(dir, false, true).unwrap();
         println!("{d}: negative control, the ring a frame late: {} of {} post ticks differ", n.post_bad, n.post_bad + n.post_eq);
         assert!(n.post_bad > 0, "{d}: the stale ring should differ");
+    }
+}
+
+/// Lane M15: the shell ejects -- common's shell_eject (a muzzle's CALL_ANIMATION, run within 10 m of
+/// the camera: rec21v's firefight never passed its RANGE_TEST) on a record of the player firing
+/// (socom-port `test/mstart_shells.pad`, made with PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1 so the walls'
+/// rays carry `[di] I` lines): OBJECT_MOTION's heading (0x10: four draws through the fire node), the
+/// fire direction's push (0x800), the roll (0x400), the ground and the walls (0x40, 0x80: the world's
+/// collision, `client::mzanim::disc_walls`) computed -- each tick's whole record equal to `[fe] R`,
+/// each draw computed from this side's stream at the record's `[rand]` place, each wall ray's ends
+/// equal to its `[di] I` line and its answer computed equal to the line's nearest hit (the record's
+/// where its hits are the world's and more: the mission's own nodes). Negative
+/// controls: the draws one place early (randplace), the world answering nothing (nowalls). MZ_SHELL_RECS
+/// (colon-separated), default ~/.cache/socom-mstart/rec23s (`PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1
+/// PAD=test/mstart_shells.pad RUN_TIMEOUT=9000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000
+/// tools/mstart_record.sh ~/.cache/socom-mstart/rec23s 5400:1`). Missing records FAIL (SIM_ALLOW_SKIP=1:
+/// a skip).
+#[test]
+fn mzanim_shells() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_SHELL_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
+    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_shells: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_shells: none of its records exist ({recs}); make one (see the test's doc) or set SIM_ALLOW_SKIP=1");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        let st = &r.st;
+        let p = &r.p;
+        println!(
+            "{d}: {} of {} walks agree ({} lines, {} in order); OBJECT_MOTION whole records {}/{}; walk draws computed {}/{} ({} fed); wall rays' ends {}/{} ({} without a line); walls computed {}/{} ({} fed, {} hits); bounce sounds {}; instances {} equal / {} differ; particle buffer {} frames / {} differ, {} elements differ; {:?}; {:?}",
+            r.agreed, r.walks, r.lines, r.in_order, st.motion_whole.0, st.motion_whole.0 + st.motion_whole.1, st.motion_rand.0, st.motion_rand.0 + st.motion_rand.1, st.motion_rand.2,
+            st.motion_rays.0, st.motion_rays.0 + st.motion_rays.1, st.motion_rays.2, st.motion_walls.0, st.motion_walls.0 + st.motion_walls.1, st.motion_walls.2, st.motion_wall_hits, st.motion_sounds,
+            r.inst_eq, r.inst_bad, p.frames.0, p.frames.1, p.elems.1, r.err, st.motion_first
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert_eq!(r.in_order, r.lines, "{d}: the walk's order");
+        assert!(st.motion_whole.0 > 0 && st.motion_whole.1 == 0, "{d}: OBJECT_MOTION's records");
+        assert!(st.motion_rand.0 > 0 && st.motion_rand.1 == 0, "{d}: the walk's draws");
+        assert!(st.motion_rays.0 > 0 && st.motion_rays.1 == 0 && st.motion_rays.2 == 0, "{d}: the walls' rays");
+        // fed only where the record's hits are this world's and more (the mission's own nodes: a
+        // vehicle's DI, a character's box -- not in LoadWorld's world)
+        println!("{d}: wall answers on the mission's own nodes (the record's) {}: {:?}", st.motion_walls_mission, st.motion_walls_nodes);
+        assert!(st.motion_walls.0 > 0 && st.motion_walls.1 == 0 && st.motion_walls.2 == st.motion_walls_mission && st.motion_wall_hits > 0, "{d}: the walls' answers");
+        assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
+        assert!(p.elems.1 == 0 && p.after.1 == 0, "{d}: the particles");
+        for nc in ["randplace", "nowalls"] {
+            unsafe { std::env::set_var("MZ_NC", nc) };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            let bad = n.st.motion_whole.1 + n.st.motion_rand.1 + n.st.motion_rays.1 + n.st.motion_walls.1 + n.inst_bad;
+            println!(
+                "{d}: negative control {nc}: {} of {} walks; records {} differ, draws {} differ, rays {} differ, walls {} differ, instances {} differ; answers taken as the mission's {} (was {})",
+                n.agreed, n.walks, n.st.motion_whole.1, n.st.motion_rand.1, n.st.motion_rays.1, n.st.motion_walls.1, n.inst_bad, n.st.motion_walls_mission, st.motion_walls_mission
+            );
+            assert!(n.agreed < n.walks || bad > 0, "{d}: the {nc} control should differ");
+        }
     }
 }
