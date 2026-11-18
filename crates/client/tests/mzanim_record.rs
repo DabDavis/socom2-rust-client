@@ -43,6 +43,8 @@ struct Run {
     census: bool,
     hold: Option<u32>,
     unheld: usize,
+    st: client::mzanim::Stats,
+    motion_on: bool,
 }
 
 fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
@@ -64,7 +66,13 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).ok()?);
         m.set_playlists(client::jukebox::load(&mut files, "m51").ok()?);
     }
+    // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
+    if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
+        m.set_materials(mats);
+    }
     let rec = client::mzanim::read_record(&log, &m.names).ok()?;
+    // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
+    m.prepare(&rec);
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the record's
     // first shot (rec20v's firefight: the weapons' sources are not modelled); the walks, INREGION and
     // the post effect to the end
@@ -89,6 +97,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         census,
         hold: m.hold_until,
         unheld: 0,
+        st: Default::default(),
+        motion_on: false,
     };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
@@ -124,6 +134,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     r.z = m.zstats.clone();
     r.hw_unbound = m.hw_unbound;
     r.unheld = m.unheld;
+    r.st = m.stats.clone();
+    r.motion_on = m.motion_on;
     Some(r)
 }
 
@@ -179,12 +191,54 @@ fn mzanim_record() {
             // keeping it running (GetAvailable reusing it); the node arguments through their world
             // matrices (not TransformToWorld's chain)
             for nc in ["angle0", "srcidle", "nochain"] {
+                if nc == "angle0" && r.p.angle_fed == 0 {
+                    // lane M14: no angle fed (a port whose fresh slots start at 0: angle1 below)
+                    println!("{d}: negative control angle0: no rotated angle fed");
+                    continue;
+                }
                 unsafe { std::env::set_var("MZ_NC", nc) };
                 let n = run(dir, false, false).unwrap();
                 unsafe { std::env::remove_var("MZ_NC") };
                 println!("{d}: negative control {nc}: buffer elements {} differ, instances {} differ", n.p.elems.1, n.inst_bad);
                 assert!(n.p.elems.1 + n.inst_bad > 0, "{d}: the {nc} control should differ");
             }
+        }
+        // lane M14 (records with [ms] Ab / [fe] Tc: rec22v on): drop_item's OBJECT_MOTION computed --
+        // gravity, the drag, the ground under it from the AI maps (ftsGetAltitudeApprox), the bounce
+        // -- each node at its next task and the command's velocity after each tick held to the
+        // record's; the node chains from the tasks' own [fe] Tc; a rotated particle's first angle
+        // the port's 0 (no angle fed)
+        let st = &r.st;
+        println!(
+            "{d}: OBJECT_MOTION computed {}: nodes at their next task {}/{}, velocity after each tick {}/{}, ground tests (AI map, none, liquid) {:?}; chains from [fe] Tc {}, [ms] T {} / not {}; rotated angles fed {}; {:?}",
+            r.motion_on, st.motion_nodes.0, st.motion_nodes.0 + st.motion_nodes.1, st.motion_r.0, st.motion_r.0 + st.motion_r.1, st.ground, st.chains_tc, st.chains.0, st.chains.1, r.p.angle_fed, st.motion_first
+        );
+        if r.motion_on {
+            assert!(st.motion_nodes.0 > 0 && st.motion_nodes.1 == 0 && st.motion_r.0 > 0 && st.motion_r.1 == 0, "{d}: OBJECT_MOTION");
+            assert!(st.chains_tc > 0, "{d}: the [fe] Tc chains");
+            assert_eq!(r.p.angle_fed, 0, "{d}: no rotated angle fed");
+            // negative controls: the ground answering none (the node falls on); the fresh angle 1.0
+            for nc in ["noground", "angle1"] {
+                unsafe { std::env::set_var("MZ_NC", nc) };
+                let n = run(dir, false, false).unwrap();
+                unsafe { std::env::remove_var("MZ_NC") };
+                println!(
+                    "{d}: negative control {nc}: {:?}; nodes {} differ, velocities {} differ, buffer elements {} differ",
+                    n.err, n.st.motion_nodes.1, n.st.motion_r.1, n.p.elems.1
+                );
+                assert!(n.err.is_some() || n.st.motion_nodes.1 + n.st.motion_r.1 + n.p.elems.1 > 0, "{d}: the {nc} control should differ");
+            }
+        }
+        // lane M14: SetDynamicLOD's level where the frame's zVid_Swap set it (before its particle
+        // tick: rec21v's dropped frame 8896, the level 100 for frame 8897's tick); MZ_NC=lodlate: the
+        // valve as the walk's lines left it, a frame late (lane M13's: the dragonflies from 8898)
+        println!("{d}: lodLevel set by the frame's swap {} times (fed)", r.p.lod_fed);
+        if r.p.lod_fed > 0 && r.hold.is_none() {
+            unsafe { std::env::set_var("MZ_NC", "lodlate") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control lodlate: buffer elements {} differ, source ticks after {} differ", n.p.elems.1, n.p.after.1);
+            assert!(n.p.elems.1 > 0, "{d}: the lodlate control should differ");
         }
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
         // rand stream's census at every overlay

@@ -95,6 +95,10 @@ pub struct Map {
     pub actions: Vec<Action>,
     /// the region table (`m_regionTable`), its cells given the map's id (ValidateCells)
     pub regions: Vec<Region>,
+    /// Lane M14: the extra data (`m_mapex`: `ex_bytes` per cell of the first layer, by the cell's
+    /// index) -- `CAiMap::GetMapEx`, whose byte 3 ftsGetAltitudeApprox takes for the ground's material.
+    pub ex_bytes: u32,
+    pub ex: Vec<u8>,
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -227,6 +231,7 @@ impl Map {
             }
         }
         // the extra data: m_mapex_bytes per cell
+        let ex = b.get(o..o + mapex as usize * cellcount as usize).ok_or("the extra data")?.to_vec();
         o += mapex as usize * cellcount as usize;
         // the graph (flag 1): CGraph::Read's block, its size in its header
         if flags & 1 != 0 {
@@ -264,6 +269,8 @@ impl Map {
             runs,
             actions,
             regions,
+            ex_bytes: mapex,
+            ex,
         };
         Ok((map, o))
     }
@@ -292,6 +299,16 @@ impl Map {
         }
         let (s, e, i) = self.runs[l.y as usize];
         (l.x >= s as u32 && l.x < e as u32).then(|| (i + (l.x - s as u32) as i32) as usize).filter(|&k| k < self.cells.len())
+    }
+
+    /// `CAiMap::GetMapEx(loc)` (lane M14): the cell's extra data, none without any or off the runs.
+    pub fn map_ex(&self, l: Loc) -> Option<&[u8]> {
+        if self.ex_bytes == 0 || l.x >= self.nx {
+            return None;
+        }
+        let i = self.cell_index(l)?;
+        let n = self.ex_bytes as usize;
+        self.ex.get(i * n..i * n + n)
     }
 
     /// `GetCellAction`: the table walked for the cell (the whole word compared).
