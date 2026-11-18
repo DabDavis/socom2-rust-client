@@ -570,7 +570,7 @@ impl Scene {
                 eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
                 // lane M12: the particles held up to the record's first shot (the weapons' sources are
                 // not modelled: past it the record's particles are drawn)
-                m.hold_until = client::mzanim::first_shot(&r);
+                m.hold_until = client::mzanim::hold_from(&r);
                 self.mz_rec = r;
             }
             Err(e) => {

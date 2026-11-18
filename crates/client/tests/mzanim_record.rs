@@ -60,7 +60,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the record's
     // first shot (rec20v's firefight: the weapons' sources are not modelled); the walks, INREGION and
     // the post effect to the end
-    m.hold_until = client::mzanim::first_shot(&rec);
+    m.hold_until = client::mzanim::hold_from(&rec);
     let census = rec.iter().any(|f| !f.census.is_empty());
     let mut r = Run {
         walks: rec.len(),

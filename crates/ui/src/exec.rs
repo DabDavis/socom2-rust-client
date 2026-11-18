@@ -38,6 +38,17 @@ pub trait Host {
     }
     /// `CNode::SetRotation(const CQuat &)` (`CQuat::ToMatrix`: the 3x3 part).
     fn set_rotation(&mut self, _n: NodeId, _q: [f32; 4]) {}
+    /// `CNode::GetScale(CPnt3D *)`: the matrix's diagonal; `None` where the host keeps no matrix
+    /// (lane M13).
+    fn scale(&self, _n: NodeId) -> Option<[f32; 3]> {
+        None
+    }
+    /// `CNode::SetScale(CPnt3D *)`: the diagonal set.
+    fn set_scale(&mut self, _n: NodeId, _s: [f32; 3]) {}
+    /// `CNode::SetMatrix`: the whole matrix (lane M13); whether the host keeps it.
+    fn set_matrix(&mut self, _n: NodeId, _m: [f32; 16]) -> bool {
+        false
+    }
     /// Whether the node's first visual is a 2D object (`GetCommandC2D`).
     fn has_c2d(&self, n: NodeId) -> bool;
     /// `c2d->TickZAnimCmd(cmd, dT, &done)`: `Some(done)` when the object took the command.
@@ -127,6 +138,7 @@ pub mod ty {
     pub const WAIT: u16 = 0x0F;
     pub const OBJECT_ACTIVE_STATE: u16 = 0x11;
     pub const OBJECT_TRANSLATE_STATE: u16 = 0x12;
+    pub const OBJECT_ROTATE_STATE: u16 = 0x13;
     pub const OBJECT_MOTION: u16 = 0x15;
     pub const OBJECT_MOTION_FROM_TO: u16 = 0x16;
     pub const OBJECT_OPACITY_FROM_TO: u16 = 0x19;
@@ -1467,6 +1479,47 @@ impl Zanim {
         Some(i)
     }
 
+    /// `zAnimObjectRotateStateTick` (lane M13): the node's matrix the reference's (its own, 4, or
+    /// its world matrix), the rotation set from the record's angles (1) or turned by them from the
+    /// node's own (2: `GetRotation` -- `CMatrix::ToEuler` -- and `SetRotation` -- `SetRotate`), the
+    /// node's place kept. `None` where the host keeps no matrix for the node (the caller feeds it).
+    fn rotate_state(&mut self, host: &mut dyn Host, pc: usize) -> Option<bool> {
+        let a = self.cur_anim.unwrap();
+        let b = &self.anims[a].seq;
+        let flags = rd16(b, pc + 4);
+        let (node, rf) = (b[pc + 6] as usize, b[pc + 7] as usize);
+        let rot = [rdf(b, pc + 8), rdf(b, pc + 12), rdf(b, pc + 16)];
+        let n = self.get_node(host, a, node, false);
+        let r = self.get_node(host, a, rf, false);
+        let Some(n) = n else { return Some(true) };
+        let mut m = host.matrix(n)?;
+        let (x, y, z) = (m[12], m[13], m[14]);
+        if let Some(r) = r {
+            let rm = if flags & 4 != 0 { host.matrix(r) } else { host.world_matrix(r) };
+            let Some(rm) = rm else {
+                self.refuse("OBJECT_ROTATE_STATE from a node without its matrix".into());
+                return Some(true);
+            };
+            m = rm;
+        }
+        if flags & 1 != 0 {
+            let e = [0.0 + rot[0], 0.0 + rot[1], 0.0 + rot[2]];
+            crate::menu::set_rotate(&mut m, e);
+        }
+        if flags & 2 != 0 {
+            let c = to_euler(&m);
+            let e = [c[0] + rot[0], c[1] + rot[1], c[2] + rot[2]];
+            crate::menu::set_rotate(&mut m, e);
+        }
+        m[12] = x;
+        m[13] = y;
+        m[14] = z;
+        if !host.set_matrix(n, m) {
+            return None;
+        }
+        Some(true)
+    }
+
     /// `zAnimObjectMotionFromToBegin`: the timing and the translation (node rotation and scale,
     /// and the speed profiles, refused).
     fn from_to_begin(&mut self, host: &mut dyn Host, pc: usize) {
@@ -1558,8 +1611,31 @@ impl Zanim {
                 return;
             }
         }
-        if flags & 0x200 != 0 && rd16(&self.anims[a].seq, pc + 0x30) != 0 {
-            // a scale: CNode::GetScale/SetScale not modelled yet -- the timing holds
+        let so = rd16(&self.anims[a].seq, pc + 0x30) as usize;
+        if flags & 0x200 != 0 && so != 0 {
+            // the scale (lane M13: a muzzle flash's): from the record's (0x100) or the node's
+            // diagonal, its rate to the goal (relative to the start: 1) over the time
+            let sp = pc + so;
+            if flags & 0x100 != 0 {
+                let s = &self.anims[a].seq;
+                host.set_scale(n, [rdf(s, sp), rdf(s, sp + 4), rdf(s, sp + 8)]);
+            } else if let Some(f) = host.scale(n) {
+                for k in 0..3 {
+                    wrf(&mut self.anims[a].seq, sp + 4 * k, f[k]);
+                }
+            }
+            if flags & 0x100 == 0 {
+                let s = &self.anims[a].seq;
+                let rate = 1.0 / rdf(s, pc + 0x34);
+                let from = [rdf(s, sp), rdf(s, sp + 4), rdf(s, sp + 8)];
+                let mut to = [rdf(s, sp + 0xC), rdf(s, sp + 0x10), rdf(s, sp + 0x14)];
+                if flags & 1 != 0 {
+                    to = [from[0] * to[0], from[1] * to[1], from[2] * to[2]];
+                }
+                for k in 0..3 {
+                    wrf(&mut self.anims[a].seq, sp + 0x18 + 4 * k, (to[k] - from[k]) * rate);
+                }
+            }
         }
     }
 
@@ -1683,6 +1759,11 @@ impl Zanim {
             }
             ty::OBJECT_MOTION_FROM_TO => self.from_to_tick(host, pc, dt),
             ty::OBJECT_TRANSLATE_STATE => self.translate_state(host, pc),
+            ty::OBJECT_ROTATE_STATE => match self.rotate_state(host, pc) {
+                Some(d) => d,
+                // a node the host keeps no matrix for: the host's (fed)
+                None => host.other(self, ty, pc, dt).unwrap_or(true),
+            },
             ty::OBJECT_MOTION => self.motion_tick(host, pc, dt),
             ty::WHILE => {
                 let b = &self.anims[a].seq;
@@ -1996,7 +2077,13 @@ impl Zanim {
         let quat = |o: usize| [rdf(s, pc + o), rdf(s, pc + o + 4), rdf(s, pc + o + 8), rdf(s, pc + o + 12)];
         let (qfrom, qto) = (quat(0x10), quat(0x20));
         let goal = if flags & 1 != 0 { gamez::chars::quat_mul(&qto, &qfrom) } else { qto };
+        let so = rd16(s, pc + 0x30) as usize;
+        let sc = |s: &[u8], o: usize| [rdf(s, pc + so + o), rdf(s, pc + so + o + 4), rdf(s, pc + so + o + 8)];
         if done {
+            if flags & 0x200 != 0 && so != 0 {
+                let (from, to) = (sc(s, 0), sc(s, 0xC));
+                host.set_scale(n, if flags & 1 != 0 { [from[0] * to[0], from[1] * to[1], from[2] * to[2]] } else { to });
+            }
             if flags & 0x40 != 0 {
                 host.set_rotation(n, goal);
             }
@@ -2019,6 +2106,12 @@ impl Zanim {
             // CQuat::Slerp of the start towards the goal at the command's time
             let at = step + t;
             host.set_rotation(n, gamez::motion::slerp(&qfrom, &goal, at / time));
+        }
+        if !done && flags & 0x200 != 0 && so != 0 {
+            if let Some(c) = host.scale(n) {
+                let r = sc(&self.anims[a].seq, 0x18);
+                host.set_scale(n, [c[0] + r[0] * step, c[1] + r[1] * step, c[2] + r[2] * step]);
+            }
         }
         done
     }
@@ -2409,6 +2502,18 @@ impl Zanim {
     /// Whether any anim is on the scheduler.
     pub fn busy(&self) -> bool {
         !self.tasks.is_empty()
+    }
+}
+
+/// `CMatrix::ToEuler`: the rotation's angles (x, y, z); at the poles (|m21| >= 1) z folded into y.
+pub fn to_euler(m: &[f32; 16]) -> [f32; 3] {
+    let s = m[9] as f64;
+    if s.abs() < 1.0 {
+        [((-s) as f32).asin(), m[8].atan2(m[10]), m[1].atan2(m[5])]
+    } else {
+        // -SIGN(1.5707964, s): |a| with s's sign, negated
+        let sg = if (s as f32) >= 0.0 { 1.5707964f32 } else { -1.5707964f32 };
+        [-sg, (-m[2]).atan2(m[0]), 0.0]
     }
 }
 

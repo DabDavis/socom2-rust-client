@@ -945,6 +945,18 @@ fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
     l.task.map(|t| t + 1)
 }
 
+/// Where the particles, the rand stream, the jukebox and the instances stop being held (lane
+/// M13): a record with the game's activations' arguments (`[ms] Aa`: rec21v on) is held to its
+/// end -- the firefight's sources computed; an older record to its first shot (`first_shot`).
+/// MZ_HOLD=shot: the first shot on any record.
+pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
+    let m13 = rec.iter().any(|f| !f.aa.is_empty() || f.task_ptr.iter().any(|&p| p != 0));
+    if m13 && !std::env::var("MZ_HOLD").is_ok_and(|v| v == "shot") {
+        return None;
+    }
+    first_shot(rec)
+}
+
 /// The record's first shot (lane M12): the first frame whose ZAnim instances (`[ms] I`) hold a
 /// weapon's muzzle flash -- from there the weapons' own particle sources, their rand draws and their
 /// instances run, none of which this side models.
@@ -1456,6 +1468,34 @@ impl Host for MHost<'_> {
             None => return,
         };
         gamez::chars::quat_to_matrix(&q, &mut m);
+        if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
+            self.nodes.named.insert(k, m);
+        } else if let Some(x) = self.node_mut(n) {
+            x.set_matrix(&m);
+        }
+    }
+    fn scale(&self, n: NodeId) -> Option<[f32; 3]> {
+        self.matrix(n).map(|m| [m[0], m[5], m[10]])
+    }
+    fn set_matrix(&mut self, n: NodeId, m: [f32; 16]) -> bool {
+        if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
+            self.nodes.named.insert(k, m);
+            true
+        } else if let Some(x) = self.node_mut(n) {
+            x.set_matrix(&m);
+            true
+        } else {
+            false
+        }
+    }
+    fn set_scale(&mut self, n: NodeId, s: [f32; 3]) {
+        let mut m = match self.matrix(n) {
+            Some(m) => m,
+            None => return,
+        };
+        m[0] = s[0];
+        m[5] = s[1];
+        m[10] = s[2];
         if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
             self.nodes.named.insert(k, m);
         } else if let Some(x) = self.node_mut(n) {

@@ -32,7 +32,7 @@ fn main() {
     // lane M12: the particles, the rand stream, the jukebox and the instances held up to the first
     // shot (MZ_HOLD=all: past it too)
     if std::env::var("MZ_HOLD").as_deref() != Ok("all") {
-        m.hold_until = client::mzanim::first_shot(&rec);
+        m.hold_until = client::mzanim::hold_from(&rec);
     }
     eprintln!("[mz] held up to the first shot: {:?}", m.hold_until);
     let verbose = std::env::var_os("MZ_VERBOSE").is_some();
