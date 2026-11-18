@@ -1497,6 +1497,24 @@ pub fn seal_pose_record(log: &str, id: u32) -> Record {
     r
 }
 
+/// Lane S33: every SEAL's kit as CZKit::PostSetupItems leaves it (socom-port's `[sim] Wk <id> <gear> <kit>`:
+/// its two callers, CreateSeal and CZSealBody::OnMissionStart, each print one; the last is kept): the
+/// SEAL's id -> (the Satchel aux node's m_active after the call, -1 none; the kit).
+pub fn kit_starts(log: &str) -> std::collections::BTreeMap<u32, (i32, KitLine)> {
+    let mut m = std::collections::BTreeMap::new();
+    for line in log.lines() {
+        if let Some(r) = line.strip_prefix("[sim] Wk ") {
+            let t: Vec<&str> = r.split(' ').collect();
+            if let (Some(Ok(id)), Some(Ok(gear)), Some(k)) =
+                (t.first().map(|x| x.parse::<u32>()), t.get(1).map(|x| x.parse::<i32>()), t.get(2..).and_then(kit_line))
+            {
+                m.insert(id, (gear, k));
+            }
+        }
+    }
+    m
+}
+
 /// [`parse`] with the `[di]` lines kept on their frames.
 pub fn parse_with_di(log: &str) -> Record {
     let mut r = parse(log);

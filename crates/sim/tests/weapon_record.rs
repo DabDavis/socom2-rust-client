@@ -99,7 +99,7 @@ fn weapon_throw() {
 #[test]
 fn weapon_throw_blocked() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("SOCOM_WEAPON_REC6").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s24-weapon-7"));
+    let dir = std::env::var("SOCOM_WEAPON_REC6").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s33-weapon-7"));
     weapon_record(&dir, false, false, true, true, true);
 }
 
@@ -110,7 +110,7 @@ fn weapon_throw_blocked() {
 #[test]
 fn weapon_peeks() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("SOCOM_WEAPON_REC7").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s30-weapon-8"));
+    let dir = std::env::var("SOCOM_WEAPON_REC7").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s33-weapon-8"));
     PEEKS.with(|p| p.set(Some(S28_PEEKS)));
     weapon_record(&dir, false, false, true, true, false);
 }

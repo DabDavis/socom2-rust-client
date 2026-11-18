@@ -281,6 +281,37 @@ pub(crate) fn control() -> u8 {
     CONTROL.with(|c| c.get())
 }
 
+/// Lane S33: whether CZKit::PostSetupItems leaves the satchel worn on the back shown (seal_kit.cpp,
+/// OVL2 0x5C7840): `HasItem(152) && ItemHasAmmo(152) || HasItem(154) && ItemHasAmmo(154)` --
+/// EnableMPBombGear(true), else false (CreateSeal's EnableMPBombGear(false) hid it). ItemHasAmmo(item)
+/// is ItemHasAmmo(FindItemWithAmmo(item)): the first item of the kind with a magazine holding rounds,
+/// else the last of the kind -- so the test is any item of the kind (within m_num_items, a slot set)
+/// with a reload count above 0. The kit is the SEAL's as PostSetupItems leaves it (socom-port's
+/// `[sim] Wk` line, [`crate::record::kit_starts`]): the player's, the teammates' and the AI's alike.
+/// `ctl` the negative controls: 1 the rounds not read (the item alone), 2 the MP bomb (154) alone,
+/// 3 every kit shown.
+pub fn mp_bomb_gear(k: &crate::record::KitLine, ctl: u8) -> bool {
+    if ctl == 3 {
+        return true;
+    }
+    let n = (k.num_items.max(0) as usize).min(k.items.len());
+    let has_with_ammo = |item: i32| {
+        // FindItemWithAmmo's walk, then ItemHasAmmo(index): the found index's reloads
+        let mut found: Option<usize> = None;
+        for (i, it) in k.items[..n].iter().enumerate() {
+            if it.id >= 0 && it.id == item {
+                if it.reloads.iter().any(|&r| r > 0) {
+                    found = Some(i);
+                    break;
+                }
+                found = Some(i);
+            }
+        }
+        found.is_some_and(|i| ctl == 1 || k.items[i].reloads.iter().any(|&r| r > 0))
+    };
+    (ctl != 2 && has_with_ammo(152)) || has_with_ammo(154)
+}
+
 /// `CZWeapon::IsDirectFire()` by the item's class.
 fn direct_fire(id_type: u8) -> bool {
     !matches!(id_type, 171 | 185 | 121 | 151 | 190 | 230)

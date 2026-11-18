@@ -20,6 +20,15 @@
 //! Negative controls: the head at the node's place (its far end the SEAL's place), the asker's own body
 //! met, the bones' box DIs dropped (the characters' hits only), the bones' nodes unposed (the record's
 //! first pose throughout), the satchel hidden, a box DI's constructor bits dropped.
+//!
+//! Lane S33: the records s33-weapon-8, s33-weapon-6 and s33-cam-1 (socom-port lane S33: the same command, the pads
+//! test/sim_weapon8.pad, sim_weapon6.pad, sim_cam_wall.pad), each control held over them together. Every SEAL's kit
+//! as PostSetupItems left it (`[sim] Wk`): the satchel computed from it (`sim::kit::mp_bomb_gear`) against the
+//! Satchel node's flag the line carries, all 37 SEALs (controls: the rounds not read, the MP bomb alone, every kit
+//! shown). The player's shot check (CheckDIShoot, the `Ac`..`AC` bracket) switches his own node off though asked
+//! outside his phase (control 7: s33-weapon-6's prone stretch, from 2236); the camera's chord and feelers (the `[di]`
+//! `c` group) switch the followed SEAL off (control 6: no record's camera probe comes within reach of his body --
+//! reported, not asserted).
 mod common;
 use common::chars::{self, Bodies, Disc, Opts, bits};
 use sim::aipose;
@@ -27,12 +36,39 @@ use sim::aipose;
 #[test]
 fn hitbox_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("SOCOM_HITBOX_REC").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s30-weapon-8"));
-    let Some(disc) = oracle::disc() else {
+    // (lane S33: s33-weapon-8, s33-weapon-6 -- its prone stretch puts the player's arm in his own shot check's
+    // ray -- and s33-cam-1, the player backed into a wall and the teammates about him; SOCOM_HITBOX_REC a colon
+    // list)
+    let recs = std::env::var("SOCOM_HITBOX_REC")
+        .unwrap_or_else(|_| ["s33-weapon-8", "s33-weapon-6", "s33-cam-1"].map(|r| format!("{home}/.cache/socom-sim/{r}")).join(":"));
+    if oracle::disc().is_none() {
         println!("SKIP: no disc");
         return;
-    };
-    common::require_records("hitbox_record", &dir);
+    }
+    common::require_records("hitbox_record", &recs);
+    let mut bit = [false; 8];
+    for dir in recs.split(':') {
+        if !std::path::Path::new(&format!("{dir}/run.log")).exists() {
+            panic!("{dir}: no run.log");
+        }
+        for (k, b) in one(dir).into_iter().enumerate() {
+            bit[k] |= b;
+        }
+    }
+    // every control must bite on one record at least -- but 6: the camera's probes never reach the followed
+    // SEAL's body in any record (its four 0.75 feelers and its chord stay over a metre off him; s33-cam-1
+    // backed him into a wall): reported
+    println!("the negative controls biting on some record: {bit:?}");
+    if std::env::var("HITBOX_PARTIAL").is_err() {
+        for (k, b) in bit.iter().enumerate().skip(1) {
+            assert!(*b || k == 6, "negative control {k} made no difference on any record");
+        }
+    }
+}
+
+/// One record's checks; whether each variant's control differed.
+fn one(dir: &str) -> Vec<bool> {
+    let disc = oracle::disc().unwrap();
     let game = disc
         .entries()
         .iter()
@@ -62,6 +98,43 @@ fn hitbox_record() {
     println!("{dir}: the satchel worn (PostSetupItems: item 152/154 with rounds) {:?}", bodies.satchel);
     if std::env::var("HITBOX_PARTIAL").is_err() {
         assert!(bodies.satchel.values().all(|v| v.is_some()), "a SEAL's satchel not known from its kit");
+    }
+    // (lane S33) every SEAL's kit as PostSetupItems left it (the `[sim] Wk` lines): the satchel computed from
+    // it (`sim::kit::mp_bomb_gear`) against the Satchel node's m_active the line carries -- every SEAL of
+    // the mission, the AI's too; the negative controls: 1 the rounds not read, 2 the MP bomb (154) alone,
+    // 3 every kit shown
+    if !bodies.kits.is_empty() {
+        let mut firsts = vec![];
+        for ctl in 0..4u8 {
+            let (mut n, mut same, mut shown) = (0, 0, 0);
+            let mut first = None;
+            for (id, (gear, k)) in &bodies.kits {
+                if *gear < 0 {
+                    continue;
+                }
+                n += 1;
+                let ours = sim::kit::mp_bomb_gear(k, ctl);
+                shown += ours as usize;
+                if ours == (*gear != 0) {
+                    same += 1;
+                } else {
+                    first.get_or_insert(*id);
+                }
+            }
+            println!(
+                "{dir}: the satchel from the SEALs' kits{}: {same} of {n} ({shown} shown), first SEAL differing {first:?} (at the mission's start, before frame 1)",
+                ["", " (negative control: the rounds not read)", " (negative control: the MP bomb alone)", " (negative control: every kit shown)"][ctl as usize]
+            );
+            if ctl == 0 {
+                assert!(n > 0 && same == n, "the satchel from the kits");
+                assert!(bodies.order.iter().all(|id| bodies.kits.contains_key(id)), "a posed SEAL without its kit line");
+            }
+            firsts.push(first);
+        }
+        // (the rounds' control bites only where a kit holds the item empty: reported, not asserted)
+        assert!(firsts[2].is_some() && firsts[3].is_some(), "a kit control made no difference");
+    } else {
+        println!("{dir}: no kit lines (a record before lane S33): the AI SEALs' satchels from their types' loadouts (fed)");
     }
     // the head rays
     let mut n = 0;
@@ -99,8 +172,9 @@ fn hitbox_record() {
     }
     println!("{dir}: the head rays' far ends {same} of {n}; negative control (the SEAL's place): {ctl_same} of {n}");
     if std::env::var("HITBOX_PARTIAL").is_err() {
-        assert!(n > 0 && same == n, "the head rays' far ends");
-        assert!(ctl_same < n, "the negative control made no difference");
+        // (lane S33: a record without a blast -- s33-cam-1 -- has no head ray: the bodies' rays only)
+        assert!(same == n, "the head rays' far ends");
+        assert!(n == 0 || ctl_same < n, "the negative control made no difference");
     }
 
     // ---- the hit-boxes ----
@@ -112,11 +186,20 @@ fn hitbox_record() {
     // SetActive(false) bracket), 2 the bones' box DIs dropped, 3 the bones unposed (each SEAL's first pose
     // throughout), 4 the satchel hidden, 5 a box DI's flags the type and material alone (no constructor bits)
     let mut results = vec![];
-    for variant in 0..6u8 {
+    // (lane S33) 6 the camera's probes meeting the followed SEAL (and the carried one): no switch-off; 7 the
+    // player's shot check (CheckDIShoot) meeting his own body
+    let mut cam_lines = 0;
+    for f in &frs {
+        cam_lines += f.di_cam.iter().zip(&f.di).filter(|(c, d)| c.is_some() && (d.set.ray_chars() || d.set.alt_chars())).count();
+    }
+    println!("{dir}: the camera's probes asking characters (the `c` group): {cam_lines} lines");
+    for variant in 0..8u8 {
         let (mut rays, mut rays_with, mut same_rays, mut char_hits) = (0, 0, 0, 0);
         let mut first: Option<(usize, String)> = None;
         let verbose = std::env::var("HITBOX_DEBUG").ok().and_then(|v| v.parse::<u8>().ok()) == Some(variant);
-        let o = Opts { unposed: variant == 3, satchel_hidden: variant == 4, no_box: variant == 2 };
+        let o = Opts { unposed: variant == 3, satchel_hidden: variant == 4, no_box: variant == 2, satchel_ctl: 0 };
+        bodies.camera_on.set(variant == 6);
+        bodies.shoot_on.set(variant == 7);
         let key = |h: &sim::collide::Hit| {
             let mut k = chars::key(h);
             if variant == 5 && k.2 & 3 == 3 && (k.2 >> 2) & 0xFF == 0 {
@@ -143,9 +226,9 @@ fn hitbox_record() {
                         continue;
                     }
                     let chars_now = std::mem::take(&mut col.chars);
-                    let world_only: Vec<_> = bodies.walk(&mut col, &mut vu0, d, f.di_s[di_k], true).iter().map(key).collect();
+                    let world_only: Vec<_> = bodies.walk_line(&mut col, &mut vu0, f, di_k, true).iter().map(key).collect();
                     col.chars = chars_now;
-                    let with: Vec<_> = bodies.walk(&mut col, &mut vu0, d, f.di_s[di_k], variant != 1).iter().map(key).collect();
+                    let with: Vec<_> = bodies.walk_line(&mut col, &mut vu0, f, di_k, variant != 1).iter().map(key).collect();
                     let mut ours: Vec<_> = with.iter().filter(|k| !world_only.contains(k)).cloned().collect();
                     let mut theirs: Vec<_> = d.hits.iter().map(chars::key).filter(|k| !world_only.contains(k)).collect();
                     rays += 1;
@@ -179,7 +262,9 @@ fn hitbox_record() {
                 " (negative control: the bones' box DIs dropped)",
                 " (negative control: the bones unposed)",
                 " (negative control: the satchel hidden)",
-                " (negative control: a box DI's constructor bits dropped)"
+                " (negative control: a box DI's constructor bits dropped)",
+                " (negative control: the camera's probes meet the followed SEAL)",
+                " (negative control: the shot check meets the player's own body)"
             ][variant as usize]
         );
         results.push((rays, same_rays, rays_with));
@@ -187,8 +272,7 @@ fn hitbox_record() {
     if std::env::var("HITBOX_PARTIAL").is_err() {
         let (n, same, with) = results[0];
         assert!(with > 0 && same == n, "the characters' hits");
-        for (k, r) in results.iter().enumerate().skip(1) {
-            assert!(r.1 < r.0, "negative control {k} made no difference");
-        }
     }
+    // (lane S33) whether each control bit on this record: the controls are held over the records together
+    results.iter().map(|r| r.1 < r.0).collect()
 }

@@ -9,8 +9,8 @@
 //! bit for bit, its hits computed by `sim::collide` and compared, the bounces, the rest, the fuse,
 //! the blast's point and radius, the altitudes' points and hits, the next-hit rays' order, tail
 //! and node, the frame it is freed -- and no projectile line of the record left unclaimed.
-//! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus s24-weapon-7, s26-weapon-6,
-//! s28-weapon-7 and s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed -- when present).
+//! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus -- lane S33 -- s33-weapon-7, s33-weapon-6 and
+//! s33-weapon-8, every teammate posed: in place of s24-weapon-7, s26-weapon-6, s28-weapon-7 and s30-weapon-8).
 //! Lane S28: a ray's or an altitude's hit on a SEAL's limb (the PERSON material) or a node the stun's
 //! `[sim] Xg` lines name a SEAL's (its held weapon, `di_1`) is the record's -- fed into the flight
 //! (s28-weapon-8's second flashbang struck bravo2's rifle and forearm, 3426 and 3431), counted.
@@ -139,6 +139,8 @@ struct Report {
     /// altitudes' whole answers computed -- the world's and the SEALs' bodies' -- and the hits on bodies
     body_sets: usize,
     body_hits: usize,
+    /// (lane S33) under the bodies' negative control: the sets whose whole answer differs from the port's
+    answers_differ: usize,
     freed: usize,
     bounces: u32,
     rests: u32,
@@ -211,7 +213,7 @@ fn body_hits(cx: &mut Ctx, fi: usize, k: usize, set: &Set, kind: u8, cam: Option
     let nodes = if cx.no_bodies { vec![] } else { b.nodes(at, Default::default()).ok()?? };
     cx.col.set_chars(nodes);
     let line = collide::DiLine { kind, set: set.clone(), hits: vec![], cam };
-    let h = b.walk(&mut cx.col, &mut cx.vu0, &line, lf.di_s[k], true);
+    let h = b.walk_cam(&mut cx.col, &mut cx.vu0, &line, b.asker(lf, k), lf.di_cam[k].as_ref(), true);
     let n = h.iter().filter(|x| b.owner(&cx.col, x).is_some()).count();
     cx.col.set_chars(vec![]);
     Some((h, n))
@@ -324,7 +326,9 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                         r.body_hits += nb;
                         if same_hits(&h, &d.hits) {
                             r.hits_same += 1;
-                        } else if !cx.no_bodies {
+                        } else if cx.no_bodies {
+                            r.answers_differ += 1;
+                        } else {
                             diff(&mut r, f.n, format!("the ray's hits (the bodies computed): {} here, {} the port's", h.len(), d.hits.len()));
                         }
                         hits = h.iter().map(|h| to_phit(h, cx.mats)).collect();
@@ -475,7 +479,9 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                                 r.next_hits += 1;
                                 if same_hits(&h, &d.hits) {
                                     r.next_hits_same += 1;
-                                } else if !cx.no_bodies {
+                                } else if cx.no_bodies {
+                            r.answers_differ += 1;
+                        } else {
                                     diff(&mut r, f.n, format!("the next hit's ray's hits (the bodies computed): {} here, {} the port's", h.len(), d.hits.len()));
                                 }
                                 let ph: Vec<PHit> = h.iter().map(|h| to_phit(h, cx.mats)).collect();
@@ -554,7 +560,9 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                             r.body_hits += nb;
                             if same_hits(&h, &f.di[i].hits) {
                                 r.alts_same += 1;
-                            } else if !cx.no_bodies {
+                            } else if cx.no_bodies {
+                            r.answers_differ += 1;
+                        } else {
                                 diff(&mut r, f.n, format!("the altitude's hits under {:?} (the bodies computed)", a.at));
                             }
                             continue;
@@ -639,7 +647,9 @@ fn projectile_record() {
         // sim_weapon6.pad again on today's port with them -- s23-weapon-6's AI drew differently)
         // (lane S28: s28-weapon-7 -- sim_weapon7.pad on today's port with the stun's X lines -- and
         // s28-weapon-8, sim_weapon8.pad's flashes near the player and over the SEALs)
-        for n in ["s24-weapon-7", "s26-weapon-6", "s28-weapon-7", "s30-weapon-8"] {
+        // (lane S33: s33-weapon-6/7/8 -- sim_weapon6/7/8.pad with every teammate posed -- in place of
+        // s26-weapon-6, s24-weapon-7 and s28-weapon-7, and s30-weapon-8)
+        for n in ["s33-weapon-7", "s33-weapon-6", "s33-weapon-8"] {
             let d = format!("{home}/.cache/socom-sim/{n}");
             if std::path::Path::new(&format!("{d}/run.log")).exists() {
                 v.push(d);
@@ -763,11 +773,13 @@ fn projectile_record() {
             let n = run(&frames, &mut cx);
             cx.no_bodies = false;
             println!(
-                "  negative control (the bodies left out): first {:?} refused {:?}",
+                "  negative control (the bodies left out): {} sets' answers differ; first outcome {:?} refused {:?}",
+                n.answers_differ,
                 n.first_diff.as_ref().map(|d| (d.0, &d.1[..d.1.len().min(200)])),
                 n.refused
             );
-            assert!(n.first_diff.is_some() || n.refused.is_some(), "{dir}: the control (the bodies left out) made no difference");
+            // (lane S33: s33-weapon-7's body hits change no flight -- the answers differ, no outcome does)
+            assert!(n.first_diff.is_some() || n.refused.is_some() || n.answers_differ > 0, "{dir}: the control (the bodies left out) made no difference");
         }
         for (k, what) in [
             (1u8, "the first hit undamped"),

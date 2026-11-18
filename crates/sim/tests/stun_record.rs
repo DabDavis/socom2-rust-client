@@ -21,7 +21,9 @@
 //! hit's owner (whose node holds it); fed everywhere: the SEAL's place (`Xg` pos: equal to its S line, counted), the rand draws, the
 //! controller's facing axis (`Xp` fwd: held to the SEAL's quaternion, counted), whether an AI SEAL is a
 //! Navy SEAL.
-//! Records: SOCOM_STUN_RECS (default ~/.cache/socom-sim/s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed, every older line equal -- and s28-weapon-7 when present:
+//! Lane S33: the defaults s33-weapon-8 and s33-weapon-7 (sim_weapon8.pad and sim_weapon7.pad on lane S33's port with
+//! `PLAT_POSE_TRACE=2 PLAT_POSE_IDS=3,4,5` and the kit and camera lines) -- every SEAL posed in both, nothing fed.
+//! Records: SOCOM_STUN_RECS (formerly ~/.cache/socom-sim/s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed, every older line equal -- and s28-weapon-7 when present:
 //! socom-port `SIM=2 PLAT_RAND_TRACE=1 PLAT_POSE_TRACE=1 PLAT_DI_TRACE=1 tools/sim_record.sh
 //! ~/.cache/socom-sim/s28-weapon-8 test/sim_weapon8.pad`, and test/sim_weapon7.pad the same way).
 //! Negative controls (`sim::stun::set_control`): the walk not passing the SEAL's own nodes, a person's
@@ -428,7 +430,7 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                             continue;
                         };
                         cx.col.set_chars(nodes);
-                        let hits_here = bodies.walk(&mut cx.col, &mut cx.vu0, &set, lf.di_s[k], true);
+                        let hits_here = bodies.walk_cam(&mut cx.col, &mut cx.vu0, &set, bodies.asker(lf, k), lf.di_cam[k].as_ref(), true);
                         let owners: Vec<i64> = hits_here.iter().map(|h| bodies.owner(&cx.col, h).map_or(-1, |o| o as i64)).collect();
                         cx.col.set_chars(vec![]);
                         let mut ours: Vec<_> = hits_here.iter().map(key).collect();
@@ -697,7 +699,7 @@ fn bits7(v: &[f32; 7]) -> [u32; 7] {
 fn stun_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STUN_RECS").unwrap_or_else(|_| {
-        ["s30-weapon-8", "s28-weapon-7"]
+        ["s33-weapon-8", "s33-weapon-7"]
             .iter()
             .map(|n| format!("{home}/.cache/socom-sim/{n}"))
             .collect::<Vec<_>>()
@@ -777,10 +779,14 @@ fn stun_record() {
             let n = run(&frames, &mut cx);
             cx.no_bodies = false;
             println!(
-                "  negative control (the bodies left out of the head ray): first {:?}",
+                "  negative control (the bodies left out of the head ray): the whole answers {} of {} equal; first outcome {:?}",
+                n.hits_all_same,
+                n.head_rays,
                 n.first_diff.as_ref().map(|d| (d.0, &d.1[..d.1.len().min(200)]))
             );
-            assert!(n.first_diff.is_some(), "{dir}: the control (the bodies left out) made no difference");
+            // (lane S33: s33-weapon-7's two body hits are on the SEALs' own bodies, which the walk passes -- the
+            // answers differ, no outcome does)
+            assert!(n.first_diff.is_some() || n.hits_all_same < n.head_rays, "{dir}: the control (the bodies left out) made no difference");
         }
         for (k, what) in [
             (1u8, "the walk not passing the SEAL's own nodes"),

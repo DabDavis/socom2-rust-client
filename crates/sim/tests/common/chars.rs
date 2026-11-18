@@ -13,7 +13,7 @@
 //! `I` line asked inside a SEAL's phase (`s <id>`) meets every body but the asker's; a batch (`B`, `A`)
 //! line meets every body but its ignored node's. (The camera's chord and tether -- camera.cpp's
 //! ClipChord and the tether's batch -- switch the followed SEAL off the same way: those lines are asked
-//! outside every SEAL's phase, `s -1`; see `camera_off`.)
+//! outside every SEAL's phase, `s -1`; lane S33: the record names them -- see `LogFrame::di_cam`.)
 #![allow(dead_code)]
 use sim::aipose::{self, Mode};
 use sim::collide::{self, DiLine, Hit};
@@ -33,6 +33,15 @@ pub struct LogFrame {
     pub di: Vec<DiLine>,
     /// each [di] line's asking SEAL (`s <id>`, -1 outside every SEAL's phase)
     pub di_s: Vec<i64>,
+    /// (lane S33) each [di] line asked inside the camera's ClipChord or ClipCameraChord (socom-port's `c <followed>
+    /// <carried>` group after `s`): the followed SEAL's node name and the carried SEAL's, both switched off
+    /// there (camera.cpp: `GetNode(m_entity)->SetActive(false)`, and m_bc's carried SEAL's) -- None outside
+    pub di_cam: Vec<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>>,
+    /// (lane S33) each [di] line asked inside the player's CZSealBody::CheckDIShoot (between the port's `[sim] Ac`
+    /// and `[sim] AC` lines, the hook's bracket): the camera's shot check -- IntersectsPast and func_005B6240
+    /// switch the SEAL's own node off round their GetIntersects (seal_env.cpp), though asked outside its phase
+    pub di_shoot: Vec<bool>,
+    shoot: bool,
     /// each [di] line came after the player's `e` line (the frame's entity ticks done)
     pub di_late: Vec<bool>,
     late: bool,
@@ -51,11 +60,18 @@ pub fn frames(log: &str) -> Vec<LogFrame> {
     for line in log.lines() {
         if let Some(r) = line.strip_prefix("[sim] F ") {
             let n = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            v.push(LogFrame { n, di: vec![], di_s: vec![], di_late: vec![], late: false, seals: HashMap::new(), xg: vec![], own: vec![] });
+            v.push(LogFrame { n, di: vec![], di_s: vec![], di_cam: vec![], di_shoot: vec![], shoot: false, di_late: vec![], late: false, seals: HashMap::new(), xg: vec![], own: vec![] });
         } else if let Some(f) = v.last_mut() {
             if line.starts_with("[di] ") {
                 let d = collide::parse_di(line, false).unwrap_or_else(|| panic!("bad line {line}"));
-                let s = line.rsplit(' ').next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1);
+                // `... cam <0|1> s <id>` and (lane S33) inside the camera's probes ` c <followed> <carried>`
+                let t: Vec<&str> = line.split(' ').collect();
+                let ci = t.iter().rposition(|x| *x == "cam");
+                let at = |k: usize| ci.and_then(|c| t.get(c + k)).copied();
+                let s = if at(2) == Some("s") { at(3).and_then(|x| x.parse::<i64>().ok()).unwrap_or(-1) } else { -1 };
+                let name = |x: Option<&str>| x.filter(|x| *x != "-").map(|x| x.as_bytes().to_vec());
+                f.di_cam.push((at(4) == Some("c")).then(|| (name(at(5)), name(at(6)))));
+                f.di_shoot.push(f.shoot);
                 if let Some(n) = &d.set.ignore
                     && s >= 0
                 {
@@ -64,6 +80,10 @@ pub fn frames(log: &str) -> Vec<LogFrame> {
                 f.di.push(d);
                 f.di_late.push(f.late);
                 f.di_s.push(s);
+            } else if line.starts_with("[sim] Ac ") {
+                f.shoot = true;
+            } else if line.starts_with("[sim] AC ") {
+                f.shoot = false;
             } else if line.starts_with("[sim] e ") {
                 f.late = true;
             } else if let Some(r) = line.strip_prefix("[sim] S ") {
@@ -118,6 +138,9 @@ fn held_of(rec: &record::Record) -> Option<u8> {
         .and_then(|w| u8::try_from(w).ok())
 }
 
+/// The player SEAL's id (ftsGetPlayer's, every mission record's).
+pub const PLAYER: u32 = 2;
+
 /// The variants the negative controls ask of the bodies.
 #[derive(Clone, Copy, Default)]
 pub struct Opts {
@@ -127,6 +150,8 @@ pub struct Opts {
     pub satchel_hidden: bool,
     /// the bones' box DIs dropped
     pub no_box: bool,
+    /// (lane S33) the satchel by `sim::kit::mp_bomb_gear`'s negative control (0: the model)
+    pub satchel_ctl: u8,
 }
 
 pub struct Bodies {
@@ -150,6 +175,14 @@ pub struct Bodies {
     /// says (fed: shown). The AI's kits are not traced: the port's own run (a debugging hook on
     /// EnableMPBombGear, lane S31) called it with true from PostSetupItems for the player and teammates.
     pub satchel: HashMap<u32, Option<bool>>,
+    /// (lane S33) every SEAL's kit as PostSetupItems left it (socom-port's `[sim] Wk`: the SEAL's id -> the
+    /// Satchel node's m_active after the call, the kit); empty in a record made before the line
+    pub kits: BTreeMap<u32, (i32, sim::record::KitLine)>,
+    /// (lane S33) the negative control of the camera's switch-off: the followed and carried SEALs left on in
+    /// the camera's probes
+    pub camera_on: std::cell::Cell<bool>,
+    /// (lane S33) the negative control of CheckDIShoot's switch-off: the player's own body met by his shot check
+    pub shoot_on: std::cell::Cell<bool>,
 }
 
 pub struct Disc<'a> {
@@ -182,7 +215,7 @@ impl Bodies {
         let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).ok_or("names")?;
         let player = record::parse(log);
         let mut ends: HashMap<u32, BTreeMap<usize, sim::pose::Parts>> = HashMap::new();
-        let pid = 2u32;
+        let pid = PLAYER;
         {
             let m = ends.entry(pid).or_default();
             for f in &player.frames {
@@ -262,11 +295,14 @@ impl Bodies {
             let s = cast.make(assets, world, ty, &name, ctl, &gamez::chars::IDENTITY).ok_or(format!("SEAL {id} not made"))?;
             seals.insert(id, s);
         }
-        // the satchel by the kit (see `satchel`)
+        // the satchel by the kit (see `satchel`): (lane S33) each SEAL's own kit where the record has its Wk line
+        let kits = record::kit_starts(log);
         let mut satchel = HashMap::new();
         let bomb = |id: u8| id == 152 || id == 154;
         for &id in &order {
-            let v = if id == pid {
+            let v = if !kits.is_empty() {
+                kits.get(&id).map(|(_, k)| sim::kit::mp_bomb_gear(k, 0))
+            } else if id == pid {
                 log.lines().find_map(|l| l.strip_prefix("[sim] Wa ")).map(|r| {
                     let t: Vec<&str> = r.split(' ').collect();
                     let mut has = false;
@@ -304,7 +340,7 @@ impl Bodies {
             satchel.insert(id, v);
         }
         let first_pose = order.iter().filter_map(|id| Some((*id, ends.get(id)?.values().next()?.clone()))).collect();
-        Ok(Bodies { names, seals, ends, first_pose, person, order, posed, satchel })
+        Ok(Bodies { names, seals, ends, first_pose, person, order, posed, satchel, kits, camera_on: std::cell::Cell::new(false), shoot_on: std::cell::Cell::new(false) })
     }
 
     /// The characters as a frame's end left them (its parts after the d stage, its S lines), or none
@@ -316,7 +352,9 @@ impl Bodies {
             let (Some(parts), Some(&(pos, quat))) = (parts, at.seals.get(&id)) else {
                 return Ok(None);
             };
-            let worn = !o.satchel_hidden && self.satchel.get(&id).copied().flatten().unwrap_or(true);
+            let kit = (o.satchel_ctl > 0).then(|| self.kits.get(&id)).flatten();
+            let worn = !o.satchel_hidden
+                && kit.map_or_else(|| self.satchel.get(&id).copied().flatten().unwrap_or(true), |(_, k)| sim::kit::mp_bomb_gear(k, o.satchel_ctl));
             let shown: &[&[u8]] = if worn { &[b"Satchel"] } else { &[] };
             let mut n = aipose::char_node(&self.seals[&id], parts, quat, pos, self.person, Some(b"rifle"), shown).map_err(|e| format!("SEAL {id}: {e}"))?;
             if o.no_box {
@@ -332,10 +370,39 @@ impl Bodies {
     /// off (the decomp's SetActive(false) bracket); `own_rule` false is the negative control (every body
     /// met but the set's ignored node).
     pub fn walk(&self, col: &mut collide::Collide, vu0: &mut sim::body::Vu0, d: &DiLine, asker: i64, own_rule: bool) -> Vec<Hit> {
-        let off = if own_rule && d.kind == b'I' && asker >= 0 { self.names.get(&(asker as u32)).cloned() } else { None };
-        let saved = off.as_ref().map(|own| {
+        self.walk_cam(col, vu0, d, asker, None, own_rule)
+    }
+
+    /// [`walk`](Self::walk) of a frame's `k`th `[di]` line, with (lane S33) the camera's switch-off: a line
+    /// asked inside CAppCamera::ClipChord or ClipCameraChord (its `c` group) meets no body of the followed
+    /// SEAL nor of the one it carries -- both switched off round the camera's GetIntersects and its feelers'
+    /// GetIntersectBatch alike (camera.cpp) -- unless `camera_on` (the negative control).
+    /// (lane S33) and the player's shot check: a line inside CheckDIShoot (`di_shoot`) is the player's own
+    /// (the asker his, as a line in his phase) unless `shoot_on` (the negative control).
+    pub fn walk_line(&self, col: &mut collide::Collide, vu0: &mut sim::body::Vu0, f: &LogFrame, k: usize, own_rule: bool) -> Vec<Hit> {
+        self.walk_cam(col, vu0, &f.di[k], self.asker(f, k), f.di_cam.get(k).and_then(|c| c.as_ref()), own_rule)
+    }
+
+    /// A frame's `k`th line's asking SEAL: its `s`, or (lane S33) the player inside his CheckDIShoot.
+    pub fn asker(&self, f: &LogFrame, k: usize) -> i64 {
+        if f.di_s[k] < 0 && f.di_shoot.get(k) == Some(&true) && !self.shoot_on.get() { PLAYER as i64 } else { f.di_s[k] }
+    }
+
+    pub fn walk_cam(&self, col: &mut collide::Collide, vu0: &mut sim::body::Vu0, d: &DiLine, asker: i64, cam: Option<&(Option<Vec<u8>>, Option<Vec<u8>>)>, own_rule: bool) -> Vec<Hit> {
+        let mut off: Vec<Vec<u8>> = vec![];
+        if own_rule && d.kind == b'I' && asker >= 0
+            && let Some(n) = self.names.get(&(asker as u32))
+        {
+            off.push(n.clone());
+        }
+        if let Some((a, b)) = cam
+            && !self.camera_on.get()
+        {
+            off.extend(a.iter().chain(b.iter()).cloned());
+        }
+        let saved = (!off.is_empty()).then(|| {
             let all = col.chars.clone();
-            col.chars.retain(|c| &c.node.name != own);
+            col.chars.retain(|c| !off.contains(&c.node.name));
             all
         });
         let ig = d
