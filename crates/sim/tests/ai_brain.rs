@@ -8,15 +8,35 @@
 //! cut, Tick's m_1350 push and its run-down), CreepTick's SetAiMode(1) on StateTick's mode, OnDeath's
 //! zeroed throttles. Lane S32: s30-meet in the defaults, the foot pin's step ours on its posed SEALs
 //! (walkers 6, 7: `sim::aipose::foot_pins` in `Brain::pins`; control: the reach along the foot dropped) and FED
-//! from the `c` line on every record without the pose trace (said per SEAL).
+//! from the `c` line on every record without the pose trace (said per SEAL). Lane S34: s34-refuse{C,D} in the
+//! defaults (test/sim_ai_refuse.pad: the fireteam sent ahead while the player hides; teammates 3-5 and walkers 6, 7
+//! posed -- their foot pins ours), held to frame 2924 (`dir@STOP`: the log cut at STOP) -- at 2925 walker 23's
+//! throttles part in mode 3 (y 0.8378 ours, 0.7957 the port's), at 3042 walker 7's (mode 3), at 4263 walker 6's
+//! place: open, past the pad's run, stop and hiding (the fireteam's order comes at 3323).
 mod common;
 use sim::{ai, aimap};
+
+
+/// Lane S34: a record named `dir@STOP` is held to the frame before STOP (the log cut at its `[sim] F STOP` line).
+fn split_stop(spec: &str) -> (&str, Option<usize>) {
+    match spec.rsplit_once('@') {
+        Some((d, s)) if s.parse::<usize>().is_ok() => (d, s.parse().ok()),
+        _ => (spec, None),
+    }
+}
+fn upto(log: &str, stop: Option<usize>) -> &str {
+    let Some(n) = stop else { return log };
+    match log.find(&format!("\n[sim] F {n} ")) {
+        Some(i) => &log[..i + 1],
+        None => log,
+    }
+}
 
 #[test]
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet", "s34-refuseC@2925", "s34-refuseD@2925"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -72,12 +92,17 @@ fn ai_brain_drive() {
     let mut pins_parted: Option<bool> = None;
     let mut failed = Vec::new();
     let mut s25_parted: std::collections::BTreeMap<&str, bool> = Default::default();
-    for dir in recs.split(':') {
+    for spec in recs.split(':') {
+        let (dir, stop) = split_stop(spec);
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };
         let log = String::from_utf8_lossy(&log);
+        let log = upto(&log, stop);
+        if let Some(n) = stop {
+            println!("{dir}: held to frame {} (the log cut at frame {n})", n - 1);
+        }
         let rec = ai::parse(&log);
         println!("{dir}: {} frames, {} [ai] o lines", rec.frames.len(), rec.occ_lines);
         // lane S17: StateTick's goal and look mode ours where the record has its `t` lines and the calls
