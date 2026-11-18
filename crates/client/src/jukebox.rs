@@ -16,6 +16,8 @@
 pub struct Entry {
     pub sound: Option<String>,
     pub pause: f32,
+    /// The SNDNAME (lane M13: kept where the sound list does not hold it).
+    pub name: Option<String>,
 }
 
 /// A voice (`CSndInstance`) as the jukebox holds it: its fade time (`IsFading`: above 0) and
@@ -421,7 +423,7 @@ pub fn playlists(rdr: &gamez::rdr::Value) -> Result<[Vec<Seq>; 4], String> {
                     None => 0.0,
                 };
                 let sound = val("SNDNAME").and_then(|v| if let Data::Str(t) = v.data { Some(String::from_utf8_lossy(&t).into_owned()) } else { None });
-                entries.push(Entry { sound, pause });
+                entries.push(Entry { name: sound.clone(), sound, pause });
             }
             out[m].push(Seq::new(name, entries));
         }
@@ -430,8 +432,25 @@ pub fn playlists(rdr: &gamez::rdr::Value) -> Result<[Vec<Seq>; 4], String> {
 }
 
 /// The mission's `sndjukeboxm.rdr` (CMission::Open's: the map's reader archive `readerm.zar`) read
-/// into its playlists.
+/// into its playlists, each SNDNAME resolved against the mission's sound list (lane M13:
+/// [`sound_list`]; CSndSequence::CreateSequence's GetSoundByName -- a name it does not find is an
+/// entry with no sound, a pause of its PAUSETIME).
 pub fn load(files: &mut gamez::files::Files, db: &str) -> Result<[Vec<Seq>; 4], String> {
+    let mut p = load_unresolved(files, db)?;
+    let list = sound_list(files, db)?;
+    let nc = std::env::var("MZ_NC").is_ok_and(|v| v.split(',').any(|x| x == "sndall"));
+    for q in p.iter_mut().flatten() {
+        for e in q.entries.iter_mut() {
+            if e.sound.as_ref().is_some_and(|n| !nc && !list.has(n)) {
+                e.sound = None;
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// The playlists with every SNDNAME taken as a sound (no sound list: lane M12's).
+pub fn load_unresolved(files: &mut gamez::files::Files, db: &str) -> Result<[Vec<Seq>; 4], String> {
     let dir = if db.starts_with("mp") { "mp" } else { "sp" };
     let b = files.open(&format!("/run/{dir}/{db}/readerm.zar")).ok_or("no readerm.zar")?;
     let z = gamez::zar::Zar::open(&b, 0, 1).ok_or("readerm.zar")?;
@@ -440,15 +459,165 @@ pub fn load(files: &mut gamez::files::Files, db: &str) -> Result<[Vec<Seq>; 4], 
     playlists(&r)
 }
 
+/// The sound list `CSnd::m_soundlist` as CMission::Open leaves it (lane M13): UnloadAllSounds, then
+/// func_00344450's LoadSounds calls -- HUDUI, SMUS, TCM_ECHO, the mission's `_vc`, `_fx`, `_am`,
+/// `_svo`, `_smu`, then a multiplayer map's MULTI and HOSTAGE, or a campaign mission's HQ, ABLE and
+/// its teams' by its number. Each hash a record's first item (a name: its CRC-32); the sets found
+/// as LoadSounds finds them -- `zrdr_findtag` depth first, so a set's name met first as a flag inside
+/// an earlier record (an `ST`'s `HQ`) answers the item after that flag -- and the mission's set
+/// cached by name between calls.
+#[derive(Clone, Debug, Default)]
+pub struct SoundList {
+    /// The hashes, in the list's order (AddNewCSnd: ascending).
+    pub hashes: Vec<u32>,
+    /// Each LoadSounds call: its name and bank, and the records it added (`None`: no set found).
+    pub calls: Vec<(String, String, Option<usize>)>,
+}
+
+impl SoundList {
+    /// `CSnd::GetSoundByName`: the name's CRC-32 in the list (its binary search over the sorted
+    /// hashes).
+    pub fn has(&self, name: &str) -> bool {
+        self.hashes.binary_search(&gamez::crc::crc32_string(name.as_bytes())).is_ok()
+    }
+}
+
+/// The mission's sound list (`SoundList`) out of `sounds.rdr` (`zrdr_read`'s: the run's reader
+/// archives). `Err` where the game would read memory the file does not describe (a set found past
+/// its array's end, a record that is not an array).
+pub fn sound_list(files: &mut gamez::files::Files, db: &str) -> Result<SoundList, String> {
+    // the reader archive the sound system registers (RUN/SOUNDRDR.ZAR), else the run's
+    let rdr = files
+        .disc_file("run/soundrdr.zar")
+        .and_then(|b| {
+            let z = gamez::zar::Zar::open(&b, 0, 1)?;
+            let k = z.root.find(b"sounds.rdr")?;
+            gamez::rdr::create(z.fetch(k)?)
+        })
+        .or_else(|| gamez::chars::read_rdr(files, b"sounds.rdr"))
+        .ok_or("no sounds.rdr")?;
+    sound_list_of(&rdr, db)
+}
+
+pub fn sound_list_of(rdr: &gamez::rdr::Value, db: &str) -> Result<SoundList, String> {
+    use gamez::rdr::{findtag, Found, Value};
+    let found = |v: &Value, tag: &str| -> Result<Option<Value>, String> {
+        match findtag(v, tag.as_bytes()) {
+            None => Ok(None),
+            Some(Found::Value(x)) => Ok(Some(x.clone())),
+            Some(Found::PastEnd) => Err(format!("sounds.rdr: {tag} is its array's last item (the game reads past it)")),
+        }
+    };
+    let sets = found(rdr, "SETS")?.ok_or("sounds.rdr: no SETS")?;
+    let mut out = SoundList::default();
+    // the statics CMenuState::Init's LoadSounds("sounds.rdr", ..) leave: the name cached, the
+    // mission's set SETS (no SETS entry "SOUNDS.RDR")
+    let mut cur = "sounds.rdr".to_string();
+    let mut mission: Option<Value> = Some(sets.clone());
+    let mut load = |name: &str, bank: &str, out: &mut SoundList| -> Result<(), String> {
+        if mission.is_none() || name != cur {
+            cur = name.to_string();
+            mission = found(&sets, &name.to_ascii_uppercase())?;
+            if mission.is_none() {
+                if name == bank {
+                    out.calls.push((name.into(), bank.into(), None));
+                    return Ok(());
+                }
+                mission = Some(sets.clone());
+            }
+        }
+        let m = mission.clone().unwrap();
+        let set = if bank != name {
+            match found(&m, &bank.to_ascii_uppercase())? {
+                Some(s) => s,
+                None => {
+                    out.calls.push((name.into(), bank.into(), None));
+                    return Ok(());
+                }
+            }
+        } else {
+            m
+        };
+        for r in set.items() {
+            let h = r.item(0).ok_or_else(|| format!("{bank}: a record that is not an array (LoadCSnd's Item(0) is null)"))?;
+            let hash = match h.string() {
+                Some(s) => gamez::crc::crc32_string(s),
+                None => h.int() as u32,
+            };
+            // AddNewCSnd: before the first with a higher hash, else at the end
+            let at = out.hashes.iter().position(|&x| hash < x).unwrap_or(out.hashes.len());
+            out.hashes.insert(at, hash);
+        }
+        out.calls.push((name.into(), bank.into(), Some(set.count())));
+        Ok(())
+    };
+    for b in ["HUDUI", "SMUS", "TCM_ECHO"] {
+        load(b, b, &mut out)?;
+    }
+    for suf in ["vc", "fx", "am", "svo", "smu"] {
+        load(db, &format!("{db}_{suf}"), &mut out)?;
+    }
+    let groups: &[&str] = if db.as_bytes().get(1) == Some(&b'p') {
+        &["MULTI", "HOSTAGE"]
+    } else {
+        let n: i32 = db.get(1..).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|x| x.parse().ok()).unwrap_or(0);
+        match n {
+            51 => &["HQ", "ABLE", "BRAVO_SEAL", "ALBANIAN"],
+            52 | 53 => &["HQ", "ABLE", "BRAVO_SAS", "ALBANIAN"],
+            61..=63 => &["HQ", "ABLE", "BRAVO_SEAL", "BRAZILIAN", "HOSTAGE"],
+            71..=73 => &["HQ", "ABLE", "BRAVO_SEAL", "ALGERIAN", "HOSTAGE"],
+            81 | 83 => &["HQ", "ABLE", "BRAVO_SPET", "RUSSIAN"],
+            82 => &["HQ", "ABLE", "BRAVO_SPET", "RUSSIAN", "HOSTAGE"],
+            _ => &["HQ", "ABLE"],
+        }
+    };
+    for b in groups {
+        load(b, b, &mut out)?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mission's sound list off the disc (lane M13): every LoadSounds call, the jukebox's names
+    /// resolved and not.
+    #[test]
+    fn m51_sound_list() {
+        let Some(disc) = oracle::disc() else {
+            assert!(std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1"), "no disc");
+            println!("SKIP: no disc");
+            return;
+        };
+        let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
+        let mut files = gamez::files::Files::new(disc);
+        files.mount(Some(&game)).unwrap();
+        let l = sound_list(&mut files, "m51").unwrap();
+        for c in &l.calls {
+            println!("LoadSounds({}, {}): {:?}", c.0, c.1, c.2);
+        }
+        println!("{} sounds", l.hashes.len());
+        let p = load_unresolved(&mut files, "m51").unwrap();
+        let mut un = vec![];
+        for q in p.iter().flatten() {
+            for e in &q.entries {
+                if let Some(n) = &e.sound {
+                    println!("{} {n}: {}", q.name, l.has(n));
+                    if !l.has(n) {
+                        un.push(n.clone());
+                    }
+                }
+            }
+        }
+        println!("unresolved: {un:?}");
+    }
 
     /// PlayRandom's cut and NormalizeWeights over ten weights of 1/10, the third picked: the port's
     /// `[ms] Jw` after its first pick (lane M12's trial) -- 0x3de10e10 each, 0x3c340b41 the cut one.
     #[test]
     fn cut_and_normalize() {
-        let seqs: Vec<Seq> = (0..10).map(|i| Seq::new(format!("s{i}"), vec![Entry { sound: None, pause: 1.0 }])).collect();
+        let seqs: Vec<Seq> = (0..10).map(|i| Seq::new(format!("s{i}"), vec![Entry { sound: None, pause: 1.0, name: None }])).collect();
         let mut j = Jukebox::with_playlists([seqs, vec![], vec![], vec![]]);
         j.stopped = false;
         j.mode = 0;

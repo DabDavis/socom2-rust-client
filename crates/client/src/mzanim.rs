@@ -47,6 +47,11 @@ pub struct Nodes {
     /// The nodes the game's code places each frame and this side does not (`Named`): their
     /// matrices, fed.
     pub named: BTreeMap<Vec<u8>, [f32; 16]>,
+    /// Lane M13: world children an anim took out of the world again (its root, at State(5 | 1));
+    /// kept in the tree (the places index it), not compared, not drawn.
+    pub detached: std::collections::BTreeSet<usize>,
+    /// Lane M13: a game node's chain of local matrices (root first), for TransformToWorld.
+    pub chains: BTreeMap<Vec<u8>, Vec<[f32; 16]>>,
 }
 
 impl Nodes {
@@ -98,6 +103,15 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
         }
     }
     o
+}
+
+/// BuildMTW over a chain of local matrices (root first): the leaf's through each parent's.
+pub fn chain_product(c: &[[f32; 16]]) -> [f32; 16] {
+    let mut m = *c.last().unwrap_or(&crate::particles::IDENTITY);
+    for p in c.iter().rev().skip(1) {
+        m = mul(&m, p);
+    }
+    m
 }
 
 /// BuildMTW of a host node: its matrix through each parent's, the world's own last; a `Named`
@@ -158,6 +172,19 @@ pub struct RecFrame {
     pub tasks: Vec<(String, f32, bool, Vec<(String, i32)>)>,
     /// Each `[fe] T`'s anim state (2: activated since the last walk, its ActivateBegin pending).
     pub task_state: Vec<u8>,
+    /// Lane M13: each `[fe] T`'s anim pointer (0 in records before it) and its node arguments as
+    /// the task found them (`[fe] Ta`: type, node pointer, world matrix).
+    pub task_ptr: Vec<u32>,
+    pub task_nodes: Vec<Vec<(u8, u32, String, [f32; 16])>>,
+    /// Lane M13: `[ms] T` (PLAT_MS_TREES: each SEAL's tree after the last world frame) -- the chain
+    /// of local matrices (root first) down to each node named as a game activation's node argument
+    /// was named: the root's name, the node's, the chain.
+    pub chains: Vec<(String, String, Vec<[f32; 16]>)>,
+    /// The next frame's (`chains` of the trees after this walk): a task late in the walk sees the
+    /// pose the SEALs' ticks of this pass made.
+    pub chains_next: Vec<(String, String, Vec<[f32; 16]>)>,
+    /// Lane M13: the game's activations with arguments (`[ms] Aa`) since the last world frame.
+    pub aa: Vec<AaLine>,
     /// `[fe] v` lines after the walk's last task (before the next walk's first).
     pub valves_after: Vec<(String, i32)>,
     /// `[ms] I` (lane M8): the world's ZAnim instances before RenderWorld: per node (depth, name,
@@ -199,6 +226,9 @@ pub struct RecFrame {
     pub jb: Vec<JbLine>,
     /// `[ms] Jp` (lane M12): the music asked for during the walk.
     pub jp: Vec<JpLine>,
+    /// `[rand]` (lane M12's PLAT_RAND_TRACE=2, read by lane M13): each draw outside the overlay and
+    /// the particles since the last world frame, three return addresses deep.
+    pub rand: Vec<[u32; 3]>,
     /// The record's command type names (`[fe] C`'s fifth word) and its callers' names (`[ms] Zn`),
     /// gathered into the first walk.
     pub cmd_names: BTreeMap<u16, String>,
@@ -215,6 +245,89 @@ pub struct REnt {
     pub map_loc: u32,
     pub map_loc_valid: u32,
     pub pos: [f32; 3],
+}
+
+/// An argument of a game activation (`[ms] Aa`, lane M13): a node (its type, pointer, name and
+/// world matrix at the activation), a point (5, 6, 7: copied at activation), an integer, a
+/// command word, a valve's name, a string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AaArg {
+    Node(u8, u32, String, Option<[f32; 16]>),
+    Pnt(u8, [f32; 3]),
+    Int(u8, i32),
+    Cmd(u8, u32),
+    Valve(u8, String),
+    Str(u8, String),
+}
+
+/// `[ms] Aa` (lane M13): CZAnim::ActivateArgV -- the anim, the copy it activated (0 none), its
+/// arguments; `at` the walk's line count and `task` its task count when it came.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AaLine {
+    pub at: usize,
+    pub task: usize,
+    pub frame: u32,
+    pub anim: String,
+    pub copy: u32,
+    pub args: Vec<AaArg>,
+}
+
+fn aa_args(w: &[&str]) -> Vec<AaArg> {
+    let mut out = vec![];
+    let mut i = 0;
+    let m16 = |w: &[&str]| -> Option<[f32; 16]> {
+        if w.len() < 16 {
+            return None;
+        }
+        let mut m = [0f32; 16];
+        for (k, x) in w.iter().take(16).enumerate() {
+            m[k] = f32::from_bits(hexw(x)?);
+        }
+        Some(m)
+    };
+    while i < w.len() {
+        let t = w[i];
+        let (c, ty) = (t.as_bytes()[0], t[1..].parse::<u8>().unwrap_or(0));
+        i += 1;
+        match c {
+            b'N' => {
+                let node = w.get(i).and_then(|x| hexw(x)).unwrap_or(0);
+                let name = w.get(i + 1).copied().unwrap_or("-").to_string();
+                i += 2;
+                if w.get(i) == Some(&"-") {
+                    i += 1;
+                    out.push(AaArg::Node(ty, node, name, None));
+                } else {
+                    let m = m16(&w[i.min(w.len())..]);
+                    i += 16;
+                    out.push(AaArg::Node(ty, node, name, m));
+                }
+            }
+            b'P' => {
+                let p = std::array::from_fn(|k| f32::from_bits(w.get(i + k).and_then(|x| hexw(x)).unwrap_or(0)));
+                i += 3;
+                out.push(AaArg::Pnt(ty, p));
+            }
+            b'I' => {
+                out.push(AaArg::Int(ty, w.get(i).and_then(|x| x.parse().ok()).unwrap_or(0)));
+                i += 1;
+            }
+            b'C' => {
+                out.push(AaArg::Cmd(ty, w.get(i).and_then(|x| hexw(x)).unwrap_or(0)));
+                i += 1;
+            }
+            b'V' => {
+                out.push(AaArg::Valve(ty, w.get(i).copied().unwrap_or("-").to_string()));
+                i += 1;
+            }
+            b'S' => {
+                out.push(AaArg::Str(ty, w.get(i).copied().unwrap_or("-").to_string()));
+                i += 1;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `[ms] Rp`: a pickup of CPickup's list: its type, its weapon's id as the tick takes it (-1 none),
@@ -344,6 +457,8 @@ fn js_line(w: &[&str]) -> Option<(char, JsLine)> {
 /// and words after (`None`: a source that was shutting off).
 #[derive(Clone, Debug, Default)]
 pub struct PtLine {
+    /// Lane M13: the source's node and its world matrix as the tick found it (`[pt] N`).
+    pub node: Option<(u32, [f32; 16])>,
     pub ptr: u32,
     pub d0: u64,
     pub dt: f32,
@@ -405,6 +520,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut zn: BTreeMap<u32, String> = BTreeMap::new();
     let mut zp_seen = false;
     let mut js_pending: Vec<JsLine> = vec![];
+    let mut last_t_kept = false;
+    let mut want: std::collections::HashSet<String> = Default::default();
+    let mut tstack: Vec<Vec<u8>> = vec![];
+    let mut troot = String::new();
+    let mut pending_ptn: Option<(u32, u32, [f32; 16])> = None;
     let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
         buf.clear();
@@ -457,6 +577,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() < 2 || !anims.contains(w[0]) {
                 // another set's task: its valves stay pending for the next mission task
+                last_t_kept = false;
                 continue;
             }
             started = true;
@@ -464,6 +585,76 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let paused = w.get(3).is_some_and(|p| *p == "1");
             cur.tasks.push((w[0].to_string(), dt, paused, std::mem::take(&mut pending_v)));
             cur.task_state.push(w.get(2).and_then(|x| x.parse().ok()).unwrap_or(0));
+            cur.task_ptr.push(w.get(4).and_then(|x| hexw(x)).unwrap_or(0));
+            cur.task_nodes.push(vec![]);
+            last_t_kept = true;
+        } else if let Some(r) = l.strip_prefix("[fe] Ta ") {
+            // lane M13: the task's node arguments
+            if !last_t_kept {
+                continue;
+            }
+            let w: Vec<&str> = r.split(' ').collect();
+            let nodes = aa_args(&w[1.min(w.len())..])
+                .into_iter()
+                .filter_map(|a| if let AaArg::Node(t, p, n, Some(m)) = a { Some((t, p, n, m)) } else { None })
+                .collect();
+            if let Some(t) = cur.task_nodes.last_mut() {
+                *t = nodes;
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] Aa ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() >= 4 {
+                for a in aa_args(&w[4..]) {
+                    if let AaArg::Node(_, _, n, _) = a
+                        && n != "-"
+                    {
+                        want.insert(n);
+                    }
+                }
+                cur.aa.push(AaLine {
+                    at: cur.lines.len(),
+                    task: cur.tasks.len(),
+                    frame: w[0].parse().unwrap_or(0),
+                    anim: w[1].to_string(),
+                    copy: hexw(w[2]).unwrap_or(0),
+                    args: aa_args(&w[4..]),
+                });
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] T ") {
+            // lane M13: the trees' chains to the nodes the game hands its anims
+            if want.is_empty() {
+                continue;
+            }
+            let mut it = r.splitn(4, ' ');
+            let (Some(d), Some(name), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+            let Ok(d) = d.parse::<usize>() else { continue };
+            if tstack.len() <= d {
+                tstack.resize(d + 1, vec![]);
+            }
+            tstack[d].clear();
+            tstack[d].extend_from_slice(rest.as_bytes());
+            if d == 0 {
+                troot = name.to_string();
+            }
+            if want.contains(name) {
+                let mut chain = vec![];
+                for k in 0..=d {
+                    let t = std::str::from_utf8(&tstack[k]).unwrap_or("");
+                    let ws: Vec<u32> = t.split(' ').take(16).filter_map(hexw).collect();
+                    if ws.len() == 16 {
+                        chain.push(std::array::from_fn(|i| f32::from_bits(ws[i])));
+                    }
+                }
+                if chain.len() == d + 1 {
+                    cur.chains.push((troot.clone(), name.to_string(), chain));
+                }
+            }
+        } else if let Some(r) = l.strip_prefix("[pt] N ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() >= 18 {
+                let m: [f32; 16] = std::array::from_fn(|k| f32::from_bits(hexw(w[2 + k]).unwrap_or(0)));
+                pending_ptn = Some((hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), m));
+            }
         } else if let Some(r) = l.strip_prefix("[fe] v ") {
             if let Some((n, v)) = r.rsplit_once(' ') {
                 pending_v.push((n.to_string(), v.parse().unwrap_or(0)));
@@ -480,6 +671,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 // the front end's frames: what they gathered is not the mission's
                 cur.jb.clear();
                 cur.jp.clear();
+                cur.rand.clear();
+                cur.aa.clear();
+                cur.chains.clear();
                 cur.hw.clear();
                 cur.census.clear();
                 continue;
@@ -522,8 +716,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
             let bw: Vec<&str> = b.split(' ').collect();
             let d1 = (bw[0] != "-").then(|| u64::from_str_radix(bw[0], 16).ok()).flatten();
+            let ptr = hexw(w[0]).unwrap_or(0);
+            let node = pending_ptn.take().filter(|x| x.0 == ptr).map(|x| (x.1, x.2));
             out.last_mut().unwrap().pt.push(PtLine {
-                ptr: hexw(w[0]).unwrap_or(0),
+                node,
+                ptr,
                 d0: u64::from_str_radix(w[1], 16).unwrap_or(0),
                 dt: hexf(w[2]).unwrap_or(0.0),
                 before: w[3..3 + 78].iter().filter_map(|x| hexw(x)).collect(),
@@ -692,6 +889,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                     weights_after: vec![],
                 });
             }
+        } else if let Some(r) = l.strip_prefix("[rand] ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if w.len() == 5 {
+                cur.rand.push([hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), hexw(w[2]).unwrap_or(0)]);
+            }
         } else if let Some(r) = l.strip_prefix("[ms] Zn ") {
             if let Some((a, n)) = r.split_once(' ')
                 && let Ok(a) = u32::from_str_radix(a, 16)
@@ -756,11 +958,72 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
         }
     }
+    for k in 1..out.len() {
+        let c = out[k].chains.clone();
+        out[k - 1].chains_next = c;
+    }
     if let Some(f) = out.first_mut() {
         f.cmd_names = cmd_names;
         f.zn = zn;
     }
     Ok(out)
+}
+
+/// An `[ms] Aa` line's arguments as the interpreter's (lane M13): a node a stand-in named by the
+/// game's pointer (`#n<ptr>`, its matrix the record's), the rest as they are.
+fn aa_to_args(args: &[AaArg], z: &mut Zanim, nodes: &mut Nodes) -> Vec<exec::Arg> {
+    let mut out = vec![];
+    for a in args {
+        match a {
+            AaArg::Node(t, p, _, m) => {
+                let key = format!("#n{p:x}").into_bytes();
+                if let Some(m) = m {
+                    nodes.named.insert(key.clone(), *m);
+                }
+                out.push(exec::Arg::Node(*t, nodes.id(Place::Named(key))));
+            }
+            AaArg::Pnt(t, p) => out.push(exec::Arg::Pnt(*t, *p)),
+            AaArg::Int(t, v) => out.push(exec::Arg::Int(*t, *v)),
+            AaArg::Cmd(t, v) => out.push(exec::Arg::Int(*t, *v as i32)),
+            AaArg::Valve(_, n) => {
+                let i = match z.valve_by_name(n.as_bytes()) {
+                    Some(i) => i,
+                    None => z.valve_create(n.as_bytes(), 2),
+                };
+                out.push(exec::Arg::Valve(i));
+            }
+            AaArg::Str(_, s) => out.push(exec::Arg::Str(s.as_bytes().to_vec())),
+        }
+    }
+    out
+}
+
+/// Where the game's code acted on an anim in the walk (lane M13): the record's first line of the
+/// anim outside its own tasks (an activation's or a cleanup's sequence, run at the act) after the
+/// walk's task `k - 1` -- `Some(k)`; `None` before the walk's first task, or no such line.
+fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
+    if std::env::var("MZ_NC").is_ok_and(|v| v == "actfirst") {
+        // a negative control: every act before the walk (lane M12's)
+        return None;
+    }
+    let l = rec.lines.iter().find(|l| l.anim == name && l.task.is_none_or(|t| rec.tasks.get(t).is_none_or(|x| x.0 != name)))?;
+    l.task.map(|t| t + 1)
+}
+
+/// Where the particles, the rand stream, the jukebox and the instances stop being held (lane
+/// M13): a record with the game's activations' arguments (`[ms] Aa`: rec21v on) is held to its
+/// end -- the firefight's sources computed; an older record to its first shot (`first_shot`).
+/// MZ_HOLD=shot: the first shot on any record.
+pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
+    let m13 = rec.iter().any(|f| !f.aa.is_empty() || f.task_ptr.iter().any(|&p| p != 0));
+    if m13 && !std::env::var("MZ_HOLD").is_ok_and(|v| v == "shot") {
+        // held to the first frame after one zVid dropped (rec21v's 8896: the frame after it, two
+        // ticks' dT, its dragonflies' instances age otherwise -- not modelled yet); the record's
+        // first frames (the load's) aside
+        let start = rec.iter().find(|f| f.walked).map_or(0, |f| f.frame);
+        return rec.windows(2).find(|w| w[0].frame > start + 100 && w[1].frame > w[0].frame + 1).map(|w| w[1].frame);
+    }
+    first_shot(rec)
 }
 
 /// The record's first shot (lane M12): the first frame whose ZAnim instances (`[ms] I`) hold a
@@ -1061,6 +1324,16 @@ pub struct Stats {
     pub in_order: usize,
     /// The first walk whose order across anims differs (each anim's own lines equal).
     pub order_first: Option<String>,
+    /// Lane M13: the game's acts made mid-walk at the record's place (`Deferred`); the game's
+    /// activations given their arguments from `[ms] Aa`; the node arguments placed from `[fe] Ta`
+    /// before their tasks (fed: the game's nodes).
+    pub deferred: usize,
+    pub aa_used: usize,
+    pub node_args_fed: usize,
+    /// Lane M13: the node arguments' chains found (`[ms] T`), not found.
+    pub chains: (usize, usize),
+    /// Lane M13: game activations made in the walk before their task's first (`[ms] Aa`).
+    pub aa_late: usize,
 }
 
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
@@ -1098,6 +1371,61 @@ pub struct MHost<'a> {
     /// Lane M12: the walk's music cues (a SOUND command's CSndJukebox::Play: the mode, the sound's
     /// name), handed to the jukebox after the walk.
     pub cues: Vec<(i8, Option<String>)>,
+    /// Lane M13: the game's code acting on an anim mid-walk (a stop, an activation) where the
+    /// record's lines put it -- after the record's task `k - 1`, so before task `k` here
+    /// ([`Deferred`]); and the activations made so (the copy, the ripple pointer it was bound by).
+    pub deferred: Vec<(usize, Deferred)>,
+    pub fired: Vec<(Option<usize>, Option<u32>)>,
+    /// Lane M13: the priority of the walk's task running (the scheduler's: an anim's own), and the
+    /// walk's draws in tasks at or past CSnd::PostTick's (11.0: the jukebox's tick) -- after the
+    /// jukebox in the frame's stream.
+    pub task_prio: Option<f32>,
+    pub after_jb: u64,
+}
+
+/// `zTaskScheduler.AddTask("sound_post_tick", CSnd::PostTick, 11.0f)` (st_core.cpp): the jukebox
+/// ticks there, between the anims' tasks by priority.
+pub const SOUND_POST_TICK: f32 = 11.0;
+
+/// An act of the game's code on an anim, made at its place in the walk (lane M13).
+#[derive(Clone, Debug)]
+pub enum Deferred {
+    Stop { anim: usize, name: String },
+    Activate { anim: usize, name: String, args: Option<Vec<exec::Arg>>, bound: Option<u32> },
+}
+
+impl MHost<'_> {
+    /// A draw of the walk's commands: counted after the jukebox when its task runs at or past
+    /// CSnd::PostTick (MZ_NC=jbwalk: never).
+    fn note_walk_draw(&mut self, n: u64) {
+        if self.task_prio.is_some_and(|p| p >= SOUND_POST_TICK) && !std::env::var("MZ_NC").is_ok_and(|v| v == "jbwalk") {
+            self.after_jb += n;
+        }
+    }
+
+    /// The deferred acts due before the record's task `ti` (all: `usize::MAX`).
+    fn fire_deferred(&mut self, z: &mut Zanim, ti: usize) {
+        while let Some(k) = self.deferred.iter().position(|d| d.0 <= ti) {
+            let (_, d) = self.deferred.remove(k);
+            self.stats.deferred += 1;
+            match d {
+                Deferred::Stop { anim, name } => {
+                    z.stop(self, anim);
+                    *self.stats.stopped.entry(name).or_default() += 1;
+                }
+                Deferred::Activate { anim, name, args, bound } => {
+                    let c = z.activate(self, anim, args);
+                    if std::env::var_os("MZ_ACTDBG").is_some() {
+                        eprintln!("[act] frame {}: {name} (base {anim}) -> {c:?}, state of base {}", self.rec.frame, z.anims[anim].state);
+                    }
+                    if c.is_some() {
+                        *self.stats.activated.entry(name).or_default() += 1;
+                    }
+                    self.fired.push((c, bound));
+                }
+            }
+        }
+    }
 }
 
 impl MHost<'_> {
@@ -1239,6 +1567,34 @@ impl Host for MHost<'_> {
             x.set_matrix(&m);
         }
     }
+    fn scale(&self, n: NodeId) -> Option<[f32; 3]> {
+        self.matrix(n).map(|m| [m[0], m[5], m[10]])
+    }
+    fn set_matrix(&mut self, n: NodeId, m: [f32; 16]) -> bool {
+        if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
+            self.nodes.named.insert(k, m);
+            true
+        } else if let Some(x) = self.node_mut(n) {
+            x.set_matrix(&m);
+            true
+        } else {
+            false
+        }
+    }
+    fn set_scale(&mut self, n: NodeId, s: [f32; 3]) {
+        let mut m = match self.matrix(n) {
+            Some(m) => m,
+            None => return,
+        };
+        m[0] = s[0];
+        m[5] = s[1];
+        m[10] = s[2];
+        if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
+            self.nodes.named.insert(k, m);
+        } else if let Some(x) = self.node_mut(n) {
+            x.set_matrix(&m);
+        }
+    }
     fn has_c2d(&self, _n: NodeId) -> bool {
         false
     }
@@ -1303,7 +1659,20 @@ impl Host for MHost<'_> {
         let k = self.nodes.loose.len() - 1;
         Some(self.nodes.id(Place::Loose(k, vec![])))
     }
+    fn remove_from_world(&mut self, n: NodeId) {
+        if let Some(Place::World(p)) = self.nodes.places.get(n)
+            && p.len() == 1
+        {
+            self.nodes.detached.insert(p[0]);
+        }
+    }
     fn add_to_world(&mut self, n: NodeId) -> bool {
+        if let Some(Place::World(p)) = self.nodes.places.get(n)
+            && p.len() == 1
+            && self.nodes.detached.remove(&p[0])
+        {
+            return true;
+        }
         let Some(Place::Loose(k, p)) = self.nodes.places.get(n).cloned() else { return false };
         if !p.is_empty() {
             return false;
@@ -1326,11 +1695,38 @@ impl Host for MHost<'_> {
     fn world_matrix(&self, n: NodeId) -> Option<[f32; 16]> {
         node_world_matrix(self.tree, self.nodes, n)
     }
+    fn to_world(&self, n: NodeId, p: [f32; 3]) -> Option<[f32; 3]> {
+        // a game node with its chain: each local matrix in turn, the leaf's first
+        if let Some(Place::Named(k)) = self.nodes.places.get(n)
+            && let Some(c) = self.nodes.chains.get(k)
+        {
+            let mut q = p;
+            for m in c.iter().rev() {
+                q = exec::transform_point(m, q);
+            }
+            return Some(q);
+        }
+        if let Some(Place::World(path)) = self.nodes.places.get(n) {
+            // the node, then each parent up to the world's child
+            let mut q = p;
+            for d in (1..=path.len()).rev() {
+                q = exec::transform_point(&at(self.tree, &path[..d])?.matrix(), q);
+            }
+            return Some(q);
+        }
+        self.world_matrix(n).map(|m| exec::transform_point(&m, p))
+    }
     fn matrix(&self, n: NodeId) -> Option<[f32; 16]> {
         if let Some(Place::Named(k)) = self.nodes.places.get(n) {
             return self.nodes.named.get(k).copied();
         }
         self.node(n).map(|x| x.matrix())
+    }
+    fn sources_live(&self, a: usize) -> bool {
+        if std::env::var("MZ_NC").is_ok_and(|v| v == "srcidle") {
+            return false;
+        }
+        self.sources.iter().any(|(k, &s)| k.0 == a && self.ps.live_source(s))
     }
     fn stop_particles(&mut self, _z: &mut Zanim, a: usize) {
         let mine: Vec<usize> = self.sources.iter().filter(|(k, _)| k.0 == a).map(|(_, &s)| s).collect();
@@ -1344,6 +1740,41 @@ impl Host for MHost<'_> {
         let nth = *k;
         *k += 1;
         let Some(ti) = self.rec.tasks.iter().enumerate().filter(|t| t.1.0 == name).nth(nth).map(|t| t.0) else { return };
+        // lane M13: the game's acts the record shows before this task (after the one before it)
+        self.fire_deferred(z, ti);
+        self.task_prio = Some(z.anims[a].priority);
+        // and the anim's node arguments where the game's nodes stand as the task finds them
+        // (`[fe] Ta`: a weapon's fire point moves with its holder -- fed)
+        if let Some(ns) = self.rec.task_nodes.get(ti) {
+            for (_, p, name, m) in ns {
+                let key = format!("#n{p:x}").into_bytes();
+                if let Some(x) = self.nodes.named.get_mut(&key) {
+                    *x = *m;
+                    self.stats.node_args_fed += 1;
+                    // the node's chain of local matrices (`[ms] T`, the trees before this walk) whose
+                    // product is the task's world matrix: TransformToWorld through it (MZ_NC=nochain:
+                    // through the world matrix)
+                    let chain = self.rec.chains.iter().chain(&self.rec.chains_next).find(|c| &c.1 == name && chain_product(&c.2).iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()));
+                    if std::env::var_os("MZ_CHAINDBG").is_some() && !name.starts_with(char::is_uppercase) {
+                        let cands: Vec<String> = self.rec.chains.iter().filter(|c| &c.1 == name).map(|c| {
+                            let pm = chain_product(&c.2);
+                            format!("{} {:08x?}", c.0, [pm[12].to_bits(), pm[13].to_bits(), pm[14].to_bits()])
+                        }).collect();
+                        eprintln!("[chain] frame {} {name} {:08x?}: {} -- {cands:?}", self.rec.frame, [m[12].to_bits(), m[13].to_bits(), m[14].to_bits()], chain.is_some());
+                    }
+                    match chain {
+                        Some(c) if !std::env::var("MZ_NC").is_ok_and(|v| v == "nochain") => {
+                            self.nodes.chains.insert(key, c.2.clone());
+                            self.stats.chains.0 += 1;
+                        }
+                        _ => {
+                            self.nodes.chains.remove(&key);
+                            self.stats.chains.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
         let t = &self.rec.tasks[ti];
         // the valves the game (or the tasks before) set: the record's where they differ here
         for (n, v) in &t.3 {
@@ -1425,6 +1856,7 @@ impl Host for MHost<'_> {
         }
         let Some((_, _, _, words)) = &e.r else { return false };
         if ty == exec::ty::WAIT && words.len() > 2 {
+            self.note_walk_draw(1);
             let a = z.cur_anim.unwrap();
             z.anims[a].seq[pc + 8..pc + 12].copy_from_slice(&words[2].to_le_bytes());
             *self.stats.fed.entry("WAIT's rand draw".into()).or_default() += 1;
@@ -1443,7 +1875,8 @@ impl Host for MHost<'_> {
             let (name, node) = (rec[0xC], rec[0xD]);
             let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
             let node_id = if flags & 0x30 != 0 { z.get_node(self, a, node as usize, false) } else { None };
-            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.world_matrix(n)).map(|m| [m[12], m[13], m[14]]) } else { None };
+            // node->TransformToWorld of the origin (lane M13: through each matrix in turn)
+            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.to_world(n, [0.0; 3])) } else { None };
             let s = match self.sources.get(&(a, name)) {
                 Some(&s) => s,
                 None => {
@@ -1637,6 +2070,11 @@ impl MHost<'_> {
             return Some(true);
         }
         *self.stats.fed.entry(ui::zanim::cmd_name(ty).map(str::to_string).unwrap_or(format!("{ty:#x}"))).or_default() += 1;
+        if ty == 0x0A {
+            // RANDOM_WEIGHT draws once (zAnimRandomWeightTick): after the jukebox when its task runs
+            // after CSnd::PostTick's (lane M13)
+            self.note_walk_draw(1);
+        }
         if let (Some(abs), Some(dt), Some((_, out, _, words))) = (abs, dt, &e.r) {
             *dt = *out;
             if let Some(a) = z.cur_anim {
@@ -1725,6 +2163,14 @@ pub struct Mission {
     /// record's first shot: `first_shot`), and the frames past it.
     pub hold_until: Option<u32>,
     pub unheld: usize,
+    /// Lane M13: the game's activations with arguments (`[ms] Aa`) by the copy they activated.
+    pub aa_pool: BTreeMap<u32, AaLine>,
+    /// Lane M13: copies activated in a walk before their task's first (by the record's pointer).
+    pub pre_activated: std::collections::HashSet<u32>,
+    /// Whether this frame's jukebox window holds sound-group picks split by caller.
+    pub pick_window: bool,
+    /// The last walk's draws after the jukebox (`MHost::after_jb`).
+    pub after_jb: u64,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -1761,8 +2207,19 @@ pub struct ZStats {
     pub jb_cues_unheld: usize,
     /// The tick's dT: the walk's, and the line's where they differ (fed).
     pub jb_dt: (usize, usize),
-    /// Sequence entries whose sound the record shows unresolved (GetSoundByName's 0: fed).
+    /// Lane M13: the windows with sound-group picks whose jukebox place was computed by the
+    /// callers' split, and the vocal queue's picks taken off.
+    pub jb_picks_split: usize,
+    pub jb_vocal: u64,
+    /// The jukebox's places computed equal in such a window.
+    pub jb_place_picks: usize,
+    /// The walk's draws after the jukebox (tasks at or past CSnd::PostTick's priority).
+    pub jb_walk_after: u64,
+    /// Sequence entries whose sound the record shows unresolved (GetSoundByName's 0: fed by lane
+    /// M12; lane M13 computes the sound list, so none is fed), and the entries without a sound
+    /// that played as the record has them (computed: lane M13).
     pub jb_sounds_fed: usize,
+    pub jb_sounds_none: usize,
     pub first: Vec<String>,
 }
 
@@ -1845,6 +2302,10 @@ impl Mission {
             cues: vec![],
             cue_at: 0,
             hold_until: None,
+            aa_pool: BTreeMap::new(),
+            pre_activated: Default::default(),
+            pick_window: false,
+            after_jb: 0,
             bound_anim: BTreeMap::new(),
             unheld: 0,
             zstats: ZStats::default(),
@@ -1888,6 +2349,10 @@ impl Mission {
             wind: u16::MAX,
             rstats: &mut m.rstats,
             cues: vec![],
+            deferred: vec![],
+            fired: vec![],
+            task_prio: None,
+            after_jb: 0,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -1901,6 +2366,11 @@ impl Mission {
     /// record shows them), every task ticked at the walk's dT, the lines compared. `Err` at the
     /// first divergence.
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        for a in &rec.aa {
+            if a.copy != 0 {
+                self.aa_pool.insert(a.copy, a.clone());
+            }
+        }
         if rec.cam_far.is_some() {
             self.ps.far = rec.cam_far;
         }
@@ -2030,6 +2500,10 @@ impl Mission {
             wind,
             rstats: &mut self.rstats,
             cues: vec![],
+            deferred: vec![],
+            fired: vec![],
+            task_prio: None,
+            after_jb: 0,
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
@@ -2055,6 +2529,7 @@ impl Mission {
             .map(|n| String::from_utf8_lossy(&n).into_owned())
             .collect();
         let mut seen = std::collections::HashSet::new();
+        let mut acts: Vec<(usize, String, usize)> = vec![];
         // with [fe] T: a copy the record runs more of than here (the SEALs' ripples, one per SEAL
         // in the water) is the game's activation too
         if !rec.tasks.is_empty() {
@@ -2069,7 +2544,10 @@ impl Mission {
                     continue;
                 }
                 let want = rec.tasks.iter().filter(|t| t.0 == n).count();
-                let fresh: Vec<usize> = (0..rec.tasks.len()).filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2).collect();
+                // (a copy made in the last walk, lane M13: not fresh here)
+                let fresh: Vec<usize> = (0..rec.tasks.len())
+                    .filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2 && !rec.task_ptr.get(i).is_some_and(|p| self.pre_activated.contains(p)))
+                    .collect();
                 let old = want - fresh.len();
                 let ours = self.z.task_anims(n);
                 if ours.len() > old {
@@ -2106,39 +2584,70 @@ impl Mission {
                         }
                     }
                 }
-                if let Some(a) = self.z.get_anim(n.as_bytes()) {
-                    for _ in 0..fresh.len() {
-                        // a SEAL's water ripple (CZSealBody::HandleWater's ActivateArg) is activated
-                        // on the SEAL's m_wateranimnode: its node argument (250), here a stand-in --
-                        // bound to the SEAL whose `[ms] Hw` first held a copy of this anim not yet
-                        // bound (records with Hw lines), else by place at its sources' first tick
-                        let mut bound = None;
-                        let args = n.contains("ripple_anim").then(|| {
-                            let name = format!("#seal{}", self.seal_arg_n).into_bytes();
-                            self.seal_arg_n += 1;
-                            if let Some(&(p, ref seal, _)) = self.hw_owner.iter().find(|o| o.2 == n && !self.hw_bound.contains(&o.0)) {
-                                self.hw_bound.insert(p);
-                                bound = Some(p);
-                                self.seal_args.insert(name.clone(), seal.clone());
-                            } else if !self.hw_owner.is_empty() {
-                                self.hw_unbound += 1;
-                                if std::env::var_os("MZ_HWDBG").is_some() {
-                                    eprintln!("[mz] frame {}: {n} activated, no SEAL's Hw holds a copy not yet bound", rec.frame);
-                                }
-                            }
-                            host.nodes.named.insert(name.clone(), crate::particles::IDENTITY);
-                            vec![exec::Arg::Node(250, host.nodes.id(Place::Named(name)))]
-                        });
-                        if let Some(c) = self.z.activate(&mut host, a, args) {
-                            *host.stats.activated.entry(n.to_string()).or_default() += 1;
-                            if let Some(p) = bound {
-                                self.bound_anim.insert(c, p);
-                            }
-                        }
-                    }
+                // lane M13: the activations made below, in the record's task order (equal priorities
+                // run in their activation order)
+                for &fi in &fresh {
+                    acts.push((fi, n.to_string(), fresh.len()));
                 }
                 if !fresh.is_empty() || ours.len() > old {
                     seen.insert(n.to_string());
+                }
+            }
+            for p in &rec.task_ptr {
+                self.pre_activated.remove(p);
+            }
+            acts.sort_by_key(|x| x.0);
+            for (fi, n, nfresh) in acts {
+                let n = n.as_str();
+                let Some(a) = self.z.get_anim(n.as_bytes()) else { continue };
+                {
+                    // a SEAL's water ripple (CZSealBody::HandleWater's ActivateArg) is activated
+                    // on the SEAL's m_wateranimnode: its node argument (250), here a stand-in --
+                    // bound to the SEAL whose `[ms] Hw` first held a copy of this anim not yet
+                    // bound (records with Hw lines), else by place at its sources' first tick
+                    let mut bound = None;
+                    let args = n.contains("ripple_anim").then(|| {
+                        let name = format!("#seal{}", self.seal_arg_n).into_bytes();
+                        self.seal_arg_n += 1;
+                        if let Some(&(p, ref seal, _)) = self.hw_owner.iter().find(|o| o.2 == n && !self.hw_bound.contains(&o.0)) {
+                            self.hw_bound.insert(p);
+                            bound = Some(p);
+                            self.seal_args.insert(name.clone(), seal.clone());
+                        } else if !self.hw_owner.is_empty() {
+                            self.hw_unbound += 1;
+                            if std::env::var_os("MZ_HWDBG").is_some() {
+                                eprintln!("[mz] frame {}: {n} activated, no SEAL's Hw holds a copy not yet bound", rec.frame);
+                            }
+                        }
+                        host.nodes.named.insert(name.clone(), crate::particles::IDENTITY);
+                        vec![exec::Arg::Node(3, host.nodes.id(Place::Named(name)))]
+                    });
+                    // lane M13: any other game activation with arguments (`[ms] Aa`, matched by
+                    // the copy the record's task names): its arguments as the game passed them --
+                    // a node the game's (a weapon's fire point, a hit's node: a stand-in placed
+                    // where the record's BuildMTW puts it, fed), a point, an integer, a valve
+                    let args = match args {
+                        Some(x) => Some(x),
+                        None if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") => None,
+                        None => rec.task_ptr.get(fi).and_then(|p| self.aa_pool.get(p)).filter(|x| x.anim == n).map(|x| {
+                            host.stats.aa_used += 1;
+                            aa_to_args(&x.args, &mut self.z, host.nodes)
+                        }),
+                    };
+                    // lane M13: an activation the record's lines put after a task of the walk
+                    // (its activation sequence's lines there) is made there
+                    if nfresh == 1
+                        && let Some(k) = event_at(rec, n)
+                    {
+                        host.deferred.push((k, Deferred::Activate { anim: a, name: n.to_string(), args, bound }));
+                        continue;
+                    }
+                    if let Some(c) = self.z.activate(&mut host, a, args) {
+                        *host.stats.activated.entry(n.to_string()).or_default() += 1;
+                        if let Some(p) = bound {
+                            self.bound_anim.insert(c, p);
+                        }
+                    }
                 }
             }
         }
@@ -2152,9 +2661,18 @@ impl Mission {
                 if rec.tasks.iter().any(|t| t.0 == n) || called.contains(&n) {
                     continue;
                 }
-                for a in self.z.task_anims(&n) {
-                    self.z.stop(&mut host, a);
-                    *host.stats.stopped.entry(n.clone()).or_default() += 1;
+                let ours = self.z.task_anims(&n);
+                // lane M13: a stop the record's lines put after a task of the walk (its cleanup's
+                // lines there) is made there
+                let at = if ours.len() == 1 { event_at(rec, &n) } else { None };
+                for a in ours {
+                    match at {
+                        Some(k) => host.deferred.push((k, Deferred::Stop { anim: a, name: n.clone() })),
+                        None => {
+                            self.z.stop(&mut host, a);
+                            *host.stats.stopped.entry(n.clone()).or_default() += 1;
+                        }
+                    }
                     if let Some(p) = self.bound_anim.remove(&a) {
                         self.hw_bound.remove(&p);
                     }
@@ -2171,10 +2689,36 @@ impl Mission {
                 }
             }
         }
+        // lane M13: a game activation (`[ms] Aa`) in this walk whose task first runs in the next
+        // one is made where the record has it (GetAvailable then sees the copies as they stand
+        // there: a tracer's last copy still running, a new copy made); its fresh task next walk
+        // not activated again
+        if !rec.tasks.is_empty() && !std::env::var("MZ_NC").is_ok_and(|v| v == "aalate") {
+            for x in &rec.aa {
+                if x.copy == 0 || rec.task_ptr.contains(&x.copy) || called.contains(&x.anim) || x.anim.contains("ripple_anim") || !self.names.contains(&x.anim) {
+                    continue;
+                }
+                let Some(a) = self.z.get_anim(x.anim.as_bytes()) else { continue };
+                host.stats.aa_used += 1;
+                let args = if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") { None } else { Some(aa_to_args(&x.args, &mut self.z, host.nodes)) };
+                self.pre_activated.insert(x.copy);
+                host.deferred.push((x.task, Deferred::Activate { anim: a, name: x.anim.clone(), args, bound: None }));
+                host.stats.aa_late += 1;
+            }
+        }
         // the walk's own lines this far (activation sequences) count against the record too
         let start = self.z.trace.as_ref().map_or(0, Vec::len);
         let _ = start;
         self.z.sched_tick(&mut host, rec.dt);
+        host.task_prio = None;
+        // the game's acts after the walk's last task
+        host.fire_deferred(&mut self.z, usize::MAX);
+        self.after_jb = std::mem::take(&mut host.after_jb);
+        for (c, p) in std::mem::take(&mut host.fired) {
+            if let (Some(c), Some(p)) = (c, p) {
+                self.bound_anim.insert(c, p);
+            }
+        }
         let made = std::mem::take(&mut host.new_sources);
         self.cues.extend(std::mem::take(&mut host.cues));
         let mine = std::mem::take(self.z.trace.as_mut().unwrap());
@@ -2193,6 +2737,9 @@ impl Mission {
         self.stats.lines += theirs.len();
         let ord = mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
         self.stats.in_order += ord;
+        if ord < theirs.len() && std::env::var_os("MZ_ORDERDBG").is_some() {
+            eprintln!("[order] frame {}: line {ord} here {:?}, the record's {:?}", rec.frame, mine.get(ord), theirs.get(ord));
+        }
         if ord < theirs.len() && self.stats.order_first.is_none() {
             self.stats.order_first = Some(format!("frame {}: line {ord} here {:?}, the record's {:?}", rec.frame, mine.get(ord), theirs.get(ord)));
         }
@@ -2238,7 +2785,9 @@ impl Mission {
             self.pstats.unmatched += made.len();
         }
         self.ptrs_seen.extend(fresh);
-        self.particle_frame(tree, assets, rec)
+        let r = self.particle_frame(tree, assets, rec);
+        self.after_jb = 0;
+        r
     }
 }
 /// The particles against the record (lane M10).
@@ -2272,6 +2821,13 @@ pub struct PStats {
     pub others_fed: u64,
     /// Sources shut off where the record shows the game's code did it after the walk.
     pub shut_fed: usize,
+    /// Lane M13 (`[pt] N`): sources on a game's node placed from the record (fed); sources on a
+    /// node of this side's whose world matrix equals the record's, differs.
+    pub node_fed: usize,
+    pub node_eq: usize,
+    pub node_bad: usize,
+    /// Lane M13: rotated instances' first angle (the heap's word) taken from the record's buffer.
+    pub angle_fed: usize,
     /// The first divergences, in order.
     pub first: Vec<String>,
 }
@@ -2285,6 +2841,13 @@ impl PStats {
 }
 
 impl Mission {
+    /// The frame's sound-group picks the vocal queue made (`[rand]` lines whose caller is
+    /// CSndGroup::PickSound and a frame above it CSndVocalQueueEntry::Play).
+    fn vocal_picks(&self, rec: &RecFrame) -> u64 {
+        let named = |a: u32, p: &str| self.zn.get(&a).is_some_and(|n| n.starts_with(p));
+        rec.rand.iter().filter(|r| named(r[0], "_ZN9CSndGroup9PickSound") && (named(r[1], "_ZN19CSndVocalQueueEntry") || named(r[2], "_ZN19CSndVocalQueueEntry"))).count() as u64
+    }
+
     /// The census's callers not computed here, by name.
     fn zp_others(&self, callers: &[(u32, u64)]) -> BTreeMap<String, u64> {
         let mut o = BTreeMap::new();
@@ -2458,6 +3021,7 @@ impl Mission {
                 Some(p) => {
                     if p.0 == l.d0 {
                         self.zstats.jb_place.0 += 1;
+                        self.zstats.jb_place_picks += self.pick_window as usize;
                     } else {
                         self.zstats.jb_place.1 += 1;
                         self.zstats.note(format!("frame {}: the jukebox's first draw at {} here, {} the record's", rec.frame, p.0, l.d0));
@@ -2469,6 +3033,9 @@ impl Mission {
                     // among them is not split)
                     if l.d1 > l.d0 {
                         self.zstats.jb_place_fed += 1;
+                        if std::env::var_os("MZ_JBDBG").is_some() {
+                            eprintln!("[jb] frame {}: place fed (a {a:?}, pending {}, k {k}, prev {prev_d1:?} d0 {})", rec.frame, self.jb_pending, l.d0);
+                        }
                     }
                     (l.d0, crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws)))
                 }
@@ -2512,21 +3079,20 @@ impl Mission {
                     }
                     total += n as u64;
                     if l.dt.is_some() {
-                        // a SNDNAME CSnd::GetSoundByName did not find (the mission's sound list --
-                        // its LoadSounds sections -- is not modelled): the entry has no sound, a pause
-                        // of 0 -- the same one tick a sound's entry takes here. Taken from the record
-                        // the first time the entry plays (fed, counted)
+                        // lane M13: a SNDNAME CSnd::GetSoundByName does not find (the mission's sound
+                        // list: `jukebox::sound_list`) is an entry without a sound -- computed; the
+                        // record's entry with no sound where this side has one is a difference
+                        // (`jukebox_differs`; MZ_NC=sndall: every name a sound, lane M12's model)
                         if let (Some((li, ii)), Some(JsLine::Seq { entry: Some((0, ..)), .. })) =
                             (j.sequence, l.after.iter().find(|x| matches!(x, JsLine::Seq { .. })))
                         {
-                            let q = &mut j.playlists[li][ii];
+                            let q = &j.playlists[li][ii];
                             if let Ok(c) = usize::try_from(q.current)
                                 && c < q.entries.len()
-                                && q.entries[c].sound.is_some()
+                                && q.entries[c].sound.is_none()
+                                && q.entries[c].name.is_some()
                             {
-                                q.entries[c].sound = None;
-                                q.voices[c] = None;
-                                self.zstats.jb_sounds_fed += 1;
+                                self.zstats.jb_sounds_none += 1;
                             }
                         }
                         match Self::jukebox_differs(j, l, &l.after, true) {
@@ -2746,7 +3312,22 @@ impl Mission {
             // jukebox in the sound task, or an AI's sound before it -- the census's caller is the same,
             // so the jukebox's place in such a window is the record's (fed, counted)
             let picks = rec.zp.as_ref().is_some_and(|(_, _, c)| c.iter().any(|(a, n)| *n > 0 && self.zn.get(a).is_some_and(|x| x.starts_with("_ZN9CSndGroup"))));
-            let a = if chain && !picks { self.zp_split(rec).map(|x| x.0) } else { None };
+            // lane M13: the picks split by their callers (`[rand]`'s return addresses): the vocal
+            // queue's (CSndVocalQueueEntry::Play) come after the jukebox in the sound task -- taken
+            // off the draws before it; the rest (an AI's sound) before it. Counts by caller fed,
+            // as every other caller's (MZ_NC=pickall: every pick before the jukebox)
+            let split = !rec.rand.is_empty();
+            let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") { self.vocal_picks(rec) } else { 0 };
+            // lane M13: and the walk's draws in tasks after CSnd::PostTick's (an anim of priority 15:
+            // a muzzle flash's RANDOM_WEIGHTs) come after the jukebox
+            let late = std::mem::take(&mut self.after_jb);
+            self.zstats.jb_walk_after += late;
+            let a = if chain && (!picks || split) { self.zp_split(rec).map(|x| x.0.saturating_sub(vq + late)) } else { None };
+            if picks && split {
+                self.zstats.jb_picks_split += 1;
+                self.zstats.jb_vocal += vq;
+            }
+            self.pick_window = picks && split;
             self.jb_pending += self.jukebox_frame(rec, a);
         }
         let Some(cam) = rec.cam else { return Ok(()) };
@@ -2876,6 +3457,13 @@ impl Mission {
                     self.pstats.note(format!("frame {}: {} particles buffered here, {} in the record", rec.frame, el.len(), rec.pe.len()));
                 }
                 for (i, (e, r)) in el.iter().zip(&rec.pe).enumerate() {
+                    // lane M13: a rotated instance's angle the heap left (a slot new to the pool):
+                    // the record's at its first draw (fed, counted; MZ_NC=angle0: taken as 0)
+                    if ok && self.ps.sources[e.source].byte(off::DRAW_TYPE) == 1 && r.0 == 1 && self.ps.insts[e.inst].m10[0].is_none() {
+                        let w = if std::env::var("MZ_NC").is_ok_and(|v| v == "angle0") { 0 } else { r.3.get(6).copied().unwrap_or(0) };
+                        self.ps.insts[e.inst].m10[0] = Some(w);
+                        self.pstats.angle_fed += 1;
+                    }
                     let it = &self.ps.insts[e.inst];
                     if !it.known {
                         self.pstats.elems_unknown += 1;
@@ -3011,6 +3599,30 @@ impl Mission {
                     }
                 }
             }
+            // lane M13: a source on a game's node handed by an activation (`#n<ptr>`: a weapon's
+            // fire point) -- the node where the record's `[pt] N` has it at this tick (fed); a
+            // source on a node of this side's, its world matrix held to the record's
+            if let (Some(n), Some((_, m))) = (node, &l.node) {
+                match self.nodes.places.get(n).cloned() {
+                    Some(Place::Named(k)) if k.starts_with(b"#n") => {
+                        self.nodes.named.insert(k, *m);
+                        self.pstats.node_fed += 1;
+                    }
+                    // the camera, a SEAL's ripple stand-in: fed by other lines
+                    Some(Place::Named(_)) => {}
+                    _ => match node_world_matrix(tree, &self.nodes, n) {
+                        Some(w) if w.iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()) => self.pstats.node_eq += 1,
+                        w => {
+                            self.pstats.node_bad += 1;
+                            if self.pstats.node_bad <= 5 {
+                                let here: Vec<u32> = w.map(|w| w.iter().map(|x| x.to_bits()).collect()).unwrap_or_default();
+                                let there: Vec<u32> = m.iter().map(|x| x.to_bits()).collect();
+                                self.pstats.note(format!("frame {}: source {s}'s node {:?} here {here:08x?}, the record's {there:08x?}", rec.frame, self.nodes.places.get(n)));
+                            }
+                        }
+                    },
+                }
+            }
             let mtw = node.and_then(|n| node_world_matrix(tree, &self.nodes, n));
             let shutting = l.after.is_none();
             match self.ps.source_tick(s, dt, mtw) {
@@ -3069,13 +3681,24 @@ impl Mission {
 
 /// Instances this side made, compared with the record's `[ms] I` tree: (equal nodes, differing).
 pub fn compare_instances(tree: &Node, rec: &RecFrame) -> (usize, Vec<String>) {
+    compare_instances_in(tree, &Default::default(), rec)
+}
+
+/// `compare_instances` with the children taken out of the world again left out (lane M13).
+pub fn compare_instances_in(tree: &Node, detached: &std::collections::BTreeSet<usize>, rec: &RecFrame) -> (usize, Vec<String>) {
     let mut eq = 0;
     let mut bad = vec![];
     let roots: Vec<usize> = (0..rec.zinst.len()).filter(|&i| rec.zinst[i].0 == 0).collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (k, &r) in roots.iter().enumerate() {
         let end = roots.get(k + 1).copied().unwrap_or(rec.zinst.len());
         let want = &rec.zinst[r..end];
-        let Some(n) = tree.children.iter().find(|c| c.name == want[0].1.as_bytes()) else {
+        // lane M13: several instances of one name (two weapons' muzzle flashes): the k-th of the
+        // name in the record's order the k-th world child of the name
+        let nth = seen.entry(want[0].1.as_str()).or_default();
+        let at = *nth;
+        *nth += 1;
+        let Some(n) = tree.children.iter().enumerate().filter(|(i, c)| !detached.contains(i) && c.name == want[0].1.as_bytes()).map(|x| x.1).nth(at) else {
             bad.push(format!("{}: not made here", want[0].1));
             continue;
         };

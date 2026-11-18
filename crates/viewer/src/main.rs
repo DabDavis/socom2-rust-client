@@ -570,7 +570,7 @@ impl Scene {
                 eprintln!("[mz] the mission's ZAnim: {} walks in the record", r.len());
                 // lane M12: the particles held up to the record's first shot (the weapons' sources are
                 // not modelled: past it the record's particles are drawn)
-                m.hold_until = client::mzanim::first_shot(&r);
+                m.hold_until = client::mzanim::hold_from(&r);
                 self.mz_rec = r;
             }
             Err(e) => {
@@ -608,12 +608,17 @@ impl Scene {
             // m_34 is the record's, [ms] Ep's after; without Ep the frame's colour is refused)
             let ring = r.ep.as_ref().map(|e| (e.ring, e.ring_index, e.frame_time)).or(r.e.map(|e| (e.2, e.1, r.dt)));
             if let Some((ring, idx, ft)) = ring {
+                // lane M13: the frame's overlay kicks the colour the last tick left (the tick runs
+                // after the world's frame: rec21v's 6792 kicks 0x4c, its tick leaves 0x4d for 6793)
+                let before = m.effect.out;
+                let had = self.mz_post.is_some();
                 let fed = r.ep.as_ref().map(|e| f32::from_bits(e.after[13]));
                 let ok = m.effect.tick_with(&ring, idx, ft, None, fed).is_some() || fed.is_some();
-                self.mz_post = ok.then_some((r.frame, m.effect.out));
+                let late = std::env::var("MSTART_POST").is_ok_and(|v| v == "after");
+                self.mz_post = if late { ok.then_some((r.frame, m.effect.out)) } else { (ok && had).then_some((r.frame, before)) };
             }
             if !r.zinst.is_empty() {
-                let (eq, bad) = client::mzanim::compare_instances(&world.tree, r);
+                let (eq, bad) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, r);
                 if !bad.is_empty() {
                     eprintln!("[mz] frame {}: instances {eq} nodes equal, differ: {}", r.frame, bad.join("; "));
                 }
@@ -623,6 +628,11 @@ impl Scene {
         for i in 0..world.tree.children.len() {
             let c = &world.tree.children[i];
             if !c.name.ends_with(b":zanim_instance") {
+                continue;
+            }
+            // lane M13: an instance its anim took out of the world again: off the grid
+            if m.nodes.detached.contains(&i) {
+                world.cells.remove(i);
                 continue;
             }
             let (mm, bb) = (c.matrix(), if c.ty() == 3 { c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6]) } else { c.bbox() });
