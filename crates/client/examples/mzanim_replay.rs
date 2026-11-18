@@ -22,6 +22,10 @@ fn main() {
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
         m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
+        // lane M16: the AI's AttackTick draws computed (a record with the AI's trace; MZ_AI=0 off)
+        if std::env::var("MZ_AI").as_deref() != Ok("0") {
+            m.ai = client::aidraws::load_m51(&dir.join("run.log"), &mut files, &ovl.zsealetc, None);
+        }
     }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
@@ -32,6 +36,15 @@ fn main() {
         .unwrap_or_default();
     let t0 = std::time::Instant::now();
     let rec = client::mzanim::read_record(&dir.join("run.log"), &m.names).expect("run.log");
+    if std::env::var_os("MZ_SEEDDBG").is_some() {
+        for f in rec.iter().filter(|f| f.rand_abs.iter().any(|x| x.is_some()) || f.zr_abs.is_some()).take(20) {
+            println!("[seed] frame {}: rand {} abs0 {:?} n {} zr {:?} zr_abs {:?} seed {:?}", f.frame, f.rand.len(), f.rand_abs.iter().flatten().next(), f.rand_abs.iter().filter(|x| x.is_some()).count(), f.zr.map(|z| z.0), f.zr_abs, f.seed_at);
+        }
+        println!("[seed] first frames: {:?}", rec.iter().take(5).map(|f| (f.frame, f.rand.len(), f.zr.map(|z| z.0))).collect::<Vec<_>>());
+        let fz = rec.iter().position(|f| f.zr.is_some());
+        println!("[seed] first zr frame index {fz:?}: rand lines before it {}", rec.iter().take(fz.unwrap_or(0) + 1).map(|f| f.rand.len()).sum::<usize>());
+        return;
+    }
     eprintln!("[mz] {} walks read ({:.1} s); {} anims in the mission's sets", rec.len(), t0.elapsed().as_secs_f32(), m.names.len());
     // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
     m.prepare(&rec);
@@ -127,6 +140,10 @@ fn main() {
     );
     let fed: usize = s.fed.values().sum();
     println!("[mz] computed {} (lines less fed), fed {fed}", s.computed - fed.min(s.computed));
+    // lane M16: the fed commands by type and anim
+    println!("[mz] fed by type and anim: {:?}", s.fed_by_anim);
+    println!("[mz] walk draws fed by reason: {:?}; computed from the seed {}; the seed computed equal {} / differing {}; the first overlay's stream from the seed {}", s.walk_rand_fed, s.walk_rand_seed, s.seed_eq.0, s.seed_eq.1, m.pstats.rand_seeded);
+    println!("[mz] GetAvailable passes decided by a live particle source: {}", m.z.busy_by_sources);
     println!("[mz] the game's activations: {:?}", s.activated);
     println!("[mz] valves fed: {} names, {} sets", s.valves_fed.len(), s.valves_fed.values().sum::<usize>());
     if verbose {
@@ -217,6 +234,14 @@ fn main() {
         z.jb_picks_split, z.jb_vocal, m.stats.deferred, m.stats.aa_used, m.stats.node_args_fed, m.pstats.node_fed, m.pstats.node_eq, m.pstats.node_eq + m.pstats.node_bad,
         m.stats.chains.0, m.stats.chains.1, m.pstats.angle_fed, z.jb_walk_after
     );
+    if let Some(ai) = &m.ai {
+        let rc = &ai.recon;
+        println!(
+            "[mz] lane M16: the stream rebuilt ({} traced, {} restored, anchors {}/{}, overlay {}/{}, values bad {}); AI ticks {} ({} differ from nd: {:?}); in the windows {} computed + {} fed of the record's {}, {} split bad",
+            rc.traced, rc.restored, rc.anchors.0, rc.anchors.0 + rc.anchors.1, rc.overlay.0, rc.overlay.0 + rc.overlay.1, rc.values_bad,
+            ai.ticks.len(), ai.nd_diff, ai.nd_first_diff, z.ai_ours, z.ai_fed, z.ai_nd, z.ai_split_bad
+        );
+    }
     for l in &z.first {
         println!("[mz]   {l}");
     }
