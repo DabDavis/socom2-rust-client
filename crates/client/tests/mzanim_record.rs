@@ -22,6 +22,9 @@
 //! actfirst, sndall, pickall, noargs. The default record is rec21v (`PAD=test/mstart_region.pad
 //! RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000 tools/mstart_record.sh
 //! ~/.cache/socom-mstart/rec21v <rec20v's ranges>`; rec20v superseded and deleted).
+//! Lane M15: the default record is rec22v (rec21v's command at socom-port 520bc14 over decomp
+//! bc1defaf7: `[ms] Ab` and `[fe] Tc` on -- drop_item's OBJECT_MOTION computed, the chains from the
+//! tasks' own Tc, no rotated angle fed; ~80 min, 3.4 GB; rec21v superseded and deleted).
 //! Missing records FAIL the test (SIM_ALLOW_SKIP=1: a skip).
 
 struct Run {
@@ -150,7 +153,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
 #[test]
 fn mzanim_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec21v"));
+    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec22v"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
@@ -369,7 +372,8 @@ fn mzanim_record() {
 /// each draw computed from this side's stream at the record's `[rand]` place, each wall ray's ends
 /// equal to its `[di] I` line and its answer computed equal to the line's nearest hit (the record's
 /// where its hits are the world's and more: the mission's own nodes). Negative
-/// controls: the draws one place early (randplace), the world answering nothing (nowalls). MZ_SHELL_RECS
+/// controls: the draws one place early (randplace), the world answering nothing (nowalls), a SEAL's
+/// ripple bound by the old `[ms] Hw` owner rather than its `[ms] Aa` node (hwowner). MZ_SHELL_RECS
 /// (colon-separated), default ~/.cache/socom-mstart/rec23s (`PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1
 /// PAD=test/mstart_shells.pad RUN_TIMEOUT=9000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000
 /// tools/mstart_record.sh ~/.cache/socom-mstart/rec23s 5400:1`). Missing records FAIL (SIM_ALLOW_SKIP=1:
@@ -411,14 +415,15 @@ fn mzanim_shells() {
         assert!(st.motion_walls.0 > 0 && st.motion_walls.1 == 0 && st.motion_walls.2 == st.motion_walls_mission && st.motion_wall_hits > 0, "{d}: the walls' answers");
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(p.elems.1 == 0 && p.after.1 == 0, "{d}: the particles");
-        for nc in ["randplace", "nowalls"] {
+        // (hwowner, lane M15: a SEAL's ripple bound by the old [ms] Hw owner, not its [ms] Aa node)
+        for nc in ["randplace", "nowalls", "hwowner"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            let bad = n.st.motion_whole.1 + n.st.motion_rand.1 + n.st.motion_rays.1 + n.st.motion_walls.1 + n.inst_bad;
+            let bad = n.st.motion_whole.1 + n.st.motion_rand.1 + n.st.motion_rays.1 + n.st.motion_walls.1 + n.inst_bad + n.p.elems.1;
             println!(
-                "{d}: negative control {nc}: {} of {} walks; records {} differ, draws {} differ, rays {} differ, walls {} differ, instances {} differ; answers taken as the mission's {} (was {})",
-                n.agreed, n.walks, n.st.motion_whole.1, n.st.motion_rand.1, n.st.motion_rays.1, n.st.motion_walls.1, n.inst_bad, n.st.motion_walls_mission, st.motion_walls_mission
+                "{d}: negative control {nc}: {} of {} walks; records {} differ, draws {} differ, rays {} differ, walls {} differ, instances {} differ, buffer elements {} differ; answers taken as the mission's {} (was {})",
+                n.agreed, n.walks, n.st.motion_whole.1, n.st.motion_rand.1, n.st.motion_rays.1, n.st.motion_walls.1, n.inst_bad, n.p.elems.1, n.st.motion_walls_mission, st.motion_walls_mission
             );
             assert!(n.agreed < n.walks || bad > 0, "{d}: the {nc} control should differ");
         }
