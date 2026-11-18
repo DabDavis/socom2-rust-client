@@ -187,6 +187,11 @@ pub struct RecFrame {
     pub aa: Vec<AaLine>,
     /// `[fe] v` lines after the walk's last task (before the next walk's first).
     pub valves_after: Vec<(String, i32)>,
+    /// Lane M14: the lodLevel the frame's zVid_Swap set (SetDynamicLOD, between the walk and
+    /// RenderWorld -- before this frame's Particle::Tick): a `[fe] v lodLevel` line after the
+    /// frame's `[ms] W` and before the next task. Its `Instance::ageFactor` ages the frame's
+    /// particles; the value comes from the host's frame time (the port's dropped frame), fed.
+    pub lod_swap: Option<i32>,
     /// `[ms] I` (lane M8): the world's ZAnim instances before RenderWorld: per node (depth, name,
     /// active, opacity bits, matrix bits).
     pub zinst: Vec<(usize, String, bool, u32, [u32; 16])>,
@@ -508,7 +513,7 @@ fn hexf(s: &str) -> Option<f32> {
 pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<String>) -> std::io::Result<Vec<RecFrame>> {
     use std::io::BufRead;
     let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
-    let mut out = vec![];
+    let mut out: Vec<RecFrame> = vec![];
     let mut cur = RecFrame::default();
     let mut started = false;
     let mut pending_v: Vec<(String, i32)> = vec![];
@@ -525,6 +530,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut tstack: Vec<Vec<u8>> = vec![];
     let mut troot = String::new();
     let mut pending_ptn: Option<(u32, u32, [f32; 16])> = None;
+    let mut t_since_w = true;
     let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
         buf.clear();
@@ -574,6 +580,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 last.r = Some((hexf(w[0]).unwrap_or(0.0), hexf(w[1]).unwrap_or(0.0), hdr, rec));
             }
         } else if let Some(r) = l.strip_prefix("[fe] T ") {
+            t_since_w = true;
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() < 2 || !anims.contains(w[0]) {
                 // another set's task: its valves stay pending for the next mission task
@@ -657,6 +664,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
         } else if let Some(r) = l.strip_prefix("[fe] v ") {
             if let Some((n, v)) = r.rsplit_once(' ') {
+                // lane M14: SetDynamicLOD's (zVid_Swap's) change, seen before any task after the
+                // frame's world line: the frame's own swap (CCoreState: walk, swap, RenderWorld)
+                if n == "lodLevel" && !t_since_w && started && let Some(f) = out.last_mut() {
+                    f.lod_swap = v.parse().ok();
+                }
                 pending_v.push((n.to_string(), v.parse().unwrap_or(0)));
             }
         } else if let Some(r) = l.strip_prefix("[ms] Wt ") {
@@ -689,6 +701,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             cur.dt = cur.tasks.first().map_or(cur.wt.unwrap_or(0.0), |t| t.1);
             cur.valves_after = std::mem::take(&mut pending_v);
             out.push(std::mem::take(&mut cur));
+            t_since_w = false;
         } else if let Some(r) = l.strip_prefix("[ms] I ") {
             if !started || out.is_empty() {
                 continue;
@@ -1012,16 +1025,19 @@ fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
 
 /// Where the particles, the rand stream, the jukebox and the instances stop being held (lane
 /// M13): a record with the game's activations' arguments (`[ms] Aa`: rec21v on) is held to its
-/// end -- the firefight's sources computed; an older record to its first shot (`first_shot`).
-/// MZ_HOLD=shot: the first shot on any record.
+/// end -- `None` (lane M14: past zVid's dropped frame too, SetDynamicLOD's level taken where the
+/// frame's zVid_Swap set it -- lane M13 held rec21v to 8897); an older record to its first shot
+/// (`first_shot`). MZ_HOLD=shot: the first shot on any record; MZ_HOLD=drop: the first frame after
+/// a dropped one (lane M13's).
 pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
     let m13 = rec.iter().any(|f| !f.aa.is_empty() || f.task_ptr.iter().any(|&p| p != 0));
-    if m13 && !std::env::var("MZ_HOLD").is_ok_and(|v| v == "shot") {
-        // held to the first frame after one zVid dropped (rec21v's 8896: the frame after it, two
-        // ticks' dT, its dragonflies' instances age otherwise -- not modelled yet); the record's
-        // first frames (the load's) aside
+    let hold = std::env::var("MZ_HOLD").unwrap_or_default();
+    if m13 && hold == "drop" {
         let start = rec.iter().find(|f| f.walked).map_or(0, |f| f.frame);
         return rec.windows(2).find(|w| w[0].frame > start + 100 && w[1].frame > w[0].frame + 1).map(|w| w[1].frame);
+    }
+    if m13 && hold != "shot" {
+        return None;
     }
     first_shot(rec)
 }
@@ -2114,6 +2130,9 @@ pub struct Mission {
     /// lodLevelLimits / ageRateLimits (SetDynamicLOD's tables: `Instance::ageFactor` by the
     /// lodLevel valve), from the image (`set_image`).
     pub age_rates: Option<[(i32, f32); 5]>,
+    /// Lane M14: the lodLevel the last zVid_Swap set (the record's `lod_swap`, fed: the host's
+    /// frame time); `None` until the record's first, the valve's value then.
+    pub lod_level: Option<i32>,
     /// The SEAL each `#seal` argument node stands for (the game's StartRipple passes the SEAL:
     /// matched by place at its source's first tick -- fed).
     pub seal_args: BTreeMap<Vec<u8>, String>,
@@ -2287,6 +2306,7 @@ impl Mission {
             ps: crate::particles::System::new(None),
             pstats: PStats::default(),
             age_rates: None,
+            lod_level: None,
             seal_args: BTreeMap::new(),
             seal_arg_n: 0,
             wind_dt: vec![],
@@ -2828,6 +2848,8 @@ pub struct PStats {
     pub node_bad: usize,
     /// Lane M13: rotated instances' first angle (the heap's word) taken from the record's buffer.
     pub angle_fed: usize,
+    /// Lane M14: frames whose zVid_Swap changed the lodLevel (`lod_swap`: fed).
+    pub lod_fed: usize,
     /// The first divergences, in order.
     pub first: Vec<String>,
 }
@@ -3279,6 +3301,10 @@ impl Mission {
     pub fn particle_frame(&mut self, tree: &mut Node, _assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
         // lane M12: past the first shot (`first_shot`) the frame's particles, rand stream and jukebox are
         // not held -- the weapons' sources (muzzle flashes, impacts) and their draws are not modelled
+        if let Some(v) = rec.lod_swap {
+            self.lod_level = Some(v);
+            self.pstats.lod_fed += 1;
+        }
         if self.hold_until.is_some_and(|h| rec.frame >= h) {
             self.unheld += 1;
             return Ok(());
@@ -3513,8 +3539,14 @@ impl Mission {
         // Particle::Tick
         let Some(first) = rec.pt.first() else { return Ok(()) };
         self.ps.ref_pos = campos;
-        if let (Some(t), Some(v)) = (self.age_rates, self.z.valve_by_name(b"lodLevel")) {
-            let val = self.z.valves[v].value as i32;
+        // lane M14: SetDynamicLOD's level as this frame's zVid_Swap left it (before RenderWorld),
+        // the record's (`lod_swap`, fed); MZ_NC=lodlate: the lodLevel valve as the walk's lines
+        // left it (the level a frame late -- lane M13's)
+        let lod = match self.lod_level {
+            Some(v) if !crate::particles::nc("lodlate") => Some(v),
+            _ => self.z.valve_by_name(b"lodLevel").map(|v| self.z.valves[v].value as i32),
+        };
+        if let (Some(t), Some(val)) = (self.age_rates, lod) {
             if let Some(&(_, f)) = t.iter().find(|x| x.0 == val) {
                 self.ps.age_factor = if crate::particles::nc("age1") { 1.0 } else { f };
             }

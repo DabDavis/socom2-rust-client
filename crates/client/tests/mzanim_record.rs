@@ -186,6 +186,17 @@ fn mzanim_record() {
                 assert!(n.p.elems.1 + n.inst_bad > 0, "{d}: the {nc} control should differ");
             }
         }
+        // lane M14: SetDynamicLOD's level where the frame's zVid_Swap set it (before its particle
+        // tick: rec21v's dropped frame 8896, the level 100 for frame 8897's tick); MZ_NC=lodlate: the
+        // valve as the walk's lines left it, a frame late (lane M13's: the dragonflies from 8898)
+        println!("{d}: lodLevel set by the frame's swap {} times (fed)", r.p.lod_fed);
+        if r.p.lod_fed > 0 && r.hold.is_none() {
+            unsafe { std::env::set_var("MZ_NC", "lodlate") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control lodlate: buffer elements {} differ, source ticks after {} differ", n.p.elems.1, n.p.after.1);
+            assert!(n.p.elems.1 > 0, "{d}: the lodlate control should differ");
+        }
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
         // rand stream's census at every overlay
         let p = &r.p;
