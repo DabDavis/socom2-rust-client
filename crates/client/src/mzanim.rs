@@ -47,6 +47,11 @@ pub struct Nodes {
     /// The nodes the game's code places each frame and this side does not (`Named`): their
     /// matrices, fed.
     pub named: BTreeMap<Vec<u8>, [f32; 16]>,
+    /// Lane M13: world children an anim took out of the world again (its root, at State(5 | 1));
+    /// kept in the tree (the places index it), not compared, not drawn.
+    pub detached: std::collections::BTreeSet<usize>,
+    /// Lane M13: a game node's chain of local matrices (root first), for TransformToWorld.
+    pub chains: BTreeMap<Vec<u8>, Vec<[f32; 16]>>,
 }
 
 impl Nodes {
@@ -98,6 +103,15 @@ fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
         }
     }
     o
+}
+
+/// BuildMTW over a chain of local matrices (root first): the leaf's through each parent's.
+pub fn chain_product(c: &[[f32; 16]]) -> [f32; 16] {
+    let mut m = *c.last().unwrap_or(&crate::particles::IDENTITY);
+    for p in c.iter().rev().skip(1) {
+        m = mul(&m, p);
+    }
+    m
 }
 
 /// BuildMTW of a host node: its matrix through each parent's, the world's own last; a `Named`
@@ -161,7 +175,14 @@ pub struct RecFrame {
     /// Lane M13: each `[fe] T`'s anim pointer (0 in records before it) and its node arguments as
     /// the task found them (`[fe] Ta`: type, node pointer, world matrix).
     pub task_ptr: Vec<u32>,
-    pub task_nodes: Vec<Vec<(u8, u32, [f32; 16])>>,
+    pub task_nodes: Vec<Vec<(u8, u32, String, [f32; 16])>>,
+    /// Lane M13: `[ms] T` (PLAT_MS_TREES: each SEAL's tree after the last world frame) -- the chain
+    /// of local matrices (root first) down to each node named as a game activation's node argument
+    /// was named: the root's name, the node's, the chain.
+    pub chains: Vec<(String, String, Vec<[f32; 16]>)>,
+    /// The next frame's (`chains` of the trees after this walk): a task late in the walk sees the
+    /// pose the SEALs' ticks of this pass made.
+    pub chains_next: Vec<(String, String, Vec<[f32; 16]>)>,
     /// Lane M13: the game's activations with arguments (`[ms] Aa`) since the last world frame.
     pub aa: Vec<AaLine>,
     /// `[fe] v` lines after the walk's last task (before the next walk's first).
@@ -500,6 +521,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut zp_seen = false;
     let mut js_pending: Vec<JsLine> = vec![];
     let mut last_t_kept = false;
+    let mut want: std::collections::HashSet<String> = Default::default();
+    let mut tstack: Vec<Vec<u8>> = vec![];
+    let mut troot = String::new();
     let mut pending_ptn: Option<(u32, u32, [f32; 16])> = None;
     let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
@@ -572,7 +596,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let w: Vec<&str> = r.split(' ').collect();
             let nodes = aa_args(&w[1.min(w.len())..])
                 .into_iter()
-                .filter_map(|a| if let AaArg::Node(t, p, _, Some(m)) = a { Some((t, p, m)) } else { None })
+                .filter_map(|a| if let AaArg::Node(t, p, n, Some(m)) = a { Some((t, p, n, m)) } else { None })
                 .collect();
             if let Some(t) = cur.task_nodes.last_mut() {
                 *t = nodes;
@@ -580,6 +604,13 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
         } else if let Some(r) = l.strip_prefix("[ms] Aa ") {
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() >= 4 {
+                for a in aa_args(&w[4..]) {
+                    if let AaArg::Node(_, _, n, _) = a
+                        && n != "-"
+                    {
+                        want.insert(n);
+                    }
+                }
                 cur.aa.push(AaLine {
                     at: cur.lines.len(),
                     task: cur.tasks.len(),
@@ -588,6 +619,35 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                     copy: hexw(w[2]).unwrap_or(0),
                     args: aa_args(&w[4..]),
                 });
+            }
+        } else if let Some(r) = l.strip_prefix("[ms] T ") {
+            // lane M13: the trees' chains to the nodes the game hands its anims
+            if want.is_empty() {
+                continue;
+            }
+            let mut it = r.splitn(4, ' ');
+            let (Some(d), Some(name), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+            let Ok(d) = d.parse::<usize>() else { continue };
+            if tstack.len() <= d {
+                tstack.resize(d + 1, vec![]);
+            }
+            tstack[d].clear();
+            tstack[d].extend_from_slice(rest.as_bytes());
+            if d == 0 {
+                troot = name.to_string();
+            }
+            if want.contains(name) {
+                let mut chain = vec![];
+                for k in 0..=d {
+                    let t = std::str::from_utf8(&tstack[k]).unwrap_or("");
+                    let ws: Vec<u32> = t.split(' ').take(16).filter_map(hexw).collect();
+                    if ws.len() == 16 {
+                        chain.push(std::array::from_fn(|i| f32::from_bits(ws[i])));
+                    }
+                }
+                if chain.len() == d + 1 {
+                    cur.chains.push((troot.clone(), name.to_string(), chain));
+                }
             }
         } else if let Some(r) = l.strip_prefix("[pt] N ") {
             let w: Vec<&str> = r.split(' ').collect();
@@ -613,6 +673,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 cur.jp.clear();
                 cur.rand.clear();
                 cur.aa.clear();
+                cur.chains.clear();
                 cur.hw.clear();
                 cur.census.clear();
                 continue;
@@ -896,6 +957,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 f.e = Some((col, w[b + 1].parse().unwrap_or(0), ring));
             }
         }
+    }
+    for k in 1..out.len() {
+        let c = out[k].chains.clone();
+        out[k - 1].chains_next = c;
     }
     if let Some(f) = out.first_mut() {
         f.cmd_names = cmd_names;
@@ -1261,6 +1326,8 @@ pub struct Stats {
     pub deferred: usize,
     pub aa_used: usize,
     pub node_args_fed: usize,
+    /// Lane M13: the node arguments' chains found (`[ms] T`), not found.
+    pub chains: (usize, usize),
 }
 
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
@@ -1583,7 +1650,20 @@ impl Host for MHost<'_> {
         let k = self.nodes.loose.len() - 1;
         Some(self.nodes.id(Place::Loose(k, vec![])))
     }
+    fn remove_from_world(&mut self, n: NodeId) {
+        if let Some(Place::World(p)) = self.nodes.places.get(n)
+            && p.len() == 1
+        {
+            self.nodes.detached.insert(p[0]);
+        }
+    }
     fn add_to_world(&mut self, n: NodeId) -> bool {
+        if let Some(Place::World(p)) = self.nodes.places.get(n)
+            && p.len() == 1
+            && self.nodes.detached.remove(&p[0])
+        {
+            return true;
+        }
         let Some(Place::Loose(k, p)) = self.nodes.places.get(n).cloned() else { return false };
         if !p.is_empty() {
             return false;
@@ -1605,6 +1685,27 @@ impl Host for MHost<'_> {
     }
     fn world_matrix(&self, n: NodeId) -> Option<[f32; 16]> {
         node_world_matrix(self.tree, self.nodes, n)
+    }
+    fn to_world(&self, n: NodeId, p: [f32; 3]) -> Option<[f32; 3]> {
+        // a game node with its chain: each local matrix in turn, the leaf's first
+        if let Some(Place::Named(k)) = self.nodes.places.get(n)
+            && let Some(c) = self.nodes.chains.get(k)
+        {
+            let mut q = p;
+            for m in c.iter().rev() {
+                q = exec::transform_point(m, q);
+            }
+            return Some(q);
+        }
+        if let Some(Place::World(path)) = self.nodes.places.get(n) {
+            // the node, then each parent up to the world's child
+            let mut q = p;
+            for d in (1..=path.len()).rev() {
+                q = exec::transform_point(&at(self.tree, &path[..d])?.matrix(), q);
+            }
+            return Some(q);
+        }
+        self.world_matrix(n).map(|m| exec::transform_point(&m, p))
     }
     fn matrix(&self, n: NodeId) -> Option<[f32; 16]> {
         if let Some(Place::Named(k)) = self.nodes.places.get(n) {
@@ -1630,11 +1731,32 @@ impl Host for MHost<'_> {
         // and the anim's node arguments where the game's nodes stand as the task finds them
         // (`[fe] Ta`: a weapon's fire point moves with its holder -- fed)
         if let Some(ns) = self.rec.task_nodes.get(ti) {
-            for (_, p, m) in ns {
+            for (_, p, name, m) in ns {
                 let key = format!("#n{p:x}").into_bytes();
                 if let Some(x) = self.nodes.named.get_mut(&key) {
                     *x = *m;
                     self.stats.node_args_fed += 1;
+                    // the node's chain of local matrices (`[ms] T`, the trees before this walk) whose
+                    // product is the task's world matrix: TransformToWorld through it (MZ_NC=nochain:
+                    // through the world matrix)
+                    let chain = self.rec.chains.iter().chain(&self.rec.chains_next).find(|c| &c.1 == name && chain_product(&c.2).iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()));
+                    if std::env::var_os("MZ_CHAINDBG").is_some() && !name.starts_with(char::is_uppercase) {
+                        let cands: Vec<String> = self.rec.chains.iter().filter(|c| &c.1 == name).map(|c| {
+                            let pm = chain_product(&c.2);
+                            format!("{} {:08x?}", c.0, [pm[12].to_bits(), pm[13].to_bits(), pm[14].to_bits()])
+                        }).collect();
+                        eprintln!("[chain] frame {} {name} {:08x?}: {} -- {cands:?}", self.rec.frame, [m[12].to_bits(), m[13].to_bits(), m[14].to_bits()], chain.is_some());
+                    }
+                    match chain {
+                        Some(c) if !std::env::var("MZ_NC").is_ok_and(|v| v == "nochain") => {
+                            self.nodes.chains.insert(key, c.2.clone());
+                            self.stats.chains.0 += 1;
+                        }
+                        _ => {
+                            self.nodes.chains.remove(&key);
+                            self.stats.chains.1 += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1738,7 +1860,8 @@ impl Host for MHost<'_> {
             let (name, node) = (rec[0xC], rec[0xD]);
             let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
             let node_id = if flags & 0x30 != 0 { z.get_node(self, a, node as usize, false) } else { None };
-            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.world_matrix(n)).map(|m| [m[12], m[13], m[14]]) } else { None };
+            // node->TransformToWorld of the origin (lane M13: through each matrix in turn)
+            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.to_world(n, [0.0; 3])) } else { None };
             let s = match self.sources.get(&(a, name)) {
                 Some(&s) => s,
                 None => {
@@ -2662,6 +2785,8 @@ pub struct PStats {
     pub node_fed: usize,
     pub node_eq: usize,
     pub node_bad: usize,
+    /// Lane M13: rotated instances' first angle (the heap's word) taken from the record's buffer.
+    pub angle_fed: usize,
     /// The first divergences, in order.
     pub first: Vec<String>,
 }
@@ -3291,6 +3416,13 @@ impl Mission {
                     self.pstats.note(format!("frame {}: {} particles buffered here, {} in the record", rec.frame, el.len(), rec.pe.len()));
                 }
                 for (i, (e, r)) in el.iter().zip(&rec.pe).enumerate() {
+                    // lane M13: a rotated instance's angle the heap left (a slot new to the pool):
+                    // the record's at its first draw (fed, counted; MZ_NC=angle0: taken as 0)
+                    if ok && self.ps.sources[e.source].byte(off::DRAW_TYPE) == 1 && r.0 == 1 && self.ps.insts[e.inst].m10[0].is_none() {
+                        let w = if std::env::var("MZ_NC").is_ok_and(|v| v == "angle0") { 0 } else { r.3.get(6).copied().unwrap_or(0) };
+                        self.ps.insts[e.inst].m10[0] = Some(w);
+                        self.pstats.angle_fed += 1;
+                    }
                     let it = &self.ps.insts[e.inst];
                     if !it.known {
                         self.pstats.elems_unknown += 1;
@@ -3508,6 +3640,11 @@ impl Mission {
 
 /// Instances this side made, compared with the record's `[ms] I` tree: (equal nodes, differing).
 pub fn compare_instances(tree: &Node, rec: &RecFrame) -> (usize, Vec<String>) {
+    compare_instances_in(tree, &Default::default(), rec)
+}
+
+/// `compare_instances` with the children taken out of the world again left out (lane M13).
+pub fn compare_instances_in(tree: &Node, detached: &std::collections::BTreeSet<usize>, rec: &RecFrame) -> (usize, Vec<String>) {
     let mut eq = 0;
     let mut bad = vec![];
     let roots: Vec<usize> = (0..rec.zinst.len()).filter(|&i| rec.zinst[i].0 == 0).collect();
@@ -3520,7 +3657,7 @@ pub fn compare_instances(tree: &Node, rec: &RecFrame) -> (usize, Vec<String>) {
         let nth = seen.entry(want[0].1.as_str()).or_default();
         let at = *nth;
         *nth += 1;
-        let Some(n) = tree.children.iter().filter(|c| c.name == want[0].1.as_bytes()).nth(at) else {
+        let Some(n) = tree.children.iter().enumerate().filter(|(i, c)| !detached.contains(i) && c.name == want[0].1.as_bytes()).map(|x| x.1).nth(at) else {
             bad.push(format!("{}: not made here", want[0].1));
             continue;
         };

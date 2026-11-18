@@ -933,11 +933,14 @@ impl System {
         it.age += dt;
         if it.age < it.life {
             if ty == 1 {
-                let (Some(a), Some(b), Some(c)) = (it.m10[0], it.m10[1], it.m10[2]) else {
-                    return Err("a rotated instance's angle, spin or rate not known".into());
+                // the angle (m_10's first word) is never written by the constructor: the slot's last
+                // value, unknown in a slot new from the heap -- carried unknown (lane M13: the
+                // caller may take it from the record's buffer) while the spin and its rate tick on
+                let (Some(b), Some(c)) = (it.m10[1], it.m10[2]) else {
+                    return Err("a rotated instance's spin or rate not known".into());
                 };
-                let (a, b, c) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
-                let na = a + mdt * b;
+                let (b, c) = (f32::from_bits(b), f32::from_bits(c));
+                let na = it.m10[0].map(|a| f32::from_bits(a) + mdt * b);
                 let old = b;
                 let mut nb = old + mdt * c;
                 let mut nc = c;
@@ -945,7 +948,7 @@ impl System {
                     nb = 0.0;
                     nc = 0.0;
                 }
-                it.m10[0] = Some(na.to_bits());
+                it.m10[0] = na.map(f32::to_bits);
                 it.m10[1] = Some(nb.to_bits());
                 it.m10[2] = Some(nc.to_bits());
             } else if ty == 3 {

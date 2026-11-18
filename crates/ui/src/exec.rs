@@ -84,6 +84,14 @@ pub trait Host {
     fn add_to_world(&mut self, _n: NodeId) -> bool {
         false
     }
+    /// `CNode::TransformToWorld(p)`: the point through the node's matrix and each parent's in turn
+    /// (lane M13: not the world matrix's product -- the rounding differs).
+    fn to_world(&self, n: NodeId, p: [f32; 3]) -> Option<[f32; 3]> {
+        self.world_matrix(n).map(|m| transform_point(&m, p))
+    }
+    /// `CWorld::DeleteChild` of a root an anim added (`State(5 | 1)`: lane M13 -- a muzzle flash's
+    /// copy done, its instance out of the world).
+    fn remove_from_world(&mut self, _n: NodeId) {}
     /// `BuildMTW`: the node's world matrix (row-major, the translation last), `None` unknown.
     fn world_matrix(&self, _n: NodeId) -> Option<[f32; 16]> {
         None
@@ -971,6 +979,13 @@ impl Zanim {
             // called anims stopped
             host.stop_particles(self, a);
             self.stop_anims(host, a);
+            // a root it added taken out of the world (lane M13)
+            if self.anims[a].added_to_world {
+                if let Some(root) = self.root_node(host, a, false) {
+                    host.remove_from_world(root);
+                    self.anims[a].added_to_world = false;
+                }
+            }
         }
         if matches!(state, 1 | 2 | 5) {
             self.anims[a].paused = false;
@@ -1942,11 +1957,11 @@ impl Zanim {
         }
         if moved || r.is_some() {
             if let Some(r) = r {
-                let Some(m) = host.world_matrix(r) else {
+                let Some(q) = host.to_world(r, pos) else {
                     self.refuse("OBJECT_TRANSLATE_STATE through a node without its world matrix".into());
                     return true;
                 };
-                pos = transform_point(&m, pos);
+                pos = q;
             }
             let mut cur = host.position(n);
             if flags & 8 == 0 {

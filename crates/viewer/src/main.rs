@@ -613,7 +613,7 @@ impl Scene {
                 self.mz_post = ok.then_some((r.frame, m.effect.out));
             }
             if !r.zinst.is_empty() {
-                let (eq, bad) = client::mzanim::compare_instances(&world.tree, r);
+                let (eq, bad) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, r);
                 if !bad.is_empty() {
                     eprintln!("[mz] frame {}: instances {eq} nodes equal, differ: {}", r.frame, bad.join("; "));
                 }
@@ -623,6 +623,11 @@ impl Scene {
         for i in 0..world.tree.children.len() {
             let c = &world.tree.children[i];
             if !c.name.ends_with(b":zanim_instance") {
+                continue;
+            }
+            // lane M13: an instance its anim took out of the world again: off the grid
+            if m.nodes.detached.contains(&i) {
+                world.cells.remove(i);
                 continue;
             }
             let (mm, bb) = (c.matrix(), if c.ty() == 3 { c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6]) } else { c.bbox() });

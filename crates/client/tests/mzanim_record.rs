@@ -102,7 +102,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         r.agreed += 1;
         r.lines += f.lines.len();
         if (!f.zinst.is_empty() || !m.nodes.added.is_empty()) && m.hold_until.is_none_or(|h| f.frame < h) {
-            let (e, b) = client::mzanim::compare_instances(&world.tree, &f);
+            let (e, b) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, &f);
             r.inst_eq += e;
             r.inst_bad += b.len();
         }

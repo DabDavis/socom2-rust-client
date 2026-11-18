@@ -57,7 +57,7 @@ fn main() {
         ran += 1;
         // the instances (lane M8's [ms] I: before RenderWorld, after the walk)
         if (!f.zinst.is_empty() || !m.nodes.added.is_empty()) && m.hold_until.is_none_or(|h| f.frame < h) {
-            let (e, b) = client::mzanim::compare_instances(&world.tree, &f);
+            let (e, b) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, &f);
             iframes += 1;
             ieq += e;
             if !b.is_empty() && ibad < 10 {
@@ -188,8 +188,9 @@ fn main() {
         z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed, z.jb_sounds_none
     );
     println!(
-        "[mz] lane M13: sound-group pick windows split by caller {} ({} vocal-queue picks after the jukebox); the game's acts made mid-walk {}; activations given [ms] Aa's arguments {}, node arguments placed before their tasks {} (fed); sources' game nodes placed {} (fed), this side's nodes {}/{} equal to [pt] N",
-        z.jb_picks_split, z.jb_vocal, m.stats.deferred, m.stats.aa_used, m.stats.node_args_fed, m.pstats.node_fed, m.pstats.node_eq, m.pstats.node_eq + m.pstats.node_bad
+        "[mz] lane M13: sound-group pick windows split by caller {} ({} vocal-queue picks after the jukebox); the game's acts made mid-walk {}; activations given [ms] Aa's arguments {}, node arguments placed before their tasks {} (fed); sources' game nodes placed {} (fed), this side's nodes {}/{} equal to [pt] N; node chains found {} / not {}; rotated angles fed {}; walk draws after the jukebox {}",
+        z.jb_picks_split, z.jb_vocal, m.stats.deferred, m.stats.aa_used, m.stats.node_args_fed, m.pstats.node_fed, m.pstats.node_eq, m.pstats.node_eq + m.pstats.node_bad,
+        m.stats.chains.0, m.stats.chains.1, m.pstats.angle_fed, z.jb_walk_after
     );
     for l in &z.first {
         println!("[mz]   {l}");
