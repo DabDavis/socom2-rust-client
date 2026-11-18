@@ -6,14 +6,17 @@
 //! (CSealCtrl::SlideTick's fudge velW, [`sim::ai::slide_tick`]) written. Lane S25: s21-meet{C,D} in the
 //! defaults -- the follow's PathFollowTick only on its dispatch, the body in the air (PostCheckDIDown's turn
 //! cut, Tick's m_1350 push and its run-down), CreepTick's SetAiMode(1) on StateTick's mode, OnDeath's
-//! zeroed throttles.
+//! zeroed throttles. Lane S32: s30-meet in the defaults, the foot pin's step ours on its posed SEALs
+//! (walkers 6, 7: `sim::aipose::foot_pins` in `Brain::pins`; control: the reach along the foot dropped) and FED
+//! from the `c` line on every record without the pose trace (said per SEAL).
+mod common;
 use sim::{ai, aimap};
 
 #[test]
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -57,9 +60,16 @@ fn ai_brain_drive() {
         words: None,
         holds: None,
         stamps: None,
+        pins: None,
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
+    // lane S32: the foot pin's step ours where the record poses the SEAL (PLAT_POSE_TRACE=2): lane S30's pose
+    // (sim::aipose::run, free) and func_0054EA80 on it (aipose::foot_pins, OVL1 0x3F3430's reach along the foot)
+    let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
+    let along = f32::from_le_bytes(ovl.ftscore.at(0x3F3430, 4).expect("OVL1").try_into().unwrap());
+    let mut pins_parted: Option<bool> = None;
     let mut failed = Vec::new();
     let mut s25_parted: std::collections::BTreeMap<&str, bool> = Default::default();
     for dir in recs.split(':') {
@@ -89,10 +99,24 @@ fn ai_brain_drive() {
             if st.same != st.checks {
                 failed.push(format!("{dir} seal {id}: the stamp {}/{} first {:?}", st.same, st.checks, st.first_diff));
             }
+            // lane S32: the pin's steps ours on a record with the SEAL's pose trace (and with the reach dropped:
+            // the control)
+            let prec = sim::record::seal_pose_record(&log, id);
+            let pins = (!prec.parts.is_empty()).then(|| {
+                let motion = common::motion_for(&mut files, &prec);
+                let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+                let inp = sim::aipose::Inputs { motion: &motion, tables: &tables, prone: sim::aipose::prone_script(&sets, &motion) };
+                let pr = sim::aipose::run(&prec, &inp, &mut vu0, sim::aipose::Mode::Free);
+                let p = sim::aipose::foot_pins(&prec, &pr, &mut vu0, along).expect("the foot pin");
+                let p0 = sim::aipose::foot_pins(&prec, &pr, &mut vu0, 0.0).expect("the foot pin");
+                (p.steps, p0.steps)
+            });
+            drop(prec);
             let brain = ai::Brain {
                 words: (words.t_lines > 0).then_some(&words.ours),
                 holds: Some(&holds),
                 stamps: Some(&st.at),
+                pins: pins.as_ref().map(|p| &p.0),
                 ..brain
             };
             let old = ai::drive(&rec, &srec, id, &c, rate, &mut vu0, true);
@@ -148,6 +172,32 @@ fn ai_brain_drive() {
                 "{dir} seal {id}: the take-off (lane S27) ours {} agreeing {} first {:?}; fed {}; the follow back on top unpushed (its mark kept: vacuous on these records -- trial s27-t1's teammate 3 at 3815 parted without it) {}; the foot pin's steps fed {}; dispatch creeps of their own {}; speeds set after the move {}; creep alertness moved {}",
                 d.air_takeoffs_ours, d.air_takeoff_same, d.air_takeoff_first_diff, d.air_takeoffs, d.mark_resumed, d.pins_fed, d.creep_disp_own, d.speed_after_move, d.creep_alert_moved
             );
+            // lane S32: the foot pin -- ours where the SEAL is posed, else the c line's (fed)
+            match &pins {
+                Some(p) => {
+                    println!(
+                        "{dir} seal {id}: the foot pin (lane S32) ours on {} frames, equal to the c line's step {} first {:?}; pin frames without a step of ours {} (fed {})",
+                        d.pins_ours, d.pins_same, d.pins_first_diff, d.pins_missing, d.pins_fed
+                    );
+                    if d.pins_same != d.pins_ours || d.pins_missing != 0 || d.pins_fed != 0 {
+                        failed.push(format!("{dir} seal {id}: the foot pin {}/{} missing {} fed {} first {:?}", d.pins_same, d.pins_ours, d.pins_missing, d.pins_fed, d.pins_first_diff));
+                    }
+                    if d.pins_ours > 0 {
+                        let bn = ai::Brain { pins: Some(&p.1), ..brain };
+                        let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
+                        let parted = n.pins_same != n.pins_ours || n.pos_same != n.frames;
+                        println!(
+                            "{dir} seal {id}: negative control (the pin's reach along the foot dropped): pins {}/{} first {:?} | pos {}/{} first {:?}",
+                            n.pins_same, n.pins_ours, n.pins_first_diff.as_ref().map(|x| x.0), n.pos_same, n.frames, n.pos_first_diff.as_ref().map(|x| x.0)
+                        );
+                        *pins_parted.get_or_insert(false) |= parted;
+                    }
+                }
+                None => println!(
+                    "{dir} seal {id}: the foot pin (lane S32) FED from the c line on {} frames (no PLAT_POSE_TRACE=2 pose of this SEAL in the record)",
+                    d.pins_fed
+                ),
+            }
             // lane S29: RouteLegBack in a PathFollowTick (func_0056C080 zeroes m_leg_dot: the next leg's pass test off)
             println!("{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}", d.pft_popped);
             if d.air_takeoff_same != d.air_takeoffs_ours || d.air_takeoffs != 0 {
@@ -261,6 +311,7 @@ fn ai_brain_drive() {
                 words: None,
                 holds: None,
                 stamps: None,
+                pins: None,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -282,6 +333,7 @@ fn ai_brain_drive() {
                 words: None,
                 holds: None,
                 stamps: None,
+                pins: None,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(
@@ -351,6 +403,16 @@ fn ai_brain_drive() {
         if !parted {
             failed.push(format!("the negative control ({what}) agrees everywhere"));
         }
+    }
+    // lane S32: the foot pin's control parts where a record posed a SEAL that pinned
+    match pins_parted {
+        Some(p) => {
+            println!("negative control (the pin's reach along the foot dropped): parts {p}");
+            if !p {
+                failed.push("the negative control (the pin's reach dropped) agrees everywhere".into());
+            }
+        }
+        None => println!("the foot pin (lane S32): no record posed a SEAL that pinned -- every pin step FED from the c line"),
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
