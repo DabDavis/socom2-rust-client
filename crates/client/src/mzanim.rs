@@ -56,6 +56,9 @@ pub struct Nodes {
     /// game nodes an OBJECT_MOTION ground test moves here (their matrices computed, not fed).
     pub bboxes: BTreeMap<Vec<u8>, [f32; 6]>,
     pub moved: std::collections::BTreeSet<Vec<u8>>,
+    /// Lane M15: game nodes whose `[fe] Tc` chain is their own matrix alone though it never
+    /// reached the world (a pickup's box not in the world's tree: BuildMTW its matrix).
+    pub own_only: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl Nodes {
@@ -243,6 +246,16 @@ pub struct RecFrame {
     /// `[rand]` (lane M12's PLAT_RAND_TRACE=2, read by lane M13): each draw outside the overlay and
     /// the particles since the last world frame, three return addresses deep.
     pub rand: Vec<[u32; 3]>,
+    /// Lane M15: each `[rand]` line's value (what rand() answered) and the walk's line it came
+    /// before (`lines.len()` then: a command's begin draws before its own `[fe] C`).
+    pub rand_v: Vec<i32>,
+    pub rand_at: Vec<usize>,
+    /// Lane M15: how many of the frame's `[rand]` lines came before its particle tick (`[ms] Zp`):
+    /// the draws this side's stream has already taken by the walk.
+    pub rand_pt: Option<usize>,
+    /// Lane M15: the frame's `[di] I` lines (CGrid::GetIntersect: a record made with
+    /// PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1), each with the walk's line it came before.
+    pub di: Vec<(usize, sim::collide::DiLine)>,
     /// The record's command type names (`[fe] C`'s fifth word) and its callers' names (`[ms] Zn`),
     /// gathered into the first walk.
     pub cmd_names: BTreeMap<u16, String>,
@@ -717,6 +730,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 cur.jb.clear();
                 cur.jp.clear();
                 cur.rand.clear();
+                cur.rand_v.clear();
+                cur.rand_at.clear();
+                cur.rand_pt = None;
+                cur.di.clear();
                 cur.aa.clear();
                 cur.chains.clear();
                 cur.hw.clear();
@@ -849,6 +866,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 });
             }
         } else if let Some(r) = l.strip_prefix("[ms] Zp ") {
+            cur.rand_pt = Some(cur.rand.len());
             if !started || out.is_empty() {
                 continue;
             }
@@ -939,6 +957,12 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() == 5 {
                 cur.rand.push([hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), hexw(w[2]).unwrap_or(0)]);
+                cur.rand_v.push(w[4].parse().unwrap_or(-1));
+                cur.rand_at.push(cur.lines.len());
+            }
+        } else if l.starts_with("[di] I ") {
+            if started && let Some(d) = sim::collide::parse_di(l, false) {
+                cur.di.push((cur.lines.len(), d));
             }
         } else if let Some(r) = l.strip_prefix("[ms] Zn ") {
             if let Some((a, n)) = r.split_once(' ')
@@ -1453,7 +1477,32 @@ pub struct Stats {
     pub motion_first: Vec<String>,
     /// Lane M13: game activations made in the walk before their task's first (`[ms] Aa`).
     pub aa_late: usize,
+    /// Lane M15: OBJECT_MOTION's whole record after each computed tick against `[fe] R` (equal,
+    /// differing); its random draws (the heading's, the spread's) -- the value computed from this
+    /// side's stream at the record's place equal, differing, fed (no `[rand]` line to place it);
+    /// its walls' rays -- the ends equal to the record's `[di] I` line, differing, no line; the
+    /// rays' answers computed (the world's collision) equal to the line's nearest, differing, fed
+    /// (the line's: no collision here, or it refused); its bounce sounds; the walls' hits.
+    pub motion_whole: (usize, usize),
+    pub motion_rand: (usize, usize, usize),
+    pub motion_rays: (usize, usize, usize),
+    pub motion_walls: (usize, usize, usize),
+    pub motion_sounds: usize,
+    pub motion_wall_hits: usize,
+    /// Lane M15: wall rays whose record's hits are this world's and more (on the mission's own
+    /// nodes: a vehicle's, a character's): the record's answer.
+    pub motion_walls_mission: usize,
+    /// The nodes those rays' last hits were on (rec23s: `di_1`, a SEAL's satchel -- the Satchel
+    /// model's DI, carried on the SEALs' trees).
+    pub motion_walls_nodes: BTreeMap<String, usize>,
+    /// Lane M15: SEALs' ripple anims bound by the `[ms] Aa` line's water node (the SEAL whose
+    /// `[ms] Hw` holds it).
+    pub hw_by_aa: usize,
 }
+
+/// Lane M15: the world's collision for OBJECT_MOTION's walls -- `CGrid::GetIntersect` over the set
+/// (its hits filled), or why not.
+pub type WallsFn = dyn FnMut(&mut sim::collide::Set) -> Result<(), String>;
 
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
 pub struct MHost<'a> {
@@ -1485,6 +1534,11 @@ pub struct MHost<'a> {
     pub aimaps: Option<&'a sim::aimap::AiMaps>,
     /// Lane M14: the mission's materials (OBJECT_MOTION's ground: a liquid stops it).
     pub materials: Option<&'a sim::material::Materials>,
+    /// Lane M15: the world's collision (OBJECT_MOTION's walls), and the walk's `[rand]` / `[di] I`
+    /// lines taken so far by the walk's line they precede.
+    pub walls: Option<&'a mut WallsFn>,
+    pub rand_used: BTreeMap<usize, usize>,
+    pub di_used: BTreeMap<usize, usize>,
     pub census: Vec<BTreeMap<u32, sim::aimap::Loc>>,
     pub inregion: Option<u16>,
     pub wind: u16,
@@ -1569,6 +1623,15 @@ impl MHost<'_> {
 
     /// The record's line this command's tick stands for: the anim's next line after those the
     /// walk's trace holds already.
+    /// Lane M15: the record's line (its index) the current command stands for.
+    fn cur_line(&self, z: &Zanim) -> Option<usize> {
+        let a = z.cur_anim?;
+        let anim = String::from_utf8_lossy(z.anim_name(a)?).into_owned();
+        let pre = format!("{anim} ");
+        let k = z.trace.as_ref().map_or(0, |t| t.iter().filter(|l| l.starts_with(&pre)).count());
+        self.queues.get(&anim)?.get(k).copied()
+    }
+
     pub fn expected(&self, z: &Zanim, anim: &str) -> Option<&RecLine> {
         let pre = format!("{anim} ");
         let k = z.trace.as_ref().map_or(0, |t| t.iter().filter(|l| l.starts_with(&pre)).count());
@@ -1849,14 +1912,21 @@ impl Host for MHost<'_> {
         }
         Some(self.node(n)?.bbox())
     }
-    fn ground(&mut self, n: NodeId, pos: [f32; 3], h: f32) -> Result<Option<([f32; 3], [f32; 3], bool)>, String> {
+    fn ground(&mut self, n: NodeId, pos: [f32; 3], h: f32) -> Result<Option<([f32; 3], [f32; 3], bool, u32)>, String> {
         // lane M14: a game node (a dropped weapon, an ammo box) whose matrix is its world one (the
         // record's chain: one matrix, up to the world's node)
-        let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() else { return Err("a node not the game's".into()) };
-        if !self.nodes.chains.get(&k).is_some_and(|c| c.len() == 1) {
-            return Err("a node whose chain is not its own matrix alone (or unknown)".into());
+        // lane M15: or an anim's instance the world holds as its child (a shell: its matrix its
+        // world one)
+        match self.nodes.places.get(n).cloned() {
+            Some(Place::Named(k)) => {
+                if !self.nodes.chains.get(&k).is_some_and(|c| c.len() == 1) && !self.nodes.own_only.contains(&k) {
+                    return Err("a node whose chain is not its own matrix alone (or unknown)".into());
+                }
+                self.nodes.moved.insert(k.clone());
+            }
+            Some(Place::World(p)) if p.len() == 1 => {}
+            _ => return Err("a node not the game's nor a world child".into()),
         }
-        self.nodes.moved.insert(k.clone());
         let (Some(maps), Some(mats)) = (self.aimaps, self.materials) else { return Err("no AI maps or materials".into()) };
         // MZ_NC=noground: the ground's test answers none (a negative control: the node falls on)
         if std::env::var("MZ_NC").is_ok_and(|v| v == "noground") {
@@ -1864,13 +1934,14 @@ impl Host for MHost<'_> {
         }
         match fts_altitude_approx(maps, pos, h) {
             Some((alt, mat)) => {
-                let liquid = mats.ex(mats.of_poly(mat as u32)).liquid;
+                let material = mats.of_poly(mat as u32);
+                let liquid = mats.ex(material).liquid;
                 if liquid {
                     self.stats.ground.2 += 1;
                 } else {
                     self.stats.ground.0 += 1;
                 }
-                Ok(Some(([pos[0], alt, pos[2]], [0.0, 1.0, 0.0], liquid)))
+                Ok(Some(([pos[0], alt, pos[2]], [0.0, 1.0, 0.0], liquid, material as u32)))
             }
             // the world's own altitude (CWorld::GetAltitude, LowestGround): not here
             None => {
@@ -1879,6 +1950,144 @@ impl Host for MHost<'_> {
             }
         }
     }
+    fn rand(&mut self, z: &Zanim) -> Option<i32> {
+        // lane M15: a walk command's draw -- placed where the record's `[rand]` line stands (the
+        // k-th draw before the command's own line), its value computed from this side's stream
+        // jumped to that place (the frame's draws before it, by count) and held to the line's
+        let z_line = self.cur_line(z)?;
+        let k = self.rand_used.entry(z_line).or_default();
+        let nth = *k;
+        *k += 1;
+        let Some(i) = self.rec.rand_at.iter().enumerate().filter(|x| *x.1 == z_line).nth(nth).map(|x| x.0) else {
+            self.stats.motion_rand.2 += 1;
+            return None;
+        };
+        let rec = self.rec.rand_v[i];
+        let Some(pt) = self.rec.rand_pt.filter(|&p| p <= i) else {
+            // no particle tick in the frame before it (a paused stretch): the record's value (fed)
+            self.stats.motion_rand.2 += 1;
+            self.note_walk_draw(1);
+            return Some(rec);
+        };
+        if self.ps.rand.draws == 0 {
+            // this side's stream not yet running (set from the record at the first overlay): the
+            // record's value (fed)
+            self.stats.motion_rand.2 += 1;
+            self.note_walk_draw(1);
+            return Some(rec);
+        }
+        // MZ_NC=randplace: the draw one place early (a negative control)
+        let back = if std::env::var("MZ_NC").is_ok_and(|v| v == "randplace") { 1 } else { 0 };
+        let st = crate::tick::lcg_jump(self.ps.rand.state, ((i - pt) as u64).wrapping_sub(back));
+        let mine = crate::particles::Rand { state: st, draws: 0 }.next();
+        if std::env::var_os("MZ_RANDDBG").is_some() {
+            let mut r = crate::particles::Rand { state: crate::tick::lcg_jump(self.ps.rand.state, 0u64.wrapping_sub(200000)), draws: 0 };
+            let hit = (0..400000i64).find(|_| r.next() == rec).map(|j| j - 200000);
+            eprintln!("[randdbg] frame {} line {z_line}: [rand] index {i} of {}, found at {hit:?} from this side's state (draws {})", self.rec.frame, self.rec.rand.len(), self.ps.rand.draws);
+        }
+        if mine == rec {
+            self.stats.motion_rand.0 += 1;
+        } else {
+            self.stats.motion_rand.1 += 1;
+            if self.stats.motion_first.len() < 10 {
+                self.stats.motion_first.push(format!("frame {}: a walk draw at [rand] {i}: {mine} here, {rec} the record's", self.rec.frame));
+            }
+        }
+        self.note_walk_draw(1);
+        Some(mine)
+    }
+    fn intersect(&mut self, z: &Zanim, _n: NodeId, from: [f32; 3], to: [f32; 3], _characters: bool) -> Result<Option<exec::WallHit>, String> {
+        // lane M15: the record's `[di] I` line for this ray (the k-th before the command's line)
+        let Some(z_line) = self.cur_line(z) else { return Err("no command line".into()) };
+        let k = self.di_used.entry(z_line).or_default();
+        let nth = *k;
+        *k += 1;
+        let Some((_, d)) = self.rec.di.iter().filter(|x| x.0 == z_line).nth(nth) else {
+            self.stats.motion_rays.2 += 1;
+            return Err(format!("frame {}: no [di] I line for the ray (a record without PLAT_DI_TRACE)", self.rec.frame));
+        };
+        let d = d.clone();
+        let bits = |p: [f32; 3]| p.map(f32::to_bits);
+        if bits(d.set.tail) == bits(from) && bits(d.set.tip) == bits(to) {
+            self.stats.motion_rays.0 += 1;
+        } else {
+            self.stats.motion_rays.1 += 1;
+            if self.stats.motion_first.len() < 10 {
+                self.stats.motion_first.push(format!("frame {}: a wall ray {from:?} -> {to:?} here, {:?} -> {:?} the record's", self.rec.frame, d.set.tail, d.set.tip));
+            }
+        }
+        let mut recn = d.set.clone();
+        recn.hits = d.hits.clone();
+        let rec_hit = recn.nearest().cloned();
+        let mut computed = None;
+        if let Some(w) = self.walls.as_mut() {
+            let mut set = d.set.clone();
+            set.tail = from;
+            set.tip = to;
+            set.hits.clear();
+            // MZ_NC=nowalls: the world answers nothing (a negative control)
+            let r = if std::env::var("MZ_NC").is_ok_and(|v| v == "nowalls") { Ok(()) } else { w(&mut set) };
+            if r.is_ok() {
+                let same = |a: &sim::collide::Hit, b: &sim::collide::Hit| {
+                    bits(a.pos) == bits(b.pos) && bits(a.norm) == bits(b.norm) && a.flags == b.flags && a.index == b.index && a.node == b.node
+                };
+                // the record's hits this world's in order and more: the rest on the mission's own
+                // nodes (a vehicle's, a character's -- not in LoadWorld's world): the record's
+                // answer (fed, counted apart: lane S3's `mission_only`)
+                let mut k = 0;
+                for w in &d.hits {
+                    if k < set.hits.len() && same(w, &set.hits[k]) {
+                        k += 1;
+                    }
+                }
+                // (MZ_NC=nowalls: the empty answer taken as the world's)
+                let nowalls = std::env::var("MZ_NC").is_ok_and(|v| v == "nowalls");
+                if d.hits.len() > set.hits.len() && k == set.hits.len() && !nowalls {
+                    self.stats.motion_walls_mission += 1;
+                    for h in &d.hits[k.min(d.hits.len())..] {
+                        *self.stats.motion_walls_nodes.entry(String::from_utf8_lossy(&h.node).into_owned()).or_default() += 1;
+                    }
+                    if std::env::var_os("MZ_WALLDBG").is_some() {
+                        eprintln!("[walldbg] frame {}: the record's hits {:?}, ours {:?}", self.rec.frame, d.hits.iter().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index, h.flags, h.pos)).collect::<Vec<_>>(), set.hits.iter().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index)).collect::<Vec<_>>());
+                    }
+                } else {
+                    computed = Some(set.nearest().cloned());
+                }
+            }
+        }
+        let hit = match computed {
+            Some(h) => {
+                let same = match (&h, &rec_hit) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => bits(a.pos) == bits(b.pos) && bits(a.norm) == bits(b.norm) && a.flags == b.flags,
+                    _ => false,
+                };
+                if same {
+                    self.stats.motion_walls.0 += 1;
+                } else {
+                    self.stats.motion_walls.1 += 1;
+                    if self.stats.motion_first.len() < 10 {
+                        self.stats.motion_first.push(format!("frame {}: a wall's answer {:?} here, {:?} the record's", self.rec.frame, h.as_ref().map(|x| (x.pos, x.norm, x.flags)), rec_hit.as_ref().map(|x| (x.pos, x.norm, x.flags))));
+                    }
+                }
+                h
+            }
+            None => {
+                self.stats.motion_walls.2 += 1;
+                rec_hit
+            }
+            // (the mission's own nodes: counted in motion_walls_mission as well as fed)
+        };
+        let Some(h) = hit else { return Ok(None) };
+        let Some(mats) = self.materials else { return Err("no materials".into()) };
+        self.stats.motion_wall_hits += 1;
+        let material = mats.of_poly((h.flags >> 10) & 0xFF) as u32;
+        Ok(Some(exec::WallHit { pos: h.pos, norm: h.norm, material, liquid: mats.ex(material as usize).liquid }))
+    }
+    fn motion_sound(&mut self, _z: &mut Zanim, _a: usize, _sound: usize, _at: [f32; 3], _vol: f32) {
+        // the bounce's PlaySound3D: not modelled (its group's pick is a [rand] draw, fed by count)
+        self.stats.motion_sounds += 1;
+    }
     fn motion_after(&mut self, z: &Zanim, pc: usize) {
         // the command's velocity and acceleration (0x3C..0x54) against the record's [fe] R
         let Some(a) = z.cur_anim else { return };
@@ -1886,6 +2095,19 @@ impl Host for MHost<'_> {
         let Some(e) = self.expected(z, &name) else { return };
         let Some((_, _, _, words)) = &e.r else { return };
         let words = words.clone();
+        // lane M15: the whole record as the tick left it (every word but the header)
+        let seq = &z.anims[a].seq;
+        let first = (1..words.len()).find(|&k| pc + 4 * k + 4 > seq.len() || u32::from_le_bytes(seq[pc + 4 * k..pc + 4 * k + 4].try_into().unwrap()) != words[k]);
+        match first {
+            None => self.stats.motion_whole.0 += 1,
+            Some(k) => {
+                self.stats.motion_whole.1 += 1;
+                if self.stats.motion_first.len() < 10 {
+                    let mine = seq.get(pc + 4 * k..pc + 4 * k + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    self.stats.motion_first.push(format!("frame {}: {name}'s OBJECT_MOTION record word {k:#x} after its tick: {mine:08x?} here, {:08x} the record's", self.rec.frame, words[k]));
+                }
+            }
+        }
         let mine: Vec<u32> = (0..6).map(|k| u32::from_le_bytes(z.anims[a].seq[pc + 0x3C + 4 * k..pc + 0x40 + 4 * k].try_into().unwrap())).collect();
         if words.get(15..21).is_some_and(|w| w == mine.as_slice()) {
             self.stats.motion_r.0 += 1;
@@ -1927,8 +2149,9 @@ impl Host for MHost<'_> {
                 if self.nodes.moved.contains(&key)
                     && let Some(x) = self.nodes.named.get(&key)
                 {
-                    // BuildMTW: the node's matrix times the unit the port's trace starts from
-                    let w = mul(x, &crate::particles::IDENTITY);
+                    // BuildMTW: Multiply(node, &m) from the unit -- sceVu0MulMatrix(out, node, unit): the
+                    // unit's rows through the node's (lane M15: a -0 kept, which node * unit loses)
+                    let w = mul(&crate::particles::IDENTITY, x);
                     if w.iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()) {
                         self.stats.motion_nodes.0 += 1;
                     } else {
@@ -1950,6 +2173,12 @@ impl Host for MHost<'_> {
                     self.stats.node_args_fed += 1;
                     // lane M14: the task's own chain (`[fe] Tc`): each matrix TransformToWorld
                     // walks, root first here
+                    if let Some(c) = self.rec.task_chains.get(ti).and_then(|cs| cs.iter().find(|c| c.0 == *p))
+                        && !c.1
+                        && c.2.len() == 1
+                    {
+                        self.nodes.own_only.insert(key.clone());
+                    }
                     if let Some(c) = self.rec.task_chains.get(ti).and_then(|cs| cs.iter().find(|c| c.0 == *p))
                         && c.1
                         && !std::env::var("MZ_NC").is_ok_and(|v| v == "nochain" || v == "notc")
@@ -2142,6 +2371,31 @@ impl Host for MHost<'_> {
         }
         self.fed(z, &name, seq, rel, ty, Some(pc), Some(dt))
     }
+}
+
+/// Lane M15: the world's collision for OBJECT_MOTION's walls off the disc (`sim::collide` over a
+/// second LoadWorld of the map: the cells, their atoms and DI clutter -- the mission's own nodes,
+/// and nodes an anim moved, are not in it), its materials, VU0's micro programs. Leaked: it lives
+/// as long as the replay. Hits on the mission's own nodes (its vehicles, its characters) are
+/// the record's: the caller tells them by the record's hits holding this world's in order and more.
+pub fn disc_walls(files: &mut gamez::files::Files, map: &str, ftscore: &overlay::Overlay) -> Option<Box<WallsFn>> {
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(files, map).flatten()?;
+    let mats = sim::material::Materials::load(files, map, world.default_material.as_deref())?;
+    let eng: &'static gamez::world::Engine = Box::leak(Box::new(eng));
+    let world: &'static gamez::world::World = Box::leak(Box::new(world));
+    let mats: &'static sim::material::Materials = Box::leak(Box::new(mats));
+    let mut vu0 = sim::body::Vu0::new(ftscore)?;
+    let mut col = sim::collide::Collide::new(world, &eng.assets);
+    col.materials = Some(mats);
+    Some(Box::new(move |s: &mut sim::collide::Set| {
+        col.refused = None;
+        col.intersect(&mut vu0, s, std::ptr::null());
+        match col.refused.take() {
+            Some(r) => Err(format!("the world's collision refused: {r:?}")),
+            None => Ok(()),
+        }
+    }))
 }
 
 /// ai::INREGION against the record (lane M11).
@@ -2342,6 +2596,8 @@ pub struct Mission {
     pub aimaps: Option<sim::aimap::AiMaps>,
     /// Lane M14: the mission's materials (`set_materials`).
     pub materials: Option<sim::material::Materials>,
+    /// Lane M15: the world's collision for OBJECT_MOTION's walls ([`Mission::set_walls`]).
+    pub walls: Option<Box<WallsFn>>,
     /// Lane M14: OBJECT_MOTION's ground computed (a record with `[ms] Ab`: drop_item no longer fed).
     pub motion_on: bool,
     pub ent_locs: BTreeMap<u32, sim::aimap::Loc>,
@@ -2507,6 +2763,7 @@ impl Mission {
             wind_dt: vec![],
             aimaps: None,
             materials: None,
+            walls: None,
             motion_on: false,
             ent_locs: BTreeMap::new(),
             rstats: RStats::default(),
@@ -2562,6 +2819,9 @@ impl Mission {
             new_sources: vec![],
             aimaps: None,
             materials: None,
+            walls: None,
+            rand_used: BTreeMap::new(),
+            di_used: BTreeMap::new(),
             census: vec![],
             inregion: None,
             wind: u16::MAX,
@@ -2718,6 +2978,9 @@ impl Mission {
             new_sources: vec![],
             aimaps: self.aimaps.as_ref(),
             materials: self.materials.as_ref(),
+            walls: self.walls.as_deref_mut(),
+            rand_used: BTreeMap::new(),
+            di_used: BTreeMap::new(),
             census,
             inregion,
             wind,
@@ -2832,7 +3095,20 @@ impl Mission {
                     let args = n.contains("ripple_anim").then(|| {
                         let name = format!("#seal{}", self.seal_arg_n).into_bytes();
                         self.seal_arg_n += 1;
-                        if let Some(&(p, ref seal, _)) = self.hw_owner.iter().find(|o| o.2 == n && !self.hw_bound.contains(&o.0)) {
+                        // lane M15: the record's `[ms] Aa` names the SEAL's water node: the SEAL
+                        // whose `[ms] Hw` holds that node (an old owner's entry may hold a copy at
+                        // the same pointer: rec23s's bravo2 at frame 4986, the player's earlier copy)
+                        let by_node = rec.task_ptr.get(fi).and_then(|p| self.aa_pool.get(p)).filter(|x| x.anim == n).and_then(|x| {
+                            x.args.iter().find_map(|g| match g {
+                                AaArg::Node(_, np, _, _) => rec.hw.iter().find(|h| h.node == *np).map(|h| h.seal.clone()),
+                                _ => None,
+                            })
+                        });
+                        let by_node = by_node.filter(|_| !std::env::var("MZ_NC").is_ok_and(|v| v == "hwowner"));
+                        if let Some(seal) = by_node {
+                            self.seal_args.insert(name.clone(), seal);
+                            host.stats.hw_by_aa += 1;
+                        } else if let Some(&(p, ref seal, _)) = self.hw_owner.iter().find(|o| o.2 == n && !self.hw_bound.contains(&o.0)) {
                             self.hw_bound.insert(p);
                             bound = Some(p);
                             self.seal_args.insert(name.clone(), seal.clone());
@@ -3501,6 +3777,12 @@ impl Mission {
             // MZ_NC=angle1: the fresh angle 1.0 (a negative control)
             self.ps.fresh_angle = Some(if crate::particles::nc("angle1") { 1.0f32.to_bits() } else { 0 });
         }
+    }
+
+    /// Lane M15: the world's collision for OBJECT_MOTION's walls (`CGrid::GetIntersect` over a
+    /// set); without it a wall's answer is the record's `[di] I` line (fed).
+    pub fn set_walls(&mut self, w: Box<WallsFn>) {
+        self.walls = Some(w);
     }
 
     /// The mission's materials (lane M14: OBJECT_MOTION's ground).

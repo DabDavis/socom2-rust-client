@@ -111,15 +111,24 @@ pub trait Host {
     }
     /// Lane M14: `ftsGetAltitudeApprox(pos, h, false)` with OBJECT_MOTION's material test -- the
     /// ground under `pos` raised by `h` (the node `n` out of the world's test): its point, normal
-    /// and whether its material is a liquid (`CMaterialEx::GetLiquid`); `Ok(None)` for none, `Err`
+    /// and whether its material is a liquid (`CMaterialEx::GetLiquid`), and the material
+    /// (`IntersectStruct::GetMaterial`: lane M15, the surfaces' list); `Ok(None)` for none, `Err`
     /// where the host cannot answer (refused).
-    fn ground(&mut self, _n: NodeId, _pos: [f32; 3], _h: f32) -> Result<Option<([f32; 3], [f32; 3], bool)>, String> {
+    fn ground(&mut self, _n: NodeId, _pos: [f32; 3], _h: f32) -> Result<Option<([f32; 3], [f32; 3], bool, u32)>, String> {
         Err("no ground here".into())
     }
+    /// Lane M15: `CWorld::GetIntersect(from, to, characters)` with the node `n` out of the test
+    /// (SetActive(false)): the nearest hit; `Err` where the host cannot answer (refused).
+    fn intersect(&mut self, _z: &Zanim, _n: NodeId, _from: [f32; 3], _to: [f32; 3], _characters: bool) -> Result<Option<WallHit>, String> {
+        Err("no walls here".into())
+    }
+    /// Lane M15: OBJECT_MOTION's bounce sound (flag 0x20: `GetSoundRef(sound)->PlaySound3D(&to,
+    /// true, vol, 0, 0, 255)`), the anim `a`'s name index `sound`.
+    fn motion_sound(&mut self, _z: &mut Zanim, _a: usize, _sound: usize, _at: [f32; 3], _vol: f32) {}
     /// Lane M14: after an OBJECT_MOTION tick (the anim's record at `pc` as the tick left it).
     fn motion_after(&mut self, _z: &Zanim, _pc: usize) {}
     /// The game's `rand()` (the one stream every caller draws from), `None` where the host has none.
-    fn rand(&mut self) -> Option<i32> {
+    fn rand(&mut self, _z: &Zanim) -> Option<i32> {
         None
     }
     /// `CZAnim::State(5 or 1)`'s particle sources let go of (func_00329AB0: each one still
@@ -359,6 +368,129 @@ fn reflect(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
     };
     let r = vmul(n, -2.0 * d);
     [r[0] + v[0], r[1] + v[1], r[2] + v[2]]
+}
+
+fn vadd(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vsub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// `CPnt3D::Normalize()`: by 1 / its length; a zero vector left as it is.
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let len = vlen(v);
+    if len == 0.0 {
+        return v;
+    }
+    let inv = 1.0 / len;
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// `zAnimHeadingToDir(dir, heading, pitch)`: the heading (degrees) a direction on the ground,
+/// pitched by the second angle over 90 degrees and shortened by as much.
+pub fn heading_to_dir(heading: f32, pitch: f32) -> [f32; 3] {
+    let a = 0.017453292f32 * heading;
+    let x = -a.sin();
+    let z = -a.cos();
+    let y = 0.011111111f32 * pitch;
+    let s = if y >= 0.0 { 1.0 - y } else { 1.0 + y };
+    [x * s, y, z * s]
+}
+
+/// `func_00269170(dir, node)`: a direction in the node's frame turned into the world's (the point
+/// and the origin through BuildMTW, their difference), normalised.
+fn dir_through(host: &dyn Host, n: NodeId, d: [f32; 3]) -> Option<[f32; 3]> {
+    let m = host.world_matrix(n)?;
+    let p = transform_point(&m, d);
+    let o = transform_point(&m, [0.0; 3]);
+    Some(normalize(vsub(p, o)))
+}
+
+/// `CQuat::MakeYXZRot(ry, rx, rz)` (x, y, z, w).
+fn make_yxz_rot(ry: f32, rx: f32, rz: f32) -> [f32; 4] {
+    let h = 0.5 * ry;
+    let (sy, cy) = (h.sin(), h.cos());
+    let h = 0.5 * rx;
+    let (sx, cx) = (h.sin(), h.cos());
+    let cysx = cy * sx;
+    let cycx = cy * cx;
+    let sycx = sy * cx;
+    let sysx = sy * sx;
+    let h = 0.5 * rz;
+    let (sz, cz) = (h.sin(), h.cos());
+    [cysx * cz + sycx * sz, sycx * cz - cysx * sz, -sysx * cz + cycx * sz, cycx * cz + sysx * sz]
+}
+
+/// `CQuat::Mul(b, out)` as libvu0 computes it (sim::body::Quat::mul's).
+fn quat_mul(t: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
+    let mut o = [t[1] * b[2] - b[1] * t[2], t[2] * b[0] - b[2] * t[0], t[0] * b[1] - b[0] * t[1], 0.0f32];
+    for i in 0..4 {
+        o[i] += t[i] * b[3];
+    }
+    let tmp: [f32; 4] = std::array::from_fn(|i| b[i] * t[3]);
+    for i in 0..4 {
+        o[i] += tmp[i];
+    }
+    let inner = {
+        let x = t[0] * b[0];
+        let y = t[1] * b[1];
+        let z = t[2] * b[2];
+        (x + y) + z
+    };
+    o[3] -= tmp[3] + inner;
+    o
+}
+
+/// `CQuat::Normalize()`: every word by 1 / sqrtf(w*w + the vector's inner product).
+fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let inner = {
+        let x = q[0] * q[0];
+        let y = q[1] * q[1];
+        let z = q[2] * q[2];
+        (x + y) + z
+    };
+    let s = 1.0 / (q[3] * q[3] + inner).sqrt();
+    std::array::from_fn(|i| q[i] * s)
+}
+
+/// `CMatrix::SetRotate(euler)`: the 3x3 part from angles (x, y, z).
+fn set_rotate(m: &mut [f32; 16], e: [f32; 3]) {
+    let (sx, cx) = (e[0].sin(), e[0].cos());
+    let (sy, cy) = (e[1].sin(), e[1].cos());
+    let (sz, cz) = (e[2].sin(), e[2].cos());
+    m[0] = cz * cy + sz * (sy * sx);
+    m[1] = sz * cx;
+    m[2] = -cz * sy + cy * sz * sx;
+    m[4] = -(cy * sz) + cz * (sy * sx);
+    m[5] = cz * cx;
+    m[6] = sz * sy + sx * (cz * cy);
+    m[8] = cx * sy;
+    m[9] = -sx;
+    m[10] = cx * cy;
+}
+
+/// OBJECT_MOTION's surfaces' list entry (`zanim_motion_surface`: the bit-field word -- has_fade,
+/// has_bounce, the material, the sound, the sequence, from the low bit -- then a fade and an
+/// elasticity).
+#[derive(Clone, Debug)]
+struct Surface {
+    material: u32,
+    sound: u8,
+    seq: u8,
+    fade: Option<f32>,
+    bounce: Option<f32>,
+}
+
+/// Lane M15: `CWorld::GetIntersect`'s nearest hit for OBJECT_MOTION's walls: the point, the normal,
+/// the polygon's material (`GetMaterial`) and whether that material is a liquid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallHit {
+    pub pos: [f32; 3],
+    pub norm: [f32; 3],
+    pub material: u32,
+    pub liquid: bool,
 }
 
 /// `CZAnimMain::InvExp(x)`: the table Open fills (41 entries, x from 0 by 0.25:
@@ -1377,7 +1509,7 @@ impl Zanim {
                 }
                 if flags & 0x20 != 0 {
                     // the time drawn from its range: value[i] + value[i + 1] * rand01
-                    match host.rand() {
+                    match host.rand(self) {
                         Some(r) => {
                             let i = if flags & 0x10 != 0 { 2 } else { 1 };
                             let b = &mut self.anims[a].seq;
@@ -2037,26 +2169,131 @@ impl Zanim {
         })
     }
 
-    /// `zAnimObjectMotionBegin` (zanim_cmd_motion): the time cleared unless kept (1); a velocity
-    /// as the record has it (8, no argument or reference node), gravity (2: the set's, ZAnim's
-    /// -98 copied in at Init and Load -- lane M14); the random spreads, headings, arguments, spin,
-    /// roll and scale refused.
+    /// `zAnimObjectMotionBegin` (zanim_cmd_motion): the time cleared unless kept (1); the random
+    /// spread (the offset at 0x7A: heading, pitch and two speeds, four draws); a velocity (8) from
+    /// the anim's velocity argument (0x1000), its direction argument (0x2000; reflected in its plane,
+    /// 0x4000; normalised, 0x8000) or the record's direction through the reference node; a random
+    /// heading (0x10: four draws, through the reference node -- lane M15); gravity (2: the set's,
+    /// ZAnim's -98 copied in at Init and Load -- lane M14); the spin's (0x100: the node's Euler
+    /// angles), the roll's (0x200, 0x400) and the scale's (0x10000) rates copied; the direction
+    /// argument's push (0x800). Refused: a direction taken into the node's frame (0x20000: the
+    /// inverse with uniform scale).
     fn motion_begin(&mut self, host: &mut dyn Host, pc: usize) {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;
         let flags = rd32(b, pc + 4);
         let node = b[pc + 8] as usize;
-        let rf = b[pc + 9];
-        let spread = rd16(b, pc + 0x7A) as i16;
-        let Some(_n) = self.get_node(host, a, node, false) else { return };
+        let rf = b[pc + 9] as usize;
+        let spread_off = rd16(b, pc + 0x7A) as i16;
+        let Some(n) = self.get_node(host, a, node, false) else { return };
         if flags & 1 == 0 {
             wrf(&mut self.anims[a].seq, pc + 0x7C, 0.0);
         }
-        if spread > 0 || flags & !(1 | 2 | 8 | 0x40 | 0x100) != 0 || (flags & 8 != 0 && (flags & 0x7000 != 0 || rf != 0)) {
-            self.refuse(format!("OBJECT_MOTION flags {flags:#x} spread {spread} ref {rf}"));
+        if flags & 0x20000 != 0 {
+            self.refuse(format!("OBJECT_MOTION flags {flags:#x}: a direction into the node's frame (0x20000)"));
             return;
         }
+        let r3 = |z: &Zanim, o: usize| {
+            let s = &z.anims[a].seq;
+            [rdf(s, o), rdf(s, o + 4), rdf(s, o + 8)]
+        };
+        let w3 = |z: &mut Zanim, o: usize, v: [f32; 3]| {
+            let s = &mut z.anims[a].seq;
+            for (k, x) in v.iter().enumerate() {
+                wrf(s, o + 4 * k, *x);
+            }
+        };
+        // four draws, each `v[i] + r[i] * Rand01()` in turn
+        let draws = |z: &mut Zanim, host: &mut dyn Host, v: usize, r: usize| -> Option<[f32; 4]> {
+            let mut o = [0.0f32; 4];
+            for (k, x) in o.iter_mut().enumerate() {
+                let Some(d) = host.rand(z) else {
+                    z.refuse("OBJECT_MOTION's random heading (rand)".into());
+                    return None;
+                };
+                let s = &z.anims[a].seq;
+                *x = rdf(s, v + 4 * k) + rdf(s, r + 4 * k) * (d as f32 * 4.656613e-10f32);
+            }
+            Some(o)
+        };
+        let mut spread: Option<([f32; 3], f32, f32)> = None;
+        if spread_off > 0 {
+            let v = pc + spread_off as usize;
+            let Some(d) = draws(self, host, v, v + 16) else { return };
+            spread = Some((heading_to_dir(d[0], d[1]), d[2], d[3]));
+        }
+        let vel_rand = pc + rd16(&self.anims[a].seq, pc + 0x20) as i16 as isize as usize;
+        let vr = |z: &Zanim, k: usize| rdf(&z.anims[a].seq, vel_rand + 4 * k);
+        let set_va = |z: &mut Zanim, d: [f32; 3], s: f32, t: f32| {
+            w3(z, pc + 0x24, vmul(d, s));
+            w3(z, pc + 0x30, vmul(d, t));
+        };
         if flags & 8 != 0 {
+            if flags & 0x1000 != 0 {
+                if let Some(arg) = self.arg_pnt(a, 7) {
+                    match spread {
+                        Some((sd, sa, sb)) => {
+                            let p = vadd(arg, sd);
+                            set_va(self, p, vr(self, 2) + sa, vr(self, 3) + sb);
+                        }
+                        None => set_va(self, arg, vr(self, 2), vr(self, 3)),
+                    }
+                }
+            } else if flags & (0x2000 | 0x4000) != 0 {
+                if let Some(arg) = self.arg_pnt(a, 6) {
+                    let mut d = arg;
+                    if flags & 0x8000 != 0 {
+                        d = normalize(d);
+                    }
+                    if flags & 0x4000 != 0
+                        && let Some(plane) = self.arg_pnt(a, 7)
+                    {
+                        d = reflect(d, plane);
+                    }
+                    match spread {
+                        Some((sd, sa, sb)) => {
+                            let e = vmul(sd, vlen(d));
+                            let d = vadd(d, e);
+                            set_va(self, d, vr(self, 2) + sa, vr(self, 3) + sb);
+                        }
+                        None => set_va(self, d, vr(self, 2), vr(self, 3)),
+                    }
+                }
+            } else if rf != 0
+                && let Some(r) = self.get_node(host, a, rf, false)
+            {
+                let Some(d) = dir_through(host, r, r3(self, pc + 0x54)) else {
+                    self.refuse("OBJECT_MOTION: a direction through a node without its world matrix".into());
+                    return;
+                };
+                match spread {
+                    Some((sd, sa, sb)) => set_va(self, vadd(d, sd), vr(self, 2) + sa, vr(self, 3) + sb),
+                    None => set_va(self, d, vr(self, 2), vr(self, 3)),
+                }
+            }
+            let s = &mut self.anims[a].seq;
+            let v: Vec<u8> = s[pc + 0x24..pc + 0x3C].to_vec();
+            s[pc + 0x3C..pc + 0x54].copy_from_slice(&v);
+        }
+        if flags & 0x10 != 0 {
+            let hr = pc + rd16(&self.anims[a].seq, pc + 0x22) as i16 as isize as usize;
+            let Some(h) = draws(self, host, vel_rand, hr) else { return };
+            let dir = heading_to_dir(h[0], h[1]);
+            w3(self, pc + 0x54, dir);
+            let mut d = dir;
+            if rf != 0
+                && let Some(r) = self.get_node(host, a, rf, false)
+            {
+                let Some(x) = dir_through(host, r, d) else {
+                    self.refuse("OBJECT_MOTION: a heading through a node without its world matrix".into());
+                    return;
+                };
+                d = x;
+            }
+            match spread {
+                Some((sd, sa, sb)) => set_va(self, vadd(sd, d), h[2] + sa, h[3] + sb),
+                None => set_va(self, d, h[2], h[3]),
+            }
             let s = &mut self.anims[a].seq;
             let v: Vec<u8> = s[pc + 0x24..pc + 0x3C].to_vec();
             s[pc + 0x3C..pc + 0x54].copy_from_slice(&v);
@@ -2068,26 +2305,47 @@ impl Zanim {
             wrf(s, pc + 0x4C, y);
         }
         if flags & 0x100 != 0 {
-            let q0 = rd16(&self.anims[a].seq, pc + 0x76) as usize;
+            let q0 = rd16(&self.anims[a].seq, pc + 0x76) as i16 as isize as usize;
             let s = &mut self.anims[a].seq;
             let v: Vec<u8> = s[pc + q0..pc + q0 + 12].to_vec();
             s[pc + q0 + 24..pc + q0 + 36].copy_from_slice(&v);
-            let Some(n) = self.get_node(host, a, node, false) else { return };
-            let Some(q) = host.rotation(n) else {
+            // GetRotation(CPnt3D *): the matrix's Euler angles into cmd->rot
+            let Some(m) = host.matrix(n) else {
                 self.refuse("OBJECT_MOTION spinning a node the host keeps no matrix for".into());
                 return;
             };
-            // GetRotation(CPnt3D *): the rotation's three-float form into cmd->rot -- refused
-            let _ = q;
-            self.refuse("OBJECT_MOTION's spin (GetRotation into a CPnt3D)".into());
+            w3(self, pc + 0x68, to_euler(&m));
+        }
+        if flags & (0x200 | 0x400) != 0 {
+            let q0 = rd16(&self.anims[a].seq, pc + 0x74) as i16 as isize as usize;
+            let s = &mut self.anims[a].seq;
+            let v: Vec<u8> = s[pc + q0..pc + q0 + 4].to_vec();
+            s[pc + q0 + 8..pc + q0 + 12].copy_from_slice(&v);
+        }
+        if flags & 0x800 != 0
+            && let Some(arg) = self.arg_pnt(a, 6)
+        {
+            let k = rdf(&self.anims[a].seq, pc + 0x18);
+            let v = vadd(r3(self, pc + 0x3C), vmul(arg, k));
+            w3(self, pc + 0x3C, v);
+        }
+        if flags & 0x10000 != 0 {
+            let q0 = rd16(&self.anims[a].seq, pc + 0x78) as i16 as isize as usize;
+            let s = &mut self.anims[a].seq;
+            let v: Vec<u8> = s[pc + q0..pc + q0 + 12].to_vec();
+            s[pc + q0 + 24..pc + q0 + 36].copy_from_slice(&v);
         }
     }
 
-    /// `zAnimObjectMotionTick`: the node flown one step, the ground (0x40) bouncing it -- lane
-    /// M14: ftsGetAltitudeApprox under it (the host's `ground`), sized by its box through its
-    /// matrix, the bounce off the ground's normal by the record's elasticity -- and its velocity
-    /// stepped, gravity's (2) drag by ZAnim's InvExp table. Walls (0x80), a surface list, a bounce's
-    /// sequence or sound, the spin, roll and scale refused.
+    /// `zAnimObjectMotionTick`: the node flown one step, the ground (0x40) and the walls (0x80)
+    /// bouncing it -- lane M14: ftsGetAltitudeApprox under it (the host's `ground`), sized by its box
+    /// through its matrix, the bounce off the ground's normal by the record's elasticity; lane M15:
+    /// the walls (`CWorld::GetIntersect` from the node to its step's end, the host's `intersect`:
+    /// a fall steeper than its sideways travel tests the ground, else the walls), the surfaces' list
+    /// (an elasticity and a sound by the hit's material), the bounce's sound (0x20: the host's
+    /// `motion_sound`) -- and its velocity stepped, gravity's (2) drag by ZAnim's InvExp table; then
+    /// the spin (0x100: the quaternion turned by YXZ angles), the roll from its travel (0x200) or its
+    /// velocity (0x400: Euler angles) and the scale (0x10000). A bounce's sequence refused.
     fn motion_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;
@@ -2108,23 +2366,43 @@ impl Zanim {
         }
         let mut left = step;
         let mut vel_step = step;
+        let mut delta = [0.0f32; 3];
         if flags & (8 | 0x10 | 0x800) != 0 {
             let s = &self.anims[a].seq;
-            let r3 = |o: usize| [rdf(s, pc + o), rdf(s, pc + o + 4), rdf(s, pc + o + 8)];
-            let mut vel = r3(0x3C);
-            let mut acc = r3(0x48);
+            let r3 = |o: usize| [rdf(s, o), rdf(s, o + 4), rdf(s, o + 8)];
+            let mut vel = r3(pc + 0x3C);
+            let mut acc = r3(pc + 0x48);
             let (gravity, drag, bounce0, probe0) = (rdf(s, pc + 0x10), rdf(s, pc + 0x14), rdf(s, pc + 0x60), rdf(s, pc + 0x64));
-            let (seq0, surf_count, surfaces) = (s[pc + 0xA], s[pc + 0x1D] as i8, rd16(s, pc + 0x1E) as i16);
+            let (seq0, sound0, fade0) = (s[pc + 0xA], s[pc + 0xB], rdf(s, pc + 0xC));
+            let (surf_count, surfaces) = (s[pc + 0x1D] as i8, rd16(s, pc + 0x1E) as i16);
+            // the surfaces' list: (material, sound, sequence, a fade, an elasticity)
+            let surf: Vec<Surface> = if surfaces > 0 {
+                (0..surf_count.max(0) as usize)
+                    .map(|i| {
+                        let o = pc + surfaces as usize + 12 * i;
+                        let w = rd32(s, o);
+                        Surface {
+                            material: w >> 2 & 0xFF,
+                            sound: (w >> 10 & 0xFF) as u8,
+                            seq: (w >> 18 & 0xFF) as u8,
+                            fade: (w & 1 != 0).then(|| rdf(s, o + 4)),
+                            bounce: (w & 2 != 0).then(|| rdf(s, o + 8)),
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let find = |m: u32| surf.iter().find(|x| x.material == m).cloned();
+            let characters = flags & 0x40000 != 0;
             // delta = cmd->cur_vel * left, before the ground's test
-            let mut delta = vmul(vel, left);
-            let mut hit_ground = false;
-            // CPnt3D pos(0, 0, 0) unless the ground is tested: the node's own row 3
+            delta = vmul(vel, left);
+            let (mut hit_ground, mut hit_wall) = (false, false);
+            let (mut surf_a, mut surf_b): (Option<Surface>, Option<Surface>) = (None, None);
+            let mut speed = 0.0f32;
+            // CPnt3D pos: the node's own row 3
             let mut pos = host.position(n);
             if flags & (0x40 | 0x80) != 0 {
-                if flags & 0x80 != 0 {
-                    self.refuse("OBJECT_MOTION against walls (GetIntersect)".into());
-                    return true;
-                }
                 // the node's box through its matrix: half its height, the probe a part of it
                 let (Some(bb), Some(m)) = (host.bbox(n), host.matrix(n)) else {
                     self.refuse("OBJECT_MOTION on a node whose box or matrix the host has not".into());
@@ -2141,7 +2419,11 @@ impl Zanim {
                 while left > 0.01 {
                     let mut moved = false;
                     let mut stop = false;
-                    let steep = false;
+                    let mut steep = false;
+                    let xz = delta[0] * delta[0] + delta[2] * delta[2];
+                    if flags & 0x80 != 0 && (delta[1] >= 0.0 || xz > delta[1] * delta[1] || xz > 0.1) {
+                        steep = true;
+                    }
                     if flags & 0x40 != 0 && vel[1] < 0.0 && !steep {
                         moved = true;
                         let hit = match host.ground(n, pos, half) {
@@ -2152,7 +2434,7 @@ impl Zanim {
                             }
                         };
                         match hit {
-                            Some((hp, norm, false)) => {
+                            Some((hp, norm, false, material)) => {
                                 let hy = hp[1] + probe;
                                 if pos[1] < hy - probe {
                                     done = true;
@@ -2161,10 +2443,8 @@ impl Zanim {
                                     delta = [0.0; 3];
                                 } else if hy >= pos[1] + delta[1] {
                                     hit_ground = true;
-                                    if surfaces > 0 && surf_count > 0 {
-                                        self.refuse("OBJECT_MOTION's surface list".into());
-                                        return true;
-                                    }
+                                    speed = vlen(vel);
+                                    surf_a = find(material);
                                     let len = vlen(vel);
                                     if len == 0.0 {
                                         self.refuse("OBJECT_MOTION's bounce at rest (Normalize leaves its out unwritten)".into());
@@ -2178,7 +2458,7 @@ impl Zanim {
                                     };
                                     left *= 1.0 - (hy - pos[1]) / delta[1];
                                     vel = reflect(vel, norm);
-                                    let mut bounce = bounce0;
+                                    let mut bounce = surf_a.as_ref().and_then(|x| x.bounce).unwrap_or(bounce0);
                                     if bounce < 1.0 {
                                         bounce = (1.0 - bounce) * cosine;
                                         vel = vmul(vel, 1.0 - bounce);
@@ -2205,17 +2485,78 @@ impl Zanim {
                             }
                         }
                     }
-                    let _ = stop;
+                    if !done && (flags & 0x80 != 0 || steep) && !stop {
+                        moved = true;
+                        let to = vadd(pos, delta);
+                        let hit = match host.intersect(self, n, pos, to, characters) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                self.refuse(format!("OBJECT_MOTION's walls: {e}"));
+                                return true;
+                            }
+                        };
+                        match hit {
+                            Some(h) if !h.liquid => {
+                                let y0 = vel[1];
+                                hit_wall = true;
+                                surf_b = find(h.material);
+                                if flags & 0x20 != 0 {
+                                    speed = vlen(vel);
+                                }
+                                vel = reflect(vel, h.norm);
+                                let bounce = surf_b.as_ref().and_then(|x| x.bounce).unwrap_or(bounce0);
+                                vel = vmul(vel, bounce);
+                                let to_hit = vsub(h.pos, pos);
+                                let th = vlen(to_hit);
+                                left *= 1.0 - th / vlen(delta);
+                                let mut tt = 1.0 - half / th;
+                                if tt > 1.0 {
+                                    tt = 1.0;
+                                }
+                                pos = vadd(pos, vmul(to_hit, tt));
+                                let len_acc = vlen(acc);
+                                let len_vel = vlen(vel);
+                                if h.norm[1] > 0.3 && y0 <= 0.0 && len_vel < 0.08 * len_acc {
+                                    done = true;
+                                    delta = [0.0; 3];
+                                } else {
+                                    delta = vmul(vel, left);
+                                    if h.norm[1] > 0.3 {
+                                        vel_step = left;
+                                        acc[1] = gravity * SET_GRAVITY;
+                                    }
+                                }
+                            }
+                            _ => left = 0.0,
+                        }
+                    }
                     if !moved {
                         left = 0.0;
                     }
                 }
             }
-            let to = [pos[0] + delta[0], pos[1] + delta[1], pos[2] + delta[2]];
+            let to = vadd(pos, delta);
             host.set_position(n, to);
-            if hit_ground && seq0 != 0 {
-                self.refuse("OBJECT_MOTION's bounce sequence".into());
-                return true;
+            if hit_ground || hit_wall {
+                let sf = surf_a.clone().or(surf_b.clone());
+                if sf.as_ref().is_some_and(|x| x.seq != 0) || seq0 != 0 {
+                    self.refuse("OBJECT_MOTION's bounce sequence".into());
+                    return true;
+                }
+                if flags & 0x20 != 0 {
+                    let snd = match &sf {
+                        Some(x) if x.sound != 0 => x.sound,
+                        _ => sound0,
+                    };
+                    if snd != 0 {
+                        let fade = sf.as_ref().and_then(|x| x.fade).unwrap_or(fade0);
+                        let mut vol = 1.0f32;
+                        if !(fade < 0.0) && speed < fade {
+                            vol = speed / fade;
+                        }
+                        host.motion_sound(self, a, snd as usize, to, vol);
+                    }
+                }
             }
             if flags & 2 != 0 && vel[1] < 0.0 {
                 let e = inv_exp(vel[1] * drag);
@@ -2233,8 +2574,82 @@ impl Zanim {
                 wrf(s, pc + 0x48 + 4 * k, acc[k]);
             }
         }
+        if flags & 0x100 != 0 {
+            let o = pc + rd16(&self.anims[a].seq, pc + 0x76) as i16 as isize as usize;
+            let s = &self.anims[a].seq;
+            let r = vmul([rdf(s, o + 24), rdf(s, o + 28), rdf(s, o + 32)], step);
+            let Some(cur) = host.rotation(n) else {
+                self.refuse("OBJECT_MOTION spinning a node the host keeps no matrix for".into());
+                return true;
+            };
+            let d = make_yxz_rot(r[1], r[0], r[2]);
+            let q = quat_normalize(quat_mul(&cur, &d));
+            host.set_rotation(n, q);
+            let s = &mut self.anims[a].seq;
+            for k in 0..3 {
+                let v = rdf(s, o + 24 + 4 * k) + rdf(s, o + 12 + 4 * k) * step;
+                wrf(s, o + 24 + 4 * k, v);
+            }
+        }
+        if flags & 0x200 != 0 {
+            let o = pc + rd16(&self.anims[a].seq, pc + 0x74) as i16 as isize as usize;
+            let s = &self.anims[a].seq;
+            let a2 = rdf(s, o + 8);
+            let r = [a2 * delta[2], 0.0, -(a2 * delta[0])];
+            if !self.roll(host, a, n, pc, r) {
+                return true;
+            }
+        }
+        if flags & 0x400 != 0 {
+            let o = pc + rd16(&self.anims[a].seq, pc + 0x74) as i16 as isize as usize;
+            let s = &self.anims[a].seq;
+            let a2 = rdf(s, o + 8);
+            let d = normalize([rdf(s, pc + 0x3C), rdf(s, pc + 0x40), rdf(s, pc + 0x44)]);
+            let r = [step * (a2 * d[2]), 0.0, -(step * (a2 * d[0]))];
+            if !self.roll(host, a, n, pc, r) {
+                return true;
+            }
+            let s = &mut self.anims[a].seq;
+            let v = rdf(s, o + 8) + rdf(s, o + 4) * step;
+            wrf(s, o + 8, v);
+        }
+        if flags & 0x10000 != 0 {
+            let o = pc + rd16(&self.anims[a].seq, pc + 0x78) as i16 as isize as usize;
+            let Some(sc) = host.scale(n) else {
+                self.refuse("OBJECT_MOTION scaling a node the host keeps no matrix for".into());
+                return true;
+            };
+            let s = &self.anims[a].seq;
+            let sc = vadd(sc, vmul([rdf(s, o + 24), rdf(s, o + 28), rdf(s, o + 32)], step));
+            host.set_scale(n, sc);
+            let s = &mut self.anims[a].seq;
+            for k in 0..3 {
+                let v = rdf(s, o + 24 + 4 * k) + rdf(s, o + 12 + 4 * k) * step;
+                wrf(s, o + 24 + 4 * k, v);
+            }
+        }
         host.motion_after(self, pc);
         done
+    }
+
+    /// OBJECT_MOTION's roll: `cmd->rot.Add(&r, &cmd->rot)`, `node->SetRotation(&cmd->rot)` (the
+    /// Euler angles into the matrix's 3x3 part).
+    fn roll(&mut self, host: &mut dyn Host, a: usize, n: NodeId, pc: usize, r: [f32; 3]) -> bool {
+        let s = &mut self.anims[a].seq;
+        let rot: [f32; 3] = std::array::from_fn(|k| rdf(s, pc + 0x68 + 4 * k) + r[k]);
+        for (k, x) in rot.iter().enumerate() {
+            wrf(s, pc + 0x68 + 4 * k, *x);
+        }
+        let Some(mut m) = host.matrix(n) else {
+            self.refuse("OBJECT_MOTION rolling a node the host keeps no matrix for".into());
+            return false;
+        };
+        set_rotate(&mut m, rot);
+        if !host.set_matrix(n, m) {
+            self.refuse("OBJECT_MOTION rolling a node the host keeps no matrix for".into());
+            return false;
+        }
+        true
     }
 
     /// `zAnimObjectMotionFromToTick`: the timing and the translation.
