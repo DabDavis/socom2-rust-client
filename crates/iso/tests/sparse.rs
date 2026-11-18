@@ -5,13 +5,16 @@ use iso::{Iso, Source, Sparse};
 use std::io;
 
 fn image() -> Option<std::fs::File> {
-    let path = std::env::var("SOCOM_ISO").unwrap_or_else(|_| "../../run/socom.iso".into());
+    // the claude-socom checkout's disc symlink, as the other disc tests use
+    let path = std::env::var("SOCOM_ISO")
+        .unwrap_or_else(|_| "../../../SCUS-97275 (1.02).iso".into());
     match std::fs::File::open(&path) {
         Ok(f) => Some(f),
-        Err(_) => {
-            eprintln!("SKIPPED: no disc image at {path}");
+        Err(e) if std::env::var_os("SIM_ALLOW_SKIP").is_some() => {
+            eprintln!("SKIPPED: no disc image at {path} ({e})");
             None
         }
+        Err(e) => panic!("no disc image at {path} ({e}); set SOCOM_ISO, or SIM_ALLOW_SKIP=1"),
     }
 }
 
@@ -57,7 +60,14 @@ fn listing_through_the_cache_equals_the_file() {
 fn reads_through_the_cache_equal_the_file() {
     let Some(mut f) = image() else { return };
     let mut direct = Iso::from_source(f.try_clone().unwrap()).unwrap();
-    let e = direct.find("WORDS.TXT").unwrap().clone();
+    // a file on the disc big enough for a read that straddles chunks
+    let e = direct
+        .entries()
+        .iter()
+        .filter(|e| e.size > 300_000)
+        .min_by_key(|e| e.size)
+        .expect("a file over 300 KB on the disc")
+        .clone();
     let want = direct.read_entry(&e).unwrap();
     let mut s = Sparse::new(f.size().unwrap());
     // a read that straddles chunks and starts mid-chunk
