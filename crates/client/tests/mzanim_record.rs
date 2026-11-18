@@ -21,6 +21,8 @@ struct Run {
     walks: usize,
     agreed: usize,
     lines: usize,
+    in_order: usize,
+    deferred: usize,
     inst_eq: usize,
     inst_bad: usize,
     post_eq: usize,
@@ -64,6 +66,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         walks: rec.len(),
         agreed: 0,
         lines: 0,
+        in_order: 0,
+        deferred: 0,
         inst_eq: 0,
         inst_bad: 0,
         post_eq: 0,
@@ -103,6 +107,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
             }
         }
     }
+    r.in_order = m.stats.in_order;
+    r.deferred = m.stats.deferred;
     r.p = m.pstats.clone();
     r.r = m.rstats.clone();
     r.z = m.zstats.clone();
@@ -134,6 +140,17 @@ fn mzanim_record() {
             r.agreed, r.walks, r.lines, r.inst_eq, r.inst_bad, r.post_eq, r.post_bad, r.err
         );
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        // lane M13: the game's acts (an activation, a stop) made where the record's walk has them,
+        // the activations in the record's task order -- every line in the walk's order
+        println!("{d}: {} of {} lines in the walk's order, {} acts of the game made mid-walk", r.in_order, r.lines, r.deferred);
+        assert_eq!(r.in_order, r.lines, "{d}: the walk's order");
+        if r.deferred > 0 {
+            unsafe { std::env::set_var("MZ_NC", "actfirst") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control actfirst: {} of {} lines in the walk's order", n.in_order, n.lines);
+            assert!(n.in_order < n.lines, "{d}: the actfirst control should differ");
+        }
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
         println!("{d}: held to the first shot {:?} ({} frames past it not held)", r.hold, r.unheld);
@@ -192,11 +209,25 @@ fn mzanim_record() {
                 println!("{d}: negative control infalse: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
                 assert!(n.agreed < n.walks, "{d}: the infalse control should diverge");
                 assert!(z.jb_picks > 0 && z.jb_weights.0 > 0 && z.jb_place.0 > 0, "{d}: the jukebox's picks");
-                // negative controls: each pick's draw one place early; the weights zero (lane M11's port)
-                for nc in ["jbplace", "jbzero"] {
+                // lane M13: the mission's sound list computed (no sound fed), the sound-group picks
+                // split by caller (the vocal queue's after the jukebox)
+                println!(
+                    "{d}: jukebox (M13): {} sounds fed, {} entries without a sound played, {} pick windows split ({} vocal picks, {} jukebox places computed in them)",
+                    z.jb_sounds_fed, z.jb_sounds_none, z.jb_picks_split, z.jb_vocal, z.jb_place_picks
+                );
+                assert!(z.jb_sounds_fed == 0 && z.jb_sounds_none > 0, "{d}: the sound list");
+                assert!(z.jb_picks_split > 0 && z.jb_vocal > 0, "{d}: the picks' split");
+                // negative controls: each pick's draw one place early; the weights zero (lane M11's
+                // port); every jukebox name a sound (lane M12's); every pick before the jukebox
+                for nc in ["jbplace", "jbzero", "sndall", "pickall"] {
+                    if nc == "pickall" && z.jb_place_picks == 0 {
+                        // no jukebox draw in a window with the vocal queue's picks (rec20v to its first shot)
+                        println!("{d}: negative control pickall: no jukebox draw in a split window");
+                        continue;
+                    }
                     unsafe { std::env::set_var("MZ_NC", nc) };
                     let n = run(dir, false, false).unwrap();
-                    let bad = n.z.jb.1 + n.z.jb_after.1 + n.z.jb_weights.1 + n.z.jb_state.1;
+                    let bad = n.z.jb.1 + n.z.jb_after.1 + n.z.jb_weights.1 + n.z.jb_state.1 + n.z.jb_place.1;
                     println!("{d}: negative control {nc}: jukebox ticks {} draws differ, {} states after, {} weights, {} before", n.z.jb.1, n.z.jb_after.1, n.z.jb_weights.1, n.z.jb_state.1);
                     assert!(bad > 0, "{d}: the {nc} control should differ");
                 }

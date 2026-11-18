@@ -1450,11 +1450,22 @@ impl System {
             src.set_byte(off::GOOD_POS, 0);
         }
         let scale = |v: [f32; 3], k: f32| [v[0] * k, v[1] * k, v[2] * k];
+        // CPnt3D::Normalize (a zero vector left as it is)
         let normalize = |v: [f32; 3]| {
             let (x, y, z) = (v[0] * v[0], v[1] * v[1], v[2] * v[2]);
             let l = ((x + y) + z).sqrt();
+            if l == 0.0 {
+                return v;
+            }
             let q = 1.0 / l;
             [v[0] * q, v[1] * q, v[2] * q]
+        };
+        // CPnt3D::Reflect(n): n * (-2 * Dot(v, n)), then v added (lane M13: a hit's spray off the
+        // surface, the round's direction reflected in the hit's normal)
+        let reflect = |v: [f32; 3], n: [f32; 3]| {
+            let d = (v[0] * n[0] + v[1] * n[1]) + v[2] * n[2];
+            let k = -2.0 * d;
+            [n[0] * k + v[0], n[1] * k + v[1], n[2] * k + v[2]]
         };
         let velocity = |flag_vel: u32, flag_dir: u32, flag_plane: u32, norm: u32, base: usize| -> Result<Option<[f32; 3]>, String> {
             if flags2 & flag_vel != 0 {
@@ -1462,17 +1473,20 @@ impl System {
             }
             if flags2 & flag_dir != 0 {
                 let Some(a) = arg_pnt(6) else { return Ok(None) };
-                let v = if flags2 & norm != 0 { normalize(a) } else { a };
-                if flags2 & flag_plane != 0 && arg_pnt(7).is_some() {
-                    return Err("PARTICLE_SOURCE's reflected velocity is not modelled".into());
+                let mut v = if flags2 & norm != 0 { normalize(a) } else { a };
+                if flags2 & flag_plane != 0 && let Some(p) = arg_pnt(7) {
+                    v = reflect(v, p);
                 }
                 return Ok(Some(scale(v, f(base))));
             }
             if flags2 & flag_plane != 0 {
-                if arg_pnt(6).is_some() {
-                    return Err("PARTICLE_SOURCE's reflected velocity is not modelled".into());
+                let Some(a) = arg_pnt(6) else { return Ok(None) };
+                let v = if flags2 & norm != 0 { normalize(a) } else { a };
+                let mut v = scale(v, f(base));
+                if let Some(p) = arg_pnt(7) {
+                    v = reflect(v, p);
                 }
-                return Ok(None);
+                return Ok(Some(v));
             }
             Ok(None)
         };

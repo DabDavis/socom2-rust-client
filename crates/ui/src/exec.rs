@@ -271,6 +271,8 @@ pub struct Zanim {
     pub valves: Vec<Valve>,
     tasks: Vec<Task>,
     task_at: usize,
+    /// Inside the host's `before_task` (lane M13: the game's code acting mid-walk).
+    in_walk: bool,
     cur_set: Option<usize>,
     pub cur_anim: Option<usize>,
     /// `m_CurSeq`: the current sequence's offset in the current anim's data.
@@ -724,9 +726,11 @@ impl Zanim {
             return None;
         }
         if index == 250 {
+            // CZAnimArgList::GetNode(250): the first TYPE_NODE (3) argument (lane M13: a muzzle's
+            // fire node, a ripple's water node -- and a called anim's copies of them)
             return self.anims[a].args.as_ref().and_then(|l| {
                 l.iter().find_map(|x| match x {
-                    Arg::Node(250, n) => Some(*n),
+                    Arg::Node(3, n) => Some(*n),
                     _ => None,
                 })
             });
@@ -909,7 +913,11 @@ impl Zanim {
         match self.tasks.iter().position(|o| priority < o.priority) {
             Some(i) => {
                 self.tasks.insert(i, t);
-                if i < self.task_at {
+                // a task put before the walk's place (the current task's too: lane M13, the game's
+                // code activating an anim mid-walk) is not reached in this walk
+                if i <= self.task_at && self.in_walk {
+                    self.task_at += 1;
+                } else if i < self.task_at {
                     self.task_at += 1;
                 }
             }
@@ -924,9 +932,14 @@ impl Zanim {
         while self.task_at < self.tasks.len() {
             let t = self.tasks[self.task_at].clone();
             if !t.remove {
+                // lane M13: the host may act for the game's code here (an activation, a stop): the
+                // walk's place kept on this task (add_task), its removal re-read
+                self.in_walk = true;
                 host.before_task(self, t.anim);
+                self.in_walk = false;
             }
-            let done = t.remove || self.tick(host, t.anim, dt);
+            let remove = self.tasks[self.task_at].remove;
+            let done = remove || self.tick(host, t.anim, dt);
             if done {
                 self.tasks.remove(self.task_at);
             } else {

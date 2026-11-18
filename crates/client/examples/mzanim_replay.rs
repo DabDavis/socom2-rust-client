@@ -184,8 +184,12 @@ fn main() {
         z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
     );
     println!(
-        "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}, {} sounds unresolved (fed)",
-        z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed
+        "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}, {} sounds unresolved fed, {} entries without a sound played (computed: the sound list)",
+        z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed, z.jb_sounds_none
+    );
+    println!(
+        "[mz] lane M13: sound-group pick windows split by caller {} ({} vocal-queue picks after the jukebox); the game's acts made mid-walk {}; activations given [ms] Aa's arguments {}, node arguments placed before their tasks {} (fed); sources' game nodes placed {} (fed), this side's nodes {}/{} equal to [pt] N",
+        z.jb_picks_split, z.jb_vocal, m.stats.deferred, m.stats.aa_used, m.stats.node_args_fed, m.pstats.node_fed, m.pstats.node_eq, m.pstats.node_eq + m.pstats.node_bad
     );
     for l in &z.first {
         println!("[mz]   {l}");
