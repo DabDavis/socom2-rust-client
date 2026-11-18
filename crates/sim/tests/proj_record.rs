@@ -25,6 +25,9 @@
 //! head ray each such SEAL's HandleDamageExplosive registers the next frame (buffer 64, the SEAL
 //! ignored). Controls: a SEAL's limb stopping the blast, the cells' lists in the entity order, the
 //! far end at the node's place.
+//! Lane S31: on a record that poses every SEAL (s30-weapon-8) the flights' rays, the next hits' rays and
+//! the altitudes are answered whole with the SEALs' bodies in the grid (`common::chars`): nothing fed;
+//! control: the bodies left out. The others keep the fed hits above.
 //! Negative controls (`sim::proj::set_control`): the first hit undamped, a liquid stopping the shot,
 //! the fuse run from the launch frame -- each must differ, the frame reported.
 mod common;
@@ -132,6 +135,10 @@ struct Report {
     /// (lane S28) a flight's ray hits on the SEALs' limbs and weapons, the record's (fed)
     ray_hits_fed: usize,
     alt_hits_fed: usize,
+    /// (lane S31) on a record with every SEAL posed (`common::chars`): the rays', next hits' and
+    /// altitudes' whole answers computed -- the world's and the SEALs' bodies' -- and the hits on bodies
+    body_sets: usize,
+    body_hits: usize,
     freed: usize,
     bounces: u32,
     rests: u32,
@@ -186,6 +193,28 @@ struct Ctx<'a> {
     vu0: sim::body::Vu0,
     mats: &'a sim::material::Materials,
     k: &'a dyn Fn(u8) -> Option<ProjK>,
+    /// (lane S31) the bodies and the record's frames as `common::chars` reads them; `no_bodies` the
+    /// negative control (the bodies left out)
+    bodies: Option<&'a common::chars::Bodies>,
+    lf: &'a [common::chars::LogFrame],
+    no_bodies: bool,
+}
+
+/// (lane S31) a line's whole answer with the SEALs' bodies in the grid (`common::chars`): the bodies as
+/// the frame before's end left them, or this frame's after the entity ticks (the line's place); none
+/// without the bodies. The count of hits on a body comes back too.
+fn body_hits(cx: &mut Ctx, fi: usize, k: usize, set: &Set, kind: u8, cam: Option<bool>) -> Option<(Vec<Hit>, usize)> {
+    let b = cx.bodies?;
+    let lf = &cx.lf[fi];
+    let lp = &cx.lf[fi.checked_sub(1)?];
+    let at = if lf.di_late[k] { lf } else { lp };
+    let nodes = if cx.no_bodies { vec![] } else { b.nodes(at, Default::default()).ok()?? };
+    cx.col.set_chars(nodes);
+    let line = collide::DiLine { kind, set: set.clone(), hits: vec![], cam };
+    let h = b.walk(&mut cx.col, &mut cx.vu0, &line, lf.di_s[k], true);
+    let n = h.iter().filter(|x| b.owner(&cx.col, x).is_some()).count();
+    cx.col.set_chars(vec![]);
+    Some((h, n))
 }
 
 fn to_phit(h: &Hit, mats: &sim::material::Materials) -> PHit {
@@ -289,9 +318,19 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                     let mut s: Set = d.set.clone();
                     s.tail = *tail;
                     s.tip = *tip;
+                    r.hits_n += 1;
+                    if let Some((h, nb)) = body_hits(cx, fi, i, &s, b'B', d.cam) {
+                        r.body_sets += 1;
+                        r.body_hits += nb;
+                        if same_hits(&h, &d.hits) {
+                            r.hits_same += 1;
+                        } else if !cx.no_bodies {
+                            diff(&mut r, f.n, format!("the ray's hits (the bodies computed): {} here, {} the port's", h.len(), d.hits.len()));
+                        }
+                        hits = h.iter().map(|h| to_phit(h, cx.mats)).collect();
+                    } else {
                     let mut sets = [s];
                     cx.col.batch(&mut cx.vu0, &mut sets, &[std::ptr::null()]);
-                    r.hits_n += 1;
                     // (lane S28) a hit on a node the mission made -- a SEAL's limb or held weapon (no
                     // character polygons here) -- is the record's: fed into the flight, the world's
                     // hits held to the rest
@@ -330,6 +369,7 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                         );
                     }
                     hits = sets[0].hits.iter().map(|h| to_phit(h, cx.mats)).collect();
+                    }
                 }
                 Reg::Prox { at, radius } => {
                     r.prox += 1;
@@ -387,6 +427,7 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                     );
                 }
                 Reg::Next { tail, node } => {
+                    let mut continue_next = false;
                     r.nexts += 1;
                     let i = (0..f.di.len()).find(|&i| {
                         !claimed[i]
@@ -428,6 +469,24 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                             // (OnWeaponHit, HandleDamageExplosive) shows as its head's ray from the
                             // blast's point the next frame (buffer 64, the SEAL ignored)
                             let d = &f.di[i];
+                            if let Some((h, nb)) = body_hits(cx, fi, i, &d.set, b'B', d.cam) {
+                                r.body_sets += 1;
+                                r.body_hits += nb;
+                                r.next_hits += 1;
+                                if same_hits(&h, &d.hits) {
+                                    r.next_hits_same += 1;
+                                } else if !cx.no_bodies {
+                                    diff(&mut r, f.n, format!("the next hit's ray's hits (the bodies computed): {} here, {} the port's", h.len(), d.hits.len()));
+                                }
+                                let ph: Vec<PHit> = h.iter().map(|h| to_phit(h, cx.mats)).collect();
+                                if ph.iter().any(|x| x.material == cx.person) {
+                                    r.next_hits_person += 1;
+                                }
+                                let reached = p.check_hit(d.set.tail, d.set.tip, &ph, node, cx.mats);
+                                flashes.push((f.n + 1, d.set.tail, node.clone(), reached));
+                                continue_next = true;
+                            }
+                            if !continue_next {
                             let mut s: Set = d.set.clone();
                             let mut sets = [s.clone()];
                             cx.col.batch(&mut cx.vu0, &mut sets, &[std::ptr::null()]);
@@ -457,6 +516,7 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                             // ends it first, and both end it the same way)
                             let reached = p.check_hit(d.set.tail, d.set.tip, &ph, node, cx.mats);
                             flashes.push((f.n + 1, d.set.tail, node.clone(), reached));
+                            }
                         }
                         _ => diff(
                             &mut r,
@@ -489,6 +549,16 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                             continue;
                         };
                         claimed[i] = true;
+                        if let Some((h, nb)) = body_hits(cx, fi, i, &f.di[i].set, b'A', f.di[i].cam) {
+                            r.body_sets += 1;
+                            r.body_hits += nb;
+                            if same_hits(&h, &f.di[i].hits) {
+                                r.alts_same += 1;
+                            } else if !cx.no_bodies {
+                                diff(&mut r, f.n, format!("the altitude's hits under {:?} (the bodies computed)", a.at));
+                            }
+                            continue;
+                        }
                         let mut s = f.di[i].set.clone();
                         cx.col.altitude(&mut cx.vu0, &mut s, std::ptr::null());
                         // (lane S28) a blast over a SEAL: its limbs' and weapon's hits the record's
@@ -622,6 +692,18 @@ fn projectile_record() {
         };
         let text = String::from_utf8_lossy(&log);
         let frames = parse(&text);
+        // (lane S31) the bodies, where the record poses every SEAL (PLAT_POSE_TRACE=2); else the SEALs'
+        // hits are fed as before
+        let lf = common::chars::frames(&text);
+        assert_eq!(lf.len(), frames.len(), "{dir}: the frames");
+        let mut vu0b = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
+        let bodies = match common::chars::Bodies::load(common::chars::Disc { files: &mut files, ovl: &ovl, vu0: &mut vu0b }, &mut eng.assets, &world, &mats, &text, &lf) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                println!("  {dir}: the bodies not built ({e}): the SEALs' hits fed");
+                None
+            }
+        };
         // (lane S28) `[sim] Xg ... h <x y z> <mat> <flags> <owner> <node>`: the nodes with an owner
         let mut char_nodes = std::collections::HashSet::new();
         for l in text.lines().filter(|l| l.starts_with("[sim] Xg ")) {
@@ -646,6 +728,9 @@ fn projectile_record() {
             vu0: sim::body::Vu0::new(&ovl.ftscore).expect("VU0"),
             mats: &mats,
             k: &kof,
+            bodies: bodies.as_ref(),
+            lf: &lf,
+            no_bodies: false,
         };
         cx.col.materials = Some(&mats);
         let r = run(&frames, &mut cx);
@@ -672,6 +757,18 @@ fn projectile_record() {
             r.alts_same == r.alts && r.nexts_same == r.nexts && r.unclaimed == 0,
             "{dir}: the detonations"
         );
+        if cx.bodies.is_some() {
+            assert!(r.body_hits > 0 && r.ray_hits_fed == 0 && r.alt_hits_fed == 0 && r.next_hits_fed == 0, "{dir}: the bodies' hits computed");
+            cx.no_bodies = true;
+            let n = run(&frames, &mut cx);
+            cx.no_bodies = false;
+            println!(
+                "  negative control (the bodies left out): first {:?} refused {:?}",
+                n.first_diff.as_ref().map(|d| (d.0, &d.1[..d.1.len().min(200)])),
+                n.refused
+            );
+            assert!(n.first_diff.is_some() || n.refused.is_some(), "{dir}: the control (the bodies left out) made no difference");
+        }
         for (k, what) in [
             (1u8, "the first hit undamped"),
             (2, "a liquid stopping the shot"),

@@ -706,8 +706,10 @@ impl Cast {
             {
                 let n = at(&mut node, path);
                 n.set_flags(n.flags() | F_HAS_DI);
+                // (`new CDIBBox`: CDI's constructor inlines tag_DI_HEAD's -- the region and the count zeroed,
+                // bit 26 set and the three bits at 28 set to 4 -- then SetDIBBox's type 3: 0x44000003)
                 n.dis.push(nd::Di {
-                    head: [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0],
+                    head: [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0x44],
                     points: vec![],
                 });
             }

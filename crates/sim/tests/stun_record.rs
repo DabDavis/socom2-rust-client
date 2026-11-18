@@ -12,9 +12,13 @@
 //! TickStun's run-down every frame from the stun taken to its end (m_stunned, all seven values,
 //! m_am_stunned), the player's blind level, and the AI's gate (a Navy SEAL answers nothing past its
 //! group's abort: its senses unchanged).
-//! Fed: the head ray's far end (the SEAL's head: PartInSpace of the AI SEALs' pose), its hits on the
-//! SEALs' limbs and held weapons (no character polygons here) and each hit's owner (whose node
-//! holds it), the SEAL's place (`Xg` pos: equal to its S line, counted), the rand draws, the
+//! Lane S31: on a record that poses every SEAL (s30-weapon-8: `PLAT_POSE_TRACE=2`) the head ray's far
+//! end (`aipose::head_w` on this side's pose) and its whole answer -- the world's and the SEALs' bodies'
+//! hits (`common::chars`: the bones' boxes, the held rifle, the satchel PostSetupItems shows) -- are
+//! computed, each hit's owner too (whose tree holds it), and the walk runs on them; control: the bodies
+//! left out of the head ray. On the others (s28-weapon-7: `PLAT_POSE_TRACE=1`) the old way:
+//! Fed (those records): the head ray's far end, its hits on the SEALs' limbs and held weapons and each
+//! hit's owner (whose node holds it); fed everywhere: the SEAL's place (`Xg` pos: equal to its S line, counted), the rand draws, the
 //! controller's facing axis (`Xp` fwd: held to the SEAL's quaternion, counted), whether an AI SEAL is a
 //! Navy SEAL.
 //! Records: SOCOM_STUN_RECS (default ~/.cache/socom-sim/s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed, every older line equal -- and s28-weapon-7 when present:
@@ -265,6 +269,17 @@ struct Report {
     head_rays: usize,
     world_hits_same: usize,
     char_hits_fed: usize,
+    /// (lane S31) on a record with every SEAL posed (`common::chars`): the head ray's far end computed
+    /// (`aipose::head_w`, the frame before's pose) and equal; its whole answer -- the world's and the
+    /// bodies' hits -- computed and equal (sorted; in the port's order too: `order_same`); each hit's
+    /// owner computed (whose tree holds the node) against Xg's; the hits on bodies computed
+    tips: usize,
+    tips_same: usize,
+    hits_all_same: usize,
+    order_same: usize,
+    owners: usize,
+    owners_same: usize,
+    char_hits_computed: usize,
     /// the walk's verdicts equal, those blocked
     walks_same: usize,
     blocked: usize,
@@ -307,6 +322,12 @@ struct Ctx<'a> {
     mats: &'a sim::material::Materials,
     recovery: i32,
     player: Option<u32>,
+    /// (lane S31) the bodies (a record with every SEAL posed) and the record's frames as `common::chars`
+    /// reads them (each [di] line's asker and place); `no_bodies` the negative control: the bodies left
+    /// out of the head ray
+    bodies: Option<&'a common::chars::Bodies>,
+    lf: &'a [common::chars::LogFrame],
+    no_bodies: bool,
 }
 
 /// The SEALs' node names by id: the head ray's ignored node at an Xg line is the SEAL's own.
@@ -376,53 +397,132 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                     claimed[k] = true;
                     r.head_rays += 1;
                     let d = &f.di[k];
-                    // the world's hits computed (the SEAL's own node ignored by the set; the SEALs'
-                    // limbs and weapons the record's)
-                    let mut sets = [d.set.clone()];
-                    cx.col.batch(&mut cx.vu0, &mut sets, &[std::ptr::null()]);
-                    let key = |h: &Hit| (bits(h.pos), bits(h.norm), h.flags, h.index, h.node.clone());
-                    let theirs: Vec<_> = d.hits.iter().map(key).collect();
-                    let ours: Vec<_> = sets[0].hits.iter().map(key).collect();
-                    if ours.iter().all(|k| theirs.contains(k)) {
-                        r.world_hits_same += 1;
-                    } else {
-                        diff(&mut r, f.n, format!("SEAL {id}: the head ray's world hits differ"));
-                    }
-                    // the walk's hits in the record's order (Xg lists m_Intersects as the walk reads
-                    // them): each matched to the [di] line's, its material ours, its owner the record's
-                    let mut wh: Vec<WalkHit> = vec![];
-                    for (j, xh) in hits.iter().enumerate() {
-                        let Some(h) = d.hits.get(j) else {
-                            diff(&mut r, f.n, format!("SEAL {id}: Xg's hit {j} not in the head ray's line"));
-                            break;
+                    let wh: Vec<WalkHit> = if let Some(bodies) = cx.bodies {
+                        // (lane S31) every SEAL posed: the far end and the whole answer computed -- the bodies
+                        // as the frame before's end left them, or this frame's after the entity ticks (the
+                        // line's place) -- and the walk fed from this side's answer in its own order
+                        let key = |h: &Hit| (bits(h.pos), bits(h.norm), h.flags, h.index, h.node.clone());
+                        let lf = &cx.lf[fi];
+                        let lp = &cx.lf[fi.saturating_sub(1)];
+                        let mut set = d.clone();
+                        match (bodies.ends.get(&id).and_then(|m| m.get(&lp.n)), lp.seals.get(&id)) {
+                            (Some(parts), Some(&(p, q))) if fi > 0 => {
+                                let t = sim::aipose::head_w(parts, &mut cx.vu0, q, p).expect("the head");
+                                r.tips += 1;
+                                if bits(t) == bits(d.set.tip) {
+                                    r.tips_same += 1;
+                                } else {
+                                    diff(&mut r, f.n, format!("SEAL {id}: the head ray's far end {t:?}, the port's {:?}", d.set.tip));
+                                }
+                                set.set.tip = t;
+                            }
+                            _ => {
+                                r.refused.get_or_insert((f.n, format!("SEAL {id}: no pose for the head ray")));
+                            }
+                        }
+                        let at = if lf.di_late[k] { lf } else { lp };
+                        let nodes = if cx.no_bodies { Some(vec![]) } else { bodies.nodes(at, Default::default()).expect("the bodies") };
+                        let Some(nodes) = nodes else {
+                            r.refused.get_or_insert((f.n, format!("SEAL {id}: a body unposed at the head ray")));
+                            i += 1;
+                            continue;
                         };
-                        if bits(h.pos) != bits(xh.pos) || h.node != xh.node {
-                            diff(&mut r, f.n, format!("SEAL {id}: Xg's hit {j} is not the line's"));
+                        cx.col.set_chars(nodes);
+                        let hits_here = bodies.walk(&mut cx.col, &mut cx.vu0, &set, lf.di_s[k], true);
+                        let owners: Vec<i64> = hits_here.iter().map(|h| bodies.owner(&cx.col, h).map_or(-1, |o| o as i64)).collect();
+                        cx.col.set_chars(vec![]);
+                        let mut ours: Vec<_> = hits_here.iter().map(key).collect();
+                        let mut theirs: Vec<_> = d.hits.iter().map(key).collect();
+                        if ours == theirs {
+                            r.order_same += 1;
                         }
-                        if !ours.contains(&key(h)) {
-                            r.char_hits_fed += 1;
-                        }
-                        let material = if h.index == usize::MAX || (h.flags == 0 && h.index as i64 == -1) {
-                            0
+                        ours.sort();
+                        theirs.sort();
+                        if ours == theirs {
+                            r.hits_all_same += 1;
                         } else {
-                            cx.mats.of_poly(h.material())
-                        };
-                        if material as i32 != xh.mat {
-                            diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s material {material}, the port's {}", xh.mat));
+                            if !cx.no_bodies { diff(&mut r, f.n, format!("SEAL {id}: the head ray's hits (the bodies computed) differ: {} here, {} the port's", ours.len(), theirs.len())); }
                         }
-                        let m = cx.mats.ex(material);
-                        if [m.particle, m.liquid, m.pickup] != xh.flags {
-                            diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s material flags"));
+                        if hits_here.len() != hits.len() {
+                            if !cx.no_bodies { diff(&mut r, f.n, format!("SEAL {id}: {} hits here, Xg lists {}", hits_here.len(), hits.len())); }
                         }
-                        if xh.owner == id as i64 {
-                            r.own_hits += 1;
+                        let mut wh = vec![];
+                        for (j, (h, o)) in hits_here.iter().zip(&owners).enumerate() {
+                            let material = if h.index == usize::MAX || (h.flags == 0 && h.index as i64 == -1) { 0 } else { cx.mats.of_poly(h.material()) };
+                            if let Some(xh) = hits.get(j) {
+                                if material as i32 != xh.mat || bits(h.pos) != bits(xh.pos) {
+                                    if !cx.no_bodies { diff(&mut r, f.n, format!("SEAL {id}: hit {j}: {material} {:?}, Xg's {} {:?}", h.pos, xh.mat, xh.pos)); }
+                                }
+                                if *o == xh.owner {
+                                    r.owners_same += 1;
+                                } else {
+                                    if !cx.no_bodies { diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s owner {o}, Xg's {}", xh.owner)); }
+                                }
+                                let m = cx.mats.ex(material);
+                                if [m.particle, m.liquid, m.pickup] != xh.flags {
+                                    if !cx.no_bodies { diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s material flags")); }
+                                }
+                            }
+                            if *o >= 0 {
+                                r.char_hits_computed += 1;
+                            }
+                            if *o == id as i64 {
+                                r.own_hits += 1;
+                            }
+                            wh.push(WalkHit { pos: h.pos, material, mine: *o == id as i64 });
                         }
-                        wh.push(WalkHit {
-                            pos: h.pos,
-                            material,
-                            mine: xh.owner == id as i64,
-                        });
-                    }
+                        r.owners += hits.len();
+                        wh
+                    } else {
+                            // the world's hits computed (the SEAL's own node ignored by the set; the SEALs'
+                            // limbs and weapons the record's)
+                            let mut sets = [d.set.clone()];
+                            cx.col.batch(&mut cx.vu0, &mut sets, &[std::ptr::null()]);
+                            let key = |h: &Hit| (bits(h.pos), bits(h.norm), h.flags, h.index, h.node.clone());
+                            let theirs: Vec<_> = d.hits.iter().map(key).collect();
+                            let ours: Vec<_> = sets[0].hits.iter().map(key).collect();
+                            if ours.iter().all(|k| theirs.contains(k)) {
+                                r.world_hits_same += 1;
+                            } else {
+                                diff(&mut r, f.n, format!("SEAL {id}: the head ray's world hits differ"));
+                            }
+                            // the walk's hits in the record's order (Xg lists m_Intersects as the walk reads
+                            // them): each matched to the [di] line's, its material ours, its owner the record's
+                            let mut wh: Vec<WalkHit> = vec![];
+                            for (j, xh) in hits.iter().enumerate() {
+                                let Some(h) = d.hits.get(j) else {
+                                    diff(&mut r, f.n, format!("SEAL {id}: Xg's hit {j} not in the head ray's line"));
+                                    break;
+                                };
+                                if bits(h.pos) != bits(xh.pos) || h.node != xh.node {
+                                    diff(&mut r, f.n, format!("SEAL {id}: Xg's hit {j} is not the line's"));
+                                }
+                                if !ours.contains(&key(h)) {
+                                    r.char_hits_fed += 1;
+                                }
+                                let material = if h.index == usize::MAX || (h.flags == 0 && h.index as i64 == -1) {
+                                    0
+                                } else {
+                                    cx.mats.of_poly(h.material())
+                                };
+                                if material as i32 != xh.mat {
+                                    diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s material {material}, the port's {}", xh.mat));
+                                }
+                                let m = cx.mats.ex(material);
+                                if [m.particle, m.liquid, m.pickup] != xh.flags {
+                                    diff(&mut r, f.n, format!("SEAL {id}: hit {j}'s material flags"));
+                                }
+                                if xh.owner == id as i64 {
+                                    r.own_hits += 1;
+                                }
+                                wh.push(WalkHit {
+                                    pos: h.pos,
+                                    material,
+                                    mine: xh.owner == id as i64,
+                                });
+                            }
+                        wh
+                    };
                     let st = stuns.entry(id).or_default();
                     if st.val.iter().any(|v| *v > 0.0) {
                         r.restuns += 1;
@@ -633,8 +733,21 @@ fn stun_record() {
             println!("SKIP: {dir}");
             continue;
         };
-        let frames = parse(&String::from_utf8_lossy(&log));
+        let log = String::from_utf8_lossy(&log);
+        let frames = parse(&log);
         let names = seal_names(&frames);
+        // (lane S31) the bodies, where the record poses every SEAL (PLAT_POSE_TRACE=2); else the SEALs'
+        // hits are fed as before
+        let lf = common::chars::frames(&log);
+        assert_eq!(lf.len(), frames.len(), "{dir}: the frames");
+        let mut vu0b = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
+        let bodies = match common::chars::Bodies::load(common::chars::Disc { files: &mut files, ovl: &ovl, vu0: &mut vu0b }, &mut eng.assets, &world, &mats, &log, &lf) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                println!("  {dir}: the bodies not built ({e}): the SEALs' hits fed");
+                None
+            }
+        };
         // the player: the SEAL whose controller is CSealCtrl's (the Xp lines')
         let player = frames.iter().flat_map(|f| &f.ev).find_map(|e| if let Ev::Xp { id, .. } = e { Some(*id) } else { None });
         let mut cx = Ctx {
@@ -645,6 +758,9 @@ fn stun_record() {
             mats: &mats,
             recovery,
             player,
+            bodies: bodies.as_ref(),
+            lf: &lf,
+            no_bodies: false,
         };
         cx.col.materials = Some(&mats);
         let r = run(&frames, &mut cx);
@@ -653,6 +769,19 @@ fn stun_record() {
         assert!(r.first_diff.is_none() && r.refused.is_none(), "{dir}: {:?} {:?}", r.first_diff, r.refused);
         assert!(r.head_rays == r.explosions && r.walks_same == r.explosions && r.stuns_same == r.stuns, "{dir}: the walks");
         assert!(r.ticks_same == r.ticks && r.pellets_same == r.pellets && r.blinds_same == r.blinds, "{dir}: the stuns");
+        if cx.bodies.is_some() {
+            assert!(r.tips > 0 && r.tips_same == r.tips && r.tips == r.head_rays, "{dir}: the head rays' far ends");
+            assert!(r.hits_all_same == r.head_rays && r.owners_same == r.owners && r.char_hits_fed == 0, "{dir}: the head rays' hits");
+            // (lane S31) the negative control: the bodies left out of the head ray
+            cx.no_bodies = true;
+            let n = run(&frames, &mut cx);
+            cx.no_bodies = false;
+            println!(
+                "  negative control (the bodies left out of the head ray): first {:?}",
+                n.first_diff.as_ref().map(|d| (d.0, &d.1[..d.1.len().min(200)]))
+            );
+            assert!(n.first_diff.is_some(), "{dir}: the control (the bodies left out) made no difference");
+        }
         for (k, what) in [
             (1u8, "the walk not passing the SEAL's own nodes"),
             (2, "a person's polygon blocking"),

@@ -1,5 +1,8 @@
 //! What the record tests share (lane S8).
 
+#[allow(dead_code)]
+pub mod chars;
+
 /// The records a test runs over must exist: none of them found FAILS the test (the records are
 /// game-derived and live outside the repository, ~/.cache/socom-sim -- see each test's header for
 /// how they are made), unless SIM_ALLOW_SKIP=1 lets it pass as a skip.

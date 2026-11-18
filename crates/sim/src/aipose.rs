@@ -544,8 +544,9 @@ pub fn char_node(
         any
     }
     mark(&mut node);
-    // the gear the caller shows (the record's: the satchel worn on the back -- EnableMPBombGear(false) hides it
-    // at creation and what shows it again is not found here, yet every SEAL's satchel takes rays on the port)
+    // the gear the caller shows (the satchel worn on the back: EnableMPBombGear(false) hides it at creation and
+    // OnMissionStart's CZKit::PostSetupItems shows it again when the kit holds item 152 or 154 with rounds --
+    // the caller's to know from the kit)
     for name in shown {
         node.walk_mut(&mut |n| {
             if n.name == *name {
