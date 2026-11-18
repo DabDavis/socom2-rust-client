@@ -28,6 +28,15 @@
 //! running) returns before any of it. And the constructor's two rolls (SEAL_AI_PARAMS' CAiTrigger) are computed
 //! at each SEAL's making, on the draws before its first placement.
 //!
+//! Lane S34, on records with socom-port lane S34's lines (`At`'s `co`/`tga`, `Aw`'s case, `Ag`, `W 1`'s inputs and
+//! `Wx`): the grenade callout ([`callout`]: its block and its `Chance(0.5 * training)`) and func_00565D30's case
+//! ([`d30_case`]: the times, the mode, the chance -- ChooseWeapon's call, before the aim's G line, as well as the
+//! timer's) computed; beside AttackTick, SensorPreTick's own callout ([`sensor_callout`]) and OnSetTargetVisible's
+//! react test ([`react`]: its 0.25 chance, the refusal when it does not come up) in [`check_sensors`]; and the
+//! mission lane's API [`frame_draws`] (each frame's AttackTick draws, ours and fed, each tick's place in the stream).
+//! Still fed there: func_00565110's own draws (none seen), a HOLD on top (func_00607830's flags), a spray's
+//! ammunition test.
+//!
 //! The record: socom-port lane S29's `[ai] <id> At` (AttackTick: its inputs, the six trigger words before
 //! and after, the draws inside), `Ar` (func_00565B80) and `Aw` (func_00565D30), and every `[rand]` line
 //! (PLAT_RAND_TRACE=1): the stream replayed from its seed, each draw the LCG's next.
@@ -171,6 +180,9 @@ pub struct FireFed {
     /// func_00565D30 at the timer's end: its own draws before SetTriggerTimes (the 0.5 chance) and the
     /// times it set (none: no target, nothing set)
     pub d30: Option<(u32, Option<[f32; 4]>)>,
+    /// lane S34: func_00565D30 from ChooseWeapon (the weapon changed before the magazine's test: its `Aw` line
+    /// before the aim's `G` line) -- as `d30`, first of the firing path's draws
+    pub choose: Option<(u32, Option<[f32; 4]>)>,
 }
 
 /// One AttackTick's draws, in order: `Fed(n)` draws not modelled, `Roll` one roll of the two Rfloats.
@@ -194,6 +206,18 @@ pub fn attack_tick(tr: &mut Trigger, i: &AttackIn, fire: Option<&FireFed>, g: &m
         }
         Path::Fire => {
             let f = fire.ok_or("the firing path's gate (fed)")?;
+            if let Some((extra, times)) = f.choose {
+                if extra > 0 {
+                    for _ in 0..extra {
+                        g.rand();
+                    }
+                    steps.push(Step::Fed(extra));
+                }
+                if let Some([a, b, c, d]) = times {
+                    tr.set_times(a, b, c, d, g);
+                    steps.push(Step::Roll);
+                }
+            }
             if f.pre > 0 {
                 for _ in 0..f.pre {
                     g.rand();
@@ -246,17 +270,130 @@ pub fn lerp_w(a: f32, b: f32, t: f32) -> f32 {
 /// data_00650290)` (0.866, 0.99985, 0.75: the dot must reach ~0.9664), the pursuit's chance (the literal
 /// 0.25: TARGET pushed when it comes up, PURSUE else) and func_00565D30's (0.5: BURST when it comes up,
 /// AUTOFIRE else).
+///
+/// Lane S34: the grenade callout's (AttackTick's, before the aim's dot): the wait since the last
+/// (`data_0064FF80`, compared with the clock less `m_770`) and the chance's factor (`data_00650278`, times
+/// `m_aiParams.training`).
 #[derive(Clone, Copy, Debug)]
 pub struct GateConsts {
     pub cone: f32,
     pub target_chance: f32,
     pub burst_chance: f32,
+    pub grenade_wait: f32,
+    pub callout_chance: f32,
 }
 
 impl GateConsts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<GateConsts> {
         let one = |va: u32| zsealetc.at(va, 4).and_then(|b| Some(f32::from_le_bytes(b.try_into().ok()?)));
-        Some(GateConsts { cone: lerp_w(one(0x0065_0288)?, one(0x0065_0280)?, one(0x0065_0290)?), target_chance: 0.25, burst_chance: 0.5 })
+        Some(GateConsts {
+            cone: lerp_w(one(0x0065_0288)?, one(0x0065_0280)?, one(0x0065_0290)?),
+            target_chance: 0.25,
+            burst_chance: 0.5,
+            grenade_wait: one(0x0064_FF80)?,
+            callout_chance: one(0x0065_0278)?,
+        })
+    }
+}
+
+/// Lane S34: the grenade callout's inputs at AttackTick's entry (the `At` line's `co` group): `m_5c8` (the
+/// time since the alertness's band changed), `m_770` (the last grenade's clock), `m_aiParams.training` and
+/// `data_0066B218` (the chance overridden).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Callout {
+    pub m5c8: f32,
+    pub m770: f32,
+    pub training: f32,
+    pub forced: bool,
+}
+
+/// AttackTick's callout block (seal_ai.cpp, after the no-shoot test, before the aim's dot): not a Navy SEAL,
+/// `m_5c8` at 3 or more, the clock past `m_770` by more than the wait -- then `data_0066B218 ||
+/// Chance(data_00650278 * training)` (one draw unless forced; func_00565110 when it holds) and `m_770` the
+/// clock. `Some(chance)` when the block runs (`None` inside: forced, no draw), `None` when it does not.
+pub fn callout(k: &GateConsts, i: &AttackIn, c: &Callout) -> Option<Option<f32>> {
+    let runs = !i.navy && !(c.m5c8 < 3.0) && !(i.clock - c.m770 <= k.grenade_wait);
+    runs.then(|| (!c.forced).then_some(k.callout_chance * c.training))
+}
+
+/// FIREMODE (zweapon.h).
+pub const SINGLE: i32 = 1;
+pub const BURST: i32 = 2;
+pub const AUTOFIRE: i32 = 3;
+
+/// Lane S34: func_00565D30's inputs at its entry (the `Aw` line's `wi`, `er`, `va`, `ds` and `nv` groups): the
+/// current weapon's GetIDType and `m_maxfiremode`, the fire mode before, its `m_ai_params` ranges, whether the
+/// target is valid (func_0060A850), the target's `m_distSq`, `m_dist` and flags (bit 0: the range cached),
+/// IsNavySeal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D30Case {
+    pub id: i32,
+    pub max_mode: i32,
+    pub mode0: i32,
+    pub min_range: f32,
+    pub max_range: f32,
+    pub valid: bool,
+    pub dist_sq: f32,
+    pub dist: f32,
+    pub tflags: u32,
+    pub navy: bool,
+}
+
+/// What func_00565D30 decides: nothing (no valid target), times and a mode outright, or the even chance
+/// between BURST and AUTOFIRE (the same times).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum D30Choice {
+    None,
+    Fixed([f32; 4], i32),
+    Chance([f32; 4]),
+}
+
+/// func_00565D30's negative controls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct D30Neg {
+    /// the weapon's kind not read: every weapon takes the range's arm
+    pub kind_ignored: bool,
+    /// the target's range read as its square (`m_distSq`, neither the cache nor the root)
+    pub range_squared: bool,
+}
+
+/// func_00565D30 (seal_ai.cpp, OVL2 0x565D30): with a valid target, a pistol (kind 4) or a weapon of one mode
+/// by its kind -- 101 (1, 2, 0.15, 0.35), 4 (0.15, 1.15, 0.25, 0.25), 81 (1, 2, 0.25, 0.25), else (8, 0, 0.1,
+/// 0) -- in SINGLE; else beyond 1.2 of the weapon's effective range (`CAiWepHint::GetWeaponEffectiveRange`:
+/// `0.5 * (max + min)`; the target's GetRange: the cached `m_dist` or `sqrtf(m_distSq)`) SINGLE at (0.15,
+/// 1.15, 0.15, 0.099999994); a Navy SEAL or a weapon whose most is BURST: BURST at (0.5, 1, 0.5, 0.5); else
+/// `Chance(0.5)` between BURST and AUTOFIRE at those times.
+pub fn d30_case(c: &D30Case, neg: D30Neg) -> D30Choice {
+    if !c.valid {
+        return D30Choice::None;
+    }
+    if !neg.kind_ignored && (c.id == 4 || c.max_mode < BURST) {
+        let t = match c.id {
+            101 => [1.0, 2.0, 0.15, 0.35],
+            4 => [0.15, 1.15, 0.25, 0.25],
+            81 => [1.0, 2.0, 0.25, 0.25],
+            _ => [8.0, 0.0, 0.1, 0.0],
+        };
+        return D30Choice::Fixed(t, SINGLE);
+    }
+    let mut er = 0.5f32;
+    er *= c.max_range + c.min_range;
+    let range = if neg.range_squared {
+        c.dist_sq
+    } else if c.tflags & 1 != 0 {
+        c.dist
+    } else {
+        c.dist_sq.sqrt()
+    };
+    let reach = 1.2f32 * er;
+    if !(range <= reach) {
+        return D30Choice::Fixed([0.15, 1.15, 0.15, 0.099_999_994], SINGLE);
+    }
+    let t = [0.5, 1.0, 0.5, 0.5];
+    if c.navy || c.max_mode == BURST {
+        D30Choice::Fixed(t, BURST)
+    } else {
+        D30Choice::Chance(t)
     }
 }
 
@@ -316,6 +453,10 @@ pub struct GateNeg {
     pub target_half: bool,
     /// func_00565D30's chance read the other way (AUTOFIRE when it comes up)
     pub burst_inverted: bool,
+    /// lane S34: the callout's wait since the last grenade not read (the block runs once `m_5c8` reaches 3)
+    pub callout_wait_ignored: bool,
+    /// lane S34: func_00565D30's case
+    pub d30: D30Neg,
 }
 
 /// CSealCtrlAi::AttackTick's firing path from `seal->SetWeaponState(1)` on (seal_ai.cpp, OVL2 0x563E10), after
@@ -379,10 +520,15 @@ pub fn gate(k: &GateConsts, i: &AttackIn, gi: &GateIn, neg: GateNeg) -> Result<G
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FirePlan {
     pub target_chance: Option<f32>,
+    /// lane S34: the callout's chance (ours: drawn before `callout`'s fed draws -- func_00565110's when it
+    /// came up)
+    pub callout_chance: Option<f32>,
     pub callout: u32,
     pub empty_mag: bool,
     pub reached: bool,
     pub d30: Option<D30Plan>,
+    /// lane S34: ChooseWeapon's func_00565D30 (first of the path's draws)
+    pub choose: Option<D30Plan>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -396,10 +542,12 @@ impl FirePlan {
     fn of_fed(f: &FireFed) -> FirePlan {
         FirePlan {
             target_chance: None,
+            callout_chance: None,
             callout: f.pre,
             empty_mag: f.empty_mag,
             reached: f.reached,
             d30: f.d30.map(|(fed, times)| D30Plan { chance: None, fed, times }),
+            choose: f.choose.map(|(fed, times)| D30Plan { chance: None, fed, times }),
         }
     }
 }
@@ -415,6 +563,21 @@ pub fn attack_tick_plan(tr: &mut Trigger, i: &AttackIn, plan: Option<&FirePlan>,
         }
         Path::Fire => {
             let f = plan.ok_or("the firing path's gate (fed)")?;
+            if let Some(d) = f.choose {
+                if let Some(c) = d.chance {
+                    steps.push(Step::Chance(chance(c, g)));
+                }
+                if d.fed > 0 {
+                    for _ in 0..d.fed {
+                        g.rand();
+                    }
+                    steps.push(Step::Fed(d.fed));
+                }
+                if let Some([a, b, c, dd]) = d.times {
+                    tr.set_times(a, b, c, dd, g);
+                    steps.push(Step::Roll);
+                }
+            }
             if f.empty_mag {
                 // func_00565B80 before the gate
                 tr.roll(g);
@@ -422,6 +585,9 @@ pub fn attack_tick_plan(tr: &mut Trigger, i: &AttackIn, plan: Option<&FirePlan>,
                 return Ok(p);
             }
             if let Some(c) = f.target_chance {
+                steps.push(Step::Chance(chance(c, g)));
+            }
+            if let Some(c) = f.callout_chance {
                 steps.push(Step::Chance(chance(c, g)));
             }
             if f.callout > 0 {
@@ -477,6 +643,9 @@ pub struct AtLine {
     pub spray_after: f32,
     pub after: Trigger,
     pub nd: u32,
+    /// lane S34: the callout's inputs (`co`, before `ck`) and `m_770` after the tick (`co` after the six)
+    pub co: Option<Callout>,
+    pub co_after: Option<f32>,
 }
 
 fn six(t: &[&str]) -> Option<[f32; 6]> {
@@ -516,6 +685,10 @@ pub fn parse_at(id: u32, t: &[&str]) -> Option<AtLine> {
         spray_after: hexf(after_kw(z, "sp")?.first()?)?,
         after: Trigger::from_words(six(after_kw(z, "tt")?)?),
         nd: after_kw(z, "nd")?.first()?.parse().ok()?,
+        co: after_kw(a, "co").and_then(|v| {
+            Some(Callout { m5c8: hexf(v.first()?)?, m770: hexf(v.get(1)?)?, training: hexf(v.get(2)?)?, forced: *v.get(3)? != "0" })
+        }),
+        co_after: after_kw(z, "co").and_then(|v| hexf(v.first()?)),
     })
 }
 
@@ -529,6 +702,8 @@ pub struct SubLine {
     pub nd: u32,
     /// `Aw`'s fire mode after (GetCurFireMode: 2 BURST, 3 AUTOFIRE)
     pub fm: Option<i32>,
+    /// lane S34: `Aw`'s case inputs (`wi er va ds nv`)
+    pub case: Option<D30Case>,
 }
 
 pub fn parse_sub(id: u32, d30: bool, t: &[&str]) -> Option<SubLine> {
@@ -540,6 +715,24 @@ pub fn parse_sub(id: u32, d30: bool, t: &[&str]) -> Option<SubLine> {
         after: Trigger::from_words(six(after_kw(&t[arrow + 1..], "tt")?)?),
         nd: after_kw(&t[arrow + 1..], "nd")?.first()?.parse().ok()?,
         fm: after_kw(&t[arrow + 1..], "fm").and_then(|v| v.first()?.parse().ok()),
+        case: (|| {
+            let z = &t[arrow + 1..];
+            let wi = after_kw(z, "wi")?;
+            let er = after_kw(z, "er")?;
+            let ds = after_kw(z, "ds")?;
+            Some(D30Case {
+                id: wi.first()?.parse().ok()?,
+                max_mode: wi.get(1)?.parse().ok()?,
+                mode0: wi.get(2)?.parse().ok()?,
+                min_range: hexf(er.first()?)?,
+                max_range: hexf(er.get(1)?)?,
+                valid: *after_kw(z, "va")?.first()? == "1",
+                dist_sq: hexf(ds.first()?)?,
+                dist: hexf(ds.get(1)?)?,
+                tflags: u32::from_str_radix(ds.get(2)?, 16).ok()?,
+                navy: *after_kw(z, "nv")?.first()? == "1",
+            })
+        })(),
     })
 }
 
@@ -600,8 +793,26 @@ pub struct GateReport {
     pub reached_same: usize,
     pub reached: usize,
     pub reached_first_diff: Option<String>,
-    /// the callout's chance (fed: m_5c8, m_770 untraced): ticks, draws
+    /// the callout's draws fed (records without the At line's co group: all of them; with it, func_00565110's
+    /// after the chance came up): ticks
     pub callouts: usize,
+    /// lane S34: the callout's block computed (ticks with the co group past the gate), ran, agreeing with
+    /// m_770 after; its chances drawn and answered as func_00565110 ran; draws fed after it (func_00565110's)
+    pub callout_blocks: usize,
+    pub callout_ran: usize,
+    pub callout_blocks_same: usize,
+    pub callout_chances: usize,
+    pub callout_chances_same: usize,
+    pub callout_fed: usize,
+    pub callout_first_diff: Option<String>,
+    /// lane S34: func_00565D30's case computed (Aw lines with their inputs): agreeing with the line (times,
+    /// mode, draws), by choice
+    pub d30_cases: usize,
+    pub d30_same: usize,
+    /// of which ChooseWeapon's (the Aw line before the aim's G line)
+    pub d30_choose: usize,
+    pub d30_first_diff: Option<String>,
+    pub d30_by: std::collections::BTreeMap<String, usize>,
     /// func_00565D30's 0.5 chance: drawn, its answer the record's fire mode
     pub burst_chances: usize,
     pub burst_same: usize,
@@ -658,6 +869,55 @@ pub struct Report {
     pub per_frame: Vec<(usize, Count)>,
     /// lane S32: the firing path's gate (with [`check_gate`])
     pub gate: GateReport,
+    /// lane S34: every tick computed, in the record's order (the mission lane's API: [`frame_draws`])
+    pub tick_draws: Vec<TickDraws>,
+}
+
+/// Lane S34: one AttackTick's draws -- the frame, the SEAL, its path, where in the record's stream its first
+/// draw falls (the count of `[rand]` draws before it), the steps it took (`Step::Roll` of the trigger words,
+/// `Step::Chance` with its answer, `Step::Fed(n)` draws not modelled) and the draws ours and fed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TickDraws {
+    pub frame: usize,
+    pub id: u32,
+    pub path: Path,
+    pub start: u64,
+    pub steps: Vec<Step>,
+    pub ours: u32,
+    pub fed: u32,
+}
+
+/// Lane S34: one frame's AttackTick draws (the mission lane's census of the AI's share): the frame's total
+/// and its ticks in the order they ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameDraws {
+    pub frame: usize,
+    pub count: Count,
+    pub ticks: Vec<TickDraws>,
+}
+
+/// Lane S34: the API the mission lane calls -- [`check_gate`] on a record carrying the AI's trace
+/// (`PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1`: the `[ai] <id> At/Ar/Aw/Ag` lines, the `p`, `L`, `Q` and `G` lines the
+/// gate reads), its ticks grouped by frame: per frame the AI's AttackTick draws computed (`count.ours`) and
+/// those still fed (`count.fed`: the magazine's test, func_00565110's own draws, a tick the gate refused), each
+/// tick's place in the stream and its steps. `gate` None computes the paths and rolls only (the firing path's
+/// gate fed from the record, as [`check`]). Frames with no AttackTick draw are left out.
+pub fn frame_draws(log: &str, gate: Option<&GateCtx>) -> Vec<FrameDraws> {
+    let r = check_gate(log, Neg::default(), gate);
+    let mut out: Vec<FrameDraws> = Vec::new();
+    for t in r.tick_draws {
+        if t.ours + t.fed == 0 {
+            continue;
+        }
+        if out.last().map(|f| f.frame) != Some(t.frame) {
+            out.push(FrameDraws { frame: t.frame, ..Default::default() });
+        }
+        let f = out.last_mut().unwrap();
+        f.count.ours += u64::from(t.ours);
+        f.count.fed += u64::from(t.fed);
+        f.ticks.push(t);
+    }
+    out
 }
 
 /// Replay a record's stream and its At lines.
@@ -673,7 +933,9 @@ struct SealCtx {
     p: Option<crate::ai::Group>,
     stack: Option<Vec<i32>>,
     q: Vec<(i32, Option<(i32, f32, i32)>, u64)>,
-    g4: Vec<([u32; 3], u32, u64)>,
+    g4: Vec<([u32; 3], u32, u64, usize)>,
+    /// lane S34: func_00565110's `Ag` lines since PreTick began (item, flags, answer, draws inside)
+    ag: Vec<(i32, u32, bool, u32)>,
 }
 
 /// The last `n <k> s <states>` group of an `L` line (the stack as func_00556370 left it).
@@ -703,7 +965,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
     let mut words: std::collections::BTreeMap<u32, Trigger> = Default::default();
     let mut frame = 0usize;
     let mut cur = Count::default();
-    for line in log.lines() {
+    for (ln, line) in log.lines().enumerate() {
         if let Some(rest) = line.strip_prefix("[rand] ") {
             let t: Vec<&str> = rest.split_whitespace().collect();
             if t.first() == Some(&"seed") {
@@ -762,6 +1024,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 c.p = crate::ai::group(&t[2..]);
                 c.q.clear();
                 c.g4.clear();
+                c.ag.clear();
             }
             "L" => {
                 if let Some(st) = l_stack(&t) {
@@ -777,12 +1040,19 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 let dir = (|| Some([hexf(t.get(4)?)?.to_bits(), hexf(t.get(5)?)?.to_bits(), hexf(t.get(6)?)?.to_bits()]))();
                 let dot = after_kw(&t, "dot").and_then(|v| hexf(v.first()?));
                 if let (Some(dir), Some(dot)) = (dir, dot) {
-                    ctx.entry(id).or_default().g4.push((dir, dot.to_bits(), r.draws));
+                    ctx.entry(id).or_default().g4.push((dir, dot.to_bits(), r.draws, ln));
+                }
+            }
+            "Ag" => {
+                // `Ag <item> <flags> -> <answer> nd <n>`
+                let a = (|| Some((t.get(2)?.parse().ok()?, u32::from_str_radix(t.get(3)?, 16).ok()?, *t.get(5)? == "1", after_kw(&t, "nd")?.first()?.parse().ok()?)))();
+                if let Some(a) = a {
+                    ctx.entry(id).or_default().ag.push(a);
                 }
             }
             "Ar" | "Aw" => {
                 if let Some(s) = parse_sub(id, *kind == "Aw", &t[2..]) {
-                    subs.push((s, pending.len()));
+                    subs.push((s, ln));
                 }
             }
             "At" => {
@@ -839,7 +1109,18 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 }
                 // the firing path's fed part, from the record: reached the timer when m_744 moved; the draws
                 // before it all the tick's but the computed ones (func_00565D30's choice from its Aw line)
-                let d30 = mine.iter().find(|s| s.0.d30);
+                // lane S34: func_00565D30's Aw lines told apart by the aim's G line: ChooseWeapon's before it (or
+                // in a tick with none), the timer's after it
+                let g4_ln = ctx.get(&id).and_then(|c| c.g4.last().map(|g| g.3));
+                let choose_line = mine.iter().find(|s| s.0.d30 && g4_ln.is_none_or(|g| s.1 < g));
+                let d30 = mine.iter().find(|s| s.0.d30 && g4_ln.is_some_and(|g| s.1 > g));
+                let fed_d30 = |s: &SubLine| {
+                    let set = s.after.t734 != s.before.t734 || s.after.t73c != s.before.t73c || s.after.m744.to_bits() != s.before.m744.to_bits();
+                    let times = set.then_some([s.after.t734[0], s.after.t734[1], s.after.t73c[0], s.after.t73c[1]]);
+                    let own = times.map_or(0, |_| roll_draws(s.after.t734) + roll_draws(s.after.t73c));
+                    (s.nd.saturating_sub(own), times)
+                };
+                let choose_fed = choose_line.map(|(s, _)| fed_d30(s));
                 let fire = (p == Path::Fire).then(|| {
                     let reached = at.after.m744.to_bits() != at.before.m744.to_bits() || d30.is_some();
                     let d30f = d30.map(|(s, _)| {
@@ -851,6 +1132,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                     let empty = mine.iter().any(|s| !s.0.d30);
                     (reached && !empty, d30f, empty)
                 });
+                let _ = &fed_d30;
                 // the computed draws' count first (a dry run on a counter), so the fed part before them is
                 // the rest of the tick's
                 struct Counter(u32);
@@ -863,7 +1145,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 let fed_of = |reached: bool, d30f: Option<(u32, Option<[f32; 4]>)>, empty_mag: bool| -> Option<FireFed> {
                     let mut c = Counter(0);
                     let mut t2 = tr;
-                    let ff = FireFed { reached, pre: 0, empty_mag, d30: d30f };
+                    let ff = FireFed { reached, pre: 0, empty_mag, d30: d30f, choose: choose_fed };
                     let mut st = Vec::new();
                     attack_tick(&mut t2, &i, Some(&ff), &mut c, &mut st).ok()?;
                     Some(FireFed { pre: (at.nd).checked_sub(c.0)?, ..ff })
@@ -877,6 +1159,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                 r.refused_first = Some(format!("frame {frame} seal {id}: the firing path's draws more than the line's {}", at.nd));
                             }
                             words.insert(id, at.after);
+                            r.tick_draws.push(TickDraws { frame, id, path: p, start: r.draws - u64::from(at.nd), steps: vec![Step::Fed(at.nd)], ours: 0, fed: at.nd });
                             continue;
                         }
                     },
@@ -905,6 +1188,10 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 // lane S32: the firing path's gate computed (the record's FireFed kept for the comparison)
                 let mut plan = ff.as_ref().map(FirePlan::of_fed);
                 let mut checks: Option<(Gate, Option<i32>, Option<i32>)> = None;
+                // lane S34: whether func_00565110 ran in the tick (an Ag line of item 255: the callout's chance came
+                // up) and the tick's Aw line
+                let mut callout_ag: Option<bool> = None;
+                let mut d30_line: Option<SubLine> = None;
                 if let (Some(gc), Some(f), Path::Fire) = (gate, ff.as_ref(), p) {
                     let c = ctx.entry(id).or_default();
                     let s0 = r.draws - u64::from(at.nd);
@@ -912,7 +1199,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                         r.gate.empty_mag += 1;
                     } else {
                         r.gate.ticks += 1;
-                        let res = (|| -> Result<(FirePlan, Gate, Option<i32>, Option<i32>), String> {
+                        let res = (|| -> Result<(FirePlan, Gate, Option<i32>, Option<i32>, Option<Option<Option<f32>>>), String> {
                             let pl = c.p.as_ref().ok_or("no p line")?;
                             let stack = c.stack.clone().unwrap_or_default();
                             // the push's Q line: the last of TARGET or PURSUE since PreTick began
@@ -928,13 +1215,22 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                             // draws before the dot (the record's): the push's chance and the callout's
                             let pre = g4.map(|g| g.2.saturating_sub(s0));
                             let push_draws = u64::from(gt.push == Push::Chance);
-                            let callout = match pre {
-                                Some(n) if n >= push_draws => (n - push_draws) as u32,
-                                Some(n) => return Err(format!("{n} draws before the dot, the push's chance {push_draws}")),
-                                None => 0,
-                            };
+                            // lane S34: the callout's block and chance (with the At line's co group), past the gate
+                            // and the no-shoot test: where the gate fires
+                            let ck = if neg.gate.callout_wait_ignored { GateConsts { grenade_wait: f32::NEG_INFINITY, ..gc.k } } else { gc.k };
+                            let blk = if gt.fire { at.co.map(|co| callout(&ck, &i, &co)) } else { None };
+                            let co_chance = blk.flatten().flatten();
+                            let co_draws = u64::from(co_chance.is_some());
                             let tc = if neg.gate.target_half { 0.5 } else { gc.k.target_chance };
-                            let d30 = d30.map(|(s, _)| {
+                            let plan_of = |s: &SubLine| {
+                                // lane S34: the case computed from the Aw line's inputs
+                                if let Some(cs) = s.case {
+                                    return match d30_case(&cs, neg.gate.d30) {
+                                        D30Choice::None => D30Plan { chance: None, fed: s.nd, times: None },
+                                        D30Choice::Fixed(t, _) => D30Plan { chance: None, fed: 0, times: Some(t) },
+                                        D30Choice::Chance(t) => D30Plan { chance: Some(gc.k.burst_chance), fed: 0, times: Some(t) },
+                                    };
+                                }
                                 let near = [s.after.t734[0], s.after.t734[1], s.after.t73c[0], s.after.t73c[1]] == [0.5, 1.0, 0.5, 0.5];
                                 let set = s.after.t734 != s.before.t734 || s.after.t73c != s.before.t73c || s.after.m744.to_bits() != s.before.m744.to_bits();
                                 let times = set.then_some([s.after.t734[0], s.after.t734[1], s.after.t73c[0], s.after.t73c[1]]);
@@ -943,13 +1239,50 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                 let ch = (near && !i.navy).then_some(gc.k.burst_chance);
                                 let own = u32::from(ch.is_some()) + times.map_or(0, |t| roll_draws([t[0], t[1]]) + roll_draws([t[2], t[3]]));
                                 D30Plan { chance: ch, fed: s.nd.saturating_sub(own), times }
-                            });
-                            let plan = FirePlan { target_chance: (gt.push == Push::Chance).then_some(tc), callout, empty_mag: false, reached: gt.reached, d30: if gt.reached { d30 } else { None } };
+                            };
+                            let d30 = d30.map(|(s, _)| plan_of(s));
+                            // lane S34: ChooseWeapon's func_00565D30, before the push (its draws among those before the dot)
+                            let choose = choose_line.map(|(s, _)| plan_of(s));
+                            let choose_draws = u64::from(choose.map_or(0, |d| u32::from(d.chance.is_some()) + d.fed + d.times.map_or(0, |t| roll_draws([t[0], t[1]]) + roll_draws([t[2], t[3]]))));
+                            let callout = match pre {
+                                Some(n) if n >= choose_draws + push_draws + co_draws => (n - choose_draws - push_draws - co_draws) as u32,
+                                Some(n) => return Err(format!("{n} draws before the dot, ChooseWeapon's {choose_draws}, the push's chance {push_draws}, the callout's {co_draws}")),
+                                None => 0,
+                            };
+                            let plan = FirePlan {
+                                target_chance: (gt.push == Push::Chance).then_some(tc),
+                                callout_chance: co_chance,
+                                callout,
+                                empty_mag: false,
+                                reached: gt.reached,
+                                d30: if gt.reached { d30 } else { None },
+                                choose,
+                            };
                             let qk = q.map(|q| q.0);
-                            Ok((plan, gt, qk, g4.map(|g| g.1 as i32)))
+                            Ok((plan, gt, qk, g4.map(|g| g.1 as i32), blk))
                         })();
                         match res {
-                            Ok((pl, gt, qk, gdot)) => {
+                            Ok((pl, gt, qk, gdot, blk)) => {
+                                // lane S34: the callout's block against m_770 after the tick (the clock when it ran),
+                                // its fed draws against func_00565110's Ag lines (when the chance came up)
+                                if let (Some(co), Some(after)) = (at.co, at.co_after) {
+                                    let ran = blk.flatten().is_some();
+                                    r.gate.callout_blocks += 1;
+                                    r.gate.callout_ran += usize::from(ran);
+                                    let want = if ran { i.clock } else { co.m770 };
+                                    if after.to_bits() == want.to_bits() {
+                                        r.gate.callout_blocks_same += 1;
+                                    } else if r.gate.callout_first_diff.is_none() {
+                                        r.gate.callout_first_diff = Some(format!("frame {frame} seal {id}: the block ran ours {ran} (m_5c8 {} m_770 {} clock {}), m_770 after {after}", co.m5c8, co.m770, i.clock));
+                                    }
+                                    let ag: Vec<(i32, u32, bool, u32)> = c.ag.iter().copied().filter(|a| a.0 == 255).collect();
+                                    let ag_nd: u32 = ag.iter().map(|a| a.3).sum();
+                                    if pl.callout != ag_nd && r.gate.callout_first_diff.is_none() {
+                                        r.gate.callout_first_diff = Some(format!("frame {frame} seal {id}: {} draws after the callout's chance, func_00565110's {ag_nd}", pl.callout));
+                                    }
+                                    r.gate.callout_fed += pl.callout as usize;
+                                    callout_ag = Some(!ag.is_empty());
+                                }
                                 r.gate.callouts += usize::from(pl.callout > 0);
                                 *r.gate.pushes.entry(format!("{:?}", gt.push)).or_default() += 1;
                                 // the dot
@@ -980,6 +1313,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                     r.gate.reached_first_diff = Some(format!("frame {frame} seal {id}: reached ours {}, the record's {} (gate {gt:?})", pl.reached, f.reached));
                                 }
                                 checks = Some((gt, qk, d30.and_then(|s| s.0.fm)));
+                                d30_line = d30.map(|s| s.0);
                                 plan = Some(pl);
                             }
                             Err(e) => {
@@ -1019,8 +1353,51 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                         // where it has one
                         if let Some((gt, qk, fm)) = checks {
                             let mut chances = steps.iter().filter_map(|s| if let Step::Chance(h) = s { Some(*h) } else { None });
+                            let choose_hit = plan.as_ref().and_then(|p| p.choose).and_then(|d| d.chance).and_then(|_| chances.next());
                             let push_hit = (gt.push == Push::Chance).then(|| chances.next()).flatten();
+                            let co_hit = plan.as_ref().and_then(|p| p.callout_chance).and_then(|_| chances.next());
                             let burst_hit = chances.next();
+                            if let Some(h) = co_hit {
+                                r.gate.callout_chances += 1;
+                                if Some(h) == callout_ag {
+                                    r.gate.callout_chances_same += 1;
+                                } else if r.gate.callout_first_diff.is_none() {
+                                    r.gate.callout_first_diff = Some(format!("frame {frame} seal {id}: the callout's chance came up {h}, func_00565110 ran {callout_ag:?}"));
+                                }
+                            } else if callout_ag == Some(true) && r.gate.callout_first_diff.is_none() {
+                                r.gate.callout_first_diff = Some(format!("frame {frame} seal {id}: func_00565110 ran with no chance of ours"));
+                            }
+                            if let Some(h) = choose_hit {
+                                r.gate.burst_chances += 1;
+                                let h = h != neg.gate.burst_inverted;
+                                let fm = choose_line.and_then(|s| s.0.fm);
+                                if Some(if h { 2 } else { 3 }) == fm {
+                                    r.gate.burst_same += 1;
+                                } else if r.gate.burst_first_diff.is_none() {
+                                    r.gate.burst_first_diff = Some(format!("frame {frame} seal {id}: ChooseWeapon's 0.5 chance came up {h}, the fire mode {fm:?}"));
+                                }
+                            }
+                            // lane S34: func_00565D30's case against its Aw lines (ChooseWeapon's, the timer's) -- the mode
+                            // it set, the times, its draws
+                            for s in choose_line.map(|s| s.0).into_iter().chain(d30_line.filter(|_| gt.reached)) {
+                                if let Some(cs) = s.case {
+                                    r.gate.d30_cases += 1;
+                                    let ch = d30_case(&cs, neg.gate.d30);
+                                    *r.gate.d30_by.entry(format!("{ch:?}")).or_default() += 1;
+                                    let words = [s.after.t734[0], s.after.t734[1], s.after.t73c[0], s.after.t73c[1]].map(f32::to_bits);
+                                    let ok = match ch {
+                                        D30Choice::None => s.nd == 0 && s.after.t734 == s.before.t734 && s.after.t73c == s.before.t73c && s.fm == Some(cs.mode0),
+                                        D30Choice::Fixed(t, m) => t.map(f32::to_bits) == words && s.fm == Some(m) && s.nd == roll_draws([t[0], t[1]]) + roll_draws([t[2], t[3]]),
+                                        D30Choice::Chance(t) => t.map(f32::to_bits) == words && s.nd == 1 + roll_draws([t[0], t[1]]) + roll_draws([t[2], t[3]]),
+                                    };
+                                    if ok {
+                                        r.gate.d30_same += 1;
+                                        r.gate.d30_choose += usize::from(choose_line.is_some_and(|c| c.0 == s));
+                                    } else if r.gate.d30_first_diff.is_none() {
+                                        r.gate.d30_first_diff = Some(format!("frame {frame} seal {id}: ours {ch:?}, the Aw line's {s:?}"));
+                                    }
+                                }
+                            }
                             let want = match gt.push {
                                 Push::None => None,
                                 Push::Target => Some(26),
@@ -1056,6 +1433,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                 r.refused_first = Some(format!("frame {frame} seal {id}: spraying with {} draws", at.nd));
                             }
                             words.insert(id, at.after);
+                            r.tick_draws.push(TickDraws { frame, id, path: p, start: r.draws - u64::from(at.nd), steps: vec![Step::Fed(at.nd)], ours: 0, fed: at.nd });
                             continue;
                         }
                         if n == at.nd {
@@ -1067,6 +1445,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                         r.count.fed += u64::from(fed);
                         cur.ours += u64::from(ours);
                         cur.fed += u64::from(fed);
+                        r.tick_draws.push(TickDraws { frame, id, path: p, start: r.draws - u64::from(at.nd), steps: steps.clone(), ours, fed });
                         if tr2.same(&at.after) {
                             r.words_same += 1;
                         } else if r.words_first_diff.is_none() {
@@ -1083,6 +1462,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                             r.refused_first = Some(format!("frame {frame} seal {id}: {e}"));
                         }
                         words.insert(id, at.after);
+                        r.tick_draws.push(TickDraws { frame, id, path: p, start: r.draws - u64::from(at.nd), steps: vec![Step::Fed(at.nd)], ours: 0, fed: at.nd });
                     }
                 }
             }
@@ -1125,6 +1505,304 @@ pub fn look_draws(rec: &crate::goal::GoalRecord, k: &crate::goal::LookConsts) ->
             if r.first_diff.is_none() {
                 r.first_diff = Some(format!("frame {} seal {}: {op:?} took {} of {} draws", c.frame, c.id, d.used, draws.len()));
             }
+        }
+    }
+    r
+}
+
+/// Lane S34: SensorPreTick's own draws beside AttackTick's (seal_sensors.cpp) -- its tunings (OVL2, r0001): the
+/// grenade wait (`data_0064FF80`, as AttackTick's), SensorPreTick's callout factor (`data_006509F8`, times
+/// `m_aiParams.training`) and the react test's chance (the literal 0.25).
+#[derive(Clone, Copy, Debug)]
+pub struct SensorConsts {
+    pub grenade_wait: f32,
+    pub callout_chance: f32,
+    pub react_chance: f32,
+}
+
+impl SensorConsts {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<SensorConsts> {
+        let one = |va: u32| zsealetc.at(va, 4).and_then(|b| Some(f32::from_le_bytes(b.try_into().ok()?)));
+        Some(SensorConsts { grenade_wait: one(0x0064_FF80)?, callout_chance: one(0x0065_09F8)?, react_chance: 0.25 })
+    }
+}
+
+/// `react` as SensorPreTick and OnSetTargetVisible compute it from the AI's own target: true without a valid
+/// one; with one, false while it is held (bit 9 of `m_6a8`, the target's flags), else whether it has been unseen
+/// for more than 3 s (GetTimeSinceLastSighting: the clock less `m_time_lost_sight`).
+pub fn react_own(tg: &Tg, clock: f32) -> bool {
+    if !tg.valid {
+        return true;
+    }
+    let held = tg.flags & 0x200 != 0;
+    !held && crate::target::time_since_last_sighting(clock, tg.time_lost_sight) > 3.0
+}
+
+/// SensorPreTick's callout after AttackTick (seal_sensors.cpp): not reacting (the own target held, or seen
+/// within 3 s), not a Navy SEAL, the clock past `m_770` by more than the wait -- then `data_0066B7C8 ||
+/// SensorChance(data_006509F8 * training)` (one draw unless forced; func_00565110 when it holds) and `m_770` the
+/// clock. Read on the target and `m_770` as AttackTick left them (the At line's `tga` and `co` after).
+/// `Some(Some(chance))` a draw, `Some(None)` forced, `None` the block not run.
+pub fn sensor_callout(k: &SensorConsts, navy: bool, clock: f32, m770: f32, training: f32, forced: bool, tga: &Tg) -> Option<Option<f32>> {
+    let react = react_own(tga, clock);
+    let runs = !react && !navy && !(clock - m770 <= k.grenade_wait);
+    runs.then(|| (!forced).then_some(k.callout_chance * training))
+}
+
+/// OnSetTargetVisible's inputs at entry (the `W 1` line, lane S34): the target seen or lost, its flags (bit 9
+/// seen before, bit 8 heard), its `m_distSq`, GetAiAware, IsNavySeal, the clock and the AI's own target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReactIn {
+    pub ent: u32,
+    pub visible: bool,
+    pub flags: u32,
+    pub dist_sq: f32,
+    pub aware: i32,
+    pub navy: bool,
+    pub clock: f32,
+    pub tg: Tg,
+}
+
+/// The react test's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum React {
+    /// not reached (lost, seen before, a Navy SEAL's callout, heard, the own target held or seen within 3 s)
+    None,
+    /// func_00605770 at once (unaware below GENERAL and within 250: no draw)
+    Callout,
+    /// `SensorChance(0.25)`: func_00605770 when it comes up (one draw) -- the refusal when it does not
+    Chance,
+}
+
+/// The react test's negative controls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReactNeg {
+    /// the own target not read (every fresh sighting reacts)
+    pub own_ignored: bool,
+    /// the at-once arm not read (every reaction by the chance)
+    pub near_ignored: bool,
+    /// SensorPreTick's callout with its react not read (the block whenever the wait has passed)
+    pub callout_react_ignored: bool,
+}
+
+/// CSealCtrlAi::OnSetTargetVisible's react test (seal_sensors.cpp, OVL2 0x5CA470): seen, not seen before (bit
+/// 9), not a Navy SEAL, not heard (bit 8), reacting ([`react_own`]) -- then func_00605770 at once when the AI's
+/// alertness is below GENERAL (2) and the target within 250 (`m_distSq < 62500`), else by `SensorChance(0.25)`.
+pub fn react(i: &ReactIn, neg: ReactNeg) -> React {
+    if !i.visible || i.flags & 0x200 != 0 || i.navy || i.flags & 0x100 != 0 {
+        return React::None;
+    }
+    if !neg.own_ignored && !react_own(&i.tg, i.clock) {
+        return React::None;
+    }
+    if !neg.near_ignored && i.aware < 2 && i.dist_sq < 62500.0 {
+        React::Callout
+    } else {
+        React::Chance
+    }
+}
+
+/// Lane S34: SensorPreTick's draws held to a record ([`check_sensors`]).
+#[derive(Clone, Debug, Default)]
+pub struct SensorReport {
+    /// W 1 lines with their inputs (a traced AI's OnSetTargetVisible), by outcome
+    pub react_lines: usize,
+    pub react_by: std::collections::BTreeMap<String, usize>,
+    /// fresh sightings the AI's own target kept from reacting (held, or seen within 3 s) -- where the
+    /// own-target control can part
+    pub react_own_blocked: usize,
+    /// the outcome agreeing with the record: func_00605770's `R 1 70 1.0` line inside the W..Wx window as ours
+    /// (a callout at once, or the chance come up), none where ours has none
+    pub react_same: usize,
+    pub react_first_diff: Option<String>,
+    /// the 0.25 chances drawn (ours: the window's first draw), came up, and refused (the AI not reacting)
+    pub react_chances: usize,
+    pub react_hits: usize,
+    pub react_refusals: usize,
+    /// the refusals by the sighted entity's id (a teammate's, the player's)
+    pub refusals_by_ent: std::collections::BTreeMap<u32, usize>,
+    /// the windows' draws ours (the chance) and fed (func_00605770's own, EnemyCallout's ...)
+    pub react_count: Count,
+    /// SensorPreTick's callout: At lines with `co` and `tga` (lane S34), blocks ran, the chances drawn (the draw
+    /// right after the At line), answered as func_00565110 ran (an `Ag` of item 255 before the SEAL's next `p`),
+    /// and `m_770` at the SEAL's next At as ours
+    pub callout_ticks: usize,
+    pub callout_ran: usize,
+    pub callout_chances: usize,
+    pub callout_same: usize,
+    pub callout_m770_same: usize,
+    pub callout_m770_checks: usize,
+    pub callout_first_diff: Option<String>,
+    pub callout_count: Count,
+}
+
+/// Lane S34: held to a record with the lane's lines -- OnSetTargetVisible's react test on every `W 1` line (its
+/// 0.25 chance drawn on the window's first draw and answered as func_00605770 ran) and SensorPreTick's callout
+/// after every `At` line. The stream stepped from its seed as [`check_gate`]'s.
+pub fn check_sensors(log: &str, k: &SensorConsts, neg: ReactNeg) -> SensorReport {
+    let mut r = SensorReport::default();
+    let mut g = Lcg(0);
+    let mut frame = 0usize;
+    // a W window open per SEAL: (its outcome, the inputs, the chance's answer once drawn, R seen)
+    struct Win {
+        out: React,
+        ent: u32,
+        hit: Option<bool>,
+        called: bool,
+        r_nd: u32,
+    }
+    let mut wins: std::collections::BTreeMap<u32, Win> = Default::default();
+    // the next draw awaited: a W window's chance or SensorPreTick's callout (by SEAL, in order)
+    let mut awaiting: std::collections::VecDeque<(u32, bool, f32)> = Default::default();
+    // per SEAL: SensorPreTick's callout chance answer awaiting its Ag (Some(hit)), Ag seen; m_770 expected
+    let mut sc_wait: std::collections::BTreeMap<u32, (bool, bool)> = Default::default();
+    let mut m770_next: std::collections::BTreeMap<u32, f32> = Default::default();
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[rand] ") {
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.first() == Some(&"seed") {
+                if let Some(s) = t.get(1).and_then(|x| x.parse::<u32>().ok()) {
+                    g = Lcg::srand(s);
+                }
+                continue;
+            }
+            if t.last().and_then(|x| x.parse::<i32>().ok()).is_none() {
+                continue;
+            }
+            let mut before = g;
+            g.rand();
+            if let Some((id, is_w, c)) = awaiting.pop_front() {
+                let h = chance(c, &mut before);
+                if is_w {
+                    if let Some(w) = wins.get_mut(&id) {
+                        w.hit = Some(h);
+                    }
+                } else {
+                    sc_wait.insert(id, (h, false));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[sim] F ") {
+            frame = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("[ai] ") else { continue };
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        let (Some(id), Some(kind)) = (t.first().and_then(|x| x.parse::<u32>().ok()), t.get(1)) else { continue };
+        match *kind {
+            "W" if t.get(2) == Some(&"1") => {
+                let inp = (|| {
+                    Some(ReactIn {
+                        ent: t.get(3)?.parse().ok()?,
+                        visible: *t.get(4)? == "1",
+                        flags: u32::from_str_radix(after_kw(&t, "fl")?.first()?, 16).ok()?,
+                        dist_sq: hexf(after_kw(&t, "ds")?.first()?)?,
+                        aware: after_kw(&t, "aw")?.first()?.parse().ok()?,
+                        navy: *after_kw(&t, "nv")?.first()? == "1",
+                        clock: hexf(after_kw(&t, "ck")?.first()?)?,
+                        tg: Tg::parse(after_kw(&t, "tg")?)?,
+                    })
+                })();
+                let Some(inp) = inp else { continue };
+                let out = react(&inp, neg);
+                r.react_lines += 1;
+                if out == React::None && react(&inp, ReactNeg { own_ignored: true, ..neg }) != React::None {
+                    r.react_own_blocked += 1;
+                }
+                *r.react_by.entry(format!("{out:?}")).or_default() += 1;
+                if out == React::Chance {
+                    awaiting.push_back((id, true, k.react_chance));
+                }
+                wins.insert(id, Win { out, ent: inp.ent, hit: None, called: false, r_nd: 0 });
+            }
+            "R" => {
+                if let Some(w) = wins.get_mut(&id) {
+                    // func_00605770(ai, true, 70, 1.0): the react test's
+                    if t.get(2) == Some(&"1") && t.get(3) == Some(&"70") && t.get(4).and_then(|x| hexf(x)) == Some(1.0) {
+                        w.called = true;
+                        w.r_nd += after_kw(&t, "nd").and_then(|v| v.first()?.parse().ok()).unwrap_or(0);
+                    }
+                }
+            }
+            "Wx" => {
+                let Some(w) = wins.remove(&id) else { continue };
+                let nd: u32 = t.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
+                let ours = u32::from(w.out == React::Chance);
+                // a W window whose chance never drew (no draw in it): the awaited draw dropped
+                if w.out == React::Chance && w.hit.is_none() {
+                    awaiting.retain(|a| !(a.0 == id && a.1));
+                }
+                let want = match w.out {
+                    React::None => false,
+                    React::Callout => true,
+                    React::Chance => w.hit == Some(true),
+                };
+                if w.out == React::Chance {
+                    r.react_chances += 1;
+                    if w.hit == Some(true) {
+                        r.react_hits += 1;
+                    } else {
+                        r.react_refusals += 1;
+                        *r.refusals_by_ent.entry(w.ent).or_default() += 1;
+                    }
+                }
+                if want == w.called && nd >= ours {
+                    r.react_same += 1;
+                } else if r.react_first_diff.is_none() {
+                    r.react_first_diff = Some(format!("frame {frame} seal {id}: ours {:?} (chance {:?}), func_00605770 ran {}, the window's draws {nd}", w.out, w.hit, w.called));
+                }
+                r.react_count.ours += u64::from(ours.min(nd));
+                r.react_count.fed += u64::from(nd.saturating_sub(ours));
+            }
+            "p" => {
+                if let Some((h, seen)) = sc_wait.remove(&id) {
+                    if h == seen {
+                        r.callout_same += 1;
+                    } else if r.callout_first_diff.is_none() {
+                        r.callout_first_diff = Some(format!("frame {frame} seal {id}: SensorPreTick's callout chance came up {h}, func_00565110 ran {seen}"));
+                    }
+                }
+            }
+            "Ag" => {
+                if let Some(w) = sc_wait.get_mut(&id)
+                    && t.get(2) == Some(&"255")
+                {
+                    w.1 = true;
+                    r.callout_count.fed += after_kw(&t, "nd").and_then(|v| v.first()?.parse::<u64>().ok()).unwrap_or(0);
+                }
+            }
+            "At" => {
+                let Some(at) = parse_at(id, &t[2..]) else { continue };
+                let (Some(co), Some(after), Some(tga)) = (at.co, at.co_after, after_kw(&t, "tga").and_then(|v| Tg::parse(v.get(1..)?))) else { continue };
+                // m_770 as the last SensorPreTick left it
+                if let Some(m) = m770_next.remove(&id) {
+                    r.callout_m770_checks += 1;
+                    if m.to_bits() == co.m770.to_bits() {
+                        r.callout_m770_same += 1;
+                    } else if r.callout_first_diff.is_none() {
+                        r.callout_first_diff = Some(format!("frame {frame} seal {id}: m_770 ours {m}, the At line's {}", co.m770));
+                    }
+                }
+                let forced7c8 = after_kw(&t, "co").and_then(|v| v.get(4)).is_some_and(|x| *x != "0");
+                r.callout_ticks += 1;
+                let tga = if neg.callout_react_ignored { Tg { valid: true, flags: tga.flags | 0x200, ..tga } } else { tga };
+                let blk = sensor_callout(k, at.i.navy, at.i.clock, after, co.training, forced7c8, &tga);
+                let m = match blk {
+                    Some(c) => {
+                        r.callout_ran += 1;
+                        if let Some(c) = c {
+                            r.callout_chances += 1;
+                            r.callout_count.ours += 1;
+                            awaiting.push_back((id, false, c));
+                        }
+                        at.i.clock
+                    }
+                    None => after,
+                };
+                m770_next.insert(id, m);
+            }
+            _ => {}
         }
     }
     r
