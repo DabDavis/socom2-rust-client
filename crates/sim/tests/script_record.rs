@@ -9,7 +9,7 @@ use sim::script;
 fn ai_script() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_SCRIPT_RECS")
-        .unwrap_or_else(|_| ["s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("ai_script", &recs);
     let Some(mut disc) = oracle::disc() else {
         println!("SKIP: no disc");

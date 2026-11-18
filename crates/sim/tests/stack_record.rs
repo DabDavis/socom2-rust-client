@@ -11,7 +11,7 @@ mod common;
 fn stack_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STACK_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s21-meetC", "s21-meetD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     common::require_records("stack_record", &recs);
     let mut failed = Vec::new();
     for dir in recs.split(':') {
