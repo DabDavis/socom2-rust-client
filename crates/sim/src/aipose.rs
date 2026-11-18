@@ -1,0 +1,625 @@
+//! The other SEALs' pose (lane S30): an AI SEAL's parts frame by frame, written with the player's staged pose
+//! (`crate::pose`: func_00577EA0's blend of the top blend's anims, Tick_0's tail, the blend-in's smoothing,
+//! PrePostTick's save, orient and tilt) and what only the AI's tick reaches -- the head's look turning
+//! (`CLook::LookTick`, `CZSealBody::ApplyLookAnim` over the look anims' tables) and an AI's PitchAnim (the
+//! aim's goal, or the aim point to `m_1464`) -- held to the port's `[ai] <id> P<tag>` lines (socom-port lane
+//! S30: `PLAT_POSE_TRACE=2`, `crate::record::seal_pose_record`).
+//!
+//! Inputs from the record (the AI's machine and brain are the AI lane's): the blend stack after each phase
+//! (`[ai] <id> k<phase>`: the anims, their frames and weights, the interpolation's run-down), the look's set
+//! (`SetDir`: its start quaternion, axis, time -- the `lq` group), PitchAnim's inputs (the `ax` group: the aim
+//! and fire points, m_1464, CanHeadLook, CanPitch), the body's place, quaternion, velR and ground (the phase
+//! lines). Computed: every part on every stage, the saves (a stack change before the pose: PushBlend /
+//! PopBlend's SaveParts), LookTick's direction, the look and pitch turns.
+//!
+//! [`run`] runs it free from the record's first pose (each stage on this side's parts from the stage
+//! before, frame to frame) or staged (each stage from the record's parts before it). [`foot_pin_step`]
+//! is ComputeNextPosition's foot pin (func_0054EA80) on the posed parts, for the AI's step.
+
+use crate::pose::{self, Blender, LookTables, Parts};
+use crate::record::{Frame, PoseLine, Record};
+use std::collections::BTreeMap;
+
+type R<T> = Result<T, &'static str>;
+
+thread_local! {
+    static CONTROL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Negative controls: 1 the look left unturned (LookTick and ApplyLookAnim not run), 2 the AI's pitch to the
+/// aim point always (the aim's goal never taken), 3 a save on every stack change before the pose (blending or
+/// not), 4 the look's
+/// yaw's sign flipped; 0 none.
+pub fn set_control(k: u8) {
+    CONTROL.with(|c| c.set(k));
+}
+
+fn control() -> u8 {
+    CONTROL.with(|c| c.get())
+}
+
+/// How [`run`] takes each stage's parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Each stage from the record's parts before it.
+    Staged,
+    /// From the record's first pose on, every stage on this side's parts.
+    Free,
+}
+
+/// What [`run`] reads besides the record.
+pub struct Inputs<'a> {
+    pub motion: &'a gamez::motion::Motion,
+    pub tables: &'a LookTables,
+    /// The prone look's script: the SEALs' anim set's GetScript(82) ([`prone_script`]).
+    pub prone: Option<&'a gamez::motion::Common>,
+}
+
+/// The SEALs' anim set's anim 82 (Tick_0's prone look: `m_animset->GetScript(82)`, kind 0).
+pub fn prone_script<'m>(sets: &gamez::animset::AnimSets, motion: &'m gamez::motion::Motion) -> Option<&'m gamez::motion::Common> {
+    let set = sets.find(b"Seal anim set")?;
+    let (arch, rdr) = sets.get_script(set, 82, 0).ok()??;
+    crate::blend::ScriptRef { arch: arch as u8, rdr: rdr as u16 }.get(motion)
+}
+
+/// The run's tally: per stage (q r b d) the frames posed and agreeing, the first difference, what was
+/// refused; the parts after each frame's `b` and `d` stages (this side's); the look's ticks.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub n: [usize; 4],
+    pub same: [usize; 4],
+    pub first: [Option<(usize, String)>; 4],
+    pub refused: BTreeMap<&'static str, usize>,
+    /// Frames whose look turned (LookTick ran on a look not done) and whose look ApplyLookAnim turned off
+    /// straight ahead.
+    pub look_turning: usize,
+    pub look_off_ahead: usize,
+    /// LookTick's direction, fraction and done bit against the `r` line's.
+    pub look_n: usize,
+    pub look_same: usize,
+    /// Frames PitchAnim bent the spine (to the goal, to the aim point).
+    pub pitch_goal: usize,
+    pub pitch_aim: usize,
+    /// Saves done for a stack change before the pose.
+    pub saves: usize,
+    /// Frames with a pose but no stack line after Tick (not posed: the record's stack unparsed).
+    pub no_stack: usize,
+    /// Parts whose node the frame's tick took away (the record's: a weapon dropped at death).
+    pub nodes_dropped: usize,
+    pub parts_b: BTreeMap<usize, Parts>,
+    pub parts_d: BTreeMap<usize, Parts>,
+}
+
+fn stack_key(k: &crate::machine::Body) -> Vec<(i16, i16)> {
+    k.stack.blends.iter().map(|b| (b.anim_type as i16, b.state as i16)).collect()
+}
+
+/// The pushes and pops between two stacks: the blends past their common bottom (by anim type) popped, the new
+/// ones pushed.
+fn blend_ops(a: &crate::machine::Body, b: &crate::machine::Body) -> usize {
+    let (x, y) = (&a.stack.blends, &b.stack.blends);
+    let common = x.iter().zip(y.iter()).take_while(|(p, q)| p.anim_type == q.anim_type).count();
+    (x.len() - common) + (y.len() - common)
+}
+
+impl Report {
+    fn note(&mut self, k: usize, n: usize, d: Option<String>) {
+        self.n[k] += 1;
+        match d {
+            None => self.same[k] += 1,
+            Some(d) => {
+                self.first[k].get_or_insert((n, d));
+            }
+        }
+    }
+}
+
+/// The record's parts for a line (the slots, the parents and the gear as it files them).
+fn parts_of(rec: &Record, l: &PoseLine) -> R<Parts> {
+    Parts::from_record(&rec.parts, l).ok_or("the record's parts")
+}
+
+/// The q stage: the top blend of the stack after Tick (`kb`) posed onto `parts` (func_00577EA0).
+fn stage_q(inp: &Inputs, bl: &mut Blender, parts: &mut Parts, f: &Frame, q: &PoseLine, changing: bool) -> R<()> {
+    let kb = f.machine[1].as_ref().ok_or("no stack after Tick")?;
+    let top = kb.stack.top().ok_or("an empty stack")?;
+    let cx = pose::Ctx {
+        motion: inp.motion,
+        interpolate: q.interpolate,
+        item: kb.item as u8,
+        changing,
+    };
+    if kb.overlay && kb.ov.is_none() {
+        return Err("the body's overlay without its anim");
+    }
+    pose::pose(bl, &cx, parts, top, kb.ov.as_ref(), kb.animset & 8 != 0)
+}
+
+/// The r stage: Tick_0's tail on the posed parts -- the root, the look, the pitch, the recoil, the lean.
+/// The look's and PitchAnim's inputs the q and r lines' (`lq`, `ax`); returns LookTick's state.
+fn stage_r(inp: &Inputs, vu0: &mut crate::body::Vu0, parts: &mut Parts, rec: &Record, f: &Frame, q: &PoseLine, r: &PoseLine) -> R<Option<pose::LookState>> {
+    let kb = f.machine[1].as_ref().ok_or("no stack after Tick")?;
+    let b = f.phases[1].as_ref().ok_or("no b line")?;
+    let a = f.phases[0].as_ref().ok_or("no a line")?;
+    let top = kb.stack.top().ok_or("an empty stack")?;
+    let (qx, rx) = (q.ax.as_ref().ok_or("a pose line without its ax group")?, r.ax.as_ref().ok_or("no ax")?);
+    let (quat0, cross) = q.look_q.ok_or("a pose line without its lq group")?;
+    let l = &q.looks[0];
+    let dt = a.mv.as_ref().map_or(f.dt, |m| m.m_2e0);
+    let w = if qx.set_408 { 1.0 } else { qx.wep_weight };
+    let look = pose::LookIn {
+        state: pose::LookState {
+            curr_dir: l.curr_dir,
+            quat0,
+            cross,
+            delta_t: l.delta_t,
+            frac_t: l.frac_t,
+            done: l.done,
+        },
+        can_head_look: qx.can_head_look.ok_or("CanHeadLook with no top blend")? && control() != 1,
+        dt,
+        tables: inp.tables,
+        prone: inp.prone,
+    };
+    let ai_pitch = pose::AiPitch {
+        is_ai: rx.is_ai,
+        aim_valid: rx.aim_valid && control() != 2 || control() == 2,
+        ap: rx.ap.or(rx.fp),
+        m_1464: rx.m_1464,
+        goal: q.aim_goal,
+        quat: a.quat,
+    };
+    let after = pose::After {
+        eae0: rec.types.get("EAE0") == Some(&(top.anim_type as i32)),
+        animate_me: q.animate_me,
+        top_state: top.state as i32,
+        wep_weight: w,
+        state: b.st,
+        blend_26: top.anim_type as i32 == 26,
+        look_dir: q.look_dir,
+        look_done: l.done,
+        lean: q.lean,
+        airborne: kb.airborne,
+        // (Tick_0's lean reads the velocities as Tick_0 leaves them: the r line's when the record has them --
+        // an AI's ComputeNextPosition changes m_velM before the b line)
+        vel_r_y: rx.vel.map_or(b.mv.as_ref().map_or(0.0, |m| m.vel_r[1]), |v| v.1[1]),
+        vel_m_z: rx.vel.map_or(b.vel_m[2], |v| v.0[2]),
+        recoil_on: q.recoil_on,
+        recoil: q.recoil,
+        can_head_look: None,
+        pitch: None,
+        recoil_in: Some(pose::RecoilIn {
+            on: q.recoil_on,
+            dt,
+            state: kb.stack.state,
+            desired: kb.desired_state,
+            item: kb.item,
+            eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
+        }),
+        look: Some(look),
+        ai_pitch: Some((qx.can_pitch.ok_or("CanPitch with no top blend")?, ai_pitch)),
+    };
+    let flip = control() == 4;
+    if flip {
+        // (the control: the look's yaw mirrored -- its direction's x negated before GetFractionalRotations)
+        let mut a2 = after;
+        if let Some(li) = a2.look.as_mut() {
+            li.state.curr_dir[0] = -li.state.curr_dir[0];
+            li.state.quat0 = [li.state.quat0[0], -li.state.quat0[1], -li.state.quat0[2], li.state.quat0[3]];
+            li.state.cross = [li.state.cross[0], -li.state.cross[1], -li.state.cross[2]];
+        }
+        let (_, out) = pose::after_pose_pitched(parts, &a2, Some(vu0))?;
+        return Ok(out.look);
+    }
+    let (_, out) = pose::after_pose_pitched(parts, &after, Some(vu0))?;
+    Ok(out.look)
+}
+
+/// The d stage: PrePostTick's save (unless blending: the b line's m_interp1), OrientParts, func_00548090's
+/// tilt; then a stack change in PrePostTick's kit (the c line's stack to the d line's) with the body
+/// blending saves the parts. `root_r` the root node's rotation as the last frame left it.
+fn stage_d(vu0: &mut crate::body::Vu0, parts: &mut Parts, rec: &Record, inp: &Inputs, f: &Frame, pb: &PoseLine, root_r: [f32; 4]) -> R<()> {
+    let dd = f.phases[3].as_ref().ok_or("no d line")?;
+    let kd = f.machine[3].as_ref().ok_or("no stack after PrePostTick")?;
+    let root = pose::named(parts, "skel_root").ok_or("no root")?;
+    parts.parts[root].as_mut().unwrap().node_r = Some(root_r);
+    let up = parts.root_up().ok_or("the root's node")?;
+    if !(pb.interp1 > 0.0) {
+        parts.save();
+    }
+    parts.orient();
+    let top = kd.stack.top().ok_or("an empty stack")?;
+    let c = top.anims[0].script.ok_or("no script")?.get(inp.motion).ok_or("a script the archives lack")?;
+    let is = |t: i32| top.anim_type as i32 == t;
+    let t = pose::Tilt {
+        airborne: kd.airborne,
+        top_state: top.state as i32,
+        tfrac: top.tfrac,
+        marks: c.tune.normalize,
+        ef08: rec.types.get("EF08").is_some_and(|&e| is(e)),
+        blend_19_25: is(19) || is(25),
+        prone: dd.st == 2,
+        norm: dd.alt_norm,
+        quat: dd.quat,
+    };
+    pose::tilt(parts, vu0, &t, up)?;
+    if let Some(kc) = &f.machine[2]
+        && stack_key(kc) != stack_key(kd)
+        && pb.interp1 > 0.0
+    {
+        parts.save();
+    }
+    Ok(())
+}
+
+/// The SEAL's pose over its record (a [`crate::record::seal_pose_record`] or the player's own), each stage
+/// held to the record's line.
+pub fn run(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode) -> Report {
+    let mut rep = Report::default();
+    let mut bl = Blender::default();
+    // this side's parts as the last frame's d stage left them (Free), and the record's last d line
+    let mut ours: Option<Parts> = None;
+    let mut prev_d: Option<&PoseLine> = None;
+    let mut prev_kd: Option<&crate::machine::Body> = None;
+    for f in &rec.frames {
+        if f.pose('q').is_some() && f.machine[1].is_none() {
+            rep.no_stack += 1;
+        }
+        let (Some(q), Some(_kb)) = (f.pose('q'), &f.machine[1]) else {
+            if let Some(d) = f.pose('d') {
+                prev_d = Some(d);
+                if mode == Mode::Free && ours.is_none() {
+                    ours = parts_of(rec, d).ok();
+                }
+            }
+            if f.machine[3].is_some() {
+                prev_kd = f.machine[3].as_ref();
+            }
+            continue;
+        };
+        let Some(pd) = prev_d else {
+            prev_d = f.pose('d');
+            prev_kd = f.machine[3].as_ref().or(prev_kd);
+            continue;
+        };
+        let res: R<()> = (|| {
+            // q
+            let mut parts = match (mode, ours.take()) {
+                (Mode::Free, Some(p)) => p,
+                _ => parts_of(rec, pd)?,
+            };
+            let root_r = {
+                let i = pose::named(&parts, "skel_root").ok_or("no root")?;
+                parts.parts[i].as_ref().and_then(|p| p.node_r).ok_or("the root's node")?
+            };
+            if mode == Mode::Staged {
+                // (SaveParts in the anim step, the slots and parents: the record's)
+                let qp = parts_of(rec, q)?;
+                for (p, r) in parts.parts.iter_mut().zip(qp.parts.iter()) {
+                    if let (Some(p), Some(r)) = (p, r) {
+                        p.saved_pos = r.saved_pos;
+                        p.saved_rot = r.saved_rot;
+                        p.active = r.active;
+                        p.parent = r.parent;
+                    }
+                }
+                parts.slots = qp.slots;
+            } else {
+                // a blend pushed or popped since the last frame's end (PreTick, Tick's anim step) while the
+                // body blends (m_interp1 > 0 before it): PushBlend / PopBlend's SaveParts -- not blending,
+                // PrePostTick's save stands
+                let mut before = prev_kd;
+                let mut save = false;
+                for k in [0usize, 1] {
+                    let Some(now) = f.machine[k].as_ref() else { continue };
+                    // each push or pop saves once the body blends -- the first of a phase's from a body at rest
+                    // does not, and starts the blend-in (m_interp1) for the next; a push of the type on top
+                    // restarts the blend-in without changing the stack's types (m_interp1 up again)
+                    if let Some(b) = before {
+                        let ops = blend_ops(b, now);
+                        let restart = ops == 0 && now.stack.interp1 > b.stack.interp1;
+                        let need = if b.stack.interp1 > 0.0 || control() == 3 { 1 } else { 2 };
+                        if ops >= need || (restart && b.stack.interp1 > 0.0) {
+                            save = true;
+                        }
+                    }
+                    before = Some(now);
+                }
+                // (the restart seen at the pose: the q line's m_interp1 above the last frame's end's)
+                if pd.interp1 > 0.0 && q.interp1 > pd.interp1 {
+                    save = true;
+                }
+                if save {
+                    parts.save();
+                    rep.saves += 1;
+                }
+            }
+            // a part's node taken away in the frame's tick (the weapon dropped at death: its node handed to
+            // the pickup) -- the record's, counted
+            for r in &q.parts {
+                if r.node_t.is_none()
+                    && let Some(p) = parts.parts.get_mut(r.id as usize).and_then(|p| p.as_mut())
+                    && p.node_t.is_some()
+                {
+                    p.node_t = None;
+                    p.node_r = None;
+                    rep.nodes_dropped += 1;
+                }
+            }
+            stage_q(inp, &mut bl, &mut parts, f, q, mode == Mode::Staged)?;
+            rep.note(0, f.n, parts.diff(q));
+            // r
+            let Some(r) = f.pose('r') else { return Err("no r line") };
+            if mode == Mode::Staged {
+                parts = parts_of(rec, q)?;
+            }
+            let look = stage_r(inp, vu0, &mut parts, rec, f, q, r)?;
+            if let Some(l) = look {
+                if !q.looks[0].done {
+                    rep.look_turning += 1;
+                }
+                if l.curr_dir != [0.0, 0.0, -1.0] {
+                    rep.look_off_ahead += 1;
+                }
+                rep.look_n += 1;
+                let rl = &r.looks[0];
+                if l.curr_dir.map(f32::to_bits) == rl.curr_dir.map(f32::to_bits)
+                    && l.frac_t.to_bits() == rl.frac_t.to_bits()
+                    && l.done == rl.done
+                {
+                    rep.look_same += 1;
+                }
+            }
+            if let (Some(rx), Some(qx)) = (&r.ax, &q.ax) {
+                let w = if qx.set_408 { 1.0 } else { qx.wep_weight };
+                if w > 0.0 && qx.can_pitch == Some(true) && f.phases[1].as_ref().is_some_and(|b| b.st != 2) {
+                    if rx.is_ai && !rx.aim_valid {
+                        rep.pitch_goal += 1;
+                    } else {
+                        rep.pitch_aim += 1;
+                    }
+                }
+            }
+            rep.note(1, f.n, parts.diff(r));
+            // b
+            let Some(pb) = f.pose('b') else { return Err("no b pose line") };
+            if mode == Mode::Staged {
+                parts = parts_of(rec, r)?;
+            }
+            pose::smooth(&mut parts, (r.interp1, r.m_10d0), (pb.interp1, pb.m_10d0), r.interp2)?;
+            rep.note(2, f.n, parts.diff(pb));
+            rep.parts_b.insert(f.n, parts.clone());
+            // d
+            let Some(pdl) = f.pose('d') else { return Err("no d pose line") };
+            if mode == Mode::Staged {
+                parts = parts_of(rec, pb)?;
+            }
+            let rr = match mode {
+                Mode::Staged => pd.parts.iter().find(|p| p.id == 0).ok_or("no root")?.rot,
+                Mode::Free => root_r,
+            };
+            stage_d(vu0, &mut parts, rec, inp, f, pb, rr)?;
+            rep.note(3, f.n, parts.diff(pdl));
+            rep.parts_d.insert(f.n, parts.clone());
+            ours = Some(parts);
+            Ok(())
+        })();
+        if let Err(e) = res {
+            *rep.refused.entry(e).or_default() += 1;
+            // (start again from the record's next pose)
+            ours = None;
+        }
+        prev_d = f.pose('d').or(prev_d);
+        prev_kd = f.machine[3].as_ref().or(prev_kd);
+        if mode == Mode::Free && ours.is_none() {
+            ours = f.pose('d').and_then(|d| parts_of(rec, d).ok());
+        }
+    }
+    rep
+}
+
+/// The head's place in the world as HandleDamageExplosive takes it (the head ray's far end):
+/// `PartInSpace(m_head)` turned by the quaternion, plus the place.
+pub fn head_w(parts: &Parts, vu0: &mut crate::body::Vu0, quat: [f32; 4], pos: [f32; 3]) -> R<[f32; 3]> {
+    let h = pose::named(parts, "head").ok_or("no head")?;
+    let (p, _) = parts.part_in_space(vu0, h, None)?;
+    let p = vu0.apply(&crate::body::Quat(quat), p).ok_or("CQuat::Apply")?;
+    Ok([p[0] + pos[0], p[1] + pos[1], p[2] + pos[2]])
+}
+
+/// What the foot pin's step reads off a SEAL's frame besides its posed parts (the `a` line's place and
+/// quaternion, the `b` line's: the gate's groups, the move's m_next_quat).
+pub struct PinFrame {
+    /// m_animate_footsteps, m_is_turning, standing (CBody::m_state 0), m_weapon_id 0, the draw's linear
+    /// weight 0, the top blend loops (flags 0x40).
+    pub gate: bool,
+    pub tfrac: f32,
+    pub quat: [f32; 4],
+    pub pos: [f32; 3],
+    pub next_quat: [f32; 4],
+}
+
+impl PinFrame {
+    /// From a frame's phase lines (the `a` line's place and quaternion: ComputeNextPosition's node; the `b`
+    /// line's gate and next quaternion) -- `None` without them.
+    pub fn of(f: &Frame) -> Option<PinFrame> {
+        let (a, b) = (f.phases[0].as_ref()?, f.phases[1].as_ref()?);
+        let ws = b.ws.as_ref()?;
+        let top = b.top.as_ref()?;
+        Some(PinFrame {
+            gate: ws.animate_footsteps
+                && ws.is_turning
+                && ws.weapon_id == 0
+                && ws.wep_linear_weight == 0.0
+                && b.st == 0
+                && top.flags & 0x40 != 0,
+            tfrac: top.tfrac,
+            quat: a.quat,
+            pos: a.pos,
+            next_quat: b.mv.as_ref()?.next_quat,
+        })
+    }
+}
+
+/// func_0054EA80 (ComputeNextPosition's foot pin, `crate::pose::foot_pin`) on a SEAL's posed parts (its
+/// frame's `b` stage -- [`Report::parts_b`]): the step `m_f44` that keeps the planted foot's spot, or `None`
+/// when the gate is shut. `along` is OVL1's data_003F3430; `pin` the latches (`FootPin::turn_setup` at each
+/// TurnSetup: a turn in place begun).
+pub fn foot_pin_step(parts: &Parts, vu0: &mut crate::body::Vu0, pin: &mut pose::FootPin, fr: &PinFrame, along: f32) -> R<Option<[f32; 3]>> {
+    let mut node = gamez::chars::IDENTITY;
+    gamez::chars::quat_to_matrix(&fr.quat, &mut node);
+    node[12..15].copy_from_slice(&fr.pos);
+    let i = pose::PinIn {
+        gate: fr.gate,
+        tfrac: fr.tfrac,
+        node,
+        next_quat: fr.next_quat,
+        pos_w: fr.pos,
+        along,
+    };
+    pose::foot_pin(parts, vu0, pin, &i)
+}
+
+/// A node's matrix from a rotation and a translation (`CNode::SetRotation`'s ToMatrix, the translation row).
+fn rt_matrix(r: [f32; 4], t: [f32; 3]) -> [f32; 16] {
+    let mut m = gamez::chars::IDENTITY;
+    gamez::chars::quat_to_matrix(&r, &mut m);
+    m[12..15].copy_from_slice(&t);
+    m
+}
+
+fn at_mut<'a>(mut n: &'a mut gamez::node::Node, path: &[usize]) -> Option<&'a mut gamez::node::Node> {
+    for &i in path {
+        n = n.children.get_mut(i)?;
+    }
+    Some(n)
+}
+
+/// Lane S30: a SEAL's node tree posed for the collision (`crate::collide::Collide::set_chars`): the made
+/// SEAL's tree (`gamez::chars::Cast::make`: its bones' box DIs) with its matrix the body's quaternion and
+/// place, each bone's node as OrientParts left it (`Part::node_r`, `node_t`), each box DI given the PERSON
+/// material (AddDIPolys' SetMaterial), and the weapon in hand -- the kit's item model of the item's fire
+/// class (`held`: "rifle", "pistol") -- hung under its part's parent (ReParentTo*) at its part's node; the aux
+/// gear nodes named in `shown` made active.
+pub fn char_node(
+    seal: &gamez::chars::Seal,
+    parts: &Parts,
+    quat: [f32; 4],
+    pos: [f32; 3],
+    person: usize,
+    held: Option<&[u8]>,
+    shown: &[&[u8]],
+) -> R<gamez::node::Node> {
+    let mut node = seal.node.clone();
+    node.set_matrix(&rt_matrix(quat, pos));
+    let bones = gamez::chars::BODY_OBJECTS as i32 - 4;
+    for p in parts.parts.iter().flatten() {
+        if p.id >= bones {
+            continue;
+        }
+        let Some(path) = seal.parts.get(p.id as usize).and_then(|x| x.as_ref()).and_then(|x| x.node.as_ref()) else {
+            continue;
+        };
+        let (Some(t), Some(r)) = (p.node_t, p.node_r) else { continue };
+        let n = at_mut(&mut node, path).ok_or("a part's node path")?;
+        n.set_matrix(&rt_matrix(r, t));
+        for d in n.dis.iter_mut() {
+            let f = u32::from_le_bytes(d.head[8..12].try_into().unwrap());
+            if f & 3 == 3 && d.points.is_empty() {
+                let f = (f & !(0xFF << 10)) | ((person as u32 & 0xFF) << 10);
+                d.head[8..12].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    // the gear hung after the body's has-DI marks were made (PostCreateSeal's AddItem: AddChild carries the
+    // mark up) -- every node over a DI marked
+    fn mark(n: &mut gamez::node::Node) -> bool {
+        let mut any = !n.dis.is_empty();
+        for c in n.children.iter_mut() {
+            any |= mark(c);
+        }
+        if any {
+            n.set_flags(n.flags() | (1 << 12));
+        }
+        any
+    }
+    mark(&mut node);
+    // the gear the caller shows (the record's: the satchel worn on the back -- EnableMPBombGear(false) hides it
+    // at creation and what shows it again is not found here, yet every SEAL's satchel takes rays on the port)
+    for name in shown {
+        node.walk_mut(&mut |n| {
+            if n.name == *name {
+                n.set_flags(n.flags() | 1);
+            }
+        });
+    }
+    if let Some(name) = held {
+        let pid = pose::named(parts, std::str::from_utf8(name).unwrap_or("")).ok_or("the held weapon's part")?;
+        let p = parts.parts[pid].as_ref().unwrap();
+        let (Some(t), Some(r)) = (p.node_t, p.node_r) else { return Err("the held weapon's part has no node") };
+        let model = seal
+            .kit
+            .iter()
+            .flatten()
+            .find(|n| n.name == name)
+            .ok_or("the kit has no model for the held weapon")?;
+        let ppath = seal
+            .parts
+            .get(p.parent as usize)
+            .and_then(|x| x.as_ref())
+            .and_then(|x| x.node.as_ref())
+            .ok_or("the held weapon's parent part has no node")?;
+        let mut m = model.clone();
+        m.set_matrix(&rt_matrix(r, t));
+        let pn = at_mut(&mut node, ppath).ok_or("the parent's node path")?;
+        let has_di = m.flags() & (1 << 12) != 0;
+        gamez::node::add_child(pn, m);
+        if has_di {
+            // (the mark carried up: AddChild's UpdateHasDI)
+            for k in 0..=ppath.len() {
+                if let Some(a) = at_mut(&mut node, &ppath[..k]) {
+                    a.set_flags(a.flags() | (1 << 12));
+                }
+            }
+        }
+    }
+    Ok(node)
+}
+
+/// What [`foot_pins`] found: each gated frame's step (`m_f44` as func_0054EA80 leaves it), the turns begun
+/// (TurnSetup: the latches cleared).
+#[derive(Debug, Default)]
+pub struct Pins {
+    pub steps: BTreeMap<usize, [f32; 3]>,
+    pub turn_setups: usize,
+}
+
+/// func_0054EA80 over a SEAL's record on this side's pose ([`Report::parts_b`], a [`run`] of the same record):
+/// each frame's gate from its phase lines ([`PinFrame::of`]), the latches cleared at each TurnSetup -- a turn in
+/// place's blend (16 standing, 21 crouched) pushed on top of a limping body in PreTick or Tick (`StandTurning`
+/// / its crouched twin) -- the step where the gate is open. For the AI's step (lane S29's ComputeNextPosition):
+/// `steps[frame]` is `m_f44` after the pin (the record's `c` line's when the gate is open).
+pub fn foot_pins(rec: &Record, rep: &Report, vu0: &mut crate::body::Vu0, along: f32) -> R<Pins> {
+    let mut out = Pins::default();
+    let mut pin = pose::FootPin::default();
+    let mut prev_top: Option<i16> = None;
+    for f in &rec.frames {
+        for k in [0usize, 1] {
+            let Some(m) = f.machine[k].as_ref() else { continue };
+            let top = m.stack.top().map(|t| t.anim_type as i16);
+            if matches!(top, Some(16 | 21)) && top != prev_top && m.limp {
+                pin.turn_setup();
+                out.turn_setups += 1;
+            }
+            prev_top = top;
+        }
+        if let Some(m) = f.machine[4].as_ref().or(f.machine[3].as_ref()) {
+            prev_top = m.stack.top().map(|t| t.anim_type as i16);
+        }
+        let (Some(parts), Some(fr)) = (rep.parts_b.get(&f.n), PinFrame::of(f)) else { continue };
+        if let Some(s) = foot_pin_step(parts, vu0, &mut pin, &fr, along)? {
+            out.steps.insert(f.n, s);
+        }
+    }
+    Ok(out)
+}

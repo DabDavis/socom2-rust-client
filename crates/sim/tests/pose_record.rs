@@ -195,6 +195,8 @@ fn pose_records() {
                             item: kb.item,
                             eb8: f.phases[0].as_ref().and_then(|a| a.gate.as_ref()).is_some_and(|g| g.eb8),
                         }),
+                        look: None,
+                        ai_pitch: None,
                     };
                     match pose::after_pose_pitched(&mut parts, &a, Some(&mut vu0)) {
                         Ok(_) => note(1, parts.diff(r)),

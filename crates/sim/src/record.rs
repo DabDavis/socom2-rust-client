@@ -16,8 +16,17 @@
 //! The phase lines are the player SEAL after each of its entity ticks: a PreTick (the controller's
 //! PreTick inside it), b Tick, c PostPreTick, d PrePostTick, e PostTick.
 
+thread_local! {
+    static NAN_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A C `%a` float ("0x1.d5322ap+9", "-0x0p+0"), exact.
 pub fn hexf(s: &str) -> Option<f32> {
+    // (lane S30: `seal_pose_record` takes a NaN printed by name -- an AI's throttles -- as one; every other
+    // reader still refuses it)
+    if (s == "nan" || s == "-nan") && NAN_OK.with(|c| c.get()) {
+        return Some(if s == "nan" { f32::NAN } else { -f32::NAN });
+    }
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s),
@@ -849,6 +858,28 @@ pub struct PoseLine {
     pub parts: Vec<PosePart>,
     /// Lane S18: the record traces the parts' slots (its PN line names the pistol).
     pub slots_traced: bool,
+    /// Lane S30 (socom-port `PLAT_POSE_TRACE=2`): `m_look`'s `m_quat0` and `m_cross` (LookTick's start and axis).
+    pub look_q: Option<([f32; 4], [f32; 3])>,
+    /// Lane S30: Tick_0's look and PitchAnim's inputs (the `ax` group).
+    pub ax: Option<PoseAx>,
+}
+
+/// Lane S30's `ax` group of a pose line: `m_aim_point_valid`, IsAi, GetAP (got, the point), GetFP (got, the
+/// point), `m_1464`, `m_wep_seq.Weight()`, the animset 0x44D408, CanHeadLook and CanPitch (`None`: no top blend).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PoseAx {
+    pub aim_valid: bool,
+    pub is_ai: bool,
+    pub ap: Option<[f32; 3]>,
+    pub fp: Option<[f32; 3]>,
+    pub m_1464: [f32; 3],
+    pub wep_weight: f32,
+    pub set_408: bool,
+    pub can_head_look: Option<bool>,
+    pub can_pitch: Option<bool>,
+    /// `m_velM`, `m_velR` at the stage (the r line's: Tick_0's lean's) and the kit's current item's id (-1
+    /// none) -- records from socom-port lane S30's second trace on.
+    pub vel: Option<([f32; 3], [f32; 3], i32)>,
 }
 
 fn pose_line(t: &[&str]) -> Option<PoseLine> {
@@ -895,7 +926,56 @@ fn pose_line(t: &[&str]) -> Option<PoseLine> {
     l.blink_next = hexf(nx()?)?;
     l.look_dir = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
     l.aim_goal = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
-    while let Some(w) = nx() {
+    let mut pending = nx();
+    // (lane S30: PLAT_POSE_TRACE=2's look and aim groups)
+    if pending == Some("lq") {
+        let mut f = || hexf(nx()?);
+        l.look_q = Some(([f()?, f()?, f()?, f()?], [f()?, f()?, f()?]));
+        pending = nx();
+    }
+    if pending == Some("ax") {
+        let aim_valid = b(nx()?);
+        let is_ai = b(nx()?);
+        let got = b(nx()?);
+        let ap = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+        let gotfp = b(nx()?);
+        let fp = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+        let m_1464 = [hexf(nx()?)?, hexf(nx()?)?, hexf(nx()?)?];
+        let wep_weight = hexf(nx()?)?;
+        let set_408 = b(nx()?);
+        let ob = |s: &str| (s != "-").then_some(s == "1");
+        let can_head_look = ob(nx()?);
+        let can_pitch = ob(nx()?);
+        pending = nx();
+        let mut vel = None;
+        if pending == Some("vm") {
+            let mut f = || hexf(nx()?);
+            let vm = [f()?, f()?, f()?];
+            if nx()? != "vr" {
+                return None;
+            }
+            let mut f = || hexf(nx()?);
+            let vr = [f()?, f()?, f()?];
+            if nx()? != "wi" {
+                return None;
+            }
+            vel = Some((vm, vr, nx()?.parse().ok()?));
+            pending = nx();
+        }
+        l.ax = Some(PoseAx {
+            aim_valid,
+            is_ai,
+            ap: got.then_some(ap),
+            fp: gotfp.then_some(fp),
+            m_1464,
+            wep_weight,
+            set_408,
+            can_head_look,
+            can_pitch,
+            vel,
+        });
+    }
+    while let Some(w) = pending.take().or_else(&mut nx) {
         if w != "p" {
             return None;
         }
@@ -1384,6 +1464,36 @@ pub fn parse(log: &str) -> Record {
             l.slots_traced = traced;
         }
     }
+    r
+}
+
+/// Lane S30: another SEAL's lines as a [`Record`] of its own (socom-port `PLAT_POSE_TRACE=2`: `[ai] <id> <phase>`,
+/// `[ai] <id> k<phase>`, `[ai] <id> PN`, `[ai] <id> P<tag>`), with the run's frame, layout and anim-type lines -- so
+/// the player's readers (the pose, the machine's stack) take it unchanged.
+pub fn seal_pose_record(log: &str, id: u32) -> Record {
+    let pre = format!("[ai] {id} ");
+    let mut s = String::with_capacity(log.len() / 8);
+    for line in log.lines() {
+        if line.starts_with("[sim] F ") || line.starts_with("[sim] T ") || line.starts_with("[sim] K ") {
+            s.push_str(line);
+            s.push('\n');
+        } else if let Some(rest) = line.strip_prefix(&pre) {
+            let b = rest.as_bytes();
+            let phase = |c: Option<&u8>| matches!(c, Some(b'a'..=b'e'));
+            let keep = (phase(b.first()) && b.get(1) == Some(&b' '))
+                || (b.first() == Some(&b'k') && phase(b.get(1)) && b.get(2) == Some(&b' '))
+                || rest.starts_with("PN ")
+                || (b.first() == Some(&b'P') && matches!(b.get(1), Some(b'q' | b'r' | b'b' | b'd')) && b.get(2) == Some(&b' '));
+            if keep {
+                s.push_str("[sim] ");
+                s.push_str(rest);
+                s.push('\n');
+            }
+        }
+    }
+    NAN_OK.with(|c| c.set(true));
+    let r = parse(&s);
+    NAN_OK.with(|c| c.set(false));
     r
 }
 

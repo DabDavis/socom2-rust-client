@@ -477,9 +477,6 @@ impl Blender {
         if self.count >= 8 {
             return Err("the blender's eight frames full");
         }
-        if !cx.interpolate {
-            return Err("the fast (nearest-frame) readers: not written");
-        }
         let next = frame + 1;
         let f = &mut self.frames[self.count];
         f.lateral = c.tune.lateral;
@@ -506,12 +503,14 @@ impl Blender {
             let Some(Some(o)) = c.for_body.get(j) else { continue };
             let o = &c.objects[*o];
             let r = &mut f.recs[j];
+            // (lane S30: the fast readers, GetPosFast / GetRotFast, without m_interpolate_animations)
+            let raw = cx.interpolate;
             r.pos = if !r.nopos {
-                o.pos_raw(frame, next, ffrac).ok_or("an object's position track ends")?
+                if raw { o.pos_raw(frame, next, ffrac) } else { o.pos_fast(frame, next, ffrac) }.ok_or("an object's position track ends")?
             } else {
                 node_t
             };
-            r.rot = o.rot_raw(frame, next, ffrac).ok_or("an object's rotation track ends")?;
+            r.rot = if raw { o.rot_raw(frame, next, ffrac) } else { o.rot_fast(frame, next, ffrac) }.ok_or("an object's rotation track ends")?;
             r.id = j as i16;
         }
         self.count += 1;
@@ -816,7 +815,7 @@ pub fn smooth(parts: &mut Parts, before: (f32, f32), after: (f32, f32), interp2:
 }
 
 /// What Tick_0 reads after the pose.
-pub struct After {
+pub struct After<'t> {
     /// IsCurrentBlend(0x3DEAE0): the root's rotation the identity.
     pub eae0: bool,
     pub animate_me: bool,
@@ -843,6 +842,48 @@ pub struct After {
     pub pitch: Option<(bool, Pitch)>,
     /// Lane S18: Recoil's inputs (`None`: refused past a kick).
     pub recoil_in: Option<RecoilIn>,
+    /// Lane S30: the look written (LookTick from the look's state, ApplyLookAnim by the tables) -- `None`: the
+    /// player's path above (straight ahead only).
+    pub look: Option<LookIn<'t>>,
+    /// Lane S30: an AI's PitchAnim (CanPitch, its inputs) -- `None`: `pitch`'s.
+    pub ai_pitch: Option<(bool, AiPitch)>,
+}
+
+/// Lane S30: Tick_0's look as it reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct LookIn<'t> {
+    pub state: LookState,
+    pub can_head_look: bool,
+    /// `m_2e0` (LookTick's dT).
+    pub dt: f32,
+    pub tables: &'t LookTables,
+    /// The prone look's script (the animset's GetScript(82)); `None` refuses a prone look.
+    pub prone: Option<&'t Common>,
+}
+
+/// `func_00577BA0(seal, script, f0, f1, t)` (lane S30, the prone look): each of the script's objects with a
+/// body part turns that part by half `t` of the swing of -z from its frame `f0` rotation to its `f1` one
+/// (Conjugate(q0) * q1 applied to -z, crossed with -z: CQuat::Exp of it scaled by t / 2).
+pub fn prone_look(parts: &mut Parts, vu0: &mut crate::body::Vu0, c: &Common, f0: i32, f1: i32, t: f32) -> R<()> {
+    for o in &c.objects {
+        let id = o.body_part_id as usize;
+        if id >= N {
+            continue;
+        }
+        let q0 = o.rot_fast(f0, f0, 0.0).ok_or("a rotation track ends")?;
+        let q1 = o.rot_fast(f1, f1, 0.0).ok_or("a rotation track ends")?;
+        let qd = Quat([-q0[0], -q0[1], -q0[2], q0[3]]).mul(&Quat(q1));
+        let z = [0.0f32, 0.0, -1.0];
+        let to = vu0.apply(&qd, z).ok_or("CQuat::Apply")?;
+        let axis = [z[1] * to[2] - to[1] * z[2], z[2] * to[0] - to[2] * z[0], z[0] * to[1] - to[0] * z[1]];
+        let k = 0.5f32 * t;
+        let qd = Quat::exp(axis.map(|v| v * k));
+        // (the slot's part: parts[id], which the game reads without a test)
+        let i = parts.slots[id].ok_or("the prone look's part not in the body")?;
+        let p = parts.part_mut(i).ok_or("the prone look's part")?;
+        p.rot = Quat(p.rot).mul(&qd).0;
+    }
+    Ok(())
 }
 
 /// What PitchAnim reads besides the parts (lane S18).
@@ -868,6 +909,8 @@ pub struct PitchOut {
     pub cleared_258: bool,
     /// Lane S18: `m_recoilParam` after Recoil's decay (when run).
     pub recoil: Option<f32>,
+    /// Lane S30: the look after LookTick (when it ran).
+    pub look: Option<LookState>,
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1012,7 +1055,39 @@ pub fn after_pose_pitched(parts: &mut Parts, a: &After, vu0: Option<&mut crate::
     if !a.animate_me {
         return Ok((prev, pout));
     }
-    if a.top_state != 8 {
+    if a.top_state != 8
+        && let Some(li) = &a.look
+    {
+        // (lane S30) the look written: LookTick, then the prone look's anim (refused) or ApplyLookAnim
+        let w = a.wep_weight;
+        let vu0 = vu0.ok_or("the look without VU0")?;
+        if (w == 0.0 || !li.state.done) && li.can_head_look {
+            let mut st = li.state;
+            st.tick(vu0, li.dt)?;
+            pout.look = Some(st);
+            if a.state == 2 {
+                if a.blend_26 {
+                    let c = li.prone.ok_or("the prone look's anim (anim 82) without its script")?;
+                    let (yaw, _) = fractional_rotations(st.curr_dir);
+                    if !(yaw < 0.0) {
+                        prone_look(parts, vu0, c, 1, 2, yaw)?;
+                    } else {
+                        prone_look(parts, vu0, c, 1, 0, -yaw)?;
+                    }
+                }
+            } else {
+                let (yaw, pitch) = fractional_rotations(st.curr_dir);
+                apply_look_anim(parts, li.tables, yaw, pitch)?;
+            }
+        }
+        if !(w <= 0.0) {
+            match &a.ai_pitch {
+                Some((true, p)) => pitch_ai(parts, vu0, a.state, w, p)?,
+                Some((false, _)) => {}
+                None => return Err("the pitch (PitchAnim) without its inputs"),
+            }
+        }
+    } else if a.top_state != 8 {
         let w = a.wep_weight;
         if w == 0.0 || !a.look_done {
             // LookTick and the look anims, when CanHeadLook
@@ -1477,4 +1552,213 @@ pub fn recoil(parts: &mut Parts, param: &mut f32, i: &RecoilIn) -> R<()> {
         p.pos = [p.pos[0] + t[0], p.pos[1] + t[1], p.pos[2] + t[2]];
     }
     Ok(())
+}
+
+// ---- lane S30: the look (CLook::LookTick, ApplyLookAnim) and an AI's PitchAnim ----
+
+/// `Rlookhead`, `Rlookneck`, `Rlookspinehi`, `Rlookspinelo` (OVL1 bss): the axes `CZSealBody::InitLookAnims`
+/// builds from OVL2's four look tables (`func_005AE980`), in ApplyLookAnim's order (the head, then up the spine).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookTables {
+    pub axes: [[[f32; 3]; 12]; 4],
+}
+
+impl LookTables {
+    /// OVL2's tables (data_00650820 the head's, 006507B0 the neck's, 00650740 the upper spine's, 006506D0
+    /// the lower's: nine Euler rotations each) through func_005AE980: twelve ComputeDeltaLookQuat's axes.
+    pub fn from_overlay(zsealetc: &overlay::Overlay, vu0: &mut crate::body::Vu0) -> Option<LookTables> {
+        let mut axes = [[[0.0f32; 3]; 12]; 4];
+        for (k, base) in [0x0065_0820u32, 0x0065_07B0, 0x0065_0740, 0x0065_06D0].into_iter().enumerate() {
+            let b = zsealetc.at(base, 9 * 12)?;
+            let rot: Vec<[f32; 3]> = (0..9)
+                .map(|i| std::array::from_fn(|c| f32::from_le_bytes(b[12 * i + 4 * c..12 * i + 4 * c + 4].try_into().unwrap())))
+                .collect();
+            const PAIRS: [(usize, usize); 12] =
+                [(1, 2), (5, 2), (4, 5), (4, 1), (1, 0), (3, 0), (4, 3), (7, 8), (5, 8), (4, 7), (7, 6), (3, 6)];
+            for (j, (a, c)) in PAIRS.into_iter().enumerate() {
+                // ComputeDeltaLookQuat: QFromRot of both, the first's vector negated, their product; -z turned
+                // by it, crossed with -z (VU0's outer product)
+                let qa = gamez::chars::quat_from_rot(&rot[a]);
+                let qb = gamez::chars::quat_from_rot(&rot[c]);
+                let qa = Quat([-qa[0], -qa[1], -qa[2], qa[3]]);
+                let dq = qa.mul(&Quat(qb));
+                let z = [0.0f32, 0.0, -1.0];
+                let r = vu0.apply(&dq, z)?;
+                axes[k][j] = [z[1] * r[2] - r[1] * z[2], z[2] * r[0] - r[2] * z[0], z[0] * r[1] - r[0] * z[1]];
+            }
+        }
+        Some(LookTables { axes })
+    }
+}
+
+/// `GetLookQuat(table, yaw, pitch)`: half the yaw's size about the table's axis 2 (yaw >= 0) or 6, half the
+/// pitch's about 3 (pitch >= 0) or 9, the pitch's left out within 0.01 of none.
+pub fn look_quat(table: &[[f32; 3]; 12], yaw: f32, pitch: f32) -> Quat {
+    let (ay, ap) = (yaw.abs(), pitch.abs());
+    let flat = crate::blend::close_enough(pitch, 0.0, 0.01);
+    let ky = if yaw >= 0.0 { 2 } else { 6 };
+    let kp = if pitch >= 0.0 { 3 } else { 9 };
+    let s = 0.5f32 * ay;
+    let qy = Quat::exp(table[ky].map(|v| v * s));
+    if flat {
+        return qy;
+    }
+    let s = 0.5f32 * ap;
+    let qp = Quat::exp(table[kp].map(|v| v * s));
+    qy.mul(&qp)
+}
+
+/// SafeAcos: 0 at or past 1, pi at or below -1.
+fn safe_acos(x: f32) -> f32 {
+    if x >= 1.0 {
+        0.0
+    } else if x <= -1.0 {
+        3.1415927
+    } else {
+        x.acos()
+    }
+}
+
+/// `GetFractionalRotations(v)` (bone_math.cpp): the yaw as a fraction of a right angle and the pitch of 80
+/// degrees, signed by the direction's x and y (the yaw 0 straight up or down).
+pub fn fractional_rotations(v: [f32; 3]) -> (f32, f32) {
+    let mut p = 0.0f32;
+    let y;
+    if v[1] == 0.0 {
+        y = safe_acos(-v[2]);
+    } else {
+        let len = (v[0] * v[0] + v[2] * v[2]).sqrt();
+        p = if len < 0.01 { 1.5707964 } else { safe_acos(len) };
+        // (Dot with unit_y written out: x*0 + y*1 + z*0)
+        let d = v[0] * 0.0 + v[1] * 1.0 + v[2] * 0.0;
+        y = if d.abs() > 0.999 { 0.0 } else { safe_acos(-v[2] / len) };
+    }
+    let mut fy = y / 1.5707964f32;
+    let mut fp = p / 1.3962635f32;
+    if fy > 1.0 {
+        fy = 1.0;
+    }
+    if fp > 1.0 {
+        fp = 1.0;
+    }
+    if v[0] < 0.0 {
+        fy = -fy;
+    }
+    if v[1] < 0.0 {
+        fp = -fp;
+    }
+    (fy, fp)
+}
+
+/// A `CLook` as LookTick reads it: `m_curr_dir`, `m_quat0`, `m_cross`, `m_deltaT`, `m_fracT`, `m_done`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LookState {
+    pub curr_dir: [f32; 3],
+    pub quat0: [f32; 4],
+    pub cross: [f32; 3],
+    pub delta_t: f32,
+    pub frac_t: f32,
+    pub done: bool,
+}
+
+impl LookState {
+    /// `CLook::LookTick(dT)`: the fraction run up to 1 (done there), the direction -z turned by the start's
+    /// quaternion times Exp of the axis scaled by quadW of the fraction.
+    pub fn tick(&mut self, vu0: &mut crate::body::Vu0, dt: f32) -> R<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.frac_t += dt / self.delta_t;
+        if self.frac_t >= 1.0 {
+            self.frac_t = 1.0;
+            self.done = true;
+        }
+        let w = quad_w(self.frac_t);
+        let q = Quat::exp(self.cross.map(|c| c * w));
+        let r = Quat(self.quat0).mul(&q);
+        self.curr_dir = vu0.apply(&r, [0.0, 0.0, -1.0]).ok_or("CQuat::Apply")?;
+        Ok(())
+    }
+}
+
+/// `CZSealBody::ApplyLookAnim(yaw, pitch)`: the head and the three parts above it (each its last's parent)
+/// turned by their tables' GetLookQuat.
+pub fn apply_look_anim(parts: &mut Parts, t: &LookTables, yaw: f32, pitch: f32) -> R<()> {
+    let mut id = parts.id("head").ok_or("no head")?;
+    for k in 0..4 {
+        let q = look_quat(&t.axes[k], yaw, pitch);
+        let p = parts.part_mut(id).ok_or("a look part the body lacks")?;
+        p.rot = Quat(p.rot).mul(&q).0;
+        if k < 3 {
+            id = usize::try_from(p.parent).map_err(|_| "a look part without its parent")?;
+        }
+    }
+    Ok(())
+}
+
+/// What an AI's PitchAnim reads (the pose line's `ax` group, as Tick_0's tail finds it).
+#[derive(Clone, Copy, Debug)]
+pub struct AiPitch {
+    pub is_ai: bool,
+    pub aim_valid: bool,
+    /// GetAP, else GetFP (the M203's fire point refused by the caller).
+    pub ap: Option<[f32; 3]>,
+    pub m_1464: [f32; 3],
+    pub goal: [f32; 3],
+    pub quat: [f32; 4],
+}
+
+/// PitchAnim's spine bend (its second half): the low and high spine turned toward `dir` (the body's frame)
+/// by 0.1 and 0.4 of the weight.
+fn bend(parts: &mut Parts, vu0: &mut crate::body::Vu0, w: f32, dir: [f32; 3]) -> R<()> {
+    let lo_i = parts.id("spinelo").ok_or("no spinelo")?;
+    let hi_i = parts.id("spinehi").ok_or("no spinehi")?;
+    let (_, lo) = parts.part_in_space(vu0, lo_i, None)?;
+    let lo = Quat([-lo[0], -lo[1], -lo[2], lo[3]]);
+    let (_, hi) = parts.part_in_space(vu0, hi_i, None)?;
+    let hi = Quat([-hi[0], -hi[1], -hi[2], hi[3]]);
+    let nz = [0.0, 0.0, -1.0];
+    let lofwd = vu0.apply(&lo, nz).ok_or("CQuat::Apply")?;
+    let hifwd = vu0.apply(&hi, nz).ok_or("CQuat::Apply")?;
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - b[1] * a[2], a[2] * b[0] - b[2] * a[0], a[0] * b[1] - b[0] * a[1]];
+    let lorot = Quat(parts.part(lo_i).unwrap().rot);
+    let hirot = Quat(parts.part(hi_i).unwrap().rot);
+    let d = vu0.apply(&lo, dir).ok_or("CQuat::Apply")?;
+    let k = 0.1f32 * w;
+    let m = lorot.mul(&Quat::exp(cross(lofwd, d).map(|v| v * k)));
+    parts.part_mut(lo_i).unwrap().rot = m.0;
+    let d = vu0.apply(&hi, dir).ok_or("CQuat::Apply")?;
+    let k = 0.4f32 * w;
+    let m2 = hirot.mul(&Quat::exp(cross(hifwd, d).map(|v| v * k)));
+    parts.part_mut(hi_i).unwrap().rot = m2.0;
+    Ok(())
+}
+
+/// `CZSealBody::PitchAnim(goal)` on an AI (or any SEAL but the player's fire-point path): an AI without a
+/// valid aim point bends to the goal; else from the aim point to m_1464, in the body's frame (the
+/// quaternion's inverse), normalised -- an AI's facing away from -z the goal again. Not prone (state 2),
+/// a positive weight (the caller's: 1 under the 0x44D408 set).
+pub fn pitch_ai(parts: &mut Parts, vu0: &mut crate::body::Vu0, state: i32, w: f32, p: &AiPitch) -> R<()> {
+    if state == 2 || w <= 0.0 {
+        return Ok(());
+    }
+    let mut dir = p.goal;
+    if !(p.is_ai && !p.aim_valid) {
+        if let Some(ap) = p.ap {
+            let inv = Quat([-p.quat[0], -p.quat[1], -p.quat[2], p.quat[3]]);
+            let d = [p.m_1464[0] - ap[0], p.m_1464[1] - ap[1], p.m_1464[2] - ap[2]];
+            let d = vu0.apply(&inv, d).ok_or("CQuat::Apply")?;
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            dir = if len != 0.0 {
+                let k = 1.0f32 / len;
+                [d[0] * k, d[1] * k, d[2] * k]
+            } else {
+                d
+            };
+        }
+        if dir[0] * 0.0 + dir[1] * 0.0 + dir[2] * -1.0 <= 0.0 && p.is_ai {
+            dir = p.goal;
+        }
+    }
+    bend(parts, vu0, w, dir)
 }

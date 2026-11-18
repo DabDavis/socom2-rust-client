@@ -1245,6 +1245,8 @@ fn frame(
                     item: s.item,
                     eb8: a.gate.as_ref().is_some_and(|g| g.eb8),
                 }),
+                look: None,
+                ai_pitch: None,
             };
             let mut after = after;
             // (lane S18) the weapon up's pitch: CanPitch, and PitchAnim's aim the record's as the

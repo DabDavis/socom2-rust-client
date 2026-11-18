@@ -10,7 +10,7 @@
 //! the blast's point and radius, the altitudes' points and hits, the next-hit rays' order, tail
 //! and node, the frame it is freed -- and no projectile line of the record left unclaimed.
 //! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus s24-weapon-7, s26-weapon-6,
-//! s28-weapon-7 and s28-weapon-8 when present).
+//! s28-weapon-7 and s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed -- when present).
 //! Lane S28: a ray's or an altitude's hit on a SEAL's limb (the PERSON material) or a node the stun's
 //! `[sim] Xg` lines name a SEAL's (its held weapon, `di_1`) is the record's -- fed into the flight
 //! (s28-weapon-8's second flashbang struck bravo2's rifle and forearm, 3426 and 3431), counted.
@@ -569,7 +569,7 @@ fn projectile_record() {
         // sim_weapon6.pad again on today's port with them -- s23-weapon-6's AI drew differently)
         // (lane S28: s28-weapon-7 -- sim_weapon7.pad on today's port with the stun's X lines -- and
         // s28-weapon-8, sim_weapon8.pad's flashes near the player and over the SEALs)
-        for n in ["s24-weapon-7", "s26-weapon-6", "s28-weapon-7", "s28-weapon-8"] {
+        for n in ["s24-weapon-7", "s26-weapon-6", "s28-weapon-7", "s30-weapon-8"] {
             let d = format!("{home}/.cache/socom-sim/{n}");
             if std::path::Path::new(&format!("{d}/run.log")).exists() {
                 v.push(d);

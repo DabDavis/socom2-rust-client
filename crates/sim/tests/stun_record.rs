@@ -17,7 +17,7 @@
 //! holds it), the SEAL's place (`Xg` pos: equal to its S line, counted), the rand draws, the
 //! controller's facing axis (`Xp` fwd: held to the SEAL's quaternion, counted), whether an AI SEAL is a
 //! Navy SEAL.
-//! Records: SOCOM_STUN_RECS (default ~/.cache/socom-sim/s28-weapon-8 and s28-weapon-7 when present:
+//! Records: SOCOM_STUN_RECS (default ~/.cache/socom-sim/s30-weapon-8 -- lane S30: s28-weapon-8 re-made with the teammates posed, every older line equal -- and s28-weapon-7 when present:
 //! socom-port `SIM=2 PLAT_RAND_TRACE=1 PLAT_POSE_TRACE=1 PLAT_DI_TRACE=1 tools/sim_record.sh
 //! ~/.cache/socom-sim/s28-weapon-8 test/sim_weapon8.pad`, and test/sim_weapon7.pad the same way).
 //! Negative controls (`sim::stun::set_control`): the walk not passing the SEAL's own nodes, a person's
@@ -597,7 +597,7 @@ fn bits7(v: &[f32; 7]) -> [u32; 7] {
 fn stun_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_STUN_RECS").unwrap_or_else(|_| {
-        ["s28-weapon-8", "s28-weapon-7"]
+        ["s30-weapon-8", "s28-weapon-7"]
             .iter()
             .map(|n| format!("{home}/.cache/socom-sim/{n}"))
             .collect::<Vec<_>>()

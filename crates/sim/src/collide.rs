@@ -204,6 +204,17 @@ struct Trav {
     cur_out: bool,
 }
 
+/// Lane S30: a character's whole node tree in the grid (`CZSealBody`'s node: its matrix the body's place
+/// and quaternion, each bone's node as OrientParts left it, the held weapon's model under the hand): its
+/// cells (`gridAddNodeToGrids` over its box) -- in the cells' lists after the cell's own node, the last
+/// moved first (`Collide::chars`' order).
+#[derive(Clone, Debug)]
+pub struct CharAtom {
+    pub node: Node,
+    /// [x0, x1, z0, z1] (`char_cells`).
+    pub cells: [i32; 4],
+}
+
 /// The world's collision, over one loaded world.
 pub struct Collide<'w> {
     pub world: &'w World,
@@ -223,6 +234,9 @@ pub struct Collide<'w> {
     /// The node matrices from the world's child down to the node being walked (none for a prop).
     chain: Vec<M44>,
     in_world: bool,
+    /// Lane S30: the characters the rays and altitudes walk (`set_chars`), in their cells' list order.
+    pub chars: Vec<CharAtom>,
+    char_seen: HashSet<usize>,
 }
 
 impl<'w> Collide<'w> {
@@ -250,7 +264,56 @@ impl<'w> Collide<'w> {
             stray_marks: 0,
             chain: vec![],
             in_world: false,
+            chars: vec![],
+            char_seen: HashSet::new(),
         }
+    }
+
+    /// Lane S30: the characters a walk meets, each node tree with its matrices set, in their cells' list
+    /// order (the last moved first): each one's cells from its node's box through its matrix.
+    pub fn set_chars(&mut self, nodes: Vec<Node>) {
+        self.chars = nodes
+            .into_iter()
+            .map(|n| {
+                let b = n.bbox();
+                let c = Character {
+                    name: n.name.clone(),
+                    m: n.matrix(),
+                    min: [b[0], b[1], b[2]],
+                    max: [b[3], b[4], b[5]],
+                    active: n.flags() & F_ACTIVE != 0,
+                };
+                CharAtom { cells: self.char_cells(&c), node: n }
+            })
+            .collect();
+    }
+
+    /// `CBBox::GetIntersect(a, b, out, out2, flag)` on VU0's program at 0x30: whether the segment meets
+    /// the box (the answer's w 1.0); the box's w word 0 with the flag, 0xE0 without.
+    fn bbox_hits(vu: &mut vu::Vu1, bb: &[f32; 6], a: &[f32; 3], b: &[f32; 3], flag: bool) -> bool {
+        vu.state.vf[1] = [a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), 1f32.to_bits()];
+        vu.state.vf[2] = [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), 1f32.to_bits()];
+        vu.state.vf[3] = [bb[0].to_bits(), bb[1].to_bits(), bb[2].to_bits(), 0];
+        vu.state.vf[4] = [bb[3].to_bits(), bb[4].to_bits(), bb[5].to_bits(), if flag { 0 } else { 0xE0 }];
+        let _ = vu.run(0x30 / 8);
+        f32::from_bits(vu.state.vf[10][3]) == 1.0
+    }
+
+    /// `CDIBBox::GetIntersect` (the segment already in vf1/vf2, LoadTipAndTail's): the six faces' rejection,
+    /// then the box program at 0x30 -- the hit (vf10) and its normal (vf30) when the answer's w is not 0.
+    fn dibox(vu: &mut vu::Vu1, bb: &[f32; 6], mtail: &[f32; 3], mtip: &[f32; 3], backface48: bool) -> Option<([u32; 4], [u32; 4])> {
+        let out = |k: usize| (mtail[k] < bb[k] && mtip[k] < bb[k]) || (mtail[k] > bb[3 + k] && mtip[k] > bb[3 + k]);
+        if out(0) || out(1) || out(2) {
+            return None;
+        }
+        vu.state.vf[3] = [bb[0].to_bits(), bb[1].to_bits(), bb[2].to_bits(), 0];
+        vu.state.vf[4] = [bb[3].to_bits(), bb[4].to_bits(), bb[5].to_bits(), if backface48 { 0 } else { 224 }];
+        let _ = vu.run(0x30 / 8);
+        let is = vu.state.vf[10];
+        if f32::from_bits(is[3]) == 0.0 {
+            return None;
+        }
+        Some((is, vu.state.vf[30]))
     }
 
     /// Whether a node of that name is in this world (its tree or a library model's): a hit on
@@ -563,8 +626,17 @@ impl<'w> Collide<'w> {
 
     // ---- grid_di.cpp's walks ----
 
+    /// A DI's intersection: a polygon's on VU0, a box DI's (lane S30: type 3, a character's bone --
+    /// `SetDIBBox`, its node's own box) through CDIBBox::GetIntersect.
+    fn di_hit(vu: &mut vu::Vu1, node: &Node, d: &gamez::node::Di, flags: u32, mtail: &[f32; 3], mtip: &[f32; 3]) -> Option<([u32; 4], [u32; 4])> {
+        if flags & 3 == 3 && d.points.is_empty() {
+            return Self::dibox(vu, &node.bbox(), mtail, mtip, false);
+        }
+        Self::poly(vu, &d.points, [0.0; 4])
+    }
+
     /// `CGrid::NodeGetIntersect` (the single walk): `root` the atom's node (`m_node`).
-    fn node_get(&mut self, vu: &mut vu::Vu1, node: &'w Node, root: &'w Node, s: &mut Set, ignore: *const Node) {
+    fn node_get<'n>(&mut self, vu: &mut vu::Vu1, node: &'n Node, root: &'n Node, s: &mut Set, ignore: *const Node) {
         if node.flags() & F_ACTIVE == 0 || node.flags() & F_HAS_DI == 0 {
             return;
         }
@@ -586,8 +658,13 @@ impl<'w> Collide<'w> {
         let mut skip = false;
         if seg_misses(node, &mtip, &mtail) {
             skip = true;
-        } else if root.character && std::ptr::eq(node, root) {
-            self.refused.get_or_insert(Refused::CharacterBox);
+        } else if root.character && std::ptr::eq(node, root) && !Self::bbox_hits(vu, &node.bbox(), &mtip, &mtail, true) {
+            // (lane S30: the character's own box, CBBox::GetIntersect -- missed, the node is left whole)
+            if !identity {
+                self.stack.pop();
+            }
+            self.chain.pop();
+            return;
         }
         if !skip && !node.dis.is_empty() {
             // the world's nodes stop at their first hit and skip back faces (CDIVector's defaults)
@@ -606,7 +683,7 @@ impl<'w> Collide<'w> {
                     Self::load_plane(vu, &d.points);
                 }
                 if s.hits.len() < s.buf
-                    && let Some((is, norm)) = Self::poly(vu, &d.points, [0.0; 4])
+                    && let Some((is, norm)) = Self::di_hit(vu, node, d, flags, &mtail, &mtip)
                 {
                     done = true;
                     let (pos, nrm) = Self::to_world(vu, self.top(), is, norm);
@@ -638,6 +715,7 @@ impl<'w> Collide<'w> {
     /// The cells' walk shared by `GetIntersect` and `GetAltitude`.
     fn walk_single(&mut self, vu: &mut vu::Vu1, s: &mut Set, ignore: *const Node) {
         self.stack = vec![m::IDENTITY];
+        self.char_seen.clear();
         for (c, a) in self.walk() {
             let root = &self.world.tree.children[a];
             if a == c {
@@ -654,7 +732,26 @@ impl<'w> Collide<'w> {
             }
             self.in_world = true;
             self.node_get(vu, root, root, s, ignore);
+            if a == c {
+                self.walk_chars(c, &mut |me, n| me.node_get(vu, n, n, s, ignore));
+            }
         }
+    }
+
+    /// Lane S30: the characters in a cell, after its own node (each once a walk: `seen` by index).
+    fn walk_chars(&mut self, c: usize, f: &mut dyn FnMut(&mut Self, &Node)) {
+        let g = &self.world.cells;
+        let (x, z) = ((c as i32) % g.cx, (c as i32) / g.cx);
+        let chars = std::mem::take(&mut self.chars);
+        for (k, ch) in chars.iter().enumerate() {
+            let b = ch.cells;
+            if x < b[0] || x > b[1] || z < b[2] || z > b[3] || ch.node.flags() & F_ACTIVE == 0 || !self.char_seen.insert(k) {
+                continue;
+            }
+            self.in_world = true;
+            f(self, &ch.node);
+        }
+        self.chars = chars;
     }
 
     /// `CGrid::GetIntersect`: the ray's hits, in the walk's order.
@@ -817,6 +914,7 @@ impl<'w> Collide<'w> {
         }
         self.set_extents(&ext, false);
         self.stack = vec![m::IDENTITY];
+        self.char_seen.clear();
         let mut seen = HashSet::new();
         let mut done: Vec<Option<*const Node>> = vec![None; n];
         for z in iz..izb {
@@ -846,17 +944,24 @@ impl<'w> Collide<'w> {
                     }
                     self.in_world = true;
                     self.node_batch(vu, ent, ent, sets, ignore, &mut done);
+                    if a == c {
+                        // (lane S30: the characters linked in after the cell's own node)
+                        self.walk_chars(c, &mut |me, n| {
+                            done.iter_mut().for_each(|d| *d = None);
+                            me.node_batch(vu, n, n, sets, ignore, &mut done)
+                        });
+                    }
                 }
             }
         }
     }
 
     /// `CGrid::NodeGetIntersectBatch`: `done[i]` the node set i's search stopped at.
-    fn node_batch(
+    fn node_batch<'n>(
         &mut self,
         vu: &mut vu::Vu1,
-        node: &'w Node,
-        root: &'w Node,
+        node: &'n Node,
+        root: &'n Node,
         sets: &mut [Set],
         ignore: &[*const Node],
         done: &mut [Option<*const Node>],
@@ -911,8 +1016,9 @@ impl<'w> Collide<'w> {
                 };
                 if seg_misses(node, &mtip, &mtail) {
                     done[j] = Some(me);
-                } else if root.character && std::ptr::eq(node, root) {
-                    self.refused.get_or_insert(Refused::CharacterBox);
+                } else if root.character && std::ptr::eq(node, root) && !Self::bbox_hits(vu, &node.bbox(), &mtip, &mtail, true) {
+                    // (lane S30: the character's own box, CBBox::GetIntersect)
+                    done[j] = Some(me);
                 }
                 if done[j].is_some() {
                     continue;
@@ -935,7 +1041,7 @@ impl<'w> Collide<'w> {
                     let want = if ty == 2 { 2 } else { 1 };
                     if flags & want != 0
                         && s.hits.len() < s.buf
-                        && let Some((is, norm)) = Self::poly(vu, &d.points, [0.0; 4])
+                        && let Some((is, norm)) = Self::di_hit(vu, node, d, flags, &mtail, &mtip)
                     {
                         hit = true;
                         let (pos, nrm) = Self::to_world(vu, self.top(), is, norm);
