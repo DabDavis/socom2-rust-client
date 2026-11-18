@@ -9,8 +9,11 @@
 //! bit for bit, its hits computed by `sim::collide` and compared, the bounces, the rest, the fuse,
 //! the blast's point and radius, the altitudes' points and hits, the next-hit rays' order, tail
 //! and node, the frame it is freed -- and no projectile line of the record left unclaimed.
-//! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus s24-weapon-7 and s26-weapon-6 when
-//! present).
+//! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus s24-weapon-7, s26-weapon-6,
+//! s28-weapon-7 and s28-weapon-8 when present).
+//! Lane S28: a ray's or an altitude's hit on a SEAL's limb (the PERSON material) or a node the stun's
+//! `[sim] Xg` lines name a SEAL's (its held weapon, `di_1`) is the record's -- fed into the flight
+//! (s28-weapon-8's second flashbang struck bravo2's rifle and forearm, 3426 and 3431), counted.
 //! Fed: dT, the launch, the proximity's hits (a sphere set), the next-hit rays' far ends (the
 //! node's box).
 //! Lane S26: on a record with the SEALs' lines (socom-port `SIM=2`: s24-weapon-7 re-recorded in
@@ -126,6 +129,9 @@ struct Report {
     next_tips: usize,
     next_tips_same: usize,
     next_tips_fed: usize,
+    /// (lane S28) a flight's ray hits on the SEALs' limbs and weapons, the record's (fed)
+    ray_hits_fed: usize,
+    alt_hits_fed: usize,
     freed: usize,
     bounces: u32,
     rests: u32,
@@ -173,6 +179,9 @@ struct Ctx<'a> {
     /// zwep::personMaterialId (PERSON).
     person: usize,
     names: std::collections::HashMap<u32, Vec<u8>>,
+    /// (lane S28) the nodes the record shows a SEAL holds (the `[sim] Xg` lines' hits with an
+    /// owner): a flight's hit on one is fed
+    char_nodes: std::collections::HashSet<Vec<u8>>,
     col: collide::Collide<'a>,
     vu0: sim::body::Vu0,
     mats: &'a sim::material::Materials,
@@ -283,8 +292,25 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                     let mut sets = [s];
                     cx.col.batch(&mut cx.vu0, &mut sets, &[std::ptr::null()]);
                     r.hits_n += 1;
-                    if same_hits(&sets[0].hits, &d.hits) {
+                    // (lane S28) a hit on a node the mission made -- a SEAL's limb or held weapon (no
+                    // character polygons here) -- is the record's: fed into the flight, the world's
+                    // hits held to the rest
+                    // (a hit not made here on a node a SEAL holds: the trace names it its owner's)
+                    let key = |h: &Hit| (bits(h.pos), bits(h.norm), h.flags, h.index, h.node.clone());
+                    let ours: Vec<_> = sets[0].hits.iter().map(key).collect();
+                    // (a SEAL's limb: AddDIPolys' PERSON material)
+                    let is_char = |h: &Hit| {
+                        !ours.contains(&key(h))
+                            && (!cx.col.knows(&h.node) || cx.char_nodes.contains(&h.node) || to_phit(h, cx.mats).material == cx.person)
+                    };
+                    let world_only: Vec<Hit> = d.hits.iter().filter(|h| !is_char(h)).cloned().collect();
+                    let fed: Vec<Hit> = d.hits.iter().filter(|h| is_char(h)).cloned().collect();
+                    if same_hits(&sets[0].hits, &world_only) {
                         r.hits_same += 1;
+                        if !fed.is_empty() {
+                            r.ray_hits_fed += fed.len();
+                            sets[0].hits.extend(fed);
+                        }
                     } else {
                         diff(
                             &mut r,
@@ -302,10 +328,6 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                                     .collect::<Vec<_>>()
                             ),
                         );
-                    }
-                    if d.hits.iter().any(|h| !cx.col.knows(&h.node)) {
-                        r.refused
-                            .get_or_insert((f.n, "a ray's hit on a node the mission made (a SEAL's: its owner test)"));
                     }
                     hits = sets[0].hits.iter().map(|h| to_phit(h, cx.mats)).collect();
                 }
@@ -469,7 +491,24 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
                         claimed[i] = true;
                         let mut s = f.di[i].set.clone();
                         cx.col.altitude(&mut cx.vu0, &mut s, std::ptr::null());
-                        if same_hits(&s.hits, &f.di[i].hits) {
+                        // (lane S28) a blast over a SEAL: its limbs' and weapon's hits the record's
+                        // (unread by the flight: the altitudes feed the anims and marks)
+                        let key = |h: &Hit| (bits(h.pos), bits(h.norm), h.flags, h.index, h.node.clone());
+                        let ours: Vec<_> = s.hits.iter().map(key).collect();
+                        let theirs: Vec<Hit> = f.di[i]
+                            .hits
+                            .iter()
+                            .filter(|h| {
+                                let ch = !ours.contains(&key(h))
+                                    && (!cx.col.knows(&h.node) || cx.char_nodes.contains(&h.node) || to_phit(h, cx.mats).material == cx.person);
+                                if ch {
+                                    r.alt_hits_fed += 1;
+                                }
+                                !ch
+                            })
+                            .cloned()
+                            .collect();
+                        if same_hits(&s.hits, &theirs) {
                             r.alts_same += 1;
                         } else {
                             diff(&mut r, f.n, format!("the altitude's hits under {:?}", a.at));
@@ -528,7 +567,9 @@ fn projectile_record() {
         let mut v = vec![format!("{home}/.cache/socom-sim/s23-weapon-6")];
         // (lane S26: s24-weapon-7 re-recorded in place with the SEALs' lines; s26-weapon-6 is
         // sim_weapon6.pad again on today's port with them -- s23-weapon-6's AI drew differently)
-        for n in ["s24-weapon-7", "s26-weapon-6"] {
+        // (lane S28: s28-weapon-7 -- sim_weapon7.pad on today's port with the stun's X lines -- and
+        // s28-weapon-8, sim_weapon8.pad's flashes near the player and over the SEALs)
+        for n in ["s24-weapon-7", "s26-weapon-6", "s28-weapon-7", "s28-weapon-8"] {
             let d = format!("{home}/.cache/socom-sim/{n}");
             if std::path::Path::new(&format!("{d}/run.log")).exists() {
                 v.push(d);
@@ -579,7 +620,18 @@ fn projectile_record() {
             println!("SKIP: {dir}");
             continue;
         };
-        let frames = parse(&String::from_utf8_lossy(&log));
+        let text = String::from_utf8_lossy(&log);
+        let frames = parse(&text);
+        // (lane S28) `[sim] Xg ... h <x y z> <mat> <flags> <owner> <node>`: the nodes with an owner
+        let mut char_nodes = std::collections::HashSet::new();
+        for l in text.lines().filter(|l| l.starts_with("[sim] Xg ")) {
+            let t: Vec<&str> = l.split(' ').collect();
+            for (j, w) in t.iter().enumerate() {
+                if *w == "h" && j + 7 < t.len() && t[j + 6] != "-1" {
+                    char_nodes.insert(t[j + 7].as_bytes().to_vec());
+                }
+            }
+        }
         let names = seal_names(&frames);
         println!("  the SEALs' names by id: {:?}", {
             let mut v: Vec<_> = names.iter().map(|(k, v)| (*k, String::from_utf8_lossy(v).into_owned())).collect();
@@ -589,6 +641,7 @@ fn projectile_record() {
         let mut cx = Ctx {
             person,
             names,
+            char_nodes,
             col: collide::Collide::new(&world, &eng.assets),
             vu0: sim::body::Vu0::new(&ovl.ftscore).expect("VU0"),
             mats: &mats,

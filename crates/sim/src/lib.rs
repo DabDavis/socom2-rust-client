@@ -51,6 +51,7 @@ pub mod sense;
 pub mod stack;
 pub mod stance;
 pub mod step;
+pub mod stun;
 pub mod target;
 pub mod throw;
 pub mod tick;

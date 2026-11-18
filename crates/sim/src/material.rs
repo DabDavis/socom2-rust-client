@@ -22,6 +22,9 @@ pub struct Material {
     pub penetration: f32,
     /// PICKUP.
     pub pickup: bool,
+    /// `m_particle` (lane S28: no key sets it, PARTICLE_SYSTEM's default does -- HandleGrenadeExplosion's
+    /// walk passes it).
+    pub particle: bool,
     /// `m_opacity` (OPACITY; the constructor's and UNKNOWN's 1, PARTICLE_SYSTEM's 0): lane S11, the
     /// line of sight's (func_0060B120).
     pub opacity: f32,
@@ -55,6 +58,7 @@ impl Materials {
             Material {
                 name: b"PARTICLE_SYSTEM".to_vec(),
                 volumetric: true,
+                particle: true,
                 penetration: 1.0,
                 impact_radius_mod: 1.0,
                 ..Default::default()

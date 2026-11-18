@@ -44,6 +44,13 @@
 mod common;
 use sim::{machine, mrun, record};
 
+thread_local! {
+    /// (lane S28) a record of the peeks (s28-weapon-8): the peeks it begins, its side-room segments
+    /// held and at least one answered blocked, the peek's controls run -- `blk`'s peek checks without
+    /// its blocked throws.
+    static PEEKS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 #[test]
 fn weapon_swap() {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -95,6 +102,20 @@ fn weapon_throw_blocked() {
     let dir = std::env::var("SOCOM_WEAPON_REC6").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s24-weapon-7"));
     weapon_record(&dir, false, false, true, true, true);
 }
+
+/// Lane S28: the peeks and the flash's stun (socom-port test/sim_weapon8.pad: sim_weapon7.pad's start --
+/// the flashbang selected, stood, strafed left into the wall east of the insertion --, then the d-pad
+/// held left and right standing, crouched and prone, and three light pulls: one ahead, one turned from,
+/// a peek's toss). The stun itself is `tests/stun_record.rs`'s.
+#[test]
+fn weapon_peeks() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::env::var("SOCOM_WEAPON_REC7").unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s28-weapon-8"));
+    PEEKS.with(|p| p.set(Some(S28_PEEKS)));
+    weapon_record(&dir, false, false, true, true, false);
+}
+/// s28-weapon-8's peeks begun (state 3 entered).
+const S28_PEEKS: u32 = 6;
 
 /// `blk` (lane S24): the blocked throws' record and its peek (lane S26: computed, to the end).
 /// `one`: the first record (s8-weapon-1) and its own marks (the shots and reloads by the pad).
@@ -246,12 +267,20 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         "  the peek: m_desiredStance {} of {} equal, first diff {:?}; func_00596D60's segments {} of {} ({} clear); peeks begun {}",
         free.peek_same, free.peek_n, free.first_peek_diff, free.peek_rays_same, free.peek_rays, free.peek_room, free.peeks
     );
-    assert!(free.peek_n > 1000 && free.peek_same == free.peek_n && free.peeks == blk as u32, "the peek asked");
-    if blk {
+    let peeks = PEEKS.with(|p| p.get());
+    // (lane S28) s24-weapon-7's start and no aim at a wall from close: what `blk` exempts
+    let blkp = blk || peeks.is_some();
+    assert!(
+        free.peek_n > 1000 && free.peek_same == free.peek_n && free.peeks == peeks.unwrap_or(blk as u32),
+        "the peek asked"
+    );
+    if blk || peeks.is_some() {
         assert!(
             free.peek_rays > 100 && free.peek_rays_same == free.peek_rays,
             "func_00596D60's segments"
         );
+        // (lane S28) the side room answered blocked at least once
+        assert!(peeks.is_none() || free.peek_room < free.peek_rays, "no side-room segment met anything");
         // negative controls: the room's answer inverted, the sides swapped, func_0057D810's first push
         // forward, its undo not waiting for the blend's end, GetThrowAnim's lean swapped
         let peek_first = |r: &mrun::Report| -> Option<usize> {
@@ -304,7 +333,8 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         // (lane S23's record closes by triangle, not the clock, and assigns a hot-swap slot)
         // (lane S26: s24-weapon-7 assigns no slot and closes the selector by its clock -- its
         // controls 4-6 "differed" only at the peek's refusal, met no longer: the scroll's alone)
-        let controls: &[(u8, &str)] = if blk {
+        // (lane S28: s28-weapon-8 likewise -- no slot assigned, the selector closed by its clock)
+        let controls: &[(u8, &str)] = if blk || peeks.is_some() {
             &[(1u8, "the scroll at the opening's speed")]
         } else if thr {
             &[(1u8, "the scroll at the opening's speed"), (4, "no hot-swap assignment"), (5, "no triangle close"), (6, "the hot swaps under the open selector")]
@@ -488,7 +518,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
     println!("  the blocked-reticle probes {} of {} equal to the Ab lines ({} hit something short of the aim)", posed.probe_same, posed.probe_n, posed.probe_hits);
     assert!(posed.shoot_n > 100 && posed.shoot_same == posed.shoot_n && posed.shoot_rays_same == posed.shoot_rays, "CheckDIShoot");
     // (lane S24's record aims at no wall from close: its probe never runs)
-    assert!(blk || posed.probe_n > 50 && posed.probe_same == posed.probe_n, "the blocked-reticle probe");
+    assert!(blkp || posed.probe_n > 50 && posed.probe_same == posed.probe_n, "the blocked-reticle probe");
     for (k, what) in [(1u8, "every hit stops a shot"), (2, "the range past the far plane"), (3, "the probe left out")] {
         sim::shoot::set_control(k);
         let n = mrun::run_posed(&rec, &cx, Some((&mut col, &mut vu0)), along);
@@ -498,7 +528,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         // (lane S26: s24-weapon-7's probe never runs -- its control "differed" only at the peek's
         // refusal, met no longer)
         assert!(
-            n.shoot_same != n.shoot_n || n.probe_same != n.probe_n || n.first_refused.is_some() || blk && k == 3,
+            n.shoot_same != n.shoot_n || n.probe_same != n.probe_n || n.first_refused.is_some() || blkp && k == 3,
             "the shot check's control {k} made no difference"
         );
     }
@@ -587,7 +617,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         // alone can differ there)
         // (lane S26: s24-weapon-7 never pitches the aim -- its pitch control differed only at the
         // peek's refusal)
-        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1) || (thr && k != 2) || (blk && k == 2)),
+        neg.iter().enumerate().all(|(k, f)| f.is_some() || (!saves && k == 1) || (thr && k != 2) || (blkp && k == 2)),
         "a pose negative control made no difference: {neg:?}"
     );
     if thr {
@@ -601,7 +631,9 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         );
         assert!(free.throw_n > 1000 && free.throw_same == free.throw_n, "the throw's state");
         let n_min = if blk { 1 } else { 3 };
-        assert!(free.throws >= n_min && free.throw_rays >= 3 && free.throw_rays_same == free.throw_rays, "the throws and their segments");
+        // (lane S28: s28-weapon-8's third throw is a peek's toss -- func_005499E0 asks no segment of a peek)
+        let rays_min = if peeks.is_some() { 2 } else { 3 };
+        assert!(free.throws >= n_min && free.throw_rays >= rays_min && free.throw_rays_same == free.throw_rays, "the throws and their segments");
         assert!(posed.launch_n >= n_min as usize && posed.launch_same == posed.launch_n, "the launches");
         // (lane S24) the throws whose way met the wall: each aborted
         println!("  segments that met something: {}", free.throw_blocked);
