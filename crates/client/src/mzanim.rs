@@ -1303,7 +1303,16 @@ pub struct MHost<'a> {
     /// ([`Deferred`]); and the activations made so (the copy, the ripple pointer it was bound by).
     pub deferred: Vec<(usize, Deferred)>,
     pub fired: Vec<(Option<usize>, Option<u32>)>,
+    /// Lane M13: the priority of the walk's task running (the scheduler's: an anim's own), and the
+    /// walk's draws in tasks at or past CSnd::PostTick's (11.0: the jukebox's tick) -- after the
+    /// jukebox in the frame's stream.
+    pub task_prio: Option<f32>,
+    pub after_jb: u64,
 }
+
+/// `zTaskScheduler.AddTask("sound_post_tick", CSnd::PostTick, 11.0f)` (st_core.cpp): the jukebox
+/// ticks there, between the anims' tasks by priority.
+pub const SOUND_POST_TICK: f32 = 11.0;
 
 /// An act of the game's code on an anim, made at its place in the walk (lane M13).
 #[derive(Clone, Debug)]
@@ -1313,6 +1322,14 @@ pub enum Deferred {
 }
 
 impl MHost<'_> {
+    /// A draw of the walk's commands: counted after the jukebox when its task runs at or past
+    /// CSnd::PostTick (MZ_NC=jbwalk: never).
+    fn note_walk_draw(&mut self, n: u64) {
+        if self.task_prio.is_some_and(|p| p >= SOUND_POST_TICK) && !std::env::var("MZ_NC").is_ok_and(|v| v == "jbwalk") {
+            self.after_jb += n;
+        }
+    }
+
     /// The deferred acts due before the record's task `ti` (all: `usize::MAX`).
     fn fire_deferred(&mut self, z: &mut Zanim, ti: usize) {
         while let Some(k) = self.deferred.iter().position(|d| d.0 <= ti) {
@@ -1609,6 +1626,7 @@ impl Host for MHost<'_> {
         let Some(ti) = self.rec.tasks.iter().enumerate().filter(|t| t.1.0 == name).nth(nth).map(|t| t.0) else { return };
         // lane M13: the game's acts the record shows before this task (after the one before it)
         self.fire_deferred(z, ti);
+        self.task_prio = Some(z.anims[a].priority);
         // and the anim's node arguments where the game's nodes stand as the task finds them
         // (`[fe] Ta`: a weapon's fire point moves with its holder -- fed)
         if let Some(ns) = self.rec.task_nodes.get(ti) {
@@ -1701,6 +1719,7 @@ impl Host for MHost<'_> {
         }
         let Some((_, _, _, words)) = &e.r else { return false };
         if ty == exec::ty::WAIT && words.len() > 2 {
+            self.note_walk_draw(1);
             let a = z.cur_anim.unwrap();
             z.anims[a].seq[pc + 8..pc + 12].copy_from_slice(&words[2].to_le_bytes());
             *self.stats.fed.entry("WAIT's rand draw".into()).or_default() += 1;
@@ -1913,6 +1932,11 @@ impl MHost<'_> {
             return Some(true);
         }
         *self.stats.fed.entry(ui::zanim::cmd_name(ty).map(str::to_string).unwrap_or(format!("{ty:#x}"))).or_default() += 1;
+        if ty == 0x0A {
+            // RANDOM_WEIGHT draws once (zAnimRandomWeightTick): after the jukebox when its task runs
+            // after CSnd::PostTick's (lane M13)
+            self.note_walk_draw(1);
+        }
         if let (Some(abs), Some(dt), Some((_, out, _, words))) = (abs, dt, &e.r) {
             *dt = *out;
             if let Some(a) = z.cur_anim {
@@ -2005,6 +2029,8 @@ pub struct Mission {
     pub aa_pool: BTreeMap<u32, AaLine>,
     /// Whether this frame's jukebox window holds sound-group picks split by caller.
     pub pick_window: bool,
+    /// The last walk's draws after the jukebox (`MHost::after_jb`).
+    pub after_jb: u64,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -2047,6 +2073,8 @@ pub struct ZStats {
     pub jb_vocal: u64,
     /// The jukebox's places computed equal in such a window.
     pub jb_place_picks: usize,
+    /// The walk's draws after the jukebox (tasks at or past CSnd::PostTick's priority).
+    pub jb_walk_after: u64,
     /// Sequence entries whose sound the record shows unresolved (GetSoundByName's 0: fed by lane
     /// M12; lane M13 computes the sound list, so none is fed), and the entries without a sound
     /// that played as the record has them (computed: lane M13).
@@ -2136,6 +2164,7 @@ impl Mission {
             hold_until: None,
             aa_pool: BTreeMap::new(),
             pick_window: false,
+            after_jb: 0,
             bound_anim: BTreeMap::new(),
             unheld: 0,
             zstats: ZStats::default(),
@@ -2181,6 +2210,8 @@ impl Mission {
             cues: vec![],
             deferred: vec![],
             fired: vec![],
+            task_prio: None,
+            after_jb: 0,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -2330,6 +2361,8 @@ impl Mission {
             cues: vec![],
             deferred: vec![],
             fired: vec![],
+            task_prio: None,
+            after_jb: 0,
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
@@ -2513,8 +2546,10 @@ impl Mission {
         let start = self.z.trace.as_ref().map_or(0, Vec::len);
         let _ = start;
         self.z.sched_tick(&mut host, rec.dt);
+        host.task_prio = None;
         // the game's acts after the walk's last task
         host.fire_deferred(&mut self.z, usize::MAX);
+        self.after_jb = std::mem::take(&mut host.after_jb);
         for (c, p) in std::mem::take(&mut host.fired) {
             if let (Some(c), Some(p)) = (c, p) {
                 self.bound_anim.insert(c, p);
@@ -2586,7 +2621,9 @@ impl Mission {
             self.pstats.unmatched += made.len();
         }
         self.ptrs_seen.extend(fresh);
-        self.particle_frame(tree, assets, rec)
+        let r = self.particle_frame(tree, assets, rec);
+        self.after_jb = 0;
+        r
     }
 }
 /// The particles against the record (lane M10).
@@ -3115,7 +3152,11 @@ impl Mission {
             // as every other caller's (MZ_NC=pickall: every pick before the jukebox)
             let split = !rec.rand.is_empty();
             let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") { self.vocal_picks(rec) } else { 0 };
-            let a = if chain && (!picks || split) { self.zp_split(rec).map(|x| x.0.saturating_sub(vq)) } else { None };
+            // lane M13: and the walk's draws in tasks after CSnd::PostTick's (an anim of priority 15:
+            // a muzzle flash's RANDOM_WEIGHTs) come after the jukebox
+            let late = std::mem::take(&mut self.after_jb);
+            self.zstats.jb_walk_after += late;
+            let a = if chain && (!picks || split) { self.zp_split(rec).map(|x| x.0.saturating_sub(vq + late)) } else { None };
             if picks && split {
                 self.zstats.jb_picks_split += 1;
                 self.zstats.jb_vocal += vq;
@@ -3470,10 +3511,16 @@ pub fn compare_instances(tree: &Node, rec: &RecFrame) -> (usize, Vec<String>) {
     let mut eq = 0;
     let mut bad = vec![];
     let roots: Vec<usize> = (0..rec.zinst.len()).filter(|&i| rec.zinst[i].0 == 0).collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (k, &r) in roots.iter().enumerate() {
         let end = roots.get(k + 1).copied().unwrap_or(rec.zinst.len());
         let want = &rec.zinst[r..end];
-        let Some(n) = tree.children.iter().find(|c| c.name == want[0].1.as_bytes()) else {
+        // lane M13: several instances of one name (two weapons' muzzle flashes): the k-th of the
+        // name in the record's order the k-th world child of the name
+        let nth = seen.entry(want[0].1.as_str()).or_default();
+        let at = *nth;
+        *nth += 1;
+        let Some(n) = tree.children.iter().filter(|c| c.name == want[0].1.as_bytes()).nth(at) else {
             bad.push(format!("{}: not made here", want[0].1));
             continue;
         };

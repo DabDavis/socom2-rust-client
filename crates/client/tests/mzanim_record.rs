@@ -15,6 +15,13 @@
 //! sources are not modelled -- and two more negative controls (jbplace, jbzero). The default record
 //! is rec20v (`PAD=test/mstart_region.pad RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 tools/mstart_record.sh
 //! ~/.cache/socom-mstart/rec20v <rec19v's fields, then 12500-14300 every 600>`, ~3.3 h, ~3.9 GB).
+//! Lane M13 (records with `[ms] Aa`, `[fe] Ta`, `[pt] N`: rec21v on): the game's activations given
+//! their arguments, the firefight's sources, instances and draws held to the record's end
+//! (`hold_from`), the walk's order whole (the game's acts mid-walk), the mission's sound list
+//! (`jukebox::sound_list`), the sound-group picks split by caller -- and the negative controls
+//! actfirst, sndall, pickall, noargs. The default record is rec21v (`PAD=test/mstart_region.pad
+//! RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000 tools/mstart_record.sh
+//! ~/.cache/socom-mstart/rec21v <rec20v's ranges>`; rec20v superseded and deleted).
 //! Missing records FAIL the test (SIM_ALLOW_SKIP=1: a skip).
 
 struct Run {
@@ -23,6 +30,7 @@ struct Run {
     lines: usize,
     in_order: usize,
     deferred: usize,
+    aa_used: usize,
     inst_eq: usize,
     inst_bad: usize,
     post_eq: usize,
@@ -68,6 +76,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         lines: 0,
         in_order: 0,
         deferred: 0,
+        aa_used: 0,
         inst_eq: 0,
         inst_bad: 0,
         post_eq: 0,
@@ -109,6 +118,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     }
     r.in_order = m.stats.in_order;
     r.deferred = m.stats.deferred;
+    r.aa_used = m.stats.aa_used;
     r.p = m.pstats.clone();
     r.r = m.rstats.clone();
     r.z = m.zstats.clone();
@@ -120,7 +130,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
 #[test]
 fn mzanim_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec20v"));
+    let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec21v"));
     let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
@@ -153,7 +163,19 @@ fn mzanim_record() {
         }
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
-        println!("{d}: held to the first shot {:?} ({} frames past it not held)", r.hold, r.unheld);
+        println!("{d}: held to {:?} ({} frames past it not held); {} game activations given [ms] Aa's arguments", r.hold, r.unheld, r.aa_used);
+        if r.aa_used > 0 {
+            // lane M13: the game's activations without their arguments (lane M12's): the firefight's
+            // sources diverge
+            unsafe { std::env::set_var("MZ_NC", "noargs") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!(
+                "{d}: negative control noargs: {:?}; source ticks before {} differ, after {}; buffer elements {} differ; instances {} differ",
+                n.err, n.p.before.1, n.p.after.1, n.p.elems.1, n.inst_bad
+            );
+            assert!(n.err.is_some() || n.p.before.1 + n.p.after.1 + n.p.elems.1 + n.inst_bad > 0, "{d}: the noargs control should differ");
+        }
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
         // rand stream's census at every overlay
         let p = &r.p;
@@ -212,17 +234,22 @@ fn mzanim_record() {
                 // lane M13: the mission's sound list computed (no sound fed), the sound-group picks
                 // split by caller (the vocal queue's after the jukebox)
                 println!(
-                    "{d}: jukebox (M13): {} sounds fed, {} entries without a sound played, {} pick windows split ({} vocal picks, {} jukebox places computed in them)",
-                    z.jb_sounds_fed, z.jb_sounds_none, z.jb_picks_split, z.jb_vocal, z.jb_place_picks
+                    "{d}: jukebox (M13): {} sounds fed, {} entries without a sound played, {} pick windows split ({} vocal picks, {} jukebox places computed in them), {} walk draws after the jukebox",
+                    z.jb_sounds_fed, z.jb_sounds_none, z.jb_picks_split, z.jb_vocal, z.jb_place_picks, z.jb_walk_after
                 );
                 assert!(z.jb_sounds_fed == 0 && z.jb_sounds_none > 0, "{d}: the sound list");
                 assert!(z.jb_picks_split > 0 && z.jb_vocal > 0, "{d}: the picks' split");
                 // negative controls: each pick's draw one place early; the weights zero (lane M11's
                 // port); every jukebox name a sound (lane M12's); every pick before the jukebox
-                for nc in ["jbplace", "jbzero", "sndall", "pickall"] {
+                for nc in ["jbplace", "jbzero", "sndall", "pickall", "jbwalk"] {
                     if nc == "pickall" && z.jb_place_picks == 0 {
                         // no jukebox draw in a window with the vocal queue's picks (rec20v to its first shot)
                         println!("{d}: negative control pickall: no jukebox draw in a split window");
+                        continue;
+                    }
+                    if nc == "jbwalk" && z.jb_walk_after == 0 {
+                        // no walk draw after the jukebox (no anim of priority past CSnd::PostTick's drew)
+                        println!("{d}: negative control jbwalk: no walk draw after the jukebox");
                         continue;
                     }
                     unsafe { std::env::set_var("MZ_NC", nc) };

@@ -338,17 +338,18 @@ offline, precisely:
 ```bash
 # the port's record (socom-port, branch mstart: PLAT_ZANIM_REC=1 and PLAT_MS_PT=1 are on in the
 # script): ~3 h, ~2.6 GB, game-derived -- keep it out of every repository
-# lane M12's rec20v (~3.3 h, ~3.9 GB; RUN_TIMEOUT 16000: the region run makes it ~15,200 fields)
-PAD=test/mstart_region.pad RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 tools/mstart_record.sh ~/.cache/socom-mstart/rec20v \
+# lane M13's rec21v (~3.5 h, ~3.4 GB; RUN_TIMEOUT 16000: the region run makes it ~15,200 fields;
+# FRAME_EVERY=100000: only the recorded fields' frames -- rec20v's every-20 frames were 670 MB unread)
+PAD=test/mstart_region.pad RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000 tools/mstart_record.sh ~/.cache/socom-mstart/rec21v \
   8000:3,8300:3,8600:3,8900:3,9200:3,9500:3,9800:3,10100:3,10400:3,10700:3,11000:3,11300:3,11600:3,11900:3,12500:3,13100:3,13700:3,14300:3
 # every walk against the record: lines per anim and in order, the instances ([ms] I), the post
 # effect ([ms] Ep), the particle sources' settings ([pt] M); MZ_DT=shift / MZ_POST=stale the
 # negative controls, MZ_POST=zero the unset target as 0.0, MZ_FEED=hex,.. types fed, MZ_FEED_ANIMS
-cargo run --release -p client --example mzanim_replay -- ~/.cache/socom-mstart/rec20v
+cargo run --release -p client --example mzanim_replay -- ~/.cache/socom-mstart/rec21v
 TMPDIR=$HOME/.cache/tmp cargo test --release -p client --test mzanim_record -- --nocapture
 # the fields with the arrow and the post effect computed (MSTART_ZANIM=rec: the record's, lane M8's)
-SOCOM_ISO=... MSTART_FIELDS=~/.cache/socom-mstart/rec20v cargo run --release -p viewer -- \
-  --mission-from ~/.cache/socom-mstart/rec20v/run.log --out ~/.cache/socom-mstart/m12/f20
+SOCOM_ISO=... MSTART_FIELDS=~/.cache/socom-mstart/rec21v cargo run --release -p viewer -- \
+  --mission-from ~/.cache/socom-mstart/rec21v/run.log --out ~/.cache/socom-mstart/m13/f21
 cargo run --release -p client --example mzanim_dump -- draw_arrow     # ZAR=/run/czanim.zar: the common set
 # lane M10: the particles in the same replay (the source ticks, the buffer, the rand census);
 # MZ_NC=tail|order|dist|exp the negative controls, MZ_RAND=rec the stream from the record each frame,
@@ -362,6 +363,12 @@ cargo test --release -p sim --test aimap_disc -- --nocapture
 # route: the regions and a walkable route over the AI map
 cargo run --release -p sim --example regions -- m51
 cargo run --release -p sim --example airoute -- 969 958 Wake2 0 12 250 950,1790 1060,2440
+# lane M13: the game's activations' arguments ([ms] Aa), the firefight held to the record's end
+# (MZ_HOLD=shot: to the first shot), the walk's order (MZ_NC=actfirst), the sound list
+# (MZ_NC=sndall; the list itself: cargo test -p client --lib m51_sound_list -- --nocapture), the
+# picks' split (MZ_NC=pickall), the arguments (MZ_NC=noargs); MZ_ORDERDBG=1 each walk's first line
+# out of order, MZ_JBDBG=1 each jukebox place taken from the record. A record still being made:
+# grep its [rand]/Zc/Zp lines into a file, tools/zcnames.py that file (it APPENDS), MZ_ZN=that file
 ```
 
 ### The GS
