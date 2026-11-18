@@ -175,6 +175,16 @@ fn mzanim_record() {
                 n.err, n.p.before.1, n.p.after.1, n.p.elems.1, n.inst_bad
             );
             assert!(n.err.is_some() || n.p.before.1 + n.p.after.1 + n.p.elems.1 + n.inst_bad > 0, "{d}: the noargs control should differ");
+            // a rotated particle's first angle 0 (not the heap's); a done anim's going source not
+            // keeping it running (GetAvailable reusing it); the node arguments through their world
+            // matrices (not TransformToWorld's chain)
+            for nc in ["angle0", "srcidle", "nochain"] {
+                unsafe { std::env::set_var("MZ_NC", nc) };
+                let n = run(dir, false, false).unwrap();
+                unsafe { std::env::remove_var("MZ_NC") };
+                println!("{d}: negative control {nc}: buffer elements {} differ, instances {} differ", n.p.elems.1, n.inst_bad);
+                assert!(n.p.elems.1 + n.inst_bad > 0, "{d}: the {nc} control should differ");
+            }
         }
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
         // rand stream's census at every overlay

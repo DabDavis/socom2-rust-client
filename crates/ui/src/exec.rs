@@ -89,6 +89,11 @@ pub trait Host {
     fn to_world(&self, n: NodeId, p: [f32; 3]) -> Option<[f32; 3]> {
         self.world_matrix(n).map(|m| transform_point(&m, p))
     }
+    /// Whether a particle source of the anim still goes (`CZAnim::Running`'s second half: a source
+    /// emitting or fading out keeps a done anim "running" -- GetAvailable copies past it).
+    fn sources_live(&self, _a: usize) -> bool {
+        false
+    }
     /// `CWorld::DeleteChild` of a root an anim added (`State(5 | 1)`: lane M13 -- a muzzle flash's
     /// copy done, its instance out of the world).
     fn remove_from_world(&mut self, _n: NodeId) {}
@@ -843,14 +848,16 @@ impl Zanim {
         if self.anims[a].invalid {
             return None;
         }
+        // CZAnim::Running: the state, or a particle source still going (lane M13)
+        let busy = |z: &Self, h: &dyn Host, x: usize| running(z.anims[x].state) || h.sources_live(x);
         let mut x = a;
-        while running(self.anims[x].state) {
+        while busy(self, host, x) {
             match self.anims[x].sibling {
                 Some(s) => x = s,
                 None => break,
             }
         }
-        if running(self.anims[x].state) {
+        if busy(self, host, x) {
             if self.anims[x].auto_copy {
                 let mut count = 1;
                 let mut y = a;

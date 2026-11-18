@@ -34,7 +34,7 @@ fn main() {
     if std::env::var("MZ_HOLD").as_deref() != Ok("all") {
         m.hold_until = client::mzanim::hold_from(&rec);
     }
-    eprintln!("[mz] held up to the first shot: {:?}", m.hold_until);
+    eprintln!("[mz] held up to (hold_from): {:?}", m.hold_until);
     let verbose = std::env::var_os("MZ_VERBOSE").is_some();
     let shift = std::env::var("MZ_DT").is_ok_and(|v| v == "shift");
     let (mut ieq, mut ibad, mut iframes) = (0usize, 0usize, 0usize);

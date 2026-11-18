@@ -1017,7 +1017,11 @@ fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
 pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
     let m13 = rec.iter().any(|f| !f.aa.is_empty() || f.task_ptr.iter().any(|&p| p != 0));
     if m13 && !std::env::var("MZ_HOLD").is_ok_and(|v| v == "shot") {
-        return None;
+        // held to the first frame after one zVid dropped (rec21v's 8896: the frame after it, two
+        // ticks' dT, its dragonflies' instances age otherwise -- not modelled yet); the record's
+        // first frames (the load's) aside
+        let start = rec.iter().find(|f| f.walked).map_or(0, |f| f.frame);
+        return rec.windows(2).find(|w| w[0].frame > start + 100 && w[1].frame > w[0].frame + 1).map(|w| w[1].frame);
     }
     first_shot(rec)
 }
@@ -1328,6 +1332,8 @@ pub struct Stats {
     pub node_args_fed: usize,
     /// Lane M13: the node arguments' chains found (`[ms] T`), not found.
     pub chains: (usize, usize),
+    /// Lane M13: game activations made in the walk before their task's first (`[ms] Aa`).
+    pub aa_late: usize,
 }
 
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
@@ -1409,6 +1415,9 @@ impl MHost<'_> {
                 }
                 Deferred::Activate { anim, name, args, bound } => {
                     let c = z.activate(self, anim, args);
+                    if std::env::var_os("MZ_ACTDBG").is_some() {
+                        eprintln!("[act] frame {}: {name} (base {anim}) -> {c:?}, state of base {}", self.rec.frame, z.anims[anim].state);
+                    }
                     if c.is_some() {
                         *self.stats.activated.entry(name).or_default() += 1;
                     }
@@ -1712,6 +1721,12 @@ impl Host for MHost<'_> {
             return self.nodes.named.get(k).copied();
         }
         self.node(n).map(|x| x.matrix())
+    }
+    fn sources_live(&self, a: usize) -> bool {
+        if std::env::var("MZ_NC").is_ok_and(|v| v == "srcidle") {
+            return false;
+        }
+        self.sources.iter().any(|(k, &s)| k.0 == a && self.ps.live_source(s))
     }
     fn stop_particles(&mut self, _z: &mut Zanim, a: usize) {
         let mine: Vec<usize> = self.sources.iter().filter(|(k, _)| k.0 == a).map(|(_, &s)| s).collect();
@@ -2150,6 +2165,8 @@ pub struct Mission {
     pub unheld: usize,
     /// Lane M13: the game's activations with arguments (`[ms] Aa`) by the copy they activated.
     pub aa_pool: BTreeMap<u32, AaLine>,
+    /// Lane M13: copies activated in a walk before their task's first (by the record's pointer).
+    pub pre_activated: std::collections::HashSet<u32>,
     /// Whether this frame's jukebox window holds sound-group picks split by caller.
     pub pick_window: bool,
     /// The last walk's draws after the jukebox (`MHost::after_jb`).
@@ -2286,6 +2303,7 @@ impl Mission {
             cue_at: 0,
             hold_until: None,
             aa_pool: BTreeMap::new(),
+            pre_activated: Default::default(),
             pick_window: false,
             after_jb: 0,
             bound_anim: BTreeMap::new(),
@@ -2526,7 +2544,10 @@ impl Mission {
                     continue;
                 }
                 let want = rec.tasks.iter().filter(|t| t.0 == n).count();
-                let fresh: Vec<usize> = (0..rec.tasks.len()).filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2).collect();
+                // (a copy made in the last walk, lane M13: not fresh here)
+                let fresh: Vec<usize> = (0..rec.tasks.len())
+                    .filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2 && !rec.task_ptr.get(i).is_some_and(|p| self.pre_activated.contains(p)))
+                    .collect();
                 let old = want - fresh.len();
                 let ours = self.z.task_anims(n);
                 if ours.len() > old {
@@ -2571,6 +2592,9 @@ impl Mission {
                 if !fresh.is_empty() || ours.len() > old {
                     seen.insert(n.to_string());
                 }
+            }
+            for p in &rec.task_ptr {
+                self.pre_activated.remove(p);
             }
             acts.sort_by_key(|x| x.0);
             for (fi, n, nfresh) in acts {
@@ -2663,6 +2687,23 @@ impl Mission {
                 if self.z.activate(&mut host, a, None).is_some() {
                     *host.stats.activated.entry(l.anim.clone()).or_default() += 1;
                 }
+            }
+        }
+        // lane M13: a game activation (`[ms] Aa`) in this walk whose task first runs in the next
+        // one is made where the record has it (GetAvailable then sees the copies as they stand
+        // there: a tracer's last copy still running, a new copy made); its fresh task next walk
+        // not activated again
+        if !rec.tasks.is_empty() && !std::env::var("MZ_NC").is_ok_and(|v| v == "aalate") {
+            for x in &rec.aa {
+                if x.copy == 0 || rec.task_ptr.contains(&x.copy) || called.contains(&x.anim) || x.anim.contains("ripple_anim") || !self.names.contains(&x.anim) {
+                    continue;
+                }
+                let Some(a) = self.z.get_anim(x.anim.as_bytes()) else { continue };
+                host.stats.aa_used += 1;
+                let args = if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") { None } else { Some(aa_to_args(&x.args, &mut self.z, host.nodes)) };
+                self.pre_activated.insert(x.copy);
+                host.deferred.push((x.task, Deferred::Activate { anim: a, name: x.anim.clone(), args, bound: None }));
+                host.stats.aa_late += 1;
             }
         }
         // the walk's own lines this far (activation sequences) count against the record too
