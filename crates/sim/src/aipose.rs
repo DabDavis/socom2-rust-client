@@ -55,6 +55,19 @@ pub struct Inputs<'a> {
     pub prone: Option<&'a gamez::motion::Common>,
 }
 
+thread_local! {
+    static PARENTS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane S36's negative control: `f` run with the swap's part work not done (the free pose's weapons left as they
+/// hung).
+pub fn with_parents_kept<T>(f: impl FnOnce() -> T) -> T {
+    PARENTS_KEPT.with(|c| c.set(true));
+    let r = f();
+    PARENTS_KEPT.with(|c| c.set(false));
+    r
+}
+
 /// The SEALs' anim set's anim 82 (Tick_0's prone look: `m_animset->GetScript(82)`, kind 0).
 pub fn prone_script<'m>(sets: &gamez::animset::AnimSets, motion: &'m gamez::motion::Motion) -> Option<&'m gamez::motion::Common> {
     let set = sets.find(b"Seal anim set")?;
@@ -86,6 +99,10 @@ pub struct Report {
     pub no_stack: usize,
     /// Parts whose node the frame's tick took away (the record's: a weapon dropped at death).
     pub nodes_dropped: usize,
+    /// Lane S36: frames whose tick swapped the weapon (the swap's part work ours, its frame the record's: FED).
+    pub parents_fed: usize,
+    /// Lane S36: frames posed with a swap's blend on top (IsChangingWeapons: the weapon slots left alone).
+    pub swapping: usize,
     pub parts_b: BTreeMap<usize, Parts>,
     pub parts_d: BTreeMap<usize, Parts>,
 }
@@ -349,7 +366,63 @@ pub fn run(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode) -
                     rep.nodes_dropped += 1;
                 }
             }
-            stage_q(inp, &mut bl, &mut parts, f, q, mode == Mode::Staged)?;
+            // lane S36: a weapon hung elsewhere in the frame's tick -- the swap: ChangeToPistolMode (the rifle onto the
+            // lower spine, kept in its slot and made inactive, the weapon's slot cleared) or ChangeToRifleMode (the
+            // rifle into the hand; the pistol holstered on the thigh as gear when it goes there), their part work
+            // ours (`Parts::apply`: lane S18's events, as sim::kit logs them for the player); WHEN it comes (func_005A64C0's
+            // at-once arm or the swap overlay's event 5/6: the swap machine, not written for the AI) is the record's --
+            // the q line's rifle (or pistol) parent moved -- FED, counted. Walker 6 at s34-refuseC frame 3329 (to its
+            // pistol, standing: the rifle's parent 18 to 7)
+            let moved_to = |name: &str| -> Option<i32> {
+                let id = pose_id(&parts, name)?;
+                let pp = q.parts.iter().find(|r| r.id as usize == id)?.parent?;
+                let p = parts.parts.get(id)?.as_ref()?;
+                (p.parent != pp && p.node_t.is_some()).then_some(pp)
+            };
+            if !PARENTS_KEPT.with(|c| c.get()) {
+                use crate::blend::{Hang, PartEv::*};
+                let spinelo = pose_id(&parts, "spinelo").map(|x| x as i32);
+                let rhand = pose_id(&parts, "rhand").map(|x| x as i32);
+                let rthigh = pose_id(&parts, "rthigh").map(|x| x as i32);
+                let rifle = moved_to("rifle");
+                let pistol = moved_to("pistol");
+                let mut evs: Vec<crate::blend::PartEv> = vec![];
+                if rifle.is_some() && rifle == spinelo {
+                    // ChangeToPistolMode(hand): the pistol into the hand first when asked
+                    if pistol.is_some() && pistol == rhand {
+                        evs.extend([Hang(2, Hang::RHand), Slot(2, true), Inactive(2)]);
+                    }
+                    evs.extend([Hang(1, Hang::Spinelo), Slot(1, true), Inactive(1), NoWeapon]);
+                } else if rifle.is_some() && rifle == rhand {
+                    evs.extend([Hang(1, Hang::RHand), Slot(1, true), Inactive(1)]);
+                    if pistol.is_some() && pistol == rthigh {
+                        evs.extend([Hang(2, Hang::RThigh), Slot(2, false), Inactive(2), AsGear(2)]);
+                    }
+                    evs.push(NoWeapon);
+                } else if pistol.is_some() && pistol == rhand {
+                    // ParentPistolToRHandCallback alone (the swap overlay's event 6, later in the swap)
+                    evs.extend([Hang(2, Hang::RHand), Slot(2, true), Inactive(2)]);
+                } else if pistol.is_some() && pistol == rthigh {
+                    evs.extend([Hang(2, Hang::RThigh), Slot(2, false), Inactive(2), AsGear(2)]);
+                } else if rifle.is_some() || pistol.is_some() {
+                    return Err("a weapon hung on a part no swap names");
+                }
+                if !evs.is_empty() {
+                    for e in evs {
+                        parts.apply(e)?;
+                    }
+                    rep.parents_fed += 1;
+                }
+            }
+            // lane S36: IsChangingWeapons(true) for the pose's weapon slots -- a swap's blend on top (anims 53, 54, 55:
+            // the standing, crouched and prone swaps; walker 6 at s34-refuseC frame 3329, its pistol left out of its
+            // slot) -- ours from the stack after Tick; its other arms (the kit's asked item, the four statics' blends,
+            // the walking swap's overlay) are not read here (an AI's kit is not traced)
+            let swapping = !PARENTS_KEPT.with(|c| c.get()) && f.machine[1].as_ref().is_some_and(|kb| matches!(kb.curblend, 53..=55));
+            if swapping {
+                rep.swapping += 1;
+            }
+            stage_q(inp, &mut bl, &mut parts, f, q, mode == Mode::Staged || swapping)?;
             rep.note(0, f.n, parts.diff(q));
             // r
             let Some(r) = f.pose('r') else { return Err("no r line") };
@@ -636,4 +709,9 @@ pub fn foot_pins(rec: &Record, rep: &Report, vu0: &mut crate::body::Vu0, along: 
         }
     }
     Ok(out)
+}
+
+/// A part's id by its node's name (the record's names).
+fn pose_id(parts: &Parts, name: &str) -> Option<usize> {
+    pose::named(parts, name)
 }

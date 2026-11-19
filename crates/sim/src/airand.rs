@@ -35,7 +35,10 @@
 //! react test ([`react`]: its 0.25 chance, the refusal when it does not come up) in [`check_sensors`]; and the
 //! mission lane's API [`frame_draws`] (each frame's AttackTick draws, ours and fed, each tick's place in the stream).
 //! Still fed there: func_00565110's own draws (none seen), a HOLD on top (func_00607830's flags), a spray's
-//! ammunition test.
+//! ammunition test. Lane S36, on records with the `At` line's `st` and `am` groups (socom-port lane S36): the HOLD on
+//! top computed (func_00607830's broken hold, func_005658D0's HOLD 0x20 and GOTO 0x100, [`StackHead`]), the push
+//! over a prone SEAL's HOLD drawing its signal's stance delay ([`Step::Draw`]), and the spray stopped by an empty
+//! item going on ([`AttackIn::ammo`]); on records without them those ticks still refuse (s29-meet{C,D}: 2 fed).
 //!
 //! The record: socom-port lane S29's `[ai] <id> At` (AttackTick: its inputs, the six trigger words before
 //! and after, the draws inside), `Ar` (func_00565B80) and `Aw` (func_00565D30), and every `[rand]` line
@@ -127,9 +130,53 @@ pub struct AttackIn {
     pub spray: f32,
     pub fire_flags: u32,
     pub fire_timeout: f32,
+    /// lane S36: the stack at entry (socom-port lane S36's `st`): its current state's kind and `m_flags`, and whether
+    /// a GOTO (8) on it holds flag 0x100 (the first found from the top, as CAiStateStack::Find); `None` on records
+    /// without the group
+    pub st: Option<StackHead>,
+    /// lane S36: the item in hand's ammunition (`am`: CZKit::CurItemHasAmmo, func_005659E0's test)
+    pub ammo: Option<bool>,
     /// the game clock and the AI's target
     pub clock: f32,
     pub tg: Tg,
+}
+
+/// Lane S36: what AttackTick's two flag readers take of the stack (the `At` line's `st` group).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StackHead {
+    /// the current state's kind and `m_flags` (none: (-1, 0))
+    pub top: (i32, u32),
+    /// a GOTO on the stack with flag 0x100 (func_005658D0's HasKind8Flag100)
+    pub goto100: bool,
+}
+
+impl StackHead {
+    /// func_00607830: the current state a HOLD with flag 0x20 or 0x80 (HoldBroken)
+    pub fn hold_broken(&self) -> bool {
+        self.top.0 == 2 && self.top.1 & 0xa0 != 0
+    }
+    /// func_005658D0's InKind2Flag20: the current state a HOLD with flag 0x20
+    pub fn hold20(&self) -> bool {
+        self.top.0 == 2 && self.top.1 & 0x20 != 0
+    }
+    /// `st <n> <kind> <flags hex>...` (front first)
+    pub fn parse(t: &[&str]) -> Option<StackHead> {
+        let n: usize = t.first()?.parse().ok()?;
+        let mut h = StackHead { top: (-1, 0), goto100: false };
+        let mut goto_seen = false;
+        for k in 0..n {
+            let kind: i32 = t.get(1 + 2 * k)?.parse().ok()?;
+            let flags = u32::from_str_radix(t.get(2 + 2 * k)?, 16).ok()?;
+            if k == 0 {
+                h.top = (kind, flags);
+            }
+            if kind == 8 && !goto_seen {
+                goto_seen = true;
+                h.goto100 = flags & 0x100 != 0;
+            }
+        }
+        Some(h)
+    }
 }
 
 /// AttackTick's paths, by what its draws are.
@@ -150,7 +197,8 @@ pub enum Path {
 
 /// The path a tick takes from its inputs.
 pub fn path(i: &AttackIn) -> Path {
-    if !i.navy && i.spray > 0.0 {
+    // (lane S36: func_005659E0 with the item in hand empty stops the spray and the tick goes on)
+    if !i.navy && i.spray > 0.0 && i.ammo != Some(false) {
         return Path::Spray;
     }
     if i.ss & 2 == 0 {
@@ -192,6 +240,8 @@ pub enum Step {
     Roll,
     /// lane S32: one `Chance(c)` (an Rfloat(0, 1) at or under the chance): its draw ours, the answer kept
     Chance(bool),
+    /// lane S36: one draw ours whose value this side does not use (CAiSHold::OnSignal(2)'s stance delay)
+    Draw,
 }
 
 /// AttackTick's draws on `tr` (the trigger words as the tick finds them), the steps it took. A path whose
@@ -457,6 +507,10 @@ pub struct GateNeg {
     pub callout_wait_ignored: bool,
     /// lane S34: func_00565D30's case
     pub d30: D30Neg,
+    /// lane S36: the stack's flags not read (func_00607830's broken hold, func_005658D0's HOLD 0x20 and GOTO 0x100)
+    pub hold_ignored: bool,
+    /// lane S36: the spray's ammunition not read (an empty item sprays on)
+    pub ammo_ignored: bool,
 }
 
 /// CSealCtrlAi::AttackTick's firing path from `seal->SetWeaponState(1)` on (seal_ai.cpp, OVL2 0x563E10), after
@@ -482,11 +536,17 @@ pub fn gate(k: &GateConsts, i: &AttackIn, gi: &GateIn, neg: GateNeg) -> Result<G
     let mut fire = att;
     if att {
         if neg.top_ignored || (top != 26 && top != 12) {
-            if top == 2 || gi.stack.first() == Some(&2) {
-                return Err("a HOLD on top (func_00607830 reads its flags, not traced)");
-            }
-            // stay: the broken hold (no HOLD on top), a sniper rifle (none), a region of kind 6 (not a Navy SEAL)
-            let stay = !navy && gi.region6;
+            // stay: func_00607830's broken hold (lane S36: the current state's flags, the `st` group), a sniper rifle
+            // (none), a region of kind 6 (not a Navy SEAL)
+            let broken = match i.st {
+                Some(h) if !neg.hold_ignored => h.hold_broken(),
+                Some(_) => false,
+                None if top == 2 || gi.stack.first() == Some(&2) => {
+                    return Err("a HOLD on top (func_00607830 reads its flags, not traced)");
+                }
+                None => false,
+            };
+            let stay = broken || (!navy && gi.region6);
             let can_pursue = neg.pursue_always
                 || if top == 1 {
                     let (mode, m60, aware) = gi.script.ok_or("a script on top without its Q line")?;
@@ -498,10 +558,16 @@ pub fn gate(k: &GateConsts, i: &AttackIn, gi: &GateIn, neg: GateNeg) -> Result<G
             push = if stay || !can_pursue || unaware { Push::Target } else { Push::Chance };
         }
         // func_005658D0 (the stack as the last tick left it: a push of TARGET or PURSUE adds neither kind)
-        if gi.stack.iter().any(|&s| s == 8) {
-            return Err("a GOTO on the stack (func_005658D0 reads its flags, not traced)");
-        }
-        fire = gi.stack.contains(&10) || i.tg.flags & 0x800 != 0;
+        // (lane S36: the current state a HOLD of flag 0x20, a GOTO of flag 0x100 -- the `st` group)
+        let (hold20, goto100) = match i.st {
+            Some(h) if !neg.hold_ignored => (h.hold20(), h.goto100),
+            Some(_) => (false, false),
+            None if gi.stack.iter().any(|&s| s == 8) || top == 2 => {
+                return Err("a GOTO on the stack or a HOLD on top (func_005658D0 reads its flags, not traced)");
+            }
+            None => (false, false),
+        };
+        fire = hold20 || goto100 || gi.stack.contains(&10) || i.tg.flags & 0x800 != 0;
     }
     if !fire {
         return Ok(Gate { att, push, fire, dot: None, reached: false });
@@ -520,6 +586,9 @@ pub fn gate(k: &GateConsts, i: &AttackIn, gi: &GateIn, neg: GateNeg) -> Result<G
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FirePlan {
     pub target_chance: Option<f32>,
+    /// lane S36: the push covers a HOLD with the SEAL prone (CAiSHold::OnSignal(2)'s ChangeStanceDelayed: one draw,
+    /// ours -- [`Step::Draw`]), after the push's chance
+    pub hold_signal: bool,
     /// lane S34: the callout's chance (ours: drawn before `callout`'s fed draws -- func_00565110's when it
     /// came up)
     pub callout_chance: Option<f32>,
@@ -542,6 +611,7 @@ impl FirePlan {
     fn of_fed(f: &FireFed) -> FirePlan {
         FirePlan {
             target_chance: None,
+            hold_signal: false,
             callout_chance: None,
             callout: f.pre,
             empty_mag: f.empty_mag,
@@ -586,6 +656,10 @@ pub fn attack_tick_plan(tr: &mut Trigger, i: &AttackIn, plan: Option<&FirePlan>,
             }
             if let Some(c) = f.target_chance {
                 steps.push(Step::Chance(chance(c, g)));
+            }
+            if f.hold_signal {
+                g.rand();
+                steps.push(Step::Draw);
             }
             if let Some(c) = f.callout_chance {
                 steps.push(Step::Chance(chance(c, g)));
@@ -674,6 +748,8 @@ pub fn parse_at(id: u32, t: &[&str]) -> Option<AtLine> {
         spray: hexf(after_kw(a, "sp")?.first()?)?,
         fire_flags: u32::from_str_radix(ff.first()?, 16).ok()?,
         fire_timeout: hexf(ff.get(1)?)?,
+        st: after_kw(a, "st").and_then(StackHead::parse),
+        ammo: after_kw(a, "am").and_then(|v| Some(*v.first()? == "1")),
         clock: hexf(after_kw(a, "ck")?.first()?)?,
         tg: Tg::parse(after_kw(a, "tg")?)?,
     };
@@ -819,6 +895,11 @@ pub struct GateReport {
     pub burst_first_diff: Option<String>,
     /// the regions of kind 6 met (a SEAL in one at a push)
     pub in_region6: usize,
+    /// lane S36: firing ticks the stack's flags decided (a HOLD on top or a GOTO on the stack, read from the `st`
+    /// group: func_00607830 and func_005658D0)
+    pub stack_flags_read: usize,
+    /// lane S36: pushes covering a prone SEAL's HOLD (its signal's draw ours)
+    pub hold_signals: usize,
     /// the pushes by kind (None, Target, Chance)
     pub pushes: std::collections::BTreeMap<String, usize>,
 }
@@ -844,6 +925,8 @@ pub struct Report {
     /// ticks refused (a path not computed)
     pub refused: usize,
     pub refused_first: Option<String>,
+    /// lane S36: sprays the empty item stopped (the `am` group: the tick went on)
+    pub spray_empty: usize,
     /// the words before a tick not ours (another writer: CTFireMode's trigger, ChooseWeapon elsewhere, the
     /// first tick): fed from the line
     pub words_fed: usize,
@@ -932,7 +1015,7 @@ pub fn check(log: &str, neg: Neg) -> Report {
 struct SealCtx {
     p: Option<crate::ai::Group>,
     stack: Option<Vec<i32>>,
-    q: Vec<(i32, Option<(i32, f32, i32)>, u64)>,
+    q: Vec<(i32, Option<(i32, f32, i32)>, u64, bool)>,
     g4: Vec<([u32; 3], u32, u64, usize)>,
     /// lane S34: func_00565110's `Ag` lines since PreTick began (item, flags, answer, draws inside)
     ag: Vec<(i32, u32, bool, u32)>,
@@ -1034,7 +1117,8 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
             "Q" => {
                 let Some(k) = t.get(2).and_then(|x| x.parse::<i32>().ok()) else { continue };
                 let sc = after_kw(&t, "sc").and_then(|v| Some((v.get(1)?.parse().ok()?, hexf(v.get(2)?)?, v.get(3)?.parse().ok()?)));
-                ctx.entry(id).or_default().q.push((k, sc, r.draws));
+                let ans = after_kw(&t, "r").and_then(|v| v.first()).is_some_and(|x| *x == "1");
+                ctx.entry(id).or_default().q.push((k, sc, r.draws, ans));
             }
             "G" if t.get(2) == Some(&"4") => {
                 let dir = (|| Some([hexf(t.get(4)?)?.to_bits(), hexf(t.get(5)?)?.to_bits(), hexf(t.get(6)?)?.to_bits()]))();
@@ -1066,6 +1150,13 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                 let mut i = at.i;
                 if neg.held_ignored {
                     i.tg.flags &= !0x200;
+                }
+                if neg.gate.ammo_ignored {
+                    i.ammo = None;
+                }
+                // lane S36: a spray stopped by its empty item (the tick goes on past func_005659E0)
+                if !i.navy && i.spray > 0.0 && i.ammo == Some(false) {
+                    r.spray_empty += 1;
                 }
                 let p = path(&i);
                 *r.paths.entry(format!("{p:?}")).or_default() += 1;
@@ -1207,6 +1298,9 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                             let reg6 = gc.region6(pl.here);
                             let gi = GateIn { p: pl, stack: &stack, script: q.and_then(|q| q.1), region6: reg6 };
                             let gt = self::gate(&gc.k, &i, &gi, neg.gate).map_err(|e| e.to_string())?;
+                            if i.st.is_some_and(|h| h.top.0 == 2) || (i.st.is_some() && stack.contains(&8)) {
+                                r.gate.stack_flags_read += 1;
+                            }
                             if reg6 && gt.push != Push::None {
                                 r.gate.in_region6 += 1;
                             }
@@ -1214,7 +1308,19 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                             let g4 = c.g4.iter().rev().find(|g| g.0 == vec).copied();
                             // draws before the dot (the record's): the push's chance and the callout's
                             let pre = g4.map(|g| g.2.saturating_sub(s0));
-                            let push_draws = u64::from(gt.push == Push::Chance);
+                            // lane S36: the push covering a HOLD (CanPushAiState's answer: the record's Q) signals it
+                            // (CAiSHold::OnSignal(2): ChangeStanceDelayed(prone, crouched, -1) -- one rand for its delay
+                            // while the SEAL is or is asked prone); teammate 4 at s36-holdC frame 4663 (held prone,
+                            // PURSUE pushed over the hold)
+                            let hold_signal = gt.push != Push::None
+                                && q.is_some_and(|q| q.3)
+                                && !neg.gate.hold_ignored
+                                && i.st.is_some_and(|h| h.top.0 == 2)
+                                && (pl.stance == 2 || pl.stance_asked == 2);
+                            if hold_signal {
+                                r.gate.hold_signals += 1;
+                            }
+                            let push_draws = u64::from(gt.push == Push::Chance) + u64::from(hold_signal);
                             // lane S34: the callout's block and chance (with the At line's co group), past the gate
                             // and the no-shoot test: where the gate fires
                             let ck = if neg.gate.callout_wait_ignored { GateConsts { grenade_wait: f32::NEG_INFINITY, ..gc.k } } else { gc.k };
@@ -1250,6 +1356,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                 None => 0,
                             };
                             let plan = FirePlan {
+                                hold_signal,
                                 target_chance: (gt.push == Push::Chance).then_some(tc),
                                 callout_chance: co_chance,
                                 callout,
@@ -1341,7 +1448,7 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
                                     n += k;
                                     ours += k;
                                 }
-                                Step::Chance(_) => {
+                                Step::Chance(_) | Step::Draw => {
                                     n += 1;
                                     ours += 1;
                                 }

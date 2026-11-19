@@ -7,8 +7,16 @@
 //! Lane S34: SOCOM_AIPIN_REC is a `:` list, default s30-meet and s34-refuseC (socom-port lane S34: `... SIM=2
 //! PLAT_POSE_TRACE=2 PLAT_POSE_IDS=3,4,5,6,7 tools/sim_record.sh ~/.cache/socom-ai/s34-refuseC
 //! test/sim_ai_refuse.pad`: the teammates 3-5 posed too); SOCOM_AIPIN_IDS default 3,4,5,6,7 (a SEAL a record does not
-//! pose is said and passed over). s34-refuseC is held to frame 3328 (`dir@STOP`): at 3329 walker 6 changes to its
-//! pistol and the free pose (sim::aipose, lane S30's) parts on the weapon's part's parent (18 ours, 7 the port's).
+//! pose is said and passed over). s34-refuseC was held to frame 3328 (`dir@STOP`): at 3329 walker 6 changes to its
+//! pistol and the free pose (sim::aipose, lane S30's) parted on the weapon's part's parent (18 ours, 7 the port's).
+//! Lane S36: that swap's part work (ChangeToPistolMode's: the rifle onto the lower spine, kept in its slot, made
+//! inactive, the weapon's slot cleared) is ours, its frame the record's (FED, counted, with a negative control), and
+//! the weapon slots are left alone while a swap's blend (53-55) is on top (IsChangingWeapons); s34-refuseC is held to
+//! frame 3620 -- at 3621 the swap's end (the top blend 54 to 18) unslots the rifle and makes it inactive (the swap
+//! machine's completion, not written for the AI: open). s36-refuseC (socom-port lane S36: `PLAT_POSE_IDS=3,4,5,6,7,23
+//! ... test/sim_ai_refuse2.pad`) in the defaults: teammates 3-5 posed whole (4,118 frames each; their pin's gate never
+//! opened again: 11/42/17 turns begun, none pinned), walker 7's 57 pin steps ours; walker 23 (SOCOM_AIPIN_IDS=23)
+//! parts at 1401 on its rifle part's place (open: left out of the default ids).
 //! Lane S35: s35-meet in place of s30-meet (s30-meet's command with the teammates 3-5 posed too: the same 57 of 57
 //! steps of walker 7, the teammates' pins vacuous -- no turn in place gated).
 mod common;
@@ -34,7 +42,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 #[test]
 fn aipin_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s35-meet", "s34-refuseC@3329"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s35-meet", "s34-refuseC@3621", "s36-refuseC"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AIPIN_IDS")
         .unwrap_or_else(|_| "3,4,5,6,7".into())
         .split(',')
@@ -85,6 +93,16 @@ fn aipin_record() {
                 r.same, r.n, r.refused, r.first
             );
             assert!(r.same == r.n && r.refused.is_empty(), "SEAL {id}: the pose");
+            // lane S36: the swap's reparent (a weapon part's parent changed in the frame's tick) the record's -- fed,
+            // counted; control: kept as the first frame's
+            if r.parents_fed > 0 {
+                let rk = aipose::with_parents_kept(|| aipose::run(&rec, &inp, &mut vu0, Mode::Free));
+                println!(
+                    "{dir} SEAL {id}: the swap's reparent FED {} times; negative control (kept): stages {:?} of {:?}, first {:?}",
+                    r.parents_fed, rk.same, rk.n, rk.first.iter().flatten().map(|x| x.0).min()
+                );
+                assert!(rk.same != rk.n || !rk.refused.is_empty(), "SEAL {id}: the reparent's control agrees");
+            }
             let check = |p: &aipose::Pins| {
                 let (mut n, mut same, mut first) = (0, 0, None);
                 for f in &rec.frames {
