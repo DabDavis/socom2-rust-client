@@ -165,6 +165,9 @@ pub struct Bodies {
     pub order: Vec<u32>,
     /// (id, stages agreeing, stages, refused) of each posed AI SEAL
     pub posed: Vec<(u32, [usize; 4], [usize; 4], usize)>,
+    /// (lane S35) (id, frames carried, carried parts equal to the record's d line, the control's equal, the control's
+    /// first frame differing) of each posed AI SEAL: the frames its pose does not tick
+    pub carried: Vec<(u32, usize, usize, usize, Option<usize>)>,
     /// (lane S31) whether each SEAL wears its satchel: EnableMPBombGear(false) hides it at creation and
     /// CZSealBody::OnMissionStart's CZKit::PostSetupItems shows it again when the kit holds item 152 (the
     /// satchel charge) or 154 (the MP bomb) with rounds in a magazine (seal_kit.cpp, OVL2 0x5C7840) --
@@ -231,6 +234,7 @@ impl Bodies {
             held_ids.insert(pid, w);
         }
         let mut posed = vec![];
+        let mut carried = vec![];
         for &id in &ai_ids {
             let rec = record::seal_pose_record(log, id);
             if rec.parts.is_empty() {
@@ -246,7 +250,36 @@ impl Bodies {
             let sets = gamez::animset::AnimSets::load(files, &builtin, &motion).ok_or("animset.rdr")?;
             let r = aipose::run(&rec, &aipose::Inputs { motion: &motion, tables: &tables, prone: aipose::prone_script(&sets, &motion) }, vu0, Mode::Free);
             posed.push((id, r.same, r.n, r.refused.values().sum()));
-            ends.insert(id, r.parts_d);
+            // (lane S35) a frame whose pose does not tick (no q line: an AI not yet awake, or dead) leaves the parts as
+            // they were -- the d line's parts frozen (an asleep walker's from the mission's start, a corpse's from its
+            // last tick: s35-meet's walkers 6 and 7). Carried forward from this side's last d stage (before the
+            // first tick, the record's first pose -- aipose's free start), each held to the record's d line
+            let mut d = r.parts_d;
+            let mut last: Option<sim::pose::Parts> = None;
+            let mut first: Option<sim::pose::Parts> = None;
+            let (mut n, mut same, mut ctl_same, mut ctl_first) = (0, 0, 0, None);
+            for f in &rec.frames {
+                if let Some(p) = d.get(&f.n) {
+                    last = Some(p.clone());
+                    continue;
+                }
+                let Some(pd) = f.pose('d') else { continue };
+                let rp = sim::pose::Parts::from_record(&rec.parts, pd).ok_or("a SEAL's first parts")?;
+                let first = first.get_or_insert_with(|| rp.clone()).clone();
+                let p = last.clone().unwrap_or_else(|| first.clone());
+                n += 1;
+                same += p.diff(pd).is_none() as usize;
+                // (the negative control: the frozen pose the record's first throughout -- a corpse in its starting stance)
+                if first.diff(pd).is_none() {
+                    ctl_same += 1;
+                } else {
+                    ctl_first.get_or_insert(f.n);
+                }
+                last = Some(p.clone());
+                d.insert(f.n, p);
+            }
+            carried.push((id, n, same, ctl_same, ctl_first));
+            ends.insert(id, d);
         }
         // the SEALs made: each UiCharType<i+1> a copy of its vehicles.rdr entry's character (DEPLOY's custom
         // types: the mission's UiVehicles), its weapons the base type's
@@ -340,7 +373,7 @@ impl Bodies {
             satchel.insert(id, v);
         }
         let first_pose = order.iter().filter_map(|id| Some((*id, ends.get(id)?.values().next()?.clone()))).collect();
-        Ok(Bodies { names, seals, ends, first_pose, person, order, posed, satchel, kits, camera_on: std::cell::Cell::new(false), shoot_on: std::cell::Cell::new(false) })
+        Ok(Bodies { names, seals, ends, first_pose, person, order, posed, carried, satchel, kits, camera_on: std::cell::Cell::new(false), shoot_on: std::cell::Cell::new(false) })
     }
 
     /// The characters as a frame's end left them (its parts after the d stage, its S lines), or none

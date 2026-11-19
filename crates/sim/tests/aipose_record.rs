@@ -6,6 +6,8 @@
 //! not pose is skipped). Each SEAL run
 //! staged (every stage from the record's parts before it) and free (this side's parts from the first pose
 //! on); then the negative controls on the free run.
+//! Lane S35: s35-meet in place of s30-meet (socom-port lane S35: s30-meet's command with `PLAT_POSE_IDS=3,4,5,6,7`:
+//! every line of s30-meet's equal, the teammates posed with the walkers -- all five SEALs, staged and free).
 mod common;
 use sim::aipose::{self, Mode};
 use sim::record;
@@ -14,7 +16,7 @@ use sim::record;
 fn aipose_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AIPOSE_RECS")
-        .unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s33-weapon-8:{home}/.cache/socom-sim/s33-weapon-7:{home}/.cache/socom-sim/s33-weapon-6:{home}/.cache/socom-ai/s30-meet"));
+        .unwrap_or_else(|_| format!("{home}/.cache/socom-sim/s33-weapon-8:{home}/.cache/socom-sim/s33-weapon-7:{home}/.cache/socom-sim/s33-weapon-6:{home}/.cache/socom-ai/s35-meet"));
     let ids: Vec<u32> = std::env::var("SOCOM_AIPOSE_IDS")
         .unwrap_or_else(|_| "3,4,5,6,7".into())
         .split(',')

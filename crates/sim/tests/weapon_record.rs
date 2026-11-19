@@ -660,7 +660,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         let n8 = mrun::run(&rec, &cx, false, Some((&mut col, &mut vu0)));
         sim::kit::set_control(0);
         println!(
-            "  control (func_005499E0's segment not asked): Wt lines {} of {}, first {:?} (s23-weapon-6: no throw meets anything; s24-weapon-7: must differ)",
+            "  control (func_005499E0's segment not asked): Wt lines {} of {}, first {:?} (s23-weapon-6: no throw meets anything; sim_weapon7.pad -- s33-weapon-7: must differ)",
             n8.throw_same, n8.throw_n, n8.first_throw_diff
         );
         // (lane S24) with a throw facing the wall the segment's control must bite
@@ -681,7 +681,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
             sim::peek::set_control(0);
             println!("  negative control (the node from the c line's quat): launches {} of {}, first {:?}", n6.launch_same, n6.launch_n, n6.first_launch_diff.as_ref().map(|d| d.0));
             assert!(n6.launch_same < n6.launch_n, "the node's control made no difference");
-            assert!(posed.launch_n == 2, "s24-weapon-7's two launches (the standing throw, the peek's toss)");
+            assert!(posed.launch_n == 2, "sim_weapon7.pad's two launches (the standing throw, the peek's toss)");
         }
         mrun::set_weapon_points(None);
         mrun::set_recoil_kick(false);

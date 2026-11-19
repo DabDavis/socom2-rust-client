@@ -9,8 +9,9 @@
 //! bit for bit, its hits computed by `sim::collide` and compared, the bounces, the rest, the fuse,
 //! the blast's point and radius, the altitudes' points and hits, the next-hit rays' order, tail
 //! and node, the frame it is freed -- and no projectile line of the record left unclaimed.
-//! SOCOM_PROJ_RECS (default ~/.cache/socom-sim/s23-weapon-6, plus -- lane S33 -- s33-weapon-7, s33-weapon-6 and
-//! s33-weapon-8, every teammate posed: in place of s24-weapon-7, s26-weapon-6, s28-weapon-7 and s30-weapon-8).
+//! SOCOM_PROJ_RECS (default -- lane S33 -- s33-weapon-7, s33-weapon-6 and
+//! s33-weapon-8, every teammate posed: in place of s24-weapon-7, s26-weapon-6, s28-weapon-7 and s30-weapon-8). Lane S35: s23-weapon-6 left out of
+//! the default -- s33-weapon-6 is its pad with every SEAL posed, the bodies computed where it fed 9 next-hit hits.
 //! Lane S28: a ray's or an altitude's hit on a SEAL's limb (the PERSON material) or a node the stun's
 //! `[sim] Xg` lines name a SEAL's (its held weapon, `di_1`) is the record's -- fed into the flight
 //! (s28-weapon-8's second flashbang struck bravo2's rifle and forearm, 3426 and 3431), counted.
@@ -642,7 +643,9 @@ fn run(frames: &[Frame], cx: &mut Ctx) -> Report {
 fn projectile_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PROJ_RECS").unwrap_or_else(|_| {
-        let mut v = vec![format!("{home}/.cache/socom-sim/s23-weapon-6")];
+        // (lane S35: s23-weapon-6 dropped -- s33-weapon-6 is the same pad with every SEAL posed: the same 4 launches,
+        // 256 rays and 5 next hits, each control first at the same frame, and its 9 next-hit hits computed, not fed)
+        let mut v: Vec<String> = vec![];
         // (lane S26: s24-weapon-7 re-recorded in place with the SEALs' lines; s26-weapon-6 is
         // sim_weapon6.pad again on today's port with them -- s23-weapon-6's AI drew differently)
         // (lane S28: s28-weapon-7 -- sim_weapon7.pad on today's port with the stun's X lines -- and

@@ -9,6 +9,8 @@
 //! test/sim_ai_refuse.pad`: the teammates 3-5 posed too); SOCOM_AIPIN_IDS default 3,4,5,6,7 (a SEAL a record does not
 //! pose is said and passed over). s34-refuseC is held to frame 3328 (`dir@STOP`): at 3329 walker 6 changes to its
 //! pistol and the free pose (sim::aipose, lane S30's) parts on the weapon's part's parent (18 ours, 7 the port's).
+//! Lane S35: s35-meet in place of s30-meet (s30-meet's command with the teammates 3-5 posed too: the same 57 of 57
+//! steps of walker 7, the teammates' pins vacuous -- no turn in place gated).
 mod common;
 use sim::aipose::{self, Mode};
 use sim::record;
@@ -32,7 +34,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 #[test]
 fn aipin_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s30-meet", "s34-refuseC@3329"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s35-meet", "s34-refuseC@3329"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AIPIN_IDS")
         .unwrap_or_else(|_| "3,4,5,6,7".into())
         .split(',')
