@@ -125,6 +125,9 @@ impl Report {
         match d {
             None => self.same[k] += 1,
             Some(d) => {
+                if k == 0 && std::env::var("AIPOSE_ALL").is_ok() {
+                    println!("  q differs at {n}: {d}");
+                }
                 self.first[k].get_or_insert((n, d));
             }
         }
@@ -574,6 +577,9 @@ fn at_mut<'a>(mut n: &'a mut gamez::node::Node, path: &[usize]) -> Option<&'a mu
 /// material (AddDIPolys' SetMaterial), and the weapon in hand -- the kit's item model of the item's fire
 /// class (`held`: "rifle", "pistol") -- hung under its part's parent (ReParentTo*) at its part's node; the aux
 /// gear nodes named in `shown` made active.
+/// (lane S35) the negative control of a dropped weapon: the weapon kept in the hand (at the hand part's own place)
+pub static DROPPED_CTL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn char_node(
     seal: &gamez::chars::Seal,
     parts: &Parts,
@@ -630,7 +636,14 @@ pub fn char_node(
     if let Some(name) = held {
         let pid = pose::named(parts, std::str::from_utf8(name).unwrap_or("")).ok_or("the held weapon's part")?;
         let p = parts.parts[pid].as_ref().unwrap();
-        let (Some(t), Some(r)) = (p.node_t, p.node_r) else { return Err("the held weapon's part has no node") };
+        // (lane S35) the weapon dropped at death: its node handed to the pickup (`run`'s nodes_dropped) -- the hand
+        // holds nothing
+        let (t, r) = match (p.node_t, p.node_r) {
+            (Some(t), Some(r)) => (t, r),
+            // (the negative control: the weapon kept in the hand, at the hand's own place)
+            _ if DROPPED_CTL.load(std::sync::atomic::Ordering::Relaxed) => ([0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+            _ => return Ok(node),
+        };
         let model = seal
             .kit
             .iter()

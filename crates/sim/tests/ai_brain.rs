@@ -12,7 +12,7 @@
 //! defaults (test/sim_ai_refuse.pad: the fireteam sent ahead while the player hides; teammates 3-5 and walkers 6, 7
 //! posed -- their foot pins ours), held to frame 2924 (`dir@STOP`: the log cut at STOP) -- at 2925 walker 23's
 //! throttles part in mode 3 (y 0.8378 ours, 0.7957 the port's), at 3042 walker 7's (mode 3), at 4263 walker 6's
-//! place: open, past the pad's run, stop and hiding (the fireteam's order comes at 3323). Lane S36: all four found
+//! place: open, past the pad's run, stop and hiding (the fireteam's order comes at 3323). Lane S36: s35-meet in s30-meet's place (socom-port lane S35: the same run, SEALs 3-7 and 23 posed); all four found
 //! and s34-refuse{C,D} held to their end -- walker 23's 2925 and walker 7's 3042 a plan copied into the path inside
 //! the frame (CAiSPlan's end in StateTick: the move walks the plan's path from the SEAL's own cell, popped by
 //! RouteLegBack); walker 6's place at 4263 the ground's down probe missing (func_005B0420: the SEAL put back on its
@@ -43,7 +43,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC@3861", "s36-refuseD@3861"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s35-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC@3861", "s36-refuseD@3861"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
