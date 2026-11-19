@@ -12,7 +12,14 @@
 //! defaults (test/sim_ai_refuse.pad: the fireteam sent ahead while the player hides; teammates 3-5 and walkers 6, 7
 //! posed -- their foot pins ours), held to frame 2924 (`dir@STOP`: the log cut at STOP) -- at 2925 walker 23's
 //! throttles part in mode 3 (y 0.8378 ours, 0.7957 the port's), at 3042 walker 7's (mode 3), at 4263 walker 6's
-//! place: open, past the pad's run, stop and hiding (the fireteam's order comes at 3323).
+//! place: open, past the pad's run, stop and hiding (the fireteam's order comes at 3323). Lane S36: all four found
+//! and s34-refuse{C,D} held to their end -- walker 23's 2925 and walker 7's 3042 a plan copied into the path inside
+//! the frame (CAiSPlan's end in StateTick: the move walks the plan's path from the SEAL's own cell, popped by
+//! RouteLegBack); walker 6's place at 4263 the ground's down probe missing (func_005B0420: the SEAL put back on its
+//! last ground -- the probe's hits the record's `[di]` line, fed) and its stamp at 4264 that miss's noise
+//! (func_005582C0, level 4: ours, its cell GetLocation's); walker 23's stamp at 4135 the recovery's push inside
+//! func_00556370 (its reset the tick's own, not a second one before it); walker 7's place at 5199 the repel asked of
+//! the cell's own map (map 5: the first map's cell had been asked). Each with a negative control.
 mod common;
 use sim::{ai, aimap};
 
@@ -36,7 +43,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet", "s34-refuseC@2925", "s34-refuseD@2925"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s30-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC@3861", "s36-refuseD@3861"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -120,7 +127,21 @@ fn ai_brain_drive() {
             // lane S25: the alert record ours (the stamp the move reads)
             let tk = sim::tick::TickConsts::new(&ovl.zsealetc).expect("the tick's tunings");
             let ak = sim::alert::Consts::new(&ovl.zsealetc).expect("the alert's constants");
-            let st = sim::alert::carry(&log, id, &tk, &ak, sim::alert::CarryNeg::default());
+            let st = sim::alert::carry_with(&log, id, &tk, &ak, sim::alert::CarryNeg::default(), Some(&maps));
+            if st.noises > 0 {
+                // lane S36: the lost ground's noise (func_005582C0) ours, its cell GetLocation's; control: not run
+                let nn = sim::alert::carry_with(&log, id, &tk, &ak, sim::alert::CarryNeg { no_noise: true, ..Default::default() }, Some(&maps));
+                println!(
+                    "{dir} seal {id}: the noise raises (lane S36) {} (cells fed {}); negative control (not run) {}/{} first {:?}",
+                    st.noises, st.noise_loc_fed, nn.same, nn.checks, nn.first_diff.as_ref().map(|x| x.0)
+                );
+                if nn.same == nn.checks {
+                    failed.push(format!("{dir} seal {id}: the noise's negative control agrees"));
+                }
+                if st.noise_loc_fed != 0 {
+                    failed.push(format!("{dir} seal {id}: {} noise cells fed", st.noise_loc_fed));
+                }
+            }
             if st.same != st.checks {
                 failed.push(format!("{dir} seal {id}: the stamp {}/{} first {:?}", st.same, st.checks, st.first_diff));
             }
@@ -224,7 +245,10 @@ fn ai_brain_drive() {
                 ),
             }
             // lane S29: RouteLegBack in a PathFollowTick (func_0056C080 zeroes m_leg_dot: the next leg's pass test off)
-            println!("{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}", d.pft_popped);
+            println!("{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}; on a plan copied in the frame (lane S36) {}; the ground's down probe (lane S36) missed {} (no last ground {}), not at our place {}; repels on another map {}; FollowRouteBacks before the move {}", d.pft_popped, d.pft_plan_copies, d.ground_misses, d.ground_miss_unplaced, d.ground_unprobed, d.repelled_other_map, d.follow_route_backs);
+            if d.ground_miss_unplaced != 0 {
+                failed.push(format!("{dir} seal {id}: {} ground misses with no last ground", d.ground_miss_unplaced));
+            }
             if d.air_takeoff_same != d.air_takeoffs_ours || d.air_takeoffs != 0 {
                 failed.push(format!("{dir} seal {id}: the take-off {}/{} (fed {}) first {:?}", d.air_takeoff_same, d.air_takeoffs_ours, d.air_takeoffs, d.air_takeoff_first_diff));
             }
@@ -251,6 +275,10 @@ fn ai_brain_drive() {
                 ("the foot pin's step not taken (lane S27)", d.pins_fed, ai::Neg { pin_off: true, ..Default::default() }),
                 ("the base creep's alertness the p line's (lane S27)", d.creep_alert_moved, ai::Neg { creep_alert_p: true, ..Default::default() }),
                 ("RouteLegBack's m_leg_dot and m_strafe not zeroed (lane S29)", d.pft_popped, ai::Neg { last_leg_refused: true, ..Default::default() }),
+                ("a plan copied in the frame not read (lane S36)", d.pft_plan_copies, ai::Neg { plan_copy_ignored: true, ..Default::default() }),
+                ("the down probe's miss not answered (lane S36)", d.ground_misses, ai::Neg { ground_miss_kept: true, ..Default::default() }),
+                ("the repel asked of the first map (lane S36)", d.repelled_other_map, ai::Neg { repel_first_map: true, ..Default::default() }),
+                ("the alert tick's FollowRouteBack not done before the move (lane S36)", d.follow_route_backs, ai::Neg { follow_step_ignored: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;

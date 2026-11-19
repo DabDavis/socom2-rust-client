@@ -12,14 +12,21 @@
 //! computed on s34-refuse{C,D} (socom-port lane S34: `RUN_TIMEOUT=7200 PLAT_FPE_TRAP=1 PLAT_AI_TRACE=1
 //! PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_PT_TRACE=1 SIM=2 PLAT_POSE_TRACE=2 PLAT_POSE_IDS=3,4,5,6,7
 //! tools/sim_record.sh ~/.cache/socom-ai/s34-refuse{C,D} test/sim_ai_refuse.pad`); three controls; the
-//! mission lane's API ([`sim::airand::frame_draws`]) held to the report's census.
+//! mission lane's API ([`sim::airand::frame_draws`]) held to the report's census. Lane S36: s36-refuse{C,D}
+//! (socom-port lane S36: the same flags with `PLAT_POSE_IDS=3,4,5,6,7,23 ... test/sim_ai_refuse2.pad`; its `At` lines
+//! carry `st` -- the stack's kinds and flags -- and `am`, the item in hand's ammunition) and s36-hold{C,D} (lane S36:
+//! test/sim_ai_refuse.pad again with `PLAT_AI_TRACE=1 PLAT_RAND_TRACE=1 SIM=2`, in s34-refuse{C,D}'s place here: the
+//! same run with the new groups -- its HOLD on top and its stopped spray, s34's two fed draws, computed): walker 23 first sees
+//! teammate 4 with its own target lost and its alertness GENERAL, the react test's 0.25 chance drawn and refused
+//! (asserted: a refusal held somewhere); the HOLD on top (func_00607830's broken hold, func_005658D0's flags) and the
+//! spray's ammunition (func_005659E0) computed where the record has the groups, each with a control.
 use sim::airand::{self, Neg};
 
 #[test]
 fn airand_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AIRAND_RECS")
-        .unwrap_or_else(|_| ["s29-meetC", "s29-meetD", "s34-refuseC", "s34-refuseD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s29-meetC", "s29-meetD", "s36-holdC", "s36-holdD", "s36-refuseC", "s36-refuseD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let Some(mut disc) = oracle::disc() else {
         assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "no disc (SIM_ALLOW_SKIP=1 to skip)");
         println!("SKIP: no disc");
@@ -47,6 +54,7 @@ fn airand_record() {
     );
     let mut failed = Vec::new();
     let mut parted = std::collections::BTreeMap::<&str, bool>::new();
+    let mut refusals = 0usize;
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "{dir}: no run.log (SIM_ALLOW_SKIP=1 to skip)");
@@ -81,6 +89,7 @@ fn airand_record() {
             sr.refusals_by_ent, sr.react_count.ours, sr.react_count.fed, sr.callout_ticks, sr.callout_ran, sr.callout_chances, sr.callout_same,
             sr.callout_m770_same, sr.callout_m770_checks, sr.callout_count.ours, sr.callout_count.fed, sr.callout_first_diff
         );
+        refusals += sr.react_refusals;
         if sr.react_same != sr.react_lines || sr.callout_first_diff.is_some() || sr.callout_m770_same != sr.callout_m770_checks {
             failed.push(format!("{dir}: SensorPreTick's draws part: {sr:?}"));
         }
@@ -147,8 +156,26 @@ fn airand_record() {
         if r.nd_same != r.ticks - r.refused || r.words_same != r.ticks - r.refused {
             failed.push(format!("{dir}: nd {}/{} words {}/{}", r.nd_same, r.ticks - r.refused, r.words_same, r.ticks - r.refused));
         }
+        // lane S36: the stack's flags (the HOLD on top, a GOTO on the stack) and the spray's ammunition, read from the
+        // At line's `st` and `am` groups; their controls where they ran
+        println!(
+            "{dir}: lane S36 -- firing ticks the stack's flags decided {}; sprays the empty item stopped {}",
+            gr.stack_flags_read, r.spray_empty
+        );
+        let mut s36_controls = vec![];
+        if gr.stack_flags_read > 0 {
+            s36_controls.push(("the stack's flags not read (lane S36)", airand::GateNeg { hold_ignored: true, ..Default::default() }));
+        }
+        if r.spray_empty > 0 {
+            // (reported, not asserted: the stopped spray's tick may draw as the spray would -- none)
+            let n = airand::check_gate(&log, Neg { gate: airand::GateNeg { ammo_ignored: true, ..Default::default() }, ..Default::default() }, Some(&gc));
+            println!(
+                "{dir}: negative control (the spray's ammunition not read (lane S36), reported): nd {}/{} first {:?} | words first {:?}",
+                n.nd_same, n.ticks - n.refused, n.nd_first_diff, n.words_first_diff
+            );
+        }
         // lane S32: the gate's negative controls -- each must part somewhere (the first place reported)
-        for (what, gn) in [
+        for (what, gn) in s36_controls.into_iter().chain([
             ("the hold-fire (bit 16 without 17) not read", airand::GateNeg { bit16_ignored: true, ..Default::default() }),
             ("the current state not read (the push always made)", airand::GateNeg { top_ignored: true, ..Default::default() }),
             ("every state pursuable", airand::GateNeg { pursue_always: true, ..Default::default() }),
@@ -158,7 +185,7 @@ fn airand_record() {
             ("the callout's wait since the last grenade not read (lane S34)", airand::GateNeg { callout_wait_ignored: true, ..Default::default() }),
             ("func_00565D30's weapon kind not read (lane S34)", airand::GateNeg { d30: airand::D30Neg { kind_ignored: true, ..Default::default() }, ..Default::default() }),
             ("func_00565D30's range read as its square (lane S34)", airand::GateNeg { d30: airand::D30Neg { range_squared: true, ..Default::default() }, ..Default::default() }),
-        ] {
+        ]) {
             let n = airand::check_gate(&log, Neg { gate: gn, ..Default::default() }, Some(&gc));
             let g = &n.gate;
             let first = [
@@ -211,6 +238,9 @@ fn airand_record() {
             );
             *parted.entry(what).or_default() |= p;
         }
+    }
+    if refusals == 0 {
+        failed.push("no record held a refusal of the react test's chance (lane S36: s36-refuse{C,D})".into());
     }
     for (what, p) in &parted {
         println!("negative control ({what}): parts {p}");

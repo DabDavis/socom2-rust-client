@@ -525,6 +525,9 @@ pub struct TickOut {
     pub way: bool,
     /// level 1's follow step: 3 FollowRouteBack (the path), 4/5 the goal cleared
     pub follow_step: Option<i32>,
+    /// lane S36: the recovery's path trim asked (func_00604390 or DropRoute on a followed path: the path's -- its
+    /// points past the record's last two are not traced -- not written); the record's reset follows it either way
+    pub path_trim: bool,
 }
 
 /// AI_STATE_AVOID, AI_STATE_PATHRECOVER
@@ -561,6 +564,7 @@ pub fn alert_tick_with(
         push: None,
         way: false,
         follow_step: None,
+        path_trim: false,
     };
     if !l.v38 || l.ladder || l.group {
         a.reset(l.clock);
@@ -645,8 +649,10 @@ pub fn alert_tick_with(
         let ok = pushed(PATHRECOVER)?;
         o.push = Some((PATHRECOVER, ok));
         if ok {
+            // (lane S36: the trim works on the path and the recovery state only -- CAiStamp::Reset comes after it
+            // whatever it did: walker 23 at s34-refuseC frame 4135)
             if matches!(a.mode, 3 | 6) {
-                return Err("the recovery's path trim (func_00604390)");
+                o.path_trim = true;
             }
             a.reset(l.clock);
         }

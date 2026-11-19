@@ -30,6 +30,8 @@ pub struct Consts {
     pub decay: f32,
     pub keep: i32,
     pub steps: i32,
+    /// lane S36: how far, squared, a noise may move before it counts as a new one (OVL2 0x6504A0)
+    pub noise_move: f32,
 }
 
 impl Consts {
@@ -39,6 +41,7 @@ impl Consts {
             decay: f32::from_le_bytes(w(0x0065_04C0)?),
             keep: i32::from_le_bytes(w(0x0065_04A8)?),
             steps: i32::from_le_bytes(w(0x0065_04B0)?),
+            noise_move: f32::from_le_bytes(w(0x0065_04A0)?),
         })
     }
 }
@@ -285,6 +288,11 @@ pub struct CarryReport {
     pub raises: usize,
     /// the states' resets run (the stack's signals on the `P` lines)
     pub resets: usize,
+    /// lane S36: pushes inside func_00556370 (a `P` line right before the SEAL's `L`): the reset the tick's own
+    pub tick_pushes: usize,
+    /// lane S36: the noise raises (func_005582C0, `[ai] A 4`) run, and those whose cell was the record's (no AI map)
+    pub noises: usize,
+    pub noise_loc_fed: usize,
     pub refused: std::collections::BTreeMap<&'static str, usize>,
     /// the record's start taken once (the first `p` line)
     pub fed: usize,
@@ -303,6 +311,10 @@ pub struct CarryNeg {
     pub no_raise: bool,
     /// the states' resets (CAiSAvoid's signals 1 and 2, CAiSPathRecover's 0) not run
     pub no_reset: bool,
+    /// lane S36: a push inside func_00556370 reset as any other (before the tick's `L` line is checked)
+    pub tick_push_reset: bool,
+    /// lane S36: the noise raise (func_005582C0) not run
+    pub no_noise: bool,
 }
 
 /// AI_STATE_AVOID and AI_STATE_PATHRECOVER (their OnSignals reset the record)
@@ -315,7 +327,46 @@ pub const PATHRECOVER_STATE: i32 = 16;
 /// [`Alert::seal`] / [`Alert::cell`] from ours -- the line walk's inside PreTick, CollidePlayers' after it),
 /// held to every `L` and `A` line's before and the `p` and `g` lines' level, amount and m_c.
 pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: CarryNeg) -> CarryReport {
+    carry_with(log, id, tk, k, neg, None)
+}
+
+/// The noise's record at a point (`func_005582C0`, level 4: the lost ground's alert, 0x5B0420's call):
+/// a first one keeps the point and its cell (`loc`, GetLocation's); more of it add up unless it moved
+/// `noise_move` (squared, flat) or more away, which restarts the record on the new point. `at` is the
+/// record's point as the last raise left it. Whether the record now holds an untaken level 4.
+pub fn noise(a: &mut Alert, at: &mut [f32; 3], mode: Option<u8>, pos: [f32; 3], loc: u32, amount: f32, clock: f32, k: &Consts) -> bool {
+    match a.raise(mode, 4, amount, clock, k) {
+        Change::None => {}
+        Change::Set => {
+            *at = pos;
+            a.loc = loc;
+        }
+        Change::Added => {
+            let (dx, dz) = (at[0] - pos[0], at[2] - pos[2]);
+            if !(dx * dx + dz * dz < k.noise_move) {
+                a.reset(clock);
+                a.raise(mode, 4, amount, clock, k);
+                *at = pos;
+                a.loc = loc;
+            }
+        }
+    }
+    a.held(4)
+}
+
+/// [`carry`] with the AI map (lane S36): the noise raise's cell ours (GetLocation of its point); without it
+/// the record's (counted in `noise_loc_fed`)
+pub fn carry_with(
+    log: &str,
+    id: u32,
+    tk: &crate::tick::TickConsts,
+    k: &Consts,
+    neg: CarryNeg,
+    maps: Option<&crate::aimap::AiMaps>,
+) -> CarryReport {
     let mut r = CarryReport::default();
+    // lane S36: the noise record's point (CAiStamp's m_pos: not traced)
+    let mut noise_at = [0.0f32; 3];
     let mut ours: Option<Alert> = None;
     let full = |a: &Alert| {
         (a.time.to_bits(), a.amount.to_bits(), a.level, a.c, a.m10.to_bits(), a.mode, a.loc, a.who, a.avoid)
@@ -336,6 +387,8 @@ pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: 
     // the game clock as this SEAL's lines last showed it (CMission::m_timer: one value a frame) and its own stack
     let mut clock = 0.0f32;
     let mut own_stack: Vec<i32> = Vec::new();
+    // lane S36: a state's reset from a `P` line, held for the SEAL's next line (the clock it ran at)
+    let mut pending_reset: Option<f32> = None;
     for line in log.lines() {
         if let Some(rest) = line.strip_prefix("[sim] F ") {
             let t: Vec<&str> = rest.split_whitespace().collect();
@@ -344,10 +397,65 @@ pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: 
             way = None;
             continue;
         }
+        if let Some(rest) = line.strip_prefix("[ai] A 4 ") {
+            // lane S36: <id> <x y z> <amount> 0 r <answer> <after> b <before> ck <clock> md <mode> ...
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            if t.first().and_then(|x| x.parse::<u32>().ok()) != Some(id) {
+                continue;
+            }
+            let at = |key: &str| t.iter().position(|x| *x == key);
+            let (Some(ri), Some(bi), Some(ci), Some(mi)) = (at("r"), at("b"), at("ck"), at("md")) else { continue };
+            let (Some(after), Some(before), Some(ck), Some(md)) = (
+                alert_at(&t, ri + 2),
+                alert_at(&t, bi + 1),
+                t.get(ci + 1).and_then(|x| hexf(x)),
+                t.get(mi + 1).and_then(|x| x.parse::<u8>().ok()),
+            ) else {
+                continue;
+            };
+            let (Some(px), Some(py), Some(pz), Some(amount)) =
+                (t.get(1).and_then(|x| hexf(x)), t.get(2).and_then(|x| hexf(x)), t.get(3).and_then(|x| hexf(x)), t.get(4).and_then(|x| hexf(x)))
+            else {
+                continue;
+            };
+            if let Some(ck0) = pending_reset.take()
+                && let Some(a) = ours.as_mut()
+            {
+                r.resets += 1;
+                a.reset(ck0);
+            }
+            if start_pending {
+                start_pending = false;
+                ours = Some(before);
+                r.fed += 1;
+            }
+            let Some(a) = ours.as_mut() else { continue };
+            check(&mut r, n, "A 4 before", full(a) == full(&before), &|| format!("ours {a:?}, the record's {before:?}"));
+            if neg.no_raise || neg.no_noise {
+                continue;
+            }
+            let loc = match maps.and_then(|m| m.location([px, py, pz])) {
+                Some(l) => l.word(),
+                None => {
+                    r.noise_loc_fed += 1;
+                    after.loc
+                }
+            };
+            noise(a, &mut noise_at, Some(md), [px, py, pz], loc, amount, ck, k);
+            r.noises += 1;
+            check(&mut r, n, "A 4 after", full(a) == full(&after), &|| format!("ours {a:?}, the record's {after:?}"));
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("[ai] A ") {
             let Some(x) = parse_raise(n, rest) else { continue };
             if x.ai != id {
                 continue;
+            }
+            if let Some(ck) = pending_reset.take()
+                && let Some(a) = ours.as_mut()
+            {
+                r.resets += 1;
+                a.reset(ck);
             }
             if start_pending {
                 start_pending = false;
@@ -375,6 +483,14 @@ pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: 
         }
         let Some(rest) = line.strip_prefix(pre.as_str()) else { continue };
         let t: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(ck) = pending_reset.take() {
+            if t.first() == Some(&"L") && !neg.tick_push_reset {
+                r.tick_pushes += 1;
+            } else if let Some(a) = ours.as_mut() {
+                r.resets += 1;
+                a.reset(ck);
+            }
+        }
         match t.first().copied() {
             Some("p") | Some("g") => {
                 let at = |key: &str| t.iter().position(|x| *x == key).map(|i| &t[i + 1..]);
@@ -425,12 +541,15 @@ pub fn carry(log: &str, id: u32, tk: &crate::tick::TickConsts, k: &Consts, neg: 
                     _ => {}
                 }
                 own_stack = after;
-                if resets > 0 && !neg.no_reset
-                    && let Some(a) = ours.as_mut()
-                {
-                    r.resets += 1;
-                    a.reset(clock);
+                if resets > 0 && !neg.no_reset && ours.is_some() {
+                    // lane S36: held until the SEAL's next line -- a push printed right before its `L` line is
+                    // func_00556370's own (the recovery's PushAiState inside the tick: the `L` line is printed
+                    // after the call, its before read at entry), the reset then the tick's ([`crate::tick::
+                    // alert_tick`]'s recover arm); walker 23 at s34-refuseC frame 4135 (PATHRECOVER pushed in the
+                    // tick, reset twice)
+                    pending_reset = Some(clock);
                 }
+                continue;
             }
             Some("Y") => {
                 way = crate::tick::parse_y(&t[1..]).map(|y| crate::tick::way_past(&y).r);

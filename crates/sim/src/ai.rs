@@ -1178,6 +1178,8 @@ pub struct SealFrame {
     pub t_look: Option<i32>,
     pub susp_push: Vec<bool>,
     pub stack_ops: Vec<(char, i32, Vec<i32>)>,
+    /// lane S36: a plan state (AI_STATE_PLAN, 24) popped before the move (CAiSPlan's end: its path copied in)
+    pub plan_end: bool,
     /// lane S15: every CanPushAiState (`[ai] <id> Q`), in order
     pub qs: Vec<crate::stack::QLine>,
 }
@@ -1189,6 +1191,9 @@ pub struct Frame {
     pub seals: std::collections::BTreeMap<u32, SealFrame>,
     /// the frame's rand draws: (caller, value)
     pub rand: Vec<(u32, i32)>,
+    /// lane S36: the frame's down probes (`[di] B` lines with no tip: the ground's, SEAL by SEAL) -- their tail's x
+    /// and z bits and their hit count
+    pub downs: Vec<(u32, u32, usize)>,
 }
 
 /// The `[ai]` and `[rand]` lines of a record.
@@ -1256,6 +1261,20 @@ pub fn parse(log: &str) -> AiRecord {
                 }
                 occ.insert(to, true);
                 r.occ_lines += 1;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("[di] B ") {
+            // lane S36: <type> <buf> <node> tail x y z tip 0 0 0 mask m n <hits>: a down probe (no tip)
+            let t: Vec<&str> = rest.split_whitespace().collect();
+            let at = |k: &str| t.iter().position(|x| *x == k);
+            if let (Some(ti), Some(pi), Some(ni), Some(f)) = (at("tail"), at("tip"), at("n"), r.frames.last_mut())
+                && pi == ti + 4
+                && t[pi + 1..pi + 4].iter().all(|x| *x == "0x0p+0")
+                && let (Some(x), Some(z), Some(n)) =
+                    (t.get(ti + 1).and_then(|x| hexf(x)), t.get(ti + 3).and_then(|x| hexf(x)), t.get(ni + 1).and_then(|x| x.parse().ok()))
+            {
+                f.downs.push((x.to_bits(), z.to_bits(), n));
             }
             continue;
         }
@@ -1345,6 +1364,9 @@ pub fn parse(log: &str) -> AiRecord {
                         let at = |key: &str| t.iter().position(|x| *x == key).and_then(|i| t.get(i + 1)).copied();
                         if op == '+' && k == 18 && at("r") == Some("1") && at("sub") == Some("0") {
                             sf.susp_push.push(sf.pos_a.is_some());
+                        }
+                        if op == '-' && k == 24 && sf.pos_a.is_none() {
+                            sf.plan_end = true;
                         }
                     }
                 }
@@ -1860,6 +1882,17 @@ pub struct DriveReport {
     pub pft_refused: std::collections::BTreeMap<&'static str, usize>,
     /// lane S29: PathFollowTicks that ran RouteLegBack (its m_leg_dot zeroed for the next leg)
     pub pft_popped: usize,
+    /// lane S36: PathFollowTicks on a plan copied in the frame (the path at the move not the `p` line's)
+    pub pft_plan_copies: usize,
+    /// lane S36: PathFollowTicks after the alert tick's FollowRouteBack (its follow step 3: the point popped)
+    pub follow_route_backs: usize,
+    /// lane S36: the down probe from our place missing (the place back on the last ground), those with no last
+    /// ground known, and frames with no down probe at our place in the record (none traced, or ours elsewhere)
+    pub ground_misses: usize,
+    /// lane S36: repel pushes from a cell on a map past the first
+    pub repelled_other_map: usize,
+    pub ground_miss_unplaced: usize,
+    pub ground_unprobed: usize,
     /// the AI map's repel (GetCellRepelParams from m_mapLocValid) on the step: frames it pushed
     pub repelled: usize,
     /// lane S9: CollidePlayers on this side's motion and place (the targets, their places and the
@@ -1964,6 +1997,15 @@ pub struct Neg {
     pub hide_look_never: bool,
     /// lane S27: MasterSees' mark cleared whenever the follow comes back on top (lane S25's rule)
     pub mark_entry_on_top: bool,
+    /// lane S36: a plan copied into the path inside the frame (StateTick's CAiSPlan end: func_00562790's
+    /// CopyPlan) not read -- the move walks the path at PreTick's entry
+    pub plan_copy_ignored: bool,
+    /// lane S36: the down probe's miss not answered (the SEAL left where the step put it)
+    pub ground_miss_kept: bool,
+    /// lane S36: the repel asked of the first map whatever the cell's map
+    pub repel_first_map: bool,
+    /// lane S36: the alert tick's follow step (FollowRouteBack) not done before the move
+    pub follow_step_ignored: bool,
 }
 
 impl Brain<'_> {
@@ -2009,6 +2051,9 @@ pub fn drive_with(
     let mut pos: Option<[f32; 3]> = None;
     let mut last_e_quat: Option<[f32; 4]> = None;
     let mut last_e_pos: Option<[f32; 3]> = None;
+    // lane S36: the last ground the down probe hit (m_last_altitude.m_pos's x and z: a straight-down hit's are
+    // its tail's)
+    let mut last_ground: Option<[f32; 2]> = None;
     let mut last_g_mode: Option<u8> = None;
     // lane S21: the slide's goal timer (m_goal_timer while in mode 5): set by its two setters, run down by SlideTick
     let mut slide_timer: Option<f32> = None;
@@ -2271,10 +2316,78 @@ pub fn drive_with(
                     .map(|v| v.1)
                     .collect::<std::collections::VecDeque<u32>>(),
             );
+            // lane S36: a plan copied into the path in the frame, before the move (CAiSPlan's end in StateTick:
+            // func_00562790's CopyPlan, then SetAiMode(3) -- a no-op on mode 3): the path the move walks is the
+            // plan's (the planner's points: the record's, as every path here), its last point the SEAL's own cell,
+            // popped at once by RouteLegBack (func_0056C080: the leg from that cell's centre to the next point, its
+            // words cleared). Walker 23 at s34-refuseC frame 2925 (the rush's re-plan: 5 points to 8, the leg from
+            // its cell). Told by the plan state's pop before the move (a `P - 24`) and the paths: the `g` line's not
+            // the `p` line's nor it less points popped
+            let popped_from = |k: usize| {
+                p.path_len >= k
+                    && g.path_len == p.path_len - k
+                    && (g.path_len == 0 || p.path_tail.get(k).is_none_or(|x| g.path_tail.first() == Some(x)))
+            };
+            let plan_copy = sf.plan_end
+                && g.path_len > 0
+                && !(0..=2).any(popped_from)
+                && !br.neg.plan_copy_ignored;
+            // the plan's points are the planner's (the record's, as every path here): the `g` line shows them after
+            // the move, so its back point -- the SEAL's own cell, popped at once, or not -- is told by the leg: re-set
+            // (the `g` line's leg not the `p` line's) when RouteLegBack popped it, kept (SetAiMode(3) a no-op, the
+            // old leg walked toward the new path's point) when not -- walker 7 at s29-meetC frame 1900 (the reload's
+            // plan: 1 point to 13, the leg kept)
+            let leg_reset = g.leg_from.map(f32::to_bits) != p.leg_from.map(f32::to_bits) || g.leg_to.map(f32::to_bits) != p.leg_to.map(f32::to_bits);
+            // lane S36: the alert tick's follow step (func_00556370, PreTick's before the move: level 1, a SEAL met and
+            // still near the follower's point, FollowMode 3) -- FollowRouteBack: the path's point popped and the leg
+            // set from it to the next (func_0056C080), ours from the L line's inputs; the move then walks that leg.
+            // Teammate 4 at s36-refuseC frame 3105 (prone behind teammate 5: the point popped, the turn toward the
+            // next)
+            let route_back = !br.neg.follow_step_ignored
+                && br.tick.as_ref().is_some_and(|(tk, ak)| {
+                    let Some(l) = sf.ticks.first() else { return false };
+                    let mut l = l.clone();
+                    l.thr = [entry_thr[0], entry_thr[1]];
+                    let way = sf.ways.first().map(|y| crate::tick::way_past(y).r);
+                    let qs = &sf.qs;
+                    let before = l.stack.clone();
+                    let can = move |kind: i32| crate::stack::push_answer(kind, &before, qs);
+                    let can_ref: Option<&dyn Fn(i32) -> Result<bool, &'static str>> = if qs.is_empty() { None } else { Some(&can) };
+                    crate::tick::alert_tick_with(tk, &l, f.dt, way, ak, can_ref).is_ok_and(|o| o.follow_step == Some(3))
+                });
+            let mut pg_leg = pg.clone();
+            let (path_len, tail) = if route_back && !plan_copy && p.path_len >= 1 {
+                r.follow_route_backs += 1;
+                // (PopPoint: the back taken; the leg from its centre to the new back, its words cleared)
+                let to = crate::aimap::Loc::from_word(p.path_tail[0].0);
+                let rest: Vec<(u32, u8, u8)> = p.path_tail.iter().skip(1).copied().collect();
+                if let (Some(fc), Some(back)) = (br.maps.cell_center(to), rest.first()) {
+                    let bc = br.maps.cell_center(crate::aimap::Loc::from_word(back.0)).unwrap_or(fc);
+                    pg_leg.leg_from = [fc[0], 0.0, fc[2]];
+                    pg_leg.leg_to = [bc[0], 0.0, bc[2]];
+                    let d = [bc[0] - fc[0], bc[2] - fc[2]];
+                    pg_leg.leg_len = Some((d[0] * d[0] + d[1] * d[1]).sqrt());
+                    pg_leg.leg_done = 0.0;
+                    pg_leg.leg_dot = 0.0;
+                    pg_leg.strafe = 0.0;
+                    pg_leg.strafe_time = 0.0;
+                }
+                (p.path_len - 1, rest)
+            } else if plan_copy && leg_reset {
+                r.pft_plan_copies += 1;
+                let mut t = vec![(p.here, 0u8, 0u8)];
+                t.extend(g.path_tail.iter().copied());
+                (g.path_len + 1, t)
+            } else if plan_copy {
+                r.pft_plan_copies += 1;
+                (g.path_len, g.path_tail.clone())
+            } else {
+                (p.path_len, p.path_tail.clone())
+            };
             let ti = TickIn {
-                leg: leg_in_of(&pg, sf, [prev[0], prev[1]]),
-                path_len: p.path_len,
-                tail: p.path_tail.clone(),
+                leg: leg_in_of(&pg_leg, sf, [prev[0], prev[1]]),
+                path_len,
+                tail,
                 here: crate::aimap::Loc::from_word(p.here),
                 map_loc: p.col.map(|c| crate::aimap::Loc::from_word(c.2)),
                 restrained: p.restrained,
@@ -2953,13 +3066,15 @@ pub fn drive_with(
             if let Some((br, [range, cap])) = brain.and_then(|b| b.repel.map(|r| (b, r)))
                 && collide
                 && g.stamp & 1 == 0
-                && let Some((mut d, l, _)) = br.maps.first.cell_repel(
-                    crate::aimap::Loc::from_word(g.col.map_or(p.here, |c| c.2)),
-                    [np[0], here[1] + f44[1], np[2]],
-                    range,
-                    br.maps.action_offset,
-                )
+                // lane S36: CAiMaps::GetCellRepelParams asks the cell's own map (walker 7 at s34-refuseC frame 5199, on
+                // map 5: the first map's cell at its x, y asked, no push)
+                && let repel_loc = crate::aimap::Loc::from_word(g.col.map_or(p.here, |c| c.2))
+                && let Some(repel_map) = if br.neg.repel_first_map { Some(&br.maps.first) } else { br.maps.map(repel_loc.map) }
+                && let Some((mut d, l, _)) = repel_map.cell_repel(repel_loc, [np[0], here[1] + f44[1], np[2]], range, br.maps.action_offset)
             {
+                if repel_loc.map != 0 {
+                    r.repelled_other_map += 1;
+                }
                 if !(l <= cap) {
                     let k = cap / l;
                     d = [d[0] * k, d[1] * k, d[2] * k];
@@ -2969,6 +3084,29 @@ pub fn drive_with(
                 r.repelled += 1;
             }
             pos = Some(np);
+        }
+        // lane S36: PostTick's ground answer (func_005B0420) on the place: the SEAL's down probe from it (the
+        // frame's `[di] B` line with no tip whose tail is our place) -- its hits the world's (the record's, fed:
+        // the probe's region mask from the last ground polygon can leave every node out) -- missing, the lost
+        // ground's alert (func_005582C0, with data_003DF1C8 on) and the SEAL put back on its last ground
+        // (m_last_altitude.m_pos); hitting, that ground kept. Walker 6 at s34-refuseC frame 4263 (stepped off
+        // the road's region: back to its place before the step)
+        if let Some(np) = pos.as_mut() {
+            let probe = by_n.get(&f.n).and_then(|af| af.downs.iter().find(|d| d.0 == np[0].to_bits() && d.1 == np[2].to_bits()));
+            match probe {
+                Some(&(_, _, 0)) if !brain.is_some_and(|b| b.neg.ground_miss_kept) => {
+                    r.ground_misses += 1;
+                    match last_ground {
+                        Some(g) => {
+                            np[0] = g[0];
+                            np[2] = g[1];
+                        }
+                        None => r.ground_miss_unplaced += 1,
+                    }
+                }
+                Some(_) => last_ground = Some([np[0], np[2]]),
+                None => r.ground_unprobed += 1,
+            }
         }
         let pz = pos.unwrap();
         if pz[0].to_bits() == e.pos[0].to_bits() && pz[2].to_bits() == e.pos[2].to_bits() {
