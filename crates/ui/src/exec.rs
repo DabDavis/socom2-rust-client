@@ -164,6 +164,8 @@ pub mod ty {
     pub const ELSE: u16 = 0x04;
     pub const ENDIF: u16 = 0x05;
     pub const NODE_ACTIVE: u16 = 0x07;
+    pub const RANGE_TEST: u16 = 0x09;
+    pub const RANDOM_WEIGHT: u16 = 0x0A;
     pub const FAIL: u16 = 0x0B;
     pub const LOOP: u16 = 0x0E;
     pub const WAIT: u16 = 0x0F;
@@ -327,6 +329,9 @@ pub struct Zanim {
     pub refused: Option<String>,
     /// The UI command being run's whole record (a parsed command's own fields: CompareValues').
     pub ui_rec: Vec<u8>,
+    /// Lane M16: GetAvailable's passes over an anim not running whose particle source still goes
+    /// (CZAnim::Running's second half deciding).
+    pub busy_by_sources: usize,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -335,6 +340,12 @@ fn rd32(b: &[u8], o: usize) -> u32 {
 fn rd16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
+/// Lane M16: MZ_NC=rangenode -- RANGE_TEST's ends without their nodes' TransformToWorld (a negative
+/// control; read at each test, which are few: the tests set it mid-process).
+fn nc_range_node() -> bool {
+    std::env::var("MZ_NC").is_ok_and(|v| v == "rangenode")
+}
+
 fn rdf(b: &[u8], o: usize) -> f32 {
     f32::from_bits(rd32(b, o))
 }
@@ -1026,6 +1037,15 @@ impl Zanim {
         }
         // CZAnim::Running: the state, or a particle source still going (lane M13)
         let busy = |z: &Self, h: &dyn Host, x: usize| running(z.anims[x].state) || h.sources_live(x);
+        {
+            let mut y = Some(a);
+            while let Some(x) = y {
+                if !running(self.anims[x].state) && host.sources_live(x) {
+                    self.busy_by_sources += 1;
+                }
+                y = self.anims[x].sibling;
+            }
+        }
         let mut x = a;
         while busy(self, host, x) {
             match self.anims[x].sibling {
@@ -1963,6 +1983,17 @@ impl Zanim {
                 None => host.other(self, ty, pc, dt).unwrap_or(true),
             },
             ty::OBJECT_MOTION => self.motion_tick(host, pc, dt),
+            // lane M16: zAnimRangeTestTick (a node the host cannot place: the host's answer, fed)
+            ty::RANGE_TEST => match self.range_test(host, pc) {
+                Some(d) => d,
+                None => host.other(self, ty, pc, dt).unwrap_or(true),
+            },
+            // lane M16: zAnimRandomWeightTick -- `rand() * 4.656613e-10f <= weight` (the weight at +4),
+            // the draw the host's stream (a host with none: its answer, fed)
+            ty::RANDOM_WEIGHT => match host.rand(self) {
+                Some(r) => r as f32 * 4.656613e-10 <= rdf(&self.anims[a].seq, pc + 4),
+                None => host.other(self, ty, pc, dt).unwrap_or(true),
+            },
             ty::WHILE => {
                 let b = &self.anims[a].seq;
                 if b[pc + 4] & 1 == 0 {
@@ -2161,6 +2192,58 @@ impl Zanim {
         true
     }
 
+    /// Lane M16: `zAnimRangeTestTick` (zanim_cmd_range: the flags at 4, the nodes at 8 and 9, the
+    /// offsets at 12 and 24, the squared range at 36): each end from its offset (2 / 0x10), the
+    /// anim's point argument (4 / 0x20: TYPE_PNT3D) and its node's TransformToWorld (1 / 8); the
+    /// squared distance against the range by the first comparison flag set (0x40 <, 0x80 <=, 0x100 >,
+    /// 0x200 >=, 0x400 ==, 0x800 !=; none: false). `None` where a node is not this side's to place
+    /// (the host's answer then).
+    fn range_test(&mut self, host: &mut dyn Host, pc: usize) -> Option<bool> {
+        let a = self.cur_anim?;
+        let b = &self.anims[a].seq;
+        let flags = rd32(b, pc + 4);
+        let (na, nb) = (b[pc + 8] as usize, b[pc + 9] as usize);
+        let off = |o: usize| [rdf(b, o), rdf(b, o + 4), rdf(b, o + 8)];
+        let (oa, ob, range) = (off(pc + 12), off(pc + 24), rdf(b, pc + 36));
+        let add = |p: [f32; 3], q: [f32; 3]| [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+        let arg = self.arg_pnt(a, 5);
+        let end = |z: &mut Zanim, host: &mut dyn Host, of: u32, af: u32, nf: u32, o: [f32; 3], node: usize| -> Option<[f32; 3]> {
+            let mut p = [0.0f32; 3];
+            if flags & of != 0 {
+                p = add(o, p);
+            }
+            if flags & af != 0
+                && let Some(g) = arg
+            {
+                p = add(p, g);
+            }
+            if flags & nf != 0 && !nc_range_node() {
+                let n = z.get_node(host, a, node, false)?;
+                p = host.to_world(n, p)?;
+            }
+            Some(p)
+        };
+        let pa = end(self, host, 2, 4, 1, oa, na)?;
+        let pb = end(self, host, 0x10, 0x20, 8, ob, nb)?;
+        let d = [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]];
+        let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        Some(if flags & 0x40 != 0 {
+            d2 < range
+        } else if flags & 0x80 != 0 {
+            d2 <= range
+        } else if flags & 0x100 != 0 {
+            d2 > range
+        } else if flags & 0x200 != 0 {
+            d2 >= range
+        } else if flags & 0x400 != 0 {
+            d2 == range
+        } else if flags & 0x800 != 0 {
+            d2 != range
+        } else {
+            false
+        })
+    }
+
     /// The first point argument of a type (`CZAnimArgList::GetPnt3D(type)`).
     pub fn arg_pnt(&self, a: usize, ty: u8) -> Option<[f32; 3]> {
         self.anims[a].args.as_ref()?.iter().find_map(|x| match x {
@@ -2177,7 +2260,9 @@ impl Zanim {
     /// ZAnim's -98 copied in at Init and Load -- lane M14); the spin's (0x100: the node's Euler
     /// angles), the roll's (0x200, 0x400) and the scale's (0x10000) rates copied; the direction
     /// argument's push (0x800). Refused: a direction taken into the node's frame (0x20000: the
-    /// inverse with uniform scale).
+    /// inverse with uniform scale) -- no OBJECT_MOTION on the disc sets it (lane M16's
+    /// `client --example motion_census`: 193 ZAnim archives, 28 flag words, none with 0x20000), so no
+    /// record can reach it and a model of it could not be held to one.
     fn motion_begin(&mut self, host: &mut dyn Host, pc: usize) {
         let a = self.cur_anim.unwrap();
         let b = &self.anims[a].seq;

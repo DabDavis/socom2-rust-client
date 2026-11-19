@@ -253,6 +253,15 @@ pub struct RecFrame {
     /// Lane M15: how many of the frame's `[rand]` lines came before its particle tick (`[ms] Zp`):
     /// the draws this side's stream has already taken by the walk.
     pub rand_pt: Option<usize>,
+    /// Lane M16: each `[rand]` line's place in the run's stream (the draws before it) where the
+    /// record fixes it before the stream runs: every draw is a `[rand]` line but the overlay's (its
+    /// pixel count at each `[ms] Zr`) until the first particle tick (`[ms] Zp`, whose draws are not
+    /// counted); the lines after it placed back from the next overlay's count. The overlay's place
+    /// (`zr_abs`) likewise, and the last `[rand] seed` before them (the count then, the seed): the
+    /// stream at those places is the seed's, stepped by count.
+    pub rand_abs: Vec<Option<u64>>,
+    pub zr_abs: Option<u64>,
+    pub seed_at: Option<(u64, u32)>,
     /// Lane M15: the frame's `[di] I` lines (CGrid::GetIntersect: a record made with
     /// PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1), each with the walk's line it came before.
     pub di: Vec<(usize, sim::collide::DiLine)>,
@@ -553,6 +562,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     let mut troot = String::new();
     let mut pending_ptn: Option<(u32, u32, [f32; 16])> = None;
     let mut t_since_w = true;
+    // lane M16: the run's traced draws so far, the overlays' quiet draws, whether every draw so far is
+    // counted (until the first particle tick), whether the lines after it are placed yet, and the last seed
+    let (mut abs, mut qcount, mut exact, mut resolved, mut seed_at) = (0u64, 0u64, true, false, None::<(u64, u32)>);
     let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
         buf.clear();
@@ -733,6 +745,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 cur.rand_v.clear();
                 cur.rand_at.clear();
                 cur.rand_pt = None;
+                cur.rand_abs.clear();
                 cur.di.clear();
                 cur.aa.clear();
                 cur.chains.clear();
@@ -866,6 +879,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 });
             }
         } else if let Some(r) = l.strip_prefix("[ms] Zp ") {
+            exact = false;
             cur.rand_pt = Some(cur.rand.len());
             if !started || out.is_empty() {
                 continue;
@@ -955,7 +969,15 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
         } else if let Some(r) = l.strip_prefix("[rand] ") {
             let w: Vec<&str> = r.split(' ').collect();
+            if w.len() == 2 && w[0] == "seed" {
+                seed_at = w[1].parse().ok().map(|v| (abs, v));
+            }
             if w.len() == 5 {
+                cur.rand_abs.push(exact.then_some(abs + qcount));
+                if exact {
+                    cur.seed_at = seed_at;
+                }
+                abs += 1;
                 cur.rand.push([hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), hexw(w[2]).unwrap_or(0)]);
                 cur.rand_v.push(w[4].parse().unwrap_or(-1));
                 cur.rand_at.push(cur.lines.len());
@@ -976,6 +998,38 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
             out.last_mut().unwrap().frame_time = r.split(' ').nth(1).and_then(hexw).map(f32::from_bits);
         } else if let Some(r) = l.strip_prefix("[ms] Zr ") {
+            {
+                let w: Vec<&str> = r.split(' ').collect();
+                let d = w.get(1).and_then(|x| x.split_once(':')).and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+                let px: u64 = w.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                if exact {
+                    if started && let Some(f) = out.last_mut() {
+                        f.zr_abs = Some(abs + qcount);
+                        f.seed_at = seed_at;
+                    }
+                    qcount += px;
+                } else if !resolved && let Some(d) = d {
+                    // the lines since the particle tick, back from the overlay's count (the walk's
+                    // frame pushed at its [ms] W, then the lines of the next before RenderWorld's overlay)
+                    resolved = true;
+                    let mut k = d;
+                    for x in cur.rand_abs.iter_mut().rev() {
+                        k -= 1;
+                        *x = Some(k);
+                    }
+                    if let Some(f) = out.last_mut() {
+                        for x in f.rand_abs.iter_mut().rev() {
+                            if x.is_some() {
+                                break;
+                            }
+                            k -= 1;
+                            *x = Some(k);
+                        }
+                        f.zr_abs = Some(d);
+                        f.seed_at = seed_at;
+                    }
+                }
+            }
             if !started || out.is_empty() {
                 continue;
             }
@@ -1441,6 +1495,8 @@ pub struct Stats {
     pub computed: usize,
     /// Commands whose result was the record's (by type name).
     pub fed: BTreeMap<String, usize>,
+    /// Lane M16: the same by type and anim (`<type> <anim>`; an anim's copies by their source's name).
+    pub fed_by_anim: BTreeMap<String, usize>,
     /// Anims activated as the record first ticks them (the game's code's activations).
     pub activated: BTreeMap<String, usize>,
     /// Anims the game's code stopped (by name).
@@ -1485,6 +1541,12 @@ pub struct Stats {
     /// (the line's: no collision here, or it refused); its bounce sounds; the walls' hits.
     pub motion_whole: (usize, usize),
     pub motion_rand: (usize, usize, usize),
+    /// Lane M16: the walk draws fed (`motion_rand.2`) by reason.
+    pub walk_rand_fed: BTreeMap<String, usize>,
+    /// Lane M16: walk draws computed from the seed (before the stream runs), and the seed computed
+    /// equal / differing to the record's `[rand] seed` (at each such draw and at the first overlay).
+    pub walk_rand_seed: usize,
+    pub seed_eq: (usize, usize),
     pub motion_rays: (usize, usize, usize),
     pub motion_walls: (usize, usize, usize),
     pub motion_sounds: usize,
@@ -1538,6 +1600,8 @@ pub struct MHost<'a> {
     /// lines taken so far by the walk's line they precede.
     pub walls: Option<&'a mut WallsFn>,
     pub rand_used: BTreeMap<usize, usize>,
+    /// Lane M16: the stream's state after the run's seed (`Mission::seed`).
+    pub seed: Option<u64>,
     pub di_used: BTreeMap<usize, usize>,
     pub census: Vec<BTreeMap<u32, sim::aimap::Loc>>,
     pub inregion: Option<u16>,
@@ -1960,19 +2024,46 @@ impl Host for MHost<'_> {
         *k += 1;
         let Some(i) = self.rec.rand_at.iter().enumerate().filter(|x| *x.1 == z_line).nth(nth).map(|x| x.0) else {
             self.stats.motion_rand.2 += 1;
+            *self.stats.walk_rand_fed.entry(format!("no [rand] line ({})", self.rec.frame)).or_default() += 1;
             return None;
         };
         let rec = self.rec.rand_v[i];
         let Some(pt) = self.rec.rand_pt.filter(|&p| p <= i) else {
             // no particle tick in the frame before it (a paused stretch): the record's value (fed)
             self.stats.motion_rand.2 += 1;
+            *self.stats.walk_rand_fed.entry("no particle tick before it".into()).or_default() += 1;
             self.note_walk_draw(1);
             return Some(rec);
         };
+        if self.ps.rand.draws == 0
+            && let (Some(Some(at)), Some((sc, sv)), Some(seed)) = (self.rec.rand_abs.get(i), self.rec.seed_at, self.seed)
+        {
+            let (a0, i) = (*at, 0usize);
+            // lane M16: before the first quiet draw the stream is the seed's (computed from the RTC),
+            // stepped by the record's count of draws since it
+            if seed == u64::from(sv) {
+                self.stats.seed_eq.0 += 1;
+            } else {
+                self.stats.seed_eq.1 += 1;
+            }
+            let mine = crate::particles::Rand { state: crate::tick::lcg_jump(seed, a0 + i as u64 - sc), draws: 0 }.next();
+            if mine == rec {
+                self.stats.motion_rand.0 += 1;
+                self.stats.walk_rand_seed += 1;
+            } else {
+                self.stats.motion_rand.1 += 1;
+                if self.stats.motion_first.len() < 10 {
+                    self.stats.motion_first.push(format!("frame {}: a walk draw before the stream at draw {}: {mine} here, {rec} the record's", self.rec.frame, a0 + i as u64));
+                }
+            }
+            self.note_walk_draw(1);
+            return Some(mine);
+        }
         if self.ps.rand.draws == 0 {
             // this side's stream not yet running (set from the record at the first overlay): the
             // record's value (fed)
             self.stats.motion_rand.2 += 1;
+            *self.stats.walk_rand_fed.entry("before the stream".into()).or_default() += 1;
             self.note_walk_draw(1);
             return Some(rec);
         }
@@ -2530,7 +2621,9 @@ impl MHost<'_> {
             z.refused.get_or_insert(format!("{anim} {seq} {pc} {ty:x} here, the record's next is {}", e.key()));
             return Some(true);
         }
-        *self.stats.fed.entry(ui::zanim::cmd_name(ty).map(str::to_string).unwrap_or(format!("{ty:#x}"))).or_default() += 1;
+        let tn = ui::zanim::cmd_name(ty).map(str::to_string).unwrap_or(format!("{ty:#x}"));
+        *self.stats.fed_by_anim.entry(format!("{tn} {}", anim.split('#').next().unwrap_or(anim))).or_default() += 1;
+        *self.stats.fed.entry(tn).or_default() += 1;
         if ty == 0x0A {
             // RANDOM_WEIGHT draws once (zAnimRandomWeightTick): after the jukebox when its task runs
             // after CSnd::PostTick's (lane M13)
@@ -2641,6 +2734,17 @@ pub struct Mission {
     pub pick_window: bool,
     /// The last walk's draws after the jukebox (`MHost::after_jb`).
     pub after_jb: u64,
+    /// Lane M16: the stream's state after zsys_init's second srand -- computed from the RTC the
+    /// record's run pinned (`Lcg::from_rtc` of PLAT_CLOCK, 1068508800 as tools/mstart_record.sh sets
+    /// it; MZ_CLOCK another; MZ_NC=seedclock a second later: a negative control): before the first
+    /// quiet draw the stream at any place is this, stepped by the record's count of draws.
+    pub seed: Option<u64>,
+    /// Lane M16: the record's `[rand]` lines name their callers' callers (`prepare`); without them the
+    /// sound-group picks' split is not made (the jukebox's place in such a window the record's, fed).
+    pub rand_callers: bool,
+    /// Lane M16: the AI's AttackTick draws by stream place (`aidraws::load` on a record with the
+    /// AI's trace): each window's count of them computed, not fed.
+    pub ai: Option<crate::aidraws::AiDraws>,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -2653,6 +2757,13 @@ pub struct ZStats {
     /// The draws of callers not modelled, fed by count: before the wind (A), after the overlay (B).
     pub fed_a: u64,
     pub fed_b: u64,
+    /// Lane M16: the AI's AttackTick draws in the windows -- the model's computed and fed
+    /// (`sim::airand`), the record's count of them they replace; windows whose census had fewer
+    /// others than the AI's draws on a side.
+    pub ai_ours: u64,
+    pub ai_fed: u64,
+    pub ai_nd: u64,
+    pub ai_split_bad: usize,
     /// Windows whose split by caller came out negative (the census's order broken).
     pub split_bad: usize,
     /// The jukebox: ticks modelled with their draws equal to the record's, differing; refused;
@@ -2780,6 +2891,13 @@ impl Mission {
             pre_activated: Default::default(),
             pick_window: false,
             after_jb: 0,
+            ai: None,
+            rand_callers: true,
+            seed: {
+                let c: u64 = std::env::var("MZ_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1_068_508_800);
+                let c = if std::env::var("MZ_NC").is_ok_and(|v| v == "seedclock") { c + 1 } else { c };
+                Some(sim::ai::Lcg::from_rtc(sim::ai::Lcg::bcd_of_unix(c)).1.0)
+            },
             bound_anim: BTreeMap::new(),
             unheld: 0,
             zstats: ZStats::default(),
@@ -2821,6 +2939,7 @@ impl Mission {
             materials: None,
             walls: None,
             rand_used: BTreeMap::new(),
+            seed: None,
             di_used: BTreeMap::new(),
             census: vec![],
             inregion: None,
@@ -2980,6 +3099,7 @@ impl Mission {
             materials: self.materials.as_ref(),
             walls: self.walls.as_deref_mut(),
             rand_used: BTreeMap::new(),
+            seed: self.seed,
             di_used: BTreeMap::new(),
             census,
             inregion,
@@ -3313,6 +3433,8 @@ pub struct PStats {
     pub elems_unknown: usize,
     /// The rand state set from the record (frames); the ripple nodes' places fed (ticks).
     pub rand_fed: usize,
+    /// Lane M16: the stream at the first overlay computed from the seed (not set from the record).
+    pub rand_seeded: usize,
     pub seals_bound: usize,
     /// The overlay's place in the stream (`[ms] Zr`) as this side's census reached it: equal,
     /// differing; the draws of other callers fed (`[ms] Zc`: the AI's, the jukebox's, the walk's).
@@ -3716,8 +3838,30 @@ impl Mission {
                 }
             }
         }
-        self.zstats.fed_a += a;
-        self.zstats.fed_b += b;
+        // lane M16: the AI's AttackTick draws in the window computed (`sim::airand::frame_draws`, by
+        // their places in the record's stream: before the overlay in A, after it in B): the census's
+        // count of them (the At lines' nd) taken off the fed and the model's put in
+        let (mut a, mut b) = (a, b);
+        if let Some(ai) = &self.ai {
+            let lo = self.ps.rand.draws;
+            let mid = rec.zr.map_or(zd, |z| z.0);
+            let (da, nda, oa, fa) = ai.window(lo, mid);
+            let (db, ndb, ob, fb) = ai.window(mid, zd);
+            if nda > a || ndb > b {
+                self.zstats.ai_split_bad += 1;
+                self.zstats.note(format!("frame {}: the AI's draws {nda} + {ndb}, the census's others {a} + {b}", rec.frame));
+            }
+            a = (a as i64 + da).max(0) as u64;
+            b = (b as i64 + db).max(0) as u64;
+            self.zstats.ai_ours += oa + ob;
+            self.zstats.ai_fed += fa + fb;
+            self.zstats.ai_nd += nda + ndb;
+            self.zstats.fed_a += a.saturating_sub(oa + fa);
+            self.zstats.fed_b += b.saturating_sub(ob + fb);
+        } else {
+            self.zstats.fed_a += a;
+            self.zstats.fed_b += b;
+        }
         let mut r = self.ps.rand.clone();
         r.state = crate::tick::lcg_jump(r.state, a + jb);
         r.draws += a + jb;
@@ -3777,6 +3921,11 @@ impl Mission {
             // MZ_NC=angle1: the fresh angle 1.0 (a negative control)
             self.ps.fresh_angle = Some(if crate::particles::nc("angle1") { 1.0f32.to_bits() } else { 0 });
         }
+        // lane M16: whether the record's [rand] lines carry their callers' callers (the port's frame
+        // walk: rec24a's build answers 0 past the first return address on 105,385 of its 105,615
+        // lines) -- the sound-group picks' split needs them
+        let (n, with) = rec.iter().flat_map(|f| f.rand.iter()).fold((0usize, 0usize), |a, r| (a.0 + 1, a.1 + usize::from(r[1] != 0)));
+        self.rand_callers = n == 0 || 2 * with > n;
     }
 
     /// Lane M15: the world's collision for OBJECT_MOTION's walls (`CGrid::GetIntersect` over a
@@ -3847,7 +3996,7 @@ impl Mission {
             // queue's (CSndVocalQueueEntry::Play) come after the jukebox in the sound task -- taken
             // off the draws before it; the rest (an AI's sound) before it. Counts by caller fed,
             // as every other caller's (MZ_NC=pickall: every pick before the jukebox)
-            let split = !rec.rand.is_empty();
+            let split = !rec.rand.is_empty() && self.rand_callers;
             let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") { self.vocal_picks(rec) } else { 0 };
             // lane M13: and the walk's draws in tasks after CSnd::PostTick's (an anim of priority 15:
             // a muzzle flash's RANDOM_WEIGHTs) come after the jukebox
@@ -3904,8 +4053,30 @@ impl Mission {
                     Some((d, crate::tick::lcg_jump(self.ps.rand.state, others)))
                 } else {
                     let n = 3 * ticks + back;
-                    self.pstats.rand_fed += 1;
-                    Some((zd - n, crate::tick::lcg_jump(zst, n.wrapping_neg())))
+                    // lane M16: the first overlay before any quiet draw -- the stream there the seed's
+                    // (computed from the RTC) stepped by the record's count; the record's where not
+                    let seeded = match (rec.zr_abs, rec.seed_at, self.seed) {
+                        (Some(za), Some((sc, sv)), Some(seed)) if !rec_rand => {
+                            let st = crate::tick::lcg_jump(seed, za - sc);
+                            if seed == u64::from(sv) {
+                                self.stats.seed_eq.0 += 1;
+                            } else {
+                                self.stats.seed_eq.1 += 1;
+                            }
+                            if (za, st) == (zd, zst) {
+                                self.pstats.rand_seeded += 1;
+                                Some((za - n, crate::tick::lcg_jump(st, n.wrapping_neg())))
+                            } else {
+                                self.pstats.note(format!("frame {}: the seed's stream at the first overlay: draw {za} state {st:016x}, the record's {zd} {zst:016x}", rec.frame));
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    seeded.or_else(|| {
+                        self.pstats.rand_fed += 1;
+                        Some((zd - n, crate::tick::lcg_jump(zst, n.wrapping_neg())))
+                    })
                 }
             }
             None => rec.pt.first().map(|f| {
