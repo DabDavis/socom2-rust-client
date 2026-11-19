@@ -24,7 +24,8 @@ fn main() {
         m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
         // lane M16: the AI's AttackTick draws computed (a record with the AI's trace; MZ_AI=0 off)
         if std::env::var("MZ_AI").as_deref() != Ok("0") {
-            m.ai = client::aidraws::load_m51(&dir.join("run.log"), &mut files, &ovl.zsealetc, None);
+            let neg = std::env::var("MZ_NC").is_ok_and(|v| v == "ainorundown").then(|| sim::airand::Neg { no_rundown: true, ..Default::default() });
+            m.ai = client::aidraws::load_m51(&dir.join("run.log"), &mut files, &ovl.zsealetc, neg);
         }
     }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)

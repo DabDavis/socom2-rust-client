@@ -2739,6 +2739,9 @@ pub struct Mission {
     /// it; MZ_CLOCK another; MZ_NC=seedclock a second later: a negative control): before the first
     /// quiet draw the stream at any place is this, stepped by the record's count of draws.
     pub seed: Option<u64>,
+    /// Lane M16: the record's `[rand]` lines name their callers' callers (`prepare`); without them the
+    /// sound-group picks' split is not made (the jukebox's place in such a window the record's, fed).
+    pub rand_callers: bool,
     /// Lane M16: the AI's AttackTick draws by stream place (`aidraws::load` on a record with the
     /// AI's trace): each window's count of them computed, not fed.
     pub ai: Option<crate::aidraws::AiDraws>,
@@ -2889,6 +2892,7 @@ impl Mission {
             pick_window: false,
             after_jb: 0,
             ai: None,
+            rand_callers: true,
             seed: {
                 let c: u64 = std::env::var("MZ_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1_068_508_800);
                 let c = if std::env::var("MZ_NC").is_ok_and(|v| v == "seedclock") { c + 1 } else { c };
@@ -3917,6 +3921,11 @@ impl Mission {
             // MZ_NC=angle1: the fresh angle 1.0 (a negative control)
             self.ps.fresh_angle = Some(if crate::particles::nc("angle1") { 1.0f32.to_bits() } else { 0 });
         }
+        // lane M16: whether the record's [rand] lines carry their callers' callers (the port's frame
+        // walk: rec24a's build answers 0 past the first return address on 105,385 of its 105,615
+        // lines) -- the sound-group picks' split needs them
+        let (n, with) = rec.iter().flat_map(|f| f.rand.iter()).fold((0usize, 0usize), |a, r| (a.0 + 1, a.1 + usize::from(r[1] != 0)));
+        self.rand_callers = n == 0 || 2 * with > n;
     }
 
     /// Lane M15: the world's collision for OBJECT_MOTION's walls (`CGrid::GetIntersect` over a
@@ -3987,7 +3996,7 @@ impl Mission {
             // queue's (CSndVocalQueueEntry::Play) come after the jukebox in the sound task -- taken
             // off the draws before it; the rest (an AI's sound) before it. Counts by caller fed,
             // as every other caller's (MZ_NC=pickall: every pick before the jukebox)
-            let split = !rec.rand.is_empty();
+            let split = !rec.rand.is_empty() && self.rand_callers;
             let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") { self.vocal_picks(rec) } else { 0 };
             // lane M13: and the walk's draws in tasks after CSnd::PostTick's (an anim of priority 15:
             // a muzzle flash's RANDOM_WEIGHTs) come after the jukebox

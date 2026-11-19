@@ -25,6 +25,11 @@
 //! Lane M15: the default record is rec22v (rec21v's command at socom-port 520bc14 over decomp
 //! bc1defaf7: `[ms] Ab` and `[fe] Tc` on -- drop_item's OBJECT_MOTION computed, the chains from the
 //! tasks' own Tc, no rotated angle fed; ~80 min, 3.4 GB; rec21v superseded and deleted).
+//! Lane M16: RANDOM_WEIGHT and RANGE_TEST computed, the walk's draws before the stream from the seed
+//! (zsys_init's, from the pinned RTC), and on a record with the AI's trace (rec24a: rec22v's command
+//! with `PLAT_AI_TRACE=1 PLAT_SIM_TRACE=1`, socom-port e839d52 over decomp bc1defaf7) the AI's
+//! AttackTick draws computed in every window (`client::aidraws`: the stream rebuilt, then
+//! `sim::airand::frame_draws`); controls seedclock, rangenode, ainorundown, aigap.
 //! Missing records FAIL the test (SIM_ALLOW_SKIP=1: a skip).
 
 struct Run {
@@ -346,30 +351,6 @@ fn mzanim_record() {
             assert!(p.seals_bound > 0 && r.hw_unbound == 0, "{d}: the ripple nodes");
             assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 0, "{d}: the rand stream by frame");
             assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0 && z.jb_refused == 0, "{d}: the jukebox's draws");
-            // lane M16: on a record with the AI's trace, the AI's AttackTick draws computed in every
-            // window (sim::airand::frame_draws over the stream rebuilt: the quiet draws restored)
-            if let Some(ai) = &r.ai {
-                let rc = &ai.recon;
-                println!(
-                    "{d}: the AI's draws (M16): stream rebuilt -- {} traced, {} restored, anchors {}/{}, overlay {}/{}, values bad {}, gaps bad {}; {} At lines over {} frames with draws: model {} computed + {} fed = the record's {} ({} ticks differ: {:?}); in the windows {} computed + {} fed of {}, {} split bad; the rest fed {} + {}",
-                    rc.traced, rc.restored, rc.anchors.0, rc.anchors.0 + rc.anchors.1, rc.overlay.0, rc.overlay.0 + rc.overlay.1, rc.values_bad, rc.gaps_bad,
-                    ai.ticks.len(), ai.frames, ai.ticks.iter().map(|t| u64::from(t.ours)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.fed)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.nd)).sum::<u64>(),
-                    ai.nd_diff, ai.nd_first_diff, z.ai_ours, z.ai_fed, z.ai_nd, z.ai_split_bad, z.fed_a, z.fed_b
-                );
-                assert!(rc.anchors.1 == 0 && rc.values_bad == 0 && rc.overlay.1 == 0 && rc.gaps_bad == 0, "{d}: the stream rebuilt");
-                assert!(z.ai_ours > 0 && z.ai_split_bad == 0 && ai.nd_diff == 0, "{d}: the AI's draws");
-                for nc in ["ainorundown", "aigap"] {
-                    unsafe { std::env::set_var("MZ_NC", nc) };
-                    let n = run(dir, false, false).unwrap();
-                    unsafe { std::env::remove_var("MZ_NC") };
-                    let (nz, na) = (&n.z, n.ai.as_ref().unwrap());
-                    println!(
-                        "{d}: negative control {nc}: rand at the particle tick {} differ, ticks {} differ ({:?}), stream values bad {} anchors bad {}, buffer elements {} differ",
-                        nz.zp.1, na.nd_diff, na.nd_first_diff, na.recon.values_bad, na.recon.anchors.1, n.p.elems.1
-                    );
-                    assert!(nz.zp.1 as u64 + na.recon.values_bad > 0, "{d}: the {nc} control should differ");
-                }
-            }
             // lane M12: the whole jukebox -- its state before and after each tick, the weights after
             // each pick, the first draw's place, the walk's music cues
             println!(
@@ -512,6 +493,68 @@ fn mzanim_shells() {
                 n.agreed, n.walks, n.st.motion_whole.1, n.st.motion_rand.1, n.st.motion_rays.1, n.st.motion_walls.1, n.inst_bad, n.p.elems.1, n.st.motion_walls_mission, st.motion_walls_mission
             );
             assert!(n.agreed < n.walks || bad > 0, "{d}: the {nc} control should differ");
+        }
+    }
+}
+
+/// Lane M16: the AI's AttackTick draws computed on a record with the AI's trace -- `client::aidraws`
+/// rebuilds the stream (the particle tick's and the overlay's quiet draws put back between the `Zp` /
+/// `Zr` anchors, each anchor's count and state and each traced value held), `sim::airand::frame_draws`
+/// (lane S34, with M51's gate) gives each AttackTick's draws, and every particle tick's window takes
+/// the AI's share as the model's rather than the census's: the stream then held at every particle tick
+/// and overlay as before. Negative controls: the model's timer not run down on the firing path
+/// (ainorundown: `Neg::no_rundown`), each particle tick's restored draws one short (aigap). MZ_AI_RECS
+/// (colon-separated), default ~/.cache/socom-mstart/rec24a (`PLAT_AI_TRACE=1 PLAT_SIM_TRACE=1
+/// PAD=test/mstart_region.pad RUN_TIMEOUT=16000 PLAT_RAND_TRACE=2 FRAME_EVERY=100000
+/// tools/mstart_record.sh ~/.cache/socom-mstart/rec24a <rec22v's ranges>`: rec22v's run, ~88 min,
+/// 4.4 GB). Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
+#[test]
+fn mzanim_ai() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_AI_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec24a"));
+    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_ai: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_ai: none of its records exist ({recs}); make one (see the test's doc) or set SIM_ALLOW_SKIP=1");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        let z = &r.z;
+        println!(
+            "{d}: {} of {} walks agree; rand at the particle tick {}/{}, at the overlay {}/{}; particle buffer {} elements differ; {:?}",
+            r.agreed, r.walks, z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, r.p.elems.1, r.err
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0, "{d}: the rand stream by frame");
+        assert!(r.p.elems.1 == 0, "{d}: the particles");
+        let Some(ai) = &r.ai else { panic!("{d}: no AI trace ([ai] At lines)") };
+        let rc = &ai.recon;
+        println!(
+            "{d}: the AI's draws (M16): stream rebuilt -- {} traced, {} restored, anchors {}/{}, overlay {}/{}, values bad {}, gaps bad {}; {} At lines over {} frames with draws: model {} computed + {} fed = the record's {} ({} ticks differ: {:?}); in the windows {} computed + {} fed of {}, {} split bad; the rest fed {} + {}",
+            rc.traced, rc.restored, rc.anchors.0, rc.anchors.0 + rc.anchors.1, rc.overlay.0, rc.overlay.0 + rc.overlay.1, rc.values_bad, rc.gaps_bad,
+            ai.ticks.len(), ai.frames, ai.ticks.iter().map(|t| u64::from(t.ours)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.fed)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.nd)).sum::<u64>(),
+            ai.nd_diff, ai.nd_first_diff, z.ai_ours, z.ai_fed, z.ai_nd, z.ai_split_bad, z.fed_a, z.fed_b
+        );
+        assert!(rc.anchors.1 == 0 && rc.values_bad == 0 && rc.overlay.1 == 0 && rc.gaps_bad == 0, "{d}: the stream rebuilt");
+        assert!(z.ai_ours > 0 && z.ai_split_bad == 0 && ai.nd_diff == 0, "{d}: the AI's draws");
+        for nc in ["ainorundown", "aigap"] {
+            unsafe { std::env::set_var("MZ_NC", nc) };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            let (nz, na) = (&n.z, n.ai.as_ref().unwrap());
+            println!(
+                "{d}: negative control {nc}: rand at the particle tick {} differ, at the overlay {} differ, ticks {} differ ({:?}), stream values bad {} anchors bad {}, buffer elements {} differ",
+                nz.zp.1, nz.zr.1, na.nd_diff, na.nd_first_diff, na.recon.values_bad, na.recon.anchors.1, n.p.elems.1
+            );
+            assert!((nz.zp.1 + nz.zr.1 + n.p.elems.1) as u64 + na.recon.values_bad > 0 && na.nd_diff > 0 || na.recon.values_bad > 0, "{d}: the {nc} control should differ");
         }
     }
 }
