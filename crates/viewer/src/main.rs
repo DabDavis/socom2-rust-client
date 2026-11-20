@@ -320,13 +320,15 @@ impl Scene {
     /// the record's camera (its parameters as the mission's ZAnim left them) and SEALs: each made
     /// as LoadVehicles does (the first the player's: its shadow), posed by the record's nodes.
     /// The camera matrix to draw from.
-    fn mission_start(&mut self, f: &mission::Frame, crew: &std::collections::HashMap<Vec<u8>, usize>) -> [f32; 16] {
+    fn mission_start(&mut self, params: Option<&[u8; 0x90]>, seals: &[mission::Seal], sets: &[mission::SetTest], crew: &std::collections::HashMap<Vec<u8>, usize>) {
         let world = self.world.as_mut().unwrap();
         match client::front::landmark_far_plane(world) {
             Ok(v) => self.pipe.landmark_far = Some(v),
             Err(e) => eprintln!("[ms] GetLandmarkFarPlane: {e}"),
         }
-        world.camera = Some(Ok(f.params));
+        if let Some(p) = params {
+            world.camera = Some(Ok(*p));
+        }
         for e in &world.texfx.effects {
             eprintln!("[ms] texture effect {}: u {} v {} type {} stopped {} view {}", e.id, e.u, e.v, e.ty, e.stopped, e.view);
         }
@@ -352,11 +354,11 @@ impl Scene {
         }
         let Some(ch) = self.chars.as_mut() else {
             eprintln!("[ms] no characters in this world");
-            return f.matrix;
+            return;
         };
-        for (i, r) in f.seals.iter().enumerate() {
+        for (i, r) in seals.iter().enumerate() {
             // the entry's crew (custom types from DEPLOY's loadout), else the first type of the model
-            let Some(ty) = crew.get(r.name.as_bytes()).copied().or_else(|| ch.type_by_model(&r.model)) else {
+            let Some(ty) = crew.get(r.name.as_bytes()).copied().or_else(|| ch.type_by_model(&r.model)).or_else(|| ch.cast.chars.find(r.model.as_bytes())) else {
                 eprintln!("[ms] {}: no type of model {}", r.name, r.model);
                 continue;
             };
@@ -404,7 +406,7 @@ impl Scene {
         // marked a common character (bit 2) and bump-mapped, given the common set
         // (AddTextureAssetCharacter(CHARSETCOMMON, node)). Here every one is a world child (the
         // sets hold world children); a weapon's is kept out of the grid, as the game's is no child.
-        if let Some(common) = f.sets.iter().find(|s| s.buffer == "-") {
+        if let Some(common) = sets.iter().find(|s| s.buffer == "-") {
             let mut made = vec![];
             for (name, active, _b, m) in &common.nodes {
                 let Some(at) = self.engine.assets.find_model(name.as_bytes()) else {
@@ -440,7 +442,85 @@ impl Scene {
             }
             eprintln!("[ms] ftsFixupAiMap: {} on the common set: {}", made.len(), made.join(" "));
         }
-        f.matrix
+    }
+
+    /// Lane pworld: the mission's start without a record -- CMission::LoadVehicles (`sim::mstart`: vehicles.rdr,
+    /// Randomize on newlib's LCG, the AI map's start cells, GetDirQuat) -- as the SEALs `mission_start` makes.
+    /// The stream: srand(seed), then srand(rand()) (zsys_init's); the front end's draws before LoadVehicles
+    /// are not made (a stand-in: a real run's start depends on them). The SEALs stand in their bind pose
+    /// (the first tick's pose is not computed: a stand-in, flagged).
+    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32), String> {
+        let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+        let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
+        let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
+        let v = read(b"vehicles.rdr").ok_or("no vehicles.rdr")?;
+        // CMission::Read's init_aim_pitch (degrees; the player's m_aimPitch at LoadVehicle)
+        let mut aim = [0f32];
+        if let Some(m) = read(b"mission.rdr") {
+            gamez::rdr::find_real(&m, b"init_aim_pitch", &mut aim);
+        }
+        let maps = self.aimaps.as_ref().ok_or("no AI maps")?;
+        let entries = sim::mstart::read_vehicles(&v);
+        let mut lcg = sim::ai::Lcg::srand(seed);
+        let s2 = lcg.rand() as u32;
+        let mut lcg = sim::ai::Lcg::srand(s2);
+        let out = sim::mstart::load_vehicles(&entries, maps, 0, &mut lcg, &|_| true);
+        let mut seals = vec![];
+        for o in &out {
+            match o {
+                sim::mstart::Outcome::Placed(p) => seals.push(mission::Seal {
+                    name: String::from_utf8_lossy(&p.name).into_owned(),
+                    model: String::from_utf8_lossy(&p.character).into_owned(),
+                    matrix: sim::throw::node_matrix(&p.quat, p.pos),
+                    tree: vec![],
+                    shade: None,
+                }),
+                other => eprintln!("[pw] LoadVehicles: {other:?}"),
+            }
+        }
+        eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed, {} entries", seals.len(), entries.len());
+        Ok((seals, 0.017453292 * aim[0]))
+    }
+
+    /// Lane pworld: the game's camera on the player's SEAL (`sim::camera`: CAppCamera::Tick's tether) over the
+    /// world's collision. Stand-ins, flagged: the SEAL's root the bind pose's skel_root (no first tick), no
+    /// characters in the camera's probes, no camera_effects (camera_jiggle is the mission's ZAnim), the peek
+    /// none.
+    fn camera_tick(&mut self, cam: &mut sim::camera::Camera, vu0: &mut sim::body::Vu0, col_vu0: &mut sim::body::Vu0, aim_pitch: f32, dt: f32) -> Option<[f32; 16]> {
+        let ch = self.chars.as_ref()?;
+        let (p, _, _) = ch.seals.first()?;
+        let world = self.world.as_ref()?;
+        let node = world.tree.children.get(p.child)?.matrix();
+        let mut root = [0.0f32; 3];
+        p.seal.node.walk(&mut |n| {
+            if n.name == b"skel_root" {
+                let m = n.matrix();
+                root = [m[12], m[13], m[14]];
+            }
+        });
+        let f = sim::camera::Followed {
+            node,
+            pos_w: [node[12], node[13], node[14]],
+            root,
+            aim_pitch,
+            state: 0,
+            top_state: 0,
+            desired_peek: 2,
+            is_player: true,
+            alive: true,
+            inwater: false,
+            mounted_or_ladder: false,
+        };
+        let mut col = sim::collide::Collide::new(world, &self.engine.assets);
+        let mut w = sim::camera::CollideWorld { col: &mut col, vu0: col_vu0 };
+        let mut tr = sim::camera::Trace::default();
+        match cam.tick(vu0, &f, &mut w, None, dt, dt, &mut tr) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("[pw] the camera: {e}");
+                None
+            }
+        }
     }
 
     /// A recorded mission frame's poses on the SEALs made at the start (by name): each tree
@@ -1465,14 +1545,19 @@ fn main() {
         return;
     }
     let pos = |k: &str| args.iter().position(|a| a == k);
-    if pos("--fe-script").is_some() || pos("--mission-from").is_some() {
+    if pos("--fe-script").is_some() || pos("--mission-from").is_some() || pos("--mission").is_some() {
         let out = pos("--out")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
         // --mission-from RUN_LOG: DEPLOY's outcome out of the port's run (its [fe] D / L lines), the
         // front end skipped; its [ms] lines the record unless SOCOM_MSTART_REC names another
-        let outcome = if let Some(i) = pos("--mission-from") {
+        let outcome = if let Some(i) = pos("--mission") {
+            // lane pworld: `--mission <db>` -- DEPLOY straight into a mission's map with no record (the mission's
+            // start computed, the camera the game's); no loadout (the entries' own types)
+            let db = args.get(i + 1).expect("--mission DB (e.g. m51)");
+            ui::fe::Outcome::Deploy { mission: Some(db.to_ascii_lowercase().into_bytes()), loadout: vec![] }
+        } else if let Some(i) = pos("--mission-from") {
             let log = args.get(i + 1).expect("--mission-from RUN_LOG");
             if std::env::var_os("SOCOM_MSTART_REC").is_none() {
                 // SAFETY: set before any thread of this process reads the environment
@@ -1513,12 +1598,32 @@ fn main() {
                 .map(|t| mission::read(&String::from_utf8_lossy(&t)))
                 .unwrap_or_default();
             let mut m = cam.matrix();
+            let mut live: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0, f32)> = None;
             if let Some(f) = rec.first() {
                 let crew = s.crew(&map.to_ascii_lowercase(), &loadout);
-                m = s.mission_start(f, &crew);
+                s.mission_start(Some(&f.params), &f.seals, &f.sets, &crew);
+                m = f.matrix;
                 eprintln!("[ms] the record's first mission frame {} ({} SEALs)", f.frame_number, f.seals.len());
             } else {
-                eprintln!("[ms] no record (SOCOM_MSTART_REC): the map's default camera, no SEAL");
+                // lane pworld: no record -- the mission's start computed (LoadVehicles), the game's camera on the
+                // player's SEAL (sim::camera); SOCOM_SEED the RTC seed's stand-in (default the clock's seconds)
+                let seed: u32 = std::env::var("SOCOM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
+                });
+                let db = map.to_ascii_lowercase();
+                let crew = s.crew(&db, &loadout);
+                match s.computed_start(&db, seed) {
+                    Ok((seals, aim)) => {
+                        s.mission_start(None, &seals, &[], &crew);
+                        let peek = sim::camera::Camera::peek_decay_rate(&mut s.files).unwrap_or(0.0);
+                        let ftscore = &s.ovl.ftscore;
+                        match (sim::body::Vu0::new(ftscore), sim::body::Vu0::new(ftscore)) {
+                            (Some(a), Some(b)) => live = Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b, aim)),
+                            _ => eprintln!("[pw] no VU0 microcode: the camera not computed"),
+                        }
+                    }
+                    Err(e) => eprintln!("[pw] the mission's start: {e}"),
+                }
             }
             if let Some(d) = std::env::var_os("MSTART_FIELDS") {
                 s.mission_fields(&rec, std::path::Path::new(&d), &out);
@@ -1529,6 +1634,11 @@ fn main() {
             for k in 0..nframes {
                 if let Some(f) = rec.get(k) {
                     m = f.matrix;
+                } else if let Some((c, a, b, aim)) = live.as_mut() {
+                    // the camera ticked from its state (the frame's dT 1/60: the viewer's frames are not timed)
+                    if let Some(mm) = s.camera_tick(c, a, b, *aim, 1.0 / 60.0) {
+                        m = mm;
+                    }
                 }
                 let (st, w, h, rgba) = s.frame_m(&m, &mut t);
                 let p = out.join(format!("mission_{map}_{k}.png"));
