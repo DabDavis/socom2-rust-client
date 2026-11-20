@@ -1070,3 +1070,154 @@ pub fn item_boxes(assets: &gamez::world::Assets, items: &[i32], model: &dyn Fn(u
     }
     w
 }
+
+/// Everything a run of the player needs that it reads off the disc and the overlays once: the
+/// motion archives (the body's parts added as the seed's record names them), the anim sets, the
+/// controller's layout, dynamics.rdr's values, the materials, the kit's weapon models' boxes and
+/// points, and the OVL1/OVL2 numbers -- [`Setup::ctx`] and [`Setup::statics`] lend them.
+pub struct Setup {
+    pub motion: gamez::motion::Motion,
+    pub sets: gamez::animset::AnimSets,
+    pub set: usize,
+    pub csl: i32,
+    pub types: std::collections::HashMap<String, i32>,
+    pub slack: (f32, f32),
+    pub ease: [f32; 4],
+    pub water: [f32; 2],
+    pub dy: crate::step::Dyn,
+    pub fall: FallDyn,
+    pub mats: Materials,
+    pub layout: crate::ctrl::Layout,
+    pub aim: crate::ctrl::AimLimits,
+    pub turn_rate: f32,
+    pub along: f32,
+    pub fwd_scale: f32,
+    pub item_box_w: [Option<f32>; 3],
+    pub back_on_ground: bool,
+    pub points: crate::aim::Points,
+}
+
+impl Setup {
+    /// `db` the mission's map (its motion archive and materials), `rec` the seed's record (its
+    /// part names, anim type ids and layout), `items` the kit's item ids and `model` each id's
+    /// model name (zweapon.rdr's ModelName).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        files: &mut gamez::files::Files,
+        ovl: &overlay::Overlays,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        db: &str,
+        rec: &record::Record,
+        items: &[i32],
+        model: &dyn Fn(u8) -> Option<Vec<u8>>,
+    ) -> Result<Setup, String> {
+        let mut motion = gamez::motion::Motion::load(files, db).ok_or("the motion archives")?;
+        let mut ids = gamez::chars::BodyIds::default();
+        let mut named: Vec<(i32, Vec<u8>)> = vec![];
+        for (id, _, name) in &rec.parts {
+            if ids.part(name.as_bytes()) != *id {
+                return Err(format!("the part {name}'s id"));
+            }
+            named.push((*id, name.as_bytes().to_vec()));
+        }
+        for n in [&b"rifle"[..], b"pistol", b"launcher", b"weapon"] {
+            let id = ids.part(n);
+            if n != b"launcher" && !named.iter().any(|(i, _)| *i == id) {
+                named.push((id, n.to_vec()));
+            }
+        }
+        motion.add_body_named(&named, &mut ids);
+        let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).ok_or("the anim type names")?;
+        let sets = gamez::animset::AnimSets::load(files, &builtin, &motion).ok_or("animset.rdr")?;
+        let set = sets.find(b"Seal anim set").ok_or("the SEALs' anim set")?;
+        let csl = *rec.types.get("CrouchStrafeLeft").ok_or("the record's anim types (T line)")?;
+        let (ease, water) = crate::machine::dynamics(files).ok_or("dynamics.rdr")?;
+        let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
+        let dy = crate::step::dynamics(files).ok_or("dynamics.rdr")?;
+        let r = gamez::chars::read_rdr(files, b"dynamics.rdr").ok_or("dynamics.rdr")?;
+        let real = |t: &[u8], d: f32| {
+            let mut v = [d];
+            gamez::rdr::find_real(&r, t, &mut v);
+            v[0]
+        };
+        let mut jf = [0f32];
+        if !gamez::rdr::find_real(&r, b"jump_factor", &mut jf) {
+            return Err("jump_factor".into());
+        }
+        let g = dy.gravity;
+        // m_landSpeed: FALLING_DAMAGE_* (1.3, 2.6, 8 m) in world units (1 m = 10) as g sqrt(2d/g)
+        let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+            .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+        let fall = FallDyn {
+            max_slope_cos: dy.max_slope_cos,
+            jump_factor: jf[0],
+            gravity: g,
+            ground_touch: dy.ground_touch,
+            land_speed: ls,
+            land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+        };
+        let mats = Materials::load(files, db, world.default_material.as_deref()).ok_or("the materials")?;
+        let layouts = crate::ctrl::layouts(files).ok_or("controller.rdr")?;
+        let k = rec.layout.as_ref().ok_or("no K line (the layout)")?;
+        let layout = layouts.iter().find(|l| k.len() >= 19 && l.bytes() == k[..19]).ok_or("the record's layout")?.clone();
+        let aim = crate::ctrl::aim_limits(files).ok_or("dynamics.rdr's aim pitch")?;
+        let turn_rate = crate::body::turn_max_rate(files).ok_or("turn_maxrate")?;
+        let fwd_scale = f32::from_le_bytes(ovl.zsealetc.at(0x64FCE8, 4).ok_or("OVL2")?.try_into().unwrap());
+        Ok(Setup {
+            motion,
+            sets,
+            set,
+            csl,
+            types: rec.types.clone(),
+            slack: (rd(0x3F3428), rd(0x3F3420)),
+            ease,
+            water,
+            dy,
+            fall,
+            mats,
+            layout,
+            aim,
+            turn_rate,
+            along: rd(0x3F3430),
+            fwd_scale,
+            item_box_w: item_boxes(assets, items, model),
+            back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).ok_or("OVL1")?[0] != 0,
+            points: crate::aim::Points::read(assets, items, model),
+        })
+    }
+
+    pub fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            motion: &self.motion,
+            sets: &self.sets,
+            set: self.set,
+            moves: self.sets.move_blends(self.set, &self.motion, self.csl),
+            types: self.types.clone(),
+            slack: self.slack.0,
+            slack_t: self.slack.1,
+            ease: self.ease,
+            water: self.water,
+            step_height: self.dy.step_height,
+            picks: Default::default(),
+            draws: Default::default(),
+        }
+    }
+
+    pub fn statics<'a>(&'a self, cx: &'a Ctx<'a>) -> Statics<'a> {
+        Statics {
+            cx,
+            layout: self.layout.clone(),
+            aim: self.aim,
+            dy: self.dy,
+            fall: self.fall,
+            mats: &self.mats,
+            turn_rate: self.turn_rate,
+            along: Some(self.along),
+            fwd_scale: self.fwd_scale,
+            item_box_w: self.item_box_w,
+            back_on_ground: self.back_on_ground,
+            points: Some(self.points),
+        }
+    }
+}

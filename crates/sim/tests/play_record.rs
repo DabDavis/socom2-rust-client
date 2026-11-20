@@ -5,8 +5,7 @@
 //! before its first ticked frame (the table in the README is this test's output).
 
 mod common;
-use common::motion_for;
-use sim::play::{Input, Player, Statics};
+use sim::play::{Input, Player, Setup, Statics};
 use sim::record;
 
 fn bits<const N: usize>(a: &[f32; N]) -> [u32; N] {
@@ -54,47 +53,14 @@ fn play_records() {
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
     let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
-    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
-    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
-    let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
-    let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
-    let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
-    let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
-    let fall = {
-        let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
-        let real = |t: &[u8], d: f32| {
-            let mut v = [d];
-            gamez::rdr::find_real(&r, t, &mut v);
-            v[0]
-        };
-        let mut jf = [0f32];
-        assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
-        let g = dy.gravity;
-        let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
-            .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
-        sim::mrun::FallDyn {
-            max_slope_cos: dy.max_slope_cos,
-            jump_factor: jf[0],
-            gravity: g,
-            ground_touch: dy.ground_touch,
-            land_speed: ls,
-            land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
-        }
-    };
-    let layouts = sim::ctrl::layouts(&mut files).expect("controller.rdr");
-    let aim = sim::ctrl::aim_limits(&mut files).expect("dynamics.rdr's aim pitch");
-    let turn_rate = sim::body::turn_max_rate(&mut files).expect("turn_maxrate");
-    let fwd_scale = f32::from_le_bytes(ovl.zsealetc.at(0x64FCE8, 4).expect("OVL2").try_into().unwrap());
-    // the kit's weapon models' boxes (func_0054E8F0's ray): the rifle and the pistol of M51's
-    // loadout as the front end's pad leaves it -- items 62 and 16 (the weapon records' W lines on
-    // the same pad; the s8 records trace no kit)
+    // the kit's weapon models (func_0054E8F0's ray, UpdateAimParams): the rifle and the pistol of
+    // M51's loadout as the front end's pad leaves it -- items 62 and 16 (the weapon records' W lines
+    // on the same pad; the s8 records trace no kit)
     let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
-    let item_box_w = sim::play::item_boxes(&eng.assets, &[62, 16], &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()));
-    let points = sim::aim::Points::read(&eng.assets, &[62, 16], &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()));
-    println!("the items' box spans (x) by m_item: {item_box_w:?}");
+    let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
     common::require_records("play_record", &recs);
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
@@ -103,29 +69,12 @@ fn play_records() {
         };
         let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
         drop(log);
-        let motion = motion_for(&mut files, &rec);
-        let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
-        let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
-        let csl = rec.types["CrouchStrafeLeft"];
-        let cx = sim::machine::Ctx {
-            motion: &motion,
-            sets: &sets,
-            set,
-            moves: sets.move_blends(set, &motion, csl),
-            types: rec.types.clone(),
-            slack,
-            slack_t,
-            ease,
-            water,
-            step_height: dy.step_height,
-            picks: Default::default(),
-            draws: Default::default(),
-        };
-        let k = rec.layout.as_ref().expect("no K line");
-        let layout = layouts.iter().find(|l| k.len() >= 19 && l.bytes() == k[..19]).expect("the record's layout").clone();
-        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w, back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).expect("OVL1")[0] != 0, points: Some(points) };
+        let setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
+        let cx = setup.ctx();
+        let st = setup.statics(&cx);
+        let mats = &setup.mats;
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
-        col.materials = Some(&mats);
+        col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
         run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
     }
@@ -170,7 +119,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
         panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
     };
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -271,7 +220,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     col.batch(vu0, &mut all, &ign);
                     eprintln!("the record's set alone: {} hits; in its batch of {}: {:?}", alone[0].hits.len(), all.len(), all.iter().map(|s| s.hits.len()).collect::<Vec<_>>());
                 }
-                cmp[19].check(n, bits(&tail) == bits(&w.set.tail) && mask == w.set.mask && w.set.word0 == 0x50001, || {
+                // the word's bit 17 (m_altitude_characters): func_0054F7E0 sets it by the other SEALs
+                // near (prone or dead) -- the SEALs' collision tick is not run here
+                cmp[24].check(n, w.set.word0 == 0x50001, || format!("the port's word {:x}", w.set.word0));
+                cmp[19].check(n, bits(&tail) == bits(&w.set.tail) && mask == w.set.mask, || {
                     format!("{tail:?} {mask:x}, the port's {:?} {:x} word {:x} ({} hits)", w.set.tail, w.set.mask, w.set.word0, w.hits.len())
                 });
             }
