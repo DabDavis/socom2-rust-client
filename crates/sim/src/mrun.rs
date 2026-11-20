@@ -177,6 +177,7 @@ pub struct Report {
 }
 
 /// The pose's state across frames (lane S6): the parts and the blender.
+#[derive(Clone)]
 pub struct PoseState {
     pub parts: crate::pose::Parts,
     pub bl: crate::pose::Blender,
@@ -238,19 +239,19 @@ impl PoseState {
 /// An [`Env`] whose root is this side's pose: `root_pos` poses the top blend (func_00577EA0) on the
 /// parts, `root_below` reads the parts' root (the last frame's smoothed pose) -- and asks the inner
 /// environment too, to count agreement.
-struct PoseEnv<'a, 'p> {
-    inner: Box<dyn Env + 'a>,
-    ps: &'p mut PoseState,
-    motion: &'a gamez::motion::Motion,
-    interpolate: bool,
-    posed: bool,
-    err: Option<&'static str>,
-    root_tests: usize,
-    root_agree: usize,
+pub(crate) struct PoseEnv<'a, 'p> {
+    pub(crate) inner: Box<dyn Env + 'a>,
+    pub(crate) ps: &'p mut PoseState,
+    pub(crate) motion: &'a gamez::motion::Motion,
+    pub(crate) interpolate: bool,
+    pub(crate) posed: bool,
+    pub(crate) err: Option<&'static str>,
+    pub(crate) root_tests: usize,
+    pub(crate) root_agree: usize,
 }
 
 impl PoseEnv<'_, '_> {
-    fn pose(&mut self, b: &Body, top: &Blend) -> R<()> {
+    pub(crate) fn pose(&mut self, b: &Body, top: &Blend) -> R<()> {
         // (lane S18: the machine's part events up to now first -- the saves, the weapons' slots)
         self.ps.sync(&b.stack.log)?;
         let cx = crate::pose::Ctx {
@@ -737,7 +738,7 @@ pub fn to_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
 }
 
 /// `CanTurn()`: the first anim's last overlay's script turns (the anim's own without overlays).
-fn can_turn(m: &gamez::motion::Motion, top: &Blend) -> R<bool> {
+pub(crate) fn can_turn(m: &gamez::motion::Motion, top: &Blend) -> R<bool> {
     let a = top.anims.first().ok_or("an empty blend")?;
     let s = match a.overlays.last() {
         Some((s, _)) => s.ok_or("an overlay without its script")?,
@@ -1924,7 +1925,7 @@ pub(crate) fn ground_of(e: &Phase) -> Option<[f32; 3]> {
 /// `CZSealBody::CanPitch()` (seal_body.cpp; lane S18): not in states 4, 5, 8, 9, 10 (nor the top
 /// blend in 4, 5, 8); else the top blend's first anim's overlay chain's last script's
 /// `NoPitchtwist` absent.
-fn can_pitch(cx: &Ctx, s: &Body) -> R<bool> {
+pub(crate) fn can_pitch(cx: &Ctx, s: &Body) -> R<bool> {
     let top = s.stack.top().ok_or("an empty stack")?;
     let (st, ts) = (s.stack.state, top.state as i32);
     if st == 8 || ts == 8 || st == 9 || st == 10 || st == 5 || ts == 5 || st == 4 || ts == 4 {

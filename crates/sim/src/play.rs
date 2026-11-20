@@ -1,0 +1,896 @@
+//! Lane pplayer: the player SEAL's frame closed on itself -- [`Player::tick`] runs the chain the
+//! staged runners (`crate::mrun`, `crate::step`) hold to the record piece by piece, but with every
+//! input the player's own state or the pad:
+//!
+//! - `CPad::Tick` (`crate::pad`) and `CSealCtrl::ThrottlesPreTick` (`crate::ctrl`) on the pad's
+//!   bytes; the stance button (`crate::stance`) on its KEY_STATE and pressure;
+//! - `CZSealBody::PreTick` (seal.cpp 0x5521E0: UpdateStance with OKToStand's and func_0054D620's
+//!   rays cast here, the peek's step, WeaponsTick, the throttle cuts);
+//! - `CZSealBody::Tick` (seal.cpp: the anim step, Tick_0 with the pose, Tick's turn `m_velR.y =
+//!   turn_maxRate * m_23c`, func_00576860's run-down, ComputeNextPosition -- `m_next_quat`,
+//!   `m_next_velw = m_next_quat.Apply(m_velM)`, `m_f44`, the foot pin, `cnp_tail`);
+//! - `CZSealBody::PostPreTick` (seal.cpp 0x54AA30: the delayed probes off the posed parts,
+//!   `crate::ppt`, through the world's batch);
+//! - `CZSealBody::PrePostTick` (seal.cpp: func_005483D0's step, `crate::step`, its end -- the
+//!   node set to `m_gunner_pos` (its height func_0059AFD0's), `m_quat = m_next_quat`, `m_velW =
+//!   m_next_velw`; func_005B0840's ground probe queued; OrientParts and func_00548090's tilt);
+//! - `CZSealBody::PostTick` (func_005B0800's batch, func_005B0420's ground answer with
+//!   func_0059AD30 and func_0054A8B0 -- `m_alt`, `m_last_altitude`, `m_1100`, the node's height).
+//!
+//! What it holds from its seed (`Player::seed`, a record's frame) and does not compute -- the
+//! gap, each refused when the frame would need it to change: the kit (the item, the weapon, the
+//! weapon-up's weight: no swap, reload or shot), the look and lean and recoil (`Look`), the gate
+//! (menu state, zoom: no pause menu or scope), the cut's `m_1368`/`m_f7c`/carry/ladder, the peek's
+//! `m_desiredStance` (no d-pad), the jump (refused when asked), the wall step's ray (refused when the
+//! aim's points are set), the water.
+
+use crate::body::{Quat, Vu0};
+use crate::collide::{Collide, Hit, Set};
+use crate::machine::{Body, Ctx, Env};
+use crate::material::Materials;
+use crate::mrun::{FallDyn, PoseEnv, PoseState};
+use crate::record::{self, ib};
+
+type P = [f32; 3];
+type R<T> = Result<T, &'static str>;
+
+/// The run's constants: the machine's context, the layout, dynamics.rdr's values, the materials,
+/// the OVL1/OVL2 numbers the chain reads.
+pub struct Statics<'a> {
+    pub cx: &'a Ctx<'a>,
+    pub layout: crate::ctrl::Layout,
+    pub aim: crate::ctrl::AimLimits,
+    pub dy: crate::step::Dyn,
+    pub fall: FallDyn,
+    pub mats: &'a Materials,
+    /// dynamics.rdr's `turn_maxrate`.
+    pub turn_rate: f32,
+    /// `data_003F3430` (OVL1): the foot pin's spot along the foot.
+    pub along: Option<f32>,
+    /// `data_0064FCE8` (OVL2): the forward probe's stretch.
+    pub fwd_scale: f32,
+}
+
+/// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
+/// word, the region the next probe searches).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ground {
+    pub pos: P,
+    pub norm: P,
+    pub flags: u32,
+    pub region: u32,
+}
+
+/// The pose's flags the chain holds from the seed (Tick_0's look and lean, the recoil's kick).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub animate_me: bool,
+    pub interpolate: bool,
+    pub lean: bool,
+    pub recoil_on: bool,
+    pub recoil: f32,
+    pub look_dir: P,
+    pub look_done: bool,
+}
+
+/// One frame's input: the pad as CPad::Tick reads it.
+#[derive(Clone, Debug)]
+pub struct Input {
+    /// The sticks' bytes (right x, right y, left x, left y as the pad sends them).
+    pub raw: [u8; 4],
+    /// Each button's KEY_STATE (0 up, 1 pressed, 2 down, 3 released), by the pad's index.
+    pub state: Vec<u8>,
+    /// The stance button's pressure (`m_held[6]`, 0..1).
+    pub held: f32,
+    pub dt: f32,
+    /// The controller's PreTick ran (`m_doPostTick`): false while the mission holds the player.
+    pub ticks: bool,
+    /// The controllers' switch (`CSealCtrl::SetEnabled`: off under a mission camera).
+    pub switch: bool,
+}
+
+impl Input {
+    /// A frame of a live pad: every phase runs.
+    pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
+        Input { raw, state, held, dt, ticks: true, switch: true }
+    }
+}
+
+/// What a phase leaves, for the comparison with the record's lines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snap {
+    pub pos: P,
+    pub quat: [f32; 4],
+    pub vel_m: P,
+    pub vel_w: P,
+    pub st: i32,
+    pub sthr: P,
+}
+
+/// A frame's account: each phase's snapshot (a after PreTick, b after Tick, d after PrePostTick, e
+/// at the end), the controller's throttles, the step's and the ground's values.
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub thr: [f32; 4],
+    pub desired_state: i32,
+    pub a: Option<Snap>,
+    pub b: Option<Snap>,
+    pub d: Option<Snap>,
+    pub e: Snap,
+    /// ComputeNextPosition's: m_velR, m_next_quat, m_next_velw, m_f44 (before PostPreTick).
+    pub vel_r: P,
+    pub next_quat: [f32; 4],
+    pub next_velw: P,
+    pub f44: P,
+    /// PostPreTick's probes (tail, tip).
+    pub rays: Vec<(P, P)>,
+    /// `m_gunner_pos` after the step, `m_alt` after PostTick, the ground probe's tail and mask.
+    pub gunner: P,
+    pub m_alt: f32,
+    pub down: Option<(P, u32)>,
+}
+
+/// The player SEAL.
+#[derive(Clone)]
+pub struct Player {
+    pub body: Body,
+    pub btn: crate::stance::Button,
+    pub ps: PoseState,
+    pub pad: crate::pad::Pad,
+    pub ctrl: crate::ctrl::Ctrl,
+    /// `m_posW` (the node's place between frames), `m_quat`, `m_velW`.
+    pub pos: P,
+    pub quat: Quat,
+    pub vel_w: P,
+    pub m_1344: P,
+    pub alt: Ground,
+    /// `m_1100` (the step's held ground hit: its point and normal), `m_1120`'s node set.
+    pub h1100: Option<(P, P)>,
+    pub h1120: bool,
+    pub look: Look,
+    pub gate: record::Gate,
+    pub cut: record::Cut,
+    /// The wall step's and the foot pin's state (the record's `ws` group, held from the seed).
+    pub ws: Option<record::Ws>,
+    /// The frames run.
+    pub frames: usize,
+}
+
+fn add(a: P, b: P) -> P {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: P, s: f32) -> P {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn normalize(v: P) -> P {
+    // CPnt3D::Normalize: the length's reciprocal, nothing for a zero vector
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l == 0.0 {
+        return v;
+    }
+    let inv = 1.0 / l;
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// `IntersectStruct::GetRegion()`: the hit polygon's first word, every bit for none.
+pub fn region(h: &Hit) -> u32 {
+    if h.node_ptr.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: a hit's node is the world's, which outlives the query's answer
+    let n = unsafe { &*h.node_ptr };
+    match n.dis.get(h.index) {
+        Some(d) => u32::from_le_bytes(d.head[0..4].try_into().unwrap()),
+        None => u32::MAX,
+    }
+}
+
+/// `DiIntersect::SetMask`.
+fn set_mask(m: u32) -> u32 {
+    if m != 0 { m | 1 } else { u32::MAX }
+}
+
+/// The blend tests the step and ComputeNextPosition ask (the record's `ib` bits, socom-port's
+/// port_trace_sim.cpp order): IsCurrentBlend 1, 8, 9, 19, 26, 27, 28, 36, 46, ProneRStrafe,
+/// ProneLStrafe, ClimbOver, 0x3DEF08, 0x3DEAD8, 0x3DEC58; func_0057B510 (the top's script takes
+/// the root's vertical velocity), func_00587FE0 (0x3DEEE8, 0x3DEEF0), func_00587F10 (10, 11),
+/// func_00587F50 (8, 9), func_00588030 (0x3DEED0, 0x3DEED8).
+pub fn ib_bits(b: &Body, cx: &Ctx) -> R<u32> {
+    let cur = |t: i32| b.is_current(cx, t);
+    let mut bits = 0u32;
+    let mut k = 0;
+    for t in [1, 8, 9, 19, 26, 27, 28, 36, 46] {
+        bits |= (cur(t) as u32) << k;
+        k += 1;
+    }
+    for name in ["ProneRStrafe", "ProneLStrafe", "ClimbOver", "EF08", "EAD8", "EC58"] {
+        bits |= (cur(cx.t(name)) as u32) << k;
+        k += 1;
+    }
+    let top = b.stack.top().ok_or("an empty stack")?;
+    let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+    bits |= (c.tune.use_vel_y as u32) << k;
+    bits |= ((cur(cx.t("EEE8")) || cur(cx.t("EEF0"))) as u32) << (k + 1);
+    bits |= ((cur(10) || cur(11)) as u32) << (k + 2);
+    bits |= ((cur(8) || cur(9)) as u32) << (k + 3);
+    bits |= ((cur(cx.t("EED0")) || cur(cx.t("EED8"))) as u32) << (k + 4);
+    Ok(bits)
+}
+
+/// The world as the machine asks it, cast here: OKToStand's ray (PartInSpace of the hips 2 up, to
+/// 12 or 19 over the SEAL, the camera's polygons), func_0054D620's two rays (the facing tilted onto
+/// the ground by CQuat::Align), the slope by the ground's normal, the body's quaternion on VU0.
+struct PlayEnv<'a, 'w> {
+    col: &'a mut Collide<'w>,
+    vu0: &'a mut Vu0,
+    motion: &'a gamez::motion::Motion,
+    water: [f32; 2],
+    quat: [f32; 4],
+    pos: P,
+    norm: P,
+    /// The parts (the last frame's pose: Tick's PartInSpace before this frame's pose).
+    hips: Option<P>,
+    /// func_0054D620's first hit kept as `m_1120` (func_005B0BB0).
+    hit_1120: Option<bool>,
+    rays: usize,
+}
+
+impl Env for PlayEnv<'_, '_> {
+    fn ok_to_stand(&mut self, _b: &Body, state: i32) -> R<bool> {
+        let h = if state == 1 { 12.0 } else { 19.0 };
+        let hips = self.hips.ok_or("OKToStand: the hips' PartInSpace (no pose)")?;
+        let y = hips[1] + 2.0;
+        // from = (0, y, 0) + m_posW; to = (from.x, h + m_posW.y, from.z)
+        let from = [0.0 + self.pos[0], y + self.pos[1], 0.0 + self.pos[2]];
+        let to = [from[0], h + self.pos[1], from[2]];
+        let mut s = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        self.col.camera_flag = true;
+        self.col.intersect(self.vu0, &mut s, std::ptr::null());
+        self.col.camera_flag = false;
+        self.rays += 1;
+        Ok(match s.nearest() {
+            Some(hit) => (hit.flags >> 18) & 3 == 1,
+            None => true,
+        })
+    }
+    fn probe_54d620(&mut self, _b: &Body, back: f32, ahead: f32, rise: f32) -> R<bool> {
+        let mut m = [0.0f32; 16];
+        gamez::chars::quat_to_matrix(&self.quat, &mut m);
+        let fwd = normalize([m[8], m[9], m[10]]);
+        let rev = scale([-fwd[0], -fwd[1], -fwd[2]], back);
+        let fwd = scale(fwd, ahead);
+        let mut pos = self.pos;
+        pos[1] += rise;
+        let from = pos;
+        let tip0 = add(pos, rev);
+        let tip1 = add(from, fwd);
+        let q = crate::pose::align([0.0, 1.0, 0.0], self.norm);
+        let d0 = [tip0[0] - pos[0], tip0[1] - pos[1], tip0[2] - pos[2]];
+        let d1 = [tip1[0] - from[0], tip1[1] - from[1], tip1[2] - from[2]];
+        let d0 = self.vu0.apply(&Quat(q), d0).ok_or("CQuat::Apply")?;
+        let d1 = self.vu0.apply(&Quat(q), d1).ok_or("CQuat::Apply")?;
+        let tip0 = add(pos, d0);
+        let tip1 = add(from, d1);
+        let mut sets = vec![
+            Set { word0: 2, tail: pos, tip: tip0, buf: 256, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
+            Set { word0: 2, tail: from, tip: tip1, buf: 256, mask: u32::MAX, ignore: Some(b"player".to_vec()), hits: vec![] },
+        ];
+        self.col.batch(self.vu0, &mut sets, &[std::ptr::null(), std::ptr::null()]);
+        self.rays += 2;
+        let m = self.col.materials.ok_or("the materials")?;
+        let solid = |h: &Hit| {
+            let mat = m.ex(m.of_poly(h.material()));
+            !(mat.volumetric || mat.liquid || (mat.penetration == 1.0 && !mat.pickup))
+        };
+        let h0 = sets[0].hits.iter().any(solid);
+        let h1 = sets[1].hits.iter().any(solid);
+        self.hit_1120 = Some(h0);
+        Ok(h0 || h1)
+    }
+    fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
+        crate::mrun::slope(b, self.quat, self.norm, self.water, z, x)
+    }
+    fn root_pos(&mut self, _b: &Body, top: &crate::blend::Blend) -> R<P> {
+        crate::mrun::root_pos(self.motion, top)
+    }
+    fn root_below(&mut self, _b: &Body, _y: f32) -> R<bool> {
+        Err("the root's height without the pose")
+    }
+    fn into_body(&mut self, _b: &Body, v: P) -> R<P> {
+        let q = self.quat;
+        let inv = Quat([-q[0], -q[1], -q[2], q[3]]);
+        self.vu0.apply(&inv, v).ok_or("the VU0 program at 0x50")
+    }
+    fn stats(&self) -> [usize; 3] {
+        [self.rays, 0, 0]
+    }
+}
+
+impl Player {
+    /// The player as the record's frame `prev` leaves it (its end: the `e` line, `ke`, the last
+    /// `d` pose, the last `q` pose's flags), the pad and the controller run from the record's start
+    /// to that frame on its own bytes. `None` when the frame lacks a group the seed needs.
+    pub fn seed(rec: &record::Record, at: usize, st: &Statics, gear: [Option<(P, [f32; 4])>; 3]) -> Option<Player> {
+        let prev = rec.frames.get(at)?;
+        let e = prev.phases[4].as_ref()?;
+        let mut body = prev.machine[4].clone()?;
+        body.vel_m = e.vel_m;
+        let stance = e.stance.as_ref().or(prev.phases[0].as_ref()?.stance.as_ref())?;
+        body.desired_stance = stance.desired_stance;
+        body.root_prev = None;
+        let btn = crate::stance::Button::of(stance);
+        // the pose: the last d line, the last q line's flags
+        let d = rec.frames[..=at].iter().rev().find_map(|f| f.pose('d'))?;
+        let q = rec.frames[..=at].iter().rev().find_map(|f| f.pose('q'))?;
+        let mut parts = crate::pose::Parts::from_record(&rec.parts, d)?;
+        parts.gear = gear;
+        let ps = PoseState {
+            parts,
+            bl: Default::default(),
+            pin: Default::default(),
+            along: st.along,
+            names: rec.parts.clone(),
+            turn_rate: Some(st.turn_rate),
+            quat: Some(Quat(e.quat)),
+            cursor: body.stack.log.0.len(),
+            aim: None,
+            pts: None,
+            shoot: None,
+            cam: None,
+        };
+        let i = crate::pose::named(&ps.parts, "skel_root")?;
+        body.root_prev = ps.parts.parts[i].as_ref().map(|p| p.pos);
+        // the pad and the controller from the record's start
+        let mut pad = crate::pad::Pad::centred();
+        for k in 0..2 {
+            if let Some(t) = rec.stick_types[k] {
+                pad.types[k] = t;
+            }
+        }
+        let mut ctrl: Option<crate::ctrl::Ctrl> = None;
+        let mut prone = false;
+        for f in &rec.frames[..=at] {
+            let p = f.pad.as_ref()?;
+            let s = pad.tick(p.raw, f.dt);
+            if let Some(a) = &f.phases[0] {
+                let (thr, am, g) = (a.thr?, a.aim?, a.gate.as_ref()?);
+                match &mut ctrl {
+                    None => {
+                        ctrl = Some(crate::ctrl::Ctrl {
+                            throttle: thr,
+                            aim_pitch: am[0],
+                            m_138: am[2],
+                            look_latch: g.look_latch as u8,
+                        })
+                    }
+                    Some(c) => {
+                        let gate = crate::ctrl::Gate {
+                            menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
+                            zoom: g.zoom,
+                            binocs: g.binocs,
+                            scope: g.scope,
+                            prone,
+                        };
+                        c.throttles_pre_tick(&st.layout, s, s, &p.state, &gate, &st.aim, f.dt).ok()?;
+                    }
+                }
+            }
+            if let Some(e) = &f.phases[4] {
+                prone = e.st == 2;
+            }
+        }
+        let a = prev.phases[0].as_ref()?;
+        let (pp, pq, mv) = (e.pp.as_ref()?, e.pq.as_ref()?, e.mv.as_ref()?);
+        let fl = e.fl.as_ref();
+        body.fall = crate::machine::Fall {
+            m_133c: fl.map_or(0.0, |f| f.m_133c),
+            m_135c: fl.map_or(0.0, |f| f.m_135c),
+            m_1360: fl.map_or(0.0, |f| f.m_1360),
+            m_1364: fl.map_or(0.0, |f| f.m_1364),
+            m_1350: fl.map_or(mv.m_1350, |f| f.m_1350),
+            bit9: fl.is_some_and(|f| f.bit9),
+            bit10: fl.is_some_and(|f| f.bit10),
+            bit14: false,
+            m_1344_y: pq.m_1344[1],
+            held_1090: pp.held[3],
+            vel_w: e.vel_w,
+            max_slope_cos: st.fall.max_slope_cos,
+            jump_factor: st.fall.jump_factor,
+            gravity: st.fall.gravity,
+            carry: false,
+            m_alt: pp.alt,
+            jumped: fl.is_some_and(|f| f.jumped),
+            m_1340: pp.m_1340,
+            alt_hit: None,
+            ground_touch: st.fall.ground_touch,
+            land_speed: st.fall.land_speed,
+            land_hard_fall_rate: st.fall.land_hard_fall_rate,
+            speed: 0.0,
+        };
+        body.airborne = pq.airborne;
+        Some(Player {
+            body,
+            btn,
+            ps,
+            pad,
+            ctrl: ctrl?,
+            pos: e.pos,
+            quat: Quat(e.quat),
+            vel_w: e.vel_w,
+            m_1344: pq.m_1344,
+            alt: Ground { pos: e.alt_pos, norm: e.alt_norm, flags: pq.alt_flags, region: u32::MAX },
+            h1100: pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm)),
+            h1120: pp.held[1],
+            look: Look {
+                animate_me: q.animate_me,
+                interpolate: q.interpolate,
+                lean: q.lean,
+                recoil_on: q.recoil_on,
+                recoil: q.recoil,
+                look_dir: q.look_dir,
+                look_done: q.looks[0].done,
+            },
+            gate: e.gate.clone().or(a.gate.clone())?,
+            cut: e.cut.clone().or(a.cut.clone())?,
+            ws: e.ws.clone().or(a.ws.clone()),
+            frames: 0,
+        })
+    }
+
+    /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
+    pub fn node_matrix(&self) -> [f32; 16] {
+        let mut m = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
+        m[12..15].copy_from_slice(&self.pos);
+        m
+    }
+
+    fn snap(&self) -> Snap {
+        Snap {
+            pos: self.pos,
+            quat: self.quat.0,
+            vel_m: self.body.vel_m,
+            vel_w: self.vel_w,
+            st: self.body.stack.state,
+            sthr: [self.body.m_23c, self.body.m_240, self.body.m_244],
+        }
+    }
+
+    /// One frame of the player (see the module's doc).
+    pub fn tick(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
+        let cx = st.cx;
+        let dt = inp.dt;
+        let mut out = Frame::default();
+        self.frames += 1;
+        // CPad::Tick and the controller's ThrottlesPreTick
+        let sticks = self.pad.tick(inp.raw, dt);
+        let g = self.gate.clone();
+        let gate = crate::ctrl::Gate {
+            menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
+            zoom: g.zoom,
+            binocs: g.binocs,
+            scope: g.scope,
+            prone: self.body.stack.state == 2,
+        };
+        self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
+        let thr = self.ctrl.throttle;
+        out.thr = thr;
+        let s = &mut self.body;
+        s.m_2e0 = dt;
+        // the stance button (the controller's PreTick)
+        let sb = crate::stance::Body {
+            desired: s.desired_state,
+            top_state: s.stack.top().map_or(0, |t| t.state as i32),
+            inwater: s.inwater,
+            waterdepth: s.waterdepth,
+            vel_m: s.vel_m,
+        };
+        s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
+        out.desired_state = s.desired_state;
+        if st.layout.buttons[5] != crate::ctrl::BUTTON_NONE && inp.state.get(st.layout.buttons[5] as usize).is_some_and(|&k| k == 1) {
+            return Err("the jump asked: the controller's jump (m_action_jump) not written here");
+        }
+        if !inp.ticks {
+            out.e = self.snap();
+            return Ok(out);
+        }
+        let hips = crate::pose::named(&self.ps.parts, "skel_hips")
+            .or_else(|| crate::pose::named(&self.ps.parts, "skel_pelvis"))
+            .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
+            .map(|x| x.0);
+        // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
+        {
+            let inner = PlayEnv {
+                col: &mut *col,
+                vu0: &mut *vu0,
+                motion: cx.motion,
+                water: cx.water,
+                quat: self.quat.0,
+                pos: self.pos,
+                norm: self.alt.norm,
+                hips,
+                hit_1120: None,
+                rays: 0,
+            };
+            let mut env = PoseEnv {
+                inner: Box::new(inner),
+                ps: &mut self.ps,
+                motion: cx.motion,
+                interpolate: true,
+                posed: true,
+                err: None,
+                root_tests: 0,
+                root_agree: 0,
+            };
+            s.update_stance(cx, &mut env)?;
+            env.ps.sync(&s.stack.log)?;
+        }
+        s.peek_step(cx)?;
+        if s.weapons_tick(dt, false)? {
+            s.kit_pre_tick(cx)?;
+        }
+        if s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
+            return Err("PreTick's m_f7c past 4: not written");
+        }
+        let top = s.stack.top().ok_or("an empty stack")?;
+        let mut c = self.cut.clone();
+        c.airborne = s.airborne;
+        c.can_turn = crate::mrun::can_turn(cx.motion, top)?;
+        c.blend_eae0 = s.is_current(cx, cx.t("EAE0"));
+        c.blend_46 = s.is_current(cx, 46);
+        c.blend_ef08 = s.is_current(cx, cx.t("EF08"));
+        c.buddy_carry_pickup = s.is_current(cx, cx.t("BuddyCarryPickup"));
+        c.buddy_carried_pickup = s.is_current(cx, cx.t("BuddyCarriedPickup"));
+        let cuts = crate::body::pre_tick_cuts(thr, &c, s.stack.state, top.state as i32, g.eb8)?;
+        [s.m_23c, s.m_240, s.m_244] = cuts;
+        out.a = Some(self.snap());
+        if !inp.switch {
+            out.e = self.snap();
+            return Ok(out);
+        }
+        let s = &mut self.body;
+        // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0
+        s.action_jump = false;
+        let foot = (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset);
+        s.fall.m_1344_y = self.m_1344[1];
+        s.fall.vel_w = self.vel_w;
+        s.fall.alt_hit = Some((self.alt.pos[1], foot));
+        s.fall.carry = false;
+        let turns0 = s.turn_setups;
+        {
+            let inner = PlayEnv {
+                col: &mut *col,
+                vu0: &mut *vu0,
+                motion: cx.motion,
+                water: cx.water,
+                quat: self.quat.0,
+                pos: self.pos,
+                norm: self.alt.norm,
+                hips,
+                hit_1120: None,
+                rays: 0,
+            };
+            let mut env = PoseEnv {
+                inner: Box::new(inner),
+                ps: &mut self.ps,
+                motion: cx.motion,
+                interpolate: self.look.interpolate,
+                posed: true,
+                err: None,
+                root_tests: 0,
+                root_agree: 0,
+            };
+            s.tick_anim(cx, &mut env)?;
+            env.ps.sync(&s.stack.log)?;
+            s.prevx = s.m_244;
+            s.prevz = s.m_240;
+            env.posed = false;
+            s.tick0(cx, &mut env)?;
+            if !env.posed {
+                env.posed = true;
+                let top = s.stack.top().ok_or("an empty stack")?.clone();
+                env.pose(s, &top)?;
+            }
+            if let Some(e) = env.err {
+                return Err(e);
+            }
+        }
+        let ps = &mut self.ps;
+        ps.sync(&s.stack.log)?;
+        let top = s.stack.top().ok_or("an empty stack")?;
+        // Tick's turn: m_velR = (0, turn_maxRate * m_23c, 0) (the cut Tick makes of m_23c first)
+        if s.is_current(cx, cx.t("EAE0")) {
+            return Err("the blend 0x3DEAE0 holds velR (Tick leaves it)");
+        }
+        let t23c = crate::body::tick_turn_cut(s.m_23c, top.anim_type as i32, s.stack.state, top.state as i32, s.is_current(cx, 46));
+        let vel_r = [0.0f32, st.turn_rate * t23c, 0.0];
+        out.vel_r = vel_r;
+        let ws_weight = self.ws.as_ref().map_or(0.0, |w| w.wep_weight);
+        let after = crate::pose::After {
+            eae0: false,
+            animate_me: self.look.animate_me,
+            top_state: top.state as i32,
+            wep_weight: s.wep_weight().unwrap_or(ws_weight),
+            state: s.stack.state,
+            blend_26: s.is_current(cx, 26),
+            look_dir: self.look.look_dir,
+            look_done: self.look.look_done,
+            lean: self.look.lean,
+            airborne: s.airborne,
+            vel_r_y: vel_r[1],
+            vel_m_z: s.vel_m[2],
+            recoil_on: self.look.recoil_on,
+            recoil: self.look.recoil,
+            can_head_look: None,
+            pitch: None,
+            recoil_in: Some(crate::pose::RecoilIn {
+                on: self.look.recoil_on,
+                dt: s.m_2e0,
+                state: s.stack.state,
+                desired: s.desired_state,
+                item: s.item,
+                eb8: g.eb8,
+            }),
+            look: None,
+            ai_pitch: None,
+        };
+        let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
+        if let Some(k) = pout.recoil {
+            self.look.recoil = k;
+        }
+        let before = (s.stack.interp1, s.m_10d0);
+        s.interp_rundown();
+        crate::pose::smooth(&mut ps.parts, before, (s.stack.interp1, s.m_10d0), s.stack.interp2)?;
+        if s.turn_setups != turns0 {
+            ps.pin.turn_setup();
+        }
+        // ComputeNextPosition
+        let f50 = s.cnp_vel(cx)?;
+        let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
+        out.next_quat = next_quat.0;
+        let next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
+        out.next_velw = next_velw;
+        let mut f44 = scale(next_velw, dt);
+        let node_m = {
+            let mut m = gamez::chars::IDENTITY;
+            gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
+            m[12..15].copy_from_slice(&self.pos);
+            m
+        };
+        let top = s.stack.top().ok_or("an empty stack")?.clone();
+        if let (Some(ws), Some(along)) = (&self.ws, ps.along)
+            && ws.animate_footsteps
+        {
+            let pin = crate::pose::PinIn {
+                gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && ws.wep_linear_weight == 0.0,
+                tfrac: top.tfrac,
+                node: node_m,
+                next_quat: next_quat.0,
+                pos_w: self.pos,
+                along,
+            };
+            if let Some(p) = crate::pose::foot_pin(&ps.parts, vu0, &mut ps.pin, &pin)? {
+                f44 = p;
+            }
+        }
+        let ibits = ib_bits(s, cx)?;
+        let wall_ray = match &self.ws {
+            Some(w) if w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
+                return Err("the wall step's ray (func_0054E8F0: the item's box): not written");
+            }
+            _ => None,
+        };
+        let ci = crate::step::CnpIn {
+            pos: self.pos,
+            f44,
+            dt,
+            st: s.stack.state,
+            ib: ibits,
+            airborne: s.airborne,
+            m_1340: s.fall.m_1340,
+            m_1350: s.fall.m_1350,
+            m_2e0: s.m_2e0,
+            alt_flags: self.alt.flags,
+            alt_pos: self.alt.pos,
+            alt_norm: self.alt.norm,
+            hit_1100: self.h1100,
+            hit_1120: self.h1120,
+            animset_44d410: false,
+            vel_w: self.vel_w,
+            m_1344: self.m_1344,
+            wall_ray,
+            wall_tail: [0.0; 3],
+            top_flags: top.flags as u32,
+            ws: self.ws.clone(),
+            firepos: s.firepos,
+        };
+        let f44 = crate::step::cnp_tail(&ci, &st.dy, st.mats, col, vu0)?;
+        out.f44 = f44;
+        out.b = Some(self.snap());
+        let s = &mut self.body;
+        let ps = &mut self.ps;
+        // PostPreTick: the delayed probes off the posed parts
+        let notdone = ibits & ib::F587FE0 != 0 && !top.is_done(cx.motion, s.m_2e0)?;
+        let cws = self.ws.as_ref();
+        let pin = crate::ppt::In {
+            ib: ibits,
+            notdone,
+            top_state: top.state as i32,
+            top_flags: top.flags as u16,
+            state: s.stack.state,
+            bit_21c_2: s.bit_21c_2,
+            carry: false,
+            f44,
+            vel_r_y: vel_r[1],
+            vel_m: s.vel_m,
+            dt: s.m_2e0,
+            gravity: st.dy.gravity,
+            step_height: st.dy.step_height,
+            quat: self.quat.0,
+            node_pos: self.pos,
+            firept: cws.is_some_and(|w| w.firept),
+            firepos: s.firepos,
+            wep_linear: cws.map_or(0.0, |w| w.wep_linear_weight),
+            m_1340: s.fall.m_1340,
+            fwd_scale: st.fwd_scale,
+            blend_17: s.is_current(cx, 17),
+            blend_25: s.is_current(cx, 25),
+        };
+        let rays = crate::ppt::rays(&ps.parts, vu0, &pin)?;
+        out.rays = rays.clone();
+        let mut sets: Vec<Set> = rays
+            .iter()
+            .map(|(tail, tip)| Set {
+                word0: 0x40002,
+                tail: *tail,
+                tip: *tip,
+                buf: 16,
+                mask: u32::MAX,
+                ignore: Some(b"player".to_vec()),
+                hits: vec![],
+            })
+            .collect();
+        let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
+        col.batch(vu0, &mut sets, &ign);
+        // PrePostTick: func_005483D0's step
+        let posw_y = self.pos[1];
+        let si = crate::step::StepIn {
+            node_pos: self.pos,
+            f44,
+            m_23c: s.m_23c,
+            st: s.stack.state,
+            ib: ibits,
+            animset_44d410: false,
+            m_1340: s.fall.m_1340,
+            m_1350: s.fall.m_1350,
+            firepos: s.firepos,
+            bit_21c_2: s.bit_21c_2,
+            quat: self.quat.0,
+            next_quat: next_quat.0,
+            skip: false,
+            probes: sets,
+        };
+        if let Some(why) = si.refused() {
+            return Err(why);
+        }
+        let so = crate::step::step(&si, &st.dy, st.mats, col, vu0);
+        let gxz = so.gunner_xz.ok_or("the step not taken onto the node")?;
+        // func_0059AFD0, the plain path: m_alt (landed unless airborne)
+        if ibits & (ib::EF08 | ib::F57B510) != 0 || s.fall.bit9 {
+            return Err("m_gunner_pos.y off the plain path (0x3DEF08, the root's velocity, bit 9)");
+        }
+        let landed = !s.airborne;
+        let gunner = [gxz[0], s.fall.m_alt, gxz[1]];
+        out.gunner = gunner;
+        self.pos = gunner;
+        self.quat = Quat(so.next_quat);
+        ps.quat = Some(self.quat);
+        self.vel_w = next_velw;
+        s.fall.m_1340 = so.m_1340;
+        s.fall.m_1350 = so.m_1350;
+        if !top.anims[0].script.is_some_and(|r| cx.common(r).is_ok_and(|c| c.tune.use_vel_y)) && top.flags & 0x40 == 0 {
+            s.vel_m[1] = f50;
+            self.vel_w[1] = f50;
+        }
+        // func_005B0840: the ground probe queued -- from the gunner's place (at the lowest m_posW's
+        // height before the step), lifted by the root's place turned by the node
+        let mut tail = gunner;
+        if posw_y > gunner[1] {
+            tail[1] = posw_y;
+        }
+        let root = crate::pose::named(&ps.parts, "skel_root").and_then(|i| ps.parts.parts[i].as_ref()).ok_or("no root")?;
+        let rootpos = root.node_t.unwrap_or(root.pos);
+        let d = vu0.apply(&self.quat, rootpos).ok_or("CQuat::Apply")?;
+        if s.stack.state == 3 {
+            tail[1] += d[1];
+        } else {
+            tail = add(tail, d);
+        }
+        let mask = set_mask(self.alt.region);
+        out.down = Some((tail, mask));
+        // OrientParts, func_00548090's tilt
+        let up = ps.parts.root_up().ok_or("the root's node")?;
+        if !(s.stack.interp1 > 0.0) {
+            ps.parts.save();
+        }
+        ps.parts.orient();
+        let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+        let t = crate::pose::Tilt {
+            airborne: s.airborne,
+            top_state: top.state as i32,
+            tfrac: top.tfrac,
+            marks: c.tune.normalize,
+            ef08: s.is_current(cx, cx.t("EF08")),
+            blend_19_25: s.is_current(cx, 19) || s.is_current(cx, 25),
+            prone: s.stack.state == 2,
+            norm: self.alt.norm,
+            quat: self.quat.0,
+        };
+        crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
+        out.d = Some(self.snap());
+        let s = &mut self.body;
+        // PostTick: the batch, func_005B0420
+        let mut down = vec![Set { word0: 1, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] }];
+        col.batch(vu0, &mut down, &[std::ptr::null()]);
+        let mut landed = landed;
+        if let Some(hit) = crate::step::process_altitude(&down[0].hits, &tail, 1.0, gunner[1], st.mats)? {
+            // func_0059AD30
+            let h = st.dy.ground_touch;
+            if s.is_current(cx, cx.t("EF08")) {
+                return Err("func_0059AD30 under 0x3DEF08");
+            }
+            if !s.airborne {
+                if !(s.fall.m_alt < hit.pos[1] + h) {
+                    return Err("off the ground: airborne (func_0059AD30)");
+                } else if ibits & ib::F57B510 == 0 {
+                    let dd = if s.stack.state == 2 { 3.0 } else { 5.0 };
+                    if !(s.fall.m_alt <= hit.pos[1] + dd) {
+                        // func_0054A8B0
+                        let mut from = self.pos;
+                        from[1] -= 2.5;
+                        let mut dir = f44;
+                        dir[1] = 0.0;
+                        if dir[0] * dir[0] + dir[2] * dir[2] < 0.099999994 {
+                            dir = scale(normalize(dir), 5.0);
+                        }
+                        from = add(from, dir);
+                        let to = add(from, scale(dir, -1.5));
+                        let mut ray = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                        col.intersect(vu0, &mut ray, std::ptr::null());
+                        if let Some(h) = ray.nearest() {
+                            self.h1100 = Some((h.pos, h.norm));
+                        }
+                    }
+                }
+            }
+            if s.fall.bit9 && !s.fall.bit10 {
+                return Err("func_0059AD30's landing (bit 9)");
+            }
+            if landed {
+                landed = false;
+                let y = hit.pos[1] + st.mats.ex(st.mats.of_poly(hit.material())).foot_step_offset;
+                self.pos[1] = y;
+                s.fall.m_alt = y;
+                if s.stack.state != 2 {
+                    self.h1100 = None;
+                }
+            }
+            self.alt = Ground { pos: hit.pos, norm: hit.norm, flags: hit.flags, region: region(&hit) };
+        } else {
+            // no ground: m_last_altitude kept where the SEAL stands, lowered by its material
+            let y = self.alt.pos[1];
+            self.alt.pos = [self.pos[0], y, self.pos[2]];
+            self.pos = self.alt.pos;
+            if self.alt.flags != 0 {
+                let o = st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset;
+                self.alt.pos = [self.alt.pos[0] - o, self.alt.pos[1] - o, self.alt.pos[2] - o];
+            }
+        }
+        let _ = landed;
+        out.m_alt = s.fall.m_alt;
+        out.e = self.snap();
+        Ok(out)
+    }
+}

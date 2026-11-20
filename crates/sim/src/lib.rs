@@ -37,6 +37,7 @@ pub mod material;
 pub mod mreplay;
 pub mod mrun;
 pub mod pad;
+pub mod play;
 pub mod players;
 pub mod overlay;
 pub mod peek;
