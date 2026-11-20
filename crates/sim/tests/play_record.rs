@@ -62,6 +62,7 @@ fn play_records() {
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
     let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
     common::require_records("play_record", &recs);
+    let mut all_ok = true;
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -76,8 +77,9 @@ fn play_records() {
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
+        all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
     }
+    assert!(all_ok, "a record's run differs from the port's (see above)");
 }
 
 /// The frame's batch (the `[di]` B lines after phase line `seen`) of sets of type `ty`, without
@@ -103,7 +105,7 @@ fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set
     (out, at)
 }
 
-fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize) {
+fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize) -> bool {
     // the seed: the frame before the machine's first (as mrun's free runs start)
     let first = rec.frames.iter().position(|f| {
         f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
@@ -114,7 +116,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let first = first.map(|i| i + 1);
     let Some(first) = first.filter(|&i| i < rec.frames.len()) else {
         println!("{dir}: no frame to seed from");
-        return;
+        return false;
     };
     let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
         panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
@@ -272,4 +274,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     for (k, c) in cmp.iter().enumerate() {
         println!("  {:<11} {:>5} of {:>5}  first diff {:?}", names[k], c.same, c.n, c.first);
     }
+    // every compared value equal on every frame run, the SEALs' collision bit aside (not run here),
+    // and the record run past its first ticked frames
+    ticked > 0 && cmp.iter().enumerate().all(|(k, c)| names[k] == "down.chars" || c.first.is_none())
 }
