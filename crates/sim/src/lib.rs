@@ -36,6 +36,7 @@ pub mod kit;
 pub mod machine;
 pub mod material;
 pub mod mreplay;
+pub mod mstart;
 pub mod mrun;
 pub mod pad;
 pub mod players;

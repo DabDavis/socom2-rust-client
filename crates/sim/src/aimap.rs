@@ -95,6 +95,9 @@ pub struct Map {
     pub actions: Vec<Action>,
     /// the region table (`m_regionTable`), its cells given the map's id (ValidateCells)
     pub regions: Vec<Region>,
+    /// (lane pworld) the names table (`m_namesTable`: each name's cell and its 16 bytes), in the file's order --
+    /// CAiMaps sorts its tables case-blind (names::Sort); FindName takes the first strncasecmp(.., 15) match
+    pub names: Vec<(Loc, Vec<u8>)>,
     /// Lane M14: the extra data (`m_mapex`: `ex_bytes` per cell of the first layer, by the cell's
     /// index) -- `CAiMap::GetMapEx`, whose byte 3 ftsGetAltitudeApprox takes for the ground's material.
     pub ex_bytes: u32,
@@ -161,8 +164,16 @@ impl Map {
         if index as u32 != cellcount {
             return Err(format!("the runs count {index} cells, the header {cellcount}"));
         }
-        // names: count, 0x18 each
+        // names: count, 0x18 each (CAiMap::name: the cell, 16 bytes of name, two bytes)
         let n = u32_at(b, o).ok_or("names")? as i32;
+        let mut names = Vec::new();
+        for i in 0..n.max(0) as usize {
+            let a = o + 4 + 0x18 * i;
+            let r = b.get(a..a + 0x18).ok_or("name")?;
+            let loc = Loc::from_word(u32::from_le_bytes(r[0..4].try_into().unwrap()));
+            let nm = r[4..20].split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
+            names.push((loc, nm));
+        }
         o += 4 + 0x18 * n.max(0) as usize;
         let n = u32_at(b, o).ok_or("actions")? as i32;
         o += 4;
@@ -269,6 +280,7 @@ impl Map {
             runs,
             actions,
             regions,
+            names,
             ex_bytes: mapex,
             ex,
         };
@@ -694,6 +706,23 @@ impl AiMaps {
     /// `CAiMaps::GetRegion(name, loc)`: the first map's region of the name (case-blind).
     pub fn region_named(&self, name: &str) -> Option<&Region> {
         self.maps().flat_map(|m| m.regions.iter()).find(|r| r.name.eq_ignore_ascii_case(name))
+    }
+
+    /// (lane pworld) `CAiMaps::GetLocation(name, loc)`: the first map with the name (CAiMap::FindName:
+    /// strncasecmp over 15 bytes), the location given that map's id.
+    pub fn location_named(&self, name: &[u8]) -> Option<Loc> {
+        let cmp = |a: &[u8]| {
+            let n = 15;
+            let a = &a[..a.len().min(n)];
+            let b = &name[..name.len().min(n)];
+            a.eq_ignore_ascii_case(b)
+        };
+        for (i, m) in self.maps().enumerate() {
+            if let Some((l, _)) = m.names.iter().find(|(_, nm)| cmp(nm)) {
+                return Some(Loc { map: i as u32, ..*l });
+            }
+        }
+        None
     }
 
     /// `CAiMaps::GetCellCenter`.
