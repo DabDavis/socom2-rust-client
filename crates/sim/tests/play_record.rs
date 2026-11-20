@@ -122,12 +122,35 @@ fn play_records() {
         };
         let k = rec.layout.as_ref().expect("no K line");
         let layout = layouts.iter().find(|l| k.len() >= 19 && l.bytes() == k[..19]).expect("the record's layout").clone();
-        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w };
+        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w, back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).expect("OVL1")[0] != 0 };
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
         run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
     }
+}
+
+/// The frame's batch (the `[di]` B lines after phase line `seen`) of sets of type `ty`, without
+/// the player's own, and the place of the player's first among them.
+fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set>, usize) {
+    let mut out = vec![];
+    let mut at = None;
+    for (s, l) in &f.di {
+        if *s != seen {
+            continue;
+        }
+        let Some(x) = sim::collide::parse_di(l, false) else { continue };
+        if x.kind != b'B' || x.set.ty() != ty {
+            continue;
+        }
+        if x.set.ignore.as_deref() == Some(b"player".as_slice()) {
+            at.get_or_insert(out.len());
+        } else {
+            out.push(x.set);
+        }
+    }
+    let at = at.unwrap_or(out.len());
+    (out, at)
 }
 
 fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize) {
@@ -146,7 +169,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
         panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
     };
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -168,6 +191,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             ticks: a.do_post_tick == Some(true),
             switch: f.phases[1].as_ref().is_some_and(|b| b.switch == Some(true)),
             draws: Some([sim::machine::Draws::of(&f.variants, 0), sim::machine::Draws::of(&f.variants, 1)]),
+            probes: companions(f, 3, 2),
+            down: companions(f, 4, 1),
         };
         ran += 1;
         let o = match p.tick(st, col, vu0, &inp) {
@@ -181,6 +206,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             }
         };
         let n = f.n;
+        if std::env::var("PLAY_AT").is_ok_and(|v| v.parse() == Ok(n)) {
+            eprintln!("record frame {n} is the player's tick {}", p.frames);
+        }
         cmp[14].check(n, o.draws_diff.is_none(), || o.draws_diff.clone().unwrap_or_default());
         if let Some(t) = a.thr {
             cmp[0].check(n, bits(&o.thr) == bits(&t), || format!("{:?} the port's {:?}", o.thr, t));
@@ -204,6 +232,32 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     cmp[7].check(n, bits(&o.gunner) == bits(&pp.gunner_pos), || format!("{:?} the port's {:?}", o.gunner, pp.gunner_pos));
                 }
                 cmp[8].check(n, bits(&sd.quat) == bits(&d.quat), || format!("{:?} the port's {:?}", sd.quat, d.quat));
+            }
+        }
+        if let Some((tail, mask)) = o.down {
+            let want = f
+                .di
+                .iter()
+                .filter_map(|(_, l)| sim::collide::parse_di(l, false))
+                .find(|x| x.kind == b'B' && x.set.ty() == 1 && x.set.ignore.as_deref() == Some(b"player".as_slice()));
+            if let Some(w) = want {
+                if std::env::var("PLAY_AT").is_ok_and(|v| v.parse() == Ok(n)) {
+                    let mut alone = vec![w.set.clone()];
+                    col.batch(vu0, &mut alone, &[std::ptr::null()]);
+                    let mut all: Vec<sim::collide::Set> = f
+                        .di
+                        .iter()
+                        .filter_map(|(_, l)| sim::collide::parse_di(l, false))
+                        .filter(|x| x.kind == b'B' && x.set.ty() == 1)
+                        .map(|x| x.set)
+                        .collect();
+                    let ign: Vec<_> = all.iter().map(|_| std::ptr::null()).collect();
+                    col.batch(vu0, &mut all, &ign);
+                    eprintln!("the record's set alone: {} hits; in its batch of {}: {:?}", alone[0].hits.len(), all.len(), all.iter().map(|s| s.hits.len()).collect::<Vec<_>>());
+                }
+                cmp[19].check(n, bits(&tail) == bits(&w.set.tail) && mask == w.set.mask && w.set.word0 == 0x50001, || {
+                    format!("{tail:?} {mask:x}, the port's {:?} {:x} word {:x} ({} hits)", w.set.tail, w.set.mask, w.set.word0, w.hits.len())
+                });
             }
         }
         if let Some(e) = &f.phases[4] {

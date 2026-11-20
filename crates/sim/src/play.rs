@@ -53,6 +53,9 @@ pub struct Statics<'a> {
     /// the kit's weapon model hung there), by `m_item` (1 the rifle, 2 the pistol): func_0054E8F0's
     /// wall-step ray reaches twice it ahead. `None` refuses the ray.
     pub item_box_w: [Option<f32>; 3],
+    /// `data_003DF1C8` (OVL1, a byte): func_005B0420 with no ground puts the SEAL back on its last
+    /// ground (else keeps the ground where it stands).
+    pub back_on_ground: bool,
 }
 
 /// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
@@ -94,12 +97,19 @@ pub struct Input {
     /// PickVariant's draws for PreTick and Tick (the world's `rand()` stream, not the player's):
     /// a record's, or `None` for the live stream in [`Player::rand`].
     pub draws: Option<[crate::machine::Draws; 2]>,
+    /// The other SEALs' sets in the world's two batches the player's sets go in (GetIntersectBatch
+    /// answers a set by its companions too: the record's s8-stance-1 frame 1002 ground probe hits
+    /// alone and misses in its batch), with the player's place among them: PostPreTick's delayed
+    /// probes (`probes`, the player's sets in at the place in order) and func_005B0800's ground
+    /// probes (`down`). Empty: the player's alone (no other SEAL simulated).
+    pub probes: (Vec<Set>, usize),
+    pub down: (Vec<Set>, usize),
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0) }
     }
 }
 
@@ -431,7 +441,18 @@ impl Player {
             quat: Quat(e.quat),
             vel_w: e.vel_w,
             m_1344: pq.m_1344,
-            alt: Ground { pos: e.alt_pos, norm: e.alt_norm, flags: pq.alt_flags, region: u32::MAX },
+            // the region: the seed frame's own ground probe's mask (SetMask(region) = region | 1)
+            alt: Ground {
+                pos: e.alt_pos,
+                norm: e.alt_norm,
+                flags: pq.alt_flags,
+                region: prev
+                    .di
+                    .iter()
+                    .filter_map(|(_, l)| crate::collide::parse_di(l, false))
+                    .find(|x| x.kind == b'B' && x.set.ty() == 1 && x.set.ignore.as_deref() == Some(b"player".as_slice()))
+                    .map_or(u32::MAX, |x| x.set.mask),
+            },
             h1100: pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm)),
             h1120: pp.held[1],
             look: Look {
@@ -807,8 +828,14 @@ impl Player {
                 hits: vec![],
             })
             .collect();
-        let ign: Vec<*const gamez::node::Node> = sets.iter().map(|_| std::ptr::null()).collect();
-        col.batch(vu0, &mut sets, &ign);
+        let mine = sets.len();
+        let at = inp.probes.1.min(inp.probes.0.len());
+        let mut all: Vec<Set> = inp.probes.0[..at].to_vec();
+        all.append(&mut sets);
+        all.extend_from_slice(&inp.probes.0[at..]);
+        let ign: Vec<*const gamez::node::Node> = all.iter().map(|_| std::ptr::null()).collect();
+        col.batch(vu0, &mut all, &ign);
+        let sets: Vec<Set> = all.drain(at..at + mine).collect();
         // PrePostTick: func_005483D0's step
         let posw_y = self.pos[1];
         let si = crate::step::StepIn {
@@ -857,11 +884,22 @@ impl Player {
         }
         let root = crate::pose::named(&ps.parts, "skel_root").and_then(|i| ps.parts.parts[i].as_ref()).ok_or("no root")?;
         let rootpos = root.node_t.unwrap_or(root.pos);
-        let d = vu0.apply(&self.quat, rootpos).ok_or("CQuat::Apply")?;
+        // TransformVectors through the node's new matrix (m_next_quat.ToMatrix): r0*x + r1*y + r2*z
+        let mut nm = gamez::chars::IDENTITY;
+        gamez::chars::quat_to_matrix(&self.quat.0, &mut nm);
+        let d: P = std::array::from_fn(|i| nm[i] * rootpos[0] + nm[4 + i] * rootpos[1] + nm[8 + i] * rootpos[2]);
         if s.stack.state == 3 {
             tail[1] += d[1];
         } else {
             tail = add(tail, d);
+        }
+        if self.alt.region == u32::MAX && self.alt.flags != 0 {
+            // a seed's ground with its region unknown: its polygon found again under its point
+            let mut q = Set { word0: 2, tail: self.alt.pos, tip: self.alt.pos, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+            col.altitude(vu0, &mut q, std::ptr::null());
+            if let Some(h) = q.hits.iter().find(|h| h.pos.map(f32::to_bits) == self.alt.pos.map(f32::to_bits) && h.flags == self.alt.flags) {
+                self.alt.region = region(h);
+            }
         }
         let mask = set_mask(self.alt.region);
         out.down = Some((tail, mask));
@@ -887,8 +925,19 @@ impl Player {
         out.d = Some(self.snap());
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
-        let mut down = vec![Set { word0: 1, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] }];
-        col.batch(vu0, &mut down, &[std::ptr::null()]);
+        let at = inp.down.1.min(inp.down.0.len());
+        let mut down: Vec<Set> = inp.down.0.clone();
+        down.insert(at, Set { word0: 0x50001, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] });
+        let ign: Vec<*const gamez::node::Node> = down.iter().map(|_| std::ptr::null()).collect();
+        col.batch(vu0, &mut down, &ign);
+        let down = vec![down.swap_remove(at)];
+        if std::env::var("PLAY_DOWN").is_ok_and(|v| v.parse() == Ok(self.frames)) {
+            for h in &down[0].hits {
+                // SAFETY: the world's node
+                let nf = if h.node_ptr.is_null() { 0 } else { unsafe { (*h.node_ptr).flags() } };
+                eprintln!("down hit {:?} flags {:x} node {} node flags {nf:x} region {:x}", h.pos, h.flags, String::from_utf8_lossy(&h.node), region(h));
+            }
+        }
         let mut landed = landed;
         // SealProcessAltitude's water: m_inwater and m_waterdepth cleared, then each liquid hit's
         // HandleWater -- the depth the water over the node's box bottom (PostCreateSeal's box: y 0
@@ -950,6 +999,14 @@ impl Player {
                 }
             }
             self.alt = Ground { pos: hit.pos, norm: hit.norm, flags: hit.flags, region: region(&hit) };
+        } else if st.back_on_ground {
+            // no ground, the switch on: (an AI's alert) bits 9 off and 10 on, the slide stopped,
+            // the node back on the last ground, m_1100 let go
+            s.fall.bit9 = false;
+            s.fall.bit10 = true;
+            s.fall.m_1340 = 0.0;
+            self.pos = self.alt.pos;
+            self.h1100 = None;
         } else {
             // no ground: m_last_altitude kept where the SEAL stands, lowered by its material
             let y = self.alt.pos[1];
