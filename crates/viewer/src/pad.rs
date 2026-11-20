@@ -20,6 +20,17 @@ const BTN_DPAD_UP: u16 = 0x220;
 const BTN_DPAD_DOWN: u16 = 0x221;
 const BTN_DPAD_LEFT: u16 = 0x222;
 const BTN_DPAD_RIGHT: u16 = 0x223;
+const BTN_TL: u16 = 0x136;
+const BTN_TR: u16 = 0x137;
+const BTN_TL2: u16 = 0x138;
+const BTN_TR2: u16 = 0x139;
+const BTN_SELECT: u16 = 0x13a;
+const BTN_THUMBL: u16 = 0x13d;
+const BTN_THUMBR: u16 = 0x13e;
+const ABS_X: u16 = 0x00;
+const ABS_Y: u16 = 0x01;
+const ABS_RX: u16 = 0x03;
+const ABS_RY: u16 = 0x04;
 const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
 
@@ -27,6 +38,9 @@ const ABS_HAT0Y: u16 = 0x11;
 #[derive(Clone, Default)]
 pub struct Gamepad {
     down: Arc<Mutex<[bool; 16]>>,
+    /// The sticks as CPad's bytes (lane pplayer's `--play`): left x, left y, right x, right y, 0
+    /// left/up to 255 right/down; and whether the axes ever left 0..255 (a signed 16-bit pad).
+    sticks: Arc<Mutex<([u8; 4], bool, bool)>>,
 }
 
 impl Gamepad {
@@ -38,8 +52,9 @@ impl Gamepad {
             eprintln!("[pad] {name}: /dev/input/{node} not readable");
             return Gamepad::default();
         };
-        let g = Gamepad { down: Default::default() };
+        let g = Gamepad { down: Default::default(), sticks: Arc::new(Mutex::new(([128; 4], false, false))) };
         let d = g.down.clone();
+        let sk = g.sticks.clone();
         let _ = std::thread::Builder::new().name("pad".into()).spawn(move || {
             // struct input_event on a 64-bit kernel: a timeval (16 bytes), type, code, value
             let mut b = [0u8; 24];
@@ -60,6 +75,13 @@ impl Gamepad {
                             BTN_DPAD_DOWN => pad::DOWN,
                             BTN_DPAD_LEFT => pad::LEFT,
                             BTN_DPAD_RIGHT => pad::RIGHT,
+                            BTN_SELECT => 1,
+                            BTN_TR => 10,
+                            BTN_TR2 => 11,
+                            BTN_TL => 12,
+                            BTN_TL2 => 13,
+                            BTN_THUMBR => 14,
+                            BTN_THUMBL => 15,
                             _ => continue,
                         };
                         s[i] = v != 0;
@@ -72,6 +94,21 @@ impl Gamepad {
                         s[pad::UP] = v < 0;
                         s[pad::DOWN] = v > 0;
                     }
+                    (EV_ABS, c @ (ABS_X | ABS_Y | ABS_RX | ABS_RY)) => {
+                        let mut k = sk.lock().unwrap();
+                        if !(0..=255).contains(&v) {
+                            k.1 = true;
+                        }
+                        let b = if k.1 { ((v.clamp(-32768, 32767) + 32768) >> 8) as u8 } else { v as u8 };
+                        let i = match c {
+                            ABS_X => 0,
+                            ABS_Y => 1,
+                            ABS_RX => 2,
+                            _ => 3,
+                        };
+                        k.0[i] = b;
+                        k.2 = true;
+                    }
                     _ => {}
                 }
             }
@@ -82,6 +119,21 @@ impl Gamepad {
 
     pub fn down(&self) -> [bool; 16] {
         *self.down.lock().unwrap()
+    }
+
+    /// The sticks' bytes (a stick within 24 of centre reads centred: a pad's rest is rarely 128).
+    pub fn sticks(&self) -> [u8; 4] {
+        let k = *self.sticks.lock().unwrap();
+        if !k.2 {
+            return [128; 4];
+        }
+        k.0.map(|b| if (b as i32 - 128).abs() < 24 { 128 } else { b })
+    }
+
+    /// An evdev pad reports no button pressure: the stance button's hard press is L3's (the left
+    /// stick pressed) held with triangle.
+    pub fn pressed_hard(&self) -> bool {
+        self.down()[15]
     }
 }
 

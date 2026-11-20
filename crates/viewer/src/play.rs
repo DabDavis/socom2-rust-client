@@ -1,0 +1,208 @@
+//! `--play`: the player SEAL driven by a live pad (`sim::play`, lane pplayer) -- the keyboard or the
+//! gamepad into CPad's bytes and KEY_STATEs, the player's frame at the game's 60 Hz from its own
+//! state, the SEAL's node and parts posed in the world, a follow camera behind it.
+//!
+//! The run is seeded from a port record's first ticked frame (`--seed DIR`, default
+//! `~/.cache/socom-sim/s8-walk-1`: M51's insertion as the port's mission leaves it): its part names,
+//! its anim type ids, the layout, the player's state there. From then on nothing is read from it.
+//!
+//! The keys (the layout the record names: SOCOM II's default): W/S forward and back (the left
+//! stick's y), A/D turn (its x), Q/E strafe (the right stick's x), C crouch (the stance button
+//! pressed lightly), Z prone (pressed hard), Space fire, R reload; a gamepad's sticks and buttons as
+//! the PS2's.
+
+use client::camera::Fly;
+use sim::play::{Input, Player, Setup};
+
+/// CPad's button indices (zin_pad.cpp's order: the KEY_STATE array the controller reads).
+mod btn {
+    pub const START: usize = 0;
+    pub const SELECT: usize = 1;
+    pub const TRIANGLE: usize = 6;
+    pub const CIRCLE: usize = 7;
+    pub const SQUARE: usize = 8;
+    pub const CROSS: usize = 9;
+    pub const R1: usize = 10;
+    pub const R2: usize = 11;
+    pub const L1: usize = 12;
+    pub const L2: usize = 13;
+}
+
+pub struct Play {
+    pub setup: Setup,
+    pub player: Player,
+    /// The SEAL's world child.
+    pub child: usize,
+    prev: [bool; 16],
+    acc: f32,
+    pub ticks: u64,
+    pub refused: Option<&'static str>,
+    /// The follow camera's yaw behind the SEAL (eased).
+    cam_yaw: Option<f32>,
+    /// The game's VU0 programs (CQuat::Apply, the polygon tests).
+    pub vu0: sim::body::Vu0,
+}
+
+/// The seed record read only as far as its seed needs (the front end's frames and the mission's
+/// first few hundred: a record runs to GBs).
+pub fn read_seed(dir: &std::path::Path) -> Result<sim::record::Record, String> {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut text = String::new();
+    let mut r = BufReader::new(f);
+    let mut buf = vec![];
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let l = String::from_utf8_lossy(&buf);
+        if l.starts_with("[sim] F ") && l.split_ascii_whitespace().nth(2).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 400) {
+            break;
+        }
+        text.push_str(&l);
+    }
+    Ok(sim::record::parse_with_di(&text))
+}
+
+/// What the frame's input holds: the buttons down by CPad index, the sticks' bytes
+/// ([turn x, forward y, strafe x, pitch y]: 0 left/up, 255 right/down), the stance button's pressure.
+#[derive(Clone, Copy, Debug)]
+pub struct Pad {
+    pub down: [bool; 16],
+    pub raw: [u8; 4],
+    pub pressure: f32,
+}
+
+impl Pad {
+    pub fn from_keys(held: &dyn Fn(winit::keyboard::KeyCode) -> bool, gp: &crate::pad::Gamepad) -> Pad {
+        use winit::keyboard::KeyCode as K;
+        let mut d = [false; 16];
+        let axis = |neg: bool, pos: bool| -> u8 {
+            match (neg, pos) {
+                (true, false) => 0,
+                (false, true) => 255,
+                _ => 128,
+            }
+        };
+        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), 128];
+        let (light, hard) = (held(K::KeyC), held(K::KeyZ));
+        d[btn::TRIANGLE] = light || hard;
+        d[btn::R1] = held(K::Space);
+        d[btn::CIRCLE] = held(K::KeyR);
+        d[btn::START] = held(K::F1);
+        let g = gp.down();
+        let sticks = gp.sticks();
+        for (i, v) in sticks.iter().enumerate() {
+            if *v != 128 && raw[i] == 128 {
+                raw[i] = *v;
+            }
+        }
+        for i in 0..16 {
+            d[i] |= g[i];
+        }
+        let pressure = if hard || gp.pressed_hard() { 1.0 } else { 0.2 };
+        let _ = (btn::SELECT, btn::SQUARE, btn::CROSS, btn::R2, btn::L1, btn::L2);
+        Pad { down: d, raw, pressure }
+    }
+}
+
+impl Play {
+    pub fn new(setup: Setup, rec: &sim::record::Record, child: usize, vu0: sim::body::Vu0) -> Result<Play, String> {
+        let first = rec
+            .frames
+            .iter()
+            .position(|f| f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true)) && f.machine[0].is_some())
+            .ok_or("the seed record has no ticked frame")?;
+        let cx = setup.ctx();
+        let st = setup.statics(&cx);
+        let player = Player::seed(rec, first, &st, [None; 3]).ok_or("the seed frame lacks a group")?;
+        drop(st);
+        drop(cx);
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0 })
+    }
+
+    /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame).
+    pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets) {
+        if self.refused.is_some() {
+            return;
+        }
+        self.acc = (self.acc + dt).min(4.0 / 60.0);
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        while self.acc >= 1.0 / 60.0 {
+            self.acc -= 1.0 / 60.0;
+            let state: Vec<u8> = (0..16)
+                .map(|i| match (self.prev[i], pad.down[i]) {
+                    (false, true) => 1,
+                    (true, true) => 2,
+                    (true, false) => 3,
+                    (false, false) => 0,
+                })
+                .collect();
+            self.prev = pad.down;
+            let inp = Input::live(pad.raw, state, if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
+            match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
+                Ok(_) => self.ticks += 1,
+                Err(e) => {
+                    eprintln!("[play] tick {}: refused: {e}", self.ticks);
+                    self.refused = Some(e);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The SEAL in the world as the player's state stands: its node's matrix, each part's node
+    /// turned and placed as OrientParts left it (by the part's name).
+    pub fn pose(&self, seal: &mut gamez::chars::Seal) {
+        let parts = &self.player.ps.parts;
+        for gp in seal.parts.iter_mut().flatten() {
+            let (Some(name), Some(path)) = (gp.name.clone(), gp.node.clone()) else { continue };
+            let Some(sp) = sim::pose::named(parts, &String::from_utf8_lossy(&name)).and_then(|i| parts.parts[i].as_ref()) else { continue };
+            let pos = sp.node_t.unwrap_or(sp.pos);
+            let rot = sp.node_r.unwrap_or(sp.rot);
+            gp.pos = pos;
+            gp.rot = rot;
+            gp.known = true;
+            let mut n = &mut seal.node;
+            for &k in &path {
+                n = &mut n.children[k];
+            }
+            let mut m = n.matrix();
+            gamez::chars::quat_to_matrix(&rot, &mut m);
+            m[12..15].copy_from_slice(&pos);
+            n.set_matrix(&m);
+            n.unknown = false;
+        }
+        seal.node.set_matrix(&self.player.node_matrix());
+    }
+
+    /// A camera 70 behind the SEAL and 30 over it, looking at its chest; its yaw eased after the SEAL's.
+    pub fn camera(&mut self) -> Fly {
+        let m = self.player.node_matrix();
+        // the SEAL faces down its node's -z (its forward velM is -z: ComputeNextPosition)
+        let yaw = (-m[8]).atan2(-m[10]).to_degrees();
+        let y = match self.cam_yaw {
+            None => yaw,
+            Some(c) => {
+                let mut d = yaw - c;
+                while d > 180.0 {
+                    d -= 360.0;
+                }
+                while d < -180.0 {
+                    d += 360.0;
+                }
+                c + d * 0.15
+            }
+        };
+        self.cam_yaw = Some(y);
+        let p = self.player.pos;
+        let (s, c) = y.to_radians().sin_cos();
+        let eye = [p[0] - 70.0 * s, p[1] + 30.0, p[2] - 70.0 * c];
+        let pitch = -(15.0f32 / 70.0).atan().to_degrees();
+        Fly { eye, yaw: y, pitch }
+    }
+}

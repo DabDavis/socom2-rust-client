@@ -44,6 +44,7 @@ mod fe;
 mod hud;
 mod mission;
 mod pad;
+mod play;
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
@@ -277,6 +278,45 @@ impl Scene {
     }
 
     /// One frame, the picture left where it was drawn (the GPU's buffer).
+    /// `--play` (lane pplayer): the player SEAL made in the loaded map and seeded from the record
+    /// `seed` (`play.rs`).
+    fn start_play(&mut self, seed: &std::path::Path) -> Result<play::Play, String> {
+        let rec = play::read_seed(seed)?;
+        let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
+        let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
+        let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
+        let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
+        let world = self.world.as_ref().ok_or("no world")?;
+        // M51's loadout as the front end's pad leaves it: the rifle 62 and the pistol 16
+        let setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
+        let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
+        let ch = self.chars.as_mut().ok_or("no characters in this map")?;
+        let ty = ch.current_type().ok_or("no character type's model in this world")?;
+        let w = self.world.as_mut().unwrap();
+        let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
+        let p = play::Play::new(setup, &rec, child, vu0)?;
+        eprintln!("[play] {} seeded from {} at {:?}", ch.type_name(), seed.display(), p.player.pos);
+        Ok(p)
+    }
+
+    /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
+    fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> Fly {
+        let w = self.world.as_ref().unwrap();
+        p.step(pad, dt, w, &self.engine.assets);
+        let w = self.world.as_mut().unwrap();
+        if let Some(ch) = self.chars.as_mut()
+            && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == p.child)
+        {
+            self.pipe.settle();
+            p.pose(&mut s.0.seal);
+            w.tree.children[p.child] = s.0.seal.node.clone();
+            for (k, m) in s.0.seal.palette().into_iter().enumerate() {
+                self.pipe.chars.palettes.insert((p.child, k as u32), m);
+            }
+        }
+        p.camera()
+    }
+
     fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
         let st = if std::env::var_os("VIEW_OP15").is_some() {
             self.pipe
@@ -1661,6 +1701,59 @@ fn main() {
         eprintln!("wrote {out} ({w}x{h})");
         return;
     }
+    if let Some(i) = pos("--bench")
+        && args.iter().any(|a| a == "--play")
+    {
+        // (lane pplayer) headless --play: a scripted pad -- forward a second, forward and turning,
+        // crouched (the stance button lightly), forward again -- the SEAL's frames timed, a PNG of
+        // the last at --out
+        let n: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(240);
+        let seed = pos("--seed")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1"));
+        let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
+        let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+        s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        let mut p = s.start_play(&seed).unwrap_or_else(|e| panic!("[play] {e}"));
+        let mut t = Times::default();
+        let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
+        let mut last = None;
+        for k in 0..n {
+            let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+            let ph = k * 4 / n.max(1);
+            pad.raw[1] = 0;
+            if ph == 1 {
+                pad.raw[0] = 40;
+            }
+            if ph == 2 && k % (n / 4).max(1) < 3 {
+                pad.down[6] = true;
+            }
+            let t0 = std::time::Instant::now();
+            let cam = s.play_frame(&mut p, &pad, 1.0 / 60.0);
+            sim_s += t0.elapsed().as_secs_f64();
+            last = Some(s.frame(&cam, &mut t));
+            if k % 60 == 0 {
+                eprintln!("[play] frame {k}: pos {:?} state {} refused {:?}", p.player.pos, p.player.body.stack.state, p.refused);
+            }
+        }
+        s.pipe.settle();
+        let wall = w0.elapsed().as_secs_f64();
+        eprintln!(
+            "[play] {n} frames in {wall:.2} s ({:.1} fps); the simulation {:.2} ms a frame; {} ticks; at {:?}; refused {:?}",
+            n as f64 / wall,
+            1000.0 * sim_s / n as f64,
+            p.ticks,
+            p.player.pos,
+            p.refused
+        );
+        print_times(&t, wall);
+        if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
+            save_png(std::path::Path::new(out), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
+            eprintln!("[play] {out}");
+        }
+        return;
+    }
     if let Some(i) = pos("--bench") {
         let n: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(60);
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
@@ -1710,7 +1803,13 @@ fn main() {
         );
         return;
     }
-    window::run(iso_path, map, grey, texmgr, front_end);
+    // --play [--seed DIR] (lane pplayer): the player SEAL on a live pad
+    let play = args.iter().any(|a| a == "--play").then(|| {
+        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1")
+        })
+    });
+    window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play);
 }
 
 mod window {
@@ -1773,6 +1872,9 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         /// The front end, while it runs (DEPLOY ends it).
         fe: Option<fe::FrontEnd>,
         gamepad: pad::Gamepad,
+        /// `--play`'s seed record, and the run once the map is loaded.
+        play_seed: Option<PathBuf>,
+        play: Option<play::Play>,
     }
 
     impl App {
@@ -1919,7 +2021,15 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             if self.fe.is_some() {
                 return self.redraw_fe(dt);
             }
-            self.step(dt);
+            let scene = self.scene.as_mut().unwrap();
+            if let Some(mut p) = self.play.take() {
+                let held = &self.held;
+                let pad = play::Pad::from_keys(&|k| held.contains(&k), &self.gamepad);
+                self.cam = scene.play_frame(&mut p, &pad, dt);
+                self.play = Some(p);
+            } else {
+                self.step(dt);
+            }
             let scene = self.scene.as_mut().unwrap();
             if let (Some(c), Some(w)) = (scene.chars.as_mut(), scene.world.as_mut())
                 && c.playing
@@ -2156,6 +2266,12 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             if self.fe.is_none() {
                 self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
             }
+            if let Some(seed) = &self.play_seed {
+                match scene.start_play(seed) {
+                    Ok(p) => self.play = Some(p),
+                    Err(e) => eprintln!("[play] not started: {e}"),
+                }
+            }
             if let Some(f) = self.fe.as_mut() {
                 // the front end's GS draws on the GPU back end, as the map's does (the present shows
                 // the GPU's buffer; memory's read-out where it holds none)
@@ -2272,7 +2388,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
-    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool, front_end: bool) {
+    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool, front_end: bool, play_seed: Option<PathBuf>) {
         let fe = front_end.then(|| fe::FrontEnd::new(&iso).unwrap_or_else(|e| panic!("the front end: {e}")));
         eprintln!("[viewer] connecting to the display");
         let el = EventLoop::new().expect("an event loop");
@@ -2299,6 +2415,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             frames: 0,
             fe,
             gamepad: pad::Gamepad::open(),
+            play_seed,
+            play: None,
         };
         el.run_app(&mut app).expect("the event loop");
     }

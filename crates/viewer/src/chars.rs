@@ -48,6 +48,11 @@ impl Chars {
         })
     }
 
+    /// The character type `N` would spawn.
+    pub fn current_type(&self) -> Option<usize> {
+        self.held.get(self.ty).copied()
+    }
+
     pub fn type_name(&self) -> String {
         self.held
             .get(self.ty)
