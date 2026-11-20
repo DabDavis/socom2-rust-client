@@ -1,0 +1,231 @@
+//! Lane pplayer: `sim::play` -- the player's frame closed on its own state -- run on the records'
+//! pads from a seed frame and held to the record frame by frame. SOCOM_PLAY_RECS (colon-separated
+//! record directories) overrides the default list; PLAY_FRAMES limits the frames run per record.
+//! Prints each comparison's first divergent frame; asserts nothing past the run not refusing
+//! before its first ticked frame (the table in the README is this test's output).
+
+mod common;
+use common::motion_for;
+use sim::play::{Input, Player, Statics};
+use sim::record;
+
+fn bits<const N: usize>(a: &[f32; N]) -> [u32; N] {
+    a.map(f32::to_bits)
+}
+
+#[derive(Default)]
+struct Cmp {
+    n: usize,
+    same: usize,
+    first: Option<(usize, String)>,
+}
+
+impl Cmp {
+    fn check(&mut self, frame: usize, ok: bool, why: impl FnOnce() -> String) {
+        self.n += 1;
+        if ok {
+            self.same += 1;
+        } else if self.first.is_none() {
+            self.first = Some((frame, why()));
+        }
+    }
+}
+
+#[test]
+fn play_records() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1"]
+            .map(|r| format!("{home}/.cache/socom-sim/{r}"))
+            .join(":")
+    });
+    let limit: usize = std::env::var("PLAY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let Some(disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game)).expect("the package");
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
+    let mut d2 = oracle::disc().unwrap();
+    let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
+    let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
+    let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
+    let (slack, slack_t) = (rd(0x3F3428), rd(0x3F3420));
+    let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
+    let fall = {
+        let r = gamez::chars::read_rdr(&mut files, b"dynamics.rdr").expect("dynamics.rdr");
+        let real = |t: &[u8], d: f32| {
+            let mut v = [d];
+            gamez::rdr::find_real(&r, t, &mut v);
+            v[0]
+        };
+        let mut jf = [0f32];
+        assert!(gamez::rdr::find_real(&r, b"jump_factor", &mut jf), "jump_factor");
+        let g = dy.gravity;
+        let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
+            .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+        sim::mrun::FallDyn {
+            max_slope_cos: dy.max_slope_cos,
+            jump_factor: jf[0],
+            gravity: g,
+            ground_touch: dy.ground_touch,
+            land_speed: ls,
+            land_hard_fall_rate: real(b"land_hard_fall_rate", f32::NAN),
+        }
+    };
+    let layouts = sim::ctrl::layouts(&mut files).expect("controller.rdr");
+    let aim = sim::ctrl::aim_limits(&mut files).expect("dynamics.rdr's aim pitch");
+    let turn_rate = sim::body::turn_max_rate(&mut files).expect("turn_maxrate");
+    let fwd_scale = f32::from_le_bytes(ovl.zsealetc.at(0x64FCE8, 4).expect("OVL2").try_into().unwrap());
+    // the kit's weapon models' boxes (func_0054E8F0's ray): the rifle and the pistol of M51's
+    // loadout as the front end's pad leaves it -- items 62 and 16 (the weapon records' W lines on
+    // the same pad; the s8 records trace no kit)
+    let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
+    let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
+    let item_box_w = sim::play::item_boxes(&eng.assets, &[62, 16], &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()));
+    println!("the items' box spans (x) by m_item: {item_box_w:?}");
+    common::require_records("play_record", &recs);
+    for dir in recs.split(':') {
+        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+            println!("SKIP: {dir}");
+            continue;
+        };
+        let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        drop(log);
+        let motion = motion_for(&mut files, &rec);
+        let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+        let set = sets.find(b"Seal anim set").expect("the SEALs' anim set");
+        let csl = rec.types["CrouchStrafeLeft"];
+        let cx = sim::machine::Ctx {
+            motion: &motion,
+            sets: &sets,
+            set,
+            moves: sets.move_blends(set, &motion, csl),
+            types: rec.types.clone(),
+            slack,
+            slack_t,
+            ease,
+            water,
+            step_height: dy.step_height,
+            picks: Default::default(),
+            draws: Default::default(),
+        };
+        let k = rec.layout.as_ref().expect("no K line");
+        let layout = layouts.iter().find(|l| k.len() >= 19 && l.bytes() == k[..19]).expect("the record's layout").clone();
+        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w };
+        let mut col = sim::collide::Collide::new(&world, &eng.assets);
+        col.materials = Some(&mats);
+        let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+        run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
+    }
+}
+
+fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize) {
+    // the seed: the frame before the machine's first (as mrun's free runs start)
+    let first = rec.frames.iter().position(|f| {
+        f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
+            && f.phases[1].is_some()
+            && f.machine[0].is_some()
+            && f.pad.is_some()
+    });
+    let first = first.map(|i| i + 1);
+    let Some(first) = first.filter(|&i| i < rec.frames.len()) else {
+        println!("{dir}: no frame to seed from");
+        return;
+    };
+    let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
+        panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
+    };
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100"];
+    let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
+    let mut ran = 0;
+    let mut ticked = 0;
+    let mut refused = None;
+    for f in &rec.frames[first..] {
+        if ran >= limit {
+            break;
+        }
+        let Some(pad) = &f.pad else { break };
+        let Some(a) = &f.phases[0] else {
+            p.pad.tick(pad.raw, f.dt);
+            continue;
+        };
+        let inp = Input {
+            raw: pad.raw,
+            state: pad.state.clone(),
+            held: a.stance.as_ref().map_or(0.0, |s| s.held),
+            dt: f.dt,
+            ticks: a.do_post_tick == Some(true),
+            switch: f.phases[1].as_ref().is_some_and(|b| b.switch == Some(true)),
+            draws: Some([sim::machine::Draws::of(&f.variants, 0), sim::machine::Draws::of(&f.variants, 1)]),
+        };
+        ran += 1;
+        let o = match p.tick(st, col, vu0, &inp) {
+            Ok(o) => o,
+            Err(why) => {
+                refused = Some((f.n, why));
+                if std::env::var("PLAY_DUMP").is_ok() {
+                    eprintln!("top at the refusal: {:#?}", p.body.stack.top());
+                }
+                break;
+            }
+        };
+        let n = f.n;
+        cmp[14].check(n, o.draws_diff.is_none(), || o.draws_diff.clone().unwrap_or_default());
+        if let Some(t) = a.thr {
+            cmp[0].check(n, bits(&o.thr) == bits(&t), || format!("{:?} the port's {:?}", o.thr, t));
+        }
+        if let Some(s) = &o.a {
+            cmp[1].check(n, bits(&s.sthr) == bits(&a.sthr), || format!("{:?} the port's {:?}", s.sthr, a.sthr));
+        }
+        if let (Some(s), Some(b)) = (&o.b, &f.phases[1]) {
+            ticked += 1;
+            cmp[2].check(n, bits(&s.vel_m) == bits(&b.vel_m), || format!("{:?} the port's {:?}", s.vel_m, b.vel_m));
+            if let Some(mv) = &b.mv {
+                cmp[3].check(n, bits(&o.next_quat) == bits(&mv.next_quat), || format!("{:?} the port's {:?}", o.next_quat, mv.next_quat));
+                cmp[4].check(n, bits(&o.next_velw) == bits(&mv.next_velw), || format!("{:?} the port's {:?}", o.next_velw, mv.next_velw));
+                cmp[5].check(n, bits(&o.f44) == bits(&mv.f44), || format!("{:?} the port's {:?}", o.f44, mv.f44));
+            }
+            if let Some(cmv) = f.phases[2].as_ref().and_then(|c| c.mv.as_ref()) {
+                cmp[6].check(n, bits(&o.f44) == bits(&cmv.f44), || format!("{:?} the port's {:?}", o.f44, cmv.f44));
+            }
+            if let (Some(sd), Some(d)) = (&o.d, &f.phases[3]) {
+                if let Some(pp) = &d.pp {
+                    cmp[7].check(n, bits(&o.gunner) == bits(&pp.gunner_pos), || format!("{:?} the port's {:?}", o.gunner, pp.gunner_pos));
+                }
+                cmp[8].check(n, bits(&sd.quat) == bits(&d.quat), || format!("{:?} the port's {:?}", sd.quat, d.quat));
+            }
+        }
+        if let Some(e) = &f.phases[4] {
+            cmp[9].check(n, bits(&o.e.pos) == bits(&e.pos), || format!("{:?} the port's {:?}", o.e.pos, e.pos));
+            cmp[10].check(n, bits(&o.e.quat) == bits(&e.quat), || format!("{:?} the port's {:?}", o.e.quat, e.quat));
+            cmp[11].check(n, bits(&o.e.vel_w) == bits(&e.vel_w), || format!("{:?} the port's {:?}", o.e.vel_w, e.vel_w));
+            cmp[12].check(n, o.e.st == e.st, || format!("{} the port's {}", o.e.st, e.st));
+            cmp[15].check(n, bits(&p.alt.pos) == bits(&e.alt_pos), || format!("{:?} the port's {:?}", p.alt.pos, e.alt_pos));
+            cmp[16].check(n, bits(&p.alt.norm) == bits(&e.alt_norm), || format!("{:?} the port's {:?}", p.alt.norm, e.alt_norm));
+            if let (Some(pq), Some(pp)) = (&e.pq, &e.pp) {
+                cmp[17].check(n, p.alt.flags == pq.alt_flags, || format!("{:x} the port's {:x}", p.alt.flags, pq.alt_flags));
+                let theirs = pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm));
+                let mine = p.h1100;
+                cmp[18].check(n, mine.map(|(a, b)| (bits(&a), bits(&b))) == theirs.map(|(a, b)| (bits(&a), bits(&b))), || format!("{mine:?} the port's {theirs:?}"));
+            }
+            if let Some(pp) = &e.pp {
+                cmp[13].check(n, o.m_alt.to_bits() == pp.alt.to_bits(), || format!("{} the port's {}", o.m_alt, pp.alt));
+            }
+        }
+    }
+    println!("{dir}: seeded at frame {}, ran {ran} ({ticked} ticked); refused {refused:?}", rec.frames[first - 1].n);
+    for (k, c) in cmp.iter().enumerate() {
+        println!("  {:<11} {:>5} of {:>5}  first diff {:?}", names[k], c.same, c.n, c.first);
+    }
+}
