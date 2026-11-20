@@ -26,6 +26,7 @@ pub mod aimap;
 pub mod alert;
 pub mod blend;
 pub mod body;
+pub mod camera;
 pub mod collide;
 pub mod ctrl;
 pub mod follow;
