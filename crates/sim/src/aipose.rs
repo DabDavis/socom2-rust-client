@@ -57,6 +57,55 @@ pub struct Inputs<'a> {
 
 thread_local! {
     static PARENTS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Lane S38: the swap's end not done (its negative control), and the gear poses SetPartAsGear takes.
+    static SWAP_OFF: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static GEAR: std::cell::Cell<[Option<([f32; 3], [f32; 4])>; 3]> = const { std::cell::Cell::new([None; 3]) };
+}
+
+/// Lane S38: the rifle's and the pistol's gear poses (`crate::pose::gear_of`) the swap's end takes for
+/// SetPartAsGear; unset, that part's pose is the record's (FED: `Report::gear_fed`).
+pub fn set_gear(g: [Option<([f32; 3], [f32; 4])>; 3]) {
+    GEAR.with(|c| c.set(g));
+}
+
+/// Lane S38: the swap's part events on `parts` -- a SetPartAsGear without the gear's pose (`set_gear` not called)
+/// takes the q line's pose of the part and clears its slot (fed: the count returned).
+fn apply_swap(parts: &mut Parts, q: &PoseLine, evs: Vec<crate::blend::PartEv>) -> R<usize> {
+    let mut fed = 0;
+    for e in evs {
+        if let crate::blend::PartEv::AsGear(item) = e
+            && parts.gear[item as usize].is_none()
+        {
+            let name = if item == 1 { "rifle" } else { "pistol" };
+            if let Some(id) = pose_id(parts, name)
+                && let Some(r) = q.parts.iter().find(|r| r.id as usize == id)
+                && let Some(p) = parts.parts.get_mut(id).and_then(|p| p.as_mut())
+            {
+                p.pos = r.pos;
+                p.rot = r.rot;
+                if p.node_t.is_some() {
+                    p.node_t = Some(p.pos);
+                    p.node_r = Some(p.rot);
+                }
+                let pid = p.id as usize;
+                parts.slots[pid] = None;
+                fed += 1;
+            }
+            continue;
+        }
+        parts.apply(e)?;
+    }
+    Ok(fed)
+}
+
+/// Lane S38's negative controls: `f` run with pieces of the swap not done -- `mask` 1 its start (ChangeToPistolMode at
+/// the push), 2 its blend's callback (the pistol's parenting), 4 its end (func_005A60D0 at the done); lane S36's
+/// parents-moved fallback (the record's frame) is not taken either while any is off.
+pub fn with_swap_off<T>(mask: u8, f: impl FnOnce() -> T) -> T {
+    SWAP_OFF.with(|c| c.set(mask));
+    let r = f();
+    SWAP_OFF.with(|c| c.set(0));
+    r
 }
 
 /// Lane S36's negative control: `f` run with the swap's part work not done (the free pose's weapons left as they
@@ -103,6 +152,14 @@ pub struct Report {
     pub parents_fed: usize,
     /// Lane S36: frames posed with a swap's blend on top (IsChangingWeapons: the weapon slots left alone).
     pub swapping: usize,
+    /// Lane S38: the swaps ended in the frame's Tick (a swap's blend done: func_005A60D0's part work ours), and the
+    /// SetPartAsGear poses taken from the record for want of the gear (`set_gear` not called).
+    pub swap_ends: usize,
+    pub gear_fed: usize,
+    /// Lane S38: the swaps begun standing still (the swap's blend pushed: ChangeToPistolMode(false) ours).
+    pub swap_starts: usize,
+    /// Lane S38: the swap blends' callbacks run in Tick (the pistol's parenting ours).
+    pub swap_callbacks: usize,
     pub parts_b: BTreeMap<usize, Parts>,
     pub parts_d: BTreeMap<usize, Parts>,
 }
@@ -373,13 +430,78 @@ pub fn run(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode) -
             // at-once arm or the swap overlay's event 5/6: the swap machine, not written for the AI) is the record's --
             // the q line's rifle (or pistol) parent moved -- FED, counted. Walker 6 at s34-refuseC frame 3329 (to its
             // pistol, standing: the rifle's parent 18 to 7)
+            // lane S38: the swap's end -- the swap's blend (53-55) on top after PreTick done in Tick (popped: the
+            // top after Tick another): its done arm calls func_005A60D0 -- played backwards (flag 0x20: the rifle's
+            // way) ChangeToRifleMode(false) (the rifle into the hand, slotted, inactive; the weapon's slot cleared) and
+            // the pistol as gear; else the rifle onto the lower spine, inactive, and SetPartAsGear on it (its gear's
+            // pose, its slot cleared). Walker 6 at s34-refuseC frame 3621 (54 to 18: the rifle unslotted)
+            if !PARENTS_KEPT.with(|c| c.get())
+                && SWAP_OFF.with(|c| c.get()) & 4 == 0
+                && let (Some(ta), Some(tb)) = (f.machine[0].as_ref().and_then(|k| k.stack.top()), f.machine[1].as_ref().and_then(|k| k.stack.top()))
+                && matches!(ta.anim_type, 53..=55)
+                && !matches!(tb.anim_type, 53..=55)
+            {
+                use crate::blend::{Hang, PartEv::*};
+                if parts.gear.iter().all(|g| g.is_none()) {
+                    parts.gear = GEAR.with(|c| c.get());
+                }
+                let evs = if ta.flags & 0x20 != 0 {
+                    vec![Hang(1, Hang::RHand), Slot(1, true), Inactive(1), NoWeapon, AsGear(2)]
+                } else {
+                    vec![Hang(1, Hang::Spinelo), Inactive(1), AsGear(1)]
+                };
+                rep.gear_fed += apply_swap(&mut parts, q, evs)?;
+                rep.swap_ends += 1;
+            }
+            // lane S38: the swap's start -- a swap's blend (53-55) pushed before the frame's PreTick ended (the last
+            // frame's end another on top, the `a` stack's top a swap's): func_005A64C0 standing still (or prone) calls
+            // ChangeToPistolMode(false) as it pushes it, either way -- the rifle onto the lower spine, kept in its slot,
+            // inactive; the weapon's slot cleared (to the pistol, func_0057D5E0 readies it: the kit's, no part). Walker 6
+            // at s34-refuseC frame 3329 (the push in the controller's PreTick, before the `a` line)
+            if !PARENTS_KEPT.with(|c| c.get())
+                && SWAP_OFF.with(|c| c.get()) & 1 == 0
+                && let (Some(tp), Some(ta)) = (prev_kd.and_then(|k| k.stack.top()), f.machine[0].as_ref().and_then(|k| k.stack.top()))
+                && !matches!(tp.anim_type, 53..=55)
+                && matches!(ta.anim_type, 53..=55)
+            {
+                use crate::blend::{Hang, PartEv::*};
+                for e in [Hang(1, Hang::Spinelo), Slot(1, true), Inactive(1), NoWeapon] {
+                    parts.apply(e)?;
+                }
+                rep.swap_starts += 1;
+            }
+            // lane S38: the swap blend's callback run in Tick (the `a` stack's top a swap's with its callback, the `b`
+            // stack's top the same blend without it: CBody's tick crossed its time -- 0.72, 0.82, 0.62 for 53-55, as
+            // func_00588BC0 set it at the push): forwards ParentPistolToRHandCallback (the pistol into the hand,
+            // slotted, inactive), backwards ParentPistolToRThighAsGearCallback (the pistol holstered on the thigh as
+            // gear). Walker 6 at s34-refuseC frame 3615 (54 forwards: the pistol into the hand)
+            if !PARENTS_KEPT.with(|c| c.get())
+                && SWAP_OFF.with(|c| c.get()) & 2 == 0
+                && let (Some(ta), Some(tb)) = (f.machine[0].as_ref().and_then(|k| k.stack.top()), f.machine[1].as_ref().and_then(|k| k.stack.top()))
+                && matches!(ta.anim_type, 53..=55)
+                && tb.anim_type == ta.anim_type
+                && ta.callback.is_some()
+                && tb.callback.is_none()
+            {
+                use crate::blend::{Hang, PartEv::*};
+                if parts.gear.iter().all(|g| g.is_none()) {
+                    parts.gear = GEAR.with(|c| c.get());
+                }
+                let evs = if ta.flags & 0x20 != 0 {
+                    vec![Hang(2, Hang::RThigh), Slot(2, false), Inactive(2), AsGear(2)]
+                } else {
+                    vec![Hang(2, Hang::RHand), Slot(2, true), Inactive(2)]
+                };
+                rep.gear_fed += apply_swap(&mut parts, q, evs)?;
+                rep.swap_callbacks += 1;
+            }
             let moved_to = |name: &str| -> Option<i32> {
                 let id = pose_id(&parts, name)?;
                 let pp = q.parts.iter().find(|r| r.id as usize == id)?.parent?;
                 let p = parts.parts.get(id)?.as_ref()?;
                 (p.parent != pp && p.node_t.is_some()).then_some(pp)
             };
-            if !PARENTS_KEPT.with(|c| c.get()) {
+            if !PARENTS_KEPT.with(|c| c.get()) && SWAP_OFF.with(|c| c.get()) == 0 {
                 use crate::blend::{Hang, PartEv::*};
                 let spinelo = pose_id(&parts, "spinelo").map(|x| x as i32);
                 let rhand = pose_id(&parts, "rhand").map(|x| x as i32);

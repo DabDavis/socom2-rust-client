@@ -554,7 +554,12 @@ pub fn process_altitude(hits: &[Hit], pos: &P, f: f32, node_y: f32, m: &Material
 /// along the slope, grown by gravity as the slope falls; the step down the slope, the ground found
 /// below each of the steps from 1 to 10 by 0.1 and the step's y taken to it (its material's
 /// FOOT_STEP_OFFSET over it). The slide's anim push (past a quarter of gravity) changes no step here.
-fn slide(i: &CnpIn, mut f44: P, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<P, &'static str> {
+fn slide(i: &CnpIn, f44: P, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<P, &'static str> {
+    slide_with(i, f44, d, m, col, vu0).map(|x| x.0)
+}
+
+/// Lane S38: [`slide`] with the slide's speed `m_1340` it leaves (an AI's slide, `crate::ai`, carries it).
+pub(crate) fn slide_with(i: &CnpIn, mut f44: P, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<(P, f32), &'static str> {
     let g = d.gravity;
     let mut m1340 = i.m_1340;
     if m1340 == 0.0 {
@@ -602,7 +607,7 @@ fn slide(i: &CnpIn, mut f44: P, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
         let y = h.pos[1] + m.ex(m.of_poly(h.material())).foot_step_offset;
         f44[1] = y - pos[1];
     }
-    Ok(f44)
+    Ok((f44, m1340))
 }
 
 /// `intersect2d` (int_shapes.cpp): where the vertical through `p` crosses the edge a-b in x and z.
@@ -656,7 +661,7 @@ pub fn edge_points(h: &Hit) -> Option<(P, P)> {
 
 /// `func_0054F330`: whether a ground hit stops the SEAL (its kind `m_bits28`, 4 with no polygon;
 /// kind 1 never; too steep: unless its edge drops under 4 for a SEAL not prone).
-fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: &Dyn) -> Result<bool, &'static str> {
+pub(crate) fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: &Dyn) -> Result<bool, &'static str> {
     let kind = if flags == 0 { 4 } else { (flags >> 28) & 7 };
     if kind == 1 {
         return Ok(false);

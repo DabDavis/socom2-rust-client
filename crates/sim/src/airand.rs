@@ -986,7 +986,15 @@ pub struct FrameDraws {
 /// tick's place in the stream and its steps. `gate` None computes the paths and rolls only (the firing path's
 /// gate fed from the record, as [`check`]). Frames with no AttackTick draw are left out.
 pub fn frame_draws(log: &str, gate: Option<&GateCtx>) -> Vec<FrameDraws> {
-    let r = check_gate(log, Neg::default(), gate);
+    frame_draws_from(log, gate, None)
+}
+
+/// Lane S38 (the mission lane's request): [`frame_draws`] with the stream starting from a given 64-bit LCG state
+/// (`state`: the word [`Lcg`] holds -- the state BEFORE the log's first `[rand]` draw), for a log made without the
+/// `[rand] seed` line or cut from the middle of a run. `None` is [`frame_draws`] (state 0 until a `seed` line). A
+/// `[rand] seed <n>` or `[rand] state <hex>` line in the log re-seeds where it comes.
+pub fn frame_draws_from(log: &str, gate: Option<&GateCtx>, state: Option<u64>) -> Vec<FrameDraws> {
+    let r = check_gate_from(log, Neg::default(), gate, state);
     let mut out: Vec<FrameDraws> = Vec::new();
     for t in r.tick_draws {
         if t.ours + t.fed == 0 {
@@ -1001,6 +1009,12 @@ pub fn frame_draws(log: &str, gate: Option<&GateCtx>) -> Vec<FrameDraws> {
         f.ticks.push(t);
     }
     out
+}
+
+/// Lane S38: a `[rand] state` line's word -- hex, with or without `0x`.
+pub fn parse_state(w: Option<&str>) -> Option<u64> {
+    let w = w?;
+    u64::from_str_radix(w.strip_prefix("0x").unwrap_or(w), 16).ok()
 }
 
 /// Replay a record's stream and its At lines.
@@ -1035,13 +1049,18 @@ fn l_stack(t: &[&str]) -> Option<Vec<i32>> {
 /// func_005658D0, the aim's dot and the timer's reach ours, the pursuit's and func_00565D30's chances drawn
 /// here and held to the state pushed (`Q`) and the fire mode set (`Aw`'s `fm`).
 pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
+    check_gate_from(log, neg, gate, None)
+}
+
+/// Lane S38: [`check_gate`] from a given LCG state (see [`frame_draws_from`]).
+pub fn check_gate_from(log: &str, neg: Neg, gate: Option<&GateCtx>, state: Option<u64>) -> Report {
     let mut r = Report::default();
     let mut ctx: std::collections::BTreeMap<u32, SealCtx> = Default::default();
     // lane S32: the draws since the last first placement (the LCG before each; the last four kept) and the
     // constructor's words computed per SEAL
     let mut win: std::collections::VecDeque<Lcg> = Default::default();
     let mut made: std::collections::BTreeMap<u32, Trigger> = Default::default();
-    let mut g = Lcg(0);
+    let mut g = Lcg(state.unwrap_or(0));
     // the draws since the last At line: (value, the LCG state before it)
     let mut pending: Vec<(i32, Lcg)> = Vec::new();
     let mut subs: Vec<(SubLine, usize)> = Vec::new();
@@ -1054,6 +1073,14 @@ pub fn check_gate(log: &str, neg: Neg, gate: Option<&GateCtx>) -> Report {
             if t.first() == Some(&"seed") {
                 if let Some(s) = t.get(1).and_then(|x| x.parse::<u32>().ok()) {
                     g = Lcg::srand(s);
+                }
+                continue;
+            }
+            // lane S38: `[rand] state <hex>` -- the LCG's whole 64-bit state (before the next draw), as a mission side
+            // writes it when it hands over a stream it did not seed here
+            if t.first() == Some(&"state") {
+                if let Some(s) = parse_state(t.get(1).copied()) {
+                    g = Lcg(s);
                 }
                 continue;
             }
@@ -1770,6 +1797,14 @@ pub fn check_sensors(log: &str, k: &SensorConsts, neg: ReactNeg) -> SensorReport
             if t.first() == Some(&"seed") {
                 if let Some(s) = t.get(1).and_then(|x| x.parse::<u32>().ok()) {
                     g = Lcg::srand(s);
+                }
+                continue;
+            }
+            // lane S38: `[rand] state <hex>` -- the LCG's whole 64-bit state (before the next draw), as a mission side
+            // writes it when it hands over a stream it did not seed here
+            if t.first() == Some(&"state") {
+                if let Some(s) = parse_state(t.get(1).copied()) {
+                    g = Lcg(s);
                 }
                 continue;
             }

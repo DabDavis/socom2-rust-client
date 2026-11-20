@@ -20,6 +20,9 @@
 //! (func_005582C0, level 4: ours, its cell GetLocation's); walker 23's stamp at 4135 the recovery's push inside
 //! func_00556370 (its reset the tick's own, not a second one before it); walker 7's place at 5199 the repel asked of
 //! the cell's own map (map 5: the first map's cell had been asked). Each with a negative control.
+//! Lane S38: s36-refuse{C,D} held to their end -- teammate 4 prone at 3861 slides down a steep last ground
+//! (HandleSliding, `ai::Ground`: the slide's y through sim::collide, m_1340 carried ours); the down probe's hits ours
+//! (the record's set at our place, Collide::batch); controls: HandleSliding left out, the probe from the unstepped place.
 mod common;
 use sim::{ai, aimap};
 
@@ -43,7 +46,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s35-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC@3861", "s36-refuseD@3861"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s35-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC", "s36-refuseD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -65,6 +68,15 @@ fn ai_brain_drive() {
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let maps = aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps");
+    // lane S38: the world's ground for HandleSliding (the slide's hits sim::collide's); AI_GROUND=0 leaves it out
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    let mats = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()).expect("materials");
+    let ground = std::env::var("AI_GROUND").map_or(true, |v| v != "0").then(|| {
+        let mut col = sim::collide::Collide::new(&world, &eng.assets);
+        col.materials = Some(&mats);
+        ai::Ground { col: std::cell::RefCell::new(col), mats: &mats, dy: sim::step::dynamics(&mut files).expect("dynamics.rdr") }
+    });
     let brain = ai::Brain {
         maps: &maps,
         ladder_anims: ai::Brain::ladder_anims(&ovl.ftscore).expect("the climb's anims"),
@@ -88,6 +100,7 @@ fn ai_brain_drive() {
         holds: None,
         stamps: None,
         pins: None,
+        ground: ground.as_ref(),
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     let c = ai::Consts::new(&ovl.zsealetc).expect("the AI's tunings");
@@ -96,6 +109,9 @@ fn ai_brain_drive() {
     let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
     let along = f32::from_le_bytes(ovl.ftscore.at(0x3F3430, 4).expect("OVL1").try_into().unwrap());
+    // lane S38: the gear poses a swap's end takes on the pose (SetPartAsGear: character.rdr's rifle and pistol)
+    let crdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
+    sim::aipose::set_gear(sim::pose::gear_of(&gamez::chars::Characters::open(&crdr, &mut gamez::chars::BodyIds::default())));
     let mut pins_parted: Option<bool> = None;
     let mut failed = Vec::new();
     let mut s25_parted: std::collections::BTreeMap<&str, bool> = Default::default();
@@ -246,6 +262,21 @@ fn ai_brain_drive() {
             }
             // lane S29: RouteLegBack in a PathFollowTick (func_0056C080 zeroes m_leg_dot: the next leg's pass test off)
             println!("{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}; on a plan copied in the frame (lane S36) {}; the ground's down probe (lane S36) missed {} (no last ground {}), not at our place {}; repels on another map {}; FollowRouteBacks before the move {}", d.pft_popped, d.pft_plan_copies, d.ground_misses, d.ground_miss_unplaced, d.ground_unprobed, d.repelled_other_map, d.follow_route_backs);
+            // lane S38: HandleSliding's slide down a steep ground, the slide's speed m_1340 carried ours
+            println!(
+                "{dir} seal {id}: HandleSliding (lane S38) slides {}; m_1340 ours {} (fed {} first {:?}); refused {:?}",
+                d.ground_slides, d.m1340_same, d.m1340_fed, d.m1340_first_diff, d.ground_slide_refused
+            );
+            println!(
+                "{dir} seal {id}: the down probe's hits (lane S38) ours {} as the record's count {} first {:?}; fed {}",
+                d.probes_ours, d.probes_same, d.probe_first_diff, d.probes_fed
+            );
+            if d.probes_same != d.probes_ours || d.probes_fed != 0 {
+                failed.push(format!("{dir} seal {id}: the down probe {}/{} first {:?} fed {}", d.probes_same, d.probes_ours, d.probe_first_diff, d.probes_fed));
+            }
+            if d.m1340_fed != 0 || d.ground_slide_refused.is_some() {
+                failed.push(format!("{dir} seal {id}: the slide's speed fed {} first {:?}, refused {:?}", d.m1340_fed, d.m1340_first_diff, d.ground_slide_refused));
+            }
             if d.ground_miss_unplaced != 0 {
                 failed.push(format!("{dir} seal {id}: {} ground misses with no last ground", d.ground_miss_unplaced));
             }
@@ -279,6 +310,8 @@ fn ai_brain_drive() {
                 ("the down probe's miss not answered (lane S36)", d.ground_misses, ai::Neg { ground_miss_kept: true, ..Default::default() }),
                 ("the repel asked of the first map (lane S36)", d.repelled_other_map, ai::Neg { repel_first_map: true, ..Default::default() }),
                 ("the alert tick's FollowRouteBack not done before the move (lane S36)", d.follow_route_backs, ai::Neg { follow_step_ignored: true, ..Default::default() }),
+                ("HandleSliding left out (lane S38)", d.ground_slides, ai::Neg { ground_slide_off: true, ..Default::default() }),
+                ("the down probe asked from the place before the step (lane S38)", d.ground_misses, ai::Neg { probe_unstepped: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;
@@ -365,6 +398,7 @@ fn ai_brain_drive() {
                 holds: None,
                 stamps: None,
                 pins: None,
+                ground: brain.ground,
             };
             let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b2));
             println!(
@@ -387,6 +421,7 @@ fn ai_brain_drive() {
                 holds: None,
                 stamps: None,
                 pins: None,
+                ground: brain.ground,
             };
             let n3 = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&b3));
             println!(

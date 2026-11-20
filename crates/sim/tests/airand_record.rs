@@ -55,6 +55,8 @@ fn airand_record() {
     let mut failed = Vec::new();
     let mut parted = std::collections::BTreeMap::<&str, bool>::new();
     let mut refusals = 0usize;
+    // lane S38: frame_draws_from checked on the first record
+    let mut state_checked = false;
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
             assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "{dir}: no run.log (SIM_ALLOW_SKIP=1 to skip)");
@@ -115,6 +117,53 @@ fn airand_record() {
             println!("{dir}: frame_draws (lane S34, the mission lane's API) -- frames {} ticks with draws {ticks}: ours {ours} fed {fed}", fd.len());
             if ours != r.count.ours || fed < r.count.fed {
                 failed.push(format!("{dir}: frame_draws ours {ours} fed {fed}, the report's {:?}", r.count));
+            }
+            // lane S38 (the mission lane's request): the stream started from a given 64-bit state -- the log cut at
+            // its middle frame, the LCG's state before the tail's first draw stepped here from the seed;
+            // frame_draws_from on the tail, and frame_draws on the tail behind a `[rand] state <hex>` line, give every
+            // tail tick of the whole log's (its place less the draws before the cut). Control: the state one step on
+            if !state_checked {
+                state_checked = true;
+                let mid = fd.get(fd.len() / 2).map_or(0, |f| f.frame);
+                let cut = log.find(&format!("\n[sim] F {mid} ")).map_or(0, |i| i + 1);
+                let (head, tail) = log.split_at(cut);
+                let mut g = sim::ai::Lcg(0);
+                let mut before = 0u64;
+                for l in head.lines() {
+                    let Some(rest) = l.strip_prefix("[rand] ") else { continue };
+                    let t: Vec<&str> = rest.split_whitespace().collect();
+                    if t.first() == Some(&"seed") {
+                        if let Some(sd) = t.get(1).and_then(|x| x.parse::<u32>().ok()) {
+                            g = sim::ai::Lcg::srand(sd);
+                        }
+                    } else if t.last().and_then(|x| x.parse::<i32>().ok()).is_some() {
+                        g.rand();
+                        before += 1;
+                    }
+                }
+                let want: Vec<airand::TickDraws> = fd.iter().filter(|f| f.frame >= mid).flat_map(|f| f.ticks.iter().cloned()).map(|mut t| {
+                    t.start -= before;
+                    t
+                }).collect();
+                let flat = |v: Vec<airand::FrameDraws>| v.into_iter().flat_map(|f| f.ticks).collect::<Vec<_>>();
+                let from = flat(airand::frame_draws_from(tail, Some(&gc), Some(g.0)));
+                let lined = flat(airand::frame_draws(&format!("[rand] state {:x}\n{tail}", g.0), Some(&gc)));
+                let same = |a: &[airand::TickDraws]| a.iter().zip(&want).filter(|(x, y)| x == y).count();
+                let first = |a: &[airand::TickDraws]| a.iter().zip(&want).find(|(x, y)| x != y).map(|(x, _)| (x.frame, x.id));
+                let rs = airand::check_gate_from(tail, Neg::default(), Some(&gc), Some(g.0));
+                let rn = airand::check_gate_from(tail, Neg::default(), Some(&gc), Some({
+                    let mut x = sim::ai::Lcg(g.0);
+                    x.rand();
+                    x.0
+                }));
+                println!(
+                    "{dir}: frame_draws_from (lane S38) -- cut at frame {mid} after {before} draws, state {:#x}: ticks {}/{} (from), {}/{} (the state line) first {:?} {:?}; the stream broken {} | negative control (the state one step on): broken {} of {}",
+                    g.0, same(&from), want.len(), same(&lined), want.len(), first(&from), first(&lined), rs.stream_broken, rn.stream_broken, rn.draws
+                );
+                if from.len() != want.len() || lined.len() != want.len() || same(&from) != want.len() || same(&lined) != want.len() || rs.stream_broken != 0 {
+                    failed.push(format!("{dir}: frame_draws_from parts from frame_draws (first {:?} {:?}, broken {})", first(&from), first(&lined), rs.stream_broken));
+                }
+                *parted.entry("the stream's start state one step on (lane S38)").or_default() |= rn.stream_broken != 0;
             }
         }
         // (a refused tick -- a HOLD on top: func_00607830 reads the hold's flags, untraced -- keeps the record's

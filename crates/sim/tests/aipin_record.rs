@@ -19,6 +19,9 @@
 //! parts at 1401 on its rifle part's place (open: left out of the default ids).
 //! Lane S35: s35-meet in place of s30-meet (s30-meet's command with the teammates 3-5 posed too: the same 57 of 57
 //! steps of walker 7, the teammates' pins vacuous -- no turn in place gated).
+//! Lane S38: the swap whole -- its start (the swap blend pushed before PreTick's end: ChangeToPistolMode), its blend's
+//! callback in Tick (the pistol's parenting) and its end (func_005A60D0 at the blend's done) ours, nothing fed; s34-refuseC
+//! in the defaults whole (walker 6: 3329, 3615, 3621); a control for each piece (`aipose::with_swap_off`).
 mod common;
 use sim::aipose::{self, Mode};
 use sim::record;
@@ -42,7 +45,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 #[test]
 fn aipin_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s35-meet", "s34-refuseC@3621", "s36-refuseC"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+    let recs = std::env::var("SOCOM_AIPIN_REC").unwrap_or_else(|_| ["s35-meet", "s34-refuseC", "s36-refuseC"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AIPIN_IDS")
         .unwrap_or_else(|_| "3,4,5,6,7".into())
         .split(',')
@@ -67,6 +70,10 @@ fn aipin_record() {
     let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
     let along = f32::from_le_bytes(ovl.ftscore.at(0x3F3430, 4).expect("OVL1").try_into().unwrap());
+    // lane S38: the gear poses the swap's end takes (SetPartAsGear: character.rdr's rifle and pistol)
+    let rdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
+    let chars = gamez::chars::Characters::open(&rdr, &mut gamez::chars::BodyIds::default());
+    aipose::set_gear(sim::pose::gear_of(&chars));
     let mut total = 0;
     for spec in recs.split(':') {
         let (dir, stop) = split_stop(spec);
@@ -102,6 +109,26 @@ fn aipin_record() {
                     r.parents_fed, rk.same, rk.n, rk.first.iter().flatten().map(|x| x.0).min()
                 );
                 assert!(rk.same != rk.n || !rk.refused.is_empty(), "SEAL {id}: the reparent's control agrees");
+            }
+            // lane S38: the swap's start, its blend's callback and its end ours (nothing of the swap fed); controls: each
+            // not done (lane S36's fallback off too) -- each parts at its own frame
+            if r.swap_ends + r.swap_starts + r.swap_callbacks > 0 {
+                println!(
+                    "{dir} SEAL {id}: the swap's start ours {} times, its callback {}, its end {} (gear fed {}; the reparent still fed {})",
+                    r.swap_starts, r.swap_callbacks, r.swap_ends, r.gear_fed, r.parents_fed
+                );
+                assert_eq!(r.gear_fed, 0, "SEAL {id}: the gear's pose fed");
+                for (mask, what, ran) in [(1u8, "start", r.swap_starts), (2, "callback", r.swap_callbacks), (4, "end", r.swap_ends)] {
+                    if ran == 0 {
+                        continue;
+                    }
+                    let rk = aipose::with_swap_off(mask, || aipose::run(&rec, &inp, &mut vu0, Mode::Free));
+                    println!(
+                        "{dir} SEAL {id}: negative control (the swap's {what} not done): stages {:?} of {:?}, first {:?}",
+                        rk.same, rk.n, rk.first.iter().flatten().map(|x| x.0).min()
+                    );
+                    assert!(rk.same != rk.n || !rk.refused.is_empty(), "SEAL {id}: the swap {what}'s control agrees");
+                }
             }
             let check = |p: &aipose::Pins| {
                 let (mut n, mut same, mut first) = (0, 0, None);
