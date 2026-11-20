@@ -1194,6 +1194,8 @@ pub struct Frame {
     /// lane S36: the frame's down probes (`[di] B` lines with no tip: the ground's, SEAL by SEAL) -- their tail's x
     /// and z bits and their hit count
     pub downs: Vec<(u32, u32, usize)>,
+    /// lane S38: those probes' sets as the record asked them (`downs`' order): the tail, the region mask
+    pub down_sets: Vec<Option<crate::collide::Set>>,
 }
 
 /// The `[ai]` and `[rand]` lines of a record.
@@ -1275,6 +1277,7 @@ pub fn parse(log: &str) -> AiRecord {
                     (t.get(ti + 1).and_then(|x| hexf(x)), t.get(ti + 3).and_then(|x| hexf(x)), t.get(ni + 1).and_then(|x| x.parse().ok()))
             {
                 f.downs.push((x.to_bits(), z.to_bits(), n));
+                f.down_sets.push(crate::collide::parse_di(line, false).map(|d| d.set));
             }
             continue;
         }
@@ -1912,11 +1915,37 @@ pub struct DriveReport {
     pub slide_pushes: usize,
     pub slide_starts: [usize; 2],
     pub slide_refused: usize,
+    /// lane S38: HandleSliding (OVL2 0x54EDF0) on the step, [`Brain::ground`]: frames the last ground stopped
+    /// the SEAL (func_0054F330: the slide's step ours, its height through `sim::collide`), the slide's speed
+    /// `m_1340` carried ours -- frames it agreed with the next `a` line's, frames it was taken from it (fed) and
+    /// the first difference -- and the frames the slide could not be made (no ground polygon found, the
+    /// world's refusal)
+    pub ground_slides: usize,
+    pub m1340_same: usize,
+    pub m1340_fed: usize,
+    pub m1340_first_diff: Option<(usize, String)>,
+    pub ground_slide_refused: Option<(usize, &'static str)>,
+    /// lane S38: the ground's down probes (func_005B0420) answered by `sim::collide` (with [`Brain::ground`]): those
+    /// asked, their hit counts as the record's, the first difference, and those left to the record (fed: its set
+    /// not parsed)
+    pub probes_ours: usize,
+    pub probes_same: usize,
+    pub probe_first_diff: Option<(usize, String)>,
+    pub probes_fed: usize,
+}
+
+/// Lane S38: the world's collision and the mission's materials and dynamics, for the AI's step's ground
+/// (HandleSliding's ground hits: `crate::step`'s slide over `crate::collide`). The collision is mutable
+/// state (its walk), behind a cell so a [`Brain`] stays a set of shared references.
+pub struct Ground<'w> {
+    pub col: std::cell::RefCell<crate::collide::Collide<'w>>,
+    pub mats: &'w crate::material::Materials,
+    pub dy: crate::step::Dyn,
 }
 
 /// What the brain reads beyond the record: the AI map, the climb's anim types (OVL1
 /// data_003DEF40/50/60).
-pub struct Brain<'a> {
+pub struct Brain<'a, 'g> {
     pub maps: &'a crate::aimap::AiMaps,
     pub ladder_anims: [i32; 3],
     /// data_0064FD18 / 0064FD20 (OVL2): the AI map's repel range and its push's cap
@@ -1945,6 +1974,8 @@ pub struct Brain<'a> {
     /// record made with `PLAT_POSE_TRACE=2`), by frame; None (a record without the pose trace) takes the `c`
     /// line's step on the pin's frames, as lane S27 did
     pub pins: Option<&'a std::collections::BTreeMap<usize, [f32; 3]>>,
+    /// lane S38: the world's ground for HandleSliding ([`Ground`]); None leaves the step unslid
+    pub ground: Option<&'a Ground<'g>>,
 }
 
 /// Lane S17: a written piece of the brain turned back into what it replaced, each a negative control
@@ -2006,9 +2037,13 @@ pub struct Neg {
     pub repel_first_map: bool,
     /// lane S36: the alert tick's follow step (FollowRouteBack) not done before the move
     pub follow_step_ignored: bool,
+    /// lane S38: HandleSliding left out (the step not slid down a ground too steep)
+    pub ground_slide_off: bool,
+    /// lane S38: the down probe asked from the place before the step (the frame's start) in place of ours after it
+    pub probe_unstepped: bool,
 }
 
-impl Brain<'_> {
+impl Brain<'_, '_> {
     pub fn repel(zsealetc: &overlay::Overlay) -> Option<[f32; 2]> {
         let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
         Some([w(0x0064_FD18)?, w(0x0064_FD20)?])
@@ -2059,6 +2094,8 @@ pub fn drive_with(
     let mut slide_timer: Option<f32> = None;
     // lane S25: the body's push m_1350 carried frame to frame (Tick's run-down)
     let mut m1350: Option<[f32; 3]> = None;
+    // lane S38: the slide's speed m_1340 (HandleSliding's), ours from the first frame's `a` line
+    let mut m1340: Option<f32> = None;
     // lane S27: the velW this side stepped the last frame with (m_next_velw: Apply(velM) and the slide's push), and
     // whether the last frame's `b` line had the 0x3DEF08 anim (the dive) on
     let mut last_velw: Option<[f32; 3]> = None;
@@ -2901,10 +2938,10 @@ pub fn drive_with(
                 r.step_moved += 1;
             }
             // lane S21: the slide's fudge velW added to m_next_velw before the step (ComputeNextPosition)
-            let nv = match slide_push {
-                Some(v) => [nv[0] + v[0], nv[1] + v[1], nv[2] + v[2]],
-                None => nv,
-            };
+            // (lane S38: m_fudge_velW is added whether or not a slide set it -- a zero push turns the apply's -0.0 into
+            // +0.0, as the port's step: walker 6 at s34-refuseC frame 2719, CollidePlayers' input y)
+            let v = slide_push.unwrap_or([0.0; 3]);
+            let nv = [nv[0] + v[0], nv[1] + v[1], nv[2] + v[2]];
             let mut f44 = nv.map(|x| x * f.dt);
             let nv_prev = last_velw.replace(nv);
             // lane S27: func_0054EA80, the foot pinned through a turn in place (ComputeNextPosition's: the
@@ -3022,6 +3059,97 @@ pub fn drive_with(
                 m1350 = Some(m);
             }
             last_ef08 = ibw & ib::EF08 != 0;
+            // lane S38: HandleSliding (OVL2 0x54EDF0, ComputeNextPosition's unless climbing over) -- on the ground
+            // (not airborne: the `b` line's pq) whose last altitude stops the SEAL (func_0054F330: too steep, and
+            // prone or its edge dropping 4 or more; or a stopping kind), the slide: begun from the velocity across
+            // the slope (m_1340 0), grown by gravity, the step's x and z down the slope and its y to the ground
+            // found below (`crate::step`'s slide, the hits `sim::collide`'s); off such ground the speed cleared (a
+            // landing off it changes no step). Teammate 4 prone at s36-refuseC frame 3861 (a steep polygon,
+            // normal y 0.455: the port's step y -0.81). The slide's speed carried ours, checked against the `a` line
+            if let Some(gd) = brain.and_then(|b| b.ground) {
+                let rec = a.pp.as_ref().map(|p| p.m_1340);
+                let cur = match (m1340, rec) {
+                    (Some(o), Some(v)) if o.to_bits() != v.to_bits() => {
+                        r.m1340_fed += 1;
+                        r.m1340_first_diff.get_or_insert((f.n, format!("ours {o}, the a line's {v}")));
+                        v
+                    }
+                    (Some(o), Some(_)) => {
+                        r.m1340_same += 1;
+                        o
+                    }
+                    (None, v) => v.unwrap_or(0.0),
+                    (Some(o), None) => o,
+                };
+                let mut next = cur;
+                let b_air = b.pq.as_ref().is_some_and(|q| q.airborne);
+                if ibw & ib::CLIMB_OVER == 0 && !b_air && !brain.is_some_and(|b| b.neg.ground_slide_off) {
+                    next = 0.0;
+                    if let Some(bq) = b.pq.as_ref()
+                        && (bq.alt_flags != 0 || b.alt_norm != [0.0; 3])
+                    {
+                        let mut col = gd.col.borrow_mut();
+                        // the altitude's polygon found again (the vertical through its point, its hit there)
+                        let mut q = crate::collide::Set {
+                            word0: 2,
+                            tail: b.alt_pos,
+                            tip: b.alt_pos,
+                            buf: 256,
+                            mask: u32::MAX,
+                            ignore: None,
+                            hits: vec![],
+                        };
+                        col.altitude(vu0, &mut q, std::ptr::null());
+                        let found = q.hits.iter().find(|h| bits3(&h.pos) == bits3(&b.alt_pos) && h.flags == bq.alt_flags);
+                        match crate::step::ground_stops(bq.alt_flags, &b.alt_norm, found, b.st, &gd.dy) {
+                            Ok(true) => {
+                                let ci = crate::step::CnpIn {
+                                    pos: [here[0], b.pos[1], here[2]],
+                                    f44,
+                                    dt: f.dt,
+                                    st: b.st,
+                                    ib: ibw,
+                                    airborne: false,
+                                    m_1340: cur,
+                                    m_1350: [0.0; 3],
+                                    m_2e0: f.dt,
+                                    alt_flags: bq.alt_flags,
+                                    alt_pos: b.alt_pos,
+                                    alt_norm: b.alt_norm,
+                                    hit_1100: None,
+                                    hit_1120: false,
+                                    animset_44d410: false,
+                                    vel_w: b.vel_w,
+                                    m_1344: bq.m_1344,
+                                    wall_ray: None,
+                                    wall_tail: [0.0; 3],
+                                    top_flags: 0,
+                                    ws: None,
+                                    firepos: [0.0; 3],
+                                };
+                                match crate::step::slide_with(&ci, f44, &gd.dy, gd.mats, &mut col, vu0) {
+                                    Ok((s, m)) => {
+                                        r.ground_slides += 1;
+                                        f44 = s;
+                                        next = m;
+                                    }
+                                    Err(why) => {
+                                        r.ground_slide_refused.get_or_insert((f.n, why));
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(why) => {
+                                r.ground_slide_refused.get_or_insert((f.n, why));
+                            }
+                        }
+                    }
+                } else if ibw & ib::CLIMB_OVER == 0 && b_air && ibw & ib::EAD8 != 0 {
+                    // airborne under the slide's anim: popped, the speed cleared
+                    next = 0.0;
+                }
+                m1340 = Some(next);
+            }
             if (a.pos[0] + f44[0]).to_bits() == e.pos[0].to_bits() && (a.pos[2] + f44[2]).to_bits() == e.pos[2].to_bits() {
                 r.step_same += 1;
             }
@@ -3056,6 +3184,13 @@ pub fn drive_with(
                     }
                     Err(_) => r.coll_refused += 1,
                 }
+            }
+            // lane S38: func_005483D0's tail (PrePostTick): a step not falling and under 0.01 up ends the slide
+            if let Some(m) = m1340.as_mut()
+                && !(f44[1] < 0.0)
+                && f44[1] < 0.01
+            {
+                *m = 0.0;
             }
             let mut np = [here[0] + f44[0], e.pos[1], here[2] + f44[2]];
             // ComputeNextPosition's tail with m_do_aimap_collide (lane S7): the AI map's repel from
@@ -3092,10 +3227,43 @@ pub fn drive_with(
         // (m_last_altitude.m_pos); hitting, that ground kept. Walker 6 at s34-refuseC frame 4263 (stepped off
         // the road's region: back to its place before the step)
         if let Some(np) = pos.as_mut() {
-            let probe = by_n.get(&f.n).and_then(|af| af.downs.iter().find(|d| d.0 == np[0].to_bits() && d.1 == np[2].to_bits()));
-            match probe {
+            let probe = by_n.get(&f.n).and_then(|af| {
+                let k = af.downs.iter().position(|d| d.0 == np[0].to_bits() && d.1 == np[2].to_bits())?;
+                Some((af.downs[k], af.down_sets.get(k).and_then(|x| x.as_ref())))
+            });
+            // lane S38: the probe's hits ours (`sim::collide`'s batch on the record's set: its tail -- our place, its
+            // height the record's -- and its region mask), held to the record's count; the world without the SEALs
+            let probe = match (probe, brain.and_then(|b| b.ground)) {
+                (Some((d, Some(set))), Some(gd)) => {
+                    let mut s = set.clone();
+                    s.tail = [np[0], s.tail[1], np[2]];
+                    if brain.is_some_and(|b| b.neg.probe_unstepped) {
+                        s.tail = [here[0], s.tail[1], here[2]];
+                    }
+                    gd.col.borrow_mut().batch(vu0, std::slice::from_mut(&mut s), &[std::ptr::null()]);
+                    r.probes_ours += 1;
+                    if s.hits.len() == d.2 {
+                        r.probes_same += 1;
+                    } else {
+                        r.probe_first_diff.get_or_insert((f.n, format!("ours {} hits, the record's {}", s.hits.len(), d.2)));
+                    }
+                    Some((d.0, d.1, s.hits.len()))
+                }
+                (Some((d, _)), _) => {
+                    if brain.is_some_and(|b| b.ground.is_some()) {
+                        r.probes_fed += 1;
+                    }
+                    Some(d)
+                }
+                (None, _) => None,
+            };
+            match probe.as_ref() {
                 Some(&(_, _, 0)) if !brain.is_some_and(|b| b.neg.ground_miss_kept) => {
                     r.ground_misses += 1;
+                    // (and the slide's speed cleared: func_005B0420's m_1340 = 0)
+                    if m1340.is_some() {
+                        m1340 = Some(0.0);
+                    }
                     match last_ground {
                         Some(g) => {
                             np[0] = g[0];
