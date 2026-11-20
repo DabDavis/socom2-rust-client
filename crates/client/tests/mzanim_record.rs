@@ -54,6 +54,8 @@ struct Run {
     st: client::mzanim::Stats,
     motion_on: bool,
     ai: Option<client::aidraws::AiDraws>,
+    i: client::mzanim::IStats,
+    fx: Option<[f32; 16]>,
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -95,6 +97,10 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         m.set_playlists(client::jukebox::load(&mut files, "m51").ok()?);
         // lane M16: the AI's AttackTick draws computed (a record with the AI's trace)
         m.ai = ai_draws(&log, &mut files, &ovl.zsealetc);
+        // lane M17: PLAYER_INDOORS's ground probe (computed on a record with the player's altitude lines)
+        m.altitude = client::mzanim::disc_altitude(&mut files, "m51", &ovl.ftscore);
+        // lane M17: the mission's cameras (HUD_TRIGGER_MISSION_CAM computed)
+        m.missioncams = client::mzanim::mission_cams(&mut files, "m51").ok()?;
     }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
@@ -138,6 +144,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         st: Default::default(),
         motion_on: false,
         ai: None,
+        i: Default::default(),
+        fx: None,
     };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
@@ -176,6 +184,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     r.st = m.stats.clone();
     r.motion_on = m.motion_on;
     r.ai = m.ai.take();
+    r.i = m.istats.clone();
+    r.fx = m.camera_effects();
     Some(r)
 }
 
@@ -483,7 +493,11 @@ fn mzanim_shells() {
         // (hwowner, lane M15: a SEAL's ripple bound by the old [ms] Hw owner, not its [ms] Aa node)
         // (rangenode, lane M16: RANGE_TEST's ends without their nodes -- the shell eject's camera test)
         // (srcidle, lane M13's: a done anim's going source not keeping it running -- moved here by lane M16)
-        for nc in ["randplace", "nowalls", "hwowner", "rangenode", "srcidle"] {
+        // (mcamnoskip, lane M17: HudTick's cross skip not holding the mission camera three frames --
+        // rec23s's front end skips m51bs)
+        println!("{d}: lane M17: HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {}, cross skips {}", r.i.mcam, r.i.mcam_cleared, r.i.mcam_skips);
+        assert!(r.i.mcam.0 > 0 && r.i.mcam.3 > 0 && r.i.mcam_skips > 0, "{d}: the mission camera");
+        for nc in ["randplace", "nowalls", "hwowner", "rangenode", "srcidle", "mcamnoskip"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
@@ -545,6 +559,29 @@ fn mzanim_ai() {
         );
         assert!(rc.anchors.1 == 0 && rc.values_bad == 0 && rc.overlay.1 == 0 && rc.gaps_bad == 0, "{d}: the stream rebuilt");
         assert!(z.ai_ours > 0 && z.ai_split_bad == 0 && ai.nd_diff == 0, "{d}: the AI's draws");
+        // lane M17: camera_jiggle on the player's camera_effects node, PLAYER_INDOORS (the body's
+        // m_inside from its altitude polygon) and CAMERA_INDOORS (the camera's ground) computed
+        let i = &r.i;
+        println!(
+            "{d}: lane M17: PLAYER_INDOORS + CAMERA_INDOORS computed {} (altitude hits found {}, not {}; inside bits taken {}; walks with the player inside {}, the camera {}); HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {}; camera_effects at the end {:?}",
+            i.ticks, i.alt_found, i.alt_missing, i.taken, i.inside_frames, i.cam_inside_frames, i.mcam, i.mcam_cleared, r.fx
+        );
+        assert!(i.ticks > 0 && i.inside_frames > 0 && i.cam_inside_frames > 0 && r.fx.is_some(), "{d}: the indoors tests and the camera's effects node");
+        assert!(i.mcam.0 > 0 && i.mcam.3 > 0 && i.mcam.2 == 0, "{d}: the mission cameras");
+        println!("{d}: lane M17: LIGHT computed {}", i.light_ticks);
+        assert!(i.light_ticks > 0, "{d}: LIGHT");
+        let mut byc: Vec<(&String, &u64)> = z.rand_by_caller.iter().collect();
+        byc.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (k, n) in byc.iter().filter(|x| x.0.starts_with("fed ")).take(25) {
+            println!("{d}:   traced draws fed {n:7} {k}");
+        }
+        for nc in ["nofx", "indoorsnow", "cam0", "mcamdone", "lightnow"] {
+            unsafe { std::env::set_var("MZ_NC", nc) };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control {nc}: {} of {} walks agree ({:?})", n.agreed, n.walks, n.err);
+            assert!(n.agreed < n.walks, "{d}: the {nc} control should differ");
+        }
         for nc in ["ainorundown", "aigap"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();

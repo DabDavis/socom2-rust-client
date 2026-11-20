@@ -265,6 +265,16 @@ pub struct RecFrame {
     /// Lane M15: the frame's `[di] I` lines (CGrid::GetIntersect: a record made with
     /// PLAT_SIM_TRACE=1 PLAT_DI_TRACE=1), each with the walk's line it came before.
     pub di: Vec<(usize, sim::collide::DiLine)>,
+    /// Lane M17: the player SEAL's `m_last_altitude` after each of its entity ticks (`[sim] a`-`e`:
+    /// PLAT_SIM_TRACE=1's `alt <pos> <poly?1:0> <norm>`), each with the walk's line it came before --
+    /// the hit PostCheckDIDown steps the SEAL against (func_0059B440: `m_inside` from its polygon).
+    pub sim_alt: Vec<(usize, [f32; 3], bool, u8)>,
+    /// Lane M17: the frame's pad as the game read it (`[sim] I`: m_state, a hex digit a button):
+    /// whether the cross was KEY_RISING (zinput.h: KEY_UP, KEY_FALLING, KEY_DOWN, KEY_RISING = 3: the
+    /// button let go -- the pad's bits are active low, so the
+    /// signal rises on release; rec23s: the cross 1, 2 ... 2, then 3 at the walk m51bs stops) --
+    /// CZHudMissionCams::HudTick's skip.
+    pub cross_rising: bool,
     /// The record's command type names (`[fe] C`'s fifth word) and its callers' names (`[ms] Zn`),
     /// gathered into the first walk.
     pub cmd_names: BTreeMap<u16, String>,
@@ -982,6 +992,18 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 cur.rand_v.push(w[4].parse().unwrap_or(-1));
                 cur.rand_at.push(cur.lines.len());
             }
+        } else if started && let Some(r) = l.strip_prefix("[sim] I ") {
+            if r.as_bytes().get(9) == Some(&b'3') {
+                cur.cross_rising = true;
+            }
+        } else if started && l.len() > 8 && l.starts_with("[sim] ") && matches!(&l[6..8], "a " | "b " | "c " | "d " | "e ") {
+            let w: Vec<&str> = l.split(' ').collect();
+            if let Some(k) = w.iter().position(|x| *x == "alt")
+                && let (Some(x), Some(y), Some(z), Some(p)) = (w.get(k + 1), w.get(k + 2), w.get(k + 3), w.get(k + 4))
+                && let (Some(x), Some(y), Some(z)) = (sim::record::hexf(x), sim::record::hexf(y), sim::record::hexf(z))
+            {
+                cur.sim_alt.push((cur.lines.len(), [x, y, z], *p == "1", l.as_bytes()[6]));
+            }
         } else if l.starts_with("[di] I ") {
             if started && let Some(d) = sim::collide::parse_di(l, false) {
                 cur.di.push((cur.lines.len(), d));
@@ -1566,6 +1588,35 @@ pub struct Stats {
 /// (its hits filled), or why not.
 pub type WallsFn = dyn FnMut(&mut sim::collide::Set) -> Result<(), String>;
 
+/// Lane M17: the world's ground hits under a point (`CGrid::GetAltitude`: type 2, no characters).
+pub type AltFn = dyn FnMut([f32; 3]) -> Result<Vec<sim::collide::Hit>, String>;
+
+/// Lane M17: PLAYER_INDOORS -- the player's altitude lines whose hit this side's probe found (the
+/// point equal to the line's, bit for bit) and not; the polygons with `m_reserved26` (bit 26) whose
+/// `m_inside` (bit 23) func_0059B440 took; the commands answered.
+#[derive(Clone, Debug, Default)]
+pub struct IStats {
+    pub alt_found: usize,
+    pub alt_missing: usize,
+    pub alt_no_poly: usize,
+    pub taken: usize,
+    pub inside_frames: usize,
+    /// CAMERA_INDOORS: walks whose camera ground had a polygon (its inside bit taken), had none, the
+    /// walks with the camera inside.
+    pub cam_poly: usize,
+    pub cam_none: usize,
+    pub cam_inside_frames: usize,
+    /// HUD_TRIGGER_MISSION_CAM: cameras started, begins with one playing, identifiers not found,
+    /// ticks answered; HudTick's clears (the camera's anim no longer running).
+    pub mcam: (usize, usize, usize, usize),
+    pub mcam_cleared: usize,
+    pub mcam_skips: usize,
+    /// LIGHT's ticks answered (zAnimLightTick).
+    pub light_ticks: usize,
+    pub ticks: usize,
+    pub first_missing: Option<String>,
+}
+
 /// The host: the world's tree and models, the instances, the record's frame for the fed results.
 pub struct MHost<'a> {
     pub tree: &'a mut Node,
@@ -1605,6 +1656,28 @@ pub struct MHost<'a> {
     pub di_used: BTreeMap<usize, usize>,
     pub census: Vec<BTreeMap<u32, sim::aimap::Loc>>,
     pub inregion: Option<u16>,
+    /// Lane M17: PLAYER_INDOORS's command id, and the player body's `m_inside` through the walk --
+    /// at the walk's start, then after each `[sim]` altitude line (`RecFrame::sim_alt`: the walk's
+    /// line it came before, the bit after it). None: fed.
+    pub indoors: Option<u16>,
+    pub inside0: bool,
+    pub inside_at: Vec<(usize, bool)>,
+    pub indoors_ticks: usize,
+    /// Lane M17: CAMERA_INDOORS's command id and the world camera's `m_IsInside` for the walk.
+    pub cam_indoors: Option<u16>,
+    pub cam_inside: bool,
+    /// Lane M17: HUD_TRIGGER_MISSION_CAM's command id, the mission's cameras (missioncams.rdr:
+    /// IDENTIFIER, ON_CALL_ANIMATION) and the HUD's camera playing (`m_animhandle`: its anim's name
+    /// here), with the counts (begins that started one, begins refused for one already playing,
+    /// identifiers not found, ticks answered).
+    pub mission_cam: Option<u16>,
+    pub missioncams: &'a [(Vec<u8>, Option<Vec<u8>>)],
+    pub hud_cam: Option<Vec<u8>>,
+    pub mcam: (usize, usize, usize, usize),
+    /// Lane M17: LIGHT's light maps made (by anim and node reference: `ref->created_here`, kept as
+    /// the reference keeps its node) and the ticks answered.
+    pub light_maps: &'a mut std::collections::BTreeSet<(usize, u8)>,
+    pub light_ticks: usize,
     pub wind: u16,
     pub rstats: &'a mut RStats,
     /// Lane M12: the walk's music cues (a SOUND command's CSndJukebox::Play: the mode, the sound's
@@ -1737,6 +1810,20 @@ impl Host for MHost<'_> {
     }
     fn find_child(&mut self, parent: NodeId, name: &[u8]) -> Option<NodeId> {
         let base = self.nodes.places.get(parent)?.clone();
+        // lane M17: the player's camera-effects node (CZSealBody::Create: a new CNode named
+        // camera_effects under a player SEAL's node, no visuals, the unit matrix) -- camera_jiggle's
+        // OBJECT_ROTATE_STATE and OBJECT_MOTION spin it. This side keeps it as a named node of its
+        // own (`player/camera_effects`), made the first time it is looked for (MZ_NC=nofx: none --
+        // a negative control: the anim's commands then end at once)
+        if let Place::Named(k) = &base
+            && k == b"player"
+            && name == b"camera_effects"
+            && !crate::particles::nc("nofx")
+        {
+            let key = b"player/camera_effects".to_vec();
+            self.nodes.named.entry(key.clone()).or_insert(crate::particles::IDENTITY);
+            return Some(self.nodes.id(Place::Named(key)));
+        }
         let n = self.node(parent)?;
         let mut p = vec![];
         if !find_child(n, name, &mut p) {
@@ -2370,6 +2457,28 @@ impl Host for MHost<'_> {
         let name = z.name(a, b[pc + 6] as usize).map(|n| String::from_utf8_lossy(n).into_owned());
         self.cues.push((if flags & 0x400 != 0 { 1 } else { 3 }, name));
     }
+    fn begin_hook(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
+        if Some(ty) == self.mission_cam && !self.feeds(z, ty) {
+            // HUDTriggerMissionCamBegin: CZHudMissionCams::PlayCamera(the command's name) --
+            // GetMissionCamByIdentifier (the cameras' list in order, the identifier compared with
+            // strcmp), none while one plays; its anim activated (ActivateArg(0, 0): the record's
+            // activation, as every game activation here). PlayCamera's other refusals (the HUD
+            // owner's and the player's bit 0xE1.4, the abort valve at 1 or 2, the score pop-up) are
+            // the game's state this side does not keep: taken as passing (counted)
+            let Some(a) = z.cur_anim else { return };
+            let id = z.name(a, z.anims[a].seq[pc + 4] as usize).map(<[u8]>::to_vec);
+            match id.and_then(|id| self.missioncams.iter().find(|c| c.0 == id)) {
+                Some(c) if self.hud_cam.is_none() => {
+                    if let Some(anim) = &c.1 {
+                        self.hud_cam = Some(anim.clone());
+                        self.mcam.0 += 1;
+                    }
+                }
+                Some(_) => self.mcam.1 += 1,
+                None => self.mcam.2 += 1,
+            }
+        }
+    }
     fn other_begin(&mut self, z: &mut Zanim, ty: u16, pc: usize) -> bool {
         // a begin that draws from rand (WAIT's range): the record's drawn value, from its [fe] R
         let Some((name, seq, rel)) = z.cur_cmd() else { return false };
@@ -2420,6 +2529,69 @@ impl Host for MHost<'_> {
                 z.refused.get_or_insert(e);
             }
             return Some(true);
+        }
+        if ui::zanim::cmd_name(ty) == Some("LIGHT") && !self.feeds(z, ty) {
+            // zAnimLightTick: the anim's light -- a local light (the reference's CLight node) or a
+            // light map (one made here with the command's 0x400 when the reference has none); none
+            // of either: done at once. Then the command's time (cmd->time at 0x3C, > 0): done once
+            // the sequence's timer passes it, the dT left handed on. The light's place, range,
+            // colour, opacity and blend (the light map the world's list draws) change no answer:
+            // not kept (MZ_NC=lightnow: done at once -- a negative control)
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let flags = u16::from_le_bytes([b[pc + 4], b[pc + 5]]);
+            let node = b[pc + 6];
+            let time = f32::from_le_bytes(b[pc + 0x3C..pc + 0x40].try_into().unwrap());
+            self.light_ticks += 1;
+            let word = z.node_ref_word(a, node as usize);
+            let is_light = word.is_some_and(|w| w >> 22 & 1 != 0);
+            let local = word.is_some_and(|w| w >> 30 & 1 != 0);
+            let present = if !is_light {
+                false
+            } else if local {
+                z.get_node(self, a, node as usize, false).is_some()
+            } else {
+                if flags & 0x400 != 0 {
+                    self.light_maps.insert((a, node));
+                }
+                self.light_maps.contains(&(a, node))
+            };
+            if word.is_none() || !present || crate::particles::nc("lightnow") {
+                return Some(true);
+            }
+            if time > 0.0 {
+                let t = z.cmd_timer();
+                if !(*dt + t <= time) {
+                    *dt -= time - t;
+                    return Some(true);
+                }
+                *dt = 0.0;
+                return Some(false);
+            }
+            return Some(true);
+        }
+        if Some(ty) == self.mission_cam && !self.feeds(z, ty) {
+            // HUDTriggerMissionCamTick: done when no mission camera plays (IsPlaying: m_animhandle
+            // set; CZHudMissionCams::HudTick clears it once the camera's anim no longer runs --
+            // between the walks). MZ_NC=mcamdone: always done (a negative control)
+            self.mcam.3 += 1;
+            return Some(self.hud_cam.is_none() || crate::particles::nc("mcamdone"));
+        }
+        if Some(ty) == self.cam_indoors && !self.feeds(z, ty) {
+            // CAMERA_INDOORS (CCamera::CmdTickIndoorsTest): the world camera's m_IsInside (MZ_NC=cam0:
+            // always 0 -- a negative control; camnow, the camera a frame later, is vacuous on rec24a)
+            self.indoors_ticks += 1;
+            return Some(self.cam_inside && !crate::particles::nc("cam0"));
+        }
+        if Some(ty) == self.indoors && !self.feeds(z, ty) {
+            // PLAYER_INDOORS (CftsPlayer::CmdTickIndoorsTest): the player body's m_inside as it stood
+            // at the record's line this tick stands for (MZ_NC=indoors0: always 0 -- a negative control)
+            let pre = format!("{name} ");
+            let k = z.trace.as_ref().map_or(0, |t| t.iter().filter(|l| l.starts_with(&pre)).count());
+            let idx = self.queues.get(&name).and_then(|q| q.get(k)).copied().unwrap_or(usize::MAX);
+            let v = self.inside_at.iter().rev().find(|x| x.0 <= idx).map_or(self.inside0, |x| x.1);
+            self.indoors_ticks += 1;
+            return Some(v && !crate::particles::nc("indoors0"));
         }
         if Some(ty) == self.inregion && !self.feeds(z, ty) && self.aimaps.is_some() && !self.rec.census.is_empty() {
             let a = z.cur_anim?;
@@ -2485,6 +2657,40 @@ pub fn disc_walls(files: &mut gamez::files::Files, map: &str, ftscore: &overlay:
         match col.refused.take() {
             Some(r) => Err(format!("the world's collision refused: {r:?}")),
             None => Ok(()),
+        }
+    }))
+}
+
+/// Lane M17: the mission's cameras (CMission::LoadMissionCams: missioncams.rdr's MISSIONCAMS, each
+/// item's IDENTIFIER and ON_CALL_ANIMATION, in order) -- from the mission's readerm.zar.
+pub fn mission_cams(files: &mut gamez::files::Files, db: &str) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, String> {
+    let dir = if db.starts_with("mp") { "mp" } else { "sp" };
+    let b = files.open(&format!("/run/{dir}/{db}/readerm.zar")).ok_or("no readerm.zar")?;
+    let z = gamez::zar::Zar::open(&b, 0, 1).ok_or("readerm.zar")?;
+    let key = z.root.find(b"missioncams.rdr").ok_or("no missioncams.rdr")?;
+    let r = gamez::rdr::create(z.fetch(key).ok_or("missioncams.rdr's data")?).ok_or("missioncams.rdr")?;
+    let Some(gamez::rdr::Found::Value(cams)) = gamez::rdr::findtag(&r, b"MISSIONCAMS") else { return Err("no MISSIONCAMS".into()) };
+    let gamez::rdr::Data::Array(items) = &cams.data else { return Err("MISSIONCAMS not an array".into()) };
+    let s = |v: &gamez::rdr::Value, t: &[u8]| gamez::rdr::find_string(v, t).flatten().map(<[u8]>::to_vec);
+    Ok(items.iter().map(|c| (s(c, b"IDENTIFIER").unwrap_or_default(), s(c, b"ON_CALL_ANIMATION"))).collect())
+}
+
+/// Lane M17: the world's ground hits under a point (PLAYER_INDOORS's m_inside): `CGrid::GetAltitude`
+/// over a LoadWorld of the map's (type 2, no characters, nothing ignored).
+pub fn disc_altitude(files: &mut gamez::files::Files, map: &str, ftscore: &overlay::Overlay) -> Option<Box<AltFn>> {
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(files, map).flatten()?;
+    let eng: &'static gamez::world::Engine = Box::leak(Box::new(eng));
+    let world: &'static gamez::world::World = Box::leak(Box::new(world));
+    let mut vu0 = sim::body::Vu0::new(ftscore)?;
+    let mut col = sim::collide::Collide::new(world, &eng.assets);
+    Some(Box::new(move |p: [f32; 3]| {
+        let mut s = sim::collide::Set { word0: 2, tail: p, tip: p, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        col.refused = None;
+        col.altitude(&mut vu0, &mut s, std::ptr::null());
+        match col.refused.take() {
+            Some(r) => Err(format!("the world's altitude refused: {r:?}")),
+            None => Ok(s.hits),
         }
     }))
 }
@@ -2654,7 +2860,7 @@ pub struct Mission {
     pub names: std::collections::HashSet<String>,
     /// Types fed although modelled (negative controls).
     pub feed_types: Vec<u16>,
-    /// Anims fed whole (but their flow): `MZ_FEED_ANIMS`, default camera_jiggle and drop_item (lane M12: a dropped weapon's, activated by the game on the pickup's node).
+    /// Anims fed whole (but their flow): `MZ_FEED_ANIMS`, default drop_item (lane M12: a dropped weapon's, activated by the game on the pickup's node; computed on a record with `[ms] Ab`). Lane M17: camera_jiggle computed (the player's camera_effects node: `MHost::find_child`).
     pub feed_anims: Vec<String>,
     /// The first divergence (frame, what).
     pub diverged: Option<(u32, String)>,
@@ -2742,6 +2948,22 @@ pub struct Mission {
     /// Lane M16: the record's `[rand]` lines name their callers' callers (`prepare`); without them the
     /// sound-group picks' split is not made (the jukebox's place in such a window the record's, fed).
     pub rand_callers: bool,
+    /// Lane M17: the world's altitude probe (`disc_altitude`: CGrid::GetAltitude over a second
+    /// LoadWorld) for PLAYER_INDOORS -- without it the command is fed -- and the player body's
+    /// `m_inside` (CZSealBody's constructor: 0), with the counts (`IStats`).
+    pub altitude: Option<Box<AltFn>>,
+    pub player_inside: bool,
+    pub player_alt: Option<([f32; 3], bool)>,
+    pub istats: IStats,
+    /// Lane M17: the world camera's `m_IsInside` (CAppCamera::UpdateCameraRegions).
+    pub cam_inside: bool,
+    /// Lane M17: the mission's cameras (`mission_cams`, CMission::LoadMissionCams' missioncams.rdr;
+    /// empty: HUD_TRIGGER_MISSION_CAM fed) and the HUD's camera playing (its anim's name).
+    pub missioncams: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub hud_cam: Option<Vec<u8>>,
+    pub hud_pause: u8,
+    /// Lane M17: LIGHT's light maps made (`MHost::light_maps`).
+    pub light_maps: std::collections::BTreeSet<(usize, u8)>,
     /// Lane M16: the AI's AttackTick draws by stream place (`aidraws::load` on a record with the
     /// AI's trace): each window's count of them computed, not fed.
     pub ai: Option<crate::aidraws::AiDraws>,
@@ -2764,6 +2986,13 @@ pub struct ZStats {
     pub ai_fed: u64,
     pub ai_nd: u64,
     pub ai_split_bad: usize,
+    /// Lane M17: the record's traced draws (`[rand]` lines, PLAT_RAND_TRACE=2: the draws outside the
+    /// overlay and the particles) once this side's stream runs, by what makes them -- `walk ` (a
+    /// ZAnim command's: MHost::rand), `jukebox `, `wind `, `ai-attack ` (CSealCtrlAi::AttackTick's:
+    /// `aidraws`), `fed ` (the rest, by count from the census) -- then the three callers named
+    /// (`[ms] Zn`, innermost first; `?` an address without a name, `-` none: a record without the
+    /// callers' callers). `rand_tally`.
+    pub rand_by_caller: BTreeMap<String, u64>,
     /// Windows whose split by caller came out negative (the census's order broken).
     pub split_bad: usize,
     /// The jukebox: ticks modelled with their draws equal to the record's, differing; refused;
@@ -2893,6 +3122,15 @@ impl Mission {
             after_jb: 0,
             ai: None,
             rand_callers: true,
+            altitude: None,
+            player_inside: false,
+            player_alt: None,
+            istats: IStats::default(),
+            cam_inside: false,
+            missioncams: vec![],
+            hud_cam: None,
+            hud_pause: 0,
+            light_maps: Default::default(),
             seed: {
                 let c: u64 = std::env::var("MZ_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1_068_508_800);
                 let c = if std::env::var("MZ_NC").is_ok_and(|v| v == "seedclock") { c + 1 } else { c };
@@ -2912,7 +3150,7 @@ impl Mission {
             drawn: None,
             others_after_overlay: 0,
             feed_anims: std::env::var("MZ_FEED_ANIMS")
-                .unwrap_or_else(|_| "camera_jiggle,drop_item".into())
+                .unwrap_or_else(|_| "drop_item".into())
                 .split(',')
                 .filter(|x| !x.is_empty())
                 .map(str::to_string)
@@ -2943,6 +3181,19 @@ impl Mission {
             di_used: BTreeMap::new(),
             census: vec![],
             inregion: None,
+            indoors: None,
+            inside0: false,
+            inside_at: vec![],
+            indoors_ticks: 0,
+            cam_indoors: None,
+            cam_inside: false,
+            mission_cam: None,
+            missioncams: &[],
+            hud_cam: None,
+            mcam: (0, 0, 0, 0),
+            // (Mission::new's start-up host: no LIGHT runs there; a set of its own, leaked once)
+            light_maps: Box::leak(Box::default()),
+            light_ticks: 0,
             wind: u16::MAX,
             rstats: &mut m.rstats,
             cues: vec![],
@@ -2977,6 +3228,7 @@ impl Mission {
         // tether is the simulation's; MZ_CAMERA=now this frame's (a negative control), =unit none
         let mode = std::env::var("MZ_CAMERA").unwrap_or_default();
         let cam = if mode == "now" { rec.cam } else { self.last_cam };
+        let prev_cam = self.last_cam;
         if let Some(c) = cam
             && mode != "unit"
         {
@@ -3016,6 +3268,110 @@ impl Mission {
         }
         let id_of = |n: &str| self.cmd_names.iter().find(|x| x.1 == n).map(|x| *x.0);
         let inregion = id_of("INREGION");
+        // lane M17: the player's m_inside after each of its altitude lines (func_0059B440: a landed
+        // SEAL takes its ground polygon's inside bit where the polygon's bit 26 is set; the record's
+        // m_last_altitude point found among the world's ground hits under it)
+        let indoors = if self.altitude.is_some() { id_of("PLAYER_INDOORS") } else { None };
+        let inside0 = self.player_inside;
+        let mut inside_at = vec![];
+        if let (Some(_), Some(alt)) = (indoors, self.altitude.as_mut()) {
+            // the body's Tick (`[sim] b`) runs PostCheckDIDown on the m_last_altitude the frame came in
+            // with (the record: the walk after the e line that first finds an inside polygon still
+            // answers 0, the next 1) -- the alt of the line before each b (MZ_NC=indoorsnow: each
+            // line's own, at once: a negative control)
+            let now = crate::particles::nc("indoorsnow");
+            let mut prev: Option<([f32; 3], bool)> = self.player_alt;
+            for &(at, p0, poly0, ph) in &rec.sim_alt {
+                let use_ = if now { Some((p0, poly0)) } else if ph == b'b' { prev } else { None };
+                prev = Some((p0, poly0));
+                let Some((p, poly)) = use_ else {
+                    inside_at.push((at, self.player_inside));
+                    continue;
+                };
+                let p = &p;
+                let poly = &poly;
+                if !*poly {
+                    self.istats.alt_no_poly += 1;
+                } else {
+                    match alt(*p) {
+                        Ok(hits) => match hits.iter().find(|h| h.pos.iter().zip(p).all(|(a, b)| a.to_bits() == b.to_bits())) {
+                            Some(h) => {
+                                if std::env::var_os("MZ_INDOORSDBG").is_some() {
+                                    eprintln!("[indoors] frame {} at {at} {p:?} flags {:08x} node {}", rec.frame, h.flags, String::from_utf8_lossy(&h.node));
+                                }
+                                self.istats.alt_found += 1;
+                                if h.flags >> 26 & 1 != 0 {
+                                    self.istats.taken += 1;
+                                    self.player_inside = h.flags >> 23 & 1 != 0;
+                                }
+                            }
+                            None => {
+                                self.istats.alt_missing += 1;
+                                if self.istats.first_missing.is_none() {
+                                    let ys: Vec<f32> = hits.iter().map(|h| h.pos[1]).collect();
+                                    self.istats.first_missing = Some(format!("frame {}: {p:?} not among the ground hits {ys:?}", rec.frame));
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            self.istats.alt_missing += 1;
+                            self.istats.first_missing.get_or_insert(e);
+                        }
+                    }
+                }
+                inside_at.push((at, self.player_inside));
+            }
+            self.player_alt = prev;
+            if self.player_inside {
+                self.istats.inside_frames += 1;
+            }
+        }
+        // lane M17: the camera's ground (CAppCamera::UpdateCameraRegions in the camera's update:
+        // CWorld::GetAltitude(origin, 0, characters) -- the highest hit at or under the camera's
+        // place, its polygon's inside bit; a SEAL's hit keeps the old). The camera's place the last
+        // world frame's (`[ms] W`; MZ_NC=camnow this frame's -- a negative control)
+        let cam_indoors = if self.altitude.is_some() { id_of("CAMERA_INDOORS") } else { None };
+        // lane M17: CZHudMissionCams::HudTick between the walks -- the camera cleared once its anim
+        // no longer runs (the cross's skip and the three held frames: the pad's, not modelled)
+        let mission_cam = if self.missioncams.is_empty() { None } else { id_of("HUD_TRIGGER_MISSION_CAM") };
+        // HudTick: the cross rising (the controller's input on: taken as on) stops the anim -- the
+        // record's stop, as the game's acts are here -- and holds three frames (m_pause_for_frame);
+        // the held frames counted down; else the camera cleared once its anim no longer runs
+        // (MZ_NC=mcamnoskip: the skip's hold not kept -- a negative control)
+        if let Some(n) = &self.hud_cam {
+            if rec.cross_rising && !crate::particles::nc("mcamnoskip") {
+                self.hud_pause = 3;
+                self.istats.mcam_skips += 1;
+            }
+            if self.hud_pause > 0 {
+                self.hud_pause -= 1;
+            } else if self.z.task_anims(&String::from_utf8_lossy(n)).is_empty() {
+                self.hud_cam = None;
+                self.istats.mcam_cleared += 1;
+            }
+        }
+        let cam_m = if crate::particles::nc("camnow") { rec.cam } else { prev_cam };
+        if let (Some(_), Some(c), Some(alt)) = (cam_indoors, cam_m, self.altitude.as_mut()) {
+            let p = [c[12], c[13], c[14]];
+            if let Ok(hits) = alt(p) {
+                let mut best: Option<&sim::collide::Hit> = None;
+                for h in &hits {
+                    if h.pos[1] <= p[1] && best.is_none_or(|b| h.pos[1] > b.pos[1]) {
+                        best = Some(h);
+                    }
+                }
+                match best {
+                    Some(h) => {
+                        self.istats.cam_poly += 1;
+                        self.cam_inside = h.flags >> 23 & 1 != 0;
+                    }
+                    None => self.istats.cam_none += 1,
+                }
+            }
+            if self.cam_inside {
+                self.istats.cam_inside_frames += 1;
+            }
+        }
         let wind = id_of("WIND").unwrap_or(u16::MAX);
         // ai::INREGION's censuses: each entity's m_mapLoc computed (CZSealBody::UpdateAiMapLoc:
         // CAiMaps::GetLocation of m_posW, the cell kept while the point is off every map), held
@@ -3103,6 +3459,18 @@ impl Mission {
             di_used: BTreeMap::new(),
             census,
             inregion,
+            indoors,
+            inside0,
+            inside_at,
+            indoors_ticks: 0,
+            cam_indoors,
+            cam_inside: self.cam_inside,
+            mission_cam,
+            missioncams: &self.missioncams,
+            hud_cam: self.hud_cam.take(),
+            mcam: (0, 0, 0, 0),
+            light_maps: &mut self.light_maps,
+            light_ticks: 0,
             wind,
             rstats: &mut self.rstats,
             cues: vec![],
@@ -3333,6 +3701,11 @@ impl Mission {
         // the game's acts after the walk's last task
         host.fire_deferred(&mut self.z, usize::MAX);
         self.after_jb = std::mem::take(&mut host.after_jb);
+        self.istats.ticks += std::mem::take(&mut host.indoors_ticks);
+        self.hud_cam = host.hud_cam.take();
+        let mc = host.mcam;
+        self.istats.light_ticks += host.light_ticks;
+        self.istats.mcam = (self.istats.mcam.0 + mc.0, self.istats.mcam.1 + mc.1, self.istats.mcam.2 + mc.2, self.istats.mcam.3 + mc.3);
         for (c, p) in std::mem::take(&mut host.fired) {
             if let (Some(c), Some(p)) = (c, p) {
                 self.bound_anim.insert(c, p);
@@ -3469,6 +3842,29 @@ impl Mission {
     fn vocal_picks(&self, rec: &RecFrame) -> u64 {
         let named = |a: u32, p: &str| self.zn.get(&a).is_some_and(|n| n.starts_with(p));
         rec.rand.iter().filter(|r| named(r[0], "_ZN9CSndGroup9PickSound") && (named(r[1], "_ZN19CSndVocalQueueEntry") || named(r[2], "_ZN19CSndVocalQueueEntry"))).count() as u64
+    }
+
+    /// Lane M17: the frame's `[rand]` lines tallied by what makes them (`ZStats::rand_by_caller`).
+    fn rand_tally(&mut self, rec: &RecFrame) {
+        for r in &rec.rand {
+            let names: Vec<String> = r
+                .iter()
+                .map(|a| if *a == 0 { "-".to_string() } else { self.zn.get(a).map_or("?".to_string(), |n| n.split('<').next().unwrap_or(n).to_string()) })
+                .collect();
+            let any = |p: &str| names.iter().any(|n| n.contains(p));
+            let class = if any("zAnim") {
+                "walk"
+            } else if names[0].starts_with("_ZN11CSndJukebox") {
+                "jukebox"
+            } else if names[0].starts_with("_ZL10WindOffset") {
+                "wind"
+            } else if any("AttackTick") || any("func_00565B80") || any("func_00565D30") {
+                "ai-attack"
+            } else {
+                "fed"
+            };
+            *self.zstats.rand_by_caller.entry(format!("{class} {}", names.join(" < "))).or_default() += 1;
+        }
     }
 
     /// The census's callers not computed here, by name.
@@ -3904,6 +4300,14 @@ impl Mission {
     }
 
     /// The mission's AI maps (ai::INREGION's regions and GetLocation).
+    /// Lane M17: the player's camera_effects node's local matrix as camera_jiggle left it (None
+    /// before the anim first looked for it) -- what CAppCamera multiplies the camera's matrix by
+    /// (camera.cpp: `sceVu0MulMatrix(tmp, camMatrix, m_camera_effects->m_matrix)`).
+    pub fn camera_effects(&self) -> Option<[f32; 16]> {
+        self.nodes.named.get(&b"player/camera_effects"[..]).copied()
+    }
+
+    /// The mission's AI maps (ai::INREGION's regions and GetLocation).
     pub fn set_aimaps(&mut self, m: sim::aimap::AiMaps) {
         self.aimaps = Some(m);
     }
@@ -3926,6 +4330,11 @@ impl Mission {
         // lines) -- the sound-group picks' split needs them
         let (n, with) = rec.iter().flat_map(|f| f.rand.iter()).fold((0usize, 0usize), |a, r| (a.0 + 1, a.1 + usize::from(r[1] != 0)));
         self.rand_callers = n == 0 || 2 * with > n;
+        // lane M17: PLAYER_INDOORS is computed only on a record with the player's altitude lines
+        // (PLAT_SIM_TRACE=1: `[sim] a`-`e`); on one without, fed
+        if !rec.iter().any(|f| !f.sim_alt.is_empty()) {
+            self.altitude = None;
+        }
     }
 
     /// Lane M15: the world's collision for OBJECT_MOTION's walls (`CGrid::GetIntersect` over a
@@ -4038,6 +4447,9 @@ impl Mission {
         // set from the record
         // lane M11: with `[ms] Zp` (the census at every particle tick) and the callers named
         // (`[ms] Zn`), once this side's stream runs: each frame's window computed (`zp_window`)
+        if self.rand_chain && !self.zn.is_empty() {
+            self.rand_tally(rec);
+        }
         if rec.zp.is_some() && !rec_rand && self.rand_chain && !self.zn.is_empty() {
             self.zp_window(rec);
         } else {

@@ -154,6 +154,9 @@ pub trait Host {
     fn other_begin(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) -> bool {
         false
     }
+    /// The begin of a command whose begin this module has no case for (the mission's own: lane
+    /// M17's HUD_TRIGGER_MISSION_CAM): the host's, if it runs one.
+    fn begin_hook(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) {}
 }
 
 /// The core commands' types (`InitCommands`' registrations, index + 1) this module runs.
@@ -1559,7 +1562,7 @@ impl Zanim {
                     self.refuse(format!("the begin of command {ty:#x}"));
                 }
             }
-            _ => {}
+            _ => host.begin_hook(self, ty, pc),
         }
     }
 
@@ -3145,6 +3148,12 @@ impl Zanim {
             k += 1;
         }
         None
+    }
+
+    /// Lane M17: an anim's node reference's word (`_zanim_node_ref`: parent, name, search, the light
+    /// bits 22 and 30, created-here 23), None past its references.
+    pub fn node_ref_word(&self, a: usize, i: usize) -> Option<u32> {
+        self.anims.get(a)?.node_refs.get(i).map(|r| r.word)
     }
 
     /// The current sequence's `cmd_timer` (0x14).

@@ -22,6 +22,14 @@ fn main() {
         m.set_image(&ovl.ftscore);
         m.set_aimaps(sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps"));
         m.set_playlists(client::jukebox::load(&mut files, "m51").expect("sndjukeboxm.rdr"));
+        // lane M17: PLAYER_INDOORS's ground probe (MZ_INDOORS=0: fed)
+        if std::env::var("MZ_INDOORS").as_deref() != Ok("0") {
+            m.altitude = client::mzanim::disc_altitude(&mut files, "m51", &ovl.ftscore);
+        }
+        // lane M17: the mission's cameras (HUD_TRIGGER_MISSION_CAM; MZ_MCAM=0: fed)
+        if std::env::var("MZ_MCAM").as_deref() != Ok("0") {
+            m.missioncams = client::mzanim::mission_cams(&mut files, "m51").expect("missioncams.rdr");
+        }
         // lane M16: the AI's AttackTick draws computed (a record with the AI's trace; MZ_AI=0 off)
         if std::env::var("MZ_AI").as_deref() != Ok("0") {
             let neg = std::env::var("MZ_NC").is_ok_and(|v| v == "ainorundown").then(|| sim::airand::Neg { no_rundown: true, ..Default::default() });
@@ -226,6 +234,22 @@ fn main() {
         "[mz] rand by frame (Zp): particle tick's place {}/{} equal, overlay's {}/{}; others fed {} before the wind, {} after the overlay ({} splits negative); jukebox ticks {}/{} draws equal ({} refused), state {}/{} equal, {} fed (mode/stopped), windows {}/{} equal to Zp's PlayRandom ({} draws computed)",
         z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
     );
+    let i = &m.istats;
+    println!(
+        "[mz] lane M17: PLAYER_INDOORS and CAMERA_INDOORS computed {} (the altitude lines' hits found {}, not {}, without a polygon {}; inside bits taken {}; walks ending inside {}); first missing {:?}; CAMERA_INDOORS: the camera's ground with a polygon {}, none {}, inside {} walks; HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {} (cross skips {}); LIGHT ticks {}; camera_effects {:?}",
+        i.ticks, i.alt_found, i.alt_missing, i.alt_no_poly, i.taken, i.inside_frames, i.first_missing, i.cam_poly, i.cam_none, i.cam_inside_frames, i.mcam, i.mcam_cleared, i.mcam_skips, i.light_ticks, m.camera_effects()
+    );
+    // lane M17: the traced draws by what makes them, the callers' callers named
+    let mut byc: Vec<(&String, &u64)> = z.rand_by_caller.iter().collect();
+    byc.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    let mut classes: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for (k, n) in &byc {
+        *classes.entry(k.split(' ').next().unwrap_or("")).or_default() += **n;
+    }
+    println!("[mz] lane M17: traced draws by class {classes:?}");
+    for (k, n) in byc.iter().filter(|x| !x.0.starts_with("ai-attack")).take(60) {
+        println!("[mz]   {n:7} {k}");
+    }
     println!(
         "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}, {} sounds unresolved fed, {} entries without a sound played (computed: the sound list)",
         z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed, z.jb_sounds_none
