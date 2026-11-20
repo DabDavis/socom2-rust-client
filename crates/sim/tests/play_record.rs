@@ -93,6 +93,7 @@ fn play_records() {
     let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
     let item_box_w = sim::play::item_boxes(&eng.assets, &[62, 16], &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()));
+    let points = sim::aim::Points::read(&eng.assets, &[62, 16], &|id| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone()));
     println!("the items' box spans (x) by m_item: {item_box_w:?}");
     common::require_records("play_record", &recs);
     for dir in recs.split(':') {
@@ -122,7 +123,7 @@ fn play_records() {
         };
         let k = rec.layout.as_ref().expect("no K line");
         let layout = layouts.iter().find(|l| k.len() >= 19 && l.bytes() == k[..19]).expect("the record's layout").clone();
-        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w, back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).expect("OVL1")[0] != 0 };
+        let st = Statics { cx: &cx, layout, aim, dy, fall, mats: &mats, turn_rate, along: Some(rd(0x3F3430)), fwd_scale, item_box_w, back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).expect("OVL1")[0] != 0, points: Some(points) };
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
@@ -169,7 +170,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
         panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
     };
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -193,6 +194,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             draws: Some([sim::machine::Draws::of(&f.variants, 0), sim::machine::Draws::of(&f.variants, 1)]),
             probes: companions(f, 3, 2),
             down: companions(f, 4, 1),
+            menu: pad.menustate,
         };
         ran += 1;
         let o = match p.tick(st, col, vu0, &inp) {
@@ -234,6 +236,18 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 cmp[8].check(n, bits(&sd.quat) == bits(&d.quat), || format!("{:?} the port's {:?}", sd.quat, d.quat));
             }
         }
+        if o.b.is_some() {
+            let want: Vec<([u32; 3], [u32; 3])> = f
+                .di
+                .iter()
+                .filter(|(s, _)| *s == 3)
+                .filter_map(|(_, l)| sim::collide::parse_di(l, false))
+                .filter(|x| x.kind == b'B' && x.set.ty() == 2 && x.set.ignore.as_deref() == Some(b"player".as_slice()))
+                .map(|x| (bits(&x.set.tail), bits(&x.set.tip)))
+                .collect();
+            let mine: Vec<([u32; 3], [u32; 3])> = o.rays.iter().map(|(a, b)| (bits(a), bits(b))).collect();
+            cmp[20].check(n, mine == want, || format!("{:?}, the port's {:?}", o.rays, want.iter().map(|(a, b)| (a.map(f32::from_bits), b.map(f32::from_bits))).collect::<Vec<_>>()));
+        }
         if let Some((tail, mask)) = o.down {
             let want = f
                 .di
@@ -259,6 +273,28 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     format!("{tail:?} {mask:x}, the port's {:?} {:x} word {:x} ({} hits)", w.set.tail, w.set.mask, w.set.word0, w.hits.len())
                 });
             }
+        }
+        if let Some(q) = f.pose('q') {
+            let l = &p.look;
+            let theirs = (q.animate_me, q.interpolate, q.lean, q.recoil_on, bits(&q.look_dir), q.looks[0].done);
+            let mine = (l.animate_me, l.interpolate, l.lean, l.recoil_on, bits(&l.look_dir), l.look_done);
+            cmp[23].check(n, mine == theirs, || format!("{mine:?}, the port's {theirs:?} ({:?})", q.looks[0]));
+        }
+        if o.d.is_some()
+            && let Some(d) = f.pose('d')
+        {
+            let bad = d.parts.iter().find(|q| {
+                let mine = p.ps.parts.parts.get(q.id as usize).and_then(|x| x.as_ref());
+                mine.is_none_or(|m| bits(&m.pos) != bits(&q.pos) || bits(&m.rot) != bits(&q.rot))
+            });
+            cmp[22].check(n, bad.is_none(), || {
+                let q = bad.unwrap();
+                let m = p.ps.parts.parts.get(q.id as usize).and_then(|x| x.as_ref());
+                format!("part {} {:?}, the port's {:?} {:?}", q.id, m.map(|m| (m.name.clone(), m.pos, m.rot)), q.pos, q.rot)
+            });
+        }
+        if let Some(pq) = f.phases[4].as_ref().and_then(|e| e.pq.as_ref()) {
+            cmp[21].check(n, bits(&p.body.firepos) == bits(&pq.firepos), || format!("{:?} the port's {:?}", p.body.firepos, pq.firepos));
         }
         if let Some(e) = &f.phases[4] {
             cmp[9].check(n, bits(&o.e.pos) == bits(&e.pos), || format!("{:?} the port's {:?}", o.e.pos, e.pos));

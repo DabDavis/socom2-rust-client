@@ -56,6 +56,10 @@ pub struct Statics<'a> {
     /// `data_003DF1C8` (OVL1, a byte): func_005B0420 with no ground puts the SEAL back on its last
     /// ground (else keeps the ground where it stands).
     pub back_on_ground: bool,
+    /// The kit's weapon models' aim and fire points (`crate::aim::Points`): PrePostTick's
+    /// UpdateAimParams (`m_curr_firepos`, which the next frame's probes reach by). `None` keeps the
+    /// seed's.
+    pub points: Option<crate::aim::Points>,
 }
 
 /// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
@@ -103,13 +107,16 @@ pub struct Input {
     /// probes (`probes`, the player's sets in at the place in order) and func_005B0800's ground
     /// probes (`down`). Empty: the player's alone (no other SEAL simulated).
     pub probes: (Vec<Set>, usize),
+    /// The game's menu state (`CSealCtrl::m_menustate`: the pause menu's, the HUD's), `None` the
+    /// last one's.
+    pub menu: Option<i32>,
     pub down: (Vec<Set>, usize),
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0) }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None }
     }
 }
 
@@ -173,6 +180,8 @@ pub struct Player {
     pub ws: Option<record::Ws>,
     /// The frames run.
     pub frames: usize,
+    /// The aim's state (`crate::aim::Aim`: UpdateAimParams' points; the rest not run here).
+    pub aim: crate::aim::Aim,
     /// The live `rand()` stream PickVariant draws from when the input brings no draws.
     pub rand: crate::ai::Lcg,
 }
@@ -344,7 +353,11 @@ impl Player {
         let btn = crate::stance::Button::of(stance);
         // the pose: the last d line, the last q line's flags
         let d = rec.frames[..=at].iter().rev().find_map(|f| f.pose('d'))?;
-        let q = rec.frames[..=at].iter().rev().find_map(|f| f.pose('q'))?;
+        // the pose's flags (Tick_0's lean, the recoil's switch, the look): the first q line from
+        // the seed on -- the ones before it are the opening's, before the mission hands the player
+        // its controls (s8-walk-1's frame-0 line has the lean and the recoil off, every ticked
+        // frame's on)
+        let q = rec.frames[at + 1..].iter().find_map(|f| f.pose('q'))?;
         let mut parts = crate::pose::Parts::from_record(&rec.parts, d)?;
         parts.gear = gear;
         let ps = PoseState {
@@ -431,6 +444,7 @@ impl Player {
             speed: 0.0,
         };
         body.airborne = pq.airborne;
+        body.firepos = pq.firepos;
         Some(Player {
             body,
             btn,
@@ -469,6 +483,12 @@ impl Player {
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),
+            aim: crate::aim::Aim {
+                aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
+                firept: e.ws.as_ref().is_some_and(|w| w.firept),
+                firepos: pq.firepos,
+                ..Default::default()
+            },
         })
     }
 
@@ -499,6 +519,9 @@ impl Player {
         self.frames += 1;
         // CPad::Tick and the controller's ThrottlesPreTick
         let sticks = self.pad.tick(inp.raw, dt);
+        if let Some(m) = inp.menu {
+            self.gate.menustate = m;
+        }
         let g = self.gate.clone();
         let gate = crate::ctrl::Gate {
             menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
@@ -922,6 +945,15 @@ impl Player {
             quat: self.quat.0,
         };
         crate::pose::tilt(&mut ps.parts, vu0, &t, up)?;
+        // UpdateAimParams (after func_00548090): the kit's item's aim and fire points through the
+        // posed gear part and the node's new rotation -- m_curr_firepos for the next frame
+        if let Some(pt) = &st.points {
+            let fc = s.item as u8;
+            let n = [pt.lookup(fc, 0), pt.lookup(fc, 1)];
+            self.aim.keep_prev();
+            self.aim.update_aim_params(vu0, &ps.parts, fc, self.quat.0, pt.node(n[0], 0), pt.node(n[1], 1))?;
+            s.firepos = self.aim.firepos;
+        }
         out.d = Some(self.snap());
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
