@@ -468,6 +468,9 @@ pub struct Draws {
     expect: i32,
     /// The record's frame (for the report).
     pub frame: usize,
+    /// Lane pplayer: past the queue, the draws from this stream (the game's `rand()`: newlib's LCG,
+    /// `crate::ai::Lcg`) -- a live run's PickVariant, nothing to check against.
+    pub live: Option<crate::ai::Lcg>,
 }
 
 impl Draws {
@@ -483,6 +486,12 @@ impl Draws {
         }
     }
     fn take(&mut self, kind: i32) -> R<i32> {
+        if self.queue.is_empty()
+            && let Some(l) = self.live.as_mut()
+        {
+            self.expect = i32::MIN;
+            return Ok(l.rand());
+        }
         let (k, r, e) = self
             .queue
             .pop_front()
@@ -494,6 +503,9 @@ impl Draws {
         Ok(r)
     }
     fn check(&mut self, got: i32) {
+        if self.expect == i32::MIN {
+            return;
+        }
         self.made += 1;
         if got == self.expect {
             self.same += 1;

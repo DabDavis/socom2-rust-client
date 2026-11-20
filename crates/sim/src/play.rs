@@ -49,6 +49,10 @@ pub struct Statics<'a> {
     pub along: Option<f32>,
     /// `data_0064FCE8` (OVL2): the forward probe's stretch.
     pub fwd_scale: f32,
+    /// The x span of each item's gear part's box (`m_item_gear[m_item].m_part->m_node->GetBBox()`:
+    /// the kit's weapon model hung there), by `m_item` (1 the rifle, 2 the pistol): func_0054E8F0's
+    /// wall-step ray reaches twice it ahead. `None` refuses the ray.
+    pub item_box_w: [Option<f32>; 3],
 }
 
 /// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
@@ -87,12 +91,15 @@ pub struct Input {
     pub ticks: bool,
     /// The controllers' switch (`CSealCtrl::SetEnabled`: off under a mission camera).
     pub switch: bool,
+    /// PickVariant's draws for PreTick and Tick (the world's `rand()` stream, not the player's):
+    /// a record's, or `None` for the live stream in [`Player::rand`].
+    pub draws: Option<[crate::machine::Draws; 2]>,
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None }
     }
 }
 
@@ -128,6 +135,8 @@ pub struct Frame {
     pub gunner: P,
     pub m_alt: f32,
     pub down: Option<(P, u32)>,
+    /// The record's PickVariant draws not met as the port made them (a pick differing, draws left).
+    pub draws_diff: Option<String>,
 }
 
 /// The player SEAL.
@@ -154,6 +163,8 @@ pub struct Player {
     pub ws: Option<record::Ws>,
     /// The frames run.
     pub frames: usize,
+    /// The live `rand()` stream PickVariant draws from when the input brings no draws.
+    pub rand: crate::ai::Lcg,
 }
 
 fn add(a: P, b: P) -> P {
@@ -210,7 +221,7 @@ pub fn ib_bits(b: &Body, cx: &Ctx) -> R<u32> {
         k += 1;
     }
     let top = b.stack.top().ok_or("an empty stack")?;
-    let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+    let c = cx.common(top.anims[0].script.ok_or("ib_bits: the top anim without a script")?)?;
     bits |= (c.tune.use_vel_y as u32) << k;
     bits |= ((cur(cx.t("EEE8")) || cur(cx.t("EEF0"))) as u32) << (k + 1);
     bits |= ((cur(10) || cur(11)) as u32) << (k + 2);
@@ -436,6 +447,7 @@ impl Player {
             cut: e.cut.clone().or(a.cut.clone())?,
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
+            rand: crate::ai::Lcg::srand(1),
         })
     }
 
@@ -492,12 +504,33 @@ impl Player {
         if st.layout.buttons[5] != crate::ctrl::BUTTON_NONE && inp.state.get(st.layout.buttons[5] as usize).is_some_and(|&k| k == 1) {
             return Err("the jump asked: the controller's jump (m_action_jump) not written here");
         }
+        out.m_alt = s.fall.m_alt;
         if !inp.ticks {
             out.e = self.snap();
             return Ok(out);
         }
-        let hips = crate::pose::named(&self.ps.parts, "skel_hips")
-            .or_else(|| crate::pose::named(&self.ps.parts, "skel_pelvis"))
+        let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
+            if let Some(d) = cx.draws.borrow_mut().take() {
+                if let Some(l) = d.live {
+                    *rand = l;
+                }
+                if d.made != d.same || !d.queue.is_empty() {
+                    out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));
+                }
+            }
+        };
+        let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
+            Some(match &inp.draws {
+                Some(d) => d[p].clone(),
+                None => {
+                    let mut d = crate::machine::Draws::default();
+                    d.live = Some(*rand);
+                    d
+                }
+            })
+        };
+        *cx.draws.borrow_mut() = draws(0, &mut self.rand);
+        let hips = crate::pose::named(&self.ps.parts, "hips")
             .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
             .map(|x| x.0);
         // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
@@ -551,6 +584,8 @@ impl Player {
             return Ok(out);
         }
         let s = &mut self.body;
+        keep(&mut self.rand, &mut out);
+        *cx.draws.borrow_mut() = draws(1, &mut self.rand);
         // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0
         s.action_jump = false;
         let foot = (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset);
@@ -597,6 +632,7 @@ impl Player {
                 return Err(e);
             }
         }
+        keep(&mut self.rand, &mut out);
         let ps = &mut self.ps;
         ps.sync(&s.stack.log)?;
         let top = s.stack.top().ok_or("an empty stack")?;
@@ -676,9 +712,28 @@ impl Player {
             }
         }
         let ibits = ib_bits(s, cx)?;
+        // func_0054E8F0 (the player, m_1340 0, not the 0x44D410 set): from m_posW at the root
+        // part's height, ahead along the node's -z by twice the item's box, the step added, level
+        let mut wall_tail = [0.0f32; 3];
         let wall_ray = match &self.ws {
             Some(w) if w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
-                return Err("the wall step's ray (func_0054E8F0: the item's box): not written");
+                let bw = st
+                    .item_box_w
+                    .get(s.item as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or("func_0054E8F0: the item's gear part's box (no model for the item)")?;
+                let root = crate::pose::named(&ps.parts, "skel_root").and_then(|i| ps.parts.parts[i].as_ref()).ok_or("no root")?;
+                let mut pos = self.pos;
+                pos[1] += root.pos[1];
+                let z = [-node_m[8], -node_m[9], -node_m[10]];
+                let k = 2.0 * bw.abs();
+                let mut pt = add(add(scale(z, k), pos), f44);
+                pt[1] = pos[1];
+                wall_tail = pos;
+                let mut set = Set { word0: 0x50000, tail: pos, tip: pt, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                col.intersect(vu0, &mut set, std::ptr::null());
+                Some(set.hits)
             }
             _ => None,
         };
@@ -701,7 +756,7 @@ impl Player {
             vel_w: self.vel_w,
             m_1344: self.m_1344,
             wall_ray,
-            wall_tail: [0.0; 3],
+            wall_tail,
             top_flags: top.flags as u32,
             ws: self.ws.clone(),
             firepos: s.firepos,
@@ -816,7 +871,7 @@ impl Player {
             ps.parts.save();
         }
         ps.parts.orient();
-        let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
+        let c = cx.common(top.anims[0].script.ok_or("the tilt: the top anim without a script")?)?;
         let t = crate::pose::Tilt {
             airborne: s.airborne,
             top_state: top.state as i32,
@@ -835,6 +890,23 @@ impl Player {
         let mut down = vec![Set { word0: 1, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] }];
         col.batch(vu0, &mut down, &[std::ptr::null()]);
         let mut landed = landed;
+        // SealProcessAltitude's water: m_inwater and m_waterdepth cleared, then each liquid hit's
+        // HandleWater -- the depth the water over the node's box bottom (PostCreateSeal's box: y 0
+        // to 20 over m_posW), in the water (GetSpeedState answers a state for every stance 0-2, so
+        // the gait is never -1) while its surface is over the bottom
+        s.inwater = false;
+        s.waterdepth = 0.0;
+        for h in &down[0].hits {
+            if st.mats.ex(st.mats.of_poly(h.material())).liquid {
+                if !(0..=2).contains(&s.stack.state) {
+                    return Err("HandleWater off the stances 0-2 (GetSpeedState's gait -1)");
+                }
+                let (top, bottom) = (20.0 + self.pos[1], 0.0 + self.pos[1]);
+                let water = h.pos[1];
+                s.waterdepth = water - bottom;
+                s.inwater = (water > bottom && water < top) || (water > top && water < 10.0 + top) || water > top;
+            }
+        }
         if let Some(hit) = crate::step::process_altitude(&down[0].hits, &tail, 1.0, gunner[1], st.mats)? {
             // func_0059AD30
             let h = st.dy.ground_touch;
@@ -893,4 +965,19 @@ impl Player {
         out.e = self.snap();
         Ok(out)
     }
+}
+
+/// [`Statics::item_box_w`] from the kit's items (`items`: ids, the first of fire class 1 the rifle,
+/// of class 2 the pistol), each id's model name (zweapon.rdr's `ModelName`) and the world's models:
+/// the model's node box's x span (`m_max.x - m_min.x`).
+pub fn item_boxes(assets: &gamez::world::Assets, items: &[i32], model: &dyn Fn(u8) -> Option<Vec<u8>>) -> [Option<f32>; 3] {
+    let mut w = [None; 3];
+    for fc in [1u8, 2] {
+        let Some(id) = items.iter().find(|&&i| i >= 0 && gamez::chars::fire_class(i as u8) == fc) else { continue };
+        let Some(name) = model(*id as u8) else { continue };
+        let Some((l, m)) = assets.find_model(&name) else { continue };
+        let b = assets.libs[l].models[m].node.bbox();
+        w[fc as usize] = Some(b[3] - b[0]);
+    }
+    w
 }
