@@ -60,4 +60,5 @@ pub mod target;
 pub mod throw;
 pub mod tick;
 pub mod vis;
+pub mod world;
 pub mod wsel;
