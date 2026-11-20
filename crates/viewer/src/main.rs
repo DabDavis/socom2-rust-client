@@ -294,13 +294,18 @@ impl Scene {
         let ty = ch.current_type().ok_or("no character type's model in this world")?;
         let w = self.world.as_mut().unwrap();
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
-        let p = play::Play::new(setup, &rec, child, vu0)?;
+        let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
+        let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
+            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
+            _ => None,
+        };
+        let p = play::Play::new(setup, &rec, child, vu0, cam)?;
         eprintln!("[play] {} seeded from {} at {:?}", ch.type_name(), seed.display(), p.player.pos);
         Ok(p)
     }
 
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
-    fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> Fly {
+    fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         let w = self.world.as_ref().unwrap();
         p.step(pad, dt, w, &self.engine.assets);
         let w = self.world.as_mut().unwrap();
@@ -314,16 +319,22 @@ impl Scene {
                 self.pipe.chars.palettes.insert((p.child, k as u32), m);
             }
         }
-        p.camera()
+        // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
+        let w = self.world.as_ref().unwrap();
+        p.game_camera(w, &self.engine.assets, dt).unwrap_or_else(|| p.camera().matrix())
     }
 
     fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
+        self.frame_only_m(&cam.matrix(), t)
+    }
+
+    fn frame_only_m(&mut self, m: &[f32; 16], t: &mut Times) -> FrameStats {
         let st = if std::env::var_os("VIEW_OP15").is_some() {
             self.pipe
-                .frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+                .frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
         } else {
             self.pipe
-                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, &cam.matrix(), 0.0, self.regions)
+                .world_frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
         };
         if let Some(why) = &st.refused {
             eprintln!("the frame stopped: {why}");
@@ -1840,9 +1851,9 @@ fn main() {
                 pad.down[6] = true;
             }
             let t0 = std::time::Instant::now();
-            let cam = s.play_frame(&mut p, &pad, 1.0 / 60.0);
+            let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
-            last = Some(s.frame(&cam, &mut t));
+            last = Some(s.frame_m(&m, &mut t));
             if k % 60 == 0 {
                 eprintln!("[play] frame {k}: pos {:?} state {} refused {:?}", p.player.pos, p.player.body.stack.state, p.refused);
             }
@@ -2135,10 +2146,13 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             if let Some(mut p) = self.play.take() {
                 let held = &self.held;
                 let pad = play::Pad::from_keys(&|k| held.contains(&k), &self.gamepad);
-                self.cam = scene.play_frame(&mut p, &pad, dt);
+                let m = scene.play_frame(&mut p, &pad, dt);
                 self.play = Some(p);
+                scene.frame_only_m(&m, &mut self.times);
             } else {
                 self.step(dt);
+                let cam = self.cam;
+                self.scene.as_mut().unwrap().frame_only(&cam, &mut self.times);
             }
             let scene = self.scene.as_mut().unwrap();
             if let (Some(c), Some(w)) = (scene.chars.as_mut(), scene.world.as_mut())
@@ -2146,7 +2160,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             {
                 c.scrub(30.0 * dt, w, &mut scene.pipe);
             }
-            scene.frame_only(&self.cam, &mut self.times);
             let window = self.window.clone().unwrap();
             if let Some(r) = scene.pipe.display() {
                 // shown from the GS thread once it has drawn the frame (this thread goes on to

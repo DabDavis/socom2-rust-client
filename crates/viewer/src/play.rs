@@ -41,6 +41,9 @@ pub struct Play {
     cam_yaw: Option<f32>,
     /// The game's VU0 programs (CQuat::Apply, the polygon tests).
     pub vu0: sim::body::Vu0,
+    /// Lane pworld's game camera (`sim::camera`: CAppCamera's tether on the followed SEAL) and the
+    /// VU0 its probes run on; `None` the stand-in follow camera.
+    pub cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
 }
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
@@ -108,7 +111,13 @@ impl Pad {
 }
 
 impl Play {
-    pub fn new(setup: Setup, rec: &sim::record::Record, child: usize, vu0: sim::body::Vu0) -> Result<Play, String> {
+    pub fn new(
+        setup: Setup,
+        rec: &sim::record::Record,
+        child: usize,
+        vu0: sim::body::Vu0,
+        cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
+    ) -> Result<Play, String> {
         let first = rec
             .frames
             .iter()
@@ -119,7 +128,7 @@ impl Play {
         let player = Player::seed(rec, first, &st, [None; 3]).ok_or("the seed frame lacks a group")?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0 })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame).
@@ -178,6 +187,40 @@ impl Play {
             n.unknown = false;
         }
         seal.node.set_matrix(&self.player.node_matrix());
+    }
+
+    /// The game's camera on the player (`sim::camera::Camera::tick`, as lane pworld's
+    /// `Scene::camera_tick`): the followed SEAL from the player's state -- its node, `m_posW`, the
+    /// skeleton root's place (PartInSpace of the root: its own pose, it has no parent), the
+    /// controller's aim pitch, the states; no peek. `None` when not set up or refused.
+    pub fn game_camera(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, dt: f32) -> Option<[f32; 16]> {
+        let (cam, a, b) = self.cam.as_mut()?;
+        let pl = &self.player;
+        let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
+        let f = sim::camera::Followed {
+            node: pl.node_matrix(),
+            pos_w: pl.pos,
+            root,
+            aim_pitch: pl.ctrl.aim_pitch,
+            state: pl.body.stack.state,
+            top_state: pl.body.stack.top().map_or(0, |t| t.state as i32),
+            desired_peek: 2,
+            is_player: true,
+            alive: pl.body.alive,
+            inwater: pl.body.inwater,
+            mounted_or_ladder: false,
+        };
+        let mut col = sim::collide::Collide::new(world, assets);
+        let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };
+        let mut tr = sim::camera::Trace::default();
+        match cam.tick(a, &f, &mut w, None, dt, dt, &mut tr) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("[play] the camera: {e}");
+                self.cam = None;
+                None
+            }
+        }
     }
 
     /// A camera 70 behind the SEAL and 30 over it, looking at its chest; its yaw eased after the SEAL's.
