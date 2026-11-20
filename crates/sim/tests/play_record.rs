@@ -194,7 +194,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             draws: Some([sim::machine::Draws::of(&f.variants, 0), sim::machine::Draws::of(&f.variants, 1)]),
             probes: companions(f, 3, 2),
             down: companions(f, 4, 1),
-            menu: pad.menustate,
+            // the HUD's and the pause menu's state the controller is handed (SetMenuState): the a
+            // line's (the pad's `ms` lags it: s8-move-1 1404)
+            menu: a.gate.as_ref().map(|g| g.menustate),
         };
         ran += 1;
         let o = match p.tick(st, col, vu0, &inp) {
