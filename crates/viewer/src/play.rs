@@ -117,6 +117,7 @@ impl Play {
         child: usize,
         vu0: sim::body::Vu0,
         cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
+        place: Option<([f32; 3], [f32; 4])>,
     ) -> Result<Play, String> {
         let first = rec
             .frames
@@ -125,7 +126,17 @@ impl Play {
             .ok_or("the seed record has no ticked frame")?;
         let cx = setup.ctx();
         let st = setup.statics(&cx);
-        let player = Player::seed(rec, first, &st, [None; 3]).ok_or("the seed frame lacks a group")?;
+        let player = match place {
+            // lane pplayer2: the mission's start at LoadVehicles' place (moved from the record's: a stand-in)
+            Some((pos, quat)) => {
+                let s = Player::start(rec, &st, [None; 3], pos, quat).ok_or("the start frame lacks a group")?;
+                if s.moved {
+                    eprintln!("[play] the start moved from the template record's place: the first tick's ground pin and region are the record's (a stand-in)");
+                }
+                s.player
+            }
+            None => Player::seed(rec, first, &st, [None; 3]).ok_or("the seed frame lacks a group")?,
+        };
         drop(st);
         drop(cx);
         Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam })

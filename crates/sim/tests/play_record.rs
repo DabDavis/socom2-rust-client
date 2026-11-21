@@ -62,6 +62,38 @@ fn play_records() {
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
     let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
     common::require_records("play_record", &recs);
+    // lane pplayer2: the player's place as LoadVehicles makes it (sim::mstart: vehicles.rdr, the AI
+    // map's start cell, GetDirQuat), on several seeds -- the player's entry has one start, so the
+    // place is the seed's for none of them; SOCOM_PLAY_FROM=record seeds from the record's frame instead
+    let maps = sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps");
+    let z = files.open("run/sp/m51/readerm.zar").and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).expect("readerm.zar");
+    let v = z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create).expect("vehicles.rdr");
+    let entries = sim::mstart::read_vehicles(&v);
+    let placed = |seed: u32| -> Vec<sim::mstart::Placed> {
+        let mut l = sim::ai::Lcg::srand(seed);
+        let s2 = l.rand() as u32;
+        let mut l = sim::ai::Lcg::srand(s2);
+        sim::mstart::load_vehicles(&entries, &maps, 0, &mut l, &|_| true)
+            .into_iter()
+            .filter_map(|o| if let sim::mstart::Outcome::Placed(p) = o { Some(p) } else { None })
+            .collect()
+    };
+    let at37 = placed(37);
+    let me = at37.iter().find(|p| p.player).expect("the player's entry placed");
+    for seed in [0u32, 1, 12345, 0xdead_beef] {
+        let o = placed(seed);
+        let m = o.iter().find(|p| p.player).expect("the player's entry placed");
+        assert_eq!((bits(&m.pos), bits(&m.quat)), (bits(&me.pos), bits(&me.quat)), "the player's start drawn by the seed ({seed})");
+    }
+    let from_record = std::env::var("SOCOM_PLAY_FROM").is_ok_and(|v| v == "record");
+    let place = (!from_record).then_some((me.pos, me.quat));
+    // the negative control: the start put at another SEAL's place (its cell and turn): the run must differ
+    let other = at37.iter().find(|p| !p.player && bits(&p.pos) != bits(&me.pos)).expect("another SEAL");
+    let ctl_place = (other.pos, other.quat);
+    let ctl = place.is_some();
+    let ctl_dir = recs.split(':').next().unwrap_or_default().to_string();
+    let mut ctl_ok = None;
+    println!("LoadVehicles' player: {:?} {:?} (seeds 37, 0, 1, 12345, 0xdeadbeef alike); the control at {}'s {:?}", me.pos, me.quat, String::from_utf8_lossy(&other.name), other.pos);
     let mut all_ok = true;
     for dir in recs.split(':') {
         let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
@@ -77,9 +109,16 @@ fn play_records() {
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit);
+        all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place);
+        if ctl && dir == ctl_dir {
+            ctl_ok = Some(run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(200), Some(ctl_place)));
+        }
     }
     assert!(all_ok, "a record's run differs from the port's (see above)");
+    if ctl {
+        println!("negative control (the start at another SEAL's place): the run {}", if ctl_ok == Some(false) { "differs, as it must" } else { "AGREES" });
+        assert_eq!(ctl_ok, Some(false), "the negative control's run agreed with the record");
+    }
 }
 
 /// The frame's batch (the `[di]` B lines after phase line `seen`) of sets of type `ty`, without
@@ -105,21 +144,21 @@ fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set
     (out, at)
 }
 
-fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize) -> bool {
-    // the seed: the frame before the machine's first (as mrun's free runs start)
-    let first = rec.frames.iter().position(|f| {
-        f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
-            && f.phases[1].is_some()
-            && f.machine[0].is_some()
-            && f.pad.is_some()
-    });
-    let first = first.map(|i| i + 1);
-    let Some(first) = first.filter(|&i| i < rec.frames.len()) else {
+fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize, place: Option<([f32; 3], [f32; 4])>) -> bool {
+    // the seed: the mission's start (sim::play::mission_start, the first frame the machine ticks),
+    // placed where LoadVehicles puts the player (sim::mstart) -- or the record's own frame
+    let Some(at) = sim::play::mission_start(rec).filter(|&i| i + 1 < rec.frames.len()) else {
         println!("{dir}: no frame to seed from");
         return false;
     };
-    let Some(mut p) = Player::seed(rec, first - 1, st, [None; 3]) else {
-        panic!("{dir}: the seed frame {} lacks a group", rec.frames[first - 1].n);
+    let first = at + 1;
+    let mut p = match place {
+        Some((pos, quat)) => {
+            let s = Player::start(rec, st, [None; 3], pos, quat).unwrap_or_else(|| panic!("{dir}: the start frame lacks a group"));
+            println!("{dir}: started at the mission's start, LoadVehicles' place {pos:?} {quat:?}: {}", if s.moved { "MOVED from the record's (a stand-in)" } else { "the record's place bit for bit" });
+            s.player
+        }
+        None => Player::seed(rec, at, st, [None; 3]).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
     let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();

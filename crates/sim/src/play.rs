@@ -156,6 +156,25 @@ pub struct Frame {
     pub draws_diff: Option<String>,
 }
 
+/// [`Player::start`]'s: the player, the template's next frame (the pad's and the draws' run on from
+/// it), whether the template was moved to another place (a stand-in: see `start`).
+pub struct Start {
+    pub player: Player,
+    pub next: usize,
+    pub moved: bool,
+}
+
+/// The record's mission start: the first frame the player's machine ticks (its PreTick with the
+/// stance and the post tick, its Tick, its k line, the pad) -- the frame a seed takes.
+pub fn mission_start(rec: &record::Record) -> Option<usize> {
+    rec.frames.iter().position(|f| {
+        f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
+            && f.phases[1].is_some()
+            && f.machine[0].is_some()
+            && f.pad.is_some()
+    })
+}
+
 /// The player SEAL.
 #[derive(Clone)]
 pub struct Player {
@@ -490,6 +509,46 @@ impl Player {
                 ..Default::default()
             },
         })
+    }
+
+    /// The player at the mission's start (lane pplayer2): the state the mission's first tick leaves
+    /// (the template record's first ticked frame, [`mission_start`] -- its `a` line the place
+    /// TeleportTo set, PreTick moving nothing), for a SEAL LoadVehicle put at `place` turned by
+    /// `quat` (`sim::mstart`'s `Placed`). Where the place and the turn equal the template's bit for
+    /// bit (M51 on every seed: the player's entry has one start, so Randomize's draw is `rand() % 1`),
+    /// the template's state is the start as it is, and the run from it is the record's ([`Start::moved`]
+    /// false). Elsewhere it is moved rigidly -- the place, the ground's point and normal, the
+    /// velocities, the turn, m_alt by the height's change -- a stand-in, flagged by `moved`: the
+    /// first tick at the new place (its ground pin, its region) is not computed, the next ticks'
+    /// ground probe answering for the place.
+    pub fn start(tpl: &record::Record, st: &Statics, gear: [Option<(P, [f32; 4])>; 3], place: P, quat: [f32; 4]) -> Option<Start> {
+        let i0 = mission_start(tpl)?;
+        let a = tpl.frames[i0].phases[0].as_ref()?;
+        let mut p = Player::seed(tpl, i0, st, gear)?;
+        let same = place.map(f32::to_bits) == a.pos.map(f32::to_bits) && quat.map(f32::to_bits) == a.quat.map(f32::to_bits);
+        if !same {
+            // R = quat * conj(a.quat), every world point moved about the template's place
+            let c = Quat([-a.quat[0], -a.quat[1], -a.quat[2], a.quat[3]]);
+            let r = Quat(quat).mul(&c).normalize();
+            let rot = |v: P| -> P {
+                let (q, w) = ([r.0[0], r.0[1], r.0[2]], r.0[3]);
+                let cr = |a: P, b: P| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let t = scale(cr(q, v), 2.0);
+                add(add(v, scale(t, w)), cr(q, t))
+            };
+            let at = |x: P| add(place, rot([x[0] - a.pos[0], x[1] - a.pos[1], x[2] - a.pos[2]]));
+            p.pos = at(p.pos);
+            p.alt.pos = at(p.alt.pos);
+            p.alt.norm = rot(p.alt.norm);
+            p.vel_w = rot(p.vel_w);
+            p.body.fall.vel_w = rot(p.body.fall.vel_w);
+            p.m_1344 = rot(p.m_1344);
+            p.body.fall.m_alt += place[1] - a.pos[1];
+            p.quat = r.mul(&p.quat).normalize();
+            p.ps.quat = Some(p.quat);
+            p.h1100 = p.h1100.map(|(x, n)| (at(x), rot(n)));
+        }
+        Some(Start { player: p, next: i0 + 1, moved: !same })
     }
 
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
