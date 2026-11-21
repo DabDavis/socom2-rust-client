@@ -14,6 +14,7 @@ pub mod front;
 pub mod gsdiff;
 pub mod jukebox;
 pub mod mzanim;
+pub mod mzfree;
 pub mod particles;
 pub mod pipeline;
 pub mod seals;

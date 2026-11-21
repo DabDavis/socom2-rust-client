@@ -426,6 +426,9 @@ pub struct Seal {
     /// `None` for no model or a grenade's. Made, not hung: the body's parts take them on its
     /// first tick (ChangeToRifleMode / ReParentTo*). Empty when [`Cast::weapons`] is.
     pub kit: Vec<Option<Node>>,
+    /// The kit's items (`CZKit::m_item`) in slot order: each weapon id `SetItem` took. Empty when
+    /// [`Cast::weapons`] is.
+    pub items: Vec<u8>,
 }
 
 /// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
@@ -803,6 +806,7 @@ impl Cast {
         // SetItem takes (an id the list holds; the padding EQUIP_END and EQUIP_NONE take none),
         // its model named by its fire class
         let mut kit = vec![];
+        let mut items = vec![];
         if !self.weapons.is_empty() {
             kit.push(self.item_model(assets, b"null", b"null"));
             for w in &t.weapons {
@@ -812,6 +816,7 @@ impl Cast {
                 }
                 let name = item_node_name(fire_class(id));
                 kit.push(self.item_model(assets, &model, name));
+                items.push(id);
             }
         }
         // Create: a player's camera-effects node
@@ -832,6 +837,7 @@ impl Cast {
             aux,
             bind: None,
             kit,
+            items,
         };
         // func_0058C600's bind: the type's first anim set standing, the top blend's first anim
         // posing the parts at frame 0 (the nodes keep theirs until a tick's OrientParts)
@@ -840,6 +846,8 @@ impl Cast {
             if let Some(Ok((a, c))) = &seal.bind {
                 let common = if *a == 0 { &motion.common.commons[*c] } else { &motion.map.as_ref()?.commons[*c] };
                 seal.pose_at(common, 0, 0.0, false, false)?;
+                // (the weapons' parts had their new nodes at the bind: posed too)
+                seal.pose_items_at(common, 0, 0.0)?;
             }
         }
         Some(seal)
@@ -926,6 +934,69 @@ impl Cast {
             src,
             textures,
         })
+    }
+}
+
+impl Seal {
+    /// Lane pworld3: the kit's first frame on the body's tree (`CZKit::FirstFrame`'s `ChangeItemModel(_, _, 0, true)`,
+    /// seal_kit.cpp): item 0 a rifle's (fire class 1) -- ChangeToRifleMode(true): ReParentToRifle gives the rifle part
+    /// the kit's primary model (`m_itemptr[index + 1]`; with no primary, index -1 takes `m_itemptr[0]`, the "null"
+    /// model) and the pistol part the secondary's, each hung on its parent's node (the rifle the right hand's, the
+    /// pistol the right thigh's), not live, the pistol made gear (SetPartAsGear: `gear[2]`'s offset and rotation,
+    /// Oriented onto its node); else ChangeToPistolMode(true): the pistol into the right hand, the rifle onto the
+    /// lower spine and made gear (`gear[1]`). The models stay as made (the unit matrix) until OrientParts. `gear`:
+    /// [`crate::chars`]' rifle and pistol gears ([None, rifle, pistol]). Refused (Err): no kit made (the weapons not
+    /// loaded); a launcher model to hang (ReParentTo*'s third arm, the launcher's gear: not modelled). Returns the
+    /// models hung.
+    pub fn kit_first_frame(&mut self, gear: [Option<([f32; 3], [f32; 4])>; 3]) -> Result<usize, String> {
+        if self.items.is_empty() || self.kit.is_empty() {
+            return Err("no kit made (Cast::weapons not loaded)".into());
+        }
+        let index = |c: u8| self.items.iter().position(|&i| fire_class(i) == c).map(|i| i as i64).unwrap_or(-1);
+        let (pi, si, li) = (index(1), index(2), index(4));
+        let model = |i: i64| self.kit.get((i + 1) as usize).cloned().flatten();
+        let rifle_class = fire_class(self.items[0]) == 1;
+        if model(li).is_some() {
+            return Err("a launcher's model to hang (the launcher's gear not modelled)".into());
+        }
+        let rm = if rifle_class || pi != -1 { model(pi) } else { None };
+        let pm = if rifle_class || si != -1 { model(si) } else { None };
+        let part_path = |s: &Seal, n: &[u8]| s.parts.iter().flatten().find(|p| p.name.as_deref() == Some(n)).and_then(|p| Some((p.id, p.node.clone()?)));
+        let (rifle, pistol) = ((BODY_OBJECTS - 4) as usize, (BODY_OBJECTS - 3) as usize);
+        let mut hung = 0;
+        let mut hang = |s: &mut Seal, id: usize, m: Option<Node>, parent: &[u8], as_gear: Option<([f32; 3], [f32; 4])>| -> Result<(), String> {
+            let Some(mut m) = m else { return Ok(()) };
+            let (pid, ppath) = part_path(s, parent).ok_or_else(|| format!("no {} part", String::from_utf8_lossy(parent)))?;
+            if let Some((o, q)) = as_gear {
+                let mut mm = m.matrix();
+                mm[12..15].copy_from_slice(&o);
+                quat_to_matrix(&q, &mut mm);
+                m.set_matrix(&mm);
+            }
+            let pn = at(&mut s.node, &ppath);
+            nd::add_child(pn, m);
+            let mut path = ppath;
+            path.push(pn.children.len() - 1);
+            if let Some(Some(p)) = s.parts.get_mut(id) {
+                p.node = Some(path);
+                p.parent = pid;
+                p.live = false;
+                if let Some((o, q)) = as_gear {
+                    p.pos = o;
+                    p.rot = q;
+                }
+            }
+            hung += 1;
+            Ok(())
+        };
+        if rifle_class {
+            hang(self, rifle, rm, b"rhand", None)?;
+            hang(self, pistol, pm, b"rthigh", gear[2])?;
+        } else {
+            hang(self, pistol, pm, b"rhand", None)?;
+            hang(self, rifle, rm, b"spinelo", gear[1])?;
+        }
+        Ok(hung)
     }
 }
 

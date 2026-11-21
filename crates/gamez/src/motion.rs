@@ -347,7 +347,12 @@ impl Motion {
     }
 }
 
+/// (Lane pworld3: a part filed with no node in the tree -- AddWeapon's rifle and pistol, the "weapon" -- had its
+/// own new node, named as the part, when BodyAddAnim read it: that name.)
 fn part_node_name(tree: &crate::node::Node, p: &Part) -> Option<Vec<u8>> {
+    if p.node.is_none() {
+        return p.name.clone();
+    }
     let mut n = tree;
     for &i in p.node.as_ref()? {
         n = &n.children[i];
@@ -601,6 +606,29 @@ impl Seal {
     pub fn pose(&mut self, c: &Common, t: f32, orient: bool, root_xz: bool) -> Option<Posed> {
         let (frame, ffrac) = set_frac(c, t);
         self.pose_at(c, frame, ffrac, orient, root_xz)
+    }
+
+    /// Lane pworld3: the weapons' parts in the creation pose. The constructor's AddWeapon(1/2) and the "weapon"
+    /// part each get a NEW node (`new zdb::CNode`, AddBodyPart) and func_0058C600's bind poses them with the
+    /// body, before the constructor's end takes the items' nodes away (`m_item_gear[i].m_part->m_node = 0`);
+    /// [`Cast::make`] keeps no node for them, so [`Seal::pose_at`] passes them by. Here: each part of id at or past
+    /// the script's body objects that has no node, posed as AnimPop would (its position the script's: no kept
+    /// node translation is read past `m_nBodyObjects`). A part the script has no object for keeps its pose.
+    pub fn pose_items_at(&mut self, c: &Common, frame: i32, ffrac: f32) -> Option<()> {
+        let next = frame + 1;
+        for j in (c.body_objects as usize)..BODY_OBJECTS as usize {
+            let Some(Some(part)) = self.parts.get(j) else { continue };
+            if part.node.is_some() {
+                continue;
+            }
+            let Some(Some(o)) = c.for_body.get(j) else { continue };
+            let o = &c.objects[*o];
+            let (pos, rot) = (o.pos_raw(frame, next, ffrac)?, o.rot_raw(frame, next, ffrac)?);
+            let p = self.parts[j].as_mut().unwrap();
+            p.pos = pos;
+            p.rot = rot;
+        }
+        Some(())
     }
 
     /// [`Seal::pose`] at a frame and a fraction past it (an ACTIVE_ANIM as Clear leaves it: 0, 0).

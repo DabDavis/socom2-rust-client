@@ -45,6 +45,7 @@ mod hud;
 mod mission;
 mod pad;
 mod play;
+mod world;
 
 use client::camera::Fly;
 use client::pipeline::{FrameStats, Pipeline};
@@ -287,7 +288,15 @@ impl Scene {
         let rec = play::read_seed(seed)?;
         let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
         let place = match mission {
-            Some(s) => Some(self.computed_start(&db, s)?.2.ok_or("LoadVehicles placed no player")?),
+            Some(s) => {
+                let (seals, _, place, teams, rand) = self.computed_start(&db, s)?;
+                // lane pworld3: the mission's ZAnim with no record (PW_WORLD=0: not run); the other SEALs are not
+                // made in --play: the walk's census has them where the start put them
+                if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
+                    self.world_start(&db, &seals, &teams, rand);
+                }
+                Some(place.ok_or("LoadVehicles placed no player")?)
+            }
             None => None,
         };
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
@@ -351,9 +360,20 @@ impl Scene {
                 self.pipe.chars.palettes.insert((p.child, k as u32), m);
             }
         }
+        // lane pworld3: the mission's walk with no record (the scheduler's anims before the camera), from the last
+        // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
+        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
+            let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
+            self.world_tick(dt, last);
+        }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let w = self.world.as_ref().unwrap();
-        p.game_camera(w, &self.engine.assets, dt).unwrap_or_else(|| p.camera().matrix())
+        let cam = p.game_camera(w, &self.engine.assets, dt).unwrap_or_else(|| p.camera().matrix());
+        // (the camera the next walk reads: this frame's)
+        if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
+            m.last_cam = Some(cam);
+        }
+        cam
     }
 
     fn frame_only(&mut self, cam: &Fly, t: &mut Times) -> FrameStats {
@@ -452,6 +472,14 @@ impl Scene {
                     let p = ch.seals.last_mut().unwrap();
                     let kit = p.0.seal.kit.clone();
                     let (hung, unhung) = mission::hang_kit(&mut p.0.seal.node, &kit, &r.tree);
+                    // lane pworld3: no record -- the kit hung as its first frame does (CZKit::FirstFrame's
+                    // ChangeItemModel(now): the rifle in the right hand, the pistol holstered as gear)
+                    if r.tree.is_empty() {
+                        let gear = sim::pose::gear_of(&ch.cast.chars);
+                        if let Err(e) = p.0.seal.kit_first_frame(gear) {
+                            eprintln!("[pw] {}: the kit's first frame: {e}", r.name);
+                        }
+                    }
                     match mission::apply_tree(&mut p.0.seal.node, &r.tree) {
                         Ok((n, mine_only, rec_only)) => {
                             world.tree.children[child] = p.0.seal.node.clone();
@@ -533,7 +561,7 @@ impl Scene {
     /// are not made (a stand-in: a real run's start depends on them). The SEALs stand in their bind pose
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
-    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>), String> {
+    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>, Vec<(u32, bool)>, u64), String> {
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
@@ -550,8 +578,12 @@ impl Scene {
         let mut lcg = sim::ai::Lcg::srand(s2);
         let out = sim::mstart::load_vehicles(&entries, maps, 0, &mut lcg, &|_| true);
         let mut seals = vec![];
+        let mut teams = vec![];
         let mut player = None;
         for o in &out {
+            if let sim::mstart::Outcome::Placed(p) = o {
+                teams.push((p.teams, p.player));
+            }
             match o {
                 sim::mstart::Outcome::Placed(p) if p.player && player.is_none() => {
                     player = Some((p.pos, p.quat, seals.len()));
@@ -583,7 +615,7 @@ impl Scene {
             (pos, quat, (y.to_bits() != pos[1].to_bits()).then_some(y))
         });
         eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed ({pinned} given their first tick's height), {} entries", seals.len(), entries.len());
-        Ok((seals, 0.017453292 * aim[0], player))
+        Ok((seals, 0.017453292 * aim[0], player, teams, lcg.0))
     }
 
     /// Lane pworld2: the SEALs' heights after the first tick (`sim::world::first_tick_y`), from the place LoadVehicle
@@ -622,7 +654,7 @@ impl Scene {
     /// world's collision. Stand-ins, flagged: the SEAL's root the bind pose's skel_root (no first tick), no
     /// characters in the camera's probes, no camera_effects (camera_jiggle is the mission's ZAnim), the peek
     /// none.
-    fn camera_tick(&mut self, cam: &mut sim::camera::Camera, vu0: &mut sim::body::Vu0, col_vu0: &mut sim::body::Vu0, aim_pitch: f32, dt: f32) -> Option<[f32; 16]> {
+    fn camera_tick(&mut self, cam: &mut sim::camera::Camera, vu0: &mut sim::body::Vu0, col_vu0: &mut sim::body::Vu0, aim_pitch: f32, dt: f32, effects: Option<[f32; 16]>) -> Option<[f32; 16]> {
         let ch = self.chars.as_ref()?;
         let (p, _, _) = ch.seals.first()?;
         let world = self.world.as_ref()?;
@@ -650,7 +682,7 @@ impl Scene {
         let mut col = sim::collide::Collide::new(world, &self.engine.assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: col_vu0 };
         let mut tr = sim::camera::Trace::default();
-        match cam.tick(vu0, &f, &mut w, None, dt, dt, &mut tr) {
+        match cam.tick(vu0, &f, &mut w, effects.as_ref(), dt, dt, &mut tr) {
             Ok(m) => Some(m),
             Err(e) => {
                 eprintln!("[pw] the camera: {e}");
@@ -1756,8 +1788,12 @@ fn main() {
                 let db = map.to_ascii_lowercase();
                 let crew = s.crew(&db, &loadout);
                 match s.computed_start(&db, seed) {
-                    Ok((seals, aim, _)) => {
+                    Ok((seals, aim, _, teams, rand)) => {
                         s.mission_start(None, &seals, &[], &crew);
+                        // lane pworld3: the mission's ZAnim with no record (PW_WORLD=0: not run)
+                        if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
+                            s.world_start(&db, &seals, &teams, rand);
+                        }
                         let peek = sim::camera::Camera::peek_decay_rate(&mut s.files).unwrap_or(0.0);
                         let ftscore = &s.ovl.ftscore;
                         match (sim::body::Vu0::new(ftscore), sim::body::Vu0::new(ftscore)) {
@@ -1778,8 +1814,12 @@ fn main() {
                 if let Some(f) = rec.get(k) {
                     m = f.matrix;
                 } else if let Some((c, a, b, aim)) = live.as_mut() {
+                    // lane pworld3: the walk first (the scheduler's anims tick before the camera), from the last
+                    // frame's camera; then the camera with the walk's camera_effects (camera_jiggle's node)
+                    s.world_tick(1.0 / 60.0, m);
+                    let fx = s.mz.as_ref().and_then(|z| z.camera_effects());
                     // the camera ticked from its state (the frame's dT 1/60: the viewer's frames are not timed)
-                    if let Some(mm) = s.camera_tick(c, a, b, *aim, 1.0 / 60.0) {
+                    if let Some(mm) = s.camera_tick(c, a, b, *aim, 1.0 / 60.0, fx) {
                         m = mm;
                     }
                 }
@@ -1788,6 +1828,7 @@ fn main() {
                 save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
                 eprintln!("[fe] {map} frame {k}: {} visuals, {} XGKICKs, refused {:?} -> {}", st.visuals, st.xgkicks, st.refused, p.display());
             }
+            s.world_report();
             eprintln!("[fe] camera {}", cam_json(&cam, s.regions));
         }
         return;
@@ -1970,6 +2011,7 @@ fn main() {
             p.player.pos,
             p.refused
         );
+        s.world_report();
         print_times(&t, wall);
         if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
             // --out FILE.png, or a directory: play_<map>.png in it

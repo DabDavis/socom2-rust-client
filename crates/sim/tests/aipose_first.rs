@@ -31,8 +31,17 @@ fn aipose_first() {
     let mut cast = gamez::chars::Cast::open(&rdr);
     cast.motion = gamez::motion::Motion::load(&mut files, "m51");
     cast.animsets = gamez::animset::AnimSets::load(&mut files, &builtin, cast.motion.as_ref().unwrap());
+    // the kit's weapons (zweapon.rdr, CZWeapon::Init's list): the item models FirstFrame hangs on the parts
+    let w = files
+        .disc_file("run/zweapon.zar")
+        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+        .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+        .map(|r| ui::equip::Weapons::read(&r))
+        .expect("zweapon.rdr");
+    cast.weapons = w.list.iter().map(|x| (x.name.clone(), x.id, x.model.clone())).collect();
+    let gear = sim::pose::gear_of(&cast.chars);
     let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
-    let (mut held, mut tried, mut weapons_first) = (0, 0, 0);
+    let (mut held, mut tried) = (0, 0);
     let mut neg_parted = 0;
     for id in [2u32, 3, 4, 5, 6, 7, 8, 9, 22, 23, 24] {
         let rec = sim::record::seal_pose_record(&log, id);
@@ -54,29 +63,29 @@ fn aipose_first() {
         let motion = common::motion_for(&mut files, &rec);
         let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
         let inp = aipose::Inputs { motion: &motion, tables: &tables, prone: aipose::prone_script(&sets, &motion) };
-        for neg in [false, true] {
-            let start = aipose::created_parts(&made, &seal, neg);
+        let kit: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
+        // 0 the creation; 1 negative: the nodes as the bind poses them; 2 negative: no kit first frame
+        for neg in [0u8, 1, 2] {
+            let mut start = aipose::created_parts(&made, &seal, neg == 1);
+            // the first tick's kit work before the pose (CZKit::FirstFrame)
+            if neg != 2 {
+                aipose::kit_first_frame(&mut start, &made.items, &kit, gear).expect("the kit's first frame");
+            }
             let r = aipose::run_first(&rec, &inp, &mut vu0, &start);
             let first = r.first.iter().flatten().map(|(f, d)| format!("{f}: {d}")).next();
-            println!("SEAL {id} ({model}){}: stages q r b d {:?} of {:?}; refused {:?}; first diff {first:?}", if neg { " [negative: nodes as the bind]" } else { "" }, r.same, r.n, r.refused);
-            if neg {
+            println!("SEAL {id} ({model}){}: stages q r b d {:?} of {:?}; refused {:?}; first diff {first:?}", ["", " [negative: nodes as the bind]", " [negative: no kit first frame]"][neg as usize], r.same, r.n, r.refused);
+            if neg != 0 {
                 neg_parted += (r.same != r.n) as usize;
             } else {
                 tried += 1;
                 held += (r.n[0] > 0 && r.same == r.n && r.refused.is_empty()) as usize;
-                // measured: the first difference is the weapons' parts (28 rifle, 29 pistol, 31 weapon) -- their slots,
-                // parents and live bits as ftsCreateSeal's AddWeapon / holster leave them, which Cast::make does not
-                // model (the pistol under hips, not rthigh; rifle and pistol live)
-                weapons_first += first.as_deref().is_some_and(|d| d.starts_with("0: part 28") || d.starts_with("0: part 29") || d.starts_with("0: part 31")) as usize;
             }
         }
     }
     println!("{held} of {tried} SEALs' first frame posed bit for bit from the creation; negative control parted on {neg_parted}");
     assert!(tried > 0);
-    println!("{weapons_first} of {tried} part first on the weapons' parts");
-    // NOT YET HELD: the weapons' parts as made are not the port's. Asserted as measured, so a change shows:
-    // every SEAL tried parts first on a weapon part (the body's parts 0-24 come before them in the comparison)
-    assert_eq!(weapons_first, tried, "the first difference moved");
-    assert!(neg_parted > 0, "the negative control made no difference");
-    let _ = held;
+    // held: every SEAL's first frame bit for bit (the weapons' parts as AddWeapon, the bind and the kit's
+    // FirstFrame leave them); each negative control parts on every SEAL
+    assert_eq!(held, tried, "a first frame not held");
+    assert_eq!(neg_parted, 2 * tried, "a negative control made no difference");
 }
