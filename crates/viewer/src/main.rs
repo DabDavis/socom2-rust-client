@@ -1976,6 +1976,7 @@ fn main() {
         let mut t = Times::default();
         let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
         let mut last = None;
+        let sync_all = args.iter().any(|a| a == "--sync-all");
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
             let ph = k * 4 / n.max(1);
@@ -1996,7 +1997,23 @@ fn main() {
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
-            last = Some(s.frame_m(&m, &mut t));
+            // the window's path (no write-back or read-out, the GS thread waits for the GPU one frame
+            // behind) on every frame but the last, whose picture is read out for --out;
+            // `--sync-all` the old checking path on every frame
+            if k + 1 == n || sync_all {
+                last = Some(s.frame_m(&m, &mut t));
+            } else {
+                s.frame_only_m(&m, &mut t);
+                let g = s.gpu.clone();
+                s.pipe.after_gs(Box::new(move |_| {
+                    let t0 = std::time::Instant::now();
+                    let mut g = g.lock().unwrap();
+                    g.flush();
+                    let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                    SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }));
+                t.n += 1;
+            }
             if k % 60 == 0 || k % 60 == 30 {
                 eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
             }
