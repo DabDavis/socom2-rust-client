@@ -230,6 +230,11 @@ pub struct Player {
     pub aim: crate::aim::Aim,
     /// The live `rand()` stream PickVariant draws from when the input brings no draws.
     pub rand: crate::ai::Lcg,
+    /// (lane pplayer3) Tick_0's `RootPrev` height: the posed root part's height the last tick
+    /// left (func_0059B870 moves `m_alt` by its fall to this tick's). The seed's: its `d` pose's root.
+    pub root_prev_y: f32,
+    /// A negative control's switch: func_0059B870's follow of the root skipped (m_alt not moved).
+    pub ctl_no_root_follow: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -508,6 +513,9 @@ impl Player {
             land_speed: st.fall.land_speed,
             land_hard_fall_rate: st.fall.land_hard_fall_rate,
             speed: 0.0,
+            m_fac: fl.map_or(0.0, |f| f.m_fac),
+            used_vel_y: fl.is_some_and(|f| f.used_vel_y),
+            fix_skel_y: pp.fix_skel_y,
         };
         body.airborne = pq.airborne;
         body.firepos = pq.firepos;
@@ -516,6 +524,7 @@ impl Player {
         if let (Some(w), Some(b), false) = (prev.kit[3].as_ref(), st.kit_buttons, st.kit_weapons.is_empty()) {
             body.kit = crate::kit::Kit::from_line(w, &|id| st.kit_weapons.iter().find(|x| x.id == id).copied(), b);
         }
+        let root_prev_y = body.root_prev.map_or(0.0, |p| p[1]);
         Some(Player {
             body,
             btn,
@@ -554,6 +563,8 @@ impl Player {
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),
+            root_prev_y,
+            ctl_no_root_follow: false,
             aim: crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -851,6 +862,8 @@ impl Player {
         ps.sync(&s.stack.log)?;
         let top = s.stack.top().ok_or("an empty stack")?;
         // Tick's turn: m_velR = (0, turn_maxRate * m_23c, 0) (the cut Tick makes of m_23c first)
+        let top_flags = top.flags;
+        let f57b510 = cx.common(top.anims[0].script.ok_or("func_0057B510: the top anim without a script")?)?.tune.use_vel_y;
         if s.is_current(cx, cx.t("EAE0")) {
             return Err("the blend 0x3DEAE0 holds velR (Tick leaves it)");
         }
@@ -889,6 +902,41 @@ impl Player {
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
         if let Some(k) = pout.recoil {
             self.look.recoil = k;
+        }
+        // (lane pplayer3) Tick_0's RootPrev and func_0059B870(this, &prev): the root's fall since
+        // the last tick kept in m_alt -- with bit 9, and again when the root is followed
+        {
+            let ri = ps.parts.id("skel_root").ok_or("no root")?;
+            let ry = ps.parts.part(ri).ok_or("no root")?.pos[1];
+            let prev_y = std::mem::replace(&mut self.root_prev_y, ry);
+            let follows = (f57b510 && top_flags & 0x20 == 0) || s.is_current(cx, 46);
+            let prev_y = if self.ctl_no_root_follow { ry } else { prev_y };
+            let (ef08, ef50) = (s.is_current(cx, cx.t("EF08")), s.is_current(cx, cx.t("EF50")));
+            let m_2e0 = s.m_2e0;
+            let f = &mut s.fall;
+            if ef08 {
+                if !(f.m_1360 > 0.0) {
+                    f.m_fac += -f.m_133c * m_2e0;
+                    if f.m_fac < 2.2 {
+                        f.m_fac = 2.2;
+                    }
+                    if f.bit9 {
+                        f.m_alt += prev_y - ry;
+                    } else if f.m_fac <= 2.2 {
+                        f.m_133c = 0.0;
+                        s.airborne = false;
+                    }
+                }
+            } else if ef50 {
+                ps.parts.part_mut(ri).ok_or("no root")?.pos[1] = 11.440001;
+            } else {
+                if f.bit9 {
+                    f.m_alt += prev_y - ry;
+                }
+                if follows {
+                    f.m_alt += prev_y - ry;
+                }
+            }
         }
         let before = (s.stack.interp1, s.m_10d0);
         s.interp_rundown();
@@ -1060,12 +1108,57 @@ impl Player {
         }
         let so = crate::step::step(&si, &st.dy, st.mats, col, vu0);
         let gxz = so.gunner_xz.ok_or("the step not taken onto the node")?;
-        // func_0059AFD0, the plain path: m_alt (landed unless airborne)
-        if ibits & (ib::EF08 | ib::F57B510) != 0 || s.fall.bit9 {
-            return Err("m_gunner_pos.y off the plain path (0x3DEF08, the root's velocity, bit 9)");
-        }
-        let landed = !s.airborne;
-        let gunner = [gxz[0], s.fall.m_alt, gxz[1]];
+        // m_landed cleared, then func_0059AFD0 (lane pplayer3: every path but the skeleton's fix)
+        let mut landed = false;
+        let gy = if ibits & ib::EF08 != 0 {
+            if s.fall.bit9 {
+                landed = true;
+            }
+            s.fall.m_alt
+        } else if s.fall.bit9 {
+            s.fall.m_alt
+        } else if ibits & ib::F57B510 != 0 {
+            let top = s.stack.top().ok_or("an empty stack")?.clone();
+            if (s.is_current(cx, 36) && !(top.tfrac <= 0.2)) || (s.is_current(cx, 44) && top.flags & 32 != 0) {
+                s.fall.used_vel_y = false;
+                s.fall.m_alt
+            } else {
+                // 1.1487f * 10.0f folded: 0x4137CAC0, one ulp under 11.487f
+                let k = f32::from_bits(0x4137CAC0);
+                let follows = top.flags & 0x20 == 0 || s.is_current(cx, 46);
+                let ri = ps.parts.id("skel_root").ok_or("no root")?;
+                let root = ps.parts.part_mut(ri).ok_or("no root")?;
+                let mut y = s.vel_m[1] * s.m_2e0;
+                if !s.fall.used_vel_y {
+                    if (s.is_current(cx, 46) && top.flags & 32 != 0) || follows {
+                        y += posw_y;
+                    } else {
+                        y = root.pos[1] + (y + posw_y) - k;
+                    }
+                } else {
+                    y += posw_y;
+                }
+                if follows {
+                    if !(root.pos[1] <= k) {
+                        root.pos[1] = k;
+                    }
+                } else {
+                    root.pos[1] = k;
+                }
+                s.fall.used_vel_y = true;
+                y
+            }
+        } else {
+            s.fall.used_vel_y = false;
+            if s.fall.fix_skel_y {
+                return Err("func_0059AFD0's skeleton fix (m_fix_skel_y): not written");
+            }
+            if !s.airborne {
+                landed = true;
+            }
+            s.fall.m_alt
+        };
+        let gunner = [gxz[0], gy, gxz[1]];
         out.gunner = gunner;
         self.pos = gunner;
         self.quat = Quat(so.next_quat);
@@ -1185,37 +1278,52 @@ impl Player {
             }
         }
         if let Some(hit) = crate::step::process_altitude(&down[0].hits, &tail, 1.0, gunner[1], st.mats)? {
-            // func_0059AD30
+            // func_0059AD30 (lane pplayer3: whole -- the 0x3DEF08 anim's air, the airborne branch and
+            // the landing with bit 9)
             let h = st.dy.ground_touch;
-            if s.is_current(cx, cx.t("EF08")) {
-                return Err("func_0059AD30 under 0x3DEF08");
+            let y = hit.pos[1];
+            let mut probe = false;
+            if s.is_current(cx, cx.t("EF08")) && !(s.fall.m_alt < y + h) {
+                s.airborne = true;
+                landed = false;
+                s.fall.bit9 = true;
+                s.fall.bit10 = false;
             }
             if !s.airborne {
-                if !(s.fall.m_alt < hit.pos[1] + h) {
-                    return Err("off the ground: airborne (func_0059AD30)");
+                if !(s.fall.m_alt < y + h) {
+                    s.airborne = true;
+                    landed = false;
+                    probe = ibits & ib::F57B510 == 0;
                 } else if ibits & ib::F57B510 == 0 {
                     let dd = if s.stack.state == 2 { 3.0 } else { 5.0 };
-                    if !(s.fall.m_alt <= hit.pos[1] + dd) {
-                        // func_0054A8B0
-                        let mut from = self.pos;
-                        from[1] -= 2.5;
-                        let mut dir = f44;
-                        dir[1] = 0.0;
-                        if dir[0] * dir[0] + dir[2] * dir[2] < 0.099999994 {
-                            dir = scale(normalize(dir), 5.0);
-                        }
-                        from = add(from, dir);
-                        let to = add(from, scale(dir, -1.5));
-                        let mut ray = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
-                        col.intersect(vu0, &mut ray, std::ptr::null());
-                        if let Some(h) = ray.nearest() {
-                            self.h1100 = Some((h.pos, h.norm));
-                        }
-                    }
+                    probe = !(s.fall.m_alt <= y + dd);
                 }
             }
-            if s.fall.bit9 && !s.fall.bit10 {
-                return Err("func_0059AD30's landing (bit 9)");
+            if probe {
+                // func_0054A8B0: from 2.5 under m_posW along m_f44 flat (5 long when all but none),
+                // 1.5 of it back; a hit kept in m_1100 (func_005B0C10), a miss leaves it
+                let mut from = self.pos;
+                from[1] -= 2.5;
+                let mut dir = f44;
+                dir[1] = 0.0;
+                if dir[0] * dir[0] + dir[2] * dir[2] < 0.099999994 {
+                    dir = scale(normalize(dir), 5.0);
+                }
+                from = add(from, dir);
+                let to = add(from, scale(dir, -1.5));
+                let mut ray = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+                col.intersect(vu0, &mut ray, std::ptr::null());
+                if let Some(h) = ray.nearest() {
+                    self.h1100 = Some((h.pos, h.norm));
+                }
+            }
+            if s.fall.bit9 && !s.fall.bit10 && s.fall.m_alt < y && s.fall.m_1360 <= 0.0 {
+                s.fall.m_alt = y;
+                s.fall.bit9 = false;
+                s.fall.bit10 = true;
+                landed = true;
+                // func_005B0C10(seal, 0): m_1100 let go
+                self.h1100 = None;
             }
             if landed {
                 landed = false;

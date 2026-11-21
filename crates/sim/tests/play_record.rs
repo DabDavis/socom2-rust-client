@@ -11,6 +11,8 @@ use sim::record;
 thread_local! {
     /// The jump control: m_action_selection 0x80 (an action offered that bars the jump).
     static NO_JUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The air control: func_0059B870's root follow skipped.
+    static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
@@ -164,6 +166,13 @@ fn play_records() {
             NO_JUMP.with(|c| c.set(false));
             println!("jump control (the jump barred) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the jump control's run agreed with the record");
+            // lane pplayer3's air control: func_0059B870's root follow skipped (m_alt not moved by
+            // the root's drop under bit 9) -- the run must differ
+            NO_FOLLOW.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_FOLLOW.with(|c| c.set(false));
+            println!("air control (no root follow) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the air control's run agreed with the record");
         }
         if ctl && dir == ctl_dir {
             ctl_ok = Some(run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(200), Some(ctl_place), gear));
@@ -220,7 +229,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         }
         None => Player::seed(rec, at, st, gear).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars"];
+    p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -383,6 +393,13 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 let theirs = pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm));
                 let mine = p.h1100;
                 cmp[18].check(n, mine.map(|(a, b)| (bits(&a), bits(&b))) == theirs.map(|(a, b)| (bits(&a), bits(&b))), || format!("{mine:?} the port's {theirs:?}"));
+            }
+            if let (Some(fl), Some(pq)) = (&e.fl, &e.pq) {
+                // (lane pplayer3) the fall's fields as PostTick leaves them
+                let b = &p.body;
+                let mine = (b.fall.m_133c.to_bits(), b.fall.m_135c.to_bits(), b.fall.m_1360.to_bits(), b.fall.m_1364.to_bits(), b.fall.m_fac.to_bits(), b.fall.bit9, b.fall.bit10, b.fall.jumped, b.fall.used_vel_y, b.airborne);
+                let theirs = (fl.m_133c.to_bits(), fl.m_135c.to_bits(), fl.m_1360.to_bits(), fl.m_1364.to_bits(), fl.m_fac.to_bits(), fl.bit9, fl.bit10, fl.jumped, fl.used_vel_y, pq.airborne);
+                cmp[25].check(n, mine == theirs, || format!("{mine:?} the port's {theirs:?}"));
             }
             if let Some(pp) = &e.pp {
                 cmp[13].check(n, o.m_alt.to_bits() == pp.alt.to_bits(), || format!("{} the port's {}", o.m_alt, pp.alt));

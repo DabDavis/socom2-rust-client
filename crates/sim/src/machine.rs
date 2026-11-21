@@ -142,6 +142,11 @@ pub struct Fall {
     pub land_hard_fall_rate: f32,
     /// PostCheckDIDown's speed handed to a landing (for the report).
     pub speed: f32,
+    /// (lane pplayer3) `m_fac`, `m_used_vel_y`, `m_fix_skel_y`: func_0059AFD0's and func_0059B870's
+    /// (the root's height followed, the skeleton fixed once).
+    pub m_fac: f32,
+    pub used_vel_y: bool,
+    pub fix_skel_y: bool,
 }
 
 impl Body {

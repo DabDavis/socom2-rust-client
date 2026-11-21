@@ -181,13 +181,13 @@ impl Parts {
         Ok(())
     }
 
-    fn part(&self, id: usize) -> Option<&Part> {
+    pub fn part(&self, id: usize) -> Option<&Part> {
         self.parts.get(id)?.as_ref()
     }
-    fn part_mut(&mut self, id: usize) -> Option<&mut Part> {
+    pub fn part_mut(&mut self, id: usize) -> Option<&mut Part> {
         self.parts.get_mut(id)?.as_mut()
     }
-    fn id(&self, name: &str) -> Option<usize> {
+    pub fn id(&self, name: &str) -> Option<usize> {
         named(self, name)
     }
 

@@ -1146,6 +1146,9 @@ fn frame(
                 land_speed: d.land_speed,
                 land_hard_fall_rate: d.land_hard_fall_rate,
                 speed: 0.0,
+                m_fac: fl.m_fac,
+                used_vel_y: fl.used_vel_y,
+                fix_skel_y: pp.fix_skel_y,
             };
             s.airborne = ka.airborne;
         } else {
