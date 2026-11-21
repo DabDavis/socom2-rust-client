@@ -8,6 +8,11 @@ mod common;
 use sim::play::{Input, Player, Setup, Statics};
 use sim::record;
 
+thread_local! {
+    /// The jump control: m_action_selection 0x80 (an action offered that bars the jump).
+    static NO_JUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
 
 fn bits<const N: usize>(a: &[f32; N]) -> [u32; N] {
@@ -36,7 +41,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s20-weapon-4"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s20-weapon-4", "s8-jump-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -151,6 +156,15 @@ fn play_records() {
             println!("kit control (the kit not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the kit control's run agreed with the record");
         }
+        // lane pplayer2's jump control: the controller's jump barred (m_action_selection 0x80) on a
+        // record that jumps -- the run must differ
+        if dir.ends_with("s8-jump-1") {
+            NO_JUMP.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_JUMP.with(|c| c.set(false));
+            println!("jump control (the jump barred) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the jump control's run agreed with the record");
+        }
         if ctl && dir == ctl_dir {
             ctl_ok = Some(run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(200), Some(ctl_place), gear));
         }
@@ -228,6 +242,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             // the HUD's and the pause menu's state the controller is handed (SetMenuState): the a
             // line's (the pad's `ms` lags it: s8-move-1 1404)
             menu: a.gate.as_ref().map(|g| g.menustate),
+            // m_action_selection: none offered on M51's records' paths (the actions.rdr's not run)
+            action_selection: if NO_JUMP.with(|c| c.get()) { 0x80 } else { 0 },
             // lane pplayer2: the kit's inputs from the world, the record's W lines (PreTick's a, the
             // kit's Tick's d) -- mrun's feed
             fire: f.kit[0].as_ref().map(|k| {

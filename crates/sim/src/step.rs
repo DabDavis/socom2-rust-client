@@ -131,9 +131,6 @@ pub struct StepOut {
 impl StepIn {
     /// Why this side cannot take the step, if it cannot.
     pub fn refused(&self) -> Option<&'static str> {
-        if self.ib & (ib::F587F50 | ib::F587F10 | ib::F588030) != 0 {
-            return Some("a ladder's step");
-        }
         if self.animset_44d410 && self.ib & ib::B1 != 0 {
             return Some("the special animset's blend-1 hold");
         }
@@ -185,6 +182,7 @@ pub fn step(i: &StepIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut cra
         let strafe = i.ib & (ib::PRONE_R_STRAFE | ib::PRONE_L_STRAFE) != 0;
         let prone = i.ib & (ib::B26 | ib::B27 | ib::B28) != 0 || strafe || i.st == 2;
         let mut wall = [0f32; 3];
+        let ladder = i.ib & (ib::F587F50 | ib::F587F10 | ib::F588030) != 0;
         let _ = moved;
         if n > 0 {
             let mut step = o.f44;
@@ -194,11 +192,21 @@ pub fn step(i: &StepIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut cra
                     nrm[1] = 0.0;
                 }
                 normalize(&mut nrm);
-                // SlideAlong
-                let dd = dot(&nrm, &step);
-                let s = scale(&nrm, dd);
-                push = add(&push, &s);
-                step = sub(&step, &s);
+                if ladder {
+                    // (lane pplayer2) func_00587F50 / func_00587F10 / func_00588030's blends (the
+                    // landings, the ladder): the step pushed out by the probe's depth past the hit
+                    // along the normal, not slid along it
+                    let dd = dot(&sub(&i.probes[k].tip, &h.pos), &nrm);
+                    if dd < 0.0 {
+                        step = add(&step, &scale(&nrm, -dd));
+                    }
+                } else {
+                    // SlideAlong
+                    let dd = dot(&nrm, &step);
+                    let s = scale(&nrm, dd);
+                    push = add(&push, &s);
+                    step = sub(&step, &s);
+                }
                 // the player's deepest wall
                 let tip = i.probes[k].tip;
                 let depth = dot(&sub(&tip, &h.pos), &nrm);
@@ -686,14 +694,49 @@ pub(crate) fn ground_stops(flags: u32, norm: &P, hit: Option<&Hit>, st: i32, d: 
 /// itself refused), the ground hit's push (`func_0054A6D0` on `m_1100`, 6 a standing SEAL's step).
 /// The step `m_f44` after them, or why not.
 pub fn cnp_tail(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<P, &'static str> {
+    let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
+    if (i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0) && i.m_1350 != [0.0; 3] {
+        return Err("the push m_1350");
+    }
+    Ok(cnp_tail_push(i, d, m, col, vu0)?.f44)
+}
+
+/// [`cnp_tail`]'s answer with the push run (lane pplayer2): the step, `m_1350` after it and
+/// `m_next_velw`'s x and z when the push set them.
+pub struct CnpTail {
+    pub f44: P,
+    pub m_1350: P,
+    pub next_velw_xz: Option<[f32; 2]>,
+}
+
+/// [`cnp_tail`] with the push `m_1350` run (seal.cpp's ComputeNextPosition, lane pplayer2): airborne,
+/// held by a landing anim (8, 9, func_00588030's), 0x3DEF08 or func_00587F10 -- `m_next_velw`'s x and
+/// z the push's, the step carried by it over dT; on the ground and not held, the push run down by
+/// 150 a second along its own flat direction (RunDown: a component that would cross zero is zero).
+pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut crate::body::Vu0) -> Result<CnpTail, &'static str> {
     let mut f44 = i.f44;
+    let mut m_1350 = i.m_1350;
+    let mut next_velw_xz = None;
     let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
     if i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0 {
-        if i.m_1350 != [0.0; 3] {
-            return Err("the push m_1350");
+        next_velw_xz = Some([m_1350[0], m_1350[2]]);
+        f44[0] += m_1350[0] * i.dt;
+        f44[2] += m_1350[2] * i.dt;
+        if !i.airborne && !held {
+            let mut dd = m_1350;
+            let len = (dd[0] * dd[0] + dd[2] * dd[2]).sqrt();
+            if len != 0.0 {
+                let inv = 1.0 / len;
+                dd[0] *= inv;
+                dd[2] *= inv;
+            }
+            let k = 150.0 * i.m_2e0;
+            dd = [dd[0] * k, dd[1] * k, dd[2] * k];
+            for c in [0, 2] {
+                let v = m_1350[c];
+                m_1350[c] = if (v > 0.0 && !(dd[c] <= v)) || (v < 0.0 && dd[c] < v) { 0.0 } else { v - dd[c] };
+            }
         }
-        f44[0] += i.m_1350[0] * i.dt;
-        f44[2] += i.m_1350[2] * i.dt;
     }
     if i.ib & ib::CLIMB_OVER == 0 && !i.airborne {
         if i.alt_flags != 0 || i.alt_norm != [0.0; 3] {
@@ -769,7 +812,7 @@ pub fn cnp_tail(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut 
             wall_step_c30(i, ws, &p, &h, &mut f44, d);
         }
     }
-    Ok(f44)
+    Ok(CnpTail { f44, m_1350, next_velw_xz })
 }
 
 /// GetIntersects' hits nearest the ray's tail that are no volumetric or liquid material's.

@@ -135,12 +135,15 @@ pub struct Input {
     pub down: (Vec<Set>, usize),
     /// The kit's inputs from the world (`FireFeed`).
     pub fire: Option<FireFeed>,
+    /// `m_action_selection`: the actions the world offers the SEAL (doors, ladders, ...: the
+    /// actions.rdr's, not run here); 0 none.
+    pub action_selection: u32,
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0 }
     }
 }
 
@@ -305,6 +308,8 @@ struct PlayEnv<'a, 'w> {
     norm: P,
     /// The parts (the last frame's pose: Tick's PartInSpace before this frame's pose).
     hips: Option<P>,
+    /// The head part's PartInSpace (the last pose's), for func_0057F150.
+    head: Option<P>,
     /// func_0054D620's first hit kept as `m_1120` (func_005B0BB0).
     hit_1120: Option<bool>,
     rays: usize,
@@ -318,6 +323,24 @@ impl Env for PlayEnv<'_, '_> {
         // from = (0, y, 0) + m_posW; to = (from.x, h + m_posW.y, from.z)
         let from = [0.0 + self.pos[0], y + self.pos[1], 0.0 + self.pos[2]];
         let to = [from[0], h + self.pos[1], from[2]];
+        let mut s = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        self.col.camera_flag = true;
+        self.col.intersect(self.vu0, &mut s, std::ptr::null());
+        self.col.camera_flag = false;
+        self.rays += 1;
+        Ok(match s.nearest() {
+            Some(hit) => (hit.flags >> 18) & 3 == 1,
+            None => true,
+        })
+    }
+    /// func_0057F150 (seal_body.cpp, lane pplayer2): room over the head -- from 1 over the head's
+    /// PartInSpace on the SEAL's axis (the node's matrix on (0, y, 0): its translation, the axis
+    /// level), 20 up, camera-flagged; clear unless the nearest polygon's camera type is other than 1.
+    fn head_room(&mut self, _b: &Body) -> R<bool> {
+        let head = self.head.ok_or("func_0057F150: the head's PartInSpace (no pose)")?;
+        let y = head[1] + 1.0;
+        let from = [0.0 + self.pos[0], y + self.pos[1], 0.0 + self.pos[2]];
+        let to = [from[0], 20.0 + from[1], from[2]];
         let mut s = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
         self.col.camera_flag = true;
         self.col.intersect(self.vu0, &mut s, std::ptr::null());
@@ -633,8 +656,28 @@ impl Player {
         };
         s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
         out.desired_state = s.desired_state;
-        if st.layout.buttons[5] != crate::ctrl::BUTTON_NONE && inp.state.get(st.layout.buttons[5] as usize).is_some_and(|&k| k == 1) {
-            return Err("the jump asked: the controller's jump (m_action_jump) not written here");
+        // lane pplayer2: the controller's jump (CSealCtrl::PreTick, seal_control.cpp): with jump and
+        // action on one button (IsJumpAndActionShared), its press (function 0, out of the menus) jumps
+        // when the SEAL moves or no action is offered; else function 5's press jumps when
+        // func_005B4340(seal, 11) lets it -- either way not with m_action_selection's 0x2000, 0x20000
+        // or 0x80 (ExecuteDelayedAction_Jump: m_action_jump, taken by the next Tick)
+        let key = |f: usize| -> u8 {
+            let b = st.layout.buttons[f];
+            if b == crate::ctrl::BUTTON_NONE { 0 } else { inp.state.get(b as usize).copied().unwrap_or(0) }
+        };
+        if g.menustate != 1 {
+            let sel = inp.action_selection;
+            let sel_ok = sel & 0x2000 == 0 && sel & 0x20000 == 0 && sel & 0x80 == 0;
+            if st.layout.buttons[5] == st.layout.buttons[0] {
+                if g.menustate == 0 && key(0) == 1 {
+                    let jump = !(thr[2].abs() <= 0.0) || !(thr[1].abs() <= 0.0) || sel == 0;
+                    if jump && sel_ok {
+                        s.action_jump = true;
+                    }
+                }
+            } else if key(5) == 1 && sel_ok && s.act_ok(cx, 11)? {
+                s.action_jump = true;
+            }
         }
         out.m_alt = s.fall.m_alt;
         if !inp.ticks {
@@ -687,6 +730,9 @@ impl Player {
         let hips = crate::pose::named(&self.ps.parts, "hips")
             .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
             .map(|x| x.0);
+        let head = crate::pose::named(&self.ps.parts, "head")
+            .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
+            .map(|x| x.0);
         // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
         {
             let inner = PlayEnv {
@@ -698,6 +744,7 @@ impl Player {
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
+                head,
                 hit_1120: None,
                 rays: 0,
             };
@@ -740,8 +787,8 @@ impl Player {
         let s = &mut self.body;
         keep(&mut self.rand, &mut out);
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
-        // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0
-        s.action_jump = false;
+        // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0 (the
+        // jump the controller asked taken there)
         let foot = (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset);
         s.fall.m_1344_y = self.m_1344[1];
         s.fall.vel_w = self.vel_w;
@@ -758,6 +805,7 @@ impl Player {
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
+                head,
                 hit_1120: None,
                 rays: 0,
             };
@@ -840,7 +888,7 @@ impl Player {
         let f50 = s.cnp_vel(cx)?;
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
         out.next_quat = next_quat.0;
-        let next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
+        let mut next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
         out.next_velw = next_velw;
         let mut f44 = scale(next_velw, dt);
         let node_m = {
@@ -915,7 +963,15 @@ impl Player {
             ws: self.ws.clone(),
             firepos: s.firepos,
         };
-        let f44 = crate::step::cnp_tail(&ci, &st.dy, st.mats, col, vu0)?;
+        // (lane pplayer2) the push m_1350 run: in the air the world velocity's x and z are the push's
+        let tail = crate::step::cnp_tail_push(&ci, &st.dy, st.mats, col, vu0)?;
+        let f44 = tail.f44;
+        s.fall.m_1350 = tail.m_1350;
+        if let Some([x, z]) = tail.next_velw_xz {
+            next_velw[0] = x;
+            next_velw[2] = z;
+            out.next_velw = next_velw;
+        }
         out.f44 = f44;
         out.b = Some(self.snap());
         let s = &mut self.body;
