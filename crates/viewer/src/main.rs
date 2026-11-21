@@ -472,6 +472,14 @@ impl Scene {
                     let p = ch.seals.last_mut().unwrap();
                     let kit = p.0.seal.kit.clone();
                     let (hung, unhung) = mission::hang_kit(&mut p.0.seal.node, &kit, &r.tree);
+                    // lane pworld3: no record -- the kit hung as its first frame does (CZKit::FirstFrame's
+                    // ChangeItemModel(now): the rifle in the right hand, the pistol holstered as gear)
+                    if r.tree.is_empty() {
+                        let gear = sim::pose::gear_of(&ch.cast.chars);
+                        if let Err(e) = p.0.seal.kit_first_frame(gear) {
+                            eprintln!("[pw] {}: the kit's first frame: {e}", r.name);
+                        }
+                    }
                     match mission::apply_tree(&mut p.0.seal.node, &r.tree) {
                         Ok((n, mine_only, rec_only)) => {
                             world.tree.children[child] = p.0.seal.node.clone();

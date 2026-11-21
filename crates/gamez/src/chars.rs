@@ -938,6 +938,69 @@ impl Cast {
 }
 
 impl Seal {
+    /// Lane pworld3: the kit's first frame on the body's tree (`CZKit::FirstFrame`'s `ChangeItemModel(_, _, 0, true)`,
+    /// seal_kit.cpp): item 0 a rifle's (fire class 1) -- ChangeToRifleMode(true): ReParentToRifle gives the rifle part
+    /// the kit's primary model (`m_itemptr[index + 1]`; with no primary, index -1 takes `m_itemptr[0]`, the "null"
+    /// model) and the pistol part the secondary's, each hung on its parent's node (the rifle the right hand's, the
+    /// pistol the right thigh's), not live, the pistol made gear (SetPartAsGear: `gear[2]`'s offset and rotation,
+    /// Oriented onto its node); else ChangeToPistolMode(true): the pistol into the right hand, the rifle onto the
+    /// lower spine and made gear (`gear[1]`). The models stay as made (the unit matrix) until OrientParts. `gear`:
+    /// [`crate::chars`]' rifle and pistol gears ([None, rifle, pistol]). Refused (Err): no kit made (the weapons not
+    /// loaded); a launcher model to hang (ReParentTo*'s third arm, the launcher's gear: not modelled). Returns the
+    /// models hung.
+    pub fn kit_first_frame(&mut self, gear: [Option<([f32; 3], [f32; 4])>; 3]) -> Result<usize, String> {
+        if self.items.is_empty() || self.kit.is_empty() {
+            return Err("no kit made (Cast::weapons not loaded)".into());
+        }
+        let index = |c: u8| self.items.iter().position(|&i| fire_class(i) == c).map(|i| i as i64).unwrap_or(-1);
+        let (pi, si, li) = (index(1), index(2), index(4));
+        let model = |i: i64| self.kit.get((i + 1) as usize).cloned().flatten();
+        let rifle_class = fire_class(self.items[0]) == 1;
+        if model(li).is_some() {
+            return Err("a launcher's model to hang (the launcher's gear not modelled)".into());
+        }
+        let rm = if rifle_class || pi != -1 { model(pi) } else { None };
+        let pm = if rifle_class || si != -1 { model(si) } else { None };
+        let part_path = |s: &Seal, n: &[u8]| s.parts.iter().flatten().find(|p| p.name.as_deref() == Some(n)).and_then(|p| Some((p.id, p.node.clone()?)));
+        let (rifle, pistol) = ((BODY_OBJECTS - 4) as usize, (BODY_OBJECTS - 3) as usize);
+        let mut hung = 0;
+        let mut hang = |s: &mut Seal, id: usize, m: Option<Node>, parent: &[u8], as_gear: Option<([f32; 3], [f32; 4])>| -> Result<(), String> {
+            let Some(mut m) = m else { return Ok(()) };
+            let (pid, ppath) = part_path(s, parent).ok_or_else(|| format!("no {} part", String::from_utf8_lossy(parent)))?;
+            if let Some((o, q)) = as_gear {
+                let mut mm = m.matrix();
+                mm[12..15].copy_from_slice(&o);
+                quat_to_matrix(&q, &mut mm);
+                m.set_matrix(&mm);
+            }
+            let pn = at(&mut s.node, &ppath);
+            nd::add_child(pn, m);
+            let mut path = ppath;
+            path.push(pn.children.len() - 1);
+            if let Some(Some(p)) = s.parts.get_mut(id) {
+                p.node = Some(path);
+                p.parent = pid;
+                p.live = false;
+                if let Some((o, q)) = as_gear {
+                    p.pos = o;
+                    p.rot = q;
+                }
+            }
+            hung += 1;
+            Ok(())
+        };
+        if rifle_class {
+            hang(self, rifle, rm, b"rhand", None)?;
+            hang(self, pistol, pm, b"rthigh", gear[2])?;
+        } else {
+            hang(self, pistol, pm, b"rhand", None)?;
+            hang(self, rifle, rm, b"spinelo", gear[1])?;
+        }
+        Ok(hung)
+    }
+}
+
+impl Seal {
     /// What `CWorld::AddTextureAssetCharacter("clib", n)` (PreCreateSeal: before the body, the gear
     /// and the eyes) gathers with `FindMeshTextures(n, false, &list)`: every visual's
     /// `m_dynTexList` -- the clone's for the mesh -- and after each, a visual's resolved specular
