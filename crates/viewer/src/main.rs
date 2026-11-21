@@ -279,16 +279,48 @@ impl Scene {
 
     /// One frame, the picture left where it was drawn (the GPU's buffer).
     /// `--play` (lane pplayer): the player SEAL made in the loaded map and seeded from the record
-    /// `seed` (`play.rs`).
-    fn start_play(&mut self, seed: &std::path::Path) -> Result<play::Play, String> {
+    /// `seed` (`play.rs`). With `mission` (lane pplayer2: `--mission DB --play`, the RTC seed's
+    /// stand-in) the player starts at the mission's start where LoadVehicles puts it
+    /// (`computed_start`'s player: `sim::play::Player::start`, the record the template of the
+    /// first tick's state).
+    fn start_play(&mut self, seed: &std::path::Path, mission: Option<u32>) -> Result<play::Play, String> {
         let rec = play::read_seed(seed)?;
         let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
+        let place = match mission {
+            Some(s) => Some(self.computed_start(&db, s)?.2.ok_or("LoadVehicles placed no player")?),
+            None => None,
+        };
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
         let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
         let world = self.world.as_ref().ok_or("no world")?;
         // M51's loadout as the front end's pad leaves it: the rifle 62 and the pistol 16
-        let setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
+        let mut setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
+        // lane pplayer2: the kit run (swap, reload): zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10)
+        let scale = self.ovl.ftscore.at(0x3DFE10, 4).map_or(1.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
+        setup.kit_weapons = wl
+            .list
+            .iter()
+            .map(|w| sim::kit::KitWeapon {
+                id: w.id,
+                id_type: ui::equip::id_type(w.id),
+                reload_time: w.reload_time,
+                reload_delay: w.reload_delay,
+                reload_delay_after_shot: w.reload_delay_after_shot,
+                fire_wait: w.fire_wait,
+                reload_after_shot: w.reload_after_shot,
+                projectiles: w.default_ammo.as_ref().and_then(|n| wl.ammo.iter().position(|(a, _)| a == n)).map_or(1, |i| wl.ammo_projectiles[i]),
+                max_fire_mode: w.max_fire_mode,
+                has_fire_modes: w.has_fire_modes,
+                known: true,
+                recoil_pct: w.recoil_pct,
+                max_range: w.max_range * scale,
+            })
+            .collect();
+        // the rifle's and the pistol's gear poses (SetPartAsGear: character.rdr's), the swap's end
+        let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
+            .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
+            .unwrap_or([None; 3]);
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
         let ch = self.chars.as_mut().ok_or("no characters in this map")?;
         let ty = ch.current_type().ok_or("no character type's model in this world")?;
@@ -299,8 +331,8 @@ impl Scene {
             (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
             _ => None,
         };
-        let p = play::Play::new(setup, &rec, child, vu0, cam)?;
-        eprintln!("[play] {} seeded from {} at {:?}", ch.type_name(), seed.display(), p.player.pos);
+        let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
+        eprintln!("[play] {} seeded from {} at {:?}{}", ch.type_name(), seed.display(), p.player.pos, if place.is_some() { " (the mission's start)" } else { "" });
         Ok(p)
     }
 
@@ -500,7 +532,8 @@ impl Scene {
     /// The stream: srand(seed), then srand(rand()) (zsys_init's); the front end's draws before LoadVehicles
     /// are not made (a stand-in: a real run's start depends on them). The SEALs stand in their bind pose
     /// (the first tick's pose is not computed: a stand-in, flagged).
-    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32), String> {
+    #[allow(clippy::type_complexity)]
+    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4])>), String> {
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
@@ -517,8 +550,19 @@ impl Scene {
         let mut lcg = sim::ai::Lcg::srand(s2);
         let out = sim::mstart::load_vehicles(&entries, maps, 0, &mut lcg, &|_| true);
         let mut seals = vec![];
+        let mut player = None;
         for o in &out {
             match o {
+                sim::mstart::Outcome::Placed(p) if p.player && player.is_none() => {
+                    player = Some((p.pos, p.quat));
+                    seals.push(mission::Seal {
+                        name: String::from_utf8_lossy(&p.name).into_owned(),
+                        model: String::from_utf8_lossy(&p.character).into_owned(),
+                        matrix: sim::throw::node_matrix(&p.quat, p.pos),
+                        tree: vec![],
+                        shade: None,
+                    })
+                }
                 sim::mstart::Outcome::Placed(p) => seals.push(mission::Seal {
                     name: String::from_utf8_lossy(&p.name).into_owned(),
                     model: String::from_utf8_lossy(&p.character).into_owned(),
@@ -533,7 +577,7 @@ impl Scene {
         // root part's node as made -- the model's skel_root -- and its answer; all 37 of rec25a's bit for bit)
         let pinned = self.first_tick_heights(db, &mut seals);
         eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed ({pinned} given their first tick's height), {} entries", seals.len(), entries.len());
-        Ok((seals, 0.017453292 * aim[0]))
+        Ok((seals, 0.017453292 * aim[0], player))
     }
 
     /// Lane pworld2: the SEALs' heights after the first tick (`sim::world::first_tick_y`), from the place LoadVehicle
@@ -1631,7 +1675,14 @@ fn main() {
         return;
     }
     let pos = |k: &str| args.iter().position(|a| a == k);
-    if pos("--fe-script").is_some() || pos("--mission-from").is_some() || pos("--mission").is_some() {
+    // lane pplayer2: `--mission DB --play` plays the player from the mission's computed start (the window's
+    // or --bench's loop), not the headless DEPLOY frames
+    let play_mission: Option<u32> = (pos("--mission").is_some() && args.iter().any(|a| a == "--play")).then(|| {
+        std::env::var("SOCOM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
+        })
+    });
+    if pos("--fe-script").is_some() || pos("--mission-from").is_some() || (pos("--mission").is_some() && play_mission.is_none()) {
         let out = pos("--out")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
@@ -1699,7 +1750,7 @@ fn main() {
                 let db = map.to_ascii_lowercase();
                 let crew = s.crew(&db, &loadout);
                 match s.computed_start(&db, seed) {
-                    Ok((seals, aim)) => {
+                    Ok((seals, aim, _)) => {
                         s.mission_start(None, &seals, &[], &crew);
                         let peek = sim::camera::Camera::peek_decay_rate(&mut s.files).unwrap_or(0.0);
                         let ftscore = &s.ovl.ftscore;
@@ -1748,7 +1799,10 @@ fn main() {
         })
         .map(|(_, a)| a.clone());
     let front_end = args.iter().any(|a| a == "--fe") || (named.is_none() && pos("--shot").is_none() && pos("--bench").is_none());
-    let map = named.unwrap_or("MP1".into());
+    let map = match pos("--mission").filter(|_| play_mission.is_some()) {
+        Some(i) => args.get(i + 1).expect("--mission DB").to_ascii_uppercase(),
+        None => named.unwrap_or("MP1".into()),
+    };
     if let Some(i) = pos("--shot") {
         let (cj, out) = (
             args.get(i + 1).expect("--shot cam.json out.png"),
@@ -1867,11 +1921,11 @@ fn main() {
         let seed = pos("--seed")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1"));
+            .unwrap_or_else(play::default_seed);
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         s.load(&map).unwrap_or_else(|e| panic!("{e}"));
-        let mut p = s.start_play(&seed).unwrap_or_else(|e| panic!("[play] {e}"));
+        let mut p = s.start_play(&seed, play_mission).unwrap_or_else(|e| panic!("[play] {e}"));
         let mut t = Times::default();
         let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
         let mut last = None;
@@ -1885,12 +1939,19 @@ fn main() {
             if ph == 2 && k % (n / 4).max(1) < 3 {
                 pad.down[6] = true;
             }
+            // (lane pplayer2) the hot swap to the pistol (L2) and back (L1) in the last quarter
+            if ph == 3 && k % (n / 4).max(1) < 3 {
+                pad.down[13] = true;
+            }
+            if ph == 3 && (k % (n / 4).max(1)).wrapping_sub(40) < 3 {
+                pad.down[12] = true;
+            }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
             last = Some(s.frame_m(&m, &mut t));
-            if k % 60 == 0 {
-                eprintln!("[play] frame {k}: pos {:?} state {} refused {:?}", p.player.pos, p.player.body.stack.state, p.refused);
+            if k % 60 == 0 || k % 60 == 30 {
+                eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
             }
         }
         s.pipe.settle();
@@ -1961,11 +2022,9 @@ fn main() {
     }
     // --play [--seed DIR] (lane pplayer): the player SEAL on a live pad
     let play = args.iter().any(|a| a == "--play").then(|| {
-        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1")
-        })
+        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(play::default_seed)
     });
-    window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play);
+    window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play, play_mission);
 }
 
 mod window {
@@ -2030,6 +2089,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         gamepad: pad::Gamepad,
         /// `--play`'s seed record, and the run once the map is loaded.
         play_seed: Option<PathBuf>,
+        /// `--mission DB --play`'s seed: the player at the mission's computed start.
+        play_mission: Option<u32>,
         play: Option<play::Play>,
     }
 
@@ -2425,7 +2486,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
             }
             if let Some(seed) = &self.play_seed {
-                match scene.start_play(seed) {
+                match scene.start_play(seed, self.play_mission) {
                     Ok(p) => self.play = Some(p),
                     Err(e) => eprintln!("[play] not started: {e}"),
                 }
@@ -2546,7 +2607,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
-    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool, front_end: bool, play_seed: Option<PathBuf>) {
+    pub fn run(iso: PathBuf, map: String, grey: bool, texmgr: bool, front_end: bool, play_seed: Option<PathBuf>, play_mission: Option<u32>) {
         let fe = front_end.then(|| fe::FrontEnd::new(&iso).unwrap_or_else(|e| panic!("the front end: {e}")));
         eprintln!("[viewer] connecting to the display");
         let el = EventLoop::new().expect("an event loop");
@@ -2574,6 +2635,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             fe,
             gamepad: pad::Gamepad::open(),
             play_seed,
+            play_mission,
             play: None,
         };
         el.run_app(&mut app).expect("the event loop");

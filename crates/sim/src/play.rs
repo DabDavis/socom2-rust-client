@@ -60,6 +60,28 @@ pub struct Statics<'a> {
     /// UpdateAimParams (`m_curr_firepos`, which the next frame's probes reach by). `None` keeps the
     /// seed's.
     pub points: Option<crate::aim::Points>,
+    /// Lane pplayer2: the kit's weapon list (zweapon.rdr's, `crate::kit::KitWeapon`) and the
+    /// layout's SwapWeapon1, SwapWeapon2, Fire and Reload buttons. Empty: the kit is not run (held
+    /// from the seed, as before).
+    pub kit_weapons: &'a [crate::kit::KitWeapon],
+    pub kit_buttons: Option<[u8; 4]>,
+}
+
+/// Lane pplayer2: what the kit's controller and its shot read that the player does not hold -- the
+/// world's (a record's `W` lines' `tr`/`ws` groups): m_258's bit 0 (`may_fire`), m_targetSum (the
+/// targets the SEAL sees), the scope, the aim's validity and its direction against its goal,
+/// m_infiniteammo. `None` (live, the player alone): no target, nothing may fire, the aim this
+/// side's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FireFeed {
+    /// m_258's bit 0 at PreTick (the weapon state's) and at the kit's Tick (the shot's).
+    pub may_fire: bool,
+    pub tick_may_fire: bool,
+    pub target_sum: u32,
+    pub scoped: bool,
+    pub aim_valid: Option<bool>,
+    pub aim_dot: Option<f32>,
+    pub infinite: bool,
 }
 
 /// `m_last_altitude`: the ground the SEAL stands on (its polygon's flag word, 0 for none; its first
@@ -111,12 +133,17 @@ pub struct Input {
     /// last one's.
     pub menu: Option<i32>,
     pub down: (Vec<Set>, usize),
+    /// The kit's inputs from the world (`FireFeed`).
+    pub fire: Option<FireFeed>,
+    /// `m_action_selection`: the actions the world offers the SEAL (doors, ladders, ...: the
+    /// actions.rdr's, not run here); 0 none.
+    pub action_selection: u32,
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0 }
     }
 }
 
@@ -154,6 +181,25 @@ pub struct Frame {
     pub down: Option<(P, u32)>,
     /// The record's PickVariant draws not met as the port made them (a pick differing, draws left).
     pub draws_diff: Option<String>,
+}
+
+/// [`Player::start`]'s: the player, the template's next frame (the pad's and the draws' run on from
+/// it), whether the template was moved to another place (a stand-in: see `start`).
+pub struct Start {
+    pub player: Player,
+    pub next: usize,
+    pub moved: bool,
+}
+
+/// The record's mission start: the first frame the player's machine ticks (its PreTick with the
+/// stance and the post tick, its Tick, its k line, the pad) -- the frame a seed takes.
+pub fn mission_start(rec: &record::Record) -> Option<usize> {
+    rec.frames.iter().position(|f| {
+        f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
+            && f.phases[1].is_some()
+            && f.machine[0].is_some()
+            && f.pad.is_some()
+    })
 }
 
 /// The player SEAL.
@@ -262,6 +308,8 @@ struct PlayEnv<'a, 'w> {
     norm: P,
     /// The parts (the last frame's pose: Tick's PartInSpace before this frame's pose).
     hips: Option<P>,
+    /// The head part's PartInSpace (the last pose's), for func_0057F150.
+    head: Option<P>,
     /// func_0054D620's first hit kept as `m_1120` (func_005B0BB0).
     hit_1120: Option<bool>,
     rays: usize,
@@ -275,6 +323,24 @@ impl Env for PlayEnv<'_, '_> {
         // from = (0, y, 0) + m_posW; to = (from.x, h + m_posW.y, from.z)
         let from = [0.0 + self.pos[0], y + self.pos[1], 0.0 + self.pos[2]];
         let to = [from[0], h + self.pos[1], from[2]];
+        let mut s = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        self.col.camera_flag = true;
+        self.col.intersect(self.vu0, &mut s, std::ptr::null());
+        self.col.camera_flag = false;
+        self.rays += 1;
+        Ok(match s.nearest() {
+            Some(hit) => (hit.flags >> 18) & 3 == 1,
+            None => true,
+        })
+    }
+    /// func_0057F150 (seal_body.cpp, lane pplayer2): room over the head -- from 1 over the head's
+    /// PartInSpace on the SEAL's axis (the node's matrix on (0, y, 0): its translation, the axis
+    /// level), 20 up, camera-flagged; clear unless the nearest polygon's camera type is other than 1.
+    fn head_room(&mut self, _b: &Body) -> R<bool> {
+        let head = self.head.ok_or("func_0057F150: the head's PartInSpace (no pose)")?;
+        let y = head[1] + 1.0;
+        let from = [0.0 + self.pos[0], y + self.pos[1], 0.0 + self.pos[2]];
+        let to = [from[0], 20.0 + from[1], from[2]];
         let mut s = Set { word0: 0, tail: from, tip: to, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
         self.col.camera_flag = true;
         self.col.intersect(self.vu0, &mut s, std::ptr::null());
@@ -445,6 +511,11 @@ impl Player {
         };
         body.airborne = pq.airborne;
         body.firepos = pq.firepos;
+        // lane pplayer2: the kit as the seed frame leaves it (its `W` line after PrePostTick), its
+        // weapons zweapon.rdr's -- when the record traces it and the statics carry the list
+        if let (Some(w), Some(b), false) = (prev.kit[3].as_ref(), st.kit_buttons, st.kit_weapons.is_empty()) {
+            body.kit = crate::kit::Kit::from_line(w, &|id| st.kit_weapons.iter().find(|x| x.id == id).copied(), b);
+        }
         Some(Player {
             body,
             btn,
@@ -490,6 +561,46 @@ impl Player {
                 ..Default::default()
             },
         })
+    }
+
+    /// The player at the mission's start (lane pplayer2): the state the mission's first tick leaves
+    /// (the template record's first ticked frame, [`mission_start`] -- its `a` line the place
+    /// TeleportTo set, PreTick moving nothing), for a SEAL LoadVehicle put at `place` turned by
+    /// `quat` (`sim::mstart`'s `Placed`). Where the place and the turn equal the template's bit for
+    /// bit (M51 on every seed: the player's entry has one start, so Randomize's draw is `rand() % 1`),
+    /// the template's state is the start as it is, and the run from it is the record's ([`Start::moved`]
+    /// false). Elsewhere it is moved rigidly -- the place, the ground's point and normal, the
+    /// velocities, the turn, m_alt by the height's change -- a stand-in, flagged by `moved`: the
+    /// first tick at the new place (its ground pin, its region) is not computed, the next ticks'
+    /// ground probe answering for the place.
+    pub fn start(tpl: &record::Record, st: &Statics, gear: [Option<(P, [f32; 4])>; 3], place: P, quat: [f32; 4]) -> Option<Start> {
+        let i0 = mission_start(tpl)?;
+        let a = tpl.frames[i0].phases[0].as_ref()?;
+        let mut p = Player::seed(tpl, i0, st, gear)?;
+        let same = place.map(f32::to_bits) == a.pos.map(f32::to_bits) && quat.map(f32::to_bits) == a.quat.map(f32::to_bits);
+        if !same {
+            // R = quat * conj(a.quat), every world point moved about the template's place
+            let c = Quat([-a.quat[0], -a.quat[1], -a.quat[2], a.quat[3]]);
+            let r = Quat(quat).mul(&c).normalize();
+            let rot = |v: P| -> P {
+                let (q, w) = ([r.0[0], r.0[1], r.0[2]], r.0[3]);
+                let cr = |a: P, b: P| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                let t = scale(cr(q, v), 2.0);
+                add(add(v, scale(t, w)), cr(q, t))
+            };
+            let at = |x: P| add(place, rot([x[0] - a.pos[0], x[1] - a.pos[1], x[2] - a.pos[2]]));
+            p.pos = at(p.pos);
+            p.alt.pos = at(p.alt.pos);
+            p.alt.norm = rot(p.alt.norm);
+            p.vel_w = rot(p.vel_w);
+            p.body.fall.vel_w = rot(p.body.fall.vel_w);
+            p.m_1344 = rot(p.m_1344);
+            p.body.fall.m_alt += place[1] - a.pos[1];
+            p.quat = r.mul(&p.quat).normalize();
+            p.ps.quat = Some(p.quat);
+            p.h1100 = p.h1100.map(|(x, n)| (at(x), rot(n)));
+        }
+        Some(Start { player: p, next: i0 + 1, moved: !same })
     }
 
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
@@ -545,8 +656,28 @@ impl Player {
         };
         s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
         out.desired_state = s.desired_state;
-        if st.layout.buttons[5] != crate::ctrl::BUTTON_NONE && inp.state.get(st.layout.buttons[5] as usize).is_some_and(|&k| k == 1) {
-            return Err("the jump asked: the controller's jump (m_action_jump) not written here");
+        // lane pplayer2: the controller's jump (CSealCtrl::PreTick, seal_control.cpp): with jump and
+        // action on one button (IsJumpAndActionShared), its press (function 0, out of the menus) jumps
+        // when the SEAL moves or no action is offered; else function 5's press jumps when
+        // func_005B4340(seal, 11) lets it -- either way not with m_action_selection's 0x2000, 0x20000
+        // or 0x80 (ExecuteDelayedAction_Jump: m_action_jump, taken by the next Tick)
+        let key = |f: usize| -> u8 {
+            let b = st.layout.buttons[f];
+            if b == crate::ctrl::BUTTON_NONE { 0 } else { inp.state.get(b as usize).copied().unwrap_or(0) }
+        };
+        if g.menustate != 1 {
+            let sel = inp.action_selection;
+            let sel_ok = sel & 0x2000 == 0 && sel & 0x20000 == 0 && sel & 0x80 == 0;
+            if st.layout.buttons[5] == st.layout.buttons[0] {
+                if g.menustate == 0 && key(0) == 1 {
+                    let jump = !(thr[2].abs() <= 0.0) || !(thr[1].abs() <= 0.0) || sel == 0;
+                    if jump && sel_ok {
+                        s.action_jump = true;
+                    }
+                }
+            } else if key(5) == 1 && sel_ok && s.act_ok(cx, 11)? {
+                s.action_jump = true;
+            }
         }
         out.m_alt = s.fall.m_alt;
         if !inp.ticks {
@@ -574,7 +705,32 @@ impl Player {
             })
         };
         *cx.draws.borrow_mut() = draws(0, &mut self.rand);
+        // lane pplayer2: the controller's PreTick on the kit (mrun's order): the hot swaps inside
+        // `m_menustate != 1`, the reload asked, the trigger by the Fire button, the weapon state
+        let feed = inp.fire.unwrap_or_default();
+        let may = feed.may_fire;
+        if s.kit.on {
+            let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
+            if g.menustate != 1 {
+                s.hot_swap(cx, &inp.state, zoomed)?;
+            }
+            s.kit.binocs = g.binocs;
+            s.kit.zoom = g.zoom;
+            s.kit.zoomed_gate = zoomed;
+            s.reload_ask(cx, &inp.state)?;
+            if s.kit.throw_k.is_some() {
+                return Err("the throw (the kit's grenade pull) not run here");
+            }
+            s.trigger_tick(&inp.state);
+            if s.kit.wep.is_some() {
+                let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
+                s.weapon_ctrl(dt, feed.target_sum, feed.scoped, may, gate)?;
+            }
+        }
         let hips = crate::pose::named(&self.ps.parts, "hips")
+            .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
+            .map(|x| x.0);
+        let head = crate::pose::named(&self.ps.parts, "head")
             .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
             .map(|x| x.0);
         // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
@@ -588,6 +744,7 @@ impl Player {
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
+                head,
                 hit_1120: None,
                 rays: 0,
             };
@@ -605,7 +762,7 @@ impl Player {
             env.ps.sync(&s.stack.log)?;
         }
         s.peek_step(cx)?;
-        if s.weapons_tick(dt, false)? {
+        if s.weapons_tick(dt, may)? {
             s.kit_pre_tick(cx)?;
         }
         if s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
@@ -630,8 +787,8 @@ impl Player {
         let s = &mut self.body;
         keep(&mut self.rand, &mut out);
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
-        // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0
-        s.action_jump = false;
+        // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0 (the
+        // jump the controller asked taken there)
         let foot = (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset);
         s.fall.m_1344_y = self.m_1344[1];
         s.fall.vel_w = self.vel_w;
@@ -648,6 +805,7 @@ impl Player {
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
+                head,
                 hit_1120: None,
                 rays: 0,
             };
@@ -730,7 +888,7 @@ impl Player {
         let f50 = s.cnp_vel(cx)?;
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
         out.next_quat = next_quat.0;
-        let next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
+        let mut next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
         out.next_velw = next_velw;
         let mut f44 = scale(next_velw, dt);
         let node_m = {
@@ -805,7 +963,15 @@ impl Player {
             ws: self.ws.clone(),
             firepos: s.firepos,
         };
-        let f44 = crate::step::cnp_tail(&ci, &st.dy, st.mats, col, vu0)?;
+        // (lane pplayer2) the push m_1350 run: in the air the world velocity's x and z are the push's
+        let tail = crate::step::cnp_tail_push(&ci, &st.dy, st.mats, col, vu0)?;
+        let f44 = tail.f44;
+        s.fall.m_1350 = tail.m_1350;
+        if let Some([x, z]) = tail.next_velw_xz {
+            next_velw[0] = x;
+            next_velw[2] = z;
+            out.next_velw = next_velw;
+        }
         out.f44 = f44;
         out.b = Some(self.snap());
         let s = &mut self.body;
@@ -954,6 +1120,24 @@ impl Player {
             self.aim.update_aim_params(vu0, &ps.parts, fc, self.quat.0, pt.node(n[0], 0), pt.node(n[1], 1))?;
             s.firepos = self.aim.firepos;
         }
+        // lane pplayer2: the kit's Tick (PrePostTick's, after UpdateAimParams): the fire delay run
+        // down and the reload at its end, the trigger answered
+        if s.kit.on {
+            let ws_w = self.ws.as_ref().map_or(s.wep_w, |w| w.wep_weight);
+            let inp_k = crate::kit::FireInputs {
+                node: Some(crate::throw::node_matrix(&self.quat.0, self.pos)),
+                aim_goal: st.points.as_ref().map(|_| self.aim.goal),
+                wep_w: s.wep_weight().unwrap_or(ws_w),
+                firept: self.aim.firept,
+                aim_valid: feed.aim_valid.unwrap_or(self.aim.point_valid),
+                aim_dot: feed.aim_dot,
+                may_fire: feed.tick_may_fire,
+                infinite: feed.infinite,
+                eb8: g.eb8,
+            };
+            let mut clear = |_: &Body, _: P, _: P| -> R<bool> { Err("the throw's segment (func_005499E0) not run here") };
+            s.kit_tick(cx, dt, &inp_k, &mut clear)?;
+        }
         out.d = Some(self.snap());
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
@@ -1095,6 +1279,10 @@ pub struct Setup {
     pub item_box_w: [Option<f32>; 3],
     pub back_on_ground: bool,
     pub points: crate::aim::Points,
+    /// Lane pplayer2: the kit's weapons (the caller's: zweapon.rdr through `ui::equip`; empty, the
+    /// kit held) and the layout's swap, fire and reload buttons (the record's `K` line).
+    pub kit_weapons: Vec<crate::kit::KitWeapon>,
+    pub kit_buttons: Option<[u8; 4]>,
 }
 
 impl Setup {
@@ -1129,7 +1317,14 @@ impl Setup {
         }
         motion.add_body_named(&named, &mut ids);
         let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).ok_or("the anim type names")?;
-        let sets = gamez::animset::AnimSets::load(files, &builtin, &motion).ok_or("animset.rdr")?;
+        let mut sets = gamez::animset::AnimSets::load(files, &builtin, &motion).ok_or("animset.rdr")?;
+        // lane pplayer2: the item variants' statics (InitializeAnimNames: the kit's reload and swap
+        // anims) -- the record's T line's where it prints them
+        let vars = crate::kit::item_variants(&mut sets, &ovl.zsealetc).map_err(|e| e.to_string())?;
+        let mut types = rec.types.clone();
+        for (k, v) in vars {
+            types.entry(k).or_insert(v);
+        }
         let set = sets.find(b"Seal anim set").ok_or("the SEALs' anim set")?;
         let csl = *rec.types.get("CrouchStrafeLeft").ok_or("the record's anim types (T line)")?;
         let (ease, water) = crate::machine::dynamics(files).ok_or("dynamics.rdr")?;
@@ -1169,7 +1364,7 @@ impl Setup {
             sets,
             set,
             csl,
-            types: rec.types.clone(),
+            types,
             slack: (rd(0x3F3428), rd(0x3F3420)),
             ease,
             water,
@@ -1184,6 +1379,8 @@ impl Setup {
             item_box_w: item_boxes(assets, items, model),
             back_on_ground: ovl.ftscore.at(0x3DF1C8, 1).ok_or("OVL1")?[0] != 0,
             points: crate::aim::Points::read(assets, items, model),
+            kit_weapons: vec![],
+            kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
         })
     }
 
@@ -1218,6 +1415,8 @@ impl Setup {
             item_box_w: self.item_box_w,
             back_on_ground: self.back_on_ground,
             points: Some(self.points),
+            kit_weapons: &self.kit_weapons,
+            kit_buttons: self.kit_buttons,
         }
     }
 }

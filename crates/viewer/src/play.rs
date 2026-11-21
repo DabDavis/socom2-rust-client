@@ -48,6 +48,14 @@ pub struct Play {
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
 /// first few hundred: a record runs to GBs).
+/// `--play`'s default seed record (lane pplayer2): s20-weapon-4 (its mission start traces the kit,
+/// so the swap and the reload run), else s8-walk-1 (no kit line: the kit held).
+pub fn default_seed() -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let k = home.join(".cache/socom-sim/s20-weapon-4");
+    if k.join("run.log").exists() { k } else { home.join(".cache/socom-sim/s8-walk-1") }
+}
+
 pub fn read_seed(dir: &std::path::Path) -> Result<sim::record::Record, String> {
     use std::io::{BufRead, BufReader};
     let f = std::fs::File::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -94,6 +102,9 @@ impl Pad {
         d[btn::R1] = held(K::Space);
         d[btn::CIRCLE] = held(K::KeyR);
         d[btn::START] = held(K::F1);
+        // lane pplayer2: the hot swaps (L1 the rifle, L2 the pistol)
+        d[btn::L1] = held(K::Digit1);
+        d[btn::L2] = held(K::Digit2);
         let g = gp.down();
         let sticks = gp.sticks();
         for (i, v) in sticks.iter().enumerate() {
@@ -117,6 +128,8 @@ impl Play {
         child: usize,
         vu0: sim::body::Vu0,
         cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
+        place: Option<([f32; 3], [f32; 4])>,
+        gear: [Option<([f32; 3], [f32; 4])>; 3],
     ) -> Result<Play, String> {
         let first = rec
             .frames
@@ -125,7 +138,17 @@ impl Play {
             .ok_or("the seed record has no ticked frame")?;
         let cx = setup.ctx();
         let st = setup.statics(&cx);
-        let player = Player::seed(rec, first, &st, [None; 3]).ok_or("the seed frame lacks a group")?;
+        let player = match place {
+            // lane pplayer2: the mission's start at LoadVehicles' place (moved from the record's: a stand-in)
+            Some((pos, quat)) => {
+                let s = Player::start(rec, &st, gear, pos, quat).ok_or("the start frame lacks a group")?;
+                if s.moved {
+                    eprintln!("[play] the start moved from the template record's place: the first tick's ground pin and region are the record's (a stand-in)");
+                }
+                s.player
+            }
+            None => Player::seed(rec, first, &st, gear).ok_or("the seed frame lacks a group")?,
+        };
         drop(st);
         drop(cx);
         Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam })
