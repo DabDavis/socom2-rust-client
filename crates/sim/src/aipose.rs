@@ -332,11 +332,67 @@ fn stage_d(vu0: &mut crate::body::Vu0, parts: &mut Parts, rec: &Record, inp: &In
 /// The SEAL's pose over its record (a [`crate::record::seal_pose_record`] or the player's own), each stage
 /// held to the record's line.
 pub fn run(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode) -> Report {
+    run_with(rec, inp, vu0, mode, None)
+}
+
+/// Lane pworld2: the SEAL's FIRST frame posed free from its creation (`start`: [`created_parts`]) -- no record's
+/// pose before it; the end before the first frame is the creation's (no blend-in: m_interp1 0). Only the record's
+/// first posed frame is compared (its stages q r b d).
+pub fn run_first(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, start: &Parts) -> Report {
+    let Some(k) = rec.frames.iter().position(|f| f.pose('q').is_some() && f.machine[1].is_some()) else { return Report::default() };
+    let mut one = rec.clone();
+    one.frames = vec![rec.frames[k].clone()];
+    let created = PoseLine { parts: vec![], ..rec.frames[k].pose('q').cloned().unwrap_or_default() };
+    let created = PoseLine { interp1: 0.0, interp2: 0.0, ..created };
+    run_with(&one, inp, vu0, Mode::Free, Some((start.clone(), &created)))
+}
+
+/// Lane pworld2: the parts as ftsCreateSeal leaves them, before the first tick: each part's pose and save the anim
+/// set's bind (`bound`: a [`gamez::chars::Seal`] after `orient_bind(_, false)` -- func_0058C600's, the root's x and
+/// z kept), each part's node as the model made it (`made`: the same SEAL before any OrientParts: its translation and
+/// rotation). `bind_nodes` (the negative control): the nodes as the bind orients them instead.
+pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind_nodes: bool) -> Parts {
+    let mut parts: Vec<Option<pose::Part>> = vec![None; pose::N];
+    let mut slots = [None; pose::N];
+    let node_at = |s: &gamez::chars::Seal, path: &[usize]| {
+        let mut n = &s.node;
+        for &i in path {
+            n = n.children.get(i)?;
+        }
+        Some(n.matrix())
+    };
+    for (i, (b, m)) in bound.parts.iter().zip(made.parts.iter()).enumerate() {
+        let (Some(b), Some(m)) = (b, m) else { continue };
+        if i >= pose::N {
+            break;
+        }
+        let src = if bind_nodes { bound } else { made };
+        let node = m.node.as_deref().and_then(|p| node_at(src, p));
+        slots[i] = Some(i);
+        parts[i] = Some(pose::Part {
+            id: b.id,
+            parent: b.parent,
+            name: b.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
+            active: b.live,
+            pos: b.pos,
+            rot: b.rot,
+            saved_pos: b.pos,
+            saved_rot: b.rot,
+            node_t: node.map(|x| [x[12], x[13], x[14]]),
+            node_r: node.map(|x| crate::body::Quat::from_matrix(&[[x[0], x[1], x[2]], [x[4], x[5], x[6]], [x[8], x[9], x[10]]]).0),
+        });
+    }
+    Parts { parts, slots, gear: [None; 3] }
+}
+
+fn run_with(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode, start: Option<(Parts, &PoseLine)>) -> Report {
     let mut rep = Report::default();
     let mut bl = Blender::default();
     // this side's parts as the last frame's d stage left them (Free), and the record's last d line
-    let mut ours: Option<Parts> = None;
-    let mut prev_d: Option<&PoseLine> = None;
+    let (mut ours, mut prev_d): (Option<Parts>, Option<&PoseLine>) = match start {
+        Some((p, l)) => (Some(p), Some(l)),
+        None => (None, None),
+    };
     let mut prev_kd: Option<&crate::machine::Body> = None;
     for f in &rec.frames {
         if f.pose('q').is_some() && f.machine[1].is_none() {
