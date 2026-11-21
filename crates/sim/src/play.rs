@@ -182,6 +182,9 @@ pub struct Frame {
     pub f44: P,
     /// PostPreTick's probes (tail, tip).
     pub rays: Vec<(P, P)>,
+    /// (lane pplayer4) PostPreTick's probes this frame were a prone strafe's / a roll's.
+    pub ppt_strafe: bool,
+    pub ppt_roll: bool,
     /// `m_gunner_pos` after the step, `m_alt` after PostTick, the ground probe's tail and mask.
     pub gunner: P,
     pub m_alt: f32,
@@ -248,6 +251,9 @@ pub struct Player {
     pub aim_on: bool,
     /// A negative control's switch: the prone aim's limits not tilted by the ground (m_1344 up).
     pub ctl_no_tilt: bool,
+    /// (lane pplayer4) Negative controls' switches for PostPreTick's crosswise probes: bit 0 the
+    /// roll not turned (m_260 the unit), bit 1 the strafe's side the other (velM.x negated there).
+    pub ctl_ppt: u8,
 }
 
 fn add(a: P, b: P) -> P {
@@ -585,6 +591,7 @@ impl Player {
             ctl_no_root_follow: false,
             aim_on,
             ctl_no_tilt: false,
+            ctl_ppt: 0,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -1135,7 +1142,7 @@ impl Player {
             carry: false,
             f44,
             vel_r_y: vel_r[1],
-            vel_m: s.vel_m,
+            vel_m: if self.ctl_ppt & 2 != 0 { [-s.vel_m[0], s.vel_m[1], s.vel_m[2]] } else { s.vel_m },
             dt: s.m_2e0,
             gravity: st.dy.gravity,
             step_height: st.dy.step_height,
@@ -1148,9 +1155,11 @@ impl Player {
             fwd_scale: st.fwd_scale,
             blend_17: s.is_current(cx, 17),
             blend_25: s.is_current(cx, 25),
+            m_260: if self.ctl_ppt & 1 != 0 { [0.0, 0.0, 0.0, 1.0] } else { crate::body::turn_260(vel_r, dt).0 },
         };
         let rays = crate::ppt::rays(&ps.parts, vu0, &pin)?;
         out.rays = rays.clone();
+        (out.ppt_strafe, out.ppt_roll) = crate::ppt::crosswise(&pin);
         let mut sets: Vec<Set> = rays
             .iter()
             .map(|(tail, tip)| Set {

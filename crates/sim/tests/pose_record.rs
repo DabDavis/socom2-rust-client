@@ -487,6 +487,7 @@ fn pose_free() {
                 fwd_scale,
                 blend_17: kb.is_current(&cx, 17),
                 blend_25: kb.is_current(&cx, 25),
+                m_260: sim::body::turn_260(cmv.vel_r, cmv.m_2e0).0,
             };
             let want: Vec<([f32; 3], [f32; 3])> =
                 f.di.iter()

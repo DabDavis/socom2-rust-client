@@ -17,6 +17,10 @@ thread_local! {
     static NO_TILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The air control: func_0059B870's root follow skipped.
     static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PostPreTick's crosswise controls (`Player::ctl_ppt`).
+    static CTL_PPT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// The frames whose rays were compared as a prone strafe's / a roll's (the last run's).
+    static CROSS_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
@@ -47,7 +51,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s20-weapon-4", "s8-jump-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -152,6 +156,7 @@ fn play_records() {
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
         all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+        let cross = CROSS_N.with(|c| c.get());
         // lane pplayer2's kit control: the record's reload (frame 974) and swaps with the kit held
         // from the seed (no weapon list: the kit off) -- the run must differ
         if !kit_weapons.is_empty() && rec.frames.iter().any(|f| f.kit[3].is_some()) {
@@ -181,6 +186,22 @@ fn play_records() {
             // (measured: it agrees on both -- the aim pitch never leaves the prone limits on these
             // records, tilted or not: the tilt unexercised, reported, not asserted)
             let _ = ok;
+        }
+        // lane pplayer4's PostPreTick controls on the records that strafe and roll prone: the roll's
+        // probes not turned by m_260, the strafe's put on the other side -- each run must differ
+        if dir.contains("s8-wall2") {
+            let (sn, rn) = cross;
+            println!("PostPreTick crosswise on {dir}: {sn} strafing frames, {rn} rolling (rays compared)");
+            for (bit, what, n) in [(1u8, "the roll not turned (m_260 the unit)", rn), (2, "the strafe's other side", sn)] {
+                if n == 0 {
+                    continue;
+                }
+                CTL_PPT.with(|c| c.set(bit));
+                let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+                CTL_PPT.with(|c| c.set(0));
+                println!("PostPreTick control ({what}) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+                assert!(!ok, "the PostPreTick control's run agreed with the record: {what}");
+            }
         }
         // lane pplayer2's jump control: the controller's jump barred (m_action_selection 0x80) on a
         // record that jumps -- the run must differ
@@ -255,6 +276,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     };
     p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
+    p.ctl_ppt = CTL_PPT.with(|c| c.get());
+    CROSS_N.with(|c| c.set((0, 0)));
     let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
@@ -355,6 +378,12 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 .map(|x| (bits(&x.set.tail), bits(&x.set.tip)))
                 .collect();
             let mine: Vec<([u32; 3], [u32; 3])> = o.rays.iter().map(|(a, b)| (bits(a), bits(b))).collect();
+            if o.ppt_strafe || o.ppt_roll {
+                CROSS_N.with(|c| {
+                    let (a, b) = c.get();
+                    c.set((a + o.ppt_strafe as usize, b + o.ppt_roll as usize))
+                });
+            }
             cmp[20].check(n, mine == want, || format!("{:?}, the port's {:?}", o.rays, want.iter().map(|(a, b)| (a.map(f32::from_bits), b.map(f32::from_bits))).collect::<Vec<_>>()));
         }
         if let Some((tail, mask)) = o.down {

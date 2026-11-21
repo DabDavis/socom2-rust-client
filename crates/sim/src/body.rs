@@ -182,9 +182,14 @@ impl Quat {
 /// `ComputeNextPosition`'s turn: `half = m_velR * (0.5 dT)`, `q = exp(half)`, the next quaternion
 /// `normalize(q * m_quat)`.
 pub fn next_quat(quat: &Quat, vel_r: [f32; 3], dt: f32) -> Quat {
+    turn_260(vel_r, dt).mul(quat).normalize()
+}
+
+/// `m_260`: ComputeNextPosition's turn alone, `exp(m_velR * 0.5 dT)` (PostPreTick's roll reads it).
+pub fn turn_260(vel_r: [f32; 3], dt: f32) -> Quat {
     let k = 0.5 * dt;
     let half = [vel_r[0] * k, vel_r[1] * k, vel_r[2] * k];
-    Quat::exp(half).mul(quat).normalize()
+    Quat::exp(half)
 }
 
 /// The game's VU0 microcode (zMath_Init's `vu0_CodeSegment`, FTSCore 0x3D7540: a DMA tag, then VIF
