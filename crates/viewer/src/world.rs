@@ -1,0 +1,90 @@
+//! Lane pworld3: the mission's ZAnim run with no record in the viewer's `--mission` (`client::mzfree`): the core,
+//! IRIS/PARTICLE/WIND/INREGION/LIGHT and the mission cameras computed, OnMissionStart's `<name>_start` /
+//! `<name>_ambient` activations made, every command a record fed refused (counted; the anim holds there), camera_jiggle's
+//! effects node handed to `sim::camera`. The SEALs stand where the mission's start put them (the AI does not run).
+//! Not modelled, said: the front end's valves (none: a record-free run has no front end before it).
+
+use crate::Scene;
+
+impl Scene {
+    /// The mission's ZAnim with no record (CMission::ZAnimLoad / Start as `mz_start` does, no front-end valves), the
+    /// SEALs from the computed start (`teams`: each SEAL's team mask and whether it is the player), the stream's state
+    /// after the start's draws (`rand`). Whether it started.
+    pub(crate) fn world_start(&mut self, db: &str, seals: &[crate::mission::Seal], teams: &[(u32, bool)], rand: u64) -> bool {
+        let (Some(mz), Some(cz)) = (
+            ui::zanim::load(&mut self.files, &format!("/run/sp/{db}/mzanim.zar")),
+            ui::zanim::load(&mut self.files, "/run/czanim.zar"),
+        ) else {
+            eprintln!("[pw] no mzanim.zar / czanim.zar: the mission's ZAnim not run");
+            return false;
+        };
+        let Some(maps) = self.aimaps.clone() else {
+            eprintln!("[pw] no AI maps: the mission's ZAnim not run");
+            return false;
+        };
+        let Some(world) = self.world.as_mut() else { return false };
+        let mut m = client::mzanim::Mission::new(&mz, &cz, &[], &mut world.tree, &mut self.engine.assets);
+        m.set_image(&self.ovl.ftscore);
+        m.set_aimaps(maps.clone());
+        if let Ok(p) = client::jukebox::load(&mut self.files, db) {
+            m.set_playlists(p);
+        }
+        match client::mzanim::mission_cams(&mut self.files, db) {
+            Ok(c) => m.missioncams = c,
+            Err(e) => eprintln!("[pw] missioncams.rdr: {e}"),
+        }
+        let ch = self.chars.as_ref();
+        let free: Vec<client::mzfree::FreeSeal> = seals
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let child = ch.and_then(|ch| {
+                    ch.seals.iter().map(|(p, _, _)| p.child).find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
+                });
+                let (team, player) = teams.get(i).copied().unwrap_or((0, false));
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child }
+            })
+            .collect();
+        let n = free.len();
+        m.start_free(free, maps, rand);
+        self.mz = Some(m);
+        eprintln!("[pw] the mission's ZAnim started with no record: {n} SEALs in its census");
+        true
+    }
+
+    /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
+    pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
+        let Some(m) = self.mz.as_mut() else { return };
+        let Some(world) = self.world.as_mut() else { return };
+        if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
+            eprintln!("[pw] the walk: {e}");
+        }
+        // the anims' instances on the grid (as zanim_compute)
+        for i in 0..world.tree.children.len() {
+            let c = &world.tree.children[i];
+            if !c.name.ends_with(b":zanim_instance") {
+                continue;
+            }
+            if m.nodes.detached.contains(&i) {
+                world.cells.remove(i);
+                continue;
+            }
+            let (mm, bb) = (c.matrix(), if c.ty() == 3 { c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6]) } else { c.bbox() });
+            world.cells.remove(i);
+            world.cells.insert(i, &mm, &bb);
+        }
+        if let Some(f) = m.free.as_ref() {
+            for (fr, n) in f.events.iter().filter(|(fr, _)| *fr == f.walks) {
+                eprintln!("[pw] walk {fr}: {n} runs");
+            }
+        }
+    }
+
+    /// The walk's counts so far: the commands computed, the activations, the refusals by kind.
+    pub(crate) fn world_report(&self) {
+        let Some(m) = self.mz.as_ref() else { return };
+        let Some(f) = m.free.as_ref() else { return };
+        eprintln!("[pw] {} walks, {} commands computed; activations {:?}", f.walks, m.stats.computed, m.stats.activated);
+        eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
+    }
+}

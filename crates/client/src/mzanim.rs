@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 
 use gamez::node::Node;
 use ui::exec::{self, Host, NodeId, Zanim};
+pub use crate::mzfree::Free;
 
 /// Where a node of the host's table is.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +63,7 @@ pub struct Nodes {
 }
 
 impl Nodes {
-    fn id(&mut self, p: Place) -> NodeId {
+    pub(crate) fn id(&mut self, p: Place) -> NodeId {
         if let Some(i) = self.places.iter().position(|q| *q == p) {
             return i;
         }
@@ -1693,6 +1694,8 @@ pub struct MHost<'a> {
     /// jukebox in the frame's stream.
     pub task_prio: Option<f32>,
     pub after_jb: u64,
+    /// Lane pworld2: no record -- the stand-ins' state ([`Free`]); `None` on a record's walk.
+    pub free: Option<&'a mut Free>,
 }
 
 /// `zTaskScheduler.AddTask("sound_post_tick", CSnd::PostTick, 11.0f)` (st_core.cpp): the jukebox
@@ -2102,6 +2105,11 @@ impl Host for MHost<'_> {
         }
     }
     fn rand(&mut self, z: &Zanim) -> Option<i32> {
+        if self.free.is_some() {
+            // lane pworld2: no record -- the stream runs on (the particles' state: the game's one rand)
+            let _ = z;
+            return Some(self.free_rand());
+        }
         // lane M15: a walk command's draw -- placed where the record's `[rand]` line stands (the
         // k-th draw before the command's own line), its value computed from this side's stream
         // jumped to that place (the frame's draws before it, by count) and held to the line's
@@ -2309,6 +2317,13 @@ impl Host for MHost<'_> {
         }
     }
     fn before_task(&mut self, z: &mut Zanim, a: usize) {
+        if let Some(f) = self.free.as_deref_mut() {
+            // lane pworld2: no record -- a refusal in the last task skipped (counted), the walk goes on
+            if let Some(r) = z.refused.take() {
+                *f.refused.entry(r).or_default() += 1;
+            }
+            return;
+        }
         let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else { return };
         let k = self.task_seen.entry(name.clone()).or_default();
         let nth = *k;
@@ -2480,6 +2495,9 @@ impl Host for MHost<'_> {
         }
     }
     fn other_begin(&mut self, z: &mut Zanim, ty: u16, pc: usize) -> bool {
+        if self.free.is_some() {
+            return self.free_begin(z, ty, pc);
+        }
         // a begin that draws from rand (WAIT's range): the record's drawn value, from its [fe] R
         let Some((name, seq, rel)) = z.cur_cmd() else { return false };
         let Some(e) = self.expected(z, &name).cloned() else { return false };
@@ -2819,6 +2837,11 @@ impl MHost<'_> {
     /// (sequence, offset, type); its `[fe] R` sets the dT left and the record's bytes.
     #[allow(clippy::too_many_arguments)]
     fn fed(&mut self, z: &mut Zanim, anim: &str, seq: usize, pc: usize, ty: u16, abs: Option<usize>, dt: Option<&mut f32>) -> Option<bool> {
+        if self.free.is_some() {
+            // lane pworld2: no record -- the stand-in's answer (mzfree.rs)
+            let _ = (anim, seq, pc);
+            return Some(self.free_cmd(z, ty, abs, dt));
+        }
         let Some(e) = self.expected(z, anim).cloned() else {
             z.refused.get_or_insert(format!("{anim} {seq} {pc} {ty:x}: the record has no more lines of the anim this walk"));
             return Some(true);
@@ -2967,6 +2990,9 @@ pub struct Mission {
     /// Lane M16: the AI's AttackTick draws by stream place (`aidraws::load` on a record with the
     /// AI's trace): each window's count of them computed, not fed.
     pub ai: Option<crate::aidraws::AiDraws>,
+    /// Lane pworld2: the walk run with no record ([`Mission::start_free`], [`Mission::tick_free`]): the commands this
+    /// side does not run answered by documented stand-ins ([`Free`]), nothing compared.
+    pub free: Option<Free>,
 }
 
 /// The rand stream frame by frame (lane M11).
@@ -3121,6 +3147,7 @@ impl Mission {
             pick_window: false,
             after_jb: 0,
             ai: None,
+            free: None,
             rand_callers: true,
             altitude: None,
             player_inside: false,
@@ -3201,6 +3228,7 @@ impl Mission {
             fired: vec![],
             task_prio: None,
             after_jb: 0,
+            free: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3436,6 +3464,8 @@ impl Mission {
             })
             .map(|(k, _)| k.0)
             .collect();
+        // lane pworld2: the game's activations queued with no record (start_free)
+        let pend = self.free.as_mut().map(|f| std::mem::take(&mut f.pending)).unwrap_or_default();
         let mut host = MHost {
             tree,
             assets,
@@ -3478,6 +3508,7 @@ impl Mission {
             fired: vec![],
             task_prio: None,
             after_jb: 0,
+            free: self.free.as_mut(),
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
@@ -3696,6 +3727,13 @@ impl Mission {
         // the walk's own lines this far (activation sequences) count against the record too
         let start = self.z.trace.as_ref().map_or(0, Vec::len);
         let _ = start;
+        for (n, args) in pend {
+            if let Some(a) = self.z.get_anim(n.as_bytes())
+                && self.z.activate(&mut host, a, args).is_some()
+            {
+                *host.stats.activated.entry(n).or_default() += 1;
+            }
+        }
         self.z.sched_tick(&mut host, rec.dt);
         host.task_prio = None;
         // the game's acts after the walk's last task
@@ -3716,6 +3754,16 @@ impl Mission {
         let mine = std::mem::take(self.z.trace.as_mut().unwrap());
         self.feed_types = feed;
         self.feed_anims = fanims;
+        if let Some(f) = self.free.as_mut() {
+            // lane pworld2: no record -- nothing to compare; the walk's last refusal skipped (counted), the particles
+            // ticked on their own stream
+            if let Some(r) = self.z.refused.take() {
+                *f.refused.entry(r).or_default() += 1;
+            }
+            self.stats.computed += mine.len();
+            self.after_jb = 0;
+            return self.particle_free(tree, rec);
+        }
         if let Some(r) = self.z.refused.take() {
             if std::env::var_os("MZ_TAIL").is_some() {
                 for l in mine.iter().rev().take(40).rev() {

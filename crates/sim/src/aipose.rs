@@ -425,7 +425,7 @@ pub fn kit_first_frame(parts: &mut Parts, items: &[u8], kit: &[Option<[f32; 16]>
         p.node_r = Some(crate::body::Quat::from_matrix(&[[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]).0);
     };
     // a part's name is its node's: the item model's, named by its fire class (InitItemModel), "null" for m_itemptr[0]
-    let mut hang = |parts: &mut Parts, id: usize, m: Option<[f32; 16]>, name: &str, parent: i32, slotted: bool| {
+    let hang = |parts: &mut Parts, id: usize, m: Option<[f32; 16]>, name: &str, parent: i32, slotted: bool| {
         let Some(m) = m else { return };
         if let Some(p) = parts.parts.get_mut(id).and_then(|p| p.as_mut()) {
             set_node(p, m);
