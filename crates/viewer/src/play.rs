@@ -128,7 +128,7 @@ impl Play {
         child: usize,
         vu0: sim::body::Vu0,
         cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
-        place: Option<([f32; 3], [f32; 4])>,
+        place: Option<([f32; 3], [f32; 4], Option<f32>)>,
         gear: [Option<([f32; 3], [f32; 4])>; 3],
     ) -> Result<Play, String> {
         let first = rec
@@ -140,10 +140,10 @@ impl Play {
         let st = setup.statics(&cx);
         let player = match place {
             // lane pplayer2: the mission's start at LoadVehicles' place (moved from the record's: a stand-in)
-            Some((pos, quat)) => {
-                let s = Player::start(rec, &st, gear, pos, quat).ok_or("the start frame lacks a group")?;
+            Some((pos, quat, first_y)) => {
+                let s = Player::start(rec, &st, gear, pos, quat, first_y).ok_or("the start frame lacks a group")?;
                 if s.moved {
-                    eprintln!("[play] the start moved from the template record's place: the first tick's ground pin and region are the record's (a stand-in)");
+                    eprintln!("[play] the start moved from the template record's place: the height {} the ground's normal, flags and region the record's (a stand-in)", if first_y.is_some() { "the first tick's (sim::world::first_tick_y);" } else { "the template's rise over the cell (no first-tick height);" });
                 }
                 s.player
             }

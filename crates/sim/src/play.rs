@@ -571,9 +571,16 @@ impl Player {
     /// the template's state is the start as it is, and the run from it is the record's ([`Start::moved`]
     /// false). Elsewhere it is moved rigidly -- the place, the ground's point and normal, the
     /// velocities, the turn, m_alt by the height's change -- a stand-in, flagged by `moved`: the
-    /// first tick at the new place (its ground pin, its region) is not computed, the next ticks'
-    /// ground probe answering for the place.
-    pub fn start(tpl: &record::Record, st: &Statics, gear: [Option<(P, [f32; 4])>; 3], place: P, quat: [f32; 4]) -> Option<Start> {
+    /// first tick at the new place is not computed but for its height: `first_y` (the caller's
+    /// `sim::world::first_tick_y` at the new place -- lane pworld2's rule, rec25a's 37 first heights
+    /// bit for bit, the template's own e-line height among them) sets the place's, the ground point's
+    /// and m_alt's y (the template's first tick leaves all three at it); `None` keeps the template's
+    /// rise over the cell's centre. The ground's normal, flags and region stay the template's until the
+    /// next ticks' ground probe answers for the place.
+    ///
+    /// `place` is TeleportTo's (the cell's centre, before the first tick's pin), the template's `a`
+    /// line's kind -- not the first tick's height.
+    pub fn start(tpl: &record::Record, st: &Statics, gear: [Option<(P, [f32; 4])>; 3], place: P, quat: [f32; 4], first_y: Option<f32>) -> Option<Start> {
         let i0 = mission_start(tpl)?;
         let a = tpl.frames[i0].phases[0].as_ref()?;
         let mut p = Player::seed(tpl, i0, st, gear)?;
@@ -599,6 +606,11 @@ impl Player {
             p.quat = r.mul(&p.quat).normalize();
             p.ps.quat = Some(p.quat);
             p.h1100 = p.h1100.map(|(x, n)| (at(x), rot(n)));
+            if let Some(y) = first_y {
+                p.pos[1] = y;
+                p.alt.pos[1] = y;
+                p.body.fall.m_alt = y;
+            }
         }
         Some(Start { player: p, next: i0 + 1, moved: !same })
     }

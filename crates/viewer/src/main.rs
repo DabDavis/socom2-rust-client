@@ -533,7 +533,7 @@ impl Scene {
     /// are not made (a stand-in: a real run's start depends on them). The SEALs stand in their bind pose
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
-    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4])>), String> {
+    fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>), String> {
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
@@ -554,7 +554,7 @@ impl Scene {
         for o in &out {
             match o {
                 sim::mstart::Outcome::Placed(p) if p.player && player.is_none() => {
-                    player = Some((p.pos, p.quat));
+                    player = Some((p.pos, p.quat, seals.len()));
                     seals.push(mission::Seal {
                         name: String::from_utf8_lossy(&p.name).into_owned(),
                         model: String::from_utf8_lossy(&p.character).into_owned(),
@@ -576,6 +576,12 @@ impl Scene {
         // lane pworld2: each SEAL's height after its first tick (sim::world::first_tick_y: the ground probe off the
         // root part's node as made -- the model's skel_root -- and its answer; all 37 of rec25a's bit for bit)
         let pinned = self.first_tick_heights(db, &mut seals);
+        // (lane pplayer2) the player's place as TeleportTo left it (Player::start's test against its template) and
+        // its first tick's height when computed (None: refused or not found -- the template's offset kept)
+        let player = player.map(|(pos, quat, k)| {
+            let y = seals[k].matrix[13];
+            (pos, quat, (y.to_bits() != pos[1].to_bits()).then_some(y))
+        });
         eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed ({pinned} given their first tick's height), {} entries", seals.len(), entries.len());
         Ok((seals, 0.017453292 * aim[0], player))
     }
@@ -1966,8 +1972,13 @@ fn main() {
         );
         print_times(&t, wall);
         if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
-            save_png(std::path::Path::new(out), w, h, &rgba).unwrap_or_else(|e| panic!("{e}"));
-            eprintln!("[play] {out}");
+            // --out FILE.png, or a directory: play_<map>.png in it
+            let mut p = PathBuf::from(out);
+            if p.is_dir() {
+                p = p.join(format!("play_{map}.png"));
+            }
+            save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("--out {}: {e}", p.display()));
+            eprintln!("[play] {}", p.display());
         }
         return;
     }
