@@ -246,6 +246,8 @@ pub struct Player {
     /// SetAimPointW, PitchAnim reading it): set when the seed's aim is known (the record's `A` lines
     /// at the seed: the aim starts as the allocator left it) or for a live run.
     pub aim_on: bool,
+    /// A negative control's switch: the prone aim's limits not tilted by the ground (m_1344 up).
+    pub ctl_no_tilt: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -488,6 +490,7 @@ impl Player {
                             binocs: g.binocs,
                             scope: g.scope,
                             prone,
+                            tilt: None,
                         };
                         c.throttles_pre_tick(&st.layout, s, s, &p.state, &gate, &st.aim, f.dt).ok()?;
                     }
@@ -581,6 +584,7 @@ impl Player {
             root_prev_y,
             ctl_no_root_follow: false,
             aim_on,
+            ctl_no_tilt: false,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -704,6 +708,11 @@ impl Player {
             binocs: g.binocs,
             scope: g.scope,
             prone: self.body.stack.state == 2,
+            tilt: Some({
+                let mut m = gamez::chars::IDENTITY;
+                gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
+                ([-m[8], -m[9], -m[10]], if self.ctl_no_tilt { [0.0, 1.0, 0.0] } else { self.m_1344 })
+            }),
         };
         self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
         let thr = self.ctrl.throttle;

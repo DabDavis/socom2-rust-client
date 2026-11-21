@@ -104,6 +104,12 @@ pub fn run(rec: &Record, layouts: &[Layout], aim: &AimLimits) -> Result<Report, 
                         binocs: g.binocs,
                         scope: g.scope,
                         prone,
+                        // (lane pplayer3) the tilt's inputs: the a line's turn and m_1344
+                        tilt: f.phases[0].as_ref().and_then(|a| {
+                            let mut m = gamez::chars::IDENTITY;
+                            gamez::chars::quat_to_matrix(&a.quat, &mut m);
+                            Some(([-m[8], -m[9], -m[10]], a.pq.as_ref()?.m_1344))
+                        }),
                     };
                     match c.throttles_pre_tick(layout, s, s, &p.state, &gate, aim, f.dt) {
                         Err(why) => r.refused = Some((f.n, why)),

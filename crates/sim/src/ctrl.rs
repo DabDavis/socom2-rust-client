@@ -177,6 +177,10 @@ pub struct AimLimits {
     pub min: f32,
     pub max: f32,
     pub pitch_rate: f32,
+    /// (lane pplayer3) `m_proneMinAimPitch`, `m_proneMaxAimPitch` (the constructor's -20 and 20
+    /// degrees without the tags).
+    pub prone_min: f32,
+    pub prone_max: f32,
 }
 
 const DEG2RAD: f32 = 0.017453292;
@@ -193,6 +197,8 @@ pub fn aim_limits(files: &mut gamez::files::Files) -> Option<AimLimits> {
         min: get(b"min_aim_pitch").map(|d| DEG2RAD * d)?,
         max: get(b"max_aim_pitch").map(|d| DEG2RAD * d)?,
         pitch_rate: get(b"pitch_rate")?,
+        prone_min: get(b"prone_min_aim_pitch").map_or(-0.34906584, |d| DEG2RAD * d),
+        prone_max: get(b"prone_max_aim_pitch").map_or(0.34906584, |d| DEG2RAD * d),
     })
 }
 
@@ -214,6 +220,10 @@ pub struct Gate {
     pub binocs: bool,
     pub scope: bool,
     pub prone: bool,
+    /// (lane pplayer3) Prone, the tilt's inputs: the node's -z turned by its matrix
+    /// (`TransformVectors(m_matrix, unit_nz)`) and the ground's normal `m_1344`. `None` refuses a
+    /// prone TickAimPitch.
+    pub tilt: Option<([f32; 3], [f32; 3])>,
 }
 
 impl Ctrl {
@@ -305,17 +315,39 @@ impl Ctrl {
     /// `TickAimPitch` for a zero pitch throttle: the limits (the latch pins both at the initial
     /// pitch), the throttle's step zero, an aim outside them eased back at 0.5 a second.
     fn tick_aim_pitch(&mut self, dt: f32, throttle: f32, g: &Gate, aim: &AimLimits) -> Result<(), &'static str> {
-        if g.prone {
-            return Err("TickAimPitch prone: the limits tilt by the node's matrix and m_1344 (not modelled)");
-        }
         if throttle != 0.0 {
             return Err("TickAimPitch with a pitch throttle (not reached: refused above)");
         }
-        let (lo, hi) = if self.look_latch == 2 {
-            (aim.init, aim.init)
-        } else {
-            (aim.min, aim.max)
+        let (mut lo, mut hi) = match (self.look_latch == 2, g.prone) {
+            (true, false) => (aim.init, aim.init),
+            (false, false) => (aim.min, aim.max),
+            // (lane pplayer3) prone: the prone limits, the latch's initial pitch kept inside them
+            (true, true) => {
+                let (lo, hi) = (aim.prone_min, aim.prone_max);
+                if aim.init > hi {
+                    (hi, hi)
+                } else if aim.init < lo {
+                    (lo, lo)
+                } else {
+                    (aim.init, aim.init)
+                }
+            }
+            (false, true) => (aim.prone_min, aim.prone_max),
         };
+        if g.prone {
+            // the ground's tilt under the node's forward: pi/2 - acos|dot| (ClampAcos), negated
+            // when the ground faces the way
+            let (up, n) = g.tilt.ok_or("TickAimPitch prone without the node's matrix and m_1344")?;
+            let dot = n[0] * up[0] + n[1] * up[1] + n[2] * up[2];
+            let c = dot.abs();
+            let ac = if c >= 1.0 { 0.0 } else if c <= -1.0 { 3.1415927f32 } else { c.acos() };
+            let mut tilt = 1.5707964f32 - ac;
+            if dot > 0.0 {
+                tilt = -tilt;
+            }
+            lo += tilt;
+            hi += tilt;
+        }
         self.throttle[3] = 0.0;
         if self.aim_pitch > hi {
             self.aim_pitch -= 0.5f32 * dt;

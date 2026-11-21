@@ -13,6 +13,8 @@ thread_local! {
     static NO_JUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The aim control: the camera's SetAimPointW calls not fed (the aim left as PreTick leaves it).
     static NO_AIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The prone control: TickAimPitch's limits not tilted by the ground.
+    static NO_TILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The air control: func_0059B870's root follow skipped.
     static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -169,6 +171,17 @@ fn play_records() {
             println!("aim control (the reticle's SetAimPointW not fed) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the aim control's run agreed with the record");
         }
+        // lane pplayer3's prone control: the prone aim's limits not tilted by the ground on a record
+        // that goes prone
+        if dir.ends_with("s8-move-1") || dir.ends_with("s8-stance-1") {
+            NO_TILT.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_TILT.with(|c| c.set(false));
+            println!("prone control (the limits not tilted) on {dir}: the run {}", if ok { "AGREES (the tilt unexercised)" } else { "differs" });
+            // (measured: it agrees on both -- the aim pitch never leaves the prone limits on these
+            // records, tilted or not: the tilt unexercised, reported, not asserted)
+            let _ = ok;
+        }
         // lane pplayer2's jump control: the controller's jump barred (m_action_selection 0x80) on a
         // record that jumps -- the run must differ
         if dir.ends_with("s8-jump-1") {
@@ -241,6 +254,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         None => Player::seed(rec, at, st, gear).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
     p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
+    p.ctl_no_tilt = NO_TILT.with(|c| c.get());
     let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
