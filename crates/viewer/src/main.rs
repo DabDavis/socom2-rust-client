@@ -478,8 +478,43 @@ impl Scene {
                 other => eprintln!("[pw] LoadVehicles: {other:?}"),
             }
         }
-        eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed, {} entries", seals.len(), entries.len());
+        // lane pworld2: each SEAL's height after its first tick (sim::world::first_tick_y: the ground probe off the
+        // root part's node as made -- the model's skel_root -- and its answer; all 37 of rec25a's bit for bit)
+        let pinned = self.first_tick_heights(db, &mut seals);
+        eprintln!("[pw] the mission's start computed (seed {seed}): {} SEALs placed ({pinned} given their first tick's height), {} entries", seals.len(), entries.len());
         Ok((seals, 0.017453292 * aim[0]))
+    }
+
+    /// Lane pworld2: the SEALs' heights after the first tick (`sim::world::first_tick_y`), from the place LoadVehicle
+    /// gave them (the cell's centre); a SEAL whose type, model or ground is not found, or that the rule refuses (in
+    /// the air), keeps its place and is said. Returns how many were set.
+    fn first_tick_heights(&mut self, db: &str, seals: &mut [mission::Seal]) -> usize {
+        let (Some(world), Some(ch)) = (self.world.as_ref(), self.chars.as_ref()) else { return 0 };
+        let Some(mats) = sim::material::Materials::load(&mut self.files, db, world.default_material.as_deref()) else { return 0 };
+        let Some(dy) = sim::step::dynamics(&mut self.files) else { return 0 };
+        let Some(mut vu0) = sim::body::Vu0::new(&self.ovl.ftscore) else { return 0 };
+        let mut col = sim::collide::Collide::new(world, &self.engine.assets);
+        col.materials = Some(&mats);
+        let mut n = 0;
+        for r in seals.iter_mut() {
+            let root = ch
+                .type_by_model(&r.model)
+                .or_else(|| ch.cast.chars.find(r.model.as_bytes()))
+                .and_then(|ty| ch.cast.chars.types[ty].model_name.clone())
+                .and_then(|m| self.engine.assets.find_model(&m))
+                .and_then(|(l, k)| sim::world::root_of(&self.engine.assets.libs[l].models[k].node));
+            let m = r.matrix;
+            let rot = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
+            match root.ok_or("no model").and_then(|root| sim::world::first_tick_y(&mut col, &mut vu0, &mats, dy.ground_touch, [m[12], m[13], m[14]], rot, root, 0)) {
+                Ok(Some(y)) => {
+                    r.matrix[13] = y;
+                    n += 1;
+                }
+                Ok(None) => eprintln!("[pw] {}: no ground under the first tick's probe (its place kept)", r.name),
+                Err(e) => eprintln!("[pw] {}: the first tick's height refused: {e}", r.name),
+            }
+        }
+        n
     }
 
     /// Lane pworld: the game's camera on the player's SEAL (`sim::camera`: CAppCamera::Tick's tether) over the
