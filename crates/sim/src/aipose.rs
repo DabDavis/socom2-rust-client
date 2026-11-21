@@ -971,3 +971,89 @@ pub fn foot_pins(rec: &Record, rep: &Report, vu0: &mut crate::body::Vu0, along: 
 fn pose_id(parts: &Parts, name: &str) -> Option<usize> {
     pose::named(parts, name)
 }
+
+/// Lane pworld4: the world as a SEAL standing still at its first anim step asks it -- nothing: every
+/// question refused (a first frame that asks one is not a still SEAL's, and is not computed here).
+struct StillEnv;
+
+impl crate::machine::Env for StillEnv {
+    fn ok_to_stand(&mut self, _b: &crate::machine::Body, _state: i32) -> R<bool> {
+        Err("the first frame asked OKToStand (not a still SEAL's)")
+    }
+    fn probe_54d620(&mut self, _b: &crate::machine::Body, _back: f32, _a: f32, _h: f32) -> R<bool> {
+        Err("the first frame asked func_0054D620 (not a still SEAL's)")
+    }
+    fn slope(&mut self, _b: &crate::machine::Body, _z: &mut f32, _x: &mut f32) -> R<()> {
+        Err("the first frame asked the slope (a SEAL moving)")
+    }
+    fn root_pos(&mut self, _b: &crate::machine::Body, _top: &crate::blend::Blend) -> R<[f32; 3]> {
+        Err("the first frame asked the posed root (not a still SEAL's)")
+    }
+    fn root_below(&mut self, _b: &crate::machine::Body, _y: f32) -> R<bool> {
+        Err("the first frame asked the root's height (not a still SEAL's)")
+    }
+}
+
+/// Lane pworld4: the body's machine as the SEAL's creation leaves it, before its first tick -- the
+/// constructor (seal.cpp 0x843's: `m_item` 1, `m_stancechanged`, `m_last_foot` 2, the quadrants -1,
+/// alive) and func_0058C600 (OVL2, the constructor's: `BindAnimSet(set, 1, stateStand, false)` --
+/// ClearBlendOverlay, ClearStack, the weapon id 0, func_00588BC0's push of type 1 in state 0 (the body's
+/// PushBlend: SetLimp, the base anim's `m_curblend`), SetRepresentativeWt(1), `m_desiredState` 0 -- then
+/// `m_interp1 = m_interp2 = 0`). `cx` the SEAL's anim set (the type's `m_anim_sets[0]`). Both anim sets
+/// the set (`m_animset`, `m_default_animset` -- and `m_530`); `data_0064FC80` 1. `m_f68`/`m_f6c` are not
+/// written before SealAnim sets them (-99): 0 here (the host's heap word in the port's record).
+pub fn created_body(cx: &crate::machine::Ctx) -> R<crate::machine::Body> {
+    let mut b = crate::machine::Body { item: 1, stance_changed: true, last_foot: 2, quadrant: -1, lastquadrant: -1, alive: true, fc80: 1.0, animset: 3, ..Default::default() };
+    b.desired_state = 0;
+    b.stack.state = 0;
+    if !b.push(cx, 1, 0, false)? {
+        return Err("BindAnimSet's push of type 1 refused");
+    }
+    b.top_mut()?.anims[0].wt = 1.0;
+    b.stack.interp1 = 0.0;
+    b.stack.interp2 = 0.0;
+    Ok(b)
+}
+
+/// Lane pworld4: func_0057D710 (OVL2, seal_body.cpp: the AI's weapon anim kind taken -- func_005605A0 via
+/// func_0058C5D0): `m_weapon_id` set, each blend's representative's script looked up again for it (else
+/// the kind 0's), the parts saved (the caller's), `m_interp1 = m_interp2` the top representative's blend-in.
+pub fn take_weapon_kind(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, weapon: i32) -> R<()> {
+    b.weapon_id = weapon;
+    for bl in b.stack.blends.iter_mut().rev() {
+        let rep = bl.anims.first_mut().ok_or("a blend without its representative")?;
+        let s = match cx.script(rep.id as i32, weapon)? {
+            Some(s) => Some(s),
+            None => cx.script(rep.id as i32, 0)?,
+        };
+        if let Some(s) = s {
+            rep.script = Some(s);
+        }
+    }
+    let top = b.stack.top().ok_or("an empty stack")?;
+    let t = top.anims[0].script.ok_or("no script")?.get(cx.motion).ok_or("a script the archives lack")?.tune.blend_time;
+    b.stack.interp1 = t;
+    b.stack.interp2 = t;
+    Ok(())
+}
+
+/// Lane pworld4: the body's machine after each phase of a SEAL's first frame (`ka`..`kd`), from its
+/// creation ([`created_body`]) with no record: PreTick changes no stack of a SEAL standing still (its
+/// UpdateStance asks the state it is in; no peek, the stance's anims); Tick -- the AI's weapon anim kind
+/// (`weapon`: func_005605A0's draw, the AI's -- [`take_weapon_kind`] when it changes the kind 0 the
+/// creation left; `None` none taken), the anim step (`Body::tick_anim`: SealAnim in the standing state,
+/// `m_f68`/`m_f6c` -99), Tick_0's step of the top blend (`Body::tick0`: propagated by `dt` and placed) and the
+/// blend-in's run-down; PostPreTick and
+/// PrePostTick none. A first frame that asks the world (a SEAL moving or turning) is refused.
+pub fn first_stacks(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R<[crate::machine::Body; 4]> {
+    let mut b = created_body(cx)?;
+    b.m_2e0 = dt;
+    let ka = b.clone();
+    if let Some(w) = weapon.filter(|&w| w != b.weapon_id) {
+        take_weapon_kind(&mut b, cx, w)?;
+    }
+    b.tick_anim(cx, &mut StillEnv)?;
+    b.tick0(cx, &mut StillEnv)?;
+    b.interp_rundown();
+    Ok([ka, b.clone(), b.clone(), b])
+}
