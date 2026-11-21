@@ -348,7 +348,9 @@ impl Scene {
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         let w = self.world.as_ref().unwrap();
-        p.step(pad, dt, w, &self.engine.assets);
+        // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
+        let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
+        p.step(pad, dt, w, &self.engine.assets, effects);
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
             && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == p.child)
@@ -367,8 +369,7 @@ impl Scene {
             self.world_tick(dt, last);
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
-        let w = self.world.as_ref().unwrap();
-        let cam = p.game_camera(w, &self.engine.assets, dt).unwrap_or_else(|| p.camera().matrix());
+        let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());
         // (the camera the next walk reads: this frame's)
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
@@ -2011,6 +2012,7 @@ fn main() {
             p.player.pos,
             p.refused
         );
+        eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
         s.world_report();
         print_times(&t, wall);
         if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {

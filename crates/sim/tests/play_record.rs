@@ -19,6 +19,11 @@ thread_local! {
     static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// PostPreTick's crosswise controls (`Player::ctl_ppt`).
     static CTL_PPT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// The reticle cast here (lane pplayer4): CheckDIShoot from the record's Ac line, not its Ap
+    /// lines fed; 1 on, 2 on with the eye's ray cast from the last frame's camera (the control).
+    static CAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// The cast's calls compared with the record's Ap lines (frames, equal), the last run's.
+    static CAST_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The frames whose rays were compared as a prone strafe's / a roll's (the last run's).
     static CROSS_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -175,6 +180,25 @@ fn play_records() {
             NO_AIM.with(|c| c.set(false));
             println!("aim control (the reticle's SetAimPointW not fed) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the aim control's run agreed with the record");
+            // lane pplayer4: the reticle cast here -- CheckDIShoot from the record's camera (its Ac
+            // line), the SetAimPointW calls computed and held to its Ap lines; the control casts
+            // from the last frame's camera
+            // the far plane the viewer hands the cast: the world's CAMERA_PARAMS (LoadWorld's), every
+            // Ac line's on M51 (the mission's ZAnim and SeeFarther leave it on these records)
+            let wmid = sim::play::world_mid_plane(&world).expect("the world's camera key");
+            let mids: std::collections::BTreeSet<u32> = rec.frames.iter().flat_map(|f| f.shoot.iter()).filter_map(|l| if let record::ShootLine::Enter { mid, .. } = l { Some(mid.to_bits()) } else { None }).collect();
+            println!("the world's m_mid_plane {wmid}; the record's Ac lines' {:?}", mids.iter().map(|b| f32::from_bits(*b)).collect::<Vec<_>>());
+            assert!(mids.len() == 1 && mids.contains(&wmid.to_bits()), "the world's mid plane is not the record's");
+            CAST.with(|c| c.set(1));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            let (cn, cs) = CAST_N.with(|c| c.get());
+            println!("the reticle cast here on {dir}: {cs} of {cn} frames' SetAimPointW calls equal; the run {}", if ok { "agrees" } else { "DIFFERS" });
+            assert!(ok && cn > 0 && cs == cn, "the cast reticle differs from the record's");
+            CAST.with(|c| c.set(2));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            CAST.with(|c| c.set(0));
+            println!("cast control (the last frame's camera) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the cast control's run agreed with the record");
         }
         // lane pplayer3's prone control: the prone aim's limits not tilted by the ground on a record
         // that goes prone
@@ -278,16 +302,23 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
     let mut refused = None;
+    let cast = (CAST.with(|c| c.get()) != 0).then_some(());
+    CAST_N.with(|c| c.set((0, 0)));
+    let mut prev_ac: Option<([f32; 3], [f32; 16], f32, bool, bool, i32)> = None;
     for f in &rec.frames[first..] {
         if ran >= limit {
             break;
         }
         let Some(pad) = &f.pad else { break };
+        let ac = f.shoot.iter().find_map(|l| match l {
+            record::ShootLine::Enter { from, mat, mid, net, auto_aim, reticule, .. } => Some((*from, *mat, *mid, *net, *auto_aim, *reticule)),
+            _ => None,
+        });
         let Some(a) = &f.phases[0] else {
             p.pad.tick(pad.raw, f.dt);
             continue;
@@ -308,7 +339,23 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             // m_action_selection: none offered on M51's records' paths (the actions.rdr's not run)
             action_selection: if NO_JUMP.with(|c| c.get()) { 0x80 } else { 0 },
             // lane pplayer3: the camera's CheckDIShoot (after the e line): its SetAimPointW calls
-            aim_points: (!NO_AIM.with(|c| c.get())).then(|| f.aim.iter().filter(|l| l.kind == 'p' && l.phase == 5).map(|l| (l.pt, l.norm, l.keep)).collect()),
+            shoot: cast.and_then(|_| {
+                let use_prev = CAST.with(|c| c.get()) == 2;
+                let src = if use_prev { prev_ac.as_ref() } else { None }.or(ac.as_ref());
+                src.map(|&(from, mat, mid, net, auto_aim, reticule)| sim::play::ShootCam {
+                    from,
+                    mat,
+                    mid_plane: mid,
+                    net,
+                    auto_aim,
+                    reticule,
+                    assist: f.shoot.iter().find_map(|l| match l {
+                        record::ShootLine::Assist { ret, out, .. } => Some(if *ret == -1 { None } else { Some(*out) }),
+                        _ => None,
+                    }),
+                })
+            }),
+            aim_points: (!NO_AIM.with(|c| c.get()) && cast.is_none()).then(|| f.aim.iter().filter(|l| l.kind == 'p' && l.phase == 5).map(|l| (l.pt, l.norm, l.keep)).collect()),
             // lane pplayer2: the kit's inputs from the world, the record's W lines (PreTick's a, the
             // kit's Tick's d) -- mrun's feed
             fire: f.kit[0].as_ref().map(|k| {
@@ -325,6 +372,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 }
             }),
         };
+        if ac.is_some() {
+            prev_ac = ac;
+        }
         ran += 1;
         let o = match p.tick(st, col, vu0, &inp) {
             Ok(o) => o,
@@ -448,6 +498,17 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         if let (true, Some(l)) = (p.aim_on, f.aim.last()) {
             // (lane pplayer3) the aim as the frame's last aim call leaves it
             cmp[26].check(n, p.aim == l.after.aim, || format!("{:?} the port's {:?}", p.aim, l.after.aim));
+        }
+        // lane pplayer4: the reticle cast here against the record's SetAimPointW lines (phase 5)
+        if let Some(sh) = &o.shoot {
+            let theirs: Vec<_> = f.aim.iter().filter(|l| l.kind == 'p' && l.phase == 5).map(|l| (l.pt.map(|p| bits(&p)), l.norm.map(|p| bits(&p)), l.keep)).collect();
+            let mine: Vec<_> = sh.calls.iter().map(|c| (c.pt.map(|p| bits(&p)), c.norm.map(|p| bits(&p)), c.keep)).collect();
+            let same = mine == theirs;
+            CAST_N.with(|c| {
+                let (a, b) = c.get();
+                c.set((a + 1, b + same as usize))
+            });
+            cmp[27].check(n, same, || format!("{:?} the port's {:?}", sh.calls, theirs));
         }
         if let Some(e) = &f.phases[4] {
             cmp[9].check(n, bits(&o.e.pos) == bits(&e.pos), || format!("{:?} the port's {:?}", o.e.pos, e.pos));
