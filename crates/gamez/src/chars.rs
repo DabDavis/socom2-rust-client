@@ -426,6 +426,9 @@ pub struct Seal {
     /// `None` for no model or a grenade's. Made, not hung: the body's parts take them on its
     /// first tick (ChangeToRifleMode / ReParentTo*). Empty when [`Cast::weapons`] is.
     pub kit: Vec<Option<Node>>,
+    /// The kit's items (`CZKit::m_item`) in slot order: each weapon id `SetItem` took. Empty when
+    /// [`Cast::weapons`] is.
+    pub items: Vec<u8>,
 }
 
 /// The engine's run-long state the SEALs share: the ids, the gears' models once acquired
@@ -803,6 +806,7 @@ impl Cast {
         // SetItem takes (an id the list holds; the padding EQUIP_END and EQUIP_NONE take none),
         // its model named by its fire class
         let mut kit = vec![];
+        let mut items = vec![];
         if !self.weapons.is_empty() {
             kit.push(self.item_model(assets, b"null", b"null"));
             for w in &t.weapons {
@@ -812,6 +816,7 @@ impl Cast {
                 }
                 let name = item_node_name(fire_class(id));
                 kit.push(self.item_model(assets, &model, name));
+                items.push(id);
             }
         }
         // Create: a player's camera-effects node
@@ -832,6 +837,7 @@ impl Cast {
             aux,
             bind: None,
             kit,
+            items,
         };
         // func_0058C600's bind: the type's first anim set standing, the top blend's first anim
         // posing the parts at frame 0 (the nodes keep theirs until a tick's OrientParts)
@@ -840,6 +846,8 @@ impl Cast {
             if let Some(Ok((a, c))) = &seal.bind {
                 let common = if *a == 0 { &motion.common.commons[*c] } else { &motion.map.as_ref()?.commons[*c] };
                 seal.pose_at(common, 0, 0.0, false, false)?;
+                // (the weapons' parts had their new nodes at the bind: posed too)
+                seal.pose_items_at(common, 0, 0.0)?;
             }
         }
         Some(seal)

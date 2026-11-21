@@ -367,7 +367,14 @@ pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind
             break;
         }
         let src = if bind_nodes { bound } else { made };
-        let node = m.node.as_deref().and_then(|p| node_at(src, p));
+        // the "weapon" part's node is the constructor's `new zdb::CNode` (AddBodyPart(n, 0): no parent, in no
+        // tree, the unit matrix), which -- not an item gear's -- the constructor's end leaves it
+        let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
+        let node = match m.node.as_deref() {
+            Some(p) => node_at(src, p),
+            None if i == pose::N - 1 => Some(unit),
+            None => None,
+        };
         slots[i] = Some(i);
         parts[i] = Some(pose::Part {
             id: b.id,
@@ -383,6 +390,77 @@ pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind
         });
     }
     Parts { parts, slots, gear: [None; 3] }
+}
+
+/// Lane pworld3: the kit's first frame on the parts (`CZKit::FirstFrame`, OVL2 0x5C1660's first PreTick:
+/// `ChangeItemModel(_, _, 0, true)` -- seal_kit.cpp 2081): item 0's fire class a rifle's,
+/// `ChangeToRifleMode(true)` (the rifle into the right hand and its slot, the pistol to the right thigh out of
+/// its slot, both not live; SetPartAsGear on the pistol; the weapon's slot emptied) and the pistol made gear
+/// again; otherwise `ChangeToPistolMode(true)` (the pistol into the hand and its slot, the rifle on the lower
+/// spine in its slot; the weapon's slot emptied) and the rifle made gear. A part's model is the kit's
+/// `m_itemptr[index + 1]` (`ReParentToRifle`/`ReParentToPistol`: with no primary, ReParentToRifle's index -1
+/// takes the "null" model, `m_itemptr[0]`; ReParentToPistol tests -1 for the rifle): `kit` the models'
+/// matrices, `None` where none was made; a part without a model keeps its parent, slot and live bit
+/// (each move tests `m_node`). SetPartAsGear: the gear's pose (`gear`, `pose::gear_of`), oriented onto its
+/// node when it has one, its slot emptied. The launcher's SetPartAsGear is not a filed part's (not compared).
+/// The anims' remap (func_0057D5E0) is the blend stack's, not the parts'. Refused: no kit (`items` empty --
+/// the game's FirstFrame with no item 0 or 1 changes nothing, but an empty list here means not modelled).
+pub fn kit_first_frame(parts: &mut Parts, items: &[u8], kit: &[Option<[f32; 16]>], gear: [Option<([f32; 3], [f32; 4])>; 3]) -> R<()> {
+    if items.is_empty() {
+        return Err("the kit's items not known (Cast::weapons not loaded)");
+    }
+    let (rifle, pistol, weapon) = (pose::N - 4, pose::N - 3, pose::N - 1);
+    let named = |parts: &Parts, n: &str| pose::named(parts, n).ok_or("a part the weapons hang on");
+    let (rhand, rthigh, spinelo) = (named(parts, "rhand")? as i32, named(parts, "rthigh")? as i32, named(parts, "spinelo")? as i32);
+    // GetPrimaryIndex / GetSecondaryIndex: IsPrimaryType's classes are fire class 1's, IsSecondaryType's (4) class 2's
+    let index = |c: u8| items.iter().position(|&i| gamez::chars::fire_class(i) == c).map(|i| i as i64).unwrap_or(-1);
+    let (pi, si) = (index(1), index(2));
+    let model = |i: i64| kit.get((i + 1) as usize).copied().flatten();
+    let rifle_class = gamez::chars::fire_class(items[0]) == 1;
+    let rm = if rifle_class { model(pi) } else if pi != -1 { model(pi) } else { None };
+    let pm = if rifle_class { model(si) } else if si != -1 { model(si) } else { None };
+    let (rn, pn) = (if pi != -1 { "rifle" } else { "null" }, if si != -1 { "pistol" } else { "null" });
+    let set_node = |p: &mut pose::Part, m: [f32; 16]| {
+        p.node_t = Some([m[12], m[13], m[14]]);
+        p.node_r = Some(crate::body::Quat::from_matrix(&[[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]]).0);
+    };
+    // a part's name is its node's: the item model's, named by its fire class (InitItemModel), "null" for m_itemptr[0]
+    let mut hang = |parts: &mut Parts, id: usize, m: Option<[f32; 16]>, name: &str, parent: i32, slotted: bool| {
+        let Some(m) = m else { return };
+        if let Some(p) = parts.parts.get_mut(id).and_then(|p| p.as_mut()) {
+            set_node(p, m);
+            p.name = name.to_string();
+            p.parent = parent;
+            p.active = false;
+        }
+        parts.slots[id] = slotted.then_some(id);
+    };
+    let as_gear = |parts: &mut Parts, id: usize, g: Option<([f32; 3], [f32; 4])>| {
+        if let Some(p) = parts.parts.get_mut(id).and_then(|p| p.as_mut()) {
+            if let Some((o, q)) = g {
+                p.pos = o;
+                p.rot = q;
+            }
+            if p.node_t.is_some() {
+                p.node_t = Some(p.pos);
+                p.node_r = Some(p.rot);
+            }
+        }
+        parts.slots[id] = None;
+    };
+    if rifle_class {
+        hang(parts, rifle, rm, rn, rhand, true);
+        hang(parts, pistol, pm, pn, rthigh, false);
+        as_gear(parts, pistol, gear[2]);
+        parts.slots[weapon] = None;
+        as_gear(parts, pistol, gear[2]);
+    } else {
+        hang(parts, pistol, pm, pn, rhand, true);
+        hang(parts, rifle, rm, rn, spinelo, true);
+        parts.slots[weapon] = None;
+        as_gear(parts, rifle, gear[1]);
+    }
+    Ok(())
 }
 
 fn run_with(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode, start: Option<(Parts, &PoseLine)>) -> Report {
