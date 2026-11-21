@@ -24,7 +24,40 @@ fn aipose_stacks() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec())).expect("names");
     let rdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
-    let cast = gamez::chars::Cast::open(&rdr);
+    let mut cast = gamez::chars::Cast::open(&rdr);
+    let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
+    let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
+    let mut eng = gamez::world::Engine::new();
+    let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+    cast.motion = gamez::motion::Motion::load(&mut files, "m51");
+    cast.animsets = gamez::animset::AnimSets::load(&mut files, &builtin, cast.motion.as_ref().unwrap());
+    let w = files
+        .disc_file("run/zweapon.zar")
+        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+        .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+        .map(|r| ui::equip::Weapons::read(&r))
+        .expect("zweapon.rdr");
+    cast.weapons = w.list.iter().map(|x| (x.name.clone(), x.id, x.model.clone())).collect();
+    let gear = sim::pose::gear_of(&cast.chars);
+    let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
+    let (mut posed, mut look_neg) = (0, 0);
+    // the first world frame's trees (`[ms] N <name>` then its `[ms] T <depth> <name> <active> <16 words>`), in
+    // LoadVehicles' order: the player (SEAL 2) first
+    let mut trees: Vec<Vec<(String, [u32; 16])>> = vec![];
+    for l in log.lines() {
+        if l.starts_with("[ms] N player") && !trees.is_empty() {
+            break;
+        }
+        if l.starts_with("[ms] N ") {
+            trees.push(vec![]);
+        } else if let Some(r) = l.strip_prefix("[ms] T ") {
+            let w: Vec<&str> = r.split(' ').collect();
+            if let (Some(t), true) = (trees.last_mut(), w.len() >= 19) {
+                t.push((w[1].to_string(), std::array::from_fn(|i| u32::from_str_radix(w[3 + i], 16).unwrap_or(0))));
+            }
+        }
+    }
+    let (mut t_same, mut t_n, mut t_seals) = (0, 0, 0);
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
     let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
@@ -104,10 +137,73 @@ fn aipose_stacks() {
             kinds += 1;
         }
         neg += ns as usize;
+        // the whole first frame computed (sim::aipose::first_frame) and posed from the creation: the parts after
+        // Tick (b) and PrePostTick (d) against the record's lines. The AI's inputs: the kind (above) and the look
+        // ScanTick set (the q line's m_look and lq group, where the AI set one)
+        let q = f.pose('q').unwrap();
+        let look = (!q.looks[0].done).then(|| (q.looks[0].clone(), q.look_q.unwrap().0, q.look_q.unwrap().1));
+        let quat = f.phases[0].as_ref().unwrap().quat;
+        let pos = f.phases[0].as_ref().unwrap().pos;
+        let mut seal = cast.make(&mut eng.assets, &world, ty, b"x", gamez::chars::Control::Ai, &unit).expect("made");
+        let made = seal.clone();
+        seal.orient_bind(cast.motion.as_ref().unwrap(), false).expect("the bind");
+        let kit: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
+        let inp = sim::aipose::Inputs { motion: &motion, tables: &tables, prone: sim::aipose::prone_script(&sets, &motion) };
+        for neg_look in [false, true] {
+            if neg_look && look.is_none() {
+                continue;
+            }
+            let ai = sim::aipose::AiFirst { weapon, look: if neg_look { None } else { look.clone() } };
+            let fr = match sim::aipose::first_frame(&cx, dt, pos, quat, &ai) {
+                Ok(fr) => fr,
+                Err(e) => {
+                    println!("SEAL {id}: the first frame refused: {e}");
+                    continue;
+                }
+            };
+            let mut start = sim::aipose::created_parts(&made, &seal, false);
+            sim::aipose::kit_first_frame(&mut start, &made.items, &kit, gear).expect("the kit's first frame");
+            let r = sim::aipose::run_first_free(&fr, &types, &inp, &mut vu0, &start);
+            let (Some(pb), Some(pd)) = (r.parts_b.get(&fr.n), r.parts_d.get(&fr.n)) else {
+                println!("SEAL {id}: not posed: refused {:?}", r.refused);
+                continue;
+            };
+            let db = pb.diff(f.pose('b').unwrap());
+            let dd = pd.diff(f.pose('d').unwrap());
+            if neg_look {
+                look_neg += (db.is_some() || dd.is_some()) as usize;
+            } else {
+                println!("SEAL {id}: the computed first frame posed: b {db:?}, d {dd:?}");
+                posed += (db.is_none() && dd.is_none()) as usize;
+                // the parts' nodes against the first world frame's tree (`[ms] T`, the port's after the frame)
+                if let Some(tree) = trees.get(id as usize - 2) {
+                    let (mut same, mut n) = (0, 0);
+                    for p in pd.parts.iter().flatten() {
+                        let Some(m) = sim::aipose::node_matrix(p) else { continue };
+                        let Some((_, t)) = tree.iter().find(|(nm, _)| *nm == p.name) else { continue };
+                        n += 1;
+                        if m.map(f32::to_bits) == *t {
+                            same += 1;
+                        } else if same + 1 == n {
+                            println!("SEAL {id}: node {} first differs: ours {:?}, [ms] T {:?}", p.name, m, t.map(f32::from_bits));
+                        }
+                    }
+                    println!("SEAL {id}: {same} of {n} part nodes the [ms] T tree's bit for bit");
+                    t_same += same;
+                    t_n += n;
+                    t_seals += (same == n && n > 0) as usize;
+                }
+            }
+        }
     }
     println!("{held} of {tried} SEALs' first-frame stacks bit for bit from the creation; negative controls parted {neg}");
     assert!(tried > 0);
     assert_eq!(held, tried, "a first frame's stack not held");
     // each negative control parts: the anim step on every SEAL, the kind on every SEAL that takes one
     assert_eq!(neg, tried + kinds, "a negative control made no difference");
+    println!("{posed} of {tried} SEALs' computed first frame posed bit for bit (b, d); the look not set parted {look_neg}");
+    assert_eq!(posed, tried, "a computed first frame not posed bit for bit");
+    assert!(look_neg > 0, "the look's negative control made no difference");
+    println!("[ms] T: {t_seals} of {tried} SEALs' part nodes bit for bit ({t_same} of {t_n} nodes)");
+    assert_eq!(t_seals, tried, "a SEAL's part nodes not the [ms] T tree's");
 }

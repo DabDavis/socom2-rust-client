@@ -813,6 +813,12 @@ pub fn foot_pin_step(parts: &Parts, vu0: &mut crate::body::Vu0, pin: &mut pose::
 }
 
 /// A node's matrix from a rotation and a translation (`CNode::SetRotation`'s ToMatrix, the translation row).
+/// Lane pworld4: a part's node matrix as OrientParts left it (`node_r`, `node_t`: [`rt_matrix`]); `None` for a
+/// part without its node.
+pub fn node_matrix(p: &pose::Part) -> Option<[f32; 16]> {
+    Some(rt_matrix(p.node_r?, p.node_t?))
+}
+
 fn rt_matrix(r: [f32; 4], t: [f32; 3]) -> [f32; 16] {
     let mut m = gamez::chars::IDENTITY;
     gamez::chars::quat_to_matrix(&r, &mut m);
@@ -1046,6 +1052,11 @@ pub fn take_weapon_kind(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, 
 /// blend-in's run-down; PostPreTick and
 /// PrePostTick none. A first frame that asks the world (a SEAL moving or turning) is refused.
 pub fn first_stacks(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R<[crate::machine::Body; 4]> {
+    first_stacks_with(cx, dt, weapon).map(|(k, _)| k)
+}
+
+/// [`first_stacks`] and the interpolations before the run-down (Tick_0's: the q and r lines').
+fn first_stacks_with(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R<([crate::machine::Body; 4], (f32, f32))> {
     let mut b = created_body(cx)?;
     b.m_2e0 = dt;
     let ka = b.clone();
@@ -1054,6 +1065,82 @@ pub fn first_stacks(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R
     }
     b.tick_anim(cx, &mut StillEnv)?;
     b.tick0(cx, &mut StillEnv)?;
+    let pre = (b.stack.interp1, b.stack.interp2);
     b.interp_rundown();
-    Ok([ka, b.clone(), b.clone(), b])
+    Ok(([ka, b.clone(), b.clone(), b], pre))
+}
+
+/// Lane pworld4: what the AI's first tick hands the body's first frame -- the AI's, not computed here:
+/// `weapon` the weapon anim kind func_005605A0 takes (its `rand()`; GetScript's weighted pick for it is
+/// `cx.picks`' or refused), `look` the head's look as the AI's ScanTick left it before Tick_0 (`m_look`:
+/// SetLookDir's goal and rate -- the rate an Rfloat draw -- with LookTick's start `m_quat0` and axis
+/// `m_cross`). `None` none taken: the kind 0 the creation left, the look the creation's (the
+/// constructor's SetLookDir(unit_nz, 0): done, ahead).
+#[derive(Clone, Debug, Default)]
+pub struct AiFirst {
+    pub weapon: Option<i32>,
+    pub look: Option<(crate::record::Look, [f32; 4], [f32; 3])>,
+}
+
+/// Lane pworld4: a SEAL's first frame as [`run_first`] reads it, with no record: the stacks
+/// ([`first_stacks`]); the phase lines' place `pos` and turn `quat` (LoadVehicle's), standing (state 0),
+/// still, the tick `dt` (`m_2e0`), the ground TeleportTo reset (no polygon: the normal up -- the first
+/// tick's probe is answered after PrePostTick); the pose lines' flags (PreTick's `m_animate_me`; no
+/// interpolate, lean or recoil), the interpolations (q and r before the run-down, b and d after), the
+/// look (`ai.look`, else the creation's), the aim's goal and the look's direction ahead (the creation's),
+/// the `ax` group: an AI, no aim point, `m_1464` 0, no weapon up (`m_wep_seq` 0), the 0x44D408 set from
+/// the stack, CanHeadLook and CanPitch of the top blend. The lines carry no parts.
+pub fn first_frame(cx: &crate::machine::Ctx, dt: f32, pos: [f32; 3], quat: [f32; 4], ai: &AiFirst) -> R<Frame> {
+    let (ks, pre) = first_stacks_with(cx, dt, ai.weapon)?;
+    let kb = &ks[1];
+    let ahead = [0.0, 0.0, -1.0];
+    let still = crate::record::Look { curr_dir: ahead, goal_dir: ahead, done: true, ..Default::default() };
+    let (look, quat0, cross) = ai.look.clone().unwrap_or((still.clone(), [0.0, 0.0, 0.0, 1.0], [0.0; 3]));
+    let ax = crate::record::PoseAx {
+        aim_valid: false,
+        is_ai: true,
+        ap: None,
+        fp: None,
+        m_1464: [0.0; 3],
+        wep_weight: 0.0,
+        set_408: kb.animset & 8 != 0,
+        can_head_look: Some(crate::mrun::can_head_look(cx, kb)?),
+        can_pitch: Some(crate::mrun::can_pitch(cx, kb)?),
+        vel: Some(([0.0; 3], [0.0; 3], -1)),
+    };
+    let line = |interp: (f32, f32)| PoseLine {
+        animate_me: true,
+        interp1: interp.0,
+        interp2: interp.1,
+        looks: [look.clone(), still.clone(), still.clone()],
+        look_dir: look.curr_dir,
+        aim_goal: ahead,
+        look_q: Some((quat0, cross)),
+        ax: Some(ax.clone()),
+        ..Default::default()
+    };
+    let post = (kb.stack.interp1, kb.stack.interp2);
+    let phase = || crate::record::Phase {
+        pos,
+        quat,
+        st: 0,
+        alt_pos: pos,
+        alt_norm: [0.0, 1.0, 0.0],
+        gate: Some(crate::record::Gate { input_enabled: true, zoom: 1.0, ..Default::default() }),
+        mv: Some(crate::record::Move { next_quat: quat, m_2e0: dt, ..Default::default() }),
+        ..Default::default()
+    };
+    let mut f = Frame { dt, ..Default::default() };
+    f.phases = [Some(phase()), Some(phase()), Some(phase()), Some(phase()), None];
+    let [a, b, c, d] = ks;
+    f.machine = [Some(a), Some(b), Some(c), Some(d), None];
+    f.pose = vec![('q', line(pre)), ('r', line(pre)), ('b', line(post)), ('d', line(post))];
+    Ok(f)
+}
+
+/// Lane pworld4: [`run_first`] on a computed first frame ([`first_frame`]) -- no record: `rec` only for
+/// its anim type statics (`types`: EAE0, EF08 -- [`crate::kit::item_variants`]'s).
+pub fn run_first_free(f: &Frame, types: &std::collections::HashMap<String, i32>, inp: &Inputs, vu0: &mut crate::body::Vu0, start: &Parts) -> Report {
+    let rec = Record { frames: vec![f.clone()], types: types.clone(), ..Default::default() };
+    run_first(&rec, inp, vu0, start)
 }

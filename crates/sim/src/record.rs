@@ -58,7 +58,7 @@ pub struct PadRead {
 /// What ThrottlesPreTick and TickAimPitch read besides the pad (the controller's menu state and
 /// input switch, the body's `m_eb8`, the kit's zoom, binoculars and scope, the body's `m_zoomval`,
 /// the look's latch `data_0066B3D8`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Gate {
     pub menustate: i32,
     pub input_enabled: bool,
@@ -117,7 +117,7 @@ pub struct Stance {
 
 /// The move (`mv` group): `m_velR`, `m_f44`, `m_next_velw`, `m_f50`, `m_1350`, `m_133c`,
 /// `m_next_quat`, `m_2e0` (the frame's dT as PreTick kept it).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Move {
     pub vel_r: [f32; 3],
     pub f44: [f32; 3],
@@ -251,7 +251,7 @@ pub struct Ws {
 }
 
 /// The player SEAL after one of its entity ticks.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Phase {
     pub pos: [f32; 3],
     pub vel_w: [f32; 3],
