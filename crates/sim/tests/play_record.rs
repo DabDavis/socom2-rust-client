@@ -209,7 +209,12 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let first = at + 1;
     let mut p = match place {
         Some((pos, quat)) => {
-            let s = Player::start(rec, st, gear, pos, quat).unwrap_or_else(|| panic!("{dir}: the start frame lacks a group"));
+            // (the moved start's first_y sets three heights: the template's first tick leaves them equal)
+            if let Some(e) = rec.frames[at].phases[4].as_ref() {
+                let alt = e.pp.as_ref().map(|pp| pp.alt.to_bits());
+                assert!(e.pos[1].to_bits() == e.alt_pos[1].to_bits() && alt == Some(e.pos[1].to_bits()), "{dir}: the first tick's heights differ: {:?} {:?} {alt:?}", e.pos, e.alt_pos);
+            }
+            let s = Player::start(rec, st, gear, pos, quat, None).unwrap_or_else(|| panic!("{dir}: the start frame lacks a group"));
             println!("{dir}: started at the mission's start, LoadVehicles' place {pos:?} {quat:?}: {}", if s.moved { "MOVED from the record's (a stand-in)" } else { "the record's place bit for bit" });
             s.player
         }
