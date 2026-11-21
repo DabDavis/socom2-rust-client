@@ -1194,7 +1194,8 @@ pub struct Frame {
     /// lane S36: the frame's down probes (`[di] B` lines with no tip: the ground's, SEAL by SEAL) -- their tail's x
     /// and z bits and their hit count
     pub downs: Vec<(u32, u32, usize)>,
-    /// lane S38: those probes' sets as the record asked them (`downs`' order): the tail, the region mask
+    /// lane S38: those probes' sets as the record asked them (`downs`' order): the tail, the region mask (ai2: and
+    /// the record's hits)
     pub down_sets: Vec<Option<crate::collide::Set>>,
 }
 
@@ -1277,7 +1278,8 @@ pub fn parse(log: &str) -> AiRecord {
                     (t.get(ti + 1).and_then(|x| hexf(x)), t.get(ti + 3).and_then(|x| hexf(x)), t.get(ni + 1).and_then(|x| x.parse().ok()))
             {
                 f.downs.push((x.to_bits(), z.to_bits(), n));
-                f.down_sets.push(crate::collide::parse_di(line, false).map(|d| d.set));
+                // (ai2: the set's hits the record's, for the bodies')
+                f.down_sets.push(crate::collide::parse_di(line, false).map(|d| crate::collide::Set { hits: d.hits, ..d.set }));
             }
             continue;
         }
@@ -1932,6 +1934,13 @@ pub struct DriveReport {
     pub probes_same: usize,
     pub probe_first_diff: Option<(usize, String)>,
     pub probes_fed: usize,
+    /// ai2: the probes' character flag (m_altitude_characters, CollidePlayers') ours and as the set's, the first
+    /// difference, those with no collide of ours (the set's flag taken); the character hits taken from the record
+    /// (the bodies not posed here)
+    pub probe_chars_same: usize,
+    pub probe_chars_first_diff: Option<(usize, String)>,
+    pub probe_chars_fed: usize,
+    pub probe_char_hits_fed: usize,
 }
 
 /// Lane S38: the world's collision and the mission's materials and dynamics, for the AI's step's ground
@@ -1941,6 +1950,9 @@ pub struct Ground<'w> {
     pub col: std::cell::RefCell<crate::collide::Collide<'w>>,
     pub mats: &'w crate::material::Materials,
     pub dy: crate::step::Dyn,
+    /// ai2: the PERSON material's index (OVL1 0x3FD328's name resolved: the material AddDIPolys gives a
+    /// character's box DIs) -- a down probe's hit of it is a body's
+    pub person: u32,
 }
 
 /// What the brain reads beyond the record: the AI map, the climb's anim types (OVL1
@@ -2041,6 +2053,8 @@ pub struct Neg {
     pub ground_slide_off: bool,
     /// lane S38: the down probe asked from the place before the step (the frame's start) in place of ours after it
     pub probe_unstepped: bool,
+    /// ai2: the down probe's characters left out whatever m_altitude_characters
+    pub probe_chars_ignored: bool,
 }
 
 impl Brain<'_, '_> {
@@ -2112,6 +2126,8 @@ pub fn drive_with(
     // records with the alert tick's `L` lines (lane S13 on) say where PreTick reached its brain
     let has_l = rec.frames.iter().any(|f| f.seals.values().any(|s| !s.ticks.is_empty()));
     for f in &srec.frames {
+        // ai2: CollidePlayers' m_altitude_characters ours this frame (None: no collide of ours)
+        let mut alt_ours: Option<bool> = None;
         let (Some(a), Some(b), Some(e)) = (&f.phases[0], &f.phases[1], &f.phases[4]) else {
             continue;
         };
@@ -3154,6 +3170,8 @@ pub fn drive_with(
                 r.step_same += 1;
             }
             let mut f44 = f44;
+            // ai2: CollidePlayers' m_altitude_characters ours (a prone or dead SEAL met upright): the down probe's
+            // SetAltitudeCharacters (func_005B0840) reads it
             // CollidePlayers ("body_collide_tick", lane S9): this side's motion and place into the
             // record's call -- the targets' places and distances, the SEAL's other fields the record's
             if let (Some(meet), Some(call)) = (brain.and_then(|b| b.meet), sf.collide.as_ref()) {
@@ -3181,6 +3199,7 @@ pub fn drive_with(
                             ));
                         }
                         f44 = o.f44;
+                        alt_ours = Some(o.alt_chars);
                     }
                     Err(_) => r.coll_refused += 1,
                 }
@@ -3236,18 +3255,45 @@ pub fn drive_with(
             let probe = match (probe, brain.and_then(|b| b.ground)) {
                 (Some((d, Some(set))), Some(gd)) => {
                     let mut s = set.clone();
+                    s.hits.clear();
                     s.tail = [np[0], s.tail[1], np[2]];
                     if brain.is_some_and(|b| b.neg.probe_unstepped) {
                         s.tail = [here[0], s.tail[1], here[2]];
                     }
                     gd.col.borrow_mut().batch(vu0, std::slice::from_mut(&mut s), &[std::ptr::null()]);
                     r.probes_ours += 1;
-                    if s.hits.len() == d.2 {
+                    // ai2: the probe asks the characters when the SEAL's m_altitude_characters is set (func_005B0840's
+                    // SetAltitudeCharacters: CollidePlayers met a prone or dead SEAL upright -- the flag ours where the
+                    // collide ran, the set's bit 17 checked against it); the bodies are not posed here, so their hits
+                    // are the record's: its hits of the PERSON material (a box DI's: `Ground::person`). The world's
+                    // part is held whole: ours, place by place, the record's other hits. With the characters off, no
+                    // body hit is taken
+                    let chars = alt_ours.unwrap_or(set.alt_chars());
+                    match alt_ours {
+                        Some(a) if a == set.alt_chars() => r.probe_chars_same += 1,
+                        Some(_) => {
+                            r.probe_chars_first_diff.get_or_insert((f.n, format!("ours {:?}, the set's {}", alt_ours, set.alt_chars())));
+                        }
+                        None => r.probe_chars_fed += 1,
+                    }
+                    let mut n = s.hits.len();
+                    let rec_world: Vec<&crate::collide::Hit> = set.hits.iter().filter(|h| h.material() != gd.person).collect();
+                    let world_same = rec_world.len() == s.hits.len()
+                        && s.hits.iter().zip(&rec_world).all(|(o, h)| bits3(&o.pos) == bits3(&h.pos) && o.node == h.node);
+                    if chars && !brain.is_some_and(|b| b.neg.probe_chars_ignored) {
+                        let body = set.hits.len() - rec_world.len();
+                        r.probe_char_hits_fed += body;
+                        n += body;
+                    }
+                    if n == d.2 && world_same {
                         r.probes_same += 1;
                     } else {
-                        r.probe_first_diff.get_or_insert((f.n, format!("ours {} hits, the record's {}", s.hits.len(), d.2)));
+                        r.probe_first_diff.get_or_insert((
+                            f.n,
+                            format!("ours {} hits ({} the world's), the record's {} ({} the world's, as ours: {world_same})", n, s.hits.len(), d.2, rec_world.len()),
+                        ));
                     }
-                    Some((d.0, d.1, s.hits.len()))
+                    Some((d.0, d.1, n))
                 }
                 (Some((d, _)), _) => {
                     if brain.is_some_and(|b| b.ground.is_some()) {

@@ -46,7 +46,7 @@ fn upto(log: &str, stop: Option<usize>) -> &str {
 fn ai_brain_drive() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_AI_RECS")
-        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s35-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC@3861", "s36-refuseD@3861"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
+        .unwrap_or_else(|_| ["s17-meetC", "s17-meetD", "s19-meetC", "s19-meetD", "s21-meetC", "s21-meetD", "s27-hideC", "s27-hideD", "s29-meetC", "s29-meetD", "s35-meet", "s34-refuseC", "s34-refuseD", "s36-refuseC", "s36-refuseD"].map(|r| format!("{home}/.cache/socom-ai/{r}")).join(":"));
     let ids: Vec<u32> = std::env::var("SOCOM_AI_IDS")
         .unwrap_or_else(|_| "6,7,8,23,3,4,5".into())
         .split(',')
@@ -75,7 +75,9 @@ fn ai_brain_drive() {
     let ground = std::env::var("AI_GROUND").map_or(true, |v| v != "0").then(|| {
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(&mats);
-        ai::Ground { col: std::cell::RefCell::new(col), mats: &mats, dy: sim::step::dynamics(&mut files).expect("dynamics.rdr") }
+        // ai2: the PERSON material (OVL1 0x3FD328's name): a down probe's body hit
+        let pname: Vec<u8> = ovl.ftscore.at(0x3FD328, 32).expect("OVL1").iter().take_while(|&&b| b != 0).copied().collect();
+        ai::Ground { col: std::cell::RefCell::new(col), mats: &mats, dy: sim::step::dynamics(&mut files).expect("dynamics.rdr"), person: mats.resolve(&pname) as u32 }
     });
     let brain = ai::Brain {
         maps: &maps,
@@ -271,6 +273,14 @@ fn ai_brain_drive() {
                 "{dir} seal {id}: the down probe's hits (lane S38) ours {} as the record's count {} first {:?}; fed {}",
                 d.probes_ours, d.probes_same, d.probe_first_diff, d.probes_fed
             );
+            // ai2: the probe's characters (CollidePlayers' m_altitude_characters ours, the bodies' hits the record's)
+            println!(
+                "{dir} seal {id}: the down probe's characters (ai2) flag ours as the set's {} first {:?} (no collide of ours {}); body hits fed {}",
+                d.probe_chars_same, d.probe_chars_first_diff, d.probe_chars_fed, d.probe_char_hits_fed
+            );
+            if d.probe_chars_first_diff.is_some() {
+                failed.push(format!("{dir} seal {id}: the down probe's character flag first {:?}", d.probe_chars_first_diff));
+            }
             if d.probes_same != d.probes_ours || d.probes_fed != 0 {
                 failed.push(format!("{dir} seal {id}: the down probe {}/{} first {:?} fed {}", d.probes_same, d.probes_ours, d.probe_first_diff, d.probes_fed));
             }
@@ -312,16 +322,17 @@ fn ai_brain_drive() {
                 ("the alert tick's FollowRouteBack not done before the move (lane S36)", d.follow_route_backs, ai::Neg { follow_step_ignored: true, ..Default::default() }),
                 ("HandleSliding left out (lane S38)", d.ground_slides, ai::Neg { ground_slide_off: true, ..Default::default() }),
                 ("the down probe asked from the place before the step (lane S38)", d.ground_misses, ai::Neg { probe_unstepped: true, ..Default::default() }),
+                ("the down probe's characters left out (ai2)", d.probe_char_hits_fed, ai::Neg { probe_chars_ignored: true, ..Default::default() }),
             ] {
                 if ran == 0 {
                     continue;
                 }
                 let bn = ai::Brain { neg, ..brain };
                 let n = ai::drive_with(&rec, &srec, id, &c, rate, &mut vu0, true, Some(&bn));
-                let parted = n.hide_same != n.hide_ours || n.air_takeoff_same != n.air_takeoffs_ours || n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0;
+                let parted = n.hide_same != n.hide_ours || n.air_takeoff_same != n.air_takeoffs_ours || n.mark_same != d.mark_same || n.pft_legs_differ != 0 || n.thr_same != n.frames || n.quat_same != n.frames || n.pos_same != n.frames || n.thr_stop_taken != 0 || (bn.neg.probe_chars_ignored && n.probes_same != n.probes_ours);
                 println!(
-                    "{dir} seal {id}: negative control ({what}, ran {ran}): SetHideLook {}/{} first {:?} | take-offs {}/{} first {:?} | legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
-                    n.hide_same, n.hide_ours, n.hide_first_diff, n.air_takeoff_same, n.air_takeoffs_ours, n.air_takeoff_first_diff, n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
+                    "{dir} seal {id}: negative control ({what}, ran {ran}): probes {}/{} first {:?} | SetHideLook {}/{} first {:?} | take-offs {}/{} first {:?} | legs differ {} first {:?} | thr {}/{} first {:?} stops taken {:?} | quat {} pos {} first {:?}",
+                    n.probes_same, n.probes_ours, n.probe_first_diff, n.hide_same, n.hide_ours, n.hide_first_diff, n.air_takeoff_same, n.air_takeoffs_ours, n.air_takeoff_first_diff, n.pft_legs_differ, n.pft_leg_first_diff.as_ref().map(|x| x.0), n.thr_same, n.frames, n.thr_first_diff.as_ref().map(|x| x.0),
                     n.thr_stop_frames, n.quat_same, n.pos_same, n.pos_first_diff.as_ref().map(|x| x.0)
                 );
                 *s25_parted.entry(what).or_insert(false) |= parted;
