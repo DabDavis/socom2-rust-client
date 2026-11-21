@@ -8,6 +8,8 @@ mod common;
 use sim::play::{Input, Player, Setup, Statics};
 use sim::record;
 
+type Gear = [Option<([f32; 3], [f32; 4])>; 3];
+
 fn bits<const N: usize>(a: &[f32; N]) -> [u32; N] {
     a.map(f32::to_bits)
 }
@@ -34,7 +36,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s20-weapon-4"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -62,6 +64,34 @@ fn play_records() {
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap());
     let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
     common::require_records("play_record", &recs);
+    // lane pplayer2: the rifle's and the pistol's gear poses (SetPartAsGear: character.rdr's), the swap's end
+    let crdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
+    let gear = sim::pose::gear_of(&gamez::chars::Characters::open(&crdr, &mut gamez::chars::BodyIds::default()));
+    // lane pplayer2: the kit's weapon list (zweapon.rdr, ZWepReader::ReadWeapon; weapon_record's),
+    // the max range by ZWepReader's WorldScaled (OVL1 0x3DFE10)
+    let scale = f32::from_le_bytes(ovl.ftscore.at(0x3DFE10, 4).expect("OVL1").try_into().unwrap());
+    let kit_weapons: Vec<sim::kit::KitWeapon> = if std::env::var("PLAY_KIT").is_ok_and(|v| v == "0") {
+        vec![]
+    } else {
+        wl.list
+            .iter()
+            .map(|w| sim::kit::KitWeapon {
+                id: w.id,
+                id_type: ui::equip::id_type(w.id),
+                reload_time: w.reload_time,
+                reload_delay: w.reload_delay,
+                reload_delay_after_shot: w.reload_delay_after_shot,
+                fire_wait: w.fire_wait,
+                reload_after_shot: w.reload_after_shot,
+                projectiles: w.default_ammo.as_ref().and_then(|n| wl.ammo.iter().position(|(a, _)| a == n)).map_or(1, |i| wl.ammo_projectiles[i]),
+                max_fire_mode: w.max_fire_mode,
+                has_fire_modes: w.has_fire_modes,
+                known: true,
+                recoil_pct: w.recoil_pct,
+                max_range: w.max_range * scale,
+            })
+            .collect()
+    };
     // lane pplayer2: the player's place as LoadVehicles makes it (sim::mstart: vehicles.rdr, the AI
     // map's start cell, GetDirQuat), on several seeds -- the player's entry has one start, so the
     // place is the seed's for none of them; SOCOM_PLAY_FROM=record seeds from the record's frame instead
@@ -102,16 +132,27 @@ fn play_records() {
         };
         let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
         drop(log);
-        let setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
+        let mut setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
+        setup.kit_weapons = kit_weapons.clone();
         let cx = setup.ctx();
         let st = setup.statics(&cx);
         let mats = &setup.mats;
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
-        all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place);
+        all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+        // lane pplayer2's kit control: the record's reload (frame 974) and swaps with the kit held
+        // from the seed (no weapon list: the kit off) -- the run must differ
+        if !kit_weapons.is_empty() && rec.frames.iter().any(|f| f.kit[3].is_some()) {
+            let cx = setup.ctx();
+            let mut st = setup.statics(&cx);
+            st.kit_weapons = &[];
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            println!("kit control (the kit not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the kit control's run agreed with the record");
+        }
         if ctl && dir == ctl_dir {
-            ctl_ok = Some(run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(200), Some(ctl_place)));
+            ctl_ok = Some(run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(200), Some(ctl_place), gear));
         }
     }
     assert!(all_ok, "a record's run differs from the port's (see above)");
@@ -144,7 +185,7 @@ fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set
     (out, at)
 }
 
-fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize, place: Option<([f32; 3], [f32; 4])>) -> bool {
+fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize, place: Option<([f32; 3], [f32; 4])>, gear: Gear) -> bool {
     // the seed: the mission's start (sim::play::mission_start, the first frame the machine ticks),
     // placed where LoadVehicles puts the player (sim::mstart) -- or the record's own frame
     let Some(at) = sim::play::mission_start(rec).filter(|&i| i + 1 < rec.frames.len()) else {
@@ -154,11 +195,11 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let first = at + 1;
     let mut p = match place {
         Some((pos, quat)) => {
-            let s = Player::start(rec, st, [None; 3], pos, quat).unwrap_or_else(|| panic!("{dir}: the start frame lacks a group"));
+            let s = Player::start(rec, st, gear, pos, quat).unwrap_or_else(|| panic!("{dir}: the start frame lacks a group"));
             println!("{dir}: started at the mission's start, LoadVehicles' place {pos:?} {quat:?}: {}", if s.moved { "MOVED from the record's (a stand-in)" } else { "the record's place bit for bit" });
             s.player
         }
-        None => Player::seed(rec, at, st, [None; 3]).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
+        None => Player::seed(rec, at, st, gear).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
     let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
@@ -187,6 +228,21 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             // the HUD's and the pause menu's state the controller is handed (SetMenuState): the a
             // line's (the pad's `ms` lags it: s8-move-1 1404)
             menu: a.gate.as_ref().map(|g| g.menustate),
+            // lane pplayer2: the kit's inputs from the world, the record's W lines (PreTick's a, the
+            // kit's Tick's d) -- mrun's feed
+            fire: f.kit[0].as_ref().map(|k| {
+                let (t0, t3) = (k.trigger.as_ref(), f.kit[3].as_ref().and_then(|k| k.trigger.as_ref()));
+                let binocs = a.gate.as_ref().is_some_and(|g| g.binocs);
+                sim::play::FireFeed {
+                    may_fire: t0.is_some_and(|t| t.may_fire),
+                    tick_may_fire: t3.is_some_and(|t| t.may_fire),
+                    target_sum: k.wep.as_ref().map_or(0, |w| w.target_sum),
+                    scoped: k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs,
+                    aim_valid: t3.map(|t| t.aim_valid),
+                    aim_dot: t3.and_then(|t| t.aim_dot),
+                    infinite: t3.and_then(|t| t.infinite).unwrap_or(false),
+                }
+            }),
         };
         ran += 1;
         let o = match p.tick(st, col, vu0, &inp) {
@@ -235,6 +291,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 .filter(|(s, _)| *s == 3)
                 .filter_map(|(_, l)| sim::collide::parse_di(l, false))
                 .filter(|x| x.kind == b'B' && x.set.ty() == 2 && x.set.ignore.as_deref() == Some(b"player".as_slice()))
+                // (lane pplayer2) PostPreTick's probes are the 16-hit sets; a 32-hit set in the batch is
+                // the kit's reticle ray (the weapon up: not cast here -- the aim's validity is the world's feed)
+                .filter(|x| x.set.buf == 16)
                 .map(|x| (bits(&x.set.tail), bits(&x.set.tip)))
                 .collect();
             let mine: Vec<([u32; 3], [u32; 3])> = o.rays.iter().map(|(a, b)| (bits(a), bits(b))).collect();

@@ -295,7 +295,32 @@ impl Scene {
         let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
         let world = self.world.as_ref().ok_or("no world")?;
         // M51's loadout as the front end's pad leaves it: the rifle 62 and the pistol 16
-        let setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
+        let mut setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
+        // lane pplayer2: the kit run (swap, reload): zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10)
+        let scale = self.ovl.ftscore.at(0x3DFE10, 4).map_or(1.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
+        setup.kit_weapons = wl
+            .list
+            .iter()
+            .map(|w| sim::kit::KitWeapon {
+                id: w.id,
+                id_type: ui::equip::id_type(w.id),
+                reload_time: w.reload_time,
+                reload_delay: w.reload_delay,
+                reload_delay_after_shot: w.reload_delay_after_shot,
+                fire_wait: w.fire_wait,
+                reload_after_shot: w.reload_after_shot,
+                projectiles: w.default_ammo.as_ref().and_then(|n| wl.ammo.iter().position(|(a, _)| a == n)).map_or(1, |i| wl.ammo_projectiles[i]),
+                max_fire_mode: w.max_fire_mode,
+                has_fire_modes: w.has_fire_modes,
+                known: true,
+                recoil_pct: w.recoil_pct,
+                max_range: w.max_range * scale,
+            })
+            .collect();
+        // the rifle's and the pistol's gear poses (SetPartAsGear: character.rdr's), the swap's end
+        let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
+            .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
+            .unwrap_or([None; 3]);
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
         let ch = self.chars.as_mut().ok_or("no characters in this map")?;
         let ty = ch.current_type().ok_or("no character type's model in this world")?;
@@ -306,7 +331,7 @@ impl Scene {
             (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
             _ => None,
         };
-        let p = play::Play::new(setup, &rec, child, vu0, cam, place)?;
+        let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
         eprintln!("[play] {} seeded from {} at {:?}{}", ch.type_name(), seed.display(), p.player.pos, if place.is_some() { " (the mission's start)" } else { "" });
         Ok(p)
     }
@@ -1861,7 +1886,7 @@ fn main() {
         let seed = pos("--seed")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1"));
+            .unwrap_or_else(play::default_seed);
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         s.load(&map).unwrap_or_else(|e| panic!("{e}"));
@@ -1879,12 +1904,19 @@ fn main() {
             if ph == 2 && k % (n / 4).max(1) < 3 {
                 pad.down[6] = true;
             }
+            // (lane pplayer2) the hot swap to the pistol (L2) and back (L1) in the last quarter
+            if ph == 3 && k % (n / 4).max(1) < 3 {
+                pad.down[13] = true;
+            }
+            if ph == 3 && (k % (n / 4).max(1)).wrapping_sub(40) < 3 {
+                pad.down[12] = true;
+            }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
             last = Some(s.frame_m(&m, &mut t));
-            if k % 60 == 0 {
-                eprintln!("[play] frame {k}: pos {:?} state {} refused {:?}", p.player.pos, p.player.body.stack.state, p.refused);
+            if k % 60 == 0 || k % 60 == 30 {
+                eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
             }
         }
         s.pipe.settle();
@@ -1955,9 +1987,7 @@ fn main() {
     }
     // --play [--seed DIR] (lane pplayer): the player SEAL on a live pad
     let play = args.iter().any(|a| a == "--play").then(|| {
-        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/socom-sim/s8-walk-1")
-        })
+        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(play::default_seed)
     });
     window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play, play_mission);
 }
