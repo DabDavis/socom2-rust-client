@@ -48,6 +48,9 @@ pub struct Common {
     /// `m_4a_3`: motion.rdr has no `NoPitchtwist` (CanPitch: the spine bent toward the aim);
     /// SetDefaults' false for a script motion.rdr does not name.
     pub pitchtwist: bool,
+    /// `m_4a_5`: motion.rdr has no `NoHeadlooks` (CanHeadLook); SetDefaults' false for a script motion.rdr
+    /// does not name (lane pworld4).
+    pub headlooks: bool,
     /// `m_root`: the object named skel_root (GetVelocity's), if any.
     pub root: Option<usize>,
     /// What the blend machine reads besides (lane S4): ReadMotionRdr's rates and times.
@@ -241,6 +244,7 @@ impl Archive {
                         c.time = if c.looped && !(maxv < 0.0) { c.time / playback } else { playback };
                         c.turn = rdr::findtag(anim, b"NoTurn").is_none();
                         c.pitchtwist = rdr::findtag(anim, b"NoPitchtwist").is_none();
+                        c.headlooks = rdr::findtag(anim, b"NoHeadlooks").is_none();
                         c.tune = tuning(anim, c, a.by_rdr.len() as i32 - 1, maxv, &real);
                     }
                 }

@@ -813,6 +813,12 @@ pub fn foot_pin_step(parts: &Parts, vu0: &mut crate::body::Vu0, pin: &mut pose::
 }
 
 /// A node's matrix from a rotation and a translation (`CNode::SetRotation`'s ToMatrix, the translation row).
+/// Lane pworld4: a part's node matrix as OrientParts left it (`node_r`, `node_t`: [`rt_matrix`]); `None` for a
+/// part without its node.
+pub fn node_matrix(p: &pose::Part) -> Option<[f32; 16]> {
+    Some(rt_matrix(p.node_r?, p.node_t?))
+}
+
 fn rt_matrix(r: [f32; 4], t: [f32; 3]) -> [f32; 16] {
     let mut m = gamez::chars::IDENTITY;
     gamez::chars::quat_to_matrix(&r, &mut m);
@@ -970,4 +976,171 @@ pub fn foot_pins(rec: &Record, rep: &Report, vu0: &mut crate::body::Vu0, along: 
 /// A part's id by its node's name (the record's names).
 fn pose_id(parts: &Parts, name: &str) -> Option<usize> {
     pose::named(parts, name)
+}
+
+/// Lane pworld4: the world as a SEAL standing still at its first anim step asks it -- nothing: every
+/// question refused (a first frame that asks one is not a still SEAL's, and is not computed here).
+struct StillEnv;
+
+impl crate::machine::Env for StillEnv {
+    fn ok_to_stand(&mut self, _b: &crate::machine::Body, _state: i32) -> R<bool> {
+        Err("the first frame asked OKToStand (not a still SEAL's)")
+    }
+    fn probe_54d620(&mut self, _b: &crate::machine::Body, _back: f32, _a: f32, _h: f32) -> R<bool> {
+        Err("the first frame asked func_0054D620 (not a still SEAL's)")
+    }
+    fn slope(&mut self, _b: &crate::machine::Body, _z: &mut f32, _x: &mut f32) -> R<()> {
+        Err("the first frame asked the slope (a SEAL moving)")
+    }
+    fn root_pos(&mut self, _b: &crate::machine::Body, _top: &crate::blend::Blend) -> R<[f32; 3]> {
+        Err("the first frame asked the posed root (not a still SEAL's)")
+    }
+    fn root_below(&mut self, _b: &crate::machine::Body, _y: f32) -> R<bool> {
+        Err("the first frame asked the root's height (not a still SEAL's)")
+    }
+}
+
+/// Lane pworld4: the body's machine as the SEAL's creation leaves it, before its first tick -- the
+/// constructor (seal.cpp 0x843's: `m_item` 1, `m_stancechanged`, `m_last_foot` 2, the quadrants -1,
+/// alive) and func_0058C600 (OVL2, the constructor's: `BindAnimSet(set, 1, stateStand, false)` --
+/// ClearBlendOverlay, ClearStack, the weapon id 0, func_00588BC0's push of type 1 in state 0 (the body's
+/// PushBlend: SetLimp, the base anim's `m_curblend`), SetRepresentativeWt(1), `m_desiredState` 0 -- then
+/// `m_interp1 = m_interp2 = 0`). `cx` the SEAL's anim set (the type's `m_anim_sets[0]`). Both anim sets
+/// the set (`m_animset`, `m_default_animset` -- and `m_530`); `data_0064FC80` 1. `m_f68`/`m_f6c` are not
+/// written before SealAnim sets them (-99): 0 here (the host's heap word in the port's record).
+pub fn created_body(cx: &crate::machine::Ctx) -> R<crate::machine::Body> {
+    let mut b = crate::machine::Body { item: 1, stance_changed: true, last_foot: 2, quadrant: -1, lastquadrant: -1, alive: true, fc80: 1.0, animset: 3, ..Default::default() };
+    b.desired_state = 0;
+    b.stack.state = 0;
+    if !b.push(cx, 1, 0, false)? {
+        return Err("BindAnimSet's push of type 1 refused");
+    }
+    b.top_mut()?.anims[0].wt = 1.0;
+    b.stack.interp1 = 0.0;
+    b.stack.interp2 = 0.0;
+    Ok(b)
+}
+
+/// Lane pworld4: func_0057D710 (OVL2, seal_body.cpp: the AI's weapon anim kind taken -- func_005605A0 via
+/// func_0058C5D0): `m_weapon_id` set, each blend's representative's script looked up again for it (else
+/// the kind 0's), the parts saved (the caller's), `m_interp1 = m_interp2` the top representative's blend-in.
+pub fn take_weapon_kind(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, weapon: i32) -> R<()> {
+    b.weapon_id = weapon;
+    for bl in b.stack.blends.iter_mut().rev() {
+        let rep = bl.anims.first_mut().ok_or("a blend without its representative")?;
+        let s = match cx.script(rep.id as i32, weapon)? {
+            Some(s) => Some(s),
+            None => cx.script(rep.id as i32, 0)?,
+        };
+        if let Some(s) = s {
+            rep.script = Some(s);
+        }
+    }
+    let top = b.stack.top().ok_or("an empty stack")?;
+    let t = top.anims[0].script.ok_or("no script")?.get(cx.motion).ok_or("a script the archives lack")?.tune.blend_time;
+    b.stack.interp1 = t;
+    b.stack.interp2 = t;
+    Ok(())
+}
+
+/// Lane pworld4: the body's machine after each phase of a SEAL's first frame (`ka`..`kd`), from its
+/// creation ([`created_body`]) with no record: PreTick changes no stack of a SEAL standing still (its
+/// UpdateStance asks the state it is in; no peek, the stance's anims); Tick -- the AI's weapon anim kind
+/// (`weapon`: func_005605A0's draw, the AI's -- [`take_weapon_kind`] when it changes the kind 0 the
+/// creation left; `None` none taken), the anim step (`Body::tick_anim`: SealAnim in the standing state,
+/// `m_f68`/`m_f6c` -99), Tick_0's step of the top blend (`Body::tick0`: propagated by `dt` and placed) and the
+/// blend-in's run-down; PostPreTick and
+/// PrePostTick none. A first frame that asks the world (a SEAL moving or turning) is refused.
+pub fn first_stacks(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R<[crate::machine::Body; 4]> {
+    first_stacks_with(cx, dt, weapon).map(|(k, _)| k)
+}
+
+/// [`first_stacks`] and the interpolations before the run-down (Tick_0's: the q and r lines').
+fn first_stacks_with(cx: &crate::machine::Ctx, dt: f32, weapon: Option<i32>) -> R<([crate::machine::Body; 4], (f32, f32))> {
+    let mut b = created_body(cx)?;
+    b.m_2e0 = dt;
+    let ka = b.clone();
+    if let Some(w) = weapon.filter(|&w| w != b.weapon_id) {
+        take_weapon_kind(&mut b, cx, w)?;
+    }
+    b.tick_anim(cx, &mut StillEnv)?;
+    b.tick0(cx, &mut StillEnv)?;
+    let pre = (b.stack.interp1, b.stack.interp2);
+    b.interp_rundown();
+    Ok(([ka, b.clone(), b.clone(), b], pre))
+}
+
+/// Lane pworld4: what the AI's first tick hands the body's first frame -- the AI's, not computed here:
+/// `weapon` the weapon anim kind func_005605A0 takes (its `rand()`; GetScript's weighted pick for it is
+/// `cx.picks`' or refused), `look` the head's look as the AI's ScanTick left it before Tick_0 (`m_look`:
+/// SetLookDir's goal and rate -- the rate an Rfloat draw -- with LookTick's start `m_quat0` and axis
+/// `m_cross`). `None` none taken: the kind 0 the creation left, the look the creation's (the
+/// constructor's SetLookDir(unit_nz, 0): done, ahead).
+#[derive(Clone, Debug, Default)]
+pub struct AiFirst {
+    pub weapon: Option<i32>,
+    pub look: Option<(crate::record::Look, [f32; 4], [f32; 3])>,
+}
+
+/// Lane pworld4: a SEAL's first frame as [`run_first`] reads it, with no record: the stacks
+/// ([`first_stacks`]); the phase lines' place `pos` and turn `quat` (LoadVehicle's), standing (state 0),
+/// still, the tick `dt` (`m_2e0`), the ground TeleportTo reset (no polygon: the normal up -- the first
+/// tick's probe is answered after PrePostTick); the pose lines' flags (PreTick's `m_animate_me`; no
+/// interpolate, lean or recoil), the interpolations (q and r before the run-down, b and d after), the
+/// look (`ai.look`, else the creation's), the aim's goal and the look's direction ahead (the creation's),
+/// the `ax` group: an AI, no aim point, `m_1464` 0, no weapon up (`m_wep_seq` 0), the 0x44D408 set from
+/// the stack, CanHeadLook and CanPitch of the top blend. The lines carry no parts.
+pub fn first_frame(cx: &crate::machine::Ctx, dt: f32, pos: [f32; 3], quat: [f32; 4], ai: &AiFirst) -> R<Frame> {
+    let (ks, pre) = first_stacks_with(cx, dt, ai.weapon)?;
+    let kb = &ks[1];
+    let ahead = [0.0, 0.0, -1.0];
+    let still = crate::record::Look { curr_dir: ahead, goal_dir: ahead, done: true, ..Default::default() };
+    let (look, quat0, cross) = ai.look.clone().unwrap_or((still.clone(), [0.0, 0.0, 0.0, 1.0], [0.0; 3]));
+    let ax = crate::record::PoseAx {
+        aim_valid: false,
+        is_ai: true,
+        ap: None,
+        fp: None,
+        m_1464: [0.0; 3],
+        wep_weight: 0.0,
+        set_408: kb.animset & 8 != 0,
+        can_head_look: Some(crate::mrun::can_head_look(cx, kb)?),
+        can_pitch: Some(crate::mrun::can_pitch(cx, kb)?),
+        vel: Some(([0.0; 3], [0.0; 3], -1)),
+    };
+    let line = |interp: (f32, f32)| PoseLine {
+        animate_me: true,
+        interp1: interp.0,
+        interp2: interp.1,
+        looks: [look.clone(), still.clone(), still.clone()],
+        look_dir: look.curr_dir,
+        aim_goal: ahead,
+        look_q: Some((quat0, cross)),
+        ax: Some(ax.clone()),
+        ..Default::default()
+    };
+    let post = (kb.stack.interp1, kb.stack.interp2);
+    let phase = || crate::record::Phase {
+        pos,
+        quat,
+        st: 0,
+        alt_pos: pos,
+        alt_norm: [0.0, 1.0, 0.0],
+        gate: Some(crate::record::Gate { input_enabled: true, zoom: 1.0, ..Default::default() }),
+        mv: Some(crate::record::Move { next_quat: quat, m_2e0: dt, ..Default::default() }),
+        ..Default::default()
+    };
+    let mut f = Frame { dt, ..Default::default() };
+    f.phases = [Some(phase()), Some(phase()), Some(phase()), Some(phase()), None];
+    let [a, b, c, d] = ks;
+    f.machine = [Some(a), Some(b), Some(c), Some(d), None];
+    f.pose = vec![('q', line(pre)), ('r', line(pre)), ('b', line(post)), ('d', line(post))];
+    Ok(f)
+}
+
+/// Lane pworld4: [`run_first`] on a computed first frame ([`first_frame`]) -- no record: `rec` only for
+/// its anim type statics (`types`: EAE0, EF08 -- [`crate::kit::item_variants`]'s).
+pub fn run_first_free(f: &Frame, types: &std::collections::HashMap<String, i32>, inp: &Inputs, vu0: &mut crate::body::Vu0, start: &Parts) -> Report {
+    let rec = Record { frames: vec![f.clone()], types: types.clone(), ..Default::default() };
+    run_first(&rec, inp, vu0, start)
 }

@@ -1942,6 +1942,23 @@ pub(crate) fn can_pitch(cx: &Ctx, s: &Body) -> R<bool> {
     Ok(cx.common(last)?.pitchtwist)
 }
 
+/// `CZSealBody::CanHeadLook()` (seal_body.cpp, OVL2 0x587B40; lane pworld4): true without a blend; not in
+/// states 8, 9, 10 (nor the top blend in 8); else the top blend's first anim's overlay chain's last script's
+/// `NoHeadlooks` absent.
+pub(crate) fn can_head_look(cx: &Ctx, s: &Body) -> R<bool> {
+    let Some(top) = s.stack.top() else { return Ok(true) };
+    let st = s.stack.state;
+    if st == 8 || top.state == 8 || st == 9 || st == 10 {
+        return Ok(false);
+    }
+    let a = top.anims.first().ok_or("a blend without anims")?;
+    let last = match a.overlays.last() {
+        Some((sc, _)) => sc.ok_or("an overlay without its script")?,
+        None => a.script.ok_or("an anim without its script")?,
+    };
+    Ok(cx.common(last)?.headlooks)
+}
+
 fn pose_note(r: &mut Report, k: usize, n: usize, line: Option<&crate::record::PoseLine>, parts: &crate::pose::Parts) {
     let Some(line) = line else { return };
     r.pose_n[k] += 1;
