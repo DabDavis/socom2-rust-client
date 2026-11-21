@@ -5,6 +5,12 @@ fn main() {
     let rec = sim::record::parse(&String::from_utf8_lossy(&log));
     let (from, to): (usize, usize) = (a[2].parse().unwrap(), a[3].parse().unwrap());
     for f in rec.frames.iter().filter(|f| f.n >= from && f.n <= to) {
+        if std::env::var("AIM").is_ok() {
+            for l in &f.aim {
+                println!("{} A{} ph {} before {:?}\n  after {:?}", f.n, l.kind, l.phase, l.before, l.after);
+            }
+            continue;
+        }
         for (k, p) in f.phases.iter().enumerate() {
             let Some(p) = p else { continue };
             let fl = p.fl.as_ref().map(|l| format!("133c {} 135c {} 1360 {} 1364 {} fac {} b9 {} b10 {} b8 {} j {} uvy {} alt {}", l.m_133c, l.m_135c, l.m_1360, l.m_1364, l.m_fac, l.bit9 as u8, l.bit10 as u8, l.landed as u8, l.jumped as u8, l.used_vel_y as u8, l.alt));

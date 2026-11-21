@@ -65,6 +65,9 @@ pub struct Statics<'a> {
     /// from the seed, as before).
     pub kit_weapons: &'a [crate::kit::KitWeapon],
     pub kit_buttons: Option<[u8; 4]>,
+    /// (lane pplayer3) theCharacterDynamics' aim limits (`crate::aim::Limits`): WeaponsTick's
+    /// UpdateAimDir and the camera's SetAimPointW. `None`: the aim not run (held from the seed).
+    pub aim_lim: Option<crate::aim::Limits>,
 }
 
 /// Lane pplayer2: what the kit's controller and its shot read that the player does not hold -- the
@@ -138,12 +141,16 @@ pub struct Input {
     /// `m_action_selection`: the actions the world offers the SEAL (doors, ladders, ...: the
     /// actions.rdr's, not run here); 0 none.
     pub action_selection: u32,
+    /// (lane pplayer3) The camera's CheckDIShoot after every entity's tick: its SetAimPointW calls
+    /// (the reticle's point, its normal, keep) -- the world's (a record's `Ap` lines after the `e`
+    /// line); `None`: none made (live: the reticle not cast here).
+    pub aim_points: Option<Vec<(Option<P>, Option<P>, bool)>>,
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0 }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None }
     }
 }
 
@@ -235,6 +242,10 @@ pub struct Player {
     pub root_prev_y: f32,
     /// A negative control's switch: func_0059B870's follow of the root skipped (m_alt not moved).
     pub ctl_no_root_follow: bool,
+    /// (lane pplayer3) The aim runs (WeaponsTick's UpdateAimDir and AimWeapon, the camera's
+    /// SetAimPointW, PitchAnim reading it): set when the seed's aim is known (the record's `A` lines
+    /// at the seed: the aim starts as the allocator left it) or for a live run.
+    pub aim_on: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -525,6 +536,10 @@ impl Player {
             body.kit = crate::kit::Kit::from_line(w, &|id| st.kit_weapons.iter().find(|x| x.id == id).copied(), b);
         }
         let root_prev_y = body.root_prev.map_or(0.0, |p| p[1]);
+        // (lane pplayer3) the aim the seed leaves: its frame's last A line's after, else the next
+        // frame's first line's before
+        let seed_aim = prev.aim.last().map(|l| l.after.aim).or_else(|| rec.frames.get(at + 1).and_then(|f| f.aim.first()).map(|l| l.before.aim));
+        let aim_on = seed_aim.is_some();
         Some(Player {
             body,
             btn,
@@ -565,12 +580,13 @@ impl Player {
             rand: crate::ai::Lcg::srand(1),
             root_prev_y,
             ctl_no_root_follow: false,
-            aim: crate::aim::Aim {
+            aim_on,
+            aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
                 firepos: pq.firepos,
                 ..Default::default()
-            },
+            }),
         })
     }
 
@@ -647,10 +663,35 @@ impl Player {
 
     /// One frame of the player (see the module's doc).
     pub fn tick(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
+        let out = self.tick_body(st, col, vu0, inp)?;
+        // (lane pplayer3) the camera's CheckDIShoot after every entity's tick, the player's held
+        // frames too: SetAimPointW with the world's reticle (the feed's calls)
+        if let (true, Some(lim), Some(calls)) = (self.aim_on, st.aim_lim, &inp.aim_points) {
+            let s = &self.body;
+            let b = crate::aim::Body {
+                pos_w: self.pos,
+                quat: self.quat.0,
+                state: s.stack.state,
+                base_state: s.peek_base_state(),
+                vel_m: s.vel_m,
+                cam_z: None,
+                ground: None,
+            };
+            for &(pt, norm, keep) in calls {
+                self.aim.set_aim_point_w(vu0, &lim, &b, pt, norm, keep)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn tick_body(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
         let cx = st.cx;
         let dt = inp.dt;
         let mut out = Frame::default();
         self.frames += 1;
+        if let Some(w) = self.body.wep_weight() {
+            self.body.wep_w = w;
+        }
         // CPad::Tick and the controller's ThrottlesPreTick
         let sticks = self.pad.tick(inp.raw, dt);
         if let Some(m) = inp.menu {
@@ -786,6 +827,20 @@ impl Player {
         }
         s.peek_step(cx)?;
         if s.weapons_tick(dt, may)? {
+            // (lane pplayer3) WeaponsTick's tail: UpdateAimDir(false), AimWeapon, then the kit's PreTick
+            if let (true, Some(lim)) = (self.aim_on, st.aim_lim) {
+                let b = crate::aim::Body {
+                    pos_w: self.pos,
+                    quat: self.quat.0,
+                    state: s.stack.state,
+                    base_state: s.peek_base_state(),
+                    vel_m: s.vel_m,
+                    cam_z: None,
+                    ground: None,
+                };
+                self.aim.update_aim_dir(vu0, &lim, &b)?;
+                self.aim.aim_weapon(vu0, &self.ps.parts, s.item as u8)?;
+            }
             s.kit_pre_tick(cx)?;
         }
         if s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
@@ -817,6 +872,11 @@ impl Player {
         s.fall.vel_w = self.vel_w;
         s.fall.alt_hit = Some((self.alt.pos[1], foot));
         s.fall.carry = false;
+        // (lane pplayer3) the weapon-up's weight this side's for Tick_0's item overlays (mrun's:
+        // WeaponsTick in PreTick changed it)
+        if let Some(w) = s.wep_weight() {
+            s.wep_w = w;
+        }
         let turns0 = s.turn_setups;
         {
             let inner = PlayEnv {
@@ -871,6 +931,15 @@ impl Player {
         let vel_r = [0.0f32, st.turn_rate * t23c, 0.0];
         out.vel_r = vel_r;
         let ws_weight = self.ws.as_ref().map_or(0.0, |w| w.wep_weight);
+        // (lane pplayer3) the weapon up's pitch: CanPitch and PitchAnim on this side's aim
+        let pitch = if self.aim_on {
+            Some((
+                crate::mrun::can_pitch(cx, s)?,
+                crate::pose::Pitch { goal: self.aim.goal, quat: self.quat.0, pos_w: self.pos, aim: self.aim, max_slope_cos: st.fall.max_slope_cos, m203: false },
+            ))
+        } else {
+            None
+        };
         let after = crate::pose::After {
             eae0: false,
             animate_me: self.look.animate_me,
@@ -885,9 +954,10 @@ impl Player {
             vel_r_y: vel_r[1],
             vel_m_z: s.vel_m[2],
             recoil_on: self.look.recoil_on,
-            recoil: self.look.recoil,
+            // (lane pplayer3) m_recoilParam as the kit's shots left it (the kit's, the seed's first)
+            recoil: *s.kit.recoil.get_or_insert(self.look.recoil),
             can_head_look: None,
-            pitch: None,
+            pitch,
             recoil_in: Some(crate::pose::RecoilIn {
                 on: self.look.recoil_on,
                 dt: s.m_2e0,
@@ -902,6 +972,11 @@ impl Player {
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
         if let Some(k) = pout.recoil {
             self.look.recoil = k;
+            s.kit.recoil = Some(k);
+        }
+        // PitchAnim's aim put back (m_1464)
+        if let Some(t) = pout.reticle {
+            self.aim.reticle = t;
         }
         // (lane pplayer3) Tick_0's RootPrev and func_0059B870(this, &prev): the root's fall since
         // the last tick kept in m_alt -- with bit 9, and again when the root is followed
@@ -958,11 +1033,13 @@ impl Player {
             m
         };
         let top = s.stack.top().ok_or("an empty stack")?.clone();
+        // (lane pplayer3) m_wep_seq.LinearWeight(): the kit's, else the seed's
+        let wlin = s.kit.wep.as_mut().map(|w| crate::kit::seq_linear_weight(&mut w.seq));
         if let (Some(ws), Some(along)) = (&self.ws, ps.along)
             && ws.animate_footsteps
         {
             let pin = crate::pose::PinIn {
-                gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && ws.wep_linear_weight == 0.0,
+                gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && wlin.unwrap_or(ws.wep_linear_weight) == 0.0,
                 tfrac: top.tfrac,
                 node: node_m,
                 next_quat: next_quat.0,
@@ -1057,7 +1134,7 @@ impl Player {
             node_pos: self.pos,
             firept: cws.is_some_and(|w| w.firept),
             firepos: s.firepos,
-            wep_linear: cws.map_or(0.0, |w| w.wep_linear_weight),
+            wep_linear: wlin.unwrap_or(cws.map_or(0.0, |w| w.wep_linear_weight)),
             m_1340: s.fall.m_1340,
             fwd_scale: st.fwd_scale,
             blend_17: s.is_current(cx, 17),
@@ -1398,6 +1475,7 @@ pub struct Setup {
     pub fwd_scale: f32,
     pub item_box_w: [Option<f32>; 3],
     pub back_on_ground: bool,
+    pub aim_lim: crate::aim::Limits,
     pub points: crate::aim::Points,
     /// Lane pplayer2: the kit's weapons (the caller's: zweapon.rdr through `ui::equip`; empty, the
     /// kit held) and the layout's swap, fire and reload buttons (the record's `K` line).
@@ -1464,6 +1542,7 @@ impl Setup {
         // m_landSpeed: FALLING_DAMAGE_* (1.3, 2.6, 8 m) in world units (1 m = 10) as g sqrt(2d/g)
         let ls = [real(b"FALLING_DAMAGE_LIGHT", 1.3), real(b"FALLING_DAMAGE_HEAVY", 2.6), real(b"FALLING_DAMAGE_DEATH", 8.0)]
             .map(|d| g * (2.0 * (d * 10.0) / g).sqrt());
+        let aim_lim = crate::aim::Limits::read(&r);
         let fall = FallDyn {
             max_slope_cos: dy.max_slope_cos,
             jump_factor: jf[0],
@@ -1501,6 +1580,7 @@ impl Setup {
             points: crate::aim::Points::read(assets, items, model),
             kit_weapons: vec![],
             kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
+            aim_lim,
         })
     }
 
@@ -1537,6 +1617,7 @@ impl Setup {
             points: Some(self.points),
             kit_weapons: &self.kit_weapons,
             kit_buttons: self.kit_buttons,
+            aim_lim: Some(self.aim_lim),
         }
     }
 }

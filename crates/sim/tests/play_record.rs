@@ -11,6 +11,8 @@ use sim::record;
 thread_local! {
     /// The jump control: m_action_selection 0x80 (an action offered that bars the jump).
     static NO_JUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The aim control: the camera's SetAimPointW calls not fed (the aim left as PreTick leaves it).
+    static NO_AIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The air control: func_0059B870's root follow skipped.
     static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -158,6 +160,15 @@ fn play_records() {
             println!("kit control (the kit not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the kit control's run agreed with the record");
         }
+        // lane pplayer3's aim control: the camera's SetAimPointW calls not fed on a record that
+        // traces the aim -- the run must differ
+        if rec.frames.iter().any(|f| !f.aim.is_empty()) {
+            NO_AIM.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_AIM.with(|c| c.set(false));
+            println!("aim control (the reticle's SetAimPointW not fed) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the aim control's run agreed with the record");
+        }
         // lane pplayer2's jump control: the controller's jump barred (m_action_selection 0x80) on a
         // record that jumps -- the run must differ
         if dir.ends_with("s8-jump-1") {
@@ -230,7 +241,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         None => Player::seed(rec, at, st, gear).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
     p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -259,6 +270,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             menu: a.gate.as_ref().map(|g| g.menustate),
             // m_action_selection: none offered on M51's records' paths (the actions.rdr's not run)
             action_selection: if NO_JUMP.with(|c| c.get()) { 0x80 } else { 0 },
+            // lane pplayer3: the camera's CheckDIShoot (after the e line): its SetAimPointW calls
+            aim_points: (!NO_AIM.with(|c| c.get())).then(|| f.aim.iter().filter(|l| l.kind == 'p' && l.phase == 5).map(|l| (l.pt, l.norm, l.keep)).collect()),
             // lane pplayer2: the kit's inputs from the world, the record's W lines (PreTick's a, the
             // kit's Tick's d) -- mrun's feed
             fire: f.kit[0].as_ref().map(|k| {
@@ -368,6 +381,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         if o.d.is_some()
             && let Some(d) = f.pose('d')
         {
+            if std::env::var("PLAY_PARTS").is_ok_and(|v| v.parse() == Ok(n)) {
+                for q in &d.parts {
+                    let m = p.ps.parts.parts.get(q.id as usize).and_then(|x| x.as_ref());
+                    if m.is_none_or(|m| bits(&m.pos) != bits(&q.pos) || bits(&m.rot) != bits(&q.rot)) {
+                        eprintln!("part {} {:?} {:?}, the port's {:?} {:?}", q.id, m.map(|m| m.name.clone()), m.map(|m| m.rot), q.pos, q.rot);
+                    }
+                }
+            }
             let bad = d.parts.iter().find(|q| {
                 let mine = p.ps.parts.parts.get(q.id as usize).and_then(|x| x.as_ref());
                 mine.is_none_or(|m| bits(&m.pos) != bits(&q.pos) || bits(&m.rot) != bits(&q.rot))
@@ -380,6 +401,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         }
         if let Some(pq) = f.phases[4].as_ref().and_then(|e| e.pq.as_ref()) {
             cmp[21].check(n, bits(&p.body.firepos) == bits(&pq.firepos), || format!("{:?} the port's {:?}", p.body.firepos, pq.firepos));
+        }
+        if let (true, Some(l)) = (p.aim_on, f.aim.last()) {
+            // (lane pplayer3) the aim as the frame's last aim call leaves it
+            cmp[26].check(n, p.aim == l.after.aim, || format!("{:?} the port's {:?}", p.aim, l.after.aim));
         }
         if let Some(e) = &f.phases[4] {
             cmp[9].check(n, bits(&o.e.pos) == bits(&e.pos), || format!("{:?} the port's {:?}", o.e.pos, e.pos));
