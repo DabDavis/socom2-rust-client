@@ -157,6 +157,9 @@ pub trait Host {
     /// The begin of a command whose begin this module has no case for (the mission's own: lane
     /// M17's HUD_TRIGGER_MISSION_CAM): the host's, if it runs one.
     fn begin_hook(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) {}
+    /// A command's End (`CZAnimMain::CmdTick`: `if (done && cmd->end) cmd->end(hdr)`) for a command this module
+    /// does not run (lane ai3: the AI's tasks, `sim::aitask::end` -- HOLD's RestoreAiMode).
+    fn cmd_end(&mut self, _z: &mut Zanim, _ty: u16, _pc: usize) {}
 }
 
 /// The core commands' types (`InitCommands`' registrations, index + 1) this module runs.
@@ -1517,6 +1520,9 @@ impl Zanim {
             tr.push(format!("{name} {k} {} {ty:x} {}", pc - s, done as u8));
         }
         let _ = early;
+        if done && ty >> 8 == 2 {
+            host.cmd_end(self, ty, pc);
+        }
         done
     }
 
