@@ -145,12 +145,45 @@ pub struct Input {
     /// (the reticle's point, its normal, keep) -- the world's (a record's `Ap` lines after the `e`
     /// line); `None`: none made (live: the reticle not cast here).
     pub aim_points: Option<Vec<(Option<P>, Option<P>, bool)>>,
+    /// (lane pplayer4) The reticle cast here: the camera's CheckDIShoot (`crate::shoot`) from the
+    /// camera this frame (`ShootCam`), its SetAimPointW calls computed -- taken when `aim_points` is
+    /// `None`.
+    pub shoot: Option<ShootCam>,
+}
+
+/// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
+/// 11 (the `cameras` key read over the constructor's), the constructor's 300 with no key; `None` for a
+/// key shorter than the read. The game changes it after: the mission ZAnim's CAMERA_PARAMS commands
+/// (clip / clip_all) and SeeFarther (the scope's zoom) -- a caller that runs neither must say so.
+pub fn world_mid_plane(world: &gamez::world::World) -> Option<f32> {
+    match &world.camera {
+        Some(Ok(p)) => Some(f32::from_le_bytes(p[44..48].try_into().unwrap())),
+        Some(Err(())) => None,
+        None => Some(300.0),
+    }
+}
+
+/// (lane pplayer4) What the camera hands CheckDIShoot (`CZSealBody::CheckDIShoot(from, mat)`), and
+/// the options it reads: the eye and matrix (`sim::camera`'s, or a record's `Ac` line), the far
+/// plane `m_mid_plane`, theNetwork+1, `_AutoAim` (the pause menu's option), `GetCurReticule()`.
+#[derive(Clone, Copy, Debug)]
+pub struct ShootCam {
+    pub from: P,
+    pub mat: [f32; 16],
+    pub mid_plane: f32,
+    pub net: bool,
+    pub auto_aim: bool,
+    pub reticule: i32,
+    /// func_005AB1C0's answer when the assist is asked (the target's point or none: a record's `Aa`
+    /// line); `None`: not known -- the assist asked refuses (the player's target list, its flags and
+    /// the screen projection are the AI's and the HUD's, not computed here).
+    pub assist: Option<Option<P>>,
 }
 
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, shoot: None }
     }
 }
 
@@ -182,6 +215,11 @@ pub struct Frame {
     pub f44: P,
     /// PostPreTick's probes (tail, tip).
     pub rays: Vec<(P, P)>,
+    /// (lane pplayer4) The camera's CheckDIShoot when cast here (`Input::shoot`).
+    pub shoot: Option<crate::shoot::Out>,
+    /// (lane pplayer4) PostPreTick's probes this frame were a prone strafe's / a roll's.
+    pub ppt_strafe: bool,
+    pub ppt_roll: bool,
     /// `m_gunner_pos` after the step, `m_alt` after PostTick, the ground probe's tail and mask.
     pub gunner: P,
     pub m_alt: f32,
@@ -248,6 +286,9 @@ pub struct Player {
     pub aim_on: bool,
     /// A negative control's switch: the prone aim's limits not tilted by the ground (m_1344 up).
     pub ctl_no_tilt: bool,
+    /// (lane pplayer4) Negative controls' switches for PostPreTick's crosswise probes: bit 0 the
+    /// roll not turned (m_260 the unit), bit 1 the strafe's side the other (velM.x negated there).
+    pub ctl_ppt: u8,
 }
 
 fn add(a: P, b: P) -> P {
@@ -455,7 +496,14 @@ impl Player {
             cursor: body.stack.log.0.len(),
             aim: None,
             pts: None,
-            shoot: None,
+            // (lane pplayer4) the kit's m_retblocked as the seed leaves it: the first Ac line after it
+            // (only CheckDIShoot writes it, so the first call's entry is what the seed left)
+            shoot: rec.frames.iter().skip(at + 1).find_map(|f| {
+                f.shoot.iter().find_map(|l| match l {
+                    record::ShootLine::Enter { blocked, .. } => Some(crate::shoot::Shoot { blocked: *blocked, autoaimed: false }),
+                    _ => None,
+                })
+            }),
             cam: None,
         };
         let i = crate::pose::named(&ps.parts, "skel_root")?;
@@ -585,6 +633,7 @@ impl Player {
             ctl_no_root_follow: false,
             aim_on,
             ctl_no_tilt: false,
+            ctl_ppt: 0,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -667,7 +716,12 @@ impl Player {
 
     /// One frame of the player (see the module's doc).
     pub fn tick(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
-        let out = self.tick_body(st, col, vu0, inp)?;
+        let mut out = self.tick_body(st, col, vu0, inp)?;
+        // (lane pplayer4) the reticle cast here: CheckDIShoot from the camera's eye and matrix
+        if let (true, Some(lim), None, Some(cam)) = (self.aim_on, st.aim_lim, &inp.aim_points, &inp.shoot) {
+            out.shoot = Some(self.check_di_shoot(st, col, vu0, &lim, cam)?);
+            return Ok(out);
+        }
         // (lane pplayer3) the camera's CheckDIShoot after every entity's tick, the player's held
         // frames too: SetAimPointW with the world's reticle (the feed's calls)
         if let (true, Some(lim), Some(calls)) = (self.aim_on, st.aim_lim, &inp.aim_points) {
@@ -686,6 +740,42 @@ impl Player {
             }
         }
         Ok(out)
+    }
+
+    /// `CZSealBody::CheckDIShoot(from, mat)` on this side's aim and kit (`crate::shoot`): the
+    /// reticle's ray, the SetAimPointW calls, the blocked-reticle probe; `m_retblocked` kept across
+    /// frames (`PoseState::shoot`, seeded from a record).
+    pub fn check_di_shoot(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, lim: &crate::aim::Limits, cam: &ShootCam) -> R<crate::shoot::Out> {
+        let mats = st.mats;
+        let s = &mut self.body;
+        let body = crate::aim::Body {
+            pos_w: self.pos,
+            quat: self.quat.0,
+            state: s.stack.state,
+            base_state: s.peek_base_state(),
+            vel_m: s.vel_m,
+            cam_z: Some([cam.mat[8], cam.mat[9], cam.mat[10]]),
+            ground: Some(self.m_1344),
+        };
+        let shoot = self.ps.shoot.as_mut().ok_or("CheckDIShoot without m_retblocked's first state (no record's Ac line at the seed)")?;
+        let cur = s.kit.cur();
+        let wep = s.kit.wep.as_mut().ok_or("CheckDIShoot without the weapon-up (m_wep_seq)")?;
+        let linear = crate::kit::seq_linear_weight(&mut wep.seq);
+        let input = crate::shoot::ShootIn {
+            from: cam.from,
+            mat: cam.mat,
+            mid_plane: cam.mid_plane,
+            net: cam.net,
+            auto_aim: cam.auto_aim,
+            reticule: cam.reticule,
+            item: cur.map(|w| w.id),
+            max_range: cur.map_or(0.0, |w| w.max_range),
+            weapon_state: wep.state,
+            eb8: self.gate.eb8,
+        };
+        let answer = cam.assist;
+        let mut assist = || -> R<Option<P>> { answer.ok_or("the aim's assist (func_005AB1C0: the player's targets, their flags, the screen projection): not computed") };
+        shoot.check_di_shoot(col, vu0, mats, &mut self.aim, lim, &body, &input, linear, &mut assist)
     }
 
     fn tick_body(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
@@ -1135,7 +1225,7 @@ impl Player {
             carry: false,
             f44,
             vel_r_y: vel_r[1],
-            vel_m: s.vel_m,
+            vel_m: if self.ctl_ppt & 2 != 0 { [-s.vel_m[0], s.vel_m[1], s.vel_m[2]] } else { s.vel_m },
             dt: s.m_2e0,
             gravity: st.dy.gravity,
             step_height: st.dy.step_height,
@@ -1148,9 +1238,11 @@ impl Player {
             fwd_scale: st.fwd_scale,
             blend_17: s.is_current(cx, 17),
             blend_25: s.is_current(cx, 25),
+            m_260: if self.ctl_ppt & 1 != 0 { [0.0, 0.0, 0.0, 1.0] } else { crate::body::turn_260(vel_r, dt).0 },
         };
         let rays = crate::ppt::rays(&ps.parts, vu0, &pin)?;
         out.rays = rays.clone();
+        (out.ppt_strafe, out.ppt_roll) = crate::ppt::crosswise(&pin);
         let mut sets: Vec<Set> = rays
             .iter()
             .map(|(tail, tip)| Set {

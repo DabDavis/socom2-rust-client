@@ -44,6 +44,15 @@ pub struct Play {
     /// Lane pworld's game camera (`sim::camera`: CAppCamera's tether on the followed SEAL) and the
     /// VU0 its probes run on; `None` the stand-in follow camera.
     pub cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
+    /// (lane pplayer4) The game camera's matrix after the last tick (CAppCamera::Tick per 60 Hz
+    /// tick, after the player's, as the game orders them).
+    pub last_cam: Option<[f32; 16]>,
+    /// (lane pplayer4) The reticle cast each tick (CheckDIShoot from the camera); `Some` once it
+    /// refused (the cast stops, the play goes on with the aim not fed, as before the cast).
+    pub cast_refused: Option<&'static str>,
+    /// The casts made (SetAimPointW calls by CheckDIShoot) and the last reticle point.
+    pub casts: u64,
+    pub reticle: Option<[f32; 3]>,
 }
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
@@ -151,11 +160,17 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None })
     }
 
-    /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame).
-    pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets) {
+    /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
+    /// the player's frame, then the game camera on it (`effects`: camera_jiggle's camera_effects
+    /// node, the mission ZAnim's), then the camera's CheckDIShoot -- the reticle cast from the
+    /// camera's eye and matrix (lane pplayer4). The cast's inputs not computed here, said: the far
+    /// plane is the world's CAMERA_PARAMS (`sim::play::world_mid_plane`: the mission ZAnim's
+    /// CAMERA_PARAMS clip commands not applied; SeeFarther's zoom refused), `_AutoAim` off (the
+    /// pause menu's option: on, the assist asks the player's targets, not computed), offline.
+    pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
         if self.refused.is_some() {
             return;
         }
@@ -182,6 +197,32 @@ impl Play {
                     eprintln!("[play] tick {}: refused: {e}", self.ticks);
                     self.refused = Some(e);
                     return;
+                }
+            }
+            // the game camera after every entity's tick (CAppCamera::Tick), then its CheckDIShoot
+            let Some(m) = Self::camera_tick(&mut self.cam, &self.player, world, assets, effects.as_ref(), 1.0 / 60.0) else { continue };
+            self.last_cam = Some(m);
+            if self.cast_refused.is_some() || !self.player.aim_on {
+                continue;
+            }
+            let Some(lim) = st.aim_lim else { continue };
+            let cast = (|| -> Result<sim::shoot::Out, &'static str> {
+                if self.player.body.kit.zoomed_gate {
+                    return Err("SeeFarther (the zoom's far and mid planes): not written");
+                }
+                let mid = sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
+                let from = self.cam.as_ref().map(|c| c.0.w_pos).ok_or("no game camera")?;
+                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: false, reticule: 0, assist: None };
+                self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)
+            })();
+            match cast {
+                Ok(o) => {
+                    self.casts += o.calls.len() as u64;
+                    self.reticle = o.calls.last().and_then(|c| c.pt);
+                }
+                Err(e) => {
+                    eprintln!("[play] tick {}: the reticle's cast refused: {e}", self.ticks);
+                    self.cast_refused = Some(e);
                 }
             }
         }
@@ -216,9 +257,20 @@ impl Play {
     /// `Scene::camera_tick`): the followed SEAL from the player's state -- its node, `m_posW`, the
     /// skeleton root's place (PartInSpace of the root: its own pose, it has no parent), the
     /// controller's aim pitch, the states; no peek. `None` when not set up or refused.
-    pub fn game_camera(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, dt: f32) -> Option<[f32; 16]> {
-        let (cam, a, b) = self.cam.as_mut()?;
-        let pl = &self.player;
+    pub fn game_camera(&self) -> Option<[f32; 16]> {
+        self.last_cam
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn camera_tick(
+        slot: &mut Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
+        pl: &Player,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<&[f32; 16]>,
+        dt: f32,
+    ) -> Option<[f32; 16]> {
+        let (cam, a, b) = slot.as_mut()?;
         let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
         let f = sim::camera::Followed {
             node: pl.node_matrix(),
@@ -236,11 +288,11 @@ impl Play {
         let mut col = sim::collide::Collide::new(world, assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };
         let mut tr = sim::camera::Trace::default();
-        match cam.tick(a, &f, &mut w, None, dt, dt, &mut tr) {
+        match cam.tick(a, &f, &mut w, effects, dt, dt, &mut tr) {
             Ok(m) => Some(m),
             Err(e) => {
                 eprintln!("[play] the camera: {e}");
-                self.cam = None;
+                *slot = None;
                 None
             }
         }

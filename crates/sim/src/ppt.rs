@@ -7,8 +7,9 @@
 //! Written: the held top (func_00588030's anims: the spine's ray along the push, then the head's
 //! three, the hands' and the feet's), the blend that stops or finishes (the head's, hands', feet's),
 //! and the player's own probes standing or crouched (ahead at the step height, from the head --
-//! the fire point's reach or the head's height --, either side). Refused: prone, a strafe, a roll
-//! (func_0054ECD0's tilt by the root's node, `m_260`), a carry, an AI's.
+//! the fire point's reach or the head's height --, either side). Prone, a prone strafe (the side
+//! probes crosswise, `velM.x`'s side) and a roll (each probe turned about its start by `m_260`,
+//! ComputeNextPosition's turn), func_0054ECD0's tilt by the root's node. Refused: a carry, an AI's.
 
 use crate::body::Vu0;
 use crate::pose::{Parts, named};
@@ -47,6 +48,9 @@ pub struct In {
     /// IsCurrentBlend(17), (25) (GetStance's and the fire point's tests).
     pub blend_17: bool,
     pub blend_25: bool,
+    /// `m_260`: ComputeNextPosition's turn this frame, `exp(m_velR * 0.5 dT)` (the roll's probes
+    /// turn by it).
+    pub m_260: [f32; 4],
 }
 
 fn add(a: P, b: P) -> P {
@@ -82,6 +86,16 @@ fn transform(m: &[f32; 16], v: P) -> P {
     std::array::from_fn(|k| m[k] * v[0] + m[4 + k] * v[1] + m[8 + k] * v[2] + m[12 + k])
 }
 
+/// Whether PostPreTick's own probes run as a prone strafe's and as a roll's (the blends, and a
+/// prone SEAL turning: `m_velR.y` not 0).
+pub fn crosswise(i: &In) -> (bool, bool) {
+    let cur = |b: u32| i.ib & b != 0;
+    let strafe = cur(ib::PRONE_R_STRAFE) || cur(ib::PRONE_L_STRAFE);
+    let roll = cur(ib::EC58);
+    let prone = cur(ib::B26) || cur(ib::B27) || roll || strafe || i.state == 2;
+    (strafe, roll || (prone && i.vel_r_y != 0.0))
+}
+
 /// The rays PostPreTick registers for the player, in order: (from, to).
 pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     let mut out: Vec<(P, P)> = vec![];
@@ -114,9 +128,6 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     if prone && i.vel_r_y != 0.0 {
         roll = true;
     }
-    if strafe || roll {
-        return Err("PostPreTick strafing or rolling (m_260, the strafe's side probes): not written");
-    }
     // GetStance(true)
     let stance = 'st: {
         if i.top_flags & 0x40 == 0 {
@@ -140,7 +151,7 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     };
     let m = node_matrix(i);
     let pos = i.node_pos;
-    let mut dir = if still {
+    let mut dir = if still || strafe {
         // -(the node's row 2)
         scale([m[8], m[9], m[10]], -1.0)
     } else {
@@ -152,19 +163,18 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     let fire = i.firepos;
     let mut step = i.step_height;
     let level = 0.0f32;
-    let side = if still {
+    let side = if still || strafe {
         [-dir[2], level, dir[0]]
     } else {
         [-i.f44[2], level, i.f44[0]]
     };
     let side = scale(normalize(side), reach);
     let a = scale(side, 0.3);
-    let mut b = scale(side, 1.2);
+    let mut b = if strafe { scale(scale(side, 1.2), 1.3) } else { scale(side, 1.2) };
     if prone {
         step = 0.5 * rise;
         b = scale(b, 0.5);
     }
-    let _ = b;
     // func_0054ECD0 by the root's node (its rotation as the last frame's PrePostTick left it)
     let root_m = {
         let q = named(parts, "skel_root")
@@ -236,7 +246,7 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     if prone {
         let q = crate::body::Quat([-i.quat[0], -i.quat[1], -i.quat[2], i.quat[3]]);
         lean = vu0.apply(&q, i.f44).ok_or("CQuat::Apply")?;
-        if lean[0] * lean[0] + lean[2] * lean[2] < 0.001 {
+        if strafe || lean[0] * lean[0] + lean[2] * lean[2] < 0.001 {
             lean[2] = -1.0;
         }
         lean[1] = level;
@@ -247,10 +257,28 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
     } else if i.state == 1 && !i.bit_21c_2 && i.vel_m[2] < level {
         fwd = scale(fwd, i.fwd_scale);
     }
+    let q260 = crate::body::Quat(i.m_260);
+    // the roll turns each probe about its start by m_260
+    let turn = |vu0: &mut Vu0, from: P, to: P| -> R<P> {
+        let d = sub(to, from);
+        Ok(add(vu0.apply(&q260, d).ok_or("CQuat::Apply")?, from))
+    };
     let mut from = pos;
-    let mut to = add(add(from, fwd), i.f44);
+    let mut to;
+    if strafe {
+        let mut s = scale(normalize([-dir[2], 0.0, dir[0]]), 5.0);
+        if i.vel_m[0] < 0.0 {
+            s = scale(s, -1.0);
+        }
+        to = add(add(from, s), i.f44);
+    } else {
+        to = add(add(from, fwd), i.f44);
+    }
     from[1] += step;
     to[1] += step;
+    if roll {
+        to = turn(vu0, from, to)?;
+    }
     if prone {
         to[1] += tilt(lean, from, to);
     }
@@ -264,7 +292,7 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
         head[1] += 2.0;
         from[1] += head[1];
         let z = [m[8], m[9], m[10]];
-        let lim = level;
+        let lim = if strafe { -0.2 } else { level };
         if z[0] * nx + z[1] * ny + z[2] * nz >= lim && !still {
             to = add(from, dir);
         } else {
@@ -283,6 +311,9 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
         from[1] += head[1];
         to = add(add(from, dir), i.f44);
     }
+    if roll {
+        to = turn(vu0, from, to)?;
+    }
     if prone {
         to[1] += tilt(lean, from, to);
     }
@@ -293,9 +324,11 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
         return Err("a carrying SEAL's probe (func_0054E760): not written");
     }
     // the left side, then the right: standing and crouched beside the body; prone along it, each
-    // end tilted by half the ground's rise
+    // end tilted by half the ground's rise; a strafe's and a roll's crosswise
     for sgn in [1.0f32, -1.0] {
+        let left = sgn > 0.0;
         let sa = scale(a, sgn);
+        let la = scale(scale(a, 1.3), sgn);
         if !prone {
             let mut from = add(pos, sa);
             let mut to = add(add(add(pos, scale(b, sgn)), dir), i.f44);
@@ -304,8 +337,8 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
             if !reg(from, to) {
                 return Ok(out);
             }
-        } else {
-            let la = scale(scale(a, 1.3), sgn);
+        }
+        if prone && !strafe && !roll {
             let mut from = sub(add(pos, la), dir);
             let mut to = add(add(add(pos, la), dir), i.f44);
             from[1] += step;
@@ -313,6 +346,55 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
             let h = tilt(lean, from, to) * 0.5;
             from[1] -= h;
             to[1] += h;
+            if !reg(from, to) {
+                return Ok(out);
+            }
+        }
+        if strafe {
+            // the side the strafe goes to: a and 1.3a on it (left), or on the other (velM.x < 0)
+            let k = if i.vel_m[0] >= level { 1.0 } else { -1.0 };
+            let (ka, kla) = (scale(a, k), scale(scale(a, 1.3), k));
+            let (mut from, mut to) = if left {
+                (sub(add(pos, ka), dir), add(add(add(pos, kla), dir), i.f44))
+            } else {
+                (add(add(pos, ka), dir), add(sub(add(pos, kla), dir), i.f44))
+            };
+            from[1] += step;
+            to[1] += step;
+            let h = tilt(lean, from, to) * 0.5;
+            if left {
+                from[1] -= h;
+                to[1] += h;
+            } else {
+                from[1] += h;
+                to[1] -= h;
+            }
+            if !reg(from, to) {
+                return Ok(out);
+            }
+        }
+        if roll {
+            let sb = scale(b, sgn);
+            let pos_y = i.m_260[1] >= level;
+            // left: m_260.y >= 0 -> forward-back, not up; right: m_260.y >= 0 -> back-forward, up
+            let fwd_first = if left { pos_y } else { !pos_y };
+            let up = if left { !pos_y } else { pos_y };
+            let (mut from, mut to) = if fwd_first {
+                (add(add(pos, sa), dir), add(sub(add(pos, sb), dir), i.f44))
+            } else {
+                (sub(add(pos, sa), dir), add(add(add(pos, sb), dir), i.f44))
+            };
+            from[1] += step;
+            to[1] += step;
+            to = turn(vu0, from, to)?;
+            let h = tilt(lean, from, to) * 0.5;
+            if up {
+                from[1] -= h;
+                to[1] += h;
+            } else {
+                from[1] += h;
+                to[1] -= h;
+            }
             if !reg(from, to) {
                 return Ok(out);
             }
