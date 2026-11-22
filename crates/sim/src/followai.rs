@@ -54,6 +54,19 @@ pub struct Follower {
     pub alert: crate::alert::Alert,
 }
 
+/// Lane ai12: a SEAL the alert names, as func_00556370 and func_00557190 read it: m_posW, m_velW,
+/// m_mapLocValid's word, whether its controller is the player's (IsPlayer) or an AI's (IsAi), and its controller's
+/// m_throttle[0] as this frame left it (the followers tick in the entity order: an earlier one's is this frame's).
+#[derive(Clone, Copy, Debug)]
+pub struct WhoIs {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub loc: u32,
+    pub player: bool,
+    pub ai: bool,
+    pub thr0: f32,
+}
+
 /// Lane ai11: what the alert's tick and raise read beyond the follower: the game clock (theMission's m_timer as
 /// this frame runs), the AI's InGroup (None: not computed -- refused), the follower's own id (nonzero), the SEAL
 /// a met cell holds (func_00569AA0 with ShouldAvoid's answer, [`crate::ai::LiveAlert::at_cell`]) and the cause's
@@ -64,7 +77,7 @@ pub struct AlertIn<'a> {
     pub me: u32,
     #[allow(clippy::type_complexity)]
     pub at_cell: &'a dyn Fn(Loc) -> Result<Option<(u32, u32, bool)>, &'static str>,
-    pub who: &'a dyn Fn(u32) -> Option<([f32; 3], [f32; 3], u32)>,
+    pub who: &'a dyn Fn(u32) -> Option<WhoIs>,
     pub tick: &'a crate::tick::TickConsts,
     pub k: &'a crate::alert::Consts,
     /// lane ai11: the state stack's m_10 (the kinds on it, a bit each: func_00562C80's kind-27 test)
@@ -146,6 +159,9 @@ pub struct Out {
     /// decayed fudge: no SetFudgeVelW written on the follow's path, so 0) plus PathFollowTick's push onto the leg
     /// in x
     pub fudge_m: [f32; 3],
+    /// lane ai12: the controller's m_fudge_velW for ComputeNextPosition (CSealCtrlAi::Tick's m_780 -- zero: no
+    /// writer of m_780 on the follow's path -- or func_00557190's SetFudgeVelW, added to m_next_velw and zeroed)
+    pub fudge_w: [f32; 3],
 }
 
 struct Ops<'a, 'w> {
@@ -383,18 +399,35 @@ pub fn should_avoid(a_vel: [f32; 3], a_stance: i32, a_team: u32, b_vel: [f32; 3]
 /// ClearGoal). Refused, by name: a push (AI_STATE_AVOID's CAiSAvoid, AI_STATE_PATHRECOVER's CAiSPathRecover --
 /// neither state is written record-free), the way past another (func_00557190: no `Y` line here). Answers
 /// (true: mode 4 in place of the dispatch, SetDoAiMapCollide(true) asked).
-fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &AlertIn, dt: f32) -> Result<(bool, bool), String> {
+fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &AlertIn, dt: f32) -> Result<(bool, bool, Option<[f32; 3]>), String> {
     let group = al.group.ok_or("func_00556370: InGroup (the controller's group) not computed")?;
     let map_loc = maps.location(body.pos);
     if f.alert.level == 2 && map_loc.is_none() {
         return Err("func_00556370: m_mapLoc off the AI maps at a level-2 record (CellSteps of the invalid cell)".into());
     }
     let who = if f.alert.who != 0 {
-        let (pos, vel, loc) = (al.who)(f.alert.who).ok_or("func_00556370: the cause's SEAL not known")?;
-        Some(crate::tick::Who { id: f.alert.who, kind: 2, alive: true, player: false, ai: false, pos, vel, loc })
+        let w = (al.who)(f.alert.who).ok_or("func_00556370: the cause's SEAL not known")?;
+        Some((w, crate::tick::Who { id: f.alert.who, kind: 2, alive: true, player: w.player, ai: w.ai, pos: w.pos, vel: w.vel, loc: w.loc }))
     } else {
         None
     };
+    // lane ai12: func_00557190, the way past the cause (asked by level 1 with no avoid flag): computed from the
+    // follower's own m_velW, m_posW and m_throttle[0] and the cause's, its effects kept for when the tick asks it
+    let way = who.map(|(w, _)| {
+        crate::tick::way_past(&crate::tick::WayLine {
+            other: f.alert.who,
+            mv: body.vel,
+            ov: w.vel,
+            mp: body.pos,
+            op: w.pos,
+            player: w.player,
+            ai: w.ai,
+            t0: f.thr[0],
+            o0: w.thr0,
+            ..Default::default()
+        })
+    });
+    let who = who.map(|(_, w)| w);
     // FollowMode and func_005FD460's point (the follow state on top: m_7c 4, m_7d 3, else 2 -- no point)
     let fm = if f.st.m7c {
         4
@@ -434,7 +467,19 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
             "func_00556370's push of AI_STATE_PATHRECOVER (CAiSPathRecover: not written record-free)"
         })
     };
-    let o = crate::tick::alert_tick_with(al.tick, &l, dt, None, al.k, Some(&refuse_push)).map_err(|e| e.to_string())?;
+    let o = crate::tick::alert_tick_with(al.tick, &l, dt, way.map(|w| w.r), al.k, Some(&refuse_push)).map_err(|e| e.to_string())?;
+    let mut fudge_w = None;
+    if o.way {
+        let w = way.ok_or("func_00557190 with no cause")?;
+        // SetThrottle(0, t * 0.95) and SetFudgeVelW (m_fudge_velW: ComputeNextPosition adds it to m_next_velw)
+        if let Some(t) = w.thg0 {
+            f.thr[0] = t;
+        }
+        fudge_w = w.fudge;
+        if trace() {
+            eprintln!("[ai12] {} way past {}: {:?}", al.me, f.alert.who, w);
+        }
+    }
     if trace() && (o.after.level != f.alert.level || o.r || o.follow_step.is_some()) {
         eprintln!("[ai11] {} tick: level {} -> {}, r {}, step {:?}, clock {}", al.me, f.alert.level, o.after.level, o.r, o.follow_step, al.clock);
     }
@@ -461,7 +506,7 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
         None => {}
     }
     let _ = c;
-    Ok((o.r, o.collide))
+    Ok((o.r, o.collide, fudge_w))
 }
 
 /// Lane ai11: func_00562C80(ai, STANCE_PRONE) for a follower (seal_ai.cpp, OVL2 0x562C80): lying down is allowed
@@ -570,7 +615,7 @@ pub fn frame(
     };
     // lane ai11: func_00556370, PreTick's alert tick (before StateTick and the dispatch) on the throttles as the
     // frame found them; its true answer runs mode 4 -- CreepTick(dT, false) -- in place of func_005FAE70
-    let (alert_r, alert_collide) = alert_tick(c, maps, f, body, al, dt)?;
+    let (alert_r, alert_collide, fudge_w) = alert_tick(c, maps, f, body, al, dt)?;
     if alert_r {
         match f.goal {
             None => f.thr = [0.0; 4],
@@ -858,5 +903,5 @@ pub fn frame(
             stance = Some(s);
         }
     }
-    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge })
+    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge, fudge_w: fudge_w.unwrap_or([0.0; 3]) })
 }

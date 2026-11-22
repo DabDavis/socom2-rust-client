@@ -73,6 +73,9 @@ pub struct Body {
     /// (lane ai10) the controller's m_fudge_velM as ComputeNextPosition reads it (an AI's: PathFollowTick's push
     /// onto its leg; the player's never set) -- added to velM there and zeroed
     pub fudge_m: [f32; 3],
+    /// (lane ai12) the controller's m_fudge_velW: added to m_next_velw after the quaternion's Apply, then zeroed
+    /// (an AI's func_00557190 SetFudgeVelW; the player's never set)
+    pub fudge_w: [f32; 3],
     pub m_23c: f32,
     pub m_240: f32,
     pub m_244: f32,

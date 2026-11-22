@@ -184,7 +184,7 @@ pub struct Input {
     /// the stance its PostTick's DoSetStance asked (`m_desiredStance`), in place of the pad's ThrottlesPreTick
     /// and the stance button. The body's tick (CZSealBody) is the same class for the player and an AI.
     /// (lane ai10) and the controller's m_fudge_velM (ComputeNextPosition's: PathFollowTick's push).
-    pub ai: Option<([f32; 4], Option<i32>, [f32; 3])>,
+    pub ai: Option<([f32; 4], Option<i32>, [f32; 3], [f32; 3])>,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -1165,9 +1165,10 @@ impl Player {
         if inp.ticks || self.ctl_pause_ctrl {
             self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
         }
-        if let Some((t, _, fv)) = inp.ai {
+        if let Some((t, _, fv, fw)) = inp.ai {
             self.ctrl.throttle = t;
             self.body.fudge_m = fv;
+            self.body.fudge_w = fw;
         }
         let thr = self.ctrl.throttle;
         out.thr = thr;
@@ -1182,7 +1183,7 @@ impl Player {
             waterdepth: s.waterdepth,
             vel_m: s.vel_m,
         };
-        if let Some((_, st, _)) = inp.ai {
+        if let Some((_, st, _, _)) = inp.ai {
             if let Some(st) = st {
                 s.desired_state = st;
             }
@@ -1550,6 +1551,12 @@ impl Player {
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
         out.next_quat = next_quat.0;
         let mut next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
+        // (lane ai12) m_next_velw.Add(&ctrl->m_fudge_velW), then zeroed (seal.cpp's ComputeNextPosition)
+        if s.fudge_w != [0.0; 3] {
+            let fw = s.fudge_w;
+            next_velw = [next_velw[0] + fw[0], next_velw[1] + fw[1], next_velw[2] + fw[2]];
+            s.fudge_w = [0.0; 3];
+        }
         out.next_velw = next_velw;
         let mut f44 = scale(next_velw, dt);
         let node_m = {
