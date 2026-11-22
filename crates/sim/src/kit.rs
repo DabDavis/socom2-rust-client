@@ -615,7 +615,7 @@ impl Kit {
     pub fn cur_item_has_ammo(&self) -> bool {
         self.item_has_ammo(self.selected.max(0) as usize)
     }
-    fn cur_mag_has_ammo(&self, infinite: bool) -> bool {
+    pub fn cur_mag_has_ammo(&self, infinite: bool) -> bool {
         if infinite {
             return true;
         }
