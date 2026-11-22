@@ -367,9 +367,9 @@ pub struct Free {
     /// lane ai4: the AI's task commands (`sim::aitask`) -- each SEAL's controller (None: the player's) and the
     /// constants they read (None until `set_ai`: the commands stay refused)
     pub ctls: Vec<Option<sim::aitask::Ctl>>,
-    /// Lane ai11: each SEAL's m_health where something changed it (by its place in `seals`) -- the API for the damage
-    /// (CZSealBody::SetHealth's callers: UpdateHealth's hits and falls); absent, the constructor's 1.0 (offline
-    /// nothing else writes it: the body refuses any damaging landing, and no shot is computed on this branch)
+    /// Lane ai11: each SEAL's m_health where something changed it (by its place in `seals`): the viewer's combat writes
+    /// `sim::damage::Health::health` after each hit; absent, the constructor's 1.0 (the body refuses any damaging
+    /// landing, so offline nothing else writes it)
     pub health: BTreeMap<usize, f32>,
     pub ai_consts: Option<sim::aitask::Consts>,
     /// lane aistate: the AIs whose alertness took a record-only input (the first reason): their band refuses
