@@ -515,6 +515,28 @@ impl Combat {
     }
 
     /// The living AI SEALs' places (the pad's aim), by free-walk index.
+    /// (lane ai16) each living AI's decision to fire at the player, `sim::aifire` (AttackTick's firing path: the spray,
+    /// func_0055F3B0/func_0055F0A0, FireWhenReady, CZKit's AI fire frame with ModifyAimDir -- held by aifire_record)
+    /// into [`Combat::queue_round`]. Gated on the AI's own sighting of the player (`seen`: its target held and seen --
+    /// lane aibody2's live ray frame and the AIs' seen flags): until that is computed every living AI's attack is
+    /// REFUSED here (counted once a frame), never guessed -- an AI that does not see the player does not shoot, and one
+    /// whose sighting is not known is not made to. With a sighting the attack's other inputs (the AI's target list
+    /// entry, its trigger times, its kit's fire timing and the body's aim) are not wired either: refused by name.
+    pub fn ai_attack(&mut self, seen: &dyn Fn(usize) -> Option<bool>) {
+        let alive: Vec<usize> = self.alive().map(|(i, _)| i).collect();
+        let mut unknown = 0;
+        for i in alive {
+            match seen(i) {
+                None => unknown += 1,
+                Some(false) => {}
+                Some(true) => self.refuse("an AI that sees the player: AttackTick's live inputs (its CAiTarget, trigger times, the kit's fire timing, the aim) not wired"),
+            }
+        }
+        if unknown > 0 {
+            self.refuse("the AI's sighting of the player (lane aibody2's seen flags: not landed): no AI attack");
+        }
+    }
+
     pub fn alive(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.victims
             .iter()
