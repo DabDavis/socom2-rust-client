@@ -222,6 +222,9 @@ pub enum Effect {
     /// lane aistate3: func_00270BE0(anim, 0) (CZAnim::Pause, no chain): the script's anim paused while a state covers it
     /// (CAiSScript::OnSignal(2)); the host makes it at once (the walk stops at it)
     AnimPause(usize),
+    /// lane aigoto2: func_002709B0(anim, 0) (CZAnim's resume, no chain): CAiSScript::OnSignal(3)'s, the script's anim
+    /// going on once the state covering it is popped
+    AnimResume(usize),
     /// lane aistate3: ai::STATE's follow set up -- func_005FD010 (SetFollowMaster(master): the master's follower count and
     /// its snake path's update, the state's m_master) and SetOffset(cells)
     FollowMaster { master: usize, cells: [i32; 2] },
@@ -283,6 +286,23 @@ pub struct Script {
     pub bit3: bool,
     /// m_animset != 0: the SEAL's set kept on a rise from 0 to 1 (the body's, not this side's: refused)
     pub animset: bool,
+    /// lane aigoto2: CAiSScript::OnSignal(2)'s m_mode_saved (m_3f4 as a push covered it)
+    pub mode_saved: Option<u8>,
+    /// lane aigoto2: func_005F6350(2)'s saves on the covered state (its +0x4A..+0x50 words)
+    pub covered: Option<Covered>,
+}
+
+/// Lane aigoto2: what func_005F6350 (OVL2, disassembled: the state's signal handed on) keeps on a state SIGNAL_2
+/// covers -- the AI's m_stance (0x278, four bits), m_aibit2, m_3f4 (the mode, four bits) and m_speed (0x1C4) -- and
+/// gives back at SIGNAL_3: SetStanceDelayed(stance, -1), SetAiBit2(bit2), SetAiMode(mode), func_00570F90(speed).
+/// (Its word at +0x50, the SEAL's m_mapLocValid packed, is written and never read back.) `None`: the host's stance
+/// words not kept when the push ran.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Covered {
+    pub stance: Option<i32>,
+    pub bit2: Option<bool>,
+    pub mode: u8,
+    pub speed: f32,
 }
 
 /// Lane ai7: what the script's frame reads outside its words (the host's answers; `None` where not computed).
@@ -364,6 +384,8 @@ pub struct Ctl {
     /// lane aistate3: m_follow_master as an ai::STATE push set it (`None`: none set by a command -- a Navy SEAL's creation
     /// FOLLOW follows the player)
     pub follow_master: Option<usize>,
+    /// lane aigoto2: CTState's SetOffset(cells) after the push (the follow's m_5c: its formation slot replaced)
+    pub follow_cells: Option<[i32; 2]>,
     /// Lane ai20: the goal (m_goal_type, the point and the direction: CSealCtrl's constructor zeroes them, InitParams
     /// seal_control.cpp 95-99) as the live writers leave it: the own-stack signals 0-3's ClearGoal(GOAL_NONE)
     /// ([`Ctl::own_signal_goal`]), AttackTick's let-go ClearGoal(GOAL_SHOOT) and its aim's SetGoalDir(4). The writers
@@ -449,6 +471,7 @@ impl Default for Ctl {
             alert_band: 0,
             weapon_kind_kept: None,
             follow_master: None,
+            follow_cells: None,
             view: None,
             goal: Default::default(),
             take_plan: None,
@@ -673,6 +696,13 @@ impl Ctl {
                     return None;
                 }
                 let anim = k.anim;
+                // lane aigoto2: func_005F6350(2)'s saves (the stance and bit 2 the caller's, from the host) and the
+                // script's m_mode_saved
+                let cov = Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed };
+                if let Some(k) = self.script.as_mut() {
+                    k.covered = Some(cov);
+                    k.mode_saved = Some(self.mode);
+                }
                 self.effects.push(Effect::StackSignal(2));
                 // (lane ai20) CAiState::Signal's own part: SIGNAL_2 clears the goal
                 self.own_signal_goal(2);
@@ -762,7 +792,7 @@ impl Ctl {
         let mut f = crate::script::Full::default();
         crate::script::apply(&mut f, &crate::script::Op::Signal { sig: 4, anim: false });
         crate::script::apply(&mut f, &crate::script::Op::Signal { sig: 0, anim: false });
-        self.script = Some(Script { f, anim, active: true, bit3: false, animset: false });
+        self.script = Some(Script { f, anim, active: true, bit3: false, animset: false, mode_saved: None, covered: None });
     }
 
     /// Lane ai7: CAiSScript::Tick (OVL2 0x5F37C0) on the script on top of the stack: [`crate::script::tick`] on its
@@ -1116,6 +1146,20 @@ pub trait Host {
     /// host's controller words -- `Ok(state)` the body's m_desiredState DoSetStance asks (`None`: unchanged); `None`: not
     /// this host's (refused)
     fn ai_stance(&mut self, _s: usize, _stance: i32) -> Option<Result<Option<i32>, String>> {
+        None
+    }
+    /// lane aigoto2: the controller's m_stance and m_aibit2 as func_005F6350(2) saves them, when kept
+    fn stance_bits(&mut self, _s: usize) -> Option<(i32, Option<bool>)> {
+        None
+    }
+    /// lane aigoto2: CAiSFollow::OnSignal(1) on the host's follow words -- AbortPathPlan, the path's m_20 bit 0 and
+    /// m_1c bit 3 cleared, its template dropped, SetDoAiMapCollide(true), a prone SEAL SetStance(1) (refused there)
+    fn follow_end(&mut self, _s: usize) -> Option<Result<(), String>> {
+        None
+    }
+    /// lane aigoto2: func_005F6350(3)'s SetStanceDelayed(stance, -1) (a draw for the delay when it asks) and
+    /// SetAiBit2(bit2) on the host's stance words
+    fn stance_restore(&mut self, _s: usize, _stance: i32, _bit2: bool) -> Option<Result<(), String>> {
         None
     }
     /// func_005629B0: the AI's path free (in none of the planning states 1-3 nor a held 4), when computed
@@ -1996,31 +2040,54 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             }
             match kind {
                 0 => {
-                    if ai.push_state(c, state as i32, 8, alive) == Some(true)
+                    let bits = h.stance_bits(d);
+                    let ai = h.ctl(d).unwrap();
+                    let pushed = ai.push_state(c, state as i32, 8, alive) == Some(true);
+                    if pushed
+                        && let Some(k) = ai.script.as_mut()
+                        && let Some(cv) = k.covered.as_mut()
+                    {
+                        cv.stance = bits.map(|b| b.0);
+                        cv.bit2 = bits.and_then(|b| b.1);
+                    }
+                    if pushed
                         && let Some(m) = master
                     {
                         // func_005FD010 with the entity named a SEAL
                         match m {
                             Some(m) => {
                                 ai.follow_master = Some(m);
+                                ai.follow_cells = Some(cells);
                                 ai.effects.push(Effect::FollowMaster { master: m, cells });
                             }
                             None => ai.refuse("ai::STATE: a follow pushed without a SEAL named (its master none: not written)".into()),
                         }
                     }
                 }
-                1 => {
-                    // PopAiState(state): CAiStateStack::Pop(ai, state) -- only when the top is of the kind
-                    match ai.stack.as_ref().map(|s| s.is(state as i32)) {
-                        Some(false) => {}
-                        Some(true) => ai.refuse(format!(
-                            "ai::STATE: PopAiState({state}) -- SIGNAL_1 to it and SIGNAL_3 to the state under it (the stance and bit 2 \
-                             SIGNAL_2 saved: not kept)"
-                        )),
-                        None => ai.refuse("ai::STATE: the AI's state stack not computed".into()),
+                1..=3 => {
+                    // lane aigoto2: POPIF -- PopAiState(state): CAiStateStack::Pop(ai, state), only when the top is of the
+                    // kind; POPTO -- PopToAiState(state, false): popped until the state is on top, when it is on the stack
+                    // (m_10); POP -- PopAiState(): the top
+                    let Some(st) = ai.stack.clone() else {
+                        ai.refuse("ai::STATE: the AI's state stack not computed".into());
+                        return Ok(true);
+                    };
+                    let n = match kind {
+                        1 => st.is(state as i32) as usize,
+                        2 if st.m10 & 1u32.wrapping_shl(state as u32) != 0 => st.kinds.iter().take_while(|&&k| k != state as i32).count(),
+                        2 => 0,
+                        _ => (!st.kinds.is_empty()) as usize,
+                    };
+                    for _ in 0..n {
+                        if let Err(e) = pop_top(c, h, d) {
+                            if let Some(ai) = h.ctl(d) {
+                                ai.refuse(e);
+                            }
+                            break;
+                        }
                     }
                 }
-                _ => ai.refuse(format!("ai::STATE: kind {kind} (POPTO / POP) not written")),
+                _ => ai.refuse(format!("ai::STATE: kind {kind} not known")),
             }
             Ok(true)
         }
@@ -2045,6 +2112,97 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
         }
         SOUND => sound_tick(block, dt, seal, h),
         _ => unreachable!(),
+    }
+}
+
+/// Lane aigoto2: CAiStateStack::Pop (OVL2 0x5F7C40) of the SEAL `d`'s top as the free mission's stacks have it -- the
+/// script alone ([`Ctl::pop_script`]), or the follow over the script. The follow's: CAiState::Signal(SIGNAL_1) --
+/// func_005F6350(1) (SetDebug(false)), its own stack PopAll'd (empty), func_005F6190 (m_54 -1: nothing), the own part
+/// ([`Effect::StackSignal`]`(1)`, ClearGoal, SetAiBit2(false) -- the host's at the restore below), CAiSFollow::OnSignal(1)
+/// (the host's follow words: [`Host::follow_end`]; SetFollowMaster(0): the master let go); data_0044D630/628 the
+/// follow's kind and result (read only by SIGNAL_3's kind-24 test: not 24); the script under it SIGNAL_3 --
+/// func_005F6350(3) ([`Covered`]: the stance through [`Host::stance_restore`], SetAiMode, func_00570F90), the own part
+/// (StackSignal(3), ClearGoal), CAiSScript::OnSignal(3): SetAiMode(m_mode_saved), with m_58 its held sequence
+/// (m_flags bit 2: refused) else m_held_once, m_60 0 and func_002709B0(m_58, 0) ([`Effect::AnimResume`]), m_bit3's
+/// func_005558A0 refused else func_00555820(ai, 0) (the route's clear: [`Effect::RouteClear`]), m_78's BindAnimSet
+/// refused once a set moved; func_005F7470's words.
+pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
+    use crate::stack;
+    let kinds = h.ctl(d).and_then(|a| a.stack.as_ref()).map(|s| s.kinds.clone()).ok_or("CAiStateStack::Pop: the stack not computed")?;
+    match kinds.as_slice() {
+        [] => Ok(()),
+        [stack::SCRIPT] => {
+            h.ctl(d).unwrap().pop_script();
+            Ok(())
+        }
+        [stack::FOLLOW, stack::SCRIPT] => {
+            let cov = {
+                let ai = h.ctl(d).unwrap();
+                let k = ai.script.as_ref().ok_or("CAiStateStack::Pop: the script's words not kept")?;
+                if k.f.flags & 4 != 0 {
+                    return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
+                }
+                if k.bit3 {
+                    return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
+                }
+                if ai.animset_moved {
+                    return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
+                }
+                k.covered.ok_or("func_005F6350(3): the covered state's saves not kept")?
+            };
+            let (stance, bit2) = match (cov.stance, cov.bit2) {
+                (Some(s), Some(b)) => (s, b),
+                _ => return Err("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into()),
+            };
+            // SIGNAL_1 to the follow
+            {
+                let ai = h.ctl(d).unwrap();
+                ai.debug = false;
+                ai.effects.push(Effect::StackSignal(1));
+                ai.own_signal_goal(1);
+            }
+            h.follow_end(d).ok_or("CAiSFollow::OnSignal(1): the follow's words not on the host")??;
+            {
+                let ai = h.ctl(d).unwrap();
+                ai.follow_master = None;
+                ai.follow_cells = None;
+                if let Some(st) = ai.stack.as_mut() {
+                    st.kinds.remove(0);
+                }
+            }
+            // SIGNAL_3 to the script: func_005F6350(3)
+            h.stance_restore(d, stance, bit2).ok_or("func_005F6350(3): SetStanceDelayed on the host's stance words")??;
+            // SetAiMode's func_0054F6E0 (the SEAL on top of another), asked once: the two SetAiMode calls are back to back
+            let top = h.on_top(d);
+            let ai = h.ctl(d).unwrap();
+            ai.set_ai_mode(c, cov.mode, top);
+            if !ai.speed_factor(c, cov.speed) {
+                return Err("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+            }
+            ai.effects.push(Effect::StackSignal(3));
+            ai.own_signal_goal(3);
+            let k = ai.script.as_mut().unwrap();
+            let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
+            k.covered = None;
+            let anim = k.anim;
+            if anim.is_some() {
+                k.f.w.held_once = true;
+                k.f.w.m60 = 0.0;
+            }
+            ai.set_ai_mode(c, saved, top);
+            if let Some(a) = anim {
+                ai.effects.push(Effect::AnimResume(a));
+            }
+            ai.effects.push(Effect::RouteClear(false));
+            if let Some(st) = ai.stack.as_mut() {
+                st.update(false);
+            }
+            match &ai.refused {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+        k => Err(format!("CAiStateStack::Pop: the stack {k:?} (only the script, or the follow over it, written)")),
     }
 }
 
@@ -2225,6 +2383,112 @@ mod ai6_tests {
         k.weapon_kind_kept = Some(4);
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!((k.alert_band, k.weapon), (0, 3));
+    }
+
+    /// Lane aigoto2: a host of one AI SEAL with stance words (m_stance, m_stance_asked, m_aibit2) and a stream.
+    struct PopHost {
+        k: Ctl,
+        stance: (i32, i32, Option<bool>),
+        draws: usize,
+        ended: usize,
+    }
+    impl Host for PopHost {
+        fn arg_seal(&mut self, _: i32) -> Option<usize> {
+            None
+        }
+        fn anim_name(&self, _: u16) -> Option<Vec<u8>> {
+            None
+        }
+        fn anim(&self) -> String {
+            String::new()
+        }
+        fn entity_by_name(&self, _: &[u8]) -> Option<Ent> {
+            None
+        }
+        fn entity_by_id(&self, _: u32) -> Option<Ent> {
+            None
+        }
+        fn seal_count(&self) -> usize {
+            1
+        }
+        fn seal_team(&self, _: usize) -> u32 {
+            0
+        }
+        fn ctl(&mut self, _: usize) -> Option<&mut Ctl> {
+            Some(&mut self.k)
+        }
+        fn rand(&mut self) -> i32 {
+            self.draws += 1;
+            0x4000_0000
+        }
+        fn stance_bits(&mut self, _: usize) -> Option<(i32, Option<bool>)> {
+            Some((self.stance.0, self.stance.2))
+        }
+        fn on_top(&mut self, _: usize) -> Option<bool> {
+            Some(false)
+        }
+        fn follow_end(&mut self, _: usize) -> Option<Result<(), String>> {
+            self.ended += 1;
+            Some(Ok(()))
+        }
+        fn stance_restore(&mut self, _: usize, stance: i32, bit2: bool) -> Option<Result<(), String>> {
+            if stance != self.stance.1 {
+                self.rand();
+                self.stance.1 = stance;
+            }
+            self.stance.2 = Some(bit2);
+            Some(Ok(()))
+        }
+    }
+
+    /// Lane aigoto2: the follow popped off the script, as rec25a's seal 7 (line 305278: the follow's pop; its push at
+    /// 67203): before the push mode 1 (from 0), stance 0 asked 0, bits 381030 (m_aibit2 clear); after the pop mode 1
+    /// from 6, stance 0 asked 0 (no draw), bits 381030 again (bit 2, set while following, given back clear), the stack
+    /// [1] (m_c 3ffffbd6, m_10 2).
+    #[test]
+    fn follow_popped_off_the_script() {
+        let mut c = consts();
+        c.kinds = Some([0, 4, 4, 5, 3, 1, 2]);
+        c.speed_lo = Some(0.0);
+        let mut k = Ctl::default();
+        k.push_script(Some(7));
+        assert_eq!(k.weapon_kind(&c, 3, false), Ok(true));
+        let (mode, speed) = (k.mode, k.speed);
+        let mut h = PopHost { k, stance: (0, 0, Some(false)), draws: 0, ended: 0 };
+        let cov = Covered { stance: Some(0), bit2: Some(false), mode, speed };
+        assert_eq!(h.k.push_state(&c, crate::stack::FOLLOW, 8, Some(true)), Some(true));
+        let sc = h.k.script.as_mut().unwrap();
+        assert_eq!(sc.covered.map(|v| (v.mode, v.speed)), Some((1, speed)));
+        assert_eq!(sc.mode_saved, Some(1));
+        sc.covered.as_mut().unwrap().stance = Some(0);
+        sc.covered.as_mut().unwrap().bit2 = Some(false);
+        assert_eq!(sc.covered, Some(cov));
+        h.k.follow_master = Some(3);
+        h.stance.2 = Some(true);
+        assert_eq!(pop_top(&c, &mut h, 0), Ok(()));
+        let st = h.k.stack.clone().unwrap();
+        assert_eq!((st.kinds, st.c, st.m10), (vec![1], 0x3FFF_FBD6, 2));
+        assert_eq!((h.k.mode, h.k.mode_prev), (1, 6));
+        assert_eq!((h.stance, h.draws, h.ended), ((0, 0, Some(false)), 0, 1));
+        assert_eq!(h.k.follow_master, None);
+        assert!(h.k.effects.contains(&Effect::AnimResume(7)));
+        assert!(h.k.refused.is_none());
+        // a different stance saved than asked: SetStanceDelayed draws
+        let mut k = Ctl::default();
+        k.push_script(Some(7));
+        let mut h = PopHost { k, stance: (1, 1, Some(false)), draws: 0, ended: 0 };
+        assert_eq!(h.k.push_state(&c, crate::stack::FOLLOW, 8, Some(true)), Some(true));
+        let cv = h.k.script.as_mut().unwrap().covered.as_mut().unwrap();
+        cv.stance = Some(0);
+        cv.bit2 = Some(false);
+        assert_eq!(pop_top(&c, &mut h, 0), Ok(()));
+        assert_eq!((h.stance.1, h.draws), (0, 1));
+        // the saves not known: refused
+        let mut k = Ctl::default();
+        k.push_script(Some(7));
+        let mut h = PopHost { k, stance: (0, 0, Some(false)), draws: 0, ended: 0 };
+        h.k.push_state(&c, crate::stack::FOLLOW, 8, Some(true));
+        assert!(pop_top(&c, &mut h, 0).is_err());
     }
 
     #[test]

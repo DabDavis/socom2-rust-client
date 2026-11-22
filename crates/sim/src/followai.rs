@@ -52,6 +52,9 @@ pub struct Follower {
     /// of the meets: time, amount, level, m_c, m_10 0; its mode and cell words are the allocator's, read only
     /// after a raise writes them)
     pub alert: crate::alert::Alert,
+    /// lane aigoto2: IsNavySeal (m_navyseal): a Navy SEAL's follow (FreeNavySeal's cell kinds, the near test,
+    /// GetDuckStance, StanceCheck's crouch) or an enemy's behind an AI master (Road2 behind Road1)
+    pub navy: bool,
 }
 
 /// Lane ai12: a SEAL the alert names, as func_00556370 and func_00557190 read it: m_posW, m_velW,
@@ -85,6 +88,9 @@ pub struct AlertIn<'a> {
     /// lane ai11: whether the AI's target (CAiTarget, m_67c) is valid and seen (func_0060A850 && flags 0x200) --
     /// func_00562C80's exposure test; None not computed (refused where read)
     pub target_seen: Option<bool>,
+    /// lane aigoto2: data_0066AFE8, the world's vehicles as able2's OnMissionStart counted them (gotoai's `In::vehicles`):
+    /// with none, func_0056A760 answers CEntity::invalidId on every soil-3 cell; `None` not known (refused there)
+    pub vehicles: Option<usize>,
 }
 
 impl Follower {
@@ -110,6 +116,7 @@ impl Follower {
             timer: 0.0,
             collide: false,
             alert: crate::alert::Alert::default(),
+            navy: true,
         }
     }
 }
@@ -137,6 +144,12 @@ pub struct Master {
     pub weapon_state: i32,
     /// GetMaxZMotion's forward speed for its state (None: prone or another not read)
     pub max_fwd: Option<f32>,
+    /// lane aigoto2: IsPlayer (else an AI SEAL: MasterSees answers true, StanceCheck's and step 4's player arms
+    /// skipped), its controller's m_speed (the steps' throttle floor: the player's the constructor's 1.0, an AI's
+    /// func_00570F90's) and, for an AI master, whether its top state is a HOLD (SetHideLook's arm; None not known)
+    pub player: bool,
+    pub ctl_speed: Option<f32>,
+    pub hold: Option<bool>,
 }
 
 pub struct Consts<'a> {
@@ -176,6 +189,11 @@ struct Ops<'a, 'w> {
     look: &'a mut Option<u32>,
     team: u32,
     alert_level: u8,
+    /// lane aigoto2: None the player's follow; Some(the AI master's top a HOLD) else
+    master_hold: Option<Option<bool>>,
+    /// lane aigoto2: the follower a Navy SEAL (GetDefaultRouteType: PATH_DEFAULT; an enemy's the basic planner,
+    /// m_restrained the constructor's false)
+    navy: bool,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -221,7 +239,8 @@ impl followtick::PathOps for Ops<'_, '_> {
             }
         };
         if ok {
-            if self.path.set_path_type(aipath::PATH_DEFAULT) {
+            let kind = if self.navy { aipath::PATH_DEFAULT } else { crate::gotoai::enemy_route_type(false) };
+            if self.path.set_path_type(kind) {
                 self.path.type_bias = 1.0;
             }
             self.path.search_limit = 0;
@@ -257,6 +276,15 @@ impl followtick::PathOps for Ops<'_, '_> {
         }
         if self.team & 0x20000 != 0 {
             return Err("SetHideLook: an escortee's look (m_e8) not carried");
+        }
+        // lane aigoto2: DrivenByAi(m_master): SetLookPosW(AIL_CORPSE, the hold's point) when the master's top is a
+        // HOLD with its flags' bit 5 and active; else nothing set (false: flag 2 stays clear)
+        if let Some(hold) = self.master_hold {
+            return match hold {
+                Some(false) => Ok(false),
+                Some(true) => Err("SetHideLook: an AI master's HOLD (its flags' bit 5, m_active and point) not carried"),
+                None => Err("SetHideLook: the AI master's top state not known"),
+            };
         }
         let unit = self.unit.ok_or("SetHideLook: the follower's squad (GetMyLookDir) not given")?;
         let d = crate::hide::my_look_dir(&unit, fdir);
@@ -568,6 +596,11 @@ pub fn frame(
     rand: &mut dyn FnMut() -> i32,
     dt: f32,
 ) -> Result<Out, String> {
+    // lane aigoto2: CheckMaster's flag 8 -- a Navy SEAL behind an AI master asks ClosingIn(m_master) (not written);
+    // anyone else clears it (SetFlag(8, false)), as behind the player
+    if f.navy && !m.player {
+        return Err("CAiSFollow::CheckMaster: a Navy SEAL behind an AI master (ClosingIn) not written".into());
+    }
     let w = aipath::World { maps, occupied };
     // m_mapLocValid: the cell under the SEAL, the last found kept
     if let Some(l) = maps.location(body.pos) {
@@ -623,7 +656,7 @@ pub fn frame(
         // read only by the direction's turn (no goal direction here)
         alert: 0.0,
         look_mode: 0,
-        navy_seal: true,
+        navy_seal: f.navy,
     };
     // lane ai11: func_00556370, PreTick's alert tick (before StateTick and the dispatch) on the throttles as the
     // frame found them; its true answer runs mode 4 -- CreepTick(dT, false) -- in place of func_005FAE70
@@ -649,7 +682,8 @@ pub fn frame(
                 f.thr = [0.0; 4];
             }
             Some((gp, tol)) => {
-                let mut walk = followtick::master_sees(&mut f.st, &see, false).map_err(|e| e.to_string())?;
+                // MasterSees: an AI master answers true (its tests are the player's)
+                let mut walk = !m.player || followtick::master_sees(&mut f.st, &see, false).map_err(|e| e.to_string())?;
                 let mut valid = true;
                 if walk {
                     // the line to the goal's cell walked (func_0056A130, a reach of 7.5); off the map or a walk
@@ -682,7 +716,7 @@ pub fn frame(
             }
         }
     } else if f.st.m7d {
-        if followtick::master_sees(&mut f.st, &see, true).map_err(|e| e.to_string())? {
+        if !m.player || followtick::master_sees(&mut f.st, &see, true).map_err(|e| e.to_string())? {
             // PathFollowTick (the path's points last first: the next point the vector's end)
             if f.path.is_planning() {
                 return Err("PathFollowTick on a planning path (the creep's walk) not written here".into());
@@ -705,6 +739,7 @@ pub fn frame(
                 let l = Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 };
                 occupied(l)
             };
+            let noveh = std::cell::RefCell::new(std::collections::VecDeque::from(vec![u32::MAX; if al.vehicles == Some(0) { 256 } else { 0 }]));
             let live = std::cell::RefCell::new(crate::ai::LiveAlert { a: f.alert, mode: 6, clock: al.clock, k: al.k, me: al.me, at_cell: al.at_cell });
             let t = crate::ai::TickIn {
                 leg,
@@ -721,7 +756,7 @@ pub fn frame(
                 ladder_anims: c.ladder_anims,
                 maps,
                 occupied: &occ,
-                vehicles: None,
+                vehicles: (al.vehicles == Some(0)).then_some(&noveh),
                 ai_present: true,
                 alert: None,
                 dt,
@@ -808,7 +843,7 @@ pub fn frame(
         mloc: m.loc.word(),
         spos: body.pos,
         sloc: sloc.word(),
-        free_navy_seal: true,
+        free_navy_seal: f.navy,
         team,
         point_mode: false,
     };
@@ -819,8 +854,8 @@ pub fn frame(
         master_stance: m.state,
         master_pos: m.pos,
         master_row2: m.row2,
-        master_is_player: true,
-        navy: true,
+        master_is_player: m.player,
+        navy: f.navy,
         team,
     };
     let fr = followtick::front(c.front, maps, &mut f.st, snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
@@ -856,8 +891,8 @@ pub fn frame(
                 master_max_fwd: m.max_fwd,
                 // the player's CSealCtrl::m_speed: the constructor's 1.0 (seal_control.cpp; only func_00570F90, an
                 // AI's, writes it)
-                master_ctl_speed: Some(1.0),
-                master_is_player: true,
+                master_ctl_speed: m.ctl_speed,
+                master_is_player: m.player,
                 dt,
                 fdir: m.fdir,
                 timer: f.timer,
@@ -874,6 +909,8 @@ pub fn frame(
                 look: &mut f.look,
                 team,
                 alert_level: f.alert.level,
+                master_hold: (!m.player).then_some(m.hold),
+                navy: f.navy,
             };
             // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
             let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;

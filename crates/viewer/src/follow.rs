@@ -555,31 +555,12 @@ impl Scene {
             occ.extend(maps.location(p.pos));
         }
         f.follow.occupied = occ;
-        // GetMaxZMotion for the player's state (the move blends' fastest second speed: AnimSet::SetMaxMotion);
-        // prone and the rest are the body's (not read: None)
-        let st = player.body.stack.state as i32;
-        let su = &play.setup;
-        let mb = su.sets.move_blends(su.set, &su.motion, su.csl);
-        // AnimSet::SetMaxMotion's MaxTrans1: the blend's fastest second speed over its slots up to the first unused
-        let max1 = |b: usize| mb[b].iter().take_while(|a| a.ty != -1).fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m });
-        // lane ai11: prone, CZSealBody::SetMaxMotion's m_prone_max_fwd -- GetScript(27)'s DistanceScale() * m_1c (0
-        // for a set without it; a weighted variant refused)
-        let prone = || -> Option<f32> {
-            match su.sets.get_script(su.set, 27, 0).ok()? {
-                None => Some(0.0),
-                Some((arch, rdr)) => {
-                    let c = sim::blend::ScriptRef { arch: arch as u8, rdr: rdr as u16 }.get(&su.motion)?;
-                    Some(c.distance_scale() * c.tune.scale)
-                }
-            }
-        };
-        let max_fwd = match st {
-            0 => Some(max1(0)),
-            1 => Some(max1(4)),
-            2 => prone(),
-            _ => None,
-        };
-        f.follow.master_body = Some((st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd));
+        f.follow.master_body = Some(master_body(play));
+        // lane aigoto2: every AI body's the same words (an AI master's, read by its followers)
+        f.follow.ai_body.clear();
+        for fl in self.followers.iter().filter(|x| x.refused.is_none()) {
+            f.follow.ai_body.insert(fl.idx, master_body(&fl.play));
+        }
         let _ = prow2;
     }
 
@@ -626,6 +607,19 @@ impl Scene {
     pub(crate) fn followers_tick(&mut self) {
         let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
         let Some((outs, refused)) = outs else { return };
+        // lane aigoto2: a follower behind an AI master: its start (m_76), step and the master's snake (points, on)
+        let fol: std::collections::BTreeMap<usize, String> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(std::collections::BTreeMap::new(), |f| {
+            f.ctls
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let m = c.as_ref()?.follow_master?;
+                    let fo = f.follow.followers.get(&i)?;
+                    let mf = f.follow.ai_masters.get(&m)?;
+                    Some((i, format!(" follow m76 {} step {} goal {:x} master {m} snake {} on {}", fo.st.m76, fo.st.step, fo.st.goal_loc, mf.snake.points.len(), mf.snake_on)))
+                })
+                .collect()
+        });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
         let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing)).collect());
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
@@ -725,7 +719,15 @@ impl Scene {
                     Some(d) => {
                         self.ab.driven += 1;
                         if goto.is_some() && x.play.player.frames % 100 == 0 {
-                            eprintln!("[ag] {} frame {}: pos {:?} thr {:?} stance {:?}", x.name, x.play.player.frames, x.play.player.pos, d.0, d.1);
+                            eprintln!(
+                                "[ag] {} frame {}: pos {:?} thr {:?} stance {:?}{}",
+                                x.name,
+                                x.play.player.frames,
+                                x.play.player.pos,
+                                d.0,
+                                d.1,
+                                fol.get(&x.idx).map_or("", |s| s.as_str())
+                            );
                         }
                         d
                     }
@@ -1008,6 +1010,37 @@ impl Scene {
 }
 
 /// (lane aibody) a census SEAL's team mask as loaded
+/// A SEAL's body state, weapon state and GetMaxZMotion forward speed for its state, as the follow reads its master
+/// (lane ai9's for the player; lane aigoto2 every AI body's).
+fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
+    let player = &play.player;
+    // GetMaxZMotion for the player's state (the move blends' fastest second speed: AnimSet::SetMaxMotion);
+    // prone and the rest are the body's (not read: None)
+    let st = player.body.stack.state as i32;
+    let su = &play.setup;
+    let mb = su.sets.move_blends(su.set, &su.motion, su.csl);
+    // AnimSet::SetMaxMotion's MaxTrans1: the blend's fastest second speed over its slots up to the first unused
+    let max1 = |b: usize| mb[b].iter().take_while(|a| a.ty != -1).fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m });
+    // lane ai11: prone, CZSealBody::SetMaxMotion's m_prone_max_fwd -- GetScript(27)'s DistanceScale() * m_1c (0
+    // for a set without it; a weighted variant refused)
+    let prone = || -> Option<f32> {
+        match su.sets.get_script(su.set, 27, 0).ok()? {
+            None => Some(0.0),
+            Some((arch, rdr)) => {
+                let c = sim::blend::ScriptRef { arch: arch as u8, rdr: rdr as u16 }.get(&su.motion)?;
+                Some(c.distance_scale() * c.tune.scale)
+            }
+        }
+    };
+    let max_fwd = match st {
+        0 => Some(max1(0)),
+        1 => Some(max1(4)),
+        2 => prone(),
+        _ => None,
+    };
+    (st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd)
+}
+
 fn free_team(s: &Scene, idx: usize) -> u32 {
     s.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(idx)).map_or(0, |x| x.team)
 }
