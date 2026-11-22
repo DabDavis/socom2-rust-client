@@ -325,6 +325,24 @@ fn damage_record() {
             }
         }
         eprintln!("HEALTH_PARAMS: {held} SEALs held to their types, {custom} custom types matched");
+
+        // the weapons' damage fields (damage::WeaponK: zweapon.rdr's ZWEAPON / ZAMMO, the world's scale) against each
+        // hit's `imp ap xd xr eff max bon`
+        let mut d2 = oracle::disc().unwrap();
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
+        let scale = f32::from_le_bytes(ovl.ftscore.at(0x3DFE10, 4).expect("OVL1").try_into().unwrap());
+        let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
+        let wr = gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").expect("zweapon.rdr")).unwrap()).unwrap();
+        let mut ws = std::collections::BTreeSet::new();
+        for c in &cs {
+            let k = damage::WeaponK::read(&wr, c.s.item, scale).expect("the weapon's entry");
+            let s = &c.s;
+            let want = [s.impact, s.pierce, s.explosion, s.radius, s.effective, s.max_range, s.bonus].map(f32::to_bits);
+            let got = [k.impact, k.pierce, k.explosion, k.radius, k.effective, k.max_range, k.bonus].map(f32::to_bits);
+            assert_eq!(got, want, "item {}: the weapon's damage fields {k:?}", s.item);
+            ws.insert(s.item);
+        }
+        eprintln!("the weapons' damage fields held for items {ws:?}");
     }
 
     // the negative controls: each must break a line

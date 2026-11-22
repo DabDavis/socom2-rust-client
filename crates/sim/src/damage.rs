@@ -441,3 +441,54 @@ pub fn impact_range(currange: f32, dist: f32, penetration: f32, pierce: f32) -> 
     }
     (2, cur)
 }
+
+/// What [`Shot`] reads of the weapon and its ammunition (ZWepReader, zwep_reader.cpp): the first AMMO_TYPES'
+/// ZAMMO entry's `ImpactDamage`, `Piercing`, `Explosion_Damage`, `Explosion_Radius` (by the world's scale); the
+/// weapon's `Effective_Range`, `Maximum_Range` (by the scale) and `Damage_Modifier` (func_003D2060's, which
+/// GetDamageBonus answers: held to the record's `bon`). Absent reals read 0, as the reader's defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponK {
+    pub impact: f32,
+    pub pierce: f32,
+    pub explosion: f32,
+    pub radius: f32,
+    pub effective: f32,
+    pub max_range: f32,
+    pub bonus: f32,
+}
+
+impl WeaponK {
+    pub fn read(rdr: &gamez::rdr::Value, id: u8, scale: f32) -> Option<WeaponK> {
+        use gamez::rdr;
+        let real = |e: &gamez::rdr::Value, tag: &[u8]| {
+            let mut v = [0f32];
+            if rdr::find_real(e, tag, &mut v) {
+                v[0]
+            } else {
+                0.0
+            }
+        };
+        let w = rdr::findtag(rdr, b"ZWEAPON")?.value()?.items().iter().find(|e| {
+            let mut i = [0i32];
+            rdr::find_int(e, b"ID", &mut i) && i[0] == id as i32
+        })?;
+        let ammo_name = rdr::findtag(w, b"AMMO_TYPES")
+            .and_then(|f| f.value())
+            .and_then(|t| t.item(0))
+            .and_then(|t| rdr::find_string(t, b"NAME").flatten())?;
+        let a = rdr::findtag(rdr, b"ZAMMO")?
+            .value()?
+            .items()
+            .iter()
+            .find(|e| rdr::find_string(e, b"InternalName").flatten() == Some(ammo_name))?;
+        Some(WeaponK {
+            impact: real(a, b"ImpactDamage"),
+            pierce: real(a, b"Piercing"),
+            explosion: real(a, b"Explosion_Damage"),
+            radius: real(a, b"Explosion_Radius") * scale,
+            effective: real(w, b"Effective_Range") * scale,
+            max_range: real(w, b"Maximum_Range") * scale,
+            bonus: real(w, b"Damage_Modifier"),
+        })
+    }
+}
