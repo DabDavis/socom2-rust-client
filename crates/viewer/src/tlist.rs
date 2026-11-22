@@ -483,13 +483,22 @@ impl Live {
             let d = tg.dist_sq;
             let hits = &self.hits;
             let sl = self.slots.get_mut(&k).unwrap();
-            let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
+            let mut inp = |a: [f32; 3], b: [f32; 3]| {
+                let r = inputs(j, d, a, b);
+                if std::env::var("AB_RAYS").is_ok() {
+                    eprintln!("[ab] ray in {census}->{j}: {r:?}");
+                }
+                r
+            };
             // m_invisible: the mission's filter's 0x2000 for the player, InitAiBrain's theMission+0x140 for a Navy AI (both 0
             // offline: false) -- the target's as the caller has it
             let r = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j));
             match r {
                 Ok(Some(Some(a))) => {
                     self.rays[2] += 1;
+                    if std::env::var("AB_RAYS").is_ok() {
+                        eprintln!("[ab] ray f{frame} {census}->{j}: d {:.0} left {} x {} vis {} seen {} age {}", d.sqrt(), a.left, a.x, a.vis, a.seen, a.age);
+                    }
                     let was = sl.flags & 0x200 != 0;
                     if a.seen {
                         self.rays[3] += 1;
