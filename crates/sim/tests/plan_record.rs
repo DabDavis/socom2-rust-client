@@ -14,6 +14,11 @@
 //! first frame start after the request (PLAN_OCC=pline: at the follower's next p line instead -- s17-meetC
 //! seal 4's plan at frame 2726 parts that way, a cell occupied by then that was not at the plan).
 //! PLAN_NEG=1: the diagonal's factor 1.4; PLAN_NEG=2: no cell occupied -- each must part.
+//! Held (2026-11-22): every request of the eight records, 407 plans and their 407 rebuilds (count, last two
+//! points, then state / status / flags / m_length; count and first point where the goal did not move: 10
+//! not compared). NEG=1 parts on 2 plans in s29-meetC and s35-meet (the diagonal is rare after the
+//! smoothing), NEG=2 on most plans of every record. Most plans are 3 points: middle points are seen only
+//! through m_length.
 //! SOCOM_PLAN_RECS (default the meets' C halves). Records missing fail unless SIM_ALLOW_SKIP=1.
 use sim::aimap::{AiMaps, Loc};
 use sim::aipath::{self, Path, Template, World};
