@@ -13,6 +13,8 @@ pub(crate) struct Follower {
     /// (lane aibody) an AI SEAL the follow does not drive (an enemy): its throttles and stance its controller's
     /// (`Scene::enemy_drive`, lane ai15's), zero while none is given (an idle enemy)
     pub enemy: bool,
+    /// (lane aibody6) its anim sets shared with its controller's func_0057D710 plan (`sim::aitask::TakePlan`)
+    pub take_sets: Option<std::sync::Arc<gamez::animset::AnimSets>>,
 }
 
 /// (lane aibody) What an enemy's controller hands its body for a frame (CSealCtrlAi::Tick's output, lane ai15's):
@@ -470,7 +472,7 @@ impl Scene {
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None, enemy });
+                    self.followers.push(Follower { idx, name: nm, play, refused: None, enemy, take_sets: None });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -534,7 +536,15 @@ impl Scene {
         f.follow.bodies.clear();
         let mut occ: Vec<sim::aimap::Loc> = f.seals.iter().filter(|s| !s.player).filter_map(|s| maps.location(s.pos)).collect();
         occ.extend(maps.location(player.pos));
-        for fl in self.followers.iter().filter(|x| x.refused.is_none()) {
+        for fl in self.followers.iter_mut().filter(|x| x.refused.is_none()) {
+            // (lane aibody6) func_0057D710's lookups on this body as it stands for the AI's frame: its controller draws a
+            // take's weighted picks from the game's stream at the call (`Ctl::draw_takes`)
+            let sets = fl.take_sets.get_or_insert_with(|| std::sync::Arc::new(fl.play.setup.sets.clone())).clone();
+            let reps: Vec<i32> = fl.play.player.body.stack.blends.iter().rev().filter_map(|b| b.anims.first().map(|a| a.id as i32)).collect();
+            if let Some(Some(c)) = f.ctls.get_mut(fl.idx) {
+                c.take_plan = Some(sim::aitask::TakePlan::of(sets, fl.play.setup.set, reps));
+            }
+            let fl = &*fl;
             let p = &fl.play.player;
             let m = p.node_matrix();
             let top = p.body.stack.top().map_or((0, -1), |t| (t.state as i32, t.anim_type as i32));
@@ -583,13 +593,13 @@ impl Scene {
         let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
-        let mut takes: std::collections::HashMap<usize, Vec<i32>> = Default::default();
+        let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
                 c.effects.retain(|e| match e {
-                    sim::aitask::Effect::TakeWeapon(w) => {
-                        takes.entry(j).or_default().push(*w);
+                    sim::aitask::Effect::TakeWeapon(w, d) => {
+                        takes.entry(j).or_default().push((*w, d.clone()));
                         false
                     }
                     _ => true,
@@ -607,10 +617,23 @@ impl Scene {
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
             if let Some(ws) = takes.remove(&x.idx) {
-                // a weighted GetScript (PickVariant's rand(), drawn from the game's stream at the walk's call) is refused:
-                // this body's draws are not ordered with the walk's here
+                // (lane aibody6) a weighted GetScript's PickVariant rand()s were drawn from the game's stream at the call
+                // (the controller's `draw_takes`, its plan this body's lookups): the picks made here from those draws, every
+                // one taken; a take not drawn (no plan) refuses a weighted pick
                 let cx = x.play.setup.ctx();
-                let r = ws.iter().try_for_each(|&w| sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, w));
+                let r = ws.iter().try_for_each(|(w, d)| {
+                    *cx.draws.borrow_mut() = d.as_ref().map(|v| sim::machine::Draws::any(v));
+                    sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, *w)?;
+                    match cx.draws.borrow().as_ref() {
+                        Some(d) if !d.queue.is_empty() => Err("a GetScript draw the plan took that the body's lookups did not"),
+                        _ => Ok(()),
+                    }
+                });
+                let nd: usize = ws.iter().map(|w| w.1.as_ref().map_or(0, |v| v.len())).sum();
+                let ws: Vec<i32> = ws.iter().map(|w| w.0).collect();
+                if r.is_ok() {
+                    self.ab.weapon_draws += nd;
+                }
                 match r {
                     Ok(()) => self.ab.weapon_taken += ws.len(),
                     Err(e) => {
@@ -796,7 +819,7 @@ impl Scene {
             && x.play.player.frames % 100 == 0
             && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
         {
-            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}):", x.play.player.frames, self.ab.weapon_taken);
+            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws);
             for (j, k) in f.ctls.iter().enumerate() {
                 let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
                 let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
@@ -941,6 +964,8 @@ pub(crate) struct AbCounts {
     pub asleep: usize,
     /// (lane aistate3) func_0057D710 made on the bodies (ai::SETANIMSET's weapon kind)
     pub weapon_taken: usize,
+    /// (lane aibody6) func_0057D710's PickVariant draws taken from the game's stream at the call
+    pub weapon_draws: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 

@@ -677,6 +677,8 @@ impl Free {
             {
                 k.refused.get_or_insert(e);
             }
+            // lane aibody6: a band's weapon kind taken there (func_0057D710 inside Tick): its GetScript draws now
+            k.draw_takes(rand);
         }
         self.apply_seq(z);
     }

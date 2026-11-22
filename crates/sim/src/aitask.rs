@@ -215,8 +215,10 @@ pub enum Effect {
     WeaponKind(u8),
     /// lane aistate3: func_0058C5D0(seal, w) -> func_0057D710 on the SEAL's body (`sim::aipose::take_weapon_kind`):
     /// m_weapon_id = w, each blend's representative's script looked up again, the parts saved, the interpolations the
-    /// top's blend-in -- the body's side, the host's to make before the body's next tick ([`Ctl::weapon`] already w)
-    TakeWeapon(i32),
+    /// top's blend-in -- the body's side, the host's to make before the body's next tick ([`Ctl::weapon`] already w).
+    /// lane aibody6: with the PickVariant draws its lookups took from the game's stream at the call ([`Ctl::draw_takes`];
+    /// `None` not drawn: no [`Ctl::take_plan`])
+    TakeWeapon(i32, Option<Vec<i32>>),
     /// lane aistate3: func_00270BE0(anim, 0) (CZAnim::Pause, no chain): the script's anim paused while a state covers it
     /// (CAiSScript::OnSignal(2)); the host makes it at once (the walk stops at it)
     AnimPause(usize),
@@ -366,6 +368,51 @@ pub struct Ctl {
     /// the cone's `kind > 4` ([`crate::goal::High`]), is the game's while no writer of kind 5 or 6 can have run
     /// ([`Ctl::goal_above4`]); the other words are not the game's and nothing live reads them.
     pub goal: crate::goal::Goal,
+    /// lane aibody6: func_0057D710's GetScript lookups on this SEAL's body as it stands for the AI's frame (the host's:
+    /// its blends' representatives and its anim set) -- the weighted ones' PickVariant `rand()`s are drawn from the game's
+    /// stream AT the call ([`Ctl::draw_takes`]), so a [`Effect::TakeWeapon`] carries its draws; `None`: no body (a take's
+    /// weighted pick is then refused by the body)
+    pub take_plan: Option<TakePlan>,
+}
+
+/// lane aibody6: func_0057D710's lookups for a weapon kind `w` on a body as it stands -- each blend's representative,
+/// top first, GetScript(id, w) else GetScript(id, 0) -- run over a draw source; the draws it took, in order. The pick
+/// itself is the body's (`sim::aipose::take_weapon_kind` over [`crate::machine::Draws::any`] of these draws).
+#[derive(Clone)]
+pub struct TakePlan(pub std::sync::Arc<dyn Fn(i32, &mut dyn FnMut() -> i32) -> Result<Vec<i32>, String> + Send + Sync>);
+
+impl TakePlan {
+    /// The lookups of the blends' representatives `reps` (top first) in the anim set `set` of `sets`.
+    pub fn of(sets: std::sync::Arc<gamez::animset::AnimSets>, set: usize, reps: Vec<i32>) -> TakePlan {
+        TakePlan(std::sync::Arc::new(move |w, rand| {
+            let mut taken = vec![];
+            for &ty in &reps {
+                let mut d = || -> Result<i32, &'static str> {
+                    let r = rand();
+                    taken.push(r);
+                    Ok(r)
+                };
+                let s = match sets.get_script_drawn(set, ty, w, &mut d)? {
+                    Some(s) => Some(s),
+                    None => sets.get_script_drawn(set, ty, 0, &mut d)?,
+                };
+                let _ = s;
+            }
+            Ok(taken)
+        }))
+    }
+}
+
+impl std::fmt::Debug for TakePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TakePlan")
+    }
+}
+
+impl PartialEq for TakePlan {
+    fn eq(&self, o: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 impl Default for Ctl {
@@ -400,11 +447,33 @@ impl Default for Ctl {
             follow_master: None,
             view: None,
             goal: Default::default(),
+            take_plan: None,
         }
     }
 }
 
 impl Ctl {
+    /// lane aibody6: the takes [`Ctl::weapon_kind`] just asked (func_0058C5D0 -> func_0057D710, inside its caller's
+    /// frame) given their GetScript draws from the game's stream `rand` now -- the caller's, right after the call, with
+    /// no draw between. A take with no plan is left undrawn (the body refuses its weighted pick); a plan's failure refuses.
+    pub fn draw_takes(&mut self, rand: &mut dyn FnMut() -> i32) {
+        let Some(p) = self.take_plan.clone() else { return };
+        let mut err = None;
+        for e in self.effects.iter_mut() {
+            if let Effect::TakeWeapon(w, d @ None) = e {
+                match (p.0)(*w, rand) {
+                    Ok(v) => *d = Some(v),
+                    Err(x) => {
+                        err.get_or_insert(format!("func_0057D710's lookups (weapon kind {w}): {x}"));
+                    }
+                }
+            }
+        }
+        if let Some(x) = err {
+            self.refused.get_or_insert(x);
+        }
+    }
+
     /// Lane ai20: CAiState::Signal's own-stack part for `sig`, its goal: ClearGoal(GOAL_NONE) for SIGNAL_0-3 (the
     /// second switch's cases; 4, 5 and 6 drop nothing). Every own-stack signal goes through here with
     /// [`Effect::StackSignal`].
@@ -654,7 +723,7 @@ impl Ctl {
         let taken = w >= 0;
         if taken {
             self.weapon = w;
-            self.effects.push(Effect::TakeWeapon(w));
+            self.effects.push(Effect::TakeWeapon(w, None));
         }
         if !self.speed_factor(c, self.m_768) {
             return Err("func_00570F90: data_00650020 (the speed's floor) not read".into());
@@ -1859,6 +1928,10 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                             ai.refuse("ai::SETANIMSET: func_005605A0 not run (the negative control)".into());
                         } else if let Err(e) = ai.weapon_kind(c, kind, false) {
                             ai.refuse(format!("ai::SETANIMSET: {e}"));
+                        } else if let Some(mut k) = h.ctl(d).map(|a| std::mem::take(a)) {
+                            // lane aibody6: func_0057D710's GetScript draws, at the call (right after kind's)
+                            k.draw_takes(&mut || h.rand());
+                            *h.ctl(d).unwrap() = k;
                         }
                     }
                 }
@@ -2146,7 +2219,7 @@ mod ai6_tests {
         // func_005605A0(ai, 2): bored02's kind taken, the speed 0.12 (func_005609F0(ai, 1))
         assert_eq!(k.weapon_kind(&c, 2, false), Ok(true));
         assert_eq!((k.weapon, k.speed, k.m_768), (4, f32::from_bits(0x3DF5_C28F), 1.0));
-        assert_eq!(k.effects, vec![Effect::TakeWeapon(4)]);
+        assert_eq!(k.effects, vec![Effect::TakeWeapon(4, None)]);
         // the kind held: nothing; in a group (not kind 6): nothing
         assert_eq!(k.weapon_kind(&c, 2, false), Ok(false));
         assert_eq!(k.weapon_kind(&c, 5, true), Ok(false));
