@@ -447,7 +447,10 @@ impl Scene {
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
             let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs);
+            // (lane hud3) the HUD off while a mission camera plays (CZHudMissionCams' m_animhandle) or
+            // the pause menu is open
+            let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs, menu_up);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
@@ -752,6 +755,7 @@ impl Scene {
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
     fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>, Vec<(u32, bool)>, u64), String> {
+        self.hud.db = Some(db.to_string());
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);

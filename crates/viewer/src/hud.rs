@@ -33,6 +33,9 @@ pub struct Hud {
     /// (lane hud2) the string tables GetString reads (HudC) and the MESSAGE lines already queued.
     tables: ui::loc::Tables,
     messages_seen: usize,
+    /// (lane hud3) the mission's database ("m51"): its string table (`<db>LOC.zar`, the mission package's)
+    /// and mission.rdr's `ExtraStringTables`, as CLoadState::Init's func_002AF360 loads them.
+    pub db: Option<String>,
 }
 
 /// The counts of one frame's HUD.
@@ -105,6 +108,7 @@ impl Hud {
         files: &mut gamez::files::Files,
         assets: &gamez::world::Assets,
         messages: &[client::mzfree::Message],
+        menu_up: bool,
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -126,6 +130,25 @@ impl Hud {
                 let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
                 hud.init_queues(&font, [rdrs[0].as_ref(), rdrs[1].as_ref(), rdrs[2].as_ref()], &|n| assets.find_texture(n).is_some());
                 self.tables.load(files, "HudC", 0);
+                // (lane hud3) the load screen's func_002AF360(the database): its table -- M51's
+                // MESSAGE ids 10089 / 10041 are m51LOC.rdr's, in run/locale/states/m51loc.zar of the
+                // mission's package -- then each of mission.rdr's ExtraStringTables (CMission::PreOpen)
+                if let Some(db) = self.db.clone() {
+                    self.tables.load(files, &db, 0);
+                    let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+                    let extra = files
+                        .open(&format!("{dir}/{db}/readerm.zar"))
+                        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+                        .and_then(|z| z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create));
+                    let names: Vec<String> = extra
+                        .as_ref()
+                        .and_then(|m| gamez::rdr::findtag(m, b"ExtraStringTables").and_then(|f| f.value()))
+                        .map(|l| l.items().iter().filter_map(|i| i.string()).map(|b| String::from_utf8_lossy(b).into_owned()).collect())
+                        .unwrap_or_default();
+                    for n in names {
+                        self.tables.load(files, &n, 0);
+                    }
+                }
                 Ok((hud, wl))
             })();
             if let Err(e) = &start {
@@ -140,8 +163,8 @@ impl Hud {
         {
             for m in &messages[self.messages_seen..] {
                 let text = match &m.text {
-                    // GetString over the loaded tables; an id none holds is refused (M51's objective
-                    // ids 10089/10041 are in no RUN/LOCALE table: their source is not found)
+                    // GetString over the loaded tables (M51's objective ids 10089/10041: the mission's
+                    // m51 table); an id none holds is refused
                     client::mzfree::MessageText::Id(id) => self.tables.tables.iter().find_map(|t| t.find_id(*id as i32)).and_then(|e| e.text.clone()),
                     client::mzfree::MessageText::Name(n) => Some(n.clone()),
                 };
@@ -153,6 +176,16 @@ impl Hud {
             self.messages_seen = messages.len();
         }
         // (the zoom class, the body's m_200: --play has no zoom control -- not zoomed)
+        // (lane hud3) a mission camera's PlayCamera / the pause menu's OpenPauseMenu: CHUD::Off; their
+        // end (CleanupCamera, TickOffState): CHUD::On -- in between CHUD::Tick's On() arm is skipped
+        if menu_up != hud.menu_up {
+            if menu_up {
+                hud.off();
+            } else {
+                hud.on(body.alive, &size);
+            }
+            hud.menu_up = menu_up;
+        }
         let kit = client::hud::KitView::of(&body.kit, wl, false);
         let before = hud.refused;
         hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
