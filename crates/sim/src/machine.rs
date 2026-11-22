@@ -665,6 +665,34 @@ impl Body {
         ty == cur || cur == cx.base(ty)
     }
 
+    /// (lane hud4) `CZSealBody::GetStance(flag)` (seal_body.cpp, OVL2 0x58A720): `m_state`; asked with
+    /// the flag, the top blend's anims say it first unless its flag 0x40 is set -- 17 stand or crouch,
+    /// 19 crouch or prone, 25 stand or prone, by its flag 0x20 -- and a crouch with bit 2 of 0x21C
+    /// counts as a stand. The kit's TickReticule asks it (the TargetMods' index). An empty stack: the
+    /// top blend is not there to ask (refused).
+    pub fn get_stance(&self, cx: &Ctx, flag: bool) -> R<i32> {
+        let mut state = self.stack.state;
+        if flag {
+            let top = self.stack.top().ok_or("GetStance(true) over an empty stack")?;
+            if top.flags & 0x40 == 0 {
+                let b = top.flags & 0x20 != 0;
+                if self.is_current(cx, 17) {
+                    return Ok(if b { 1 } else { 0 });
+                }
+                if self.is_current(cx, 19) {
+                    return Ok(if b { 2 } else { 1 });
+                }
+                if self.is_current(cx, 25) {
+                    return Ok(if b { 2 } else { 0 });
+                }
+            }
+            if state == 1 && self.bit_21c_2 {
+                state = 0;
+            }
+        }
+        Ok(state)
+    }
+
     fn special_sets(&self) -> R<()> {
         if self.animset & 4 != 0 {
             return Err("the 0x44D3F8 anim set (the defuse's IdleSet): not written");

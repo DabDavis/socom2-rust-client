@@ -236,6 +236,9 @@ pub struct Ctrl {
     /// (lane pplayer9) A moving frame ran with the bob's inputs unknown: `bob_phase` and
     /// `screen_offset_y` are not the game's from then on.
     pub bob_unknown: bool,
+    /// (lane hud4) The SEAL's `m_unk60` (CEntity 0x60) as TickAimPitch's last line writes it: the aim
+    /// pitch's change over the tick, `(prev - m_aimPitch) / dT` -- the kit's TickReticule dilates by it.
+    pub m_60: f32,
 }
 
 /// The kit and menu state ThrottlesPreTick reads, from the record.
@@ -388,6 +391,7 @@ impl Ctrl {
     /// `TickAimPitch` for a zero pitch throttle: the limits (the latch pins both at the initial
     /// pitch), the throttle's step zero, an aim outside them eased back at 0.5 a second.
     fn tick_aim_pitch(&mut self, dt: f32, throttle: f32, g: &Gate, aim: &AimLimits) -> Result<(), &'static str> {
+        let prev = self.aim_pitch;
         let (mut lo, mut hi) = match (self.look_latch == 2, g.prone) {
             (true, false) => (aim.init, aim.init),
             (false, false) => (aim.min, aim.max),
@@ -460,6 +464,8 @@ impl Ctrl {
             None if (-0.4..=-0.1).contains(&self.aim_pitch) => {}
             None => return Err("TickAimPitch's last clamp: m_netlife (which range) not given"),
         }
+        // RotateHead(m_aimPitch), then the rate (lane hud4)
+        self.m_60 = (prev - self.aim_pitch) / dt;
         Ok(())
     }
 }

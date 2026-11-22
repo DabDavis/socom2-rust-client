@@ -13,9 +13,13 @@ fn hexf(s: &str) -> f32 {
     sim::record::hexf(s).unwrap_or(f32::NAN)
 }
 
-fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>) {
+type Bitmaps = BTreeMap<u32, Leaf>;
+
+fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>, Bitmaps) {
     let mut k = BTreeMap::new();
     let mut frames: BTreeMap<u32, Vec<Leaf>> = BTreeMap::new();
+    let mut bms = Bitmaps::new();
+    let mut obj = 0u64;
     let mut cur = None;
     for l in log.lines() {
         let Some(r) = l.strip_prefix("[hd] ") else { continue };
@@ -32,6 +36,16 @@ fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>) {
                 let f: u32 = t[0].parse().unwrap();
                 k.insert(f, KitRet { pos: [hexf(t[2]), hexf(t[3])], offset: [hexf(t[4]), hexf(t[5])], retsize: hexf(t[6]) });
             }
+            "o" => {
+                let t: Vec<&str> = it.collect();
+                obj = t.get(1).and_then(|x| u64::from_str_radix(x, 16).ok()).unwrap_or(0);
+            }
+            "b" if obj == 0x11e40 => {
+                // (lane hud4) m_bitmap (theHUD + 0x11e40 in the port's layout: hd4's ret_*_01 leaf)
+                if let (Some(leaf), Some(c)) = (ui::hud::parse("b", &mut it, l), cur) {
+                    bms.insert(c, leaf);
+                }
+            }
             kind => {
                 if let Some(leaf @ Leaf::Poly { .. }) = ui::hud::parse(kind, &mut it, l)
                     && let Leaf::Poly { texture: Some(t), .. } = &leaf
@@ -43,7 +57,7 @@ fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>) {
             }
         }
     }
-    (k, frames)
+    (k, frames, bms)
 }
 
 fn same(a: &Leaf, b: &Leaf) -> bool {
@@ -56,10 +70,20 @@ fn same(a: &Leaf, b: &Leaf) -> bool {
     }
 }
 
+fn bm_same(a: &Leaf, b: &Leaf) -> bool {
+    let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    match (a, b) {
+        (Leaf::Bitmap { on, x, y, w, h, prim, uv, texture, .. }, Leaf::Bitmap { on: o2, x: x2, y: y2, w: w2, h: h2, prim: p2, uv: u2, texture: t2, .. }) => {
+            (on, x, y, w, h, prim, bits(uv.as_flattened()), texture) == (o2, x2, y2, w2, h2, p2, bits(u2.as_flattened()), t2)
+        }
+        _ => false,
+    }
+}
+
 fn run(log: &str, halve: bool) -> (usize, usize, usize, usize, Vec<String>) {
     let disc = oracle::disc().unwrap();
     let rec = sim::record::parse(log);
-    let (ks, frames) = parse(log);
+    let (ks, frames, bms) = parse(log);
     let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
@@ -91,6 +115,19 @@ fn run(log: &str, halve: bool) -> (usize, usize, usize, usize, Vec<String>) {
         frames_n += 1;
         let mut ours = vec![];
         ret.leaves(&mut ours);
+        // (lane hud4) m_bitmap's leaf, where the record traced it (hd4 on)
+        if let Some(b) = bms.get(&(f.frame_number + 1)) {
+            leaves += 1;
+            match ret.bitmap_leaf(&size) {
+                Some(a) if bm_same(&a, b) => {}
+                a => {
+                    differ += 1;
+                    if first.len() < 3 {
+                        first.push(format!("frame {}: the bitmap ours {a:?} record {b:?}", f.frame_number));
+                    }
+                }
+            }
+        }
         let theirs: Vec<&Leaf> = r.iter().take(8).collect();
         if ours.len() != theirs.len() {
             differ += 1;

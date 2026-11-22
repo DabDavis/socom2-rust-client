@@ -163,7 +163,7 @@ impl Default for Bmp {
 impl Bmp {
     /// `Load(x, y, handle)`: the handle kept; placed at the texture's size when it has one (else
     /// not moved: TEXTURE_MISSING).
-    fn load(&mut self, x: f32, y: f32, tex: Option<&[u8]>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+    pub(crate) fn load(&mut self, x: f32, y: f32, tex: Option<&[u8]>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
         self.texture = tex.map(<[u8]>::to_vec);
         if let Some((w, h)) = tex.and_then(size) {
             self.b.x = x as i32;
@@ -174,11 +174,11 @@ impl Bmp {
     }
 
     /// `SetUV(u0, v0, u1, v1)`: v counts down.
-    fn set_uv(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
+    pub(crate) fn set_uv(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
         self.b.uv = [[u0, -v0, 0.0, 0.0], [u1, -v1, 1.0, 0.0]];
     }
 
-    fn leaf(&self) -> Leaf {
+    pub(crate) fn leaf(&self) -> Leaf {
         let b = &self.b;
         Leaf::Bitmap {
             on: self.on,
