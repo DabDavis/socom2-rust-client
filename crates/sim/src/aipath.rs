@@ -272,6 +272,85 @@ impl Path {
     pub fn pop_point(&mut self) -> Option<Loc> {
         self.points.pop().map(|p| p.loc)
     }
+    /// (lane ai14) `CAiPath::InsertPathLoc(loc, map)` (0x526C10's place, FindDetour's last call; the map unread):
+    /// idle -- an empty path made of the cell and complete, a finished one given the cell as its last point unless
+    /// it is last already; the id moved on after.
+    pub fn insert_path_loc(&mut self, loc: Loc) -> bool {
+        let mut ok = false;
+        if self.is_idle() {
+            if self.points.is_empty() {
+                self.points.push(Point { loc, width: 0, flags: 0 });
+                self.state = COMPLETE;
+                ok = true;
+            } else if self.has_points() && self.points.last().map(|p| p.loc) != Some(loc) {
+                self.points.push(Point { loc, width: 0, flags: 0 });
+                ok = true;
+            }
+        }
+        if ok {
+            self.increment_path_id();
+        }
+        ok
+    }
+
+    /// (lane ai14) `CAiPath::FindDetour(from, pos, goal, cells)` (OVL2 0x524170, ai_path.cpp; CAiSAvoid::Begin's in
+    /// mode 3, `cells` 3): a cell to step aside to put at the path's end. From the path's last point (the one before
+    /// when the last is `goal`: PopPoint), the way from `from` to it (GetClosestDir(from, to)'s GetDirVec), lines
+    /// walked from `from`'s cell to `pos` + the square of that way x 10 x cells -- one side, then the other --
+    /// (`_DetourLineCallback`, 0x524660: `from` itself passed over; a cell both CanTravelLine(from, cell) and
+    /// CanTravelLine(cell, to) taken; past the range the walk stops), the cell found inserted (InsertPathLoc).
+    /// Err where the game reads past the points (the one point popped: m_points[-1]).
+    pub fn find_detour(&mut self, maps: &AiMaps, from: Loc, pos: [f32; 3], goal: Loc, cells: i32) -> Result<bool, &'static str> {
+        if !self.has_points() {
+            return Ok(false);
+        }
+        let mut to = self.points.last().unwrap().loc;
+        if to == goal && !self.points.is_empty() {
+            self.pop_point();
+            to = self.points.last().ok_or("CAiPath::FindDetour: its one point popped (m_points[-1] read)")?.loc;
+        }
+        if from.map != to.map {
+            return Ok(false);
+        }
+        let map = maps.map(from.map).ok_or("CAiPath::FindDetour: GetMapByIndex(from) none")?;
+        // GetClosestDir(from, to): the cells' difference (unsigned, read as int), normalised
+        let mut v = [(to.x.wrapping_sub(from.x) as i32) as f32, 0.0f32, (to.y.wrapping_sub(from.y) as i32) as f32];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l != 0.0 {
+            let inv = 1.0 / l;
+            v = [v[0] * inv, v[1] * inv, v[2] * inv];
+        }
+        let v = crate::aimap::dir_vec(crate::hide::closest_dir(v)).ok_or("GetDirVec")?;
+        let range = 10.0f32 * cells as f32;
+        let mut side = [-v[2], 0.0f32, v[0]];
+        let off = maps.action_offset;
+        let mut found: Option<Loc> = None;
+        for pass in 0..2 {
+            if pass == 1 {
+                side = [-side[0], -side[1], -side[2]];
+            }
+            let m = [side[0] * range, side[1] * range, side[2] * range];
+            let end = [pos[0] + m[0], pos[1] + m[1], pos[2] + m[2]];
+            map.walk_line(from, Err(end), 0.2, off, &mut |s| {
+                if s.loc == from {
+                    return true;
+                }
+                if map.can_travel_line(from, s.loc, off) && map.can_travel_line(s.loc, to, off) {
+                    found = Some(s.loc);
+                    return false;
+                }
+                s.dist <= range
+            });
+            if found.is_some() {
+                break;
+            }
+        }
+        Ok(match found {
+            Some(l) => self.insert_path_loc(Loc { map: map.id, ..l }),
+            None => false,
+        })
+    }
+
     /// `IncrementPathId` (PrintPath's flag 0x40 draws nothing).
     pub fn increment_path_id(&mut self) {
         self.path_id = self.path_id.wrapping_add(1);

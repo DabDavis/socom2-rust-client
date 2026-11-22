@@ -76,6 +76,11 @@ pub(crate) struct Counts {
     pub alerts: usize,
     pub player_stale: usize,
     pub enemy_told: usize,
+    /// (lane ai14) down probes asked with the bodies near posed into their batch
+    pub probe_chars: usize,
+    /// (lane ai14) of those, asked again on the frame's end bodies: answered otherwise / a body not posed
+    pub probe_stale: usize,
+    pub probe_unposed: usize,
 }
 
 fn dist_sq(me: [f32; 3], at: [f32; 3]) -> f32 {
@@ -179,4 +184,78 @@ pub(crate) fn sensor_check(me: u32, last: Option<&[Seen]>, sense_sq: f32) -> boo
 /// body_collide_tick's gate before the call: the motion all but stopped (squared under 0x64FCD0) skips it.
 pub(crate) fn moving(f44: [f32; 3], stop_sq: f32) -> bool {
     !(f44[0] * f44[0] + f44[1] * f44[1] + f44[2] * f44[2] < stop_sq)
+}
+
+/// (lane ai14) A SEAL's body as the down probes' batch meets it: the PostTick batch (every SEAL's down probe in one
+/// GetIntersectBatch, before any SEAL's SetPosition) meets each body as the LAST frame's end left it -- the records'
+/// probes are `[di] B` lines before the player's `e` line, hitbox_record's early rays, held there over the bodies of
+/// the frame before. So every SEAL's body is taken at the frame's start (before the player's tick) and used for every
+/// probe of the frame. `src` the inputs of `sim::aipose::char_node` (its world child, parts, quaternion, held weapon's
+/// node, satchel shown); None where this side does not pose the body for the collision (an `aibody` SEAL: refused
+/// when its box can reach the probe).
+pub(crate) struct ProbeBody {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub reach: f32,
+    pub src: Option<BodySrc>,
+}
+
+pub(crate) struct BodySrc {
+    pub child: usize,
+    pub parts: sim::pose::Parts,
+    pub quat: [f32; 4],
+    pub held: Option<&'static [u8]>,
+    pub satchel: bool,
+}
+
+/// The item in hand's node (PostCreateSeal's name by its fire class: rifle, pistol, launcher; a grenade's or no
+/// item: none).
+pub(crate) fn held_node(kit: &sim::kit::Kit) -> Option<&'static [u8]> {
+    let id = kit.items.get(usize::try_from(kit.selected).ok()?)?.0;
+    match gamez::chars::fire_class(u8::try_from(id).ok()?) {
+        c @ (1 | 2 | 4) => Some(gamez::chars::item_node_name(c)),
+        _ => None,
+    }
+}
+
+/// CZKit::PostSetupItems' EnableMPBombGear (`sim::kit::mp_bomb_gear`'s test on the live kit): an item 152 or 154
+/// with a magazine holding rounds. The caller takes it at the SEAL's first frame (the mission's start) and keeps it
+/// (EnableMPBombGear's other callers -- the bomb planted -- not run here).
+pub(crate) fn satchel_worn(kit: &sim::kit::Kit) -> bool {
+    kit.items.iter().enumerate().any(|(i, &(id, _))| (id == 152 || id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0)))
+}
+
+impl BodySrc {
+    pub(crate) fn of(child: usize, pl: &sim::play::Player, satchel: bool) -> BodySrc {
+        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel }
+    }
+}
+
+/// The bodies `me`'s down probe can meet (`at` its place, `step` its motion's horizontal length): every other SEAL
+/// whose node tree's box reaches the probe (`chars_far`'s test), posed for the collision in the cells' list order
+/// (the later entity first, as `common::chars`' order); None (refused) when one of them is not posed here.
+pub(crate) fn probe_chars(
+    bodies: &[ProbeBody],
+    seals: &std::collections::HashMap<usize, gamez::chars::Seal>,
+    person: usize,
+    me: u32,
+    at: [f32; 3],
+    step: f32,
+) -> Option<Vec<gamez::node::Node>> {
+    let mut near: Vec<&ProbeBody> = bodies
+        .iter()
+        .filter(|b| {
+            let (dx, dz) = (b.pos[0] - at[0], b.pos[2] - at[2]);
+            let r = b.reach + step;
+            b.id != me && dx * dx + dz * dz <= r * r
+        })
+        .collect();
+    near.sort_by(|a, b| b.id.cmp(&a.id));
+    near.iter()
+        .map(|b| {
+            let s = b.src.as_ref()?;
+            let shown: &[&[u8]] = if s.satchel { &[b"Satchel"] } else { &[] };
+            sim::aipose::char_node(seals.get(&s.child)?, &s.parts, s.quat, b.pos, person, s.held, shown).ok()
+        })
+        .collect()
 }

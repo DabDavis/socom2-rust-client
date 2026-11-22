@@ -492,7 +492,7 @@ impl Scene {
         // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
-        let seen = self.collide_seen(&mut p.player, p.child);
+        let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
         p.target_sum_live = Some(self.player_target_sum(p));
         let k = self.collide.k;
@@ -502,6 +502,9 @@ impl Scene {
         let ticked = p.ctrl_switch;
         let mut last_check = self.collide.player_check;
         let mut pc = None;
+        let (bodies, clean, person) = (&self.collide.bodies, &self.collide.clean, self.collide.person);
+        let mut probe_n = 0usize;
+        let probes = &mut probe_n;
         let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<bool, &'static str> {
             let (Some(k), Some(seen), Some(id)) = (k, seen.as_ref(), pid) else { return Ok(false) };
             let check = pl.ctl_check_collision(cx, ticked, last_check)?;
@@ -512,6 +515,14 @@ impl Scene {
             let order = porder.as_ref().ok().map(|v| v.as_slice());
             let o = if call { Some(collide::collide_one(&me, seen, k.meet, order)?) } else { None };
             pl.collide_apply(m, o.as_ref(), &others);
+            // (lane ai14) the bodies near the down probe posed into its batch
+            if m.alt_chars && !m.chars_far
+                && let Some(person) = person
+            {
+                let f = sim::play::Player::mid_f44(m);
+                m.chars = collide::probe_chars(bodies, clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                *probes += 1;
+            }
             let mut at = pl.collide_other(false);
             at.ai = false;
             let reach = seen.iter().find(|s| s.id == id).map_or(f32::INFINITY, |s| s.reach);
@@ -520,6 +531,7 @@ impl Scene {
         };
         let w = self.world.as_ref().unwrap();
         p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
         if let Some(x) = pc {
             self.collide.player = Some(x);
@@ -800,6 +812,8 @@ impl Scene {
             }
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            // (lane ai14) the down probes asked with bodies near, asked again on the frame's end bodies
+            self.probe_recheck(p);
             // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
             // the camera's hold, the pad's flush
             if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
