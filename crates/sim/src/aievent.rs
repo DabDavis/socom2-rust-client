@@ -285,3 +285,22 @@ mod tests {
         assert!(p.inuse.is_empty());
     }
 }
+
+/// Every event `CAiEvent::GetNextEvent` answers on one list from its start, in order (no seen bits: the caller
+/// drops the ones a HandleEvent marked), with its distance squared -- the walk's HandleEvent calls until one answers
+/// true. Ranges as recorded (`Range::Exact`); a bounded one is answered when its bound reaches.
+pub fn answered(list: &[Event], pos: [f32; 3], mask: u32, owner: u32, scale: f32) -> Vec<(usize, f32)> {
+    let mut v = vec![];
+    for (i, e) in list.iter().enumerate() {
+        if mask & (1u32 << (e.ty as u32 & 31)) == 0 || e.owner == owner {
+            continue;
+        }
+        let d = [e.pos[0] - pos[0], e.pos[1] - pos[1], e.pos[2] - pos[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r = e.range_sq.sq();
+        if r == 0.0 || dist_sq < r * scale {
+            v.push((i, dist_sq));
+        }
+    }
+    v
+}

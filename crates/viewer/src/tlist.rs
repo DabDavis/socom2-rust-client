@@ -42,9 +42,12 @@ pub(crate) struct Live {
     pub sum_lost: Option<String>,
     /// lane sense4: by census place, the AIs whose sightings stopped being computable (sticky; see [`Live::ai_sight`])
     pub sight_lost: std::collections::BTreeMap<usize, String>,
+    /// lane sense5: the census SEALs as this frame's update read them (the hearing's places)
+    pub ins: Vec<SealIn>,
 }
 
 /// A census SEAL as the lists read it this frame.
+#[derive(Clone)]
 pub(crate) struct SealIn {
     pub pos: [f32; 3],
     pub team: u32,
@@ -74,6 +77,7 @@ impl Live {
 
     /// UpdateTargetList for this frame (PreTickAll's) over the turrets and the census's SEALs.
     pub(crate) fn tick(&mut self, seals: &[SealIn]) {
+        self.ins = seals.to_vec();
         if self.refused.is_some() {
             return;
         }
