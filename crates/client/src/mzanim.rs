@@ -3844,7 +3844,7 @@ impl Mission {
                 && self.z.activate(&mut host, a, args).is_some()
             {
                 if let Some(f) = host.free.as_mut() {
-                    f.started(&n);
+                    f.started(&n, a);
                 }
                 *host.stats.activated.entry(n).or_default() += 1;
             }
