@@ -947,6 +947,10 @@ fn follow_frame(
         fo.unit = unit_look(seals, i);
         f.followers.insert(i, fo);
     }
+    // lane aigoto2: IsNavySeal by the team, whoever made the words (GOTO's mover, STATE's stance read)
+    if let Some(fo) = f.followers.get_mut(&i) {
+        fo.navy = seals[i].team & 2 != 0;
+    }
     let (params, snake, snake_on, valid) = match ai_master {
         None => (&mut f.params, &mut f.snake, &mut f.snake_on, f.valid),
         Some((a, _)) => {
@@ -1216,7 +1220,10 @@ impl TaskHost<'_> {
         if !self.follow.followers.contains_key(&s) {
             let maps = self.maps.as_deref().ok_or("ai::GOTO: no AI maps")?;
             let pos = self.follow.bodies.get(&s).map_or(self.seals[s].pos, |b| b.pos);
-            self.follow.followers.insert(s, sim::gotoai::mover(maps.location(pos)));
+            let mut m = sim::gotoai::mover(maps.location(pos));
+            // lane aigoto2: m_navyseal by the team (the mover's words are the follow's too)
+            m.navy = self.seals[s].team & 2 != 0;
+            self.follow.followers.insert(s, m);
         }
         Ok(self.follow.followers.get_mut(&s).unwrap())
     }
