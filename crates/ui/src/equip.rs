@@ -50,6 +50,9 @@ pub struct Weapon {
     pub recoil_pct: f32,
     /// `Maximum_Range` as read (the reader scales it by the world's scale, OVL1 0x3DFE10).
     pub max_range: f32,
+    /// `IconTextureName` ("NOT FOUND" absent; lane hud): the texture the weapon list's Hookup
+    /// looks up (`m_icon` only when a loaded library has it) -- the HUD's item icon.
+    pub icon: Option<Vec<u8>>,
     /// `MaxFireMode` (0 absent: `m_maxfiremode`) and `m_hasFireModes` as the constructor, then
     /// SetMaxFireMode (every mode up to it) and the `BurstMode` / `SingleMode` / `AutoMode` tags
     /// leave them (HasFireMode: true past mode 4).
@@ -153,6 +156,7 @@ impl Weapons {
                     reload_after_shot: rdr::findtag(e, b"ReloadAfterShot").is_some(),
                     recoil_pct: real(b"RecoilPct", 0.0),
                     max_range: real(b"Maximum_Range", 0.0),
+                    icon: Some(s(b"IconTextureName")),
                     max_fire_mode: max_mode[0],
                     has_fire_modes: modes,
                 });

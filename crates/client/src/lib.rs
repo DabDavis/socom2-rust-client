@@ -12,6 +12,7 @@ pub mod aidraws;
 pub mod camera;
 pub mod camparams;
 pub mod front;
+pub mod hud;
 pub mod gsdiff;
 pub mod jukebox;
 pub mod mzanim;

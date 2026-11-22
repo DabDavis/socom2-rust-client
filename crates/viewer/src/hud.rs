@@ -27,6 +27,9 @@ pub struct Hud {
     faces: HashMap<String, Option<Font>>,
     pub st: ui::string::Statics,
     spr: Option<Spr>,
+    /// (lane hud) `--play`'s computed HUD (`client::hud`) and the weapon list it reads; `Err` once
+    /// it could not start (the reason).
+    play: Option<Result<(client::hud::Hud, ui::equip::Weapons), String>>,
 }
 
 /// The counts of one frame's HUD.
@@ -89,6 +92,50 @@ pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u3
 }
 
 impl Hud {
+    /// (lane hud) `--play`'s HUD: CHUD::Tick's modelled parts on the player's own state (its stance
+    /// machine's `m_desiredState` / `m_stancechanged` -- the HUD takes the flag -- and its kit), the
+    /// frame's leaves for [`Hud::draw`]. `None` when the HUD could not start (said once).
+    pub fn play_leaves(
+        &mut self,
+        body: &mut sim::machine::Body,
+        dt: f32,
+        files: &mut gamez::files::Files,
+        assets: &gamez::world::Assets,
+    ) -> Option<Vec<HudLeaf>> {
+        let size = |n: &[u8]| {
+            let id = assets.find_texture(n)?;
+            let t = assets.libs[(id >> 16) as usize].texdata.get((id & 0xFFFF) as usize)?;
+            Some((t.width as i32, t.height as i32))
+        };
+        // TranslateString: the modelled words are no table's names (hud_record holds the text)
+        let translate = |s: &[u8]| s.to_vec();
+        if self.play.is_none() {
+            let start = (|| -> Result<_, String> {
+                let font = self.face(files, assets, "font_text_01").ok_or("the face font_text_01")?;
+                let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
+                let wl = ui::equip::Weapons::read(
+                    &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
+                );
+                Ok((client::hud::Hud::init(&font, "font_text_01", &size, &translate), wl))
+            })();
+            if let Err(e) = &start {
+                eprintln!("[hud] the play's HUD not started: {e}");
+            }
+            self.play = Some(start);
+        }
+        let Some(Ok((hud, wl))) = self.play.as_mut() else { return None };
+        // (the zoom class, the body's m_200: --play has no zoom control -- not zoomed)
+        let kit = client::hud::KitView::of(&body.kit, wl, false);
+        let before = hud.refused;
+        hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+        if hud.refused != before
+            && let Some(r) = hud.refused
+        {
+            eprintln!("[hud] refused: {r}");
+        }
+        Some(hud.leaves())
+    }
+
     fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<Font> {
         if self.fonts.is_none() {
             self.fonts = ui::assets::RdrArchives::front_end(files).read("fonts.rdr");
@@ -123,7 +170,7 @@ impl Hud {
         for leaf in leaves {
             let mut font: Option<Font> = None;
             match leaf {
-                HudLeaf::Phase(_) => continue,
+                HudLeaf::Phase(_) | HudLeaf::Obj { .. } => continue,
                 HudLeaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, m, .. } => {
                     if !on {
                         continue;

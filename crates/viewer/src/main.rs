@@ -85,6 +85,8 @@ struct Scene {
     chars: Option<chars::Chars>,
     /// The HUD's draws from the record's `[hd]` leaves (`hud.rs`).
     hud: hud::Hud,
+    /// (lane hud) `--play`'s computed HUD leaves for the next frame (`hud::Hud::play_leaves`).
+    hud_leaves: Option<Vec<mission::HudLeaf>>,
     /// The mission's AI maps (`sim::aimap`: the shade's GetInterpolatedShadow), read at the load.
     aimaps: Option<sim::aimap::AiMaps>,
     /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
@@ -159,6 +161,7 @@ impl Scene {
             from_menus: false,
             rec_frame: None,
             hud: hud::Hud::default(),
+            hud_leaves: None,
             aimaps: None,
             seal_prev: Default::default(),
             ripples: None,
@@ -411,6 +414,10 @@ impl Scene {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
         p.step(pad, dt, w, &self.engine.assets, effects);
+        // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
+        if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets);
+        }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
             && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == p.child)
@@ -1208,7 +1215,7 @@ impl Scene {
             t.pixels[..n].copy_from_slice(&px[..n]);
         }
         let par = (st.world_result & 1) as usize;
-        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
+        let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).or_else(|| self.hud_leaves.take()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
         if let Some(leaves) = leaves {
             self.pipe.ztest_on_write(false); // AlphaEnable(true): the z write off
             // the leaves of each part: before phase 13's mark, before 14's, the rest

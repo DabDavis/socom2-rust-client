@@ -1,0 +1,542 @@
+//! The in-mission HUD computed (lane hud): CHUD's per-frame state (Apps/FTS/hud_main.cpp's Init /
+//! Tick / On, the units below) from the player's own state, made into the 2D leaves the port's
+//! `[hd]` lines record (`ui::hud::Leaf`), so the viewer's drawer (`viewer/src/hud.rs`) builds their
+//! packets as it builds the record's. Modelled, single player, the HUD owner the player:
+//!
+//! - **the ammunition counts** (hud_ammo.cpp's CAmmoDisplay): the backing (`m_poly`, a
+//!   C2DBitmapPoly: two C2DPoly triangles), the item's icon (`m_bitmap`, its child), and the head's
+//!   children -- the rounds ("%d/%d"), the magazines ("%d MAG%c") and the four fire-mode bitmaps
+//!   (SetMags). CHUD::Tick's `HideWeaponInfo` updates them when the kit's `m_weaponinfoChanged` is
+//!   taken; every write of that flag is the kit's own (seal_kit.cpp's 18), so this side updates
+//!   every frame -- the same counts whenever the flag follows every change, which the records hold.
+//!   SetElemsTrans' fade-in (`g_fElemsFadeInTime`: 0 for 1 s, then up over 0.5 s).
+//! - **the stance word** (hud_posebitmap.cpp's PoseBitmap): SetPose on `StanceChanged()` (the HUD
+//!   is the flag's only reader: it clears it), else the word fading at 64/s.
+//!
+//! Refused (no leaf made, the reason kept): a launcher's grenade mode (the counts of the item its
+//! ammunition is), a fire mode past 3 (its own graphic), a zoomed kit (the scope's class: the body's
+//! `m_200`, not modelled -- the caller says whether it is zoomed).
+
+use ui::font::Font;
+use ui::hud::Leaf;
+use ui::string::Str;
+
+/// The HUD's text colour (CHUD::Init: `m_hud_textcolor` 128, 128, 128, 80).
+pub const TEXT_COLOR: [f32; 4] = [128.0, 128.0, 128.0, 80.0];
+/// `data_004A44E8`: the depth C2DString::Draw(cam) packets at (the record's 65535).
+pub const STRING_DEPTH: i32 = 65535;
+
+/// The C2D flag bits the record prints (port_trace_hud.cpp: bit 2 trans, 3 texture, 4 frame alpha, 6 on).
+const F_TRANS: u32 = 1 << 2;
+const F_TEXTURE: u32 = 1 << 3;
+const F_ON: u32 = 1 << 6;
+
+/// What the HUD reads off its owner's kit (CZKit's getters over the selected item).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KitView {
+    /// `GetCurItem()`'s id (`None`: no item).
+    pub item: Option<u8>,
+    /// GetCurAmmoCount / GetCurMaxAmmoCount / GetCurNumMags / GetCurFireMode.
+    pub rounds: i32,
+    pub clip: i32,
+    pub mags: i32,
+    pub fire_mode: i32,
+    /// The item's `IconTextureName` (zweapon.rdr; the handle the weapon list's Hookup found).
+    pub icon: Option<Vec<u8>>,
+    /// `IsUsingScope() || NVG_Enabled()` (the body's zoom class).
+    pub zoomed: bool,
+}
+
+impl KitView {
+    /// The kit's selected item as CZKit's getters read it: `rounds` = m_reloads[sel][m_currentmag[sel]],
+    /// `clip` the weapon's Ammo_Capacity, `mags` the magazines with rounds (GetNumMags), the fire
+    /// mode. Refused under a launcher's mode (WeaponIsLauncherMode: the ammunition item's counts)
+    /// and for a launcher in hand (GetAmmoCount cycles its fire mode).
+    pub fn of(kit: &sim::kit::Kit, weapons: &ui::equip::Weapons, zoomed: bool) -> Result<KitView, &'static str> {
+        let i = usize::try_from(kit.selected).ok();
+        let id = i.and_then(|i| kit.weapons.get(i).copied().flatten()).map(|w| w.id);
+        let i = i.unwrap_or(0);
+        let reloads = kit.reloads.get(i).copied().unwrap_or([0; 10]);
+        Self::parts(id, kit.fire_modes.get(i).copied().unwrap_or(0), kit.cur_mag.get(i).copied().unwrap_or(0), &reloads, weapons, zoomed)
+    }
+
+    /// The same off a record's kit line (`[sim] Wk`: each item's id, fire mode, magazine and rounds).
+    pub fn of_line(l: &sim::record::KitLine, weapons: &ui::equip::Weapons, zoomed: bool) -> Result<KitView, &'static str> {
+        let it = usize::try_from(l.selected).ok().and_then(|i| l.items.get(i));
+        let id = it.and_then(|it| u8::try_from(it.id).ok()).filter(|&id| id != 0 && id != 254 && id != 255);
+        match it {
+            Some(it) => Self::parts(id, it.fire_mode, it.cur_mag, &it.reloads, weapons, zoomed),
+            None => Self::parts(None, 0, 0, &[0; 10], weapons, zoomed),
+        }
+    }
+
+    fn parts(id: Option<u8>, mode: i32, cur: i32, reloads: &[i32; 10], weapons: &ui::equip::Weapons, zoomed: bool) -> Result<KitView, &'static str> {
+        let Some(id) = id else {
+            return Ok(KitView { item: None, rounds: 0, clip: 0, mags: 0, fire_mode: 0, icon: None, zoomed });
+        };
+        if mode > 3 || ui::equip::is_launcher(id) {
+            return Err("a launcher's counts (WeaponIsLauncherMode / GetAmmoCount's cycle): not written");
+        }
+        let rounds = *reloads.get(cur as usize).ok_or("the current magazine past ten")?;
+        let def = weapons.get(id).ok_or("the selected item not in the weapon list")?;
+        Ok(KitView {
+            item: Some(id),
+            rounds,
+            clip: def.ammo_capacity,
+            mags: reloads.iter().filter(|&&r| r > 0).count() as i32,
+            fire_mode: mode,
+            icon: def.icon.clone(),
+            zoomed,
+        })
+    }
+
+    /// `CurItemHasFiremodeGraphic` (ItemHasFiremodeGraphic: none for the binoculars, grenades,
+    /// explosives and the classes 201 and 230).
+    fn has_firemode_graphic(&self) -> bool {
+        self.item.is_some_and(|id| !matches!(ui::equip::id_type(id), 201 | 190 | 230 | 121 | 151))
+    }
+}
+
+/// A C2DString as the HUD keeps it.
+#[derive(Clone, Debug)]
+pub struct Text {
+    pub on: bool,
+    pub s: Str,
+}
+
+impl Text {
+    /// `Load(scale, s, font, x, y, translate)` (translated by the caller), the HUD's colour.
+    fn load(scale: f32, text: &[u8], font: &Font, x: f32, y: f32) -> Text {
+        let mut s = Str::load(scale, text, font, x, y);
+        s.color = TEXT_COLOR;
+        Text { on: true, s }
+    }
+
+    fn leaf(&self, face: &str) -> Leaf {
+        let s = &self.s;
+        Leaf::Str {
+            reloc: false,
+            on: self.on,
+            flags: F_TEXTURE | if s.trans { F_TRANS } else { 0 } | if self.on { F_ON } else { 0 },
+            num_chars: s.text.len() as i32,
+            depth: STRING_DEPTH,
+            font: face.to_string(),
+            pos: [s.posx, s.posy],
+            scale: s.scale,
+            scale2: s.scale2,
+            off: s.off,
+            color: s.color,
+            centered: s.centered,
+            right: s.right,
+            bright: s.bright,
+            first_char: s.first_char as u32,
+            spacing: s.spacing,
+            length: s.length.unwrap_or(0.0),
+            num_lines: s.num_lines.unwrap_or(0),
+            short_length: s.short_length.unwrap_or(0),
+            charwidth: s.charwidth.unwrap_or(0.0),
+            ty: 0,
+            text: s.text.clone(),
+        }
+    }
+}
+
+/// A C2DBitmap as the HUD keeps it (the handle by name; its texture's size from the caller).
+#[derive(Clone, Debug)]
+pub struct Bmp {
+    pub on: bool,
+    pub b: ui::bitmap::Bitmap,
+    pub texture: Option<Vec<u8>>,
+}
+
+impl Default for Bmp {
+    fn default() -> Self {
+        Bmp { on: true, b: ui::bitmap::Bitmap::default(), texture: None }
+    }
+}
+
+impl Bmp {
+    /// `Load(x, y, handle)`: the handle kept; placed at the texture's size when it has one (else
+    /// not moved: TEXTURE_MISSING).
+    fn load(&mut self, x: f32, y: f32, tex: Option<&[u8]>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.texture = tex.map(<[u8]>::to_vec);
+        if let Some((w, h)) = tex.and_then(size) {
+            self.b.x = x as i32;
+            self.b.y = y as i32;
+            self.b.w = w;
+            self.b.h = h;
+        }
+    }
+
+    /// `SetUV(u0, v0, u1, v1)`: v counts down.
+    fn set_uv(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
+        self.b.uv = [[u0, -v0, 0.0, 0.0], [u1, -v1, 1.0, 0.0]];
+    }
+
+    fn leaf(&self) -> Leaf {
+        let b = &self.b;
+        Leaf::Bitmap {
+            on: self.on,
+            first: true,
+            flags: F_TEXTURE | if b.trans { F_TRANS } else { 0 } | if self.on { F_ON } else { 0 },
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            prim: b.prim,
+            rgb: b.rgb,
+            uv: b.uv,
+            texture: self.texture.as_ref().map(|t| String::from_utf8_lossy(t).into_owned()),
+            m: None,
+        }
+    }
+}
+
+/// A textured C2DPoly triangle (C2DBitmapPoly's halves).
+#[derive(Clone, Debug)]
+pub struct Tri {
+    pub prim: u32,
+    pub trans: bool,
+    pub rgb: [[f32; 4]; 3],
+    pub uv: [[f32; 4]; 3],
+    pub vertex: [[f32; 4]; 3],
+}
+
+impl Tri {
+    /// The constructor (grey, opaque, the default corners) and C2DBitmapPoly's SetUV for its half.
+    fn new(uv: [f32; 6]) -> Tri {
+        let mut t = Tri {
+            prim: 3 | 0x10 | 0x40,
+            trans: true,
+            rgb: [[128.0, 128.0, 128.0, 128.0]; 3],
+            uv: [[0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]],
+            vertex: [[-6.3e-05, -4.6e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0]],
+        };
+        for i in 0..3 {
+            t.uv[i][0] = uv[2 * i];
+            t.uv[i][1] = -uv[2 * i + 1];
+        }
+        t
+    }
+
+    fn set_pos(&mut self, p: [[f32; 2]; 3]) {
+        for i in 0..3 {
+            self.vertex[i][0] = p[i][0];
+            self.vertex[i][1] = p[i][1];
+        }
+    }
+
+    /// `C2DPoly::SetTrans`.
+    fn set_trans(&mut self, a: f32) {
+        for c in &mut self.rgb {
+            c[3] = a;
+        }
+        if self.trans && a == 128.0 {
+            self.trans = false;
+            self.prim &= !0x40;
+        }
+        if !self.trans {
+            self.trans = true;
+            self.prim |= 0x40;
+        }
+    }
+
+    fn leaf(&self, on: bool, tex: &Option<Vec<u8>>) -> Leaf {
+        Leaf::Poly {
+            on,
+            flags: F_TEXTURE | if self.trans { F_TRANS } else { 0 } | if on { F_ON } else { 0 },
+            prim: self.prim,
+            rgb: self.rgb,
+            uv: self.uv,
+            vertex: self.vertex,
+            texture: tex.as_ref().map(|t| String::from_utf8_lossy(t).into_owned()),
+        }
+    }
+}
+
+/// hud_ammo.cpp's placements: the backing's corner and size, the captions' and the bitmap's x.
+const POLY: [f32; 4] = [-10.0, 364.0, 170.0, 75.0];
+const AMMO_X: f32 = 15.0;
+const MAGS_X: f32 = 95.0;
+const BITMAP_X: f32 = 20.0;
+const TEXT_Y: f32 = 18.0 + 364.0;
+const MAG_X: f32 = AMMO_X - 5.0;
+const MAG_Y: f32 = 58.0 + 364.0;
+const BITMAP_Y: f32 = 25.0 + 364.0;
+const BACK_TEX: &[u8] = b"newweapnbkrnd.tif";
+const MAG_TEX: &[u8] = b"firemode.tif";
+
+/// CAmmoDisplay.
+#[derive(Clone, Debug)]
+pub struct Ammo {
+    pub poly_on: bool,
+    pub tris: [Tri; 2],
+    pub back: Option<Vec<u8>>,
+    pub bitmap: Bmp,
+    pub head_on: bool,
+    pub ammo: Text,
+    pub mags: Text,
+    pub bitmaps: [Bmp; 4],
+    /// The unit's statics: the magazines' texture past three, the mode last shown (-1 none), the
+    /// magazines' string shown.
+    last_tex: Option<Vec<u8>>,
+    last_mode: i32,
+    mags_shown: bool,
+}
+
+impl Ammo {
+    /// `CAmmoDisplay::Init`.
+    pub fn init(font: &Font, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) -> Ammo {
+        let back = size(BACK_TEX).map(|_| BACK_TEX.to_vec());
+        let [x, y, w, h] = POLY;
+        let mut tris = [Tri::new([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), Tri::new([0.0, 0.0, 1.0, 1.0, 1.0, 0.0])];
+        tris[0].set_trans(128.0);
+        tris[1].set_trans(128.0);
+        if back.is_some() {
+            tris[0].set_pos([[x, y], [x, y + h], [x + w, y + h]]);
+            tris[1].set_pos([[x, y], [x + w, y + h], [x + w, y]]);
+        }
+        let mut bitmap = Bmp::default();
+        bitmap.load(BITMAP_X, BITMAP_Y, back.as_deref(), size);
+        let mut bitmaps: [Bmp; 4] = Default::default();
+        for (i, b) in bitmaps.iter_mut().enumerate() {
+            b.set_uv(0.01, 0.0, 1.0, 1.0);
+            b.b.set_color(128.0, 128.0, 128.0);
+            b.load(AMMO_X + 36.0 * i as f32, MAG_Y, Some(MAG_TEX), size);
+        }
+        Ammo {
+            poly_on: true,
+            tris,
+            back,
+            bitmap,
+            head_on: true,
+            ammo: Text::load(0.9, b"AMMO", font, AMMO_X, TEXT_Y),
+            mags: Text::load(0.9, b"MAGS", font, MAGS_X, TEXT_Y),
+            bitmaps,
+            last_tex: None,
+            last_mode: -1,
+            mags_shown: false,
+        }
+    }
+
+    /// `SetMags`.
+    fn set_mags(&mut self, mags: i32, tex: Option<Vec<u8>>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        let lit = match mags as u8 {
+            1 => 1,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        for (i, b) in self.bitmaps.iter_mut().enumerate() {
+            b.on = i < lit;
+        }
+        let mut own = true;
+        if lit == 0 && tex.is_some() {
+            self.bitmaps[0].on = true;
+            own = false;
+        }
+        let t = if own { Some(MAG_TEX.to_vec()) } else { tex };
+        self.bitmaps[0].load(MAG_X, MAG_Y, t.as_deref(), size);
+    }
+
+    /// `On` (single player, the owner the player).
+    pub fn on(&mut self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.poly_on = true;
+        self.head_on = true;
+        self.set_mags(self.last_mode, self.last_tex.clone(), size);
+        self.mags.on = self.mags_shown;
+    }
+
+    /// `SetTrans`.
+    pub fn set_trans(&mut self, trans: f32) {
+        self.tris[0].set_trans(76.8 * trans);
+        self.tris[1].set_trans(76.8 * trans);
+        let t = 128.0 * trans;
+        self.bitmap.b.set_trans(t);
+        self.ammo.s.color[3] = trans * TEXT_COLOR[3];
+        self.mags.s.color[3] = trans * TEXT_COLOR[3];
+        for b in &mut self.bitmaps {
+            b.b.set_trans(t);
+        }
+    }
+
+    /// `Update`: the counts from the owner's kit.
+    pub fn update(&mut self, k: &KitView, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) -> Result<(), &'static str> {
+        let hide = !self.poly_on || k.zoomed || k.item.is_none();
+        self.ammo.s.text = format!("{}/{}", k.rounds, k.clip).into_bytes();
+        let left = k.mags - 1;
+        if left <= 0 || hide {
+            self.mags.on = false;
+            self.mags_shown = false;
+        } else {
+            self.mags.s.text = format!("{} MAG{}", left, if left != 1 { 'S' } else { ' ' }).into_bytes();
+            self.mags.on = true;
+            self.mags_shown = true;
+        }
+        if k.item == Some(11) && !hide {
+            self.ammo.on = false;
+            self.mags.on = false;
+            for b in &mut self.bitmaps {
+                b.on = false;
+            }
+            self.last_tex = None;
+            self.last_mode = -1;
+        } else if k.has_firemode_graphic() && !hide {
+            if k.fire_mode > 3 {
+                return Err("a fire mode past 3 (GetFiremodeGraphic): not written");
+            }
+            self.set_mags(k.fire_mode, None, size);
+            self.last_mode = k.fire_mode;
+            self.last_tex = None;
+            self.ammo.on = true;
+        } else {
+            for b in &mut self.bitmaps {
+                b.on = false;
+            }
+            self.last_tex = None;
+            self.last_mode = -1;
+        }
+        self.bitmap.load(BITMAP_X, BITMAP_Y, k.icon.as_deref(), size);
+        Ok(())
+    }
+
+    /// The leaves in draw order: the backing's triangles and its child, then the head's children.
+    pub fn leaves(&self, face: &str, out: &mut Vec<Leaf>) {
+        if self.poly_on {
+            for t in &self.tris {
+                out.push(t.leaf(true, &self.back));
+            }
+            out.push(self.bitmap.leaf());
+        }
+        if self.head_on {
+            out.push(self.ammo.leaf(face));
+            out.push(self.mags.leaf(face));
+            for b in &self.bitmaps {
+                out.push(b.leaf());
+            }
+        }
+    }
+}
+
+/// PoseBitmap (the single player's place).
+#[derive(Clone, Debug)]
+pub struct Pose {
+    pub on: bool,
+    pub text: Text,
+    pub trans: f32,
+}
+
+impl Pose {
+    /// `Init` and ReInit's `SetPose(POSE_STAND)`.
+    pub fn init(font: &Font, translate: &dyn Fn(&[u8]) -> Vec<u8>) -> Pose {
+        let mut p = Pose { on: true, text: Text::load(0.765, &translate(b"stand"), font, 0.0, 0.0), trans: 127.0 };
+        p.set_pose(0, translate);
+        p
+    }
+
+    /// `SetPose`.
+    pub fn set_pose(&mut self, stance: i32, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
+        self.trans = 127.0;
+        let word: &[u8] = match stance as u8 {
+            0 => b"STAND",
+            1 => b"CROUCH",
+            2 => b"PRONE",
+            _ => return,
+        };
+        self.text.s.text = translate(word);
+        self.text.s.posx = 545.0;
+        self.text.s.posy = 380.0;
+    }
+
+    /// `Tick`: `changed` the owner's StanceChanged() (taken: the caller clears the flag).
+    pub fn tick(&mut self, changed: bool, stance: i32, dt: f32, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
+        if changed {
+            self.set_pose(stance, translate);
+        } else if self.trans > 0.0 {
+            self.trans -= 64.0 * dt;
+            if self.trans < 0.0 {
+                self.trans = 0.0;
+            }
+            self.text.s.color[3] = self.trans;
+        }
+    }
+
+    pub fn leaves(&self, face: &str, out: &mut Vec<Leaf>) {
+        if self.on {
+            out.push(self.text.leaf(face));
+        }
+    }
+}
+
+/// The HUD's computed parts and the frame's state they share.
+#[derive(Clone, Debug)]
+pub struct Hud {
+    pub face: String,
+    pub ammo: Ammo,
+    pub pose: Pose,
+    /// `g_fElemsFadeInTime` (CHUD::Init: 0; -1 once done).
+    pub fade_in: f32,
+    pub refused: Option<&'static str>,
+}
+
+/// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
+pub struct Owner<'a> {
+    pub desired_state: i32,
+    pub stance_changed: &'a mut bool,
+    pub kit: Result<KitView, &'static str>,
+}
+
+impl Hud {
+    /// CHUD::Init's parts this side models, in its order (the font CHUD::Init loads: font_text_01).
+    pub fn init(font: &Font, face: &str, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) -> Hud {
+        let pose = Pose::init(font, translate);
+        let mut ammo = Ammo::init(font, size);
+        // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
+        ammo.on(size);
+        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None }
+    }
+
+    /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
+    /// HideWeaponInfo's update, the elements' fade-in.
+    pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
+        // On(): the stance on, the counts On
+        self.pose.on = true;
+        self.ammo.on(size);
+        let changed = std::mem::take(o.stance_changed);
+        self.pose.tick(changed, o.desired_state, dt, translate);
+        match o.kit {
+            Ok(k) => {
+                if let Err(e) = self.ammo.update(&k, size) {
+                    self.refused.get_or_insert(e);
+                }
+            }
+            Err(e) => {
+                self.refused.get_or_insert(e);
+            }
+        }
+        if self.fade_in >= 0.0 {
+            self.fade_in += dt;
+            let t = if self.fade_in <= 1.0 {
+                0.0
+            } else if self.fade_in < 1.5 {
+                2.0 * (self.fade_in - 1.0)
+            } else {
+                1.0
+            };
+            self.ammo.set_trans(t);
+            if self.fade_in > 1.5 {
+                self.fade_in = -1.0;
+            }
+        }
+    }
+
+    /// The frame's leaves: phase 12's mark, 13's with the counts (the end of its list), 14's with
+    /// the stance word.
+    pub fn leaves(&self) -> Vec<Leaf> {
+        let mut out = vec![Leaf::Phase(12), Leaf::Phase(13)];
+        self.ammo.leaves(&self.face, &mut out);
+        out.push(Leaf::Phase(14));
+        self.pose.leaves(&self.face, &mut out);
+        out
+    }
+}
