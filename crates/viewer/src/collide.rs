@@ -92,9 +92,16 @@ fn widest(me: &Me) -> f32 {
 
 /// func_0054F7E0 on `me` with the SEALs `seen` as its targets (itself left out), held to every target order and
 /// unknown weight that could change it.
-pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32) -> Result<Out, &'static str> {
+///
+/// (lane sense4) `order`: the SEAL's live target list (`tlist.rs`: the Seen ids of the SEALs in it, in its order) --
+/// then the targets are those, in that order (an asleep SEAL is in no list), and only the weights are tried.
+pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32, order: Option<&[u32]>) -> Result<Out, &'static str> {
     let mut targets: Vec<(Target, Option<()>)> = vec![];
-    for s in seen.iter().filter(|s| s.id != me.id) {
+    let listed: Vec<&Seen> = match order {
+        Some(o) => o.iter().filter_map(|id| seen.iter().find(|s| s.id == *id && s.id != me.id)).collect(),
+        None => seen.iter().filter(|s| s.id != me.id).collect(),
+    };
+    for s in listed {
         let d = dist_sq(me.pos, s.pos);
         let other = Other { active: true, state: s.state, weight: s.weight.unwrap_or(0.0), pos: s.pos, ai: s.ai, carries_me: false, carried_by_me: false };
         targets.push((Target { id: s.id, ty: sim::tlist::ENT_TYPE_SEAL, dist_sq: d, seal: Some(other) }, s.weight.is_none().then_some(())));
@@ -113,7 +120,8 @@ pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32) -> Result<Out, &'st
                 s.weight = if wmask >> b & 1 != 0 { 1.0 } else { 0.0 };
             }
         }
-        for perm in perms(&near) {
+        let ps = if order.is_some() { vec![near.clone()] } else { perms(&near) };
+        for perm in ps {
             let mut t2 = ts.clone();
             for (slot, &from) in near.iter().zip(&perm) {
                 t2[*slot] = ts[from].clone();

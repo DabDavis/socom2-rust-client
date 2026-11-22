@@ -96,6 +96,8 @@ impl Scene {
                     h.iter().map(|h| format!("{} {:08x}{}", String::from_utf8_lossy(&h.name), h.team, if h.turret { " turret" } else { "" })).collect::<Vec<_>>().join(", ")
                 );
                 m.set_hookups(h);
+                // lane sense4: the turrets as the target lists read them (m_list's first entities)
+                self.tlive = Some(crate::tlist::Live::new(sim::hookups::turret_ents(&w.landmarks, &w.tree, &td)));
             }
             _ => eprintln!("[pw] ai_turrets.rdr / ai_vehicles.rdr / the world not read: the team valves stay unknown"),
         }

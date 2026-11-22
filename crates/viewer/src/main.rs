@@ -49,6 +49,7 @@ mod hud;
 mod mission;
 mod pad;
 mod play;
+mod tlist;
 mod world;
 
 use client::camera::Fly;
@@ -118,6 +119,8 @@ struct Scene {
     followers_tried: bool,
     /// lane ai13: CollidePlayers live (`collide.rs`)
     collide: follow::CollideState,
+    /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
+    tlive: Option<tlist::Live>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -192,6 +195,7 @@ impl Scene {
             followers: Vec::new(),
             followers_tried: false,
             collide: Default::default(),
+            tlive: None,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -483,6 +487,8 @@ impl Scene {
         let seen = self.collide_seen(&mut p.player, p.child);
         let k = self.collide.k;
         let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
+        // (lane sense4) the player's live target list's order (Err: refused -- every order tried, as before)
+        let porder = pid.ok_or_else(|| "no player".to_string()).and_then(|id| self.live_order(id as usize - 1));
         let ticked = p.ctrl_switch;
         let mut last_check = self.collide.player_check;
         let mut pc = None;
@@ -493,7 +499,8 @@ impl Scene {
             let me = pl.collide_me(cx, m, id, check, true)?;
             let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
             let call = me.state != 8 && check && collide::moving(me.f44, k.stop_sq);
-            let o = if call { Some(collide::collide_one(&me, seen, k.meet)?) } else { None };
+            let order = porder.as_ref().ok().map(|v| v.as_slice());
+            let o = if call { Some(collide::collide_one(&me, seen, k.meet, order)?) } else { None };
             pl.collide_apply(m, o.as_ref(), &others);
             let mut at = pl.collide_other(false);
             at.ai = false;
