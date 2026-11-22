@@ -80,6 +80,25 @@ impl Scene {
             .collect();
         let n = free.len();
         m.start_free(free, maps, rand);
+        // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
+        // ai_vehicles.rdr's definitions hooked up over the landmarks and the world), so RefreshTeamValves counts them
+        let t = gamez::chars::read_rdr(&mut self.files, b"ai_turrets.rdr");
+        let v = gamez::chars::read_rdr(&mut self.files, b"ai_vehicles.rdr");
+        match (t, v, self.world.as_ref()) {
+            (Some(t), Some(v), Some(w)) => {
+                let (td, vd) = (sim::hookups::defs(&t, b"TURRET"), sim::hookups::defs(&v, b"VEHICLE"));
+                let h: Vec<client::mzfree::Hookup> = sim::hookups::load(&w.landmarks, &w.tree, &td, &vd)
+                    .into_iter()
+                    .map(|(name, team, turret)| client::mzfree::Hookup { name, team, turret, alive: true })
+                    .collect();
+                eprintln!(
+                    "[pw] the load's turrets and vehicles: {}",
+                    h.iter().map(|h| format!("{} {:08x}{}", String::from_utf8_lossy(&h.name), h.team, if h.turret { " turret" } else { "" })).collect::<Vec<_>>().join(", ")
+                );
+                m.set_hookups(h);
+            }
+            _ => eprintln!("[pw] ai_turrets.rdr / ai_vehicles.rdr / the world not read: the team valves stay unknown"),
+        }
         // lane pworld11: the load's valves (InitalizeTeamValves, each AI SEAL's Initalize, RefreshTeamValves)
         eprintln!(
             "[pw] the load's valves: {}",

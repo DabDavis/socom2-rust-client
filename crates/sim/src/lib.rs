@@ -37,6 +37,7 @@ pub mod follow;
 pub mod followtick;
 pub mod followai;
 pub mod goal;
+pub mod hookups;
 pub mod hold;
 pub mod kit;
 pub mod machine;
