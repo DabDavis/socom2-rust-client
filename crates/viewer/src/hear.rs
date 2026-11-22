@@ -79,7 +79,9 @@ struct Wld<'a> {
     maps: &'a sim::aimap::AiMaps,
     pos: [f32; 3],
     ambient: f32,
-    gone: Result<bool, String>,
+    /// (lane aibody6) the own target (CAiTarget at 0x67C) as TargetGone reads it: `None` none valid (func_0060A850),
+    /// else whether held (its flags' 0x200, m_6a8) and GetTimeSinceLastSighting (theMission.m_time less m_time_lost_sight)
+    gone: Option<(bool, f32)>,
     rand: &'a mut client::particles::Rand,
     draws: u32,
 }
@@ -97,8 +99,13 @@ impl handle::World for Wld<'_> {
     fn see_point(&self, pos: [f32; 3], range_sq: f32) -> Result<sim::sight::SeePoint, String> {
         Ok(sim::sight::can_see_point(self.maps, self.pos, pos, range_sq * self.ambient))
     }
-    fn target_gone(&self, _: f32) -> Result<bool, String> {
-        self.gone.clone()
+    /// (lane aibody6) TargetGone(limit) (seal_aievent.cpp's inline): no valid target, or not held and its last sighting
+    /// more than `limit` s ago (`t > limit`)
+    fn target_gone(&self, limit: f32) -> Result<bool, String> {
+        Ok(match self.gone {
+            None => true,
+            Some((held, since)) => !held && since > limit,
+        })
     }
     fn rand(&mut self) -> i32 {
         self.draws += 1;
@@ -126,6 +133,7 @@ impl crate::Scene {
             let rand = &mut m.ps.rand;
             let f = m.free.as_mut().ok_or("no free walk")?;
             let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
+            let clock = f.follow.clock;
             if live.ins.len() != f.seals.len() {
                 return Err("the target lists' places not taken this frame".into());
             }
@@ -238,7 +246,12 @@ impl crate::Scene {
                     bit17: false,
                 };
                 let tent = live.own.get(&j).map_or(0, |o| o.t.ent);
-                let gone = if live.valid(tent) { Err("HandleEvent's TargetGone: a valid target's held bit (m_6a8 0x200) and sighting time not computed".to_string()) } else { Ok(true) };
+                // (lane aibody6) the own target the sightings keep (`tlist::Own`: SetTarget's copy, OnSetVisible's flags and
+                // m_time_lost_sight), on the clock the sightings read (theMission's m_time: `Follow::clock`)
+                let gone = live.valid(tent).then(|| {
+                    let t = live.own_tg(j);
+                    (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
+                });
                 let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0 };
                 let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
                 let mut unwritten: Option<String> = None;

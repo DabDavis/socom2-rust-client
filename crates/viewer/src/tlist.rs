@@ -948,7 +948,7 @@ impl Live {
     }
 
     /// The own target as a line's `tg` group (the react test's and `current`'s reads).
-    fn own_tg(&self, census: usize) -> sim::target::Tg {
+    pub(crate) fn own_tg(&self, census: usize) -> sim::target::Tg {
         let o = self.own.get(&census).copied().unwrap_or_default();
         let t = o.t;
         let pos = self.census_of(t.ent).and_then(|c| self.ins.get(c)).map_or([0.0; 3], |s| s.pos);
