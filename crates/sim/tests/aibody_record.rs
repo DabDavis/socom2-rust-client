@@ -34,10 +34,15 @@ struct Run {
     /// Frames the controller placed the body in its PreTick (the `a` line's place, turn or altitude not the last
     /// `e` line's: CSealCtrlAi's, outside the body) -- fed from the `a` line.
     placed: usize,
+    /// UpdateViewCone from this body (lane aibody2): the head (GetHeadPosW of the parts this tick posed), the look
+    /// (m_look's curr_dir through the node) and the node's back against the next frame's `T` line's cone (its range and
+    /// field of view the line's): (compared, equal, the direction one ulp off), the first difference.
+    cones: (usize, usize, usize),
+    cone_diff: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>; 2]>, lframes: &std::collections::HashSet<usize>, at: usize, st: &sim::play::Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, gear: [Option<([f32; 3], [f32; 4])>; 3], limit: usize, zero_thr: bool) -> Run {
+fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>; 2]>, lframes: &std::collections::HashSet<usize>, cones: &std::collections::HashMap<usize, sim::sense::Cone>, at: usize, st: &sim::play::Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, gear: [Option<([f32; 3], [f32; 4])>; 3], limit: usize, zero_thr: bool) -> Run {
     let mut r = Run::default();
     let Some(mut p) = Player::seed_ai(rec, at, st, gear) else {
         r.refused = Some((rec.frames[at].n, "the seed frame lacks a group".into()));
@@ -119,6 +124,21 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
             }
         };
         r.frames += 1;
+        if let (Some(t), Some(l)) = (cones.get(&(f.n + 1)), p.ai_look) {
+            let mm = sim::throw::node_matrix(&p.quat.0, p.pos);
+            if let Ok(h) = sim::dipool::part_w(&p.ps.parts, vu0, &mm, "head") {
+                let ours = sim::sense::view_cone_ai(h, sim::throw::rotate(&mm, l.curr_dir), &mm, t.height, t.radius / t.height);
+                let ulp = (0..3).map(|i| (ours.dir[i].to_bits() as i64 - t.dir[i].to_bits() as i64).abs()).max().unwrap();
+                r.cones.0 += 1;
+                if bits(&ours.pos) == bits(&t.pos) && ulp == 0 {
+                    r.cones.1 += 1;
+                } else if bits(&ours.pos) == bits(&t.pos) && ulp == 1 {
+                    r.cones.2 += 1;
+                } else if r.cone_diff.is_none() {
+                    r.cone_diff = Some(format!("frame {}: pos {:?} dir {:?}, the port's {:?} {:?}", f.n + 1, ours.pos, ours.dir, t.pos, t.dir));
+                }
+            }
+        }
         if bits(&e.pos) != bits(&e0.pos) {
             r.moved += 1;
         }
@@ -288,6 +308,7 @@ fn aibody_record() {
         let kits = record::kit_starts(&log);
         // PickVariant's rand call: the return address the player's `Vb`..`V` brackets hold (one in each record)
         let pv = pick_ra(&log);
+        let senses = sim::sense::senses(&log);
         for &id in &ids {
             let pn = format!("[ai] {id} PN ");
             let Some(mname) = log.lines().find_map(|l| l.strip_prefix(pn.as_str())).and_then(|r| r.split(' ').skip_while(|w| *w != "model").nth(1)).map(str::to_string) else {
@@ -301,6 +322,7 @@ fn aibody_record() {
             let rec = record::seal_pose_record(&log, id);
             let draws = pick_draws(&log, id, pv.clone());
             let lframes = look_frames(&log, id);
+            let cones: std::collections::HashMap<usize, sim::sense::Cone> = senses.iter().filter(|s| s.id == id).map(|s| (s.frame, s.cone)).collect();
             let items: Vec<i32> = kits.get(&id).map(|k| k.1.items.iter().map(|i| i.id).collect()).unwrap_or_default();
             let mut setup = match Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &items, &model) {
                 Ok(s) => s,
@@ -334,8 +356,8 @@ fn aibody_record() {
                 continue;
             };
             tried += 1;
-            let r = run(&rec, &draws, &lframes, at, &st, &mut col, &mut vu0, gear, limit, false);
-            let c = run(&rec, &draws, &lframes, at, &st, &mut col, &mut vu0, gear, limit, true);
+            let r = run(&rec, &draws, &lframes, &cones, at, &st, &mut col, &mut vu0, gear, limit, false);
+            let c = run(&rec, &draws, &lframes, &cones, at, &st, &mut col, &mut vu0, gear, limit, true);
             let ok = r.first_diff.is_none() && r.refused.is_none();
             held += ok as usize;
             if r.moved + r.turned > 0 {
@@ -343,7 +365,7 @@ fn aibody_record() {
                 ctl_parted += c.first_diff.is_some() as usize;
             }
             println!(
-                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}, looks fed {} ticking {}, placed by the controller {}){}{}; control (zero throttles): {} frames{}",
+                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}, looks fed {} ticking {}, placed by the controller {}; cones {:?}{}){}{}; control (zero throttles): {} frames{}",
                 rec.frames[at].n,
                 r.frames - r.first_diff.is_some() as usize,
                 r.moved,
@@ -351,6 +373,8 @@ fn aibody_record() {
                 r.looks_fed,
                 r.looks_ticked,
                 r.placed,
+                r.cones,
+                r.cone_diff.as_ref().map_or(String::new(), |d| format!(" first differing {d}")),
                 r.first_diff.as_ref().map_or(String::new(), |(n, d)| format!("; PARTS at {n}: {d}")),
                 r.refused.as_ref().map_or(String::new(), |(n, d)| format!("; refused at {n}: {d}")) + &r.end.map_or(String::new(), |(n, d)| format!("; the record ends at {n}: {d}")) + &r.stage.as_ref().map_or(String::new(), |(n, d)| format!("; first stage parting at {n}: {d}")),
                 c.frames,
