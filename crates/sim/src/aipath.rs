@@ -66,6 +66,9 @@ pub struct Consts {
     pub basic_off_road: f32,
     /// s_allDirs (the eight directions a node is left by, in order)
     pub all_dirs: [u8; 8],
+    /// the diagonal's factor (CAiPlanner::fcost's literal 1.3f: code, not data -- a field so a test's
+    /// negative control can move it)
+    pub diag: f32,
 }
 
 impl Consts {
@@ -76,6 +79,7 @@ impl Consts {
             basic_wet: f(0x0064_F8E0)?,
             basic_off_road: f(0x0064_F8E8)?,
             all_dirs: [0, 1, 2, 3, 4, 5, 6, 7],
+            diag: 1.3,
         };
         Some(c)
     }
@@ -806,7 +810,7 @@ impl Star<'_> {
                 cost = 2.5;
             }
         }
-        Ok(if dir & 1 != 0 { 1.3f32 * cost } else { cost })
+        Ok(if dir & 1 != 0 { self.c.diag * cost } else { cost })
     }
     fn fcost(&self, from: Loc, dir: u32, to: Loc) -> Result<f32, &'static str> {
         let a = self.map.cell(from).ok_or("fcost from no cell")?;
