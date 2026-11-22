@@ -19,7 +19,7 @@ fn ai_script() {
     let wait = script::waits(&ovl.zsealetc).expect("data_00650B80");
     let mut failed = Vec::new();
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { continue };
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { continue };
         let log = String::from_utf8_lossy(&log);
         let lines = script::parse(&log);
         let r = script::check(&lines, &wait, script::Neg::default());

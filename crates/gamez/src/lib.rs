@@ -18,6 +18,7 @@
 //! | [`motion`] | `zbody/bone_init.cpp`, `bone_archive.cpp`, `si_script.cpp`, `si_object.cpp`, `body.cpp`'s BodyAddAnim; `zseal/seal_anim.cpp`'s AnimPush/AnimPop | 26 |
 //! | [`files`] | CFileIO::Open's lookup: the mounted package's files, or the disc's | (8) |
 
+pub mod runlog;
 pub mod animset;
 pub mod chars;
 pub mod crc;

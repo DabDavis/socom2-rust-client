@@ -39,7 +39,7 @@ fn vis_record() {
         m.opacity *= 0.5;
     }
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };

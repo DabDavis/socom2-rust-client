@@ -24,7 +24,7 @@ fn ai_hold() {
     let k = hold::Consts::new(&ovl.zsealetc).expect("the hold's constants");
     let mut failed = Vec::new();
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { continue };
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { continue };
         let log = String::from_utf8_lossy(&log);
         let clock = target::Clock::from_log(&log);
         for &id in &ids {

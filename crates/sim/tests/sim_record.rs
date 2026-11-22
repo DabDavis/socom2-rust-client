@@ -28,7 +28,7 @@ fn records() {
     );
     common::require_records("sim_record", &recs);
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };

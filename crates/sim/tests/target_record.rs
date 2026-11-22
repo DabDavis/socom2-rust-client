@@ -23,7 +23,7 @@ fn ai_target() {
         .collect();
     let mut failed = Vec::new();
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { continue };
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { continue };
         let log = String::from_utf8_lossy(&log);
         let clock = target::Clock::from_log(&log);
         let ev = target::parse(&log);

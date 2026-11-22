@@ -16,7 +16,7 @@ fn mstart_record() {
         println!("SKIP: no disc");
         return;
     };
-    let Ok(log) = std::fs::read(format!("{rec}/run.log")) else {
+    let Ok(log) = gamez::runlog::read(format!("{rec}/run.log")) else {
         assert!(std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1"), "mstart_record: no {rec}/run.log");
         return;
     };

@@ -22,7 +22,7 @@ fn aipose_stacks() {
         println!("SKIP: no disc");
         return;
     };
-    let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { return };
+    let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { return };
     let log = String::from_utf8_lossy(&log);
     let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);

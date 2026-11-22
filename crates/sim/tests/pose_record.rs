@@ -41,7 +41,7 @@ fn pose_records() {
     files.mount(Some(&game)).expect("the package");
     common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };
@@ -328,7 +328,7 @@ fn pose_free() {
     let mut all_ok = true;
     common::require_records("pose_record", &recs);
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

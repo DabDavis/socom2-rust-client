@@ -171,7 +171,7 @@ fn aim_records() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

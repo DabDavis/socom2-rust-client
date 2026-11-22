@@ -42,7 +42,7 @@ fn leg_to_is_the_last_points_centre() {
         maps.action_offset
     );
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };

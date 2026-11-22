@@ -127,7 +127,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
         return;
     };
     common::require_records("weapon_record", dir);
-    let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { return };
+    let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { return };
     let game = disc
         .entries()
         .iter()

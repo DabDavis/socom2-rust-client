@@ -157,7 +157,7 @@ fn main() {
     let (dir, out) = (&a[1], std::path::PathBuf::from(&a[2]));
     std::fs::create_dir_all(&out).unwrap();
     let rec = Recording::new(dir);
-    let log = std::fs::read(format!("{dir}/run.log")).unwrap_or_default();
+    let log = gamez::runlog::read(format!("{dir}/run.log")).unwrap_or_default();
     let screens: Vec<(u32, String)> = String::from_utf8_lossy(&log)
         .lines()
         .filter_map(|l| {

@@ -731,7 +731,7 @@ fn stun_record() {
     let recovery = recovery_factor(&crdr);
     println!("  the person material {person}; recovery_factor {recovery}; FLASHBANG_DOT {}", stun::flashbang_dot());
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

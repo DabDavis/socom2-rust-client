@@ -13,7 +13,7 @@ fn main() {
     let screen = a.get(2).cloned().unwrap_or("dlgMenu.rdr".into());
     let limit: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let verbose = std::env::var("FE_VERBOSE").is_ok();
-    let log = String::from_utf8_lossy(&std::fs::read(format!("{dir}/run.log")).expect("run.log")).into_owned();
+    let log = String::from_utf8_lossy(&gamez::runlog::read(format!("{dir}/run.log")).expect("run.log")).into_owned();
     let frames = parse(&log);
     let fe = Frontend::from_disc(&|| oracle::disc().map(gamez::files::Files::new)).expect("the front end's data");
     let r = ui::replay::run(fe, &frames, &screen, limit, verbose).expect("the screen's frame");

@@ -23,7 +23,7 @@ fn goal_and_look_calls() {
     let mut neg_carry_parted = false;
     let mut ran = 0;
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "{dir}: no run.log (SIM_ALLOW_SKIP=1 to skip)");
             println!("SKIP: {dir}");
             continue;

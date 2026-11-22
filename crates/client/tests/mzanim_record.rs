@@ -63,6 +63,11 @@ struct Run {
     cp_far: (usize, usize),
     /// Lane pworld6: PlayMPEG's calls (waiting, done) and the films pushed.
     mpeg: Option<client::mzfree::Mpeg>,
+    /// Lane pworld7: TRUE_COLOR_SCALE's lens colours and MESSAGE's lines.
+    lens: Option<client::mzfree::Lens>,
+    /// Lane pworld7: the particles' texture list (`ps.dyn_tex`) against each frame's `[ms] P`: equal, ours a strict
+    /// prefix of the record's (the weapons' effects' textures, not modelled), otherwise differing (the first such frame).
+    ptex: (usize, usize, usize, Option<(u32, Vec<String>, Vec<String>)>),
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -115,6 +120,10 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     }
     // lane pworld6: PlayMPEG computed (the player alive: the record's run, an input)
     m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
+    // lane pworld7: TRUE_COLOR_SCALE and MESSAGE computed (MZ_NC=nolens: fed, the control)
+    if !std::env::var("MZ_NC").is_ok_and(|v| v == "nolens") {
+        m.lens = Some(client::mzfree::Lens::default());
+    }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
         m.set_materials(mats);
@@ -162,7 +171,20 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         cp: Default::default(),
         cp_far: (0, 0),
         mpeg: None,
+        lens: None,
+        ptex: (0, 0, 0, None),
     };
+    // lane pworld7: each frame's `[ms] P` list (one a RenderWorld, in the frames' order)
+    let plists: Vec<Vec<String>> = gamez::runlog::read(&log)
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .filter_map(|l| l.strip_prefix("[ms] P "))
+                .map(|r| r.split(' ').skip(1).map(String::from).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    let plists_ok = plists.len() == rec.len();
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
         if shift && let Some(n) = rec.get(k + 1) {
@@ -174,6 +196,18 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         }
         r.agreed += 1;
         r.lines += f.lines.len();
+        if plists_ok {
+            let ours: Vec<String> = m.ps.dyn_tex.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
+            let theirs = &plists[k];
+            if &ours == theirs {
+                r.ptex.0 += 1;
+            } else if ours.len() < theirs.len() && theirs[..ours.len()] == ours[..] {
+                r.ptex.1 += 1;
+            } else {
+                r.ptex.2 += 1;
+                r.ptex.3.get_or_insert((f.frame, ours, theirs.clone()));
+            }
+        }
         if let (Some(c), Some(w)) = (&m.campar, &f.cam_params) {
             // RenderWorld's CCamera::Update between the walk and the line: the fog's A and B from its range; the
             // quaternion (words 0-3) not this command's (not compared)
@@ -225,6 +259,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         r.cp_far = c.far_at_make;
     }
     r.mpeg = m.mpeg.take();
+    r.lens = m.lens.take();
     Some(r)
 }
 
@@ -236,7 +271,7 @@ fn mzanim_record() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec22v"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_record: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -496,7 +531,7 @@ fn mzanim_shells() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_SHELL_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_shells: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -566,7 +601,7 @@ fn mzanim_ai() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_AI_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec24a"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_ai: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -649,7 +684,7 @@ fn mzanim_camparams() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_CP_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_camparams: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -672,11 +707,16 @@ fn mzanim_camparams() {
         assert!(r.cp.0 > 0 && r.cp.1 == 0, "{d}: the camera's parameters: {:x?}", r.cp.2);
         let mp = r.mpeg.clone().unwrap_or_default();
         println!("{d}: PlayMPEG {} waiting, {} done; films {:?}", mp.calls.0, mp.calls.1, mp.films);
+        let l = r.lens.clone().unwrap_or_default();
+        println!("{d}: TRUE_COLOR_SCALE {} ticks, the lens colours after {:?}; MESSAGE {} lines {:?}", l.ticks, l.color, l.messages.len(), l.messages);
+        assert!(l.ticks > 0 && !l.messages.is_empty(), "{d}: TRUE_COLOR_SCALE and MESSAGE ran");
+        println!("{d}: the particles' texture list: {} frames equal to [ms] P, {} ours a prefix (the weapons' adds), {} differ {:?}", r.ptex.0, r.ptex.1, r.ptex.2, r.ptex.3);
+        assert!(r.ptex.0 > 0 && r.ptex.2 == 0, "{d}: the particles' texture list");
         assert!(mp.calls.0 > 0 && mp.calls.1 == mp.calls.0, "{d}: PlayMPEG's calls");
         if std::env::var_os("MZ_CP_NO_NC").is_some() {
             continue;
         }
-        for nc in ["cpskip", "cpnorestore", "mpegdone", "cpnolerp"] {
+        for nc in ["cpskip", "cpnorestore", "mpegdone", "cpnolerp", "lensnotdone"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };

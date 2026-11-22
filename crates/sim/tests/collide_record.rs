@@ -98,7 +98,7 @@ fn collision_records() {
     let max: usize = std::env::var("DI_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     common::require_records("collide_record", &recs);
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

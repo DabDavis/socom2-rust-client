@@ -22,7 +22,7 @@ fn firsttick_record() {
         println!("SKIP: no disc");
         return;
     };
-    let Ok(f) = std::fs::File::open(format!("{rec}/run.log")) else { return };
+    let Ok(f) = gamez::runlog::open(format!("{rec}/run.log")) else { return };
     // the first world frame's N lines (the SEALs' node matrices after the first tick)
     let mut n_lines: Vec<(String, String, [f32; 16])> = vec![];
     use std::io::BufRead;

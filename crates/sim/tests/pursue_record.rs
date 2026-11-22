@@ -13,7 +13,7 @@ fn pursue_record() {
     common::require_records("pursue_record", &recs);
     let mut failed = Vec::new();
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

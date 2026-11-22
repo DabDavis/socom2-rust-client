@@ -44,6 +44,8 @@ impl Scene {
         // lane pworld6: PlayMPEG (objectives' films) computed -- the player alive at the start; the film itself not
         // played (the port's ends at once: the next walk is the next call)
         m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
+        // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
+        m.lens = Some(client::mzfree::Lens::default());
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -101,6 +103,53 @@ impl Scene {
                 eprintln!("[pw] walk {fr}: {n} runs");
             }
         }
+        // lane pworld7: the walk's particles to the frame (the record's path does this from `rec_frame`, which a
+        // record-free run never has): the particles' texture list (m_dyntexlist, the alpha buffer's) and the buffer
+        // Particle::Render filled, each texture by its name in the manager's table
+        if self.rec_frame.is_none()
+            && std::env::var_os("PW_NOPARTICLES").is_none()
+            && let Some(m) = self.mz.as_ref()
+            && let Some(tm) = self.pipe.textures.texmgr()
+        {
+            tm.particles = m.ps.dyn_tex.iter().filter_map(|n| tm.handle(n)).collect();
+            let mut missing = 0;
+            let elems: Vec<pkt::frame::PElem> = m
+                .drawn
+                .as_ref()
+                .map(|(_, d)| {
+                    d.iter()
+                        .map(|e| pkt::frame::PElem {
+                            draw_type: e.draw_type,
+                            tint: e.tint,
+                            tex: e.tex.as_deref().and_then(|n| {
+                                let id = tm.handle(n).and_then(|h| tm.tex[h].lib).map(|(l, i)| (l as u32) << 16 | i as u32);
+                                missing += id.is_none() as usize;
+                                id
+                            }),
+                            color: e.color,
+                            scale: e.scale,
+                            depth: e.depth,
+                            m10: e.m10,
+                            pos: e.pos,
+                            streak: Some(e.streak),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if missing > 0 {
+                eprintln!("[pw] {missing} particles' textures not in the manager's table");
+            }
+            if std::env::var_os("PW_PARTICLES_DBG").is_some() {
+                eprintln!(
+                    "[pw] walk {}: {} particles to the frame, {} textures in the list; {:?}",
+                    m.drawn.as_ref().map_or(0, |d| d.0),
+                    elems.len(),
+                    tm.particles.len(),
+                    elems.iter().map(|e| (e.draw_type, e.tex, e.pos, e.scale, e.color[3])).collect::<Vec<_>>()
+                );
+            }
+            self.pipe.particles = elems;
+        }
     }
 
     /// The walk's counts so far: the commands computed, the activations, the refusals by kind.
@@ -123,6 +172,9 @@ impl Scene {
         );
         if let Some(p) = &m.mpeg {
             eprintln!("[pw] PlayMPEG: {} pushed, {} done; films {:?} (not played: the port's end at once)", p.calls.0, p.calls.1, p.films);
+        }
+        if let Some(l) = &m.lens {
+            eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
         }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
     }

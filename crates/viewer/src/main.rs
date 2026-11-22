@@ -289,6 +289,11 @@ impl Scene {
     /// (`computed_start`'s player: `sim::play::Player::start`, the record the template of the
     /// first tick's state).
     fn start_play(&mut self, seed: &std::path::Path, mission: Option<u32>) -> Result<play::Play, String> {
+        // (lane pplayer7) `--mission DB --play` with no `--seed`: no record at all -- the player made,
+        // created and ticked from its creation (`sim::play::Player::created`)
+        if seed.as_os_str().is_empty() {
+            return self.start_play_created(mission.ok_or("--play with no seed record needs --mission")?);
+        }
         let rec = play::read_seed(seed)?;
         let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
         let place = match mission {
@@ -318,26 +323,7 @@ impl Scene {
         // M51's loadout as the front end's pad leaves it: the rifle 62 and the pistol 16
         let mut setup = sim::play::Setup::load(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &rec, &[62, 16], &model)?;
         // lane pplayer2: the kit run (swap, reload): zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10)
-        let scale = self.ovl.ftscore.at(0x3DFE10, 4).map_or(1.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
-        setup.kit_weapons = wl
-            .list
-            .iter()
-            .map(|w| sim::kit::KitWeapon {
-                id: w.id,
-                id_type: ui::equip::id_type(w.id),
-                reload_time: w.reload_time,
-                reload_delay: w.reload_delay,
-                reload_delay_after_shot: w.reload_delay_after_shot,
-                fire_wait: w.fire_wait,
-                reload_after_shot: w.reload_after_shot,
-                projectiles: w.default_ammo.as_ref().and_then(|n| wl.ammo.iter().position(|(a, _)| a == n)).map_or(1, |i| wl.ammo_projectiles[i]),
-                max_fire_mode: w.max_fire_mode,
-                has_fire_modes: w.has_fire_modes,
-                known: true,
-                recoil_pct: w.recoil_pct,
-                max_range: w.max_range * scale,
-            })
-            .collect();
+        setup.kit_weapons = kit_weapons(&self.ovl, &wl);
         // the rifle's and the pistol's gear poses (SetPartAsGear: character.rdr's), the swap's end
         let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
             .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
@@ -354,6 +340,76 @@ impl Scene {
         };
         let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
         eprintln!("[play] {} seeded from {} at {:?}{}", ch.type_name(), seed.display(), p.player.pos, if place.is_some() { " (the mission's start)" } else { "" });
+        Ok(p)
+    }
+
+    /// (lane pplayer7) `--mission DB --play` with no record: the mission started as `computed_start`
+    /// makes it, the player's SEAL made as ftsCreateSeal makes it (the loadout's custom type
+    /// UiCharType1 over the entry's type: [`PLAY_LOADOUT`]), its parts as created and bound
+    /// (`aipose::created_parts`, the kit's first frame), the setup with no record
+    /// (`Setup::load_created`), the kit `Kit::created`, and `Player::created` at LoadVehicles' place
+    /// -- its first tick the run's first (held bit for bit to the records' frame 0 from the same
+    /// creation: `tests/play_record.rs` PLAY_START=created). STAND-IN, said: the loadout (the front
+    /// end's DEPLOY: [`PLAY_LOADOUT`], s20-weapon-4's kit line), and what `--play` already stands in
+    /// for (the player's targets).
+    fn start_play_created(&mut self, mission: u32) -> Result<play::Play, String> {
+        let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
+        let (seals, _, place, teams, rand) = self.computed_start(&db, mission)?;
+        if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
+            self.world_start(&db, &seals, &teams, rand);
+        }
+        let (pos, quat, _) = place.ok_or("LoadVehicles placed no player")?;
+        let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
+        let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
+        let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
+        let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
+            .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
+            .unwrap_or([None; 3]);
+        let ch = self.chars.as_mut().ok_or("no characters in this map")?;
+        let base = ch.current_type().ok_or("no character type's model in this world")?;
+        let base_name = ch.cast.chars.types[base].name.clone();
+        let weapons: Vec<gamez::chars::Weapon> = PLAY_LOADOUT
+            .iter()
+            .map(|&id| wl.list.iter().find(|w| w.id == id).map(|w| (w.name.clone(), None, 0, 0)).ok_or("a loadout item zweapon.rdr lacks"))
+            .collect::<Result<_, _>>()?;
+        let ty = ch.cast.chars.create_custom(b"UiCharType1", &base_name, weapons).ok_or("the custom type")?;
+        if ch.cast.weapons.is_empty() {
+            ch.cast.weapons = wl.list.iter().map(|x| (x.name.clone(), x.id, x.model.clone())).collect();
+        }
+        let world = self.world.as_mut().ok_or("no world")?;
+        let made = ch.cast.make(&mut self.engine.assets, world, ty, b"player", gamez::chars::Control::Player, &gamez::chars::IDENTITY).ok_or("the player not made")?;
+        let mut bound = made.clone();
+        bound.orient_bind(ch.cast.motion.as_ref().ok_or("no motion")?, false).ok_or("the bind")?;
+        let kitm: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
+        let mut parts = sim::aipose::created_parts(&made, &bound, false);
+        sim::aipose::kit_first_frame(&mut parts, &made.items, &kitm, gear)?;
+        parts.gear = gear;
+        let world = self.world.as_ref().unwrap();
+        let mut setup = sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &parts, &[62, 16], &model)?;
+        setup.kit_weapons = kit_weapons(&self.ovl, &wl);
+        let items: Vec<(sim::kit::KitWeapon, i32, i32)> = made
+            .items
+            .iter()
+            .map(|&id| {
+                let w = setup.kit_weapons.iter().find(|x| x.id == id).copied().ok_or("an item the kit's list lacks")?;
+                let e = wl.list.iter().find(|x| x.id == id).ok_or("an item zweapon.rdr lacks")?;
+                Ok((w, e.ammo_capacity, e.num_mags))
+            })
+            .collect::<Result<_, &str>>()?;
+        let kit = sim::kit::Kit::created(&items, setup.kit_buttons.ok_or("the layout's buttons")?)?;
+        let first_frame = made.items.first().map(|&i| if gamez::chars::fire_class(i) == 1 { 1 } else { 2 });
+        let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: true, first_frame };
+        let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
+        let ch = self.chars.as_mut().unwrap();
+        let w = self.world.as_mut().unwrap();
+        let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
+        let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
+        let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
+            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
+            _ => None,
+        };
+        let p = play::Play::created(setup, c, child, vu0, cam)?;
+        eprintln!("[play] the player created at the mission's start {pos:?} (no record): its first tick the run's");
         Ok(p)
     }
 
@@ -1787,7 +1843,7 @@ fn main() {
                 // SAFETY: set before any thread of this process reads the environment
                 unsafe { std::env::set_var("SOCOM_MSTART_REC", log) };
             }
-            let text = String::from_utf8_lossy(&std::fs::read(log).expect("the run log")).into_owned();
+            let text = String::from_utf8_lossy(&gamez::runlog::read(log).expect("the run log")).into_owned();
             let mut files = gamez::files::Files::new(iso::Iso::open(&iso_path).expect("the disc"));
             let w = files
                 .disc_file("run/zweapon.zar")
@@ -1818,7 +1874,7 @@ fn main() {
             // SOCOM_MSTART_REC: the port's run.log of the same pad (`[ms]` lines): the mission's
             // camera and SEALs from its first world frames (mission.rs)
             let rec = std::env::var_os("SOCOM_MSTART_REC")
-                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|p| gamez::runlog::read(p).ok())
                 .map(|t| mission::read(&String::from_utf8_lossy(&t)))
                 .unwrap_or_default();
             let mut m = cam.matrix();
@@ -2019,7 +2075,7 @@ fn main() {
         let seed = pos("--seed")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
-            .unwrap_or_else(play::default_seed);
+            .unwrap_or_else(|| if play_mission.is_some() { PathBuf::new() } else { play::default_seed() });
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         s.load(&map).unwrap_or_else(|e| panic!("{e}"));
@@ -2168,10 +2224,42 @@ fn main() {
     }
     // --play [--seed DIR] (lane pplayer): the player SEAL on a live pad
     let play = args.iter().any(|a| a == "--play").then(|| {
-        pos("--seed").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(play::default_seed)
+        pos("--seed")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+            // (lane pplayer7) `--mission` with no `--seed`: no record (an empty path)
+            .unwrap_or_else(|| if play_mission.is_some() { PathBuf::new() } else { play::default_seed() })
     });
     window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play, play_mission);
 }
+
+/// (lane pplayer2) The kit's weapons: zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10).
+fn kit_weapons(ovl: &overlay::Overlays, wl: &ui::equip::Weapons) -> Vec<sim::kit::KitWeapon> {
+    let scale = ovl.ftscore.at(0x3DFE10, 4).map_or(1.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
+            wl
+            .list
+            .iter()
+            .map(|w| sim::kit::KitWeapon {
+                id: w.id,
+                id_type: ui::equip::id_type(w.id),
+                reload_time: w.reload_time,
+                reload_delay: w.reload_delay,
+                reload_delay_after_shot: w.reload_delay_after_shot,
+                fire_wait: w.fire_wait,
+                reload_after_shot: w.reload_after_shot,
+                projectiles: w.default_ammo.as_ref().and_then(|n| wl.ammo.iter().position(|(a, _)| a == n)).map_or(1, |i| wl.ammo_projectiles[i]),
+                max_fire_mode: w.max_fire_mode,
+                has_fire_modes: w.has_fire_modes,
+                known: true,
+                recoil_pct: w.recoil_pct,
+                max_range: w.max_range * scale,
+            })
+            .collect()
+}
+
+/// (lane pplayer7) The record-free `--play`'s loadout: M51's as a new game's DEPLOY leaves it (the rifle 62,
+/// the pistol 16, 152, 254, 123: s20-weapon-4's kit line) -- the front end's choice, a STAND-IN here.
+const PLAY_LOADOUT: [u8; 5] = [62, 16, 152, 254, 123];
 
 mod window {
     use super::*;

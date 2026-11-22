@@ -77,7 +77,7 @@ fn aipin_record() {
     let mut total = 0;
     for spec in recs.split(':') {
         let (dir, stop) = split_stop(spec);
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "{dir}: no run.log (SIM_ALLOW_SKIP=1 to skip)");
             println!("SKIP: {dir}");
             continue;

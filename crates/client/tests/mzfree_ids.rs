@@ -8,7 +8,7 @@ use std::io::BufRead;
 fn mzfree_ids() {
     let home = std::env::var("HOME").unwrap_or_default();
     let p = std::env::var("MZ_IDS_REC").unwrap_or(format!("{home}/.cache/socom-mstart/rec24a/run.log"));
-    let Ok(f) = std::fs::File::open(&p) else {
+    let Ok(f) = gamez::runlog::open(&p) else {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: no {p}");
             return;

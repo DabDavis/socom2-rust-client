@@ -133,6 +133,8 @@ pub struct Placed {
     pub pos: [f32; 3],
     pub quat: [f32; 4],
     pub teams: u32,
+    /// The making's draws, in order ([`made`] turns them into values).
+    pub draws: Vec<i32>,
 }
 
 /// What LoadVehicles did with each entry.
@@ -182,11 +184,81 @@ fn random_index(r: &mut dyn Rand, max: usize) -> usize {
     }
 }
 
-/// The draws ftsCreateSeal makes for each SEAL (rec25a's callers, the port's binary: CSealCtrl::
-/// SetDefaultLookParams' Rfloat twice and its SetScanTimer, SEAL_AI_PARAMS' CAiTrigger::SetTimes twice,
-/// CBlink's constructor): drawn here in their place, their values not used (the AI's timers and the blink
-/// are not made here).
-pub const CREATE_SEAL_DRAWS: usize = 6;
+/// The draws LoadVehicle makes for a SEAL after its place (lane pworld7, settled on rec25a's and pw2a's callers
+/// in the port's binary, symbolised): ftsCreateSeal's -- CSealCtrl's constructor's `ClearLook(AIL_ALL)` (the look
+/// type the heap's, not LOOK_DIRR: `changed`) into SetDefaultLookParams(AIL_NORMAL, true): `m_look_timer =
+/// Rfloat(1, 3)` (drawn, then overwritten by CAiTimer::infinite) and SetScanTimer(Rfloat(4, 7)) (CAiTimer::
+/// Period); an AI's SEAL_AI_PARAMS constructor: CAiTrigger::SetTimes(Rfloat(0.5, 1.2), Rfloat(0.1, 0.5)) (the up
+/// time, then the cycle); CZSealBody's CBlink: `2 + 6 r` -- then, for an AI only, LoadVehicle's own
+/// `InitAiBrain()` (fts_player.cpp): its `ClearLook(AIL_ALL)` with the look already LOOK_DIRR, so
+/// SetDefaultLookParams(AIL_NORMAL, false): the look timer's Rfloat(1, 3) alone. The player: 3; an AI: 6. (Lane
+/// pworld6 read the sixth as a second Rfloat before the scan timer: it is the brain's, after the SEAL's `[ai] o`
+/// line.) The turrets' four CAiTrigger draws before the first SEAL are CTurret's / CTurretDef's, not a SEAL's.
+pub const PLAYER_DRAWS: usize = 3;
+pub const AI_DRAWS: usize = 6;
+
+/// What a SEAL's making drew ([`PLAYER_DRAWS`] / [`AI_DRAWS`]), computed (lane pworld7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Made {
+    /// The look after CSealCtrl's constructor (and, for an AI, CSealCtrlAi's `m_scan_limits = 60 degrees`):
+    /// `pad` and `mdir` are the heap's (left 0); `flags` the constructor's ClearLook's 0x86 -- the records show 0
+    /// for every AI by InitAiBrain, written by something between not found (the brain takes the caller's).
+    pub look: crate::goal::Look,
+    /// The look timer's drawn Rfloat(1, 3) at the constructor (stored, then overwritten by infinite).
+    pub look_drawn: f32,
+    /// SEAL_AI_PARAMS' trigger (an AI's).
+    pub trigger: Option<crate::airand::Trigger>,
+    /// CBlink's `m_nextT`.
+    pub blink: f32,
+    /// The look after InitAiBrain's ClearLook (an AI's), from `look` with the record's or the caller's
+    /// heap words in place; `None` for the player.
+    pub brain: Option<crate::goal::Look>,
+}
+
+/// The draws a placed SEAL's making took (`p.draws`) turned into its values. `heap`: the look's words the
+/// constructors leave to the heap or set elsewhere (flags, pad, mdir) before InitAiBrain's ClearLook.
+pub fn made(p: &Placed, k: &crate::goal::LookConsts, heap: Option<(u32, u16, [f32; 3])>) -> Result<Made, &'static str> {
+    use crate::goal::{Draws, Look, LookOp, LOOK_DIRR};
+    struct S<'a>(&'a [i32], usize);
+    impl crate::airand::Rand for S<'_> {
+        fn rand(&mut self) -> i32 {
+            let v = self.0.get(self.1).copied().unwrap_or(0);
+            self.1 += 1;
+            v
+        }
+    }
+    let need = if p.player { PLAYER_DRAWS } else { AI_DRAWS };
+    if p.draws.len() != need {
+        return Err("the making's draws not all made");
+    }
+    // CSealCtrl's constructor: m_scan_limits 20 degrees, then ClearLook(AIL_ALL) on a look whose type is the heap's
+    let mut look = Look { scan_limits: 0.349_065_84, kind: 0xaf, ..Default::default() };
+    let mut d = Draws { v: &p.draws, used: 0 };
+    let drawn = 1.0 + 2.0 * (4.656_613e-10f32 * p.draws[0] as f32);
+    crate::goal::look_call(&mut look, k, -1, &LookOp::Clear, &mut d)?;
+    debug_assert_eq!(look.kind, LOOK_DIRR);
+    let mut trigger = None;
+    if !p.player {
+        look.scan_limits = 1.047_197_6;
+        let mut s = S(&p.draws[d.used..d.used + 2], 0);
+        trigger = Some(crate::airand::Trigger::ai_params(&mut s));
+        d.used += 2;
+    }
+    let blink = 2.0f32 + 6.0f32 * (4.656_613e-10f32 * d.next()? as f32);
+    let brain = if p.player {
+        None
+    } else {
+        let mut b = look;
+        if let Some((flags, pad, mdir)) = heap {
+            b.flags = flags;
+            b.pad = pad;
+            b.mdir = mdir;
+        }
+        crate::goal::look_call(&mut b, k, -1, &LookOp::Clear, &mut d)?;
+        Some(b)
+    };
+    Ok(Made { look, look_drawn: drawn, trigger, blink, brain })
+}
 
 /// The mission's LoadVehicles (offline, single player, no turrets): every entry in order. `filter` is
 /// `m_vehicleFilter`; `known` answers whether a character type of the name exists (GetByNameMod).
@@ -248,9 +320,7 @@ pub fn load_vehicles(entries: &[Entry], aimaps: &AiMaps, filter: u32, rand: &mut
                     }
                     quat = dir_quat(s.dir);
                 }
-                for _ in 0..CREATE_SEAL_DRAWS {
-                    rand.rand();
-                }
+                let draws = (0..if first { PLAYER_DRAWS } else { AI_DRAWS }).map(|_| rand.rand()).collect();
                 let teams = if first { e.teams | 0x400_0000 } else { e.teams };
                 out.push(Outcome::Placed(Placed {
                     index,
@@ -262,6 +332,7 @@ pub fn load_vehicles(entries: &[Entry], aimaps: &AiMaps, filter: u32, rand: &mut
                     pos,
                     quat,
                     teams,
+                    draws,
                 }));
             }
             2 => out.push(Outcome::Vehicle(index)),
