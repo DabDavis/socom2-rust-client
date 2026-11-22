@@ -352,6 +352,9 @@ pub struct Ctl {
     pub weapon: i32,
     /// lane aistate3: the alert valve's band (m_valve[2], the last AlertBand Tick set; 0 as made)
     pub alert_band: u8,
+    /// lane aigoto: m_weapon_kind (0x76C: the kind func_005604D0 kept before a band's weapon; the constructor never
+    /// writes it -- `None` until a func_005604D0 takes a weapon)
+    pub weapon_kind_kept: Option<u8>,
     /// lane aistate3: m_follow_master as an ai::STATE push set it (`None`: none set by a command -- a Navy SEAL's creation
     /// FOLLOW follows the player)
     pub follow_master: Option<usize>,
@@ -393,6 +396,7 @@ impl Default for Ctl {
             speed: 1.0,
             weapon: 0,
             alert_band: 0,
+            weapon_kind_kept: None,
             follow_master: None,
             view: None,
             goal: Default::default(),
@@ -435,15 +439,33 @@ impl Ctl {
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
         }
-        // lane aistate3: AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0) -- a change sets the
-        // valve and takes the band's weapon kind (func_005604C0 / func_005604D0(4 | 5): the body's anim kind and the
-        // speed, CSndInstance::AwarenessUpgrade): not written -- refused rather than the body's kind left behind
-        if self.aware.band() != self.alert_band {
-            return Err(format!(
-                "CSealCtrlAi::Tick: the alert band's change {} -> {} (the valve, func_005604C0/D0's weapon kind: not written)",
-                self.alert_band,
-                self.aware.band()
-            ));
+        // AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0): a change sets the valve and takes the
+        // band's weapon kind -- band 0 func_005604C0 (func_005605A0(m_weapon_kind): the kind kept), band 1
+        // func_005604D0(4) (suspicious), bands 2-4 func_005604D0(5) (ready); CSndInstance::AwarenessUpgrade on a rise is
+        // the sound's (not played here) -- lane aigoto, after aistate3's refusal
+        let band = self.aware.band();
+        if band != self.alert_band {
+            self.alert_band = band;
+            let grouped = self.group.ok_or("CSealCtrlAi::Tick's band weapon: InGroup not known")?;
+            if band == 0 {
+                let k = self.weapon_kind_kept.ok_or("func_005604C0: m_weapon_kind never written (the allocator's)")?;
+                if k == 1 && !grouped {
+                    return Err("func_005604C0: func_005605A0(kind 1)'s 2-or-3 draw (its place in the stream not computed here)".into());
+                }
+                self.weapon_kind(c, k, grouped)?;
+            } else {
+                let a = if band == 1 { 4 } else { 5 };
+                // func_00560540: the kind of the body's weapon (the first of data_0066AD00 it is; 2 and 3 read as 1; else 0)
+                let kinds = c.kinds.ok_or("func_00560540: data_0066AD00 not read")?;
+                let kind = match kinds.iter().position(|&w| w == self.weapon) {
+                    Some(2 | 3) => 1,
+                    Some(i) => i as u8,
+                    None => 0,
+                };
+                if self.weapon_kind(c, a, grouped)? {
+                    self.weapon_kind_kept = Some(kind);
+                }
+            }
         }
         self.aware.m_5c8 += dt;
         Ok(())
