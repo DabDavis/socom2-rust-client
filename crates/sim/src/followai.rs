@@ -399,7 +399,17 @@ pub fn should_avoid(a_vel: [f32; 3], a_stance: i32, a_team: u32, b_vel: [f32; 3]
 /// ClearGoal). Refused, by name: a push (AI_STATE_AVOID's CAiSAvoid, AI_STATE_PATHRECOVER's CAiSPathRecover --
 /// neither state is written record-free), the way past another (func_00557190: no `Y` line here). Answers
 /// (true: mode 4 in place of the dispatch, SetDoAiMapCollide(true) asked).
-fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &AlertIn, dt: f32) -> Result<(bool, bool, Option<[f32; 3]>), String> {
+/// Lane aigoto: `state` the stack's top and kinds when the follow is not on top (an enemy's script under ai::GOTO:
+/// no follow point, FollowMode 2); `None` the follow's.
+pub(crate) fn alert_tick(
+    c: &Consts,
+    maps: &AiMaps,
+    f: &mut Follower,
+    body: &Body,
+    al: &AlertIn,
+    state: Option<(i32, &[i32])>,
+    dt: f32,
+) -> Result<(bool, bool, Option<[f32; 3]>), String> {
     let group = al.group.ok_or("func_00556370: InGroup (the controller's group) not computed")?;
     let map_loc = maps.location(body.pos);
     if f.alert.level == 2 && map_loc.is_none() {
@@ -429,7 +439,9 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
     });
     let who = who.map(|(_, w)| w);
     // FollowMode and func_005FD460's point (the follow state on top: m_7c 4, m_7d 3, else 2 -- no point)
-    let fm = if f.st.m7c {
+    let fm = if state.is_some() {
+        2
+    } else if f.st.m7c {
         4
     } else if f.st.m7d {
         3
@@ -452,8 +464,8 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
         group,
         clock: al.clock,
         thr: [f.thr[0], f.thr[1]],
-        top: crate::stack::FOLLOW,
-        stack: vec![crate::stack::FOLLOW],
+        top: state.map_or(crate::stack::FOLLOW, |s| s.0),
+        stack: state.map_or(vec![crate::stack::FOLLOW], |s| s.1.to_vec()),
         map_loc: map_loc.map_or(u32::MAX, |l| l.word()),
         who,
         follow_point: fp,
@@ -615,7 +627,7 @@ pub fn frame(
     };
     // lane ai11: func_00556370, PreTick's alert tick (before StateTick and the dispatch) on the throttles as the
     // frame found them; its true answer runs mode 4 -- CreepTick(dT, false) -- in place of func_005FAE70
-    let (alert_r, alert_collide, fudge_w) = alert_tick(c, maps, f, body, al, dt)?;
+    let (alert_r, alert_collide, fudge_w) = alert_tick(c, maps, f, body, al, None, dt)?;
     if alert_r {
         match f.goal {
             None => f.thr = [0.0; 4],

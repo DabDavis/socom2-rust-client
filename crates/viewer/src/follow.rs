@@ -590,9 +590,14 @@ impl Scene {
                 None => {}
             }
             if x.enemy {
-                let d = match drive.remove(&x.idx) {
+                // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
+                let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w));
+                let d = match drive.remove(&x.idx).or(goto) {
                     Some(d) => {
                         self.ab.driven += 1;
+                        if goto.is_some() && x.play.player.frames % 100 == 0 {
+                            eprintln!("[ag] {} frame {}: pos {:?} thr {:?} stance {:?}", x.name, x.play.player.frames, x.play.player.pos, d.0, d.1);
+                        }
                         d
                     }
                     None => {
