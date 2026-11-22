@@ -344,7 +344,7 @@ pub fn run_first(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, start: 
     one.frames = vec![rec.frames[k].clone()];
     let created = PoseLine { parts: vec![], ..rec.frames[k].pose('q').cloned().unwrap_or_default() };
     let created = PoseLine { interp1: 0.0, interp2: 0.0, ..created };
-    run_with(&one, inp, vu0, Mode::Free, Some((start.clone(), &created)))
+    run_with(&one, inp, vu0, Mode::Free, Some((start.clone(), &created, None)))
 }
 
 /// Lane pworld2: the parts as ftsCreateSeal leaves them, before the first tick: each part's pose and save the anim
@@ -463,15 +463,14 @@ pub fn kit_first_frame(parts: &mut Parts, items: &[u8], kit: &[Option<[f32; 16]>
     Ok(())
 }
 
-fn run_with(rec: &Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode, start: Option<(Parts, &PoseLine)>) -> Report {
+fn run_with<'a>(rec: &'a Record, inp: &Inputs, vu0: &mut crate::body::Vu0, mode: Mode, start: Option<(Parts, &'a PoseLine, Option<&'a crate::machine::Body>)>) -> Report {
     let mut rep = Report::default();
     let mut bl = Blender::default();
     // this side's parts as the last frame's d stage left them (Free), and the record's last d line
-    let (mut ours, mut prev_d): (Option<Parts>, Option<&PoseLine>) = match start {
-        Some((p, l)) => (Some(p), Some(l)),
-        None => (None, None),
+    let (mut ours, mut prev_d, mut prev_kd): (Option<Parts>, Option<&PoseLine>, Option<&crate::machine::Body>) = match start {
+        Some((p, l, k)) => (Some(p), Some(l), k),
+        None => (None, None, None),
     };
-    let mut prev_kd: Option<&crate::machine::Body> = None;
     for f in &rec.frames {
         if f.pose('q').is_some() && f.machine[1].is_none() {
             rep.no_stack += 1;
@@ -1092,6 +1091,62 @@ pub struct AiFirst {
 /// the stack, CanHeadLook and CanPitch of the top blend. The lines carry no parts.
 pub fn first_frame(cx: &crate::machine::Ctx, dt: f32, pos: [f32; 3], quat: [f32; 4], ai: &AiFirst) -> R<Frame> {
     let (ks, pre) = first_stacks_with(cx, dt, ai.weapon)?;
+    frame_of(cx, ks, pre, dt, pos, quat, ai, Lod::default())
+}
+
+/// Lane pworld5: the SEAL's flags UpdateLODFlags sets (seal.cpp, OVL2 0x552850: the camera's SEAL's PreTick
+/// over its targets -- `m_blink_eyes`, `m_interpolate_animations`, `m_lean_into_turns`, `m_do_weapon_recoil`),
+/// as the frame's pose reads them. The creation's: all off (the first frame's, before any camera SEAL's PreTick
+/// set them). An input here: the distance, the node's `Rendered(2)`, the AI's sleep bits and the controllers'
+/// switch (`data_003DF1B0`) are the world's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lod {
+    pub blink: bool,
+    pub interpolate: bool,
+    pub lean: bool,
+    pub recoil: bool,
+}
+
+/// Lane pworld5: the frame after `prev` (a [`first_frame`] or a `next_frame`) for a SEAL that stays still
+/// standing -- the body's machine from `prev`'s end (`kd`): PreTick's `m_2e0 = dT` (no stack change: the
+/// stance asked is the one it is in), Tick's AI weapon anim kind (`ai.weapon`, taken when it changes), the anim
+/// step, Tick_0's step and the blend-in's run-down; the look `ai.look` (else the creation's, done ahead: LookTick
+/// leaves a done look where it is) and the flags `lod` (UpdateLODFlags', the world's). What the AI pushes on the
+/// body (a move, a turn, a stance) is not modelled here: the caller refuses such a frame (the AI's tick, lane ai's).
+#[allow(clippy::too_many_arguments)]
+pub fn next_frame(cx: &crate::machine::Ctx, prev: &Frame, dt: f32, pos: [f32; 3], quat: [f32; 4], ai: &AiFirst, lod: Lod) -> R<Frame> {
+    let mut b = prev.machine[3].clone().ok_or("the last frame's end not computed")?;
+    b.m_2e0 = dt;
+    let ka = b.clone();
+    if let Some(w) = ai.weapon.filter(|&w| w != b.weapon_id) {
+        take_weapon_kind(&mut b, cx, w)?;
+    }
+    b.tick_anim(cx, &mut StillEnv)?;
+    b.tick0(cx, &mut StillEnv)?;
+    let pre = (b.stack.interp1, b.stack.interp2);
+    b.interp_rundown();
+    let mut f = frame_of(cx, [ka, b.clone(), b.clone(), b], pre, dt, pos, quat, ai, lod)?;
+    f.n = prev.n + 1;
+    Ok(f)
+}
+
+/// Lane pworld5: the frame after `prev` for a SEAL whose AI's PreTick answers false (CSealCtrlAi::PreTick, OVL2
+/// 0x56DE10: asleep or dozing -- bits 8/9, SETMODE 0's -- it only hears): CZSealBody::PreTick keeps `m_2e0 = dT`
+/// and returns before the stance (`m_doPostTick` false); Tick returns at its `m_doPostTick` test (`m_f40` 0) and
+/// PrePostTick at its `m_f40` test. The stacks are `prev`'s end with the new `m_2e0`; no pose line (the parts stay
+/// as the last frame left them). Whether the AI sleeps is the AI's (an input here).
+pub fn asleep_frame(prev: &Frame, dt: f32) -> R<Frame> {
+    let mut b = prev.machine[3].clone().ok_or("the last frame's end not computed")?;
+    b.m_2e0 = dt;
+    let mut f = Frame { dt, n: prev.n + 1, ..Default::default() };
+    f.phases = prev.phases.clone();
+    f.machine = [Some(b.clone()), Some(b.clone()), Some(b.clone()), Some(b), None];
+    f.pose = prev.pose.clone();
+    Ok(f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_of(cx: &crate::machine::Ctx, ks: [crate::machine::Body; 4], pre: (f32, f32), dt: f32, pos: [f32; 3], quat: [f32; 4], ai: &AiFirst, lod: Lod) -> R<Frame> {
     let kb = &ks[1];
     let ahead = [0.0, 0.0, -1.0];
     let still = crate::record::Look { curr_dir: ahead, goal_dir: ahead, done: true, ..Default::default() };
@@ -1110,6 +1165,10 @@ pub fn first_frame(cx: &crate::machine::Ctx, dt: f32, pos: [f32; 3], quat: [f32;
     };
     let line = |interp: (f32, f32)| PoseLine {
         animate_me: true,
+        blink_eyes: lod.blink,
+        interpolate: lod.interpolate,
+        lean: lod.lean,
+        recoil_on: lod.recoil,
         interp1: interp.0,
         interp2: interp.1,
         looks: [look.clone(), still.clone(), still.clone()],
@@ -1138,9 +1197,45 @@ pub fn first_frame(cx: &crate::machine::Ctx, dt: f32, pos: [f32; 3], quat: [f32;
     Ok(f)
 }
 
+/// Lane pworld5: frames after the first posed on from `start` (the parts the last frame's `d` stage left:
+/// [`Report::parts_d`]) -- [`run_with`] in Mode::Free over `frames` (each a [`next_frame`]), the end before the
+/// first `prev`'s `d` line.
+pub fn run_next_free(prev: &Frame, frames: &[Frame], types: &std::collections::HashMap<String, i32>, inp: &Inputs, vu0: &mut crate::body::Vu0, start: &Parts) -> Report {
+    let rec = Record { frames: frames.to_vec(), types: types.clone(), ..Default::default() };
+    let Some(pd) = prev.pose('d') else { return Report::default() };
+    run_with(&rec, inp, vu0, Mode::Free, Some((start.clone(), pd, prev.machine[3].as_ref())))
+}
+
 /// Lane pworld4: [`run_first`] on a computed first frame ([`first_frame`]) -- no record: `rec` only for
 /// its anim type statics (`types`: EAE0, EF08 -- [`crate::kit::item_variants`]'s).
 pub fn run_first_free(f: &Frame, types: &std::collections::HashMap<String, i32>, inp: &Inputs, vu0: &mut crate::body::Vu0, start: &Parts) -> Report {
     let rec = Record { frames: vec![f.clone()], types: types.clone(), ..Default::default() };
     run_first(&rec, inp, vu0, start)
+}
+
+/// Lane pworld5: a made SEAL's tree posed as `parts` leave it (each filed part's node by its index -- the part
+/// ids [`created_parts`] keeps -- turned and placed as OrientParts left it); the SEAL's own node not touched.
+/// Returns the nodes set.
+pub fn pose_seal(seal: &mut gamez::chars::Seal, parts: &Parts) -> usize {
+    let mut n = 0;
+    for (i, gp) in seal.parts.iter_mut().enumerate() {
+        let Some(gp) = gp.as_mut() else { continue };
+        let Some(path) = gp.node.clone() else { continue };
+        let Some(sp) = parts.parts.get(i).and_then(|p| p.as_ref()) else { continue };
+        let (Some(pos), Some(rot)) = (sp.node_t, sp.node_r) else { continue };
+        gp.pos = sp.pos;
+        gp.rot = sp.rot;
+        gp.known = true;
+        let mut nd = &mut seal.node;
+        for &k in &path {
+            nd = &mut nd.children[k];
+        }
+        let mut m = nd.matrix();
+        gamez::chars::quat_to_matrix(&rot, &mut m);
+        m[12..15].copy_from_slice(&pos);
+        nd.set_matrix(&m);
+        nd.unknown = false;
+        n += 1;
+    }
+    n
 }

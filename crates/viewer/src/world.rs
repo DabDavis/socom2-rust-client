@@ -26,6 +26,9 @@ impl Scene {
         let mut m = client::mzanim::Mission::new(&mz, &cz, &[], &mut world.tree, &mut self.engine.assets);
         m.set_image(&self.ovl.ftscore);
         m.set_aimaps(maps.clone());
+        // lane pworld5: the world's altitude probe (CGrid::GetAltitude over a second LoadWorld): CAMERA_INDOORS from the
+        // world camera's place (PLAYER_INDOORS waits for the player's own tick: `Free::player_inside`)
+        m.altitude = client::mzanim::disc_altitude(&mut self.files, db, &self.ovl.ftscore);
         if let Ok(p) = client::jukebox::load(&mut self.files, db) {
             m.set_playlists(p);
         }
@@ -58,6 +61,9 @@ impl Scene {
 
     /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
     pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
+        // lane pworld5: the AI SEALs' bodies ticked on as far as computed (the AI's frame not computed yet: each
+        // refused once, holding its first frame)
+        self.ai_bodies_tick(dt, &|_| None);
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
