@@ -31,6 +31,10 @@
 //! m_recoilParam's start, the weapon-up's sequence where no kit weapon-up is traced, the aim's points
 //! where the aim does not run, and the template's first tick itself. While the body does not tick
 //! (the game paused, the controllers off) the controller's PreTick is not run.
+//!
+//! (lane pplayer7) [`Player::created`] needs no record at all: the player before its first tick as
+//! its creation and the mission's start leave it (the kit [`crate::kit::Kit::created`], the setup
+//! [`Setup::load_created`]); the first tick is then the record's frame 0, bit for bit on every record.
 
 use crate::body::{Quat, Vu0};
 use crate::collide::{Collide, Hit, Set};
@@ -305,6 +309,22 @@ pub fn mission_start(rec: &record::Record) -> Option<usize> {
     })
 }
 
+/// (lane pplayer7) What [`Player::created`] takes: the SEAL's parts as made and the kit's first frame
+/// put them, LoadVehicle's place and turn, the mission's `init_aim_pitch` in radians (`None`: 0, the
+/// controller keeps theCharacterDynamics'), the kit as PostCreateSeal and PostSetupItems leave it,
+/// and whether the aim runs (the camera's CheckDIShoot each tick).
+#[derive(Clone)]
+pub struct Created {
+    pub parts: crate::pose::Parts,
+    pub place: P,
+    pub quat: [f32; 4],
+    pub aim_pitch: Option<f32>,
+    pub kit: crate::kit::Kit,
+    pub aim_on: bool,
+    /// CZKit::FirstFrame's hand (`Player::first_frame`); `None` no item 0 or 1 (FirstFrame changes nothing).
+    pub first_frame: Option<i32>,
+}
+
 /// The player SEAL.
 #[derive(Clone)]
 pub struct Player {
@@ -369,6 +389,9 @@ pub struct Player {
     /// A negative control's switch (lane pplayer6): the controller's PreTick run while the body does
     /// not tick (the pause's early return not taken).
     pub ctl_pause_ctrl: bool,
+    /// (lane pplayer7) CZKit::FirstFrame still to run (the first PreTick's kit PreTick, a created
+    /// player): ChangeItemModel(now)'s func_0057D5E0 hand -- 1 the rifle's, 2 the pistol's.
+    pub first_frame: Option<i32>,
 }
 
 fn add(a: P, b: P) -> P {
@@ -721,6 +744,7 @@ impl Player {
             inside: None,
             ctl_no_ground_keep: false,
             cam_z: None,
+            first_frame: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -792,6 +816,121 @@ impl Player {
         // shots move it)
         p.look = Look { animate_me: true, interpolate: true, lean: true, recoil_on: true, recoil: p.look.recoil, look_dir: [0.0, 0.0, -1.0], look_done: true };
         Some(Start { player: p, next: i0 + 1, moved: !same })
+    }
+
+    /// (lane pplayer7) The player as its creation and the mission's start leave it, before its first
+    /// tick -- no record: ftsCreateSeal's SEAL (CZSealBody's constructor and func_0058C600's bind:
+    /// `aipose::created_body`; the parts `c.parts`: `aipose::created_parts` with the kit's first frame
+    /// `aipose::kit_first_frame` -- CZKit::FirstFrame runs in the first PreTick, before any pose),
+    /// CSealCtrl's constructor (`m_aimPitch` theCharacterDynamics' init, the mission's
+    /// `init_aim_pitch` instead when not 0 -- LoadVehicle's; `m_138` 0, no throttle, the look latch 0,
+    /// `m_input_enabled`), LoadVehicle's TeleportTo (`place`, `quat`: the node, m_alt and the last
+    /// altitude at the place, no polygon -- the normal up, no flags, every region), the mission's
+    /// OnMissionStart (CSealCtrl's: `m_desiredState` stateCrouch; the kit's PostSetupItems:
+    /// `c.kit`), the pose's flags the constructor's (UpdateLODFlags not run yet: no interpolation,
+    /// lean or recoil; m_recoilParam 0 -- seal.cpp's constructor), the stance button unarmed.
+    /// [`Player::tick`] on the mission's first frame from here is the record's frame 0
+    /// ([`Player::first_tick_done`] after it: the flags UpdateLODFlags sets once the player is drawn).
+    pub fn created(st: &Statics, c: Created) -> R<Player> {
+        let mut body = crate::aipose::created_body(st.cx)?;
+        body.desired_state = 1;
+        // (the constructor's m_desiredStance 2)
+        body.desired_stance = 2;
+        body.kit = c.kit;
+        body.fall = crate::machine::Fall {
+            m_1350: [0.0; 3],
+            max_slope_cos: st.fall.max_slope_cos,
+            jump_factor: st.fall.jump_factor,
+            gravity: st.fall.gravity,
+            ground_touch: st.fall.ground_touch,
+            land_speed: st.fall.land_speed,
+            land_hard_fall_rate: st.fall.land_hard_fall_rate,
+            m_alt: c.place[1],
+            m_1340: 0.0,
+            ..Default::default()
+        };
+        let names: Vec<(i32, i32, String)> = c.parts.parts.iter().flatten().map(|p| (p.id, p.parent, p.name.clone())).collect();
+        let i = crate::pose::named(&c.parts, "skel_root").ok_or("no skel_root")?;
+        body.root_prev = c.parts.parts[i].as_ref().map(|p| p.pos);
+        let root_prev_y = body.root_prev.map_or(0.0, |p| p[1]);
+        let ps = PoseState {
+            parts: c.parts,
+            bl: Default::default(),
+            pin: Default::default(),
+            along: st.along,
+            names,
+            turn_rate: Some(st.turn_rate),
+            quat: Some(Quat(c.quat)),
+            cursor: body.stack.log.0.len(),
+            aim: None,
+            pts: None,
+            shoot: Some(crate::shoot::Shoot { blocked: false, autoaimed: false }),
+            cam: None,
+        };
+        Ok(Player {
+            body,
+            btn: crate::stance::Button { peak: 0.0, ended: false, armed: false },
+            ps,
+            pad: {
+                // (the sticks as a new game's options leave them: `StickType::new_game`)
+                let mut p = crate::pad::Pad::centred();
+                p.types = [crate::pad::StickType::new_game(0), crate::pad::StickType::new_game(1)];
+                p
+            },
+            ctrl: crate::ctrl::Ctrl { throttle: [0.0; 4], aim_pitch: c.aim_pitch.unwrap_or(st.aim.init), m_138: 0.0, look_latch: 0 },
+            pos: c.place,
+            quat: Quat(c.quat),
+            vel_w: [0.0; 3],
+            m_1344: [0.0, 1.0, 0.0],
+            alt: Ground { pos: c.place, norm: [0.0, 1.0, 0.0], flags: 0, region: u32::MAX },
+            h1100: None,
+            h1120: false,
+            look: Look { animate_me: true, interpolate: true, lean: false, recoil_on: false, recoil: 0.0, look_dir: [0.0, 0.0, -1.0], look_done: true },
+            gate: constructed_gate(),
+            gate_computed: true,
+            ctl_pause_ctrl: false,
+            cut: constructed_cut(),
+            // the wall step's and the foot pin's state as the constructor leaves it: no aim or fire
+            // point (UpdateAimParams' first run sets them), m_interp1 0, the weapon-up's weights 0
+            // (m_wep_seq's constructor: the linear weight's fallback where no weapon-up is traced),
+            // m_animate_footsteps true, not turning, weapon 0 -- each tick's own from here
+            ws: Some(record::Ws {
+                aimpt: false,
+                firept: false,
+                interp1: 0.0,
+                aimpos: [0.0; 3],
+                wep_weight: 0.0,
+                wep_linear_weight: 0.0,
+                animate_footsteps: true,
+                is_turning: false,
+                weapon_id: 0,
+            }),
+            frames: 0,
+            rand: crate::ai::Lcg::srand(1),
+            root_prev_y,
+            ctl_no_root_follow: false,
+            aim_on: c.aim_on,
+            ctl_no_tilt: false,
+            ctl_ppt: 0,
+            m258: true,
+            ctl_no_258_clear: false,
+            inside: None,
+            ctl_no_ground_keep: false,
+            cam_z: None,
+            first_frame: c.first_frame,
+            // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
+            // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
+            // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
+            aim: crate::aim::Aim { dir: [0.0, 0.0, -1.0], goal: [0.0, 0.0, -1.0], ..Default::default() },
+        })
+    }
+
+    /// (lane pplayer7) After the mission's first tick: UpdateLODFlags' own once the player's node is
+    /// rendered (the record's frame-0 q line has them off, every later one on).
+    pub fn first_tick_done(&mut self) {
+        self.look.interpolate = true;
+        self.look.lean = true;
+        self.look.recoil_on = true;
     }
 
     /// (lane pplayer6) The mission ZAnim's PLAYER_CONTROLS (CftsPlayer::CmdTickControls): `off` clears
@@ -1067,6 +1206,11 @@ impl Player {
                 self.aim.update_aim_dir(vu0, &lim, &b)?;
                 self.aim.aim_weapon(vu0, &self.ps.parts, s.item as u8)?;
             }
+            // (lane pplayer7) the kit's first PreTick: CZKit::FirstFrame's ChangeItemModel(now) --
+            // the parts moved at the creation (`aipose::kit_first_frame`), the stack taken over to the hand
+            if let Some(h) = self.first_frame.take() {
+                s.take_over(cx, h)?;
+            }
             s.kit_pre_tick(cx)?;
         }
         if s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
@@ -1094,7 +1238,13 @@ impl Player {
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
         // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0 (the
         // jump the controller asked taken there)
-        let foot = (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset);
+        // (lane pplayer7) TeleportTo's altitude has no polygon: IntersectStruct::GetMaterial answers 0
+        // there, MaterialEx(0)'s offset (the first tick from the creation)
+        let foot = if self.alt.flags == 0 && self.alt.region == u32::MAX {
+            Some(st.mats.ex(0).foot_step_offset)
+        } else {
+            (self.alt.flags != 0).then(|| st.mats.ex(st.mats.of_poly((self.alt.flags >> 10) & 0xFF)).foot_step_offset)
+        };
         s.fall.m_1344_y = self.m_1344[1];
         s.fall.vel_w = self.vel_w;
         s.fall.alt_hit = Some((self.alt.pos[1], foot));
@@ -1314,7 +1464,9 @@ impl Player {
         // not a SEAL's node -- m_1344 its normal and, a polygon flagged 26 (the flag word's bit 26),
         // m_inside its bit 23 (PLAYER_INDOORS' answer)
         if s.stood && !self.ctl_no_ground_keep {
-            if self.alt.flags == 0 {
+            // (lane pplayer7) TeleportTo's altitude: no node (GetSeal(0) answers none) and no polygon --
+            // its normal kept (unit_y), no inside flag
+            if self.alt.flags == 0 && self.alt.region != u32::MAX {
                 return Err("func_0059B440's stand on a ground with no polygon (a SEAL's node or none: GetSeal not modelled)");
             }
             self.m_1344 = self.alt.norm;
@@ -1407,7 +1559,9 @@ impl Player {
             step_height: st.dy.step_height,
             quat: self.quat.0,
             node_pos: self.pos,
-            firept: if self.gate_computed && self.aim_on { self.aim.firept } else { cws.is_some_and(|w| w.firept) },
+            // (lane pplayer7) m_curr_firept as the last UpdateAimParams left it (PrePostTick's, run every
+            // tick with the weapons' points): computed from a mission start, the aim run or not
+            firept: if self.gate_computed && (self.aim_on || st.points.is_some()) { self.aim.firept } else { cws.is_some_and(|w| w.firept) },
             firepos: s.firepos,
             wep_linear: wlin.unwrap_or(cws.map_or(0.0, |w| w.wep_linear_weight)),
             m_1340: s.fall.m_1340,
@@ -1578,6 +1732,15 @@ impl Player {
             self.aim.keep_prev();
             self.aim.update_aim_params(vu0, &ps.parts, fc, self.quat.0, pt.node(n[0], 0), pt.node(n[1], 1))?;
             s.firepos = self.aim.firepos;
+            // (lane pplayer7) from a mission start the wall step's points are UpdateAimParams' own
+            // (m_curr_aimpt / m_curr_firept / m_curr_aimpos), the aim run or not
+            if self.gate_computed
+                && let Some(w) = self.ws.as_mut()
+            {
+                w.aimpt = self.aim.aimpt;
+                w.firept = self.aim.firept;
+                w.aimpos = self.aim.aimpos;
+            }
         }
         // lane pplayer2: the kit's Tick (PrePostTick's, after UpdateAimParams): the fire delay run
         // down and the reload at its end, the trigger answered
@@ -1810,7 +1973,7 @@ impl Setup {
             types.entry(k).or_insert(v);
         }
         let set = sets.find(b"Seal anim set").ok_or("the SEALs' anim set")?;
-        let csl = *rec.types.get("CrouchStrafeLeft").ok_or("the record's anim types (T line)")?;
+        let csl = *types.get("CrouchStrafeLeft").ok_or("the anim types (the record's T line, InitializeAnimNames')")?;
         let (ease, water) = crate::machine::dynamics(files).ok_or("dynamics.rdr")?;
         let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
         let dy = crate::step::dynamics(files).ok_or("dynamics.rdr")?;
@@ -1868,6 +2031,32 @@ impl Setup {
             kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
             aim_lim,
         })
+    }
+
+    /// (lane pplayer7) [`Setup::load`] with no record: the part names and ids the made SEAL's
+    /// (`parts`: `aipose::created_parts`, the run's BodyIds), the anim types InitializeAnimNames'
+    /// (`kit::item_variants`: every name the records' `T` lines print, `tests/play_record.rs` holds
+    /// them equal), the layout controller.rdr's `Default` (a new game's: the options' config valve 1
+    /// or none -- SelectConfig("Default")).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_created(
+        files: &mut gamez::files::Files,
+        ovl: &overlay::Overlays,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        db: &str,
+        parts: &crate::pose::Parts,
+        items: &[i32],
+        model: &dyn Fn(u8) -> Option<Vec<u8>>,
+    ) -> Result<Setup, String> {
+        let layouts = crate::ctrl::layouts(files).ok_or("controller.rdr")?;
+        let l = layouts.iter().find(|l| l.name.eq_ignore_ascii_case(b"Default")).ok_or("controller.rdr has no Default config")?;
+        let rec = record::Record {
+            parts: parts.parts.iter().flatten().map(|p| (p.id, if p.parent == -2 { -1 } else { p.parent }, p.name.clone())).collect(),
+            layout: Some(l.bytes()),
+            ..Default::default()
+        };
+        Setup::load(files, ovl, world, assets, db, &rec, items, model)
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
