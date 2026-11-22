@@ -2118,8 +2118,23 @@ mod ai6_tests {
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!(k.aware.decay.value, 0.7 + 0.025 * (0.4 - 0.7));
         assert_eq!(k.aware_band(), (3, 0.1));
+        // (lane aigoto) a band change: 2 -> 3 is func_005604D0(5) -- the ready kind taken, the bored kind the body held
+        // kept in m_weapon_kind; back to band 0, func_005604C0 restores it
+        let mut c = c;
+        c.kinds = Some([0, 4, 4, 5, 3, 1, 2]);
+        c.speed_lo = Some(0.0);
+        k.group = Some(false);
+        k.weapon = 4;
         k.alert_band = 2;
-        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("alert band")));
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!((k.alert_band, k.weapon, k.weapon_kind_kept), (3, 1, Some(1)));
+        k.aware.decay = crate::aware::Decay { value: 0.0, goal: 0.0, exponential: false };
+        // kind 1 kept: its 2-or-3 draw is refused here
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("draw")));
+        k.alert_band = 3;
+        k.weapon_kind_kept = Some(4);
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!((k.alert_band, k.weapon), (0, 3));
     }
 
     #[test]
