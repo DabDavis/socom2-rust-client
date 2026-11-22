@@ -26,6 +26,9 @@ impl Scene {
         let mut m = client::mzanim::Mission::new(&mz, &cz, &[], &mut world.tree, &mut self.engine.assets);
         m.set_image(&self.ovl.ftscore);
         m.set_aimaps(maps.clone());
+        // lane pworld5: the world's altitude probe (CGrid::GetAltitude over a second LoadWorld): CAMERA_INDOORS from the
+        // world camera's place (PLAYER_INDOORS waits for the player's own tick: `Free::player_inside`)
+        m.altitude = client::mzanim::disc_altitude(&mut self.files, db, &self.ovl.ftscore);
         if let Ok(p) = client::jukebox::load(&mut self.files, db) {
             m.set_playlists(p);
         }

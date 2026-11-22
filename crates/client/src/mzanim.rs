@@ -1516,6 +1516,9 @@ pub fn brightness(ring: &[f32; 16], index: i32, n: u32) -> f32 {
 pub struct Stats {
     /// Commands run here and found equal to the record's line.
     pub computed: usize,
+    /// Lane pworld5: RIPPLE / RIPPLE_NODE_GROUP run here (func_00263F90 / func_00263E20: done at once, their
+    /// effect the ripple manager's -- `client::tick::Ripples`, made from every record at the mission's start).
+    pub ripple_cmds: usize,
     /// Commands whose result was the record's (by type name).
     pub fed: BTreeMap<String, usize>,
     /// Lane M16: the same by type and anim (`<type> <anim>`; an anim's copies by their source's name).
@@ -2601,7 +2604,13 @@ impl Host for MHost<'_> {
             self.indoors_ticks += 1;
             return Some(self.cam_inside && !crate::particles::nc("cam0"));
         }
-        if Some(ty) == self.indoors && !self.feeds(z, ty) {
+        if Some(ty) == self.indoors && !self.feeds(z, ty) && self.free.as_ref().is_some_and(|f| f.player_inside.is_some()) {
+            // lane pworld5: the walk with no record -- the player body's m_inside as its own tick left it (the
+            // caller's: `Free::player_inside`); not given, the command is refused (mzfree)
+            self.indoors_ticks += 1;
+            return Some(self.free.as_ref().and_then(|f| f.player_inside).unwrap_or(false) && !crate::particles::nc("indoors0"));
+        }
+        if Some(ty) == self.indoors && !self.feeds(z, ty) && self.free.is_none() {
             // PLAYER_INDOORS (CftsPlayer::CmdTickIndoorsTest): the player body's m_inside as it stood
             // at the record's line this tick stands for (MZ_NC=indoors0: always 0 -- a negative control)
             let pre = format!("{name} ");
@@ -2649,6 +2658,12 @@ impl Host for MHost<'_> {
                     Some(true)
                 }
             };
+        }
+        if (ty == 0x25 || ty == 0x26) && !self.feeds(z, ty) {
+            // lane pworld5: RIPPLE (func_00263F90) and RIPPLE_NODE_GROUP (func_00263E20) -- each returns true on every
+            // path (timeless: the dT untouched); what they do to theWaterRippleManager is client::tick::Ripples'
+            self.stats.ripple_cmds += 1;
+            return Some(true);
         }
         self.fed(z, &name, seq, rel, ty, Some(pc), Some(dt))
     }
