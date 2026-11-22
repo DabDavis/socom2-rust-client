@@ -405,6 +405,10 @@ pub struct Pipeline {
     pub last_trace: Vec<(u8, usize, Option<Vec<u8>>)>,
     /// The last RenderWorld's rendered nodes (their m_frameRendered set), by name.
     pub rendered: Vec<Vec<u8>>,
+    /// (lane aibody) how many RenderWorld walks have run, and whether the last one was refused (its `rendered` then
+    /// a partial list): CNode::Rendered(2)'s stamps for the next frame's UpdateLODFlags.
+    pub renders: u64,
+    pub rendered_refused: Option<String>,
     /// Told the index of each RenderWorld kick before it is fed (a probe: which kick -- and by op
     /// 17's trace which node -- draws a pixel).
     pub kick_probe: Option<Box<dyn FnMut(usize)>>,
@@ -462,6 +466,8 @@ impl Pipeline {
             kick_marks: Vec::new(),
             last_trace: Vec::new(),
             rendered: Vec::new(),
+            renders: 0,
+            rendered_refused: None,
             kick_probe: None,
             threaded: false,
             queue: Vec::new(),
@@ -868,6 +874,8 @@ impl Pipeline {
         st.refused = wf.refused.clone();
         st.world_result = wf.result;
         self.rendered = wf.rendered.clone();
+        self.renders += 1;
+        self.rendered_refused = wf.refused.clone();
         if self.keep_kicks {
             self.last_trace = wf.trace.clone();
         }

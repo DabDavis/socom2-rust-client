@@ -1134,6 +1134,23 @@ impl Player {
 
     /// (lane pplayer7) After the mission's first tick: UpdateLODFlags' own once the player's node is
     /// rendered (the record's frame-0 q line has them off, every later one on).
+    /// (lane aibody) The frame of an AI SEAL whose CSealCtrlAi::PreTick answers false (asleep or dozing: bits 8/9):
+    /// CZSealBody::PreTick keeps `m_2e0 = dT` and returns before the stance (`m_doPostTick` false); Tick and
+    /// PrePostTick return at their tests -- the body, its place and its parts stay (`sim::aipose::asleep_frame`'s rule,
+    /// held on pw2a: 43/43 frames). m_424's run-down and the fade are not kept by this body.
+    pub fn asleep_tick(&mut self, dt: f32) {
+        self.frames += 1;
+        self.body.m_2e0 = dt;
+    }
+
+    /// (lane aibody) UpdateLODFlags' flags as the camera SEAL's PreTick wrote them on this AI SEAL (its
+    /// m_interpolate_animations, m_lean_into_turns, m_do_weapon_recoil; m_blink_eyes is not kept by this body).
+    pub fn set_lod(&mut self, interpolate: bool, lean: bool, recoil: bool) {
+        self.look.interpolate = interpolate;
+        self.look.lean = lean;
+        self.look.recoil_on = recoil;
+    }
+
     pub fn first_tick_done(&mut self) {
         self.look.interpolate = true;
         self.look.lean = true;

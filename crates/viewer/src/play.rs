@@ -44,6 +44,9 @@ pub struct Play {
     /// (lane ai9) An AI follower's body: its controller's throttles and asked stance for the next tick
     /// (`sim::play::Input::ai`), no pad, no fire feed, no camera.
     pub ai_drive: Option<([f32; 4], Option<i32>, [f32; 3], [f32; 3])>,
+    /// (lane aibody) an AI body's LOD flags this frame (UpdateLODFlags': interpolate, lean, recoil) in place of the
+    /// player's own first-tick rule
+    pub ai_lod: Option<(bool, bool, bool)>,
     prev: [bool; 16],
     acc: f32,
     pub ticks: u64,
@@ -199,7 +202,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -210,7 +213,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -300,7 +303,9 @@ impl Play {
                 inp.options = None;
             }
             // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
-            if self.ticks == 1 && !self.player.look.lean {
+            if let Some((i, l, r)) = self.ai_lod.take() {
+                self.player.set_lod(i, l, r);
+            } else if self.ticks == 1 && !self.player.look.lean {
                 self.player.first_tick_done();
             }
             let r = match self.player.tick_first(&st, &mut col, &mut self.vu0, &inp) {
