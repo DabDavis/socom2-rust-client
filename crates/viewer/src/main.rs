@@ -79,6 +79,9 @@ struct Scene {
     boundary: Option<f32>,
     /// The next load is the mission's from the front end (DEPLOY): dyntex.rdr not read.
     from_menus: bool,
+    /// (lane pplayer8) DEPLOY's loadout, when the run came through the front end: the record-free
+    /// `--play`'s player takes UiVehicles[0]'s (UiCharType1) from it instead of [`PLAY_LOADOUT`].
+    deploy_loadout: Vec<ui::fe::Loadout>,
     /// The record's frame being drawn (`mission_fields`): its tick state.
     rec_frame: Option<mission::Frame>,
     /// The SEALs spawned into the world (`chars.rs`): None until the map's characters are read.
@@ -157,6 +160,7 @@ impl Scene {
             regions: u32::MAX,
             boundary: None,
             from_menus: false,
+            deploy_loadout: vec![],
             rec_frame: None,
             hud: hud::Hud::default(),
             aimaps: None,
@@ -341,9 +345,9 @@ impl Scene {
     /// (`aipose::created_parts`, the kit's first frame), the setup with no record
     /// (`Setup::load_created`), the kit `Kit::created`, and `Player::created` at LoadVehicles' place
     /// -- its first tick the run's first (held bit for bit to the records' frame 0 from the same
-    /// creation: `tests/play_record.rs` PLAY_START=created). STAND-IN, said: the loadout (the front
-    /// end's DEPLOY: [`PLAY_LOADOUT`], s20-weapon-4's kit line), and what `--play` already stands in
-    /// for (the player's targets).
+    /// creation: `tests/play_record.rs` PLAY_START=created). The loadout: DEPLOY's for UiVehicles[0]
+    /// (`deploy_loadout`, lane pplayer8: `--fe-script S --play`, `--fe --play`), else the documented
+    /// default [`PLAY_LOADOUT`] (`--mission` with no front end). STAND-IN, said: the player's targets.
     fn start_play_created(&mut self, mission: u32) -> Result<play::Play, String> {
         let db = map_name(&self.maps[self.map]).to_ascii_lowercase();
         let (seals, _, place, teams, rand) = self.computed_start(&db, mission)?;
@@ -360,7 +364,14 @@ impl Scene {
         let ch = self.chars.as_mut().ok_or("no characters in this map")?;
         let base = ch.current_type().ok_or("no character type's model in this world")?;
         let base_name = ch.cast.chars.types[base].name.clone();
-        let weapons: Vec<gamez::chars::Weapon> = PLAY_LOADOUT
+        // (lane pplayer8) DEPLOY's loadout for the player's entry (UiVehicles[0]: crew's UiCharType1) when the
+        // run came through the front end; else the documented default
+        let ids: Vec<u8> = match self.deploy_loadout.iter().find(|l| l.index == 0) {
+            Some(l) => l.weapons.iter().map(|w| w.0).collect(),
+            None => PLAY_LOADOUT.to_vec(),
+        };
+        eprintln!("[play] the loadout {ids:?} ({})", if self.deploy_loadout.is_empty() { "PLAY_LOADOUT: no DEPLOY" } else { "DEPLOY's" });
+        let weapons: Vec<gamez::chars::Weapon> = ids
             .iter()
             .map(|&id| wl.list.iter().find(|w| w.id == id).map(|w| (w.name.clone(), None, 0, 0)).ok_or("a loadout item zweapon.rdr lacks"))
             .collect::<Result<_, _>>()?;
@@ -377,7 +388,8 @@ impl Scene {
         sim::aipose::kit_first_frame(&mut parts, &made.items, &kitm, gear)?;
         parts.gear = gear;
         let world = self.world.as_ref().unwrap();
-        let mut setup = sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &parts, &[62, 16], &model)?;
+        let kit_ids: Vec<i32> = made.items.iter().map(|&i| i as i32).collect();
+        let mut setup = sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, &db, &parts, &kit_ids, &model)?;
         setup.kit_weapons = kit_weapons(&self.ovl, &wl);
         let items: Vec<(sim::kit::KitWeapon, i32, i32)> = made
             .items
@@ -1781,12 +1793,30 @@ fn main() {
     let pos = |k: &str| args.iter().position(|a| a == k);
     // lane pplayer2: `--mission DB --play` plays the player from the mission's computed start (the window's
     // or --bench's loop), not the headless DEPLOY frames
-    let play_mission: Option<u32> = (pos("--mission").is_some() && args.iter().any(|a| a == "--play")).then(|| {
+    // (lane pplayer8) `--fe-script SCRIPT --play [--bench N]`: the front end run headless to its DEPLOY, then
+    // the record-free --play in DEPLOY's mission with DEPLOY's loadout (the player's: UiVehicles[0])
+    let fe_deploy: Option<(String, Vec<ui::fe::Loadout>)> = (pos("--fe-script").is_some() && args.iter().any(|a| a == "--play")).then(|| {
+        let out = pos("--out")
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
+        let script = args.get(pos("--fe-script").unwrap() + 1).expect("--fe-script SCRIPT");
+        match fe::script(&iso_path, script, &out) {
+            Ok(ui::fe::Outcome::Deploy { mission: Some(m), loadout }) => {
+                let map = String::from_utf8_lossy(&m).to_ascii_uppercase();
+                eprintln!("[fe] DEPLOY {map}: {} loadouts {:?}", loadout.len(), loadout.iter().map(|l| (l.index, l.weapons.iter().map(|w| w.0).collect::<Vec<_>>())).collect::<Vec<_>>());
+                (map, loadout)
+            }
+            Ok(o) => panic!("[fe] the script ended without a mission's DEPLOY: {o:?}"),
+            Err(e) => panic!("{e}"),
+        }
+    });
+    let play_mission: Option<u32> = ((pos("--mission").is_some() || fe_deploy.is_some()) && args.iter().any(|a| a == "--play")).then(|| {
         std::env::var("SOCOM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
         })
     });
-    if pos("--fe-script").is_some() || pos("--mission-from").is_some() || (pos("--mission").is_some() && play_mission.is_none()) {
+    if (pos("--fe-script").is_some() && fe_deploy.is_none()) || pos("--mission-from").is_some() || (pos("--mission").is_some() && play_mission.is_none()) {
         let out = pos("--out")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
@@ -1914,9 +1944,10 @@ fn main() {
         })
         .map(|(_, a)| a.clone());
     let front_end = args.iter().any(|a| a == "--fe") || (named.is_none() && pos("--shot").is_none() && pos("--bench").is_none());
-    let map = match pos("--mission").filter(|_| play_mission.is_some()) {
-        Some(i) => args.get(i + 1).expect("--mission DB").to_ascii_uppercase(),
-        None => named.unwrap_or("MP1".into()),
+    let map = match (pos("--mission").filter(|_| play_mission.is_some()), &fe_deploy) {
+        (_, Some((m, _))) => m.clone(),
+        (Some(i), None) => args.get(i + 1).expect("--mission DB").to_ascii_uppercase(),
+        (None, None) => named.unwrap_or("MP1".into()),
     };
     if let Some(i) = pos("--shot") {
         let (cj, out) = (
@@ -2039,6 +2070,11 @@ fn main() {
             .unwrap_or_else(|| if play_mission.is_some() { PathBuf::new() } else { play::default_seed() });
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+        if let Some((_, l)) = &fe_deploy {
+            // as the headless DEPLOY: LoadThreadEntry's doSetupBuffers reads no dyntex.rdr
+            s.from_menus = true;
+            s.deploy_loadout = l.clone();
+        }
         s.load(&map).unwrap_or_else(|e| panic!("{e}"));
         let mut p = s.start_play(&seed, play_mission).unwrap_or_else(|e| panic!("[play] {e}"));
         let mut t = Times::default();
@@ -2191,7 +2227,16 @@ fn main() {
             // (lane pplayer7) `--mission` with no `--seed`: no record (an empty path)
             .unwrap_or_else(|| if play_mission.is_some() { PathBuf::new() } else { play::default_seed() })
     });
-    window::run(iso_path, map, grey, texmgr, front_end && play.is_none(), play, play_mission);
+    // (lane pplayer8) `--fe --play`: the front end first, its DEPLOY starts the record-free --play with
+    // DEPLOY's loadout (the seed SOCOM_SEED's, else the clock's)
+    let fe_play = args.iter().any(|a| a == "--fe") && args.iter().any(|a| a == "--play") && pos("--seed").is_none();
+    let play_mission = play_mission.or_else(|| fe_play.then(|| {
+        std::env::var("SOCOM_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
+        })
+    }));
+    let play = if fe_play { Some(PathBuf::new()) } else { play };
+    window::run(iso_path, map, grey, texmgr, (front_end && play.is_none()) || fe_play, play, play_mission);
 }
 
 /// (lane pplayer2) The kit's weapons: zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10).
@@ -2395,7 +2440,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             }
             match out {
                 ui::fe::Outcome::Continue => {}
-                ui::fe::Outcome::Deploy { mission, .. } => {
+                ui::fe::Outcome::Deploy { mission, loadout } => {
                     let map = mission.map(|m| String::from_utf8_lossy(&m).into_owned()).unwrap_or_else(|| self.map.clone());
                     eprintln!("[fe] DEPLOY: {map}");
                     self.fe = None;
@@ -2405,6 +2450,14 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     match s.load(&map) {
                         Ok(c) => self.cam = c,
                         Err(e) => eprintln!("{map}: {e}"),
+                    }
+                    // (lane pplayer8) `--fe --play`: the record-free play with DEPLOY's loadout
+                    if let Some(seed) = self.play_seed.clone() {
+                        s.deploy_loadout = loadout;
+                        match s.start_play(&seed, self.play_mission) {
+                            Ok(p) => self.play = Some(p),
+                            Err(e) => eprintln!("[play] not started: {e}"),
+                        }
                     }
                     // (a map picked later is loaded as a mission's own)
                     s.from_menus = false;
@@ -2687,7 +2740,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             if self.fe.is_none() {
                 self.cam = scene.load(&self.map).unwrap_or_else(|e| panic!("{e}"));
             }
-            if let Some(seed) = &self.play_seed {
+            if let Some(seed) = self.play_seed.as_ref().filter(|_| self.fe.is_none()) {
                 match scene.start_play(seed, self.play_mission) {
                     Ok(p) => self.play = Some(p),
                     Err(e) => eprintln!("[play] not started: {e}"),
