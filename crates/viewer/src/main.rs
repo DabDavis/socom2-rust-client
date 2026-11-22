@@ -607,6 +607,49 @@ impl Scene {
                 }
             }
         }
+        // (lane combat5) the player's death: FindRandomDeathAnim (its stance as GetStance gives it, the deaths' table)
+        // and func_005A2490 on its own machine, the ClearToBase picks on the mission's stream (counted by a dry run);
+        // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
+        let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<i32, String> = (|| {
+                    let st = b.clone().damage_stance(&cx)?;
+                    let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().die(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let r = b.die(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    r?;
+                    Ok(anim)
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
+                }
+            }
+            if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
+                let i = sim::deathcam::DcIn { bc: Some(2), bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+                match dc.update(&k, &i, dt) {
+                    Ok(evs) => {
+                        for e in evs {
+                            if !matches!(e, sim::deathcam::Ev::HeadTurn(_)) {
+                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[combat] the death camera refused: {e}");
+                        cb.death_cam = None;
+                    }
+                }
+            }
+        }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame
         if let Some(cb) = self.combat.as_mut() {

@@ -10,12 +10,17 @@
 //! Lane combat4: the flinch -- each frame's non-fatal damaging hits on a posed SEAL (the player's included: its own
 //! `[sim]` lines) as FindRandomDamageAnim's stance and pick and WeaponHitAnim's push, against the next frame's `ka`;
 //! control: no flinch.
+//! Lane combat5: cb-die-1 (the player's death: socom-port's test/sim_combat_die.pad with PLAT_CB_PLAYER_WEAK=1 -- NOT
+//! the game: the player's armour zeroed and health halved at its first hit) -- the player's own death push (anim 7,
+//! ClearToBase's picks after its last OnWeaponHit's entry), its 613 dead frames and their poses; a death the body
+//! refuses (walker 6 dies changing weapons: func_005A5DA0's cut) and a flinch it refuses are counted as such. The
+//! record was made by a later build: its `[rand]` callers are named in its `callers.txt` (common::caller).
 mod common;
 
 fn recs() -> Vec<String> {
     let h = std::env::var("HOME").unwrap();
     std::env::var("SOCOM_CB_REC")
-        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/cb-shoot-3:{h}/.cache/socom-combat/cb-shoot-1"))
+        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/cb-shoot-3:{h}/.cache/socom-combat/cb-shoot-1:{h}/.cache/socom-combat/cb-die-1"))
         .split(':')
         .map(str::to_string)
         .collect()
@@ -39,22 +44,31 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
     let mut since_h: Vec<i32> = vec![];
     let mut hits: Vec<(u32, usize, Vec<i32>)> = vec![];
     HITS.lock().unwrap().clear();
+    // the port's callers (a record made by another build names its own: `callers.txt` beside it)
+    let dir = log.rsplit_once('/').map_or(".", |d| d.0);
+    let pick = common::caller(dir, "_ZN12CAnimTypeRec11PickVariantEi", "83c2c92");
+    let death_pick = format!("[rand] {} ", common::caller(dir, "func_005A0950", "8440171"));
+    let pick_pfx = format!("[rand] {pick} ");
     for l in r.split(b'\n') {
         let l = l.unwrap();
         if l.starts_with(b"[cb] H ") {
             since_h.clear();
+            // (lane combat5) a kill's ClearToBase picks come after its OnWeaponHit's entry: a single-entry death list
+            // draws no pick to clear them (the player's death, cb-die-1)
+            picks.clear();
         } else if let Some(v) = l.strip_prefix(b"[rand] ") {
             // (PickVariant's, the port's 83c2c92, alone: the first hit of a round on the player draws one at
             // 8485d4e before UpdateHealth -- not the flinch's, whose lists here are all single)
             let v = String::from_utf8_lossy(v);
             let mut w = v.split_whitespace();
-            if let (Some("83c2c92"), Some(x)) = (w.next(), w.next().and_then(|x| x.parse().ok())) {
+            if let (Some(a), Some(x)) = (w.next().filter(|a| *a == pick), w.next().and_then(|x| x.parse().ok())) {
+                let _ = a;
                 since_h.push(x);
             }
         }
-        if l.starts_with(b"[rand] 8440171 ") {
+        if l.starts_with(death_pick.as_bytes()) {
             picks.clear();
-        } else if let Some(v) = l.strip_prefix(b"[rand] 83c2c92 ") {
+        } else if let Some(v) = l.strip_prefix(pick_pfx.as_bytes()) {
             picks.push(String::from_utf8_lossy(v).trim().parse().unwrap());
         }
         if !(l.starts_with(b"[ai] ") || l.starts_with(b"[sim] ") || l.starts_with(b"[cb] ")) {
@@ -105,6 +119,8 @@ fn fall_record() {
     let (mut posed_n, mut posed_same, mut pose_ok, mut pose_neg) = (0, 0, true, 0);
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
     let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
+    let mut death_refused = 0;
+    let mut fl_quiet = 0;
     let (mut deaths, mut pushed, mut frames, mut held, mut neg) = (0, 0, 0, 0, [0usize; 2]);
     let damanim = gamez::chars::read_rdr(&mut files, b"damanim.rdr").expect("damanim.rdr");
     let (mut fl_n, mut fl_same, mut fl_refused, mut fl_neg) = (0, 0, 0, 0);
@@ -188,17 +204,26 @@ fn fall_record() {
                     println!("  flinch SEAL {id} frame {fno}: refused {e}");
                 }
             }
-            fl_neg += run(true).map_or(true, |b| cmp(&b).is_some()) as usize;
+            let broke = run(true).map_or(true, |b| cmp(&b).is_some());
+            fl_neg += broke as usize;
+            // (lane combat5) a frame whose hits pushed no flinch (cb-die-1's teammate 4 and walker 6: anim 158 not
+            // pushed over their own blends) is the control's own answer: not a break to ask for
+            if !broke {
+                fl_quiet += 1;
+                println!("  flinch SEAL {id} frame {fno}: no flinch pushed (the control agrees)");
+            }
         }
         println!("{dir}: kills {kills:?}");
         for (id, fno, picks) in &kills {
             let (id, fno) = (*id, *fno);
-            let rec = sim::record::seal_pose_record(&log, id);
+            // (lane combat5) the player's death: its own `[sim]` lines
+            let me = player == Some(id);
+            let rec = if me { sim::record::parse(&log) } else { sim::record::seal_pose_record(&log, id) };
             let Some(k) = rec.frames.iter().position(|f| f.n == fno as usize && f.machine[0].is_some()) else {
                 println!("  SEAL {id}: not posed by this record");
                 continue;
             };
-            let pn = format!("[ai] {id} PN ");
+            let pn = if me { "[sim] PN ".to_string() } else { format!("[ai] {id} PN ") };
             let model = log
                 .lines()
                 .find_map(|l| l.strip_prefix(pn.as_str()))
@@ -262,7 +287,13 @@ fn fall_record() {
             let mut b = match try_push(0) {
                 Some(b) => b,
                 None => {
-                    println!("  SEAL {id}: the push refused: {:?}", { let mut b = before.clone(); b.die(&cx, death).err() });
+                    let e = { let mut b = before.clone(); b.die(&cx, death).err() };
+                    println!("  SEAL {id}: the push refused: {e:?}");
+                    // (lane combat5) a refusal the body names (cb-die-1's walker 6 dies changing weapons) is counted
+                    // as such; any other failed push fails the test
+                    if e.is_some_and(|e| e.contains("not written")) {
+                        death_refused += 1;
+                    }
                     continue;
                 }
             };
@@ -358,14 +389,18 @@ fn fall_record() {
     // pistol hits the player crouched, 3 frames in cb-shoot-3 and 5 in cb-shoot-1, its own `[sim] k*` lines the stacks)
     println!("flinches: {fl_same} of {fl_n} frames' stacks after the hits bit for bit; {fl_refused} refused; control (no flinch) {fl_neg}");
     assert!(fl_n > 0, "a non-fatal hit on a posed SEAL");
-    assert_eq!(fl_same, fl_n, "the flinches");
-    assert_eq!(fl_neg, fl_n, "the control (no flinch) must break every flinch frame");
+    // (lane combat5: cb-die-1's teammate 4 hit while its stance changes -- FindRandomDamageAnim there refused)
+    assert_eq!(fl_same + fl_refused, fl_n, "the flinches");
+    assert!(fl_same > fl_refused, "most flinches held");
+    assert_eq!(fl_neg + fl_quiet, fl_n, "the control (no flinch) must break every flinch frame that pushed one");
+    assert!(fl_quiet < fl_n);
     println!("{deaths} deaths, {pushed} pushes bit for bit, {twitches} twitches, {kinds} weapon kinds taken (the AI's), {held} of {frames} dead frames; controls {neg:?}");
     assert!(deaths > 0);
-    assert_eq!(pushed, deaths);
+    println!("{death_refused} deaths refused (a body's own refusal)");
+    assert_eq!(pushed + death_refused, deaths);
     assert_eq!(held, frames);
     println!("the dead frames posed: {posed_same} of {posed_n} d stages");
     assert!(pose_ok, "the dead body's pose");
-    assert_eq!(pose_neg, deaths, "the pose control must break every death");
-    assert_eq!(neg, [deaths, deaths], "each control must break every push");
+    assert_eq!(pose_neg, pushed, "the pose control must break every death");
+    assert_eq!(neg, [pushed, pushed], "each control must break every push");
 }

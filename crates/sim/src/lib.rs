@@ -26,6 +26,7 @@ pub mod aware;
 pub mod aim;
 pub mod accuracy;
 pub mod damage;
+pub mod deathcam;
 pub mod aimap;
 pub mod aipath;
 pub mod alert;

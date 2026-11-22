@@ -14,7 +14,7 @@ use sim::damage::{self, Health, Shot, Victim};
 fn recs() -> Vec<String> {
     let h = std::env::var("HOME").unwrap();
     std::env::var("SOCOM_CB_REC")
-        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/cb-shoot-3/run.log:{h}/.cache/socom-combat/cb-shoot-1/run.log"))
+        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/cb-shoot-3/run.log:{h}/.cache/socom-combat/cb-shoot-1/run.log:{h}/.cache/socom-combat/cb-die-1/run.log"))
         .split(':')
         .map(str::to_string)
         .collect()
