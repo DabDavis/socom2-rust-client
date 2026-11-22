@@ -3843,6 +3843,9 @@ impl Mission {
             if let Some(a) = self.z.get_anim(n.as_bytes())
                 && self.z.activate(&mut host, a, args).is_some()
             {
+                if let Some(f) = host.free.as_mut() {
+                    f.started(&n);
+                }
                 *host.stats.activated.entry(n).or_default() += 1;
             }
         }
