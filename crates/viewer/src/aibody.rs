@@ -197,6 +197,45 @@ impl Scene {
         Ok(())
     }
 
+    /// (lane combat4) a non-fatal damaging hit at `where_` on the living SEAL `name`: FindRandomDamageAnim offline
+    /// (`Body::damage_stance`, `DeathAnims::pick_damage` -- its `rand() % n` on the mission's stream) and WeaponHitAnim's
+    /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
+    /// `sim/tests/fall_record.rs` (the player's flinches in cb-shoot-3/1). Ok(the anim pushed, or none).
+    pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, draw: &mut dyn FnMut() -> i32) -> Result<Option<i32>, String> {
+        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
+        let motion = ch.cast.motion.clone().ok_or("no motion")?;
+        let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
+        if b.seals[i].dead {
+            return Err("a flinch on a body already fallen".into());
+        }
+        let child = b.seals[i].child;
+        let k = ch.seals.iter().position(|(p, _, _)| p.child == child).ok_or("its SEAL gone")?;
+        let ty = ch.seals[k].0.seal.ty;
+        let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+        let mut m = b.seals[i].prev.machine[3].clone().ok_or("the body's last stack not computed")?;
+        let anim;
+        {
+            let cx = ctx(b, &motion, set);
+            let st = m.damage_stance(&cx)?;
+            anim = da.pick_damage(where_, st, draw);
+            if anim == -1 {
+                return Ok(None);
+            }
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            m.clone().flinch(&cx, anim)?;
+            let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+            let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(m.weapon_id, &v));
+            let pushed = m.flinch(&cx, anim);
+            *cx.draws.borrow_mut() = None;
+            if !pushed? {
+                return Ok(None);
+            }
+        }
+        b.seals[i].prev.machine[3] = Some(m);
+        Ok(Some(anim))
+    }
+
     /// A frame of the AI SEALs' bodies at `dt`: each ticked on from its last frame when the AI's frame is known
     /// (`ai`: by the SEAL's name; `None` -- the AI not run -- refuses the SEAL, its body holding where it is).
     pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Result<AiFrame, String>) {

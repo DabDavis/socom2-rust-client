@@ -68,10 +68,13 @@ pub struct Combat {
     pub deaths: Vec<Death>,
     /// (lane combat3) the deaths whose body has been given its fall (`Scene::ai_body_die`).
     pub fallen: usize,
+    /// (lane combat4) the non-fatal damaging hits not yet given their flinch (`Scene::ai_body_flinch`): the
+    /// free-walk index and UpdateHealth's damage location, in the hits' order.
+    pub flinches: Vec<(usize, usize)>,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
     /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
-    death_anims: Option<damage::DeathAnims>,
+    pub death_anims: Option<damage::DeathAnims>,
     /// zwep::personMaterialId's name (OVL1 0x3FD328).
     person_name: Vec<u8>,
     pub refused: std::collections::BTreeMap<String, usize>,
@@ -144,6 +147,7 @@ impl Combat {
             pending: vec![],
             unperturbed: 0,
             deaths: vec![],
+            flinches: vec![],
             fallen: 0,
             noises: vec![],
             death_anims: animsets.and_then(|a| {
@@ -396,6 +400,10 @@ impl Combat {
                         // lane ai11: the SEAL's m_health for the walk's AI commands (ai::PARAM's health test)
                         if let Some(f) = mz.free.as_mut() {
                             f.health.insert(i, v.health.health);
+                        }
+                        // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
+                        if let (true, Some(damage::Anim::Damage(w))) = (v.health.alive, o.update.and_then(|u| u.anim)) {
+                            self.flinches.push((i, w));
                         }
                         if alive && !v.health.alive {
                             let name = mz

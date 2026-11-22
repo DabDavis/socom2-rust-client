@@ -496,6 +496,22 @@ impl Scene {
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz);
         }
+        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
+        if let Some(mut cb) = self.combat.take() {
+            for (i, w) in std::mem::take(&mut cb.flinches) {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let mut mz = self.mz.take().unwrap();
+                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
+                self.mz = Some(mz);
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
+                }
+            }
+            self.combat = Some(cb);
+        }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame
         if let Some(cb) = self.combat.as_mut() {
