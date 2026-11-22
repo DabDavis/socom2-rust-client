@@ -28,6 +28,7 @@ pub mod damage;
 pub mod aimap;
 pub mod aipath;
 pub mod alert;
+pub mod avoid;
 pub mod blend;
 pub mod body;
 pub mod camera;

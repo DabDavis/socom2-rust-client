@@ -462,7 +462,7 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
     };
     let refuse_push = |kind: i32| -> Result<bool, &'static str> {
         Err(if kind == crate::tick::AVOID {
-            "func_00556370's push of AI_STATE_AVOID (CAiSAvoid: not written record-free)"
+            "func_00556370's push of AI_STATE_AVOID (sim::avoid holds CAiSAvoid to the meets; the follower's stack under it -- FOLLOW covered and restored, mode 4 to GOAL_AVOID -- not carried)"
         } else {
             "func_00556370's push of AI_STATE_PATHRECOVER (CAiSPathRecover: not written record-free)"
         })
