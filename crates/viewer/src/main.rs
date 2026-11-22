@@ -2307,6 +2307,7 @@ fn main() {
         // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
         let skip_cam = args.iter().any(|a| a == "--skip-cam");
         let mut cam_frames = 0u32;
+        let (mut cycle, mut pop_frames) = (0u32, 0u32);
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
             if skip_cam {
@@ -2315,8 +2316,16 @@ fn main() {
                     pad.down[9] = true;
                 }
             }
-            if full {
-                let c = k % 1600;
+            // (lane pworld11) a pop-up up (the world paused): cross tapped every half second (hudTickScorePopup closes it
+            // on cross rising past ForceOpenTime), the cycle held until it closes
+            let popup_up = full && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
+            pop_frames = if popup_up { pop_frames + 1 } else { 0 };
+            if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
+                pad.down[9] = true;
+            }
+            if full && !popup_up {
+                let c = cycle % 1600;
+                cycle += 1;
                 let tap = |at: u32| c >= at && c < at + 3;
                 match c {
                     0..=179 => pad.raw[1] = 0,
