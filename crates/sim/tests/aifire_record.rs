@@ -61,6 +61,9 @@ struct Count {
     af_same: usize,
     af_neg: usize,
     by_id: std::collections::BTreeMap<u32, usize>,
+    wo: usize,
+    wo_same: usize,
+    wo_neg: usize,
 }
 
 #[test]
@@ -73,6 +76,8 @@ fn aifire_record() {
         overlay::overlays_cached(&mut d, overlay::cache_dir().as_deref()).expect("the overlays")
     };
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
+    // func_0055F0A0's row: data_0064FE60[difficulty][0] (OVL2, eight floats a row)
+    let row = |d: u32| f32::from_le_bytes(ovl.zsealetc.at(0x0064_FE60 + d * 32, 4).unwrap().try_into().unwrap());
     let mut total = Count::default();
     for dir in recs() {
         let log = format!("{dir}/run.log");
@@ -86,6 +91,7 @@ fn aifire_record() {
         let mut draws: Vec<i32> = vec![];
         let mut last_am: Option<[f32; 3]> = None;
         let mut pending: Option<Ap> = None;
+        let mut fp_line: Option<String> = None;
         for l in r.split(b'\n') {
             let l = l.unwrap();
             if let Some(v) = l.strip_prefix(b"[rand] ") {
@@ -95,6 +101,62 @@ fn aifire_record() {
                 draws.push(w.next().unwrap().parse().unwrap());
                 if draws.len() > 64 {
                     draws.drain(..32);
+                }
+                continue;
+            }
+            if l.starts_with(b"[ai] ") && (l.windows(4).any(|w| w == b" Fp ") || l.windows(4).any(|w| w == b" Fq ")) {
+                let s = String::from_utf8_lossy(&l).into_owned();
+                let t: Vec<&str> = s.split_whitespace().collect();
+                if t[2] == "Fp" {
+                    fp_line = Some(s.clone());
+                    continue;
+                }
+                let Some(fps) = fp_line.take() else { continue };
+                let p: Vec<&str> = fps.split_whitespace().collect();
+                let fl = u32::from_str_radix(after(&p, "fl")[0], 16).unwrap();
+                // func_0055F0A0 ran this tick: 0x200000 on, the parameters not held (0x4000000), not thrown or a rocket
+                if fl & 0x200000 == 0 || fl & 0x40C0000 != 0 {
+                    continue;
+                }
+                let mut fpar = aifire::FireParams {
+                    flags: (fl & 0xFFFF) | 0x10000,
+                    target_pos: v3(after(&p, "tp")),
+                    target_vel: v3(after(&p, "tv")),
+                    ..Default::default()
+                };
+                // (setup's own bits for an automatic or a launcher: 0x20000/0x40 -- none here, else the flags differ)
+                fpar.flags &= !0x40;
+                let dif: u32 = after(&t, "dif")[0].parse().unwrap();
+                let s4 = after(&t, "s4")[0] == "1";
+                let si = aifire::SpreadIn {
+                    weapon_acc: if s4 { 1.0 } else { hexf(after(&t, "wa")[0]) },
+                    row: row(dif),
+                    navy: false,
+                    target_down: false,
+                    acc_factor: hexf(after(&t, "af")[0]),
+                };
+                let from = v3(after(&t, "fr"));
+                let fv = v3(after(&t, "fv"));
+                let mv = hexf(after(&t, "mv")[0]);
+                c.wo += 1;
+                let mut a = fpar;
+                let ok = aifire::work_out(&mut a, from, fv, mv, Some(&si));
+                let same = ok == Ok(true)
+                    && a.flags == fl
+                    && bits(a.look_dir_w) == bits(v3(after(&p, "lk")))
+                    && bits(a.aim_point_w) == bits(v3(after(&p, "ap")))
+                    && a.dist.to_bits() == hexf(after(&p, "di")[0]).to_bits()
+                    && a.spread.to_bits() == hexf(after(&p, "sp")[0]).to_bits();
+                if same {
+                    c.wo_same += 1;
+                } else if c.wo - c.wo_same <= 5 {
+                    println!("work_out differs: {ok:?} {:x} {:?} {:?} {} {} | {fps} | {s}", a.flags, a.look_dir_w, a.aim_point_w, a.dist, a.spread);
+                }
+                // control: not led (flag 2 dropped)
+                let mut b = aifire::FireParams { flags: fpar.flags & !2, ..fpar };
+                let _ = aifire::work_out(&mut b, from, fv, mv, Some(&si));
+                if bits(b.aim_point_w) != bits(v3(after(&p, "ap"))) {
+                    c.wo_neg += 1;
                 }
                 continue;
             }
@@ -220,11 +282,16 @@ fn aifire_record() {
         total.af += c.af;
         total.af_same += c.af_same;
         total.af_neg += c.af_neg;
+        total.wo += c.wo;
+        total.wo_same += c.wo_same;
+        total.wo_neg += c.wo_neg;
     }
     println!(
         "ModifyAimDir {}/{} bit for bit ({} wide; control the wide count ignored breaks {}); the vector in {}/{} ({} from the aim point; control m_aim_dir always breaks {}); the round's direction {}/{} (control no turn back breaks {})",
         total.am_same, total.am, total.am_wide, total.am_neg, total.ap_in, total.ap, total.ap_point, total.ap_neg, total.af_same, total.af, total.af_neg
     );
+    println!("func_0055F0A0 (the lead, the look, the aim point, the distance, the spread, the flags) {}/{} (control not led breaks {})", total.wo_same, total.wo, total.wo_neg);
+    assert_eq!(total.wo_same, total.wo);
     assert_eq!(total.am_same, total.am);
     assert_eq!(total.ap_in, total.ap);
     assert_eq!(total.af_same, total.af);

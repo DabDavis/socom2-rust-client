@@ -205,17 +205,20 @@ pub fn setup(p: &mut FireParams, item: u8, fire_mode: i32, pos: P, vel: P, flags
 }
 
 /// func_0055ECC0's straight shot (OVL2 0x55ECC0, flag 0x20000 clear): from the SEAL's target spot (`GetTargetPosW`)
-/// at the target's spot -- led under flag 2 (CAi::LeadTargetG: refused) --, the look along it, the aim point the
+/// at the target's spot -- led under flag 2 ([`lead_target_g`] with the SEAL's m_velW and the weapon's muzzle
+/// velocity) --, the look along it, the aim point the
 /// spot, the model's aim down -z, flags 0xC00000 then 0x1000000 (item 11: 0x2000000 set, 0x800000 cleared), the
 /// distance. A lob (0x20000) refused.
-pub fn straight(p: &mut FireParams, from: P) -> R<bool> {
-    if p.flags & 2 != 0 {
-        return Err("func_0055ECC0's lead (CAi::LeadTargetG, flag 2: not written)");
-    }
+pub fn straight(p: &mut FireParams, from: P, from_vel: P, muzzle: f32) -> R<bool> {
     if p.flags & 0x20000 != 0 {
         return Err("func_0055ECC0's lob (flag 0x20000: the arc, not written)");
     }
-    let target = p.target_pos;
+    let target = if p.flags & 2 != 0 {
+        // (no meeting: `target` is the stack's leftovers in the game -- refused)
+        lead_target_g(from, from_vel, muzzle, p.target_pos, p.target_vel).ok_or("func_0055ECC0's lead met no root (the target left unset)")?
+    } else {
+        p.target_pos
+    };
     let d = [target[0] - from[0], target[1] - from[1], target[2] - from[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let dn = if len != 0.0 {
@@ -234,6 +237,31 @@ pub fn straight(p: &mut FireParams, from: P) -> R<bool> {
         p.flags = (p.flags & !0x800000) | 0x2000000;
     }
     Ok(true)
+}
+
+fn dot(a: P, b: P) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// CAi::LeadTargetG (ai/ai_util.cpp): where to aim from `a` moving at `b` with a shot of speed `t` to meet `c` moving
+/// at `d` -- the two over the time as velocities, the meeting a root of their quadratic; None without one (t 0, or
+/// `1 - v.v <= 0`).
+pub fn lead_target_g(a: P, b: P, t: f32, c: P, d: P) -> Option<P> {
+    if t == 0.0 {
+        return None;
+    }
+    let inv = 1.0f32 / t;
+    let w = [(c[0] - a[0]) * inv, (c[1] - a[1]) * inv, (c[2] - a[2]) * inv];
+    let u = [d[0] - b[0], d[1] - b[1], d[2] - b[2]];
+    let v = [u[0] * inv, u[1] * inv, u[2] * inv];
+    let k = 1.0 - dot(v, v);
+    if k <= 0.0 {
+        return None;
+    }
+    let vw = dot(v, w);
+    let s = (vw + (k * dot(w, w) + vw * vw).sqrt()) / k;
+    let v = [u[0] * s, u[1] * s, u[2] * s];
+    Some([c[0] + v[0], c[1] + v[1], c[2] + v[2]])
 }
 
 /// What func_0055F0A0's spread reads: the weapon's accuracy at the distance (CAiWepHint::GetWeaponAccuracy, or 1
@@ -275,7 +303,7 @@ pub fn accuracy_factor(d4: f32, stance: u8, vel_w: P, m70c: f32) -> f32 {
 
 /// func_0055F0A0 (OVL2 0x55F0A0) on a held-off shot (flag 0x4000000 clear): the straight shot worked out, flag
 /// 0x200000 set and the timeout cleared, the spread; whether 0x200000 is on. `from` the SEAL's GetTargetPosW.
-pub fn work_out(p: &mut FireParams, from: P, si: Option<&SpreadIn>) -> R<bool> {
+pub fn work_out(p: &mut FireParams, from: P, from_vel: P, muzzle: f32, si: Option<&SpreadIn>) -> R<bool> {
     if p.flags & 0x4000000 == 0 {
         if p.flags & 0x40000 != 0 {
             return Err("func_0055F0A0's throw (ComputeThrowFireParams: not written)");
@@ -283,7 +311,7 @@ pub fn work_out(p: &mut FireParams, from: P, si: Option<&SpreadIn>) -> R<bool> {
         if p.flags & 0x80000 != 0 {
             return Err("func_0055F0A0's rocket (func_0055EBE0 with the trigger let go twice: not wired)");
         }
-        if straight(p, from)? {
+        if straight(p, from, from_vel, muzzle)? {
             if p.flags & 0x2000000 != 0 && p.look_dir_w[1] != 0.0 {
                 p.look_dir_w[1] = 0.0;
                 let l = (p.look_dir_w[0] * p.look_dir_w[0] + p.look_dir_w[2] * p.look_dir_w[2]).sqrt();
