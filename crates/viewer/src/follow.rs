@@ -101,6 +101,7 @@ impl Scene {
         let mut aws_out = None;
         // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
         let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
+        let mut pushes_out: (Vec<usize>, u32) = (vec![], 0);
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -217,7 +218,7 @@ impl Scene {
                 if !live.attack.contains_key(&j)
                     && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
                 {
-                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), fired: false, last_shots: 0 });
+                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0 });
                 }
                 {
                     let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&k| (k, None)).collect());
@@ -261,6 +262,12 @@ impl Scene {
                         },
                     );
                     goals_out.push((j, goal));
+                    // (lane ai22) the AI's Tick later this frame: DecayTick(&m_dicipline) (asleep, dozing or refused: no Tick)
+                    if !k.snoozing && k.refused.is_none()
+                        && let Some(gk) = gate_k.as_ref()
+                    {
+                        live.dicipline_tick(j, navy, gk, dt);
+                    }
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
                     }
@@ -466,6 +473,7 @@ impl Scene {
             }
             live.rays_post_tick();
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
+            pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
             aws_out = Some((aws, rnd.into_inner()));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
@@ -480,6 +488,14 @@ impl Scene {
                 for (j, a) in aws {
                     if let Some(Some(k)) = f.ctls.get_mut(j) {
                         k.aware = a;
+                    }
+                }
+                // (lane ai22) AttackTick's TARGET pushes on the controllers (before the goal its cone wrote after them)
+                for &j in &pushes_out.0 {
+                    let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    match f.target_push(j) {
+                        Ok(p) => eprintln!("[ai22] {name}: frame {}: PushAiState(TARGET) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                        Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState(TARGET) refused: {e}", pushes_out.1),
                     }
                 }
                 for (j, g) in goals_out {
@@ -1027,8 +1043,8 @@ impl Scene {
                     }
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}); stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (TARGET pushed {}; func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}); stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate_push, l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_refused, l.attack_unapplied
                 );
             }
         }

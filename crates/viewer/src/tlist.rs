@@ -81,6 +81,9 @@ pub(crate) struct Live {
     pub attack: std::collections::BTreeMap<usize, Attack>,
     /// (lane ai18) the AIs whose AttackTick stopped being computed (sticky): the game's stream then lacks its draws
     pub attack_refused: std::collections::BTreeMap<usize, String>,
+    /// (lane ai22) the TARGET pushes AttackTick made this frame (CanPushAiState allowed them): applied to the controllers
+    /// after the sensing pass (`Free::target_push`), before the AIs' Ticks
+    pub target_pushes: Vec<usize>,
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
     /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
@@ -90,6 +93,8 @@ pub(crate) struct Live {
     /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go); (lane ai20) the cone tested, the
     /// cone failed (the trigger let go), the tail run
     pub attack_counts_gate: [usize; 4],
+    /// (lane ai22) TARGET pushes made
+    pub attack_counts_gate_push: usize,
     /// (lane ai21) the tail run, FireWhenReady answered true, WillFireWeapon true (AttackTick fired)
     pub attack_counts_tail: [usize; 3],
     /// (lane aibody7) the player's own sightings
@@ -133,9 +138,9 @@ pub(crate) struct Attack {
     pub tr: sim::airand::Trigger,
     pub spray: f32,
     pub fire: sim::aifire::FireParams,
-    /// (lane ai21) AttackTick's WillFireWeapon answered true once: m_dicipline multiplied (data_0064FE28) -- its
-    /// decay toward 1 not carried, so GetAccuracyFactor's m_70c is refused from then on
-    pub fired: bool,
+    /// (lane ai22) m_dicipline (CAiDecay at 0x70c: the constructor's 1, goal 1, linear): AttackTick's shot multiplies it
+    /// (data_0064FE28), CSealCtrlAi::Tick's DecayTick runs it back ([`Live::dicipline_tick`]); GetAccuracyFactor's m_70c
+    pub dicipline: sim::aware::Decay,
     /// (lane ai21) the body's kit's pulls already turned into rounds
     pub last_shots: u32,
 }
@@ -749,7 +754,16 @@ impl Live {
                 own_rec: None,
             };
             if sim::stack::can_push(kind, 0, st, &pi, || sim::stack::own_can_push(top, kind, pi.script))? {
-                return Err(format!("the {} push allowed: that state's Begin/Tick not live", if target { "TARGET" } else { "PURSUE" }));
+                if !target {
+                    return Err("the PURSUE push allowed: CAiSPursue's Begin/Tick not live".into());
+                }
+                // (lane ai22) PushAiState(TARGET, 0): the push's own words on the controller after this pass
+                // (`Free::target_push`); here the two signals' ClearGoal(GOAL_NONE) (SIGNAL_2 to the top, SIGNAL_0 to the
+                // target) on the goal the cone writes next
+                let g = i.goal.as_deref_mut().ok_or("the TARGET push's ClearGoal: the controller's goal not handed")?;
+                sim::goal::clear_goal(g, 0);
+                self.target_pushes.push(census);
+                self.attack_counts_gate_push += 1;
             }
         }
         if !g.fire {
@@ -800,9 +814,7 @@ impl Live {
         let muzzle = i.muzzle.and_then(|m| m(w.id)).ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
         let a = self.attack.get_mut(&census).ok_or("the tail: the AI's trigger words")?;
         let (mut fire, mut tr) = (a.fire, a.tr);
-        if a.fired {
-            return Err("the tail's spread: m_dicipline multiplied by an earlier shot (data_0064FE28; its decay toward 1 not carried)".into());
-        }
+        let m70c_now = a.dicipline.value;
         // func_0055F0A0's spread at the distance its straight shot will find (the same setup and shot on a copy: m_dist
         // is the straight shot's); AI state 4 (DEPLOY on top) takes accuracy 1; the target down (its m_state 2) halves
         // the row's figure; the factor GetAccuracyFactor's (m_d4, the stance, moving past 25, m_70c)
@@ -814,7 +826,8 @@ impl Live {
                 && sim::aifire::straight(&mut q, from, fv, muzzle).is_ok();
             if ok {
                 let deploy = i.states.as_ref().and_then(|s| s.first()).is_some_and(|s| s.0 == 4);
-                let (d4, m70c) = i.acc.clone().map_err(|e| format!("the tail's spread: GetAccuracyFactor -- {e}"))?;
+                let (d4, _) = i.acc.clone().map_err(|e| format!("the tail's spread: GetAccuracyFactor -- {e}"))?;
+                let m70c = m70c_now;
                 Some(sim::aifire::SpreadIn {
                     weapon_acc: if deploy { 1.0 } else { w.ai_accuracy(q.dist, false) },
                     row: i.row0.ok_or("the tail's spread: data_0064FE60 (the difficulty table) not read")?,
@@ -909,7 +922,8 @@ impl Live {
         let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
         if fired {
             // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0
-            self.attack.get_mut(&census).unwrap().fired = true;
+            let k = i.k.ok_or("the shot's m_dicipline: the gate's tunings (OVL2) not read")?;
+            self.attack.get_mut(&census).unwrap().dicipline.value *= k.dicipline_shot;
             self.attack_counts_tail[2] += 1;
             self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
         }
@@ -917,6 +931,14 @@ impl Live {
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
+    /// (lane ai22) CSealCtrlAi::Tick's DecayTick(&m_dicipline, navy ? data_00650040 : data_00650038, dT) for an AI whose
+    /// Tick runs this frame (awake, its controller not refused): nothing else reads it before the next AttackTick.
+    pub(crate) fn dicipline_tick(&mut self, census: usize, navy: bool, k: &sim::airand::GateConsts, dt: f32) {
+        if let Some(a) = self.attack.get_mut(&census) {
+            a.dicipline.tick(k.dicipline_rate[navy as usize], dt);
+        }
+    }
+
     pub(crate) fn valid(&self, ent: u32) -> bool {
         ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
     }

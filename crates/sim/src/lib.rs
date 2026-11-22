@@ -71,6 +71,7 @@ pub mod round;
 pub mod scan;
 pub mod shoot;
 pub mod shotat;
+pub mod starget;
 pub mod snake;
 pub mod script;
 pub mod sense;
