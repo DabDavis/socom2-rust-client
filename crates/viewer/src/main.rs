@@ -935,7 +935,11 @@ impl Scene {
             });
             if let Some(t) = at {
                 let up = std::env::var("AB_CAM_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0f32);
-                let e = p.player.pos;
+                // AB_CAM_NEAR=D: from D units off the SEAL (diagonally, AB_CAM_UP above it) instead of the player's side
+                let e = match std::env::var("AB_CAM_NEAR").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    Some(d) => [t[0] + d, t[1], t[2] + d],
+                    None => p.player.pos,
+                };
                 return client::camera::Fly::looking([e[0], e[1] + up, e[2]], [t[0], t[1] + 12.0, t[2]]).matrix();
             }
         }
