@@ -23,6 +23,8 @@ impl Scene {
                 follow: sim::follow::Consts::new(&self.ovl.zsealetc)?,
                 ladder_anims: sim::ai::Brain::ladder_anims(&self.ovl.ftscore)?,
                 hide: sim::hide::Consts::new(&self.ovl.zsealetc)?,
+                tick: sim::tick::TickConsts::new(&self.ovl.zsealetc)?,
+                alert: sim::alert::Consts::new(&self.ovl.zsealetc)?,
             })
         })();
         let Some(k) = k else {
@@ -132,7 +134,7 @@ impl Scene {
             let top = p.body.stack.top().map_or((0, -1), |t| (t.state as i32, t.anim_type as i32));
             f.follow.bodies.insert(
                 fl.idx,
-                sim::followai::Body { pos: p.pos, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1 },
+                sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1 },
             );
             occ.extend(maps.location(p.pos));
         }
@@ -144,9 +146,21 @@ impl Scene {
         let mb = su.sets.move_blends(su.set, &su.motion, su.csl);
         // AnimSet::SetMaxMotion's MaxTrans1: the blend's fastest second speed over its slots up to the first unused
         let max1 = |b: usize| mb[b].iter().take_while(|a| a.ty != -1).fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m });
+        // lane ai11: prone, CZSealBody::SetMaxMotion's m_prone_max_fwd -- GetScript(27)'s DistanceScale() * m_1c (0
+        // for a set without it; a weighted variant refused)
+        let prone = || -> Option<f32> {
+            match su.sets.get_script(su.set, 27, 0).ok()? {
+                None => Some(0.0),
+                Some((arch, rdr)) => {
+                    let c = sim::blend::ScriptRef { arch: arch as u8, rdr: rdr as u16 }.get(&su.motion)?;
+                    Some(c.distance_scale() * c.tune.scale)
+                }
+            }
+        };
         let max_fwd = match st {
             0 => Some(max1(0)),
             1 => Some(max1(4)),
+            2 => prone(),
             _ => None,
         };
         f.follow.master_body = Some((st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd));

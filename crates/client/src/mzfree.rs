@@ -416,6 +416,9 @@ pub struct FollowFree {
     pub master_body: Option<(i32, i32, Option<f32>)>,
     /// each SEAL's cell this frame (the occupied cells: UpdateAiMapLoc's SetOccupied of every SEAL)
     pub occupied: Vec<sim::aimap::Loc>,
+    /// lane ai11: the game clock (theMission's m_timer: the AI frames' dT summed in single precision, added before
+    /// the AIs tick -- the records' first `ck` is the first frame's dT)
+    pub clock: f32,
 }
 
 /// Lane ai9: the tunings `sim::followai` reads (OVL2), read once by the caller.
@@ -428,6 +431,9 @@ pub struct Ai9Consts {
     pub ladder_anims: [i32; 3],
     /// lane ai10: the hide's words (func_00559580's order, the counts' slack, step 4's reach and period)
     pub hide: sim::hide::Consts,
+    /// lane ai11: func_00556370's tunings and the raises' (the alert record's tick and the line walk's raise)
+    pub tick: sim::tick::TickConsts,
+    pub alert: sim::alert::Consts,
 }
 
 impl Free {
@@ -539,6 +545,8 @@ impl Free {
     /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
     pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, rand: &mut dyn FnMut() -> i32) {
         let Some(c) = self.ai_consts else { return };
+        // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
+        self.follow.clock += dt;
         // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
         if self.ai_enabled {
             self.snooze_time += dt;
@@ -582,7 +590,7 @@ impl Free {
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, dt, rand) {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, dt, rand) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -743,7 +751,7 @@ fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
 /// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
 /// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
 /// order of the AI's draws against the walk's and the particles' within a frame is not measured.
-fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, group: Option<bool>, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
     let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
@@ -773,8 +781,42 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?;
+    // lane ai11: the SEALs as the alert reads them -- an id their census place + 1 (the game's are pointers: any
+    // nonzero name), m_mapLocValid (the player's `valid`, a follower's last cell), m_velW
+    let mut known: Vec<(u32, [f32; 3], [f32; 3], Option<sim::aimap::Loc>, Option<i32>)> = Vec::new();
+    for (j, s) in seals.iter().enumerate() {
+        if s.player {
+            known.push((j as u32 + 1, mpos, mvel, f.valid, None));
+        } else if let (Some(b), Some(fo)) = (f.bodies.get(&j), f.followers.get(&j)) {
+            known.push((j as u32 + 1, b.pos, b.vel, fo.here, Some(fo.stance)));
+        }
+    }
+    let me = i as u32 + 1;
+    let (my_vel, my_stance) = (body.vel, f.followers.get(&i).map_or(0, |x| x.stance));
+    let team = seals[i].team;
+    let others: Vec<Option<sim::aimap::Loc>> = seals
+        .iter()
+        .enumerate()
+        .filter(|(j, s)| !s.player && *j != i && !f.followers.contains_key(j))
+        .map(|(_, s)| maps.location(s.pos))
+        .collect();
+    let at_cell = |l: sim::aimap::Loc| -> Result<Option<(u32, u32, bool)>, &'static str> {
+        // func_00569AA0: the first living (awake, when AI-driven) SEAL of the target list on the cell (SameCell: x, y)
+        let same = |c: Option<sim::aimap::Loc>| c.is_some_and(|c| c.x == l.x && c.y == l.y);
+        if others.iter().any(|&c| same(c)) {
+            return Err("func_00569AA0: a SEAL not followed on the met cell (its awake state, stance and place in the target list not computed)");
+        }
+        let hits: Vec<_> = known.iter().filter(|k| k.0 != me && same(k.3)).collect();
+        let Some(h) = hits.first() else { return Ok(None) };
+        if hits.len() > 1 {
+            return Err("func_00569AA0: two SEALs on the met cell (the target list's order not computed)");
+        }
+        Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?)))
+    };
+    let who = |id: u32| known.iter().find(|k| k.0 == id).map(|k| (k.1, k.2, k.3.map_or(u32::MAX, |c| c.word())));
+    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &k.tick, k: &k.alert };
     let fo = f.followers.get_mut(&i).unwrap();
-    let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, rand, dt);
+    let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);
