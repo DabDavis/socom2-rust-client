@@ -198,7 +198,7 @@ impl Scene {
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
                     let had = live.attack_refused.contains_key(&j);
                     let r = live.attack_tick(j, crate::tlist::AttackIn { navy, dt, clock, states, kit, rand: &mut draw });
-                    if let (Err(e), false) = (&r, had) {
+                    if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
                     }
                 }
@@ -709,8 +709,8 @@ impl Scene {
                     eprintln!("[ab]   census {k} lost: {v}");
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick sprays {}, let go {}, out {}, gate reached {}; stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {}; stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_refused, l.attack_unapplied
                 );
             }
         }

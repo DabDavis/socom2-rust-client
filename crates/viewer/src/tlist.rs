@@ -80,6 +80,8 @@ pub(crate) struct Live {
     pub attack_refused: std::collections::BTreeMap<usize, String>,
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
+    /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
+    pub attack_nobody: usize,
     /// (lane ai18) the let-go's effects on the body not applied here (sticky, said by the bench)
     pub attack_unapplied: std::collections::BTreeSet<String>,
 }
@@ -581,6 +583,11 @@ impl Live {
     pub(crate) fn attack_tick(&mut self, census: usize, i: AttackIn) -> Result<bool, String> {
         if let Some(e) = self.attack_refused.get(&census) {
             return Err(e.clone());
+        }
+        if i.kit.is_none() {
+            // (no body yet -- the followers are made after the first frames: not sticky, its draws missing)
+            self.attack_nobody += 1;
+            return Err("the AI's body (its kit) not made yet".into());
         }
         let r = (|| -> Result<bool, String> {
             let a = *self.attack.get(&census).ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;

@@ -2650,6 +2650,8 @@ fn main() {
         // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
         let skip_cam = args.iter().any(|a| a == "--skip-cam");
         let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
+        let seek = pos("--seek-pad").and_then(|i| args.get(i + 1)).cloned();
+        let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
         let mut shoot_frames = 0u32;
         let mut cam_frames = 0u32;
         let (mut cycle, mut pop_frames) = (0u32, 0u32);
@@ -2667,6 +2669,29 @@ fn main() {
             pop_frames = if popup_up { pop_frames + 1 } else { 0 };
             if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
                 pad.down[9] = true;
+            }
+            // (lane ai18) `--seek-pad NAME`: the player walks toward the census SEAL of that name (turning as the shoot
+            // pad does) until within AI18_SEEK_NEAR (250) units, and stands -- into an enemy's view; no fire
+            if let Some(name) = seek.as_deref()
+                && !popup_up
+                && let (Some(f), Some(w)) = (s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
+                && let Some(t) = f.seals.iter().find(|x| x.name == name.as_bytes())
+            {
+                let _ = w;
+                let n = { let mut n = [0f32; 16]; n[12] = t.pos[0]; n[14] = t.pos[2]; n };
+                let m = p.player.node_matrix();
+                let (fx, fz) = (-m[8], -m[10]);
+                let (tx, tz) = (n[12] - m[12], n[14] - m[14]);
+                let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+                let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
+                let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
+                pad.raw[2] = (128.0 - dev) as u8;
+                if (tx * tx + tz * tz).sqrt() > seek_near && err.abs() < 20.0 {
+                    pad.raw[1] = 0;
+                }
+                if k % 300 == 0 {
+                    eprintln!("[ai18] seek frame {k}: {name} at {:.0} units, bearing off {err:.1} deg", (tx * tx + tz * tz).sqrt());
+                }
             }
             // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
             // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
