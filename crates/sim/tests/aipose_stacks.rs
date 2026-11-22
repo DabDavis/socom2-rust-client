@@ -41,6 +41,9 @@ fn aipose_stacks() {
     let gear = sim::pose::gear_of(&cast.chars);
     let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
     let (mut posed, mut look_neg) = (0, 0);
+    let (mut next_held, mut next_frames) = (0usize, 0usize);
+    let (mut n_asleep, mut n_turn) = (0usize, 0usize);
+    let (mut neg_sleep, mut neg_lod, mut n_lod) = (0usize, 0usize, 0usize);
     // the first world frame's trees (`[ms] N <name>` then its `[ms] T <depth> <name> <active> <16 words>`), in
     // LoadVehicles' order: the player (SEAL 2) first
     let mut trees: Vec<Vec<(String, [u32; 16])>> = vec![];
@@ -175,6 +178,111 @@ fn aipose_stacks() {
             } else {
                 println!("SEAL {id}: the computed first frame posed: b {db:?}, d {dd:?}");
                 posed += (db.is_none() && dd.is_none()) as usize;
+                // lane pworld5: the frames after it ticked on (sim::aipose::next_frame) and posed from our own parts --
+                // the record's inputs: dT, UpdateLODFlags' flags (the b line's), the look the last frame left (its d
+                // line's, where not done)
+                let (mut prev, mut parts, mut lf) = (fr.clone(), pd.clone(), f);
+                let (mut n_next, mut s_next, mut first_bad): (usize, usize, Option<String>) = (0, 0, None);
+                for g in rec.frames.iter().skip(k + 1) {
+                    let (Some(_), Some(gb), Some(gd)) = (g.machine[1].as_ref(), g.pose('b'), g.pose('d')) else { continue };
+                    let gdt = g.phases[0].as_ref().and_then(|a| a.mv.as_ref()).map_or(g.dt, |m| m.m_2e0);
+                    let lod = sim::aipose::Lod { blink: gb.blink_eyes, interpolate: gb.interpolate, lean: gb.lean, recoil: gb.recoil_on };
+                    let ld = lf.pose('d').unwrap();
+                    let glook = (!ld.looks[0].done).then(|| (ld.looks[0].clone(), ld.look_q.unwrap().0, ld.look_q.unwrap().1));
+                    let ai = sim::aipose::AiFirst { weapon, look: glook };
+                    let gp = g.phases[0].as_ref().unwrap();
+                    n_next += 1;
+                    // the AI's PreTick's answer (asleep: the body not ticked) -- the AI's, read off the record: the
+                    // stack after Tick its start's
+                    let asleep = g.machine[0].as_ref().zip(g.machine[1].as_ref()).is_some_and(|(a, b)| a.diff(b).is_none());
+                    if asleep {
+                        // negative control: the body ticked though asleep
+                        if let Ok(t) = sim::aipose::next_frame(&cx, &prev, gdt, gp.pos, gp.quat, &ai, lod) {
+                            neg_sleep += t.machine[1].as_ref().unwrap().diff(g.machine[1].as_ref().unwrap()).is_some() as usize;
+                        }
+                        let nf = sim::aipose::asleep_frame(&prev, gdt).unwrap();
+                        let mut bad = None;
+                        for p in 0..4 {
+                            if let (Some(r), Some(o)) = (&g.machine[p], &nf.machine[p])
+                                && let Some(d) = o.diff(r)
+                            {
+                                bad.get_or_insert(format!("asleep k{}: {d}", ['a', 'b', 'c', 'd'][p]));
+                            }
+                        }
+                        if let Some(d) = parts.diff(gb).or_else(|| parts.diff(gd)) {
+                            bad.get_or_insert(format!("asleep parts: {d}"));
+                        }
+                        match bad {
+                            None => {
+                                s_next += 1;
+                                n_asleep += 1;
+                            }
+                            Some(b) => {
+                                first_bad.get_or_insert(format!("frame {}: {b}", g.n));
+                            }
+                        }
+                        prev = nf;
+                        lf = g;
+                        continue;
+                    }
+                    // the AI turned the body in its tick (ScanTick's turn: m_is_turning) -- the AI's, not computed
+                    if g.machine[1].as_ref().is_some_and(|b| b.is_turning) {
+                        first_bad.get_or_insert(format!("frame {}: the AI turns the body (not computed: refused)", g.n));
+                        n_next -= 1;
+                        n_turn += 1;
+                        break;
+                    }
+                    let nf = match sim::aipose::next_frame(&cx, &prev, gdt, gp.pos, gp.quat, &ai, lod) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            first_bad.get_or_insert(format!("frame {}: refused {e}", g.n));
+                            break;
+                        }
+                    };
+                    let mut bad = None;
+                    for p in 1..4 {
+                        if let (Some(r), Some(o)) = (&g.machine[p], &nf.machine[p])
+                            && let Some(d) = o.diff(r)
+                        {
+                            bad.get_or_insert(format!("k{}: {d}", ['a', 'b', 'c', 'd'][p]));
+                        }
+                    }
+                    // negative control: UpdateLODFlags' flags left as the creation's (the fast readers)
+                    if lod != sim::aipose::Lod::default()
+                        && let Ok(nf0) = sim::aipose::next_frame(&cx, &prev, gdt, gp.pos, gp.quat, &ai, sim::aipose::Lod::default())
+                    {
+                        let r0 = sim::aipose::run_next_free(&prev, std::slice::from_ref(&nf0), &types, &inp, &mut vu0, &parts);
+                        neg_lod += r0.parts_b.get(&nf0.n).is_none_or(|b0| b0.diff(gb).is_some()) as usize;
+                        n_lod += 1;
+                    }
+                    let r2 = sim::aipose::run_next_free(&prev, std::slice::from_ref(&nf), &types, &inp, &mut vu0, &parts);
+                    match (r2.parts_b.get(&nf.n), r2.parts_d.get(&nf.n)) {
+                        (Some(b2), Some(d2)) => {
+                            if let Some(d) = b2.diff(gb) {
+                                bad.get_or_insert(format!("b: {d}"));
+                            }
+                            if let Some(d) = d2.diff(gd) {
+                                bad.get_or_insert(format!("d: {d}"));
+                            }
+                            parts = d2.clone();
+                        }
+                        _ => {
+                            first_bad.get_or_insert(format!("frame {}: not posed {:?}", g.n, r2.refused));
+                            break;
+                        }
+                    }
+                    match bad {
+                        None => s_next += 1,
+                        Some(b) => {
+                            first_bad.get_or_insert(format!("frame {} (dT {gdt}, {lod:?}): {b}", g.n));
+                        }
+                    }
+                    prev = nf;
+                    lf = g;
+                }
+                println!("SEAL {id}: {s_next} of {n_next} frames after the first ticked and posed bit for bit; first {first_bad:?}");
+                next_held += (s_next == n_next) as usize;
+                next_frames += s_next;
                 // the parts' nodes against the first world frame's tree (`[ms] T`, the port's after the frame)
                 if let Some(tree) = trees.get(id as usize - 2) {
                     let (mut same, mut n) = (0, 0);
@@ -206,4 +314,9 @@ fn aipose_stacks() {
     assert!(look_neg > 0, "the look's negative control made no difference");
     println!("[ms] T: {t_seals} of {tried} SEALs' part nodes bit for bit ({t_same} of {t_n} nodes)");
     assert_eq!(t_seals, tried, "a SEAL's part nodes not the [ms] T tree's");
+    println!("{next_held} of {tried} SEALs' frames after the first held bit for bit ({next_frames} frames, {n_asleep} asleep); {n_turn} SEALs stopped where the AI turns them");
+    println!("negative controls: ticked though asleep parted {neg_sleep} of {n_asleep}; the creation's LOD flags parted {neg_lod} of {n_lod}");
+    assert_eq!(next_held, tried, "a frame after the first not held");
+    assert!(n_asleep > 0 && neg_sleep == n_asleep, "the asleep control");
+    assert!(n_lod > 0 && neg_lod == n_lod, "the LOD flags' control");
 }
