@@ -450,7 +450,10 @@ impl Scene {
             // (lane hud3) the HUD off while a mission camera plays (CZHudMissionCams' m_animhandle) or
             // the pause menu is open
             let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs, menu_up);
+            let ticks = std::mem::take(&mut p.hud_ticks);
+            let kit = p.player.body.kit.clone();
+            let ret = client::hud::RetFrame { ticks: &ticks, kit: &kit, zoom_state: p.player.zoom.state };
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()

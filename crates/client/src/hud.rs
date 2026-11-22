@@ -500,6 +500,25 @@ pub struct Hud {
     /// (lane hud3) a menu state other than none (a mission camera playing, the pause menu open):
     /// CHUD::Tick's `On()` arm does not run -- the caller's, with [`Hud::off`] / [`Hud::on`] at its edges.
     pub menu_up: bool,
+    /// (lane hud4) BitmapReticule's modelled part (`None` until [`Hud::init_reticle`]) and the kit's
+    /// reticle state it reads (CZKit::TickReticule / Recoil, `crate::hudret::Spread`: the constructor's 0s).
+    pub ret: Option<crate::hudret::Reticule>,
+    pub spread: crate::hudret::Spread,
+    /// (lane hud4) A knock's offsets were left unclamped (Recoil's clamp needs the camera's GetZ of the
+    /// aim point and the eye: not computed here) -- said once by the caller.
+    pub knock_unclamped: bool,
+    /// (lane hud4) `m_bitmap`'s leaf as the last HudTick left it.
+    pub ret_bitmap: Option<Leaf>,
+    /// (lane hud4) BitmapReticule's groups on (CHUD::On for the owner the player, CHUD::Off).
+    pub ret_on: bool,
+}
+
+/// (lane hud4) What the reticle reads off the player's ticks since the HUD's last (`sim::play::Frame`'s
+/// `ret_in` and `recoils`, each with its dT), the kit as the last left it, and the body's zoom state.
+pub struct RetFrame<'a> {
+    pub ticks: &'a [(Option<sim::play::RetIn>, Vec<i32>, f32)],
+    pub kit: &'a sim::kit::Kit,
+    pub zoom_state: i8,
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -516,7 +535,20 @@ impl Hud {
         let mut ammo = Ammo::init(font, size);
         // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
         ammo.on(size);
-        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![], menu_up: false }
+        Hud {
+            face: face.to_string(),
+            ammo,
+            pose,
+            fade_in: 0.0,
+            refused: None,
+            queues: vec![],
+            menu_up: false,
+            ret: None,
+            spread: Default::default(),
+            knock_unclamped: false,
+            ret_bitmap: None,
+            ret_on: true,
+        }
     }
 
     /// CHUD::Init's three queue Inits over CMission::Init's rdrs (messages.rdr, small_messages.rdr,
@@ -542,6 +574,48 @@ impl Hud {
         }
     }
 
+    /// (lane hud4) BitmapReticule::Init's modelled part (CHUD::Init's).
+    pub fn init_reticle(&mut self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.ret = Some(crate::hudret::Reticule::init(size));
+    }
+
+    /// (lane hud4) The frame's reticle: the kit's TickReticule (PrePostTick's kit Tick) on the frame's
+    /// reads, each Recoil after it, then CHUD::Tick's BitmapReticule::HudTick on the kit's state. A turret
+    /// or a zoom past first person is refused (the scope and NVG lenses are not written).
+    pub fn tick_reticle(&mut self, f: RetFrame<'_>, weapons: &ui::equip::Weapons, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        let Some(ret) = self.ret.as_mut() else { return };
+        if f.zoom_state > 1 || f.zoom_state < 0 {
+            self.refused.get_or_insert("the reticle zoomed past first person (scope, NVG, binoculars): not written");
+            return;
+        }
+        let item = usize::try_from(f.kit.selected).ok().and_then(|i| f.kit.weapons.get(i).copied().flatten()).map(|w| w.id);
+        let w = item.and_then(|id| weapons.get(id));
+        for (ri, recoils, dt) in f.ticks {
+            let Some(ri) = ri else { continue };
+            if !(0..=2).contains(&ri.stance) {
+                self.refused.get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
+                continue;
+            }
+            let st = ri.stance as usize;
+            let mods = w.map(|w| (&w.target_mods[st], ui::equip::id_type(w.id)));
+            let m = crate::hudret::Motion { vel_m: ri.vel_m, vel_r: ri.vel_r, m_60: ri.m_60, airborne: ri.airborne, m_1350: ri.m_1350 };
+            self.spread.tick(mods, &m, *dt);
+            if let Some(w) = w {
+                for &b in recoils {
+                    if !self.spread.recoil(w, &w.target_mods[st], b, false, None) {
+                        self.knock_unclamped = true;
+                    }
+                }
+            }
+        }
+        let k = self.spread.ret([0.0, 0.0]);
+        ret.hud_tick(&k, crate::hudret::reticule_of(item), f.zoom_state == 0, size);
+        self.ret_bitmap = ret.bitmap_leaf(size);
+        if let Some(r) = ret.refused.take() {
+            self.refused.get_or_insert(r);
+        }
+    }
+
     /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
     pub fn restart_fade(&mut self) {
         self.fade_in = 0.0;
@@ -555,6 +629,7 @@ impl Hud {
             self.ammo.on(size);
         }
         self.pose.on = true;
+        self.ret_on = true;
         if alive && let Some(q) = self.queues.get_mut(1) {
             q.on = true;
         }
@@ -568,6 +643,8 @@ impl Hud {
     /// `[hd] N` callers); CHUD::Tick's own `On()` arm brings them back once the menu state is none.
     pub fn off(&mut self) {
         self.pose.on = false;
+        // BitmapReticule::Off: its three groups (the pause test's OnPauseTest group 1 is not modelled)
+        self.ret_on = false;
         self.ammo.off();
         for i in [0, 1] {
             if let Some(q) = self.queues.get_mut(i) {
@@ -625,6 +702,13 @@ impl Hud {
     /// the stance word.
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut out = vec![Leaf::Phase(12), Leaf::Phase(13)];
+        // (lane hud4) the reticle -- m_bitmap, the four corners -- first in phase 13's list (hd4's order)
+        if let Some(r) = self.ret.as_ref().filter(|_| self.ret_on) {
+            if let Some(b) = self.ret_bitmap.clone() {
+                out.push(b);
+            }
+            r.leaves(&mut out);
+        }
         for q in &self.queues {
             q.draw(&self.face, &mut out);
         }
