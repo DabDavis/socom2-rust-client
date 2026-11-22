@@ -98,6 +98,9 @@ pub struct Map {
     /// (lane pworld) the names table (`m_namesTable`: each name's cell and its 16 bytes), in the file's order --
     /// CAiMaps sorts its tables case-blind (names::Sort); FindName takes the first strncasecmp(.., 15) match
     pub names: Vec<(Loc, Vec<u8>)>,
+    /// (lane hud6) each name's kind (`m_15`, the record's byte 0x15; `names`' order): CAiMaps::UpdateNameTables
+    /// lists kinds 1-5 apart -- kind 1 the nav points (CMission::CreateCompassNavPoints)
+    pub name_kinds: Vec<u8>,
     /// Lane M14: the extra data (`m_mapex`: `ex_bytes` per cell of the first layer, by the cell's
     /// index) -- `CAiMap::GetMapEx`, whose byte 3 ftsGetAltitudeApprox takes for the ground's material.
     pub ex_bytes: u32,
@@ -167,12 +170,14 @@ impl Map {
         // names: count, 0x18 each (CAiMap::name: the cell, 16 bytes of name, two bytes)
         let n = u32_at(b, o).ok_or("names")? as i32;
         let mut names = Vec::new();
+        let mut name_kinds = Vec::new();
         for i in 0..n.max(0) as usize {
             let a = o + 4 + 0x18 * i;
             let r = b.get(a..a + 0x18).ok_or("name")?;
             let loc = Loc::from_word(u32::from_le_bytes(r[0..4].try_into().unwrap()));
             let nm = r[4..20].split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
             names.push((loc, nm));
+            name_kinds.push(r[0x15]);
         }
         o += 4 + 0x18 * n.max(0) as usize;
         let n = u32_at(b, o).ok_or("actions")? as i32;
@@ -281,6 +286,7 @@ impl Map {
             actions,
             regions,
             names,
+            name_kinds,
             ex_bytes: mapex,
             ex,
         };

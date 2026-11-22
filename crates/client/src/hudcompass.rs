@@ -419,3 +419,71 @@ fn normalize(v: &mut [f32; 3]) -> f32 {
     }
     len
 }
+
+/// (lane hud6) A nav point's anchor type from its name's first letter, 'c' onwards (fts_mission.cpp's
+/// FilterNavPointString: types 14-37, else 0).
+pub fn nav_type(name: &[u8]) -> u32 {
+    let i = name.first().map_or(0, |c| c.to_ascii_lowercase() as i8 as i32) - b'c' as i32;
+    if !(0..=23).contains(&i) { 0 } else { i as u32 + 14 }
+}
+
+/// A name's bytes up to its NUL (the table's 15-byte names).
+fn name_of(b: &[u8]) -> &[u8] {
+    let b = &b[..b.len().min(15)];
+    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+}
+
+/// (lane hud6) The anchors CMission's open makes before any SEAL's (theCompass's order): one per nav
+/// point -- `CreateCompassNavPoints` over CAiMaps' second name table (UpdateNameTables: every map's
+/// names of kind 1 (`m_15`), the map's index as their map id, sorted by `strncasecmp(.., 15)`), each
+/// whose cell has a centre, at it, typed by [`nav_type`], its AI map cell kept -- then `WhoIsTalking`
+/// (type 9 at the origin, disabled). With their names.
+pub fn mission_anchors(maps: &sim::aimap::AiMaps) -> Vec<(Vec<u8>, Anchor)> {
+    let mut navs: Vec<(sim::aimap::Loc, &[u8])> = vec![];
+    for (id, m) in maps.maps().enumerate() {
+        for ((l, n), k) in m.names.iter().zip(&m.name_kinds) {
+            if *k == 1 {
+                navs.push((sim::aimap::Loc { map: id as u32, ..*l }, name_of(n)));
+            }
+        }
+    }
+    // std::sort with _name_less (strncasecmp over 15 bytes; the names here are at most 15)
+    navs.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+    let mut out = vec![];
+    for (l, n) in navs {
+        if let Some(pos) = maps.cell_center(l) {
+            out.push((n.to_vec(), Anchor { enabled: true, ty: nav_type(n), pos, maploc: Some(l.word()), point: None }));
+        }
+    }
+    out.push((b"WhoIsTalking".to_vec(), Anchor { enabled: false, ty: 9, pos: [0.0; 3], maploc: None, point: None }));
+    out
+}
+
+/// (lane hud6) `CMission::Sample_ExtractionLoc`: map 0's regions of type 1, each's centre cell
+/// (`region::GetCenter`: the corner plus half the size, rounded down) through the map's GetCellCenter,
+/// an anchor of type 6 ("EXTRACTION LOC") for each that has one. Made after the SEALs' anchors.
+pub fn extraction_anchors(maps: &sim::aimap::AiMaps) -> Vec<(Vec<u8>, Anchor)> {
+    let Some(m) = maps.map(0) else { return vec![] };
+    m.regions
+        .iter()
+        .filter(|r| r.kind == 1)
+        .filter_map(|r| {
+            let l = sim::aimap::Loc { map: r.loc.map, x: r.loc.x + (r.dx >> 1), y: r.loc.y + (r.dy >> 1) };
+            let pos = m.cell_center(l, maps.action_offset)?;
+            Some((b"EXTRACTION LOC".to_vec(), Anchor { enabled: true, ty: 6, pos, maploc: None, point: None }))
+        })
+        .collect()
+}
+
+/// (lane hud6) A teammate's anchor (CZSealBody::CreateCompassAnchor from the AI's init by the SEAL's node
+/// name: `able2` type 12 "ABLE", `bravo1` / `bravo2` type 13 "BRAVO"; none for another), its `m_posW`
+/// the SEAL's (seal.cpp's tick copies it every frame); the point list's one point never set current.
+pub fn teammate_type(node: &[u8]) -> Option<(u32, &'static [u8])> {
+    if node.eq_ignore_ascii_case(b"able2") {
+        Some((12, b"ABLE"))
+    } else if node.eq_ignore_ascii_case(b"bravo1") || node.eq_ignore_ascii_case(b"bravo2") {
+        Some((13, b"BRAVO"))
+    } else {
+        None
+    }
+}

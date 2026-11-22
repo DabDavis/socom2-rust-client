@@ -200,3 +200,98 @@ fn hud_compass() {
     eprintln!("control (the up row as the look): {n2} leaves, {bad2} differ");
     assert!(bad2 > 0);
 }
+
+/// (lane hud6) theCompass as the mission's open makes it, from the AI maps alone: the nav points
+/// (`hudcompass::mission_anchors`: CreateCompassNavPoints, then WhoIsTalking) and the extraction regions
+/// (`extraction_anchors`: Sample_ExtractionLoc), held to every `[hd] C` line's anchors other than the
+/// teammates' (ABLE / BRAVO: the SEALs' own `m_posW`) and the objectives' (TickObjectives': not computed) --
+/// name, enabled, type, position bits, AI map cell --
+/// and in theCompass's order: the mission's, the SEALs', the extraction's. Control: the nav points in the
+/// table's order (unsorted) -- the order differs.
+#[test]
+fn hud_anchors() {
+    let Some(log) = rec() else { return };
+    let Some(disc) = oracle::disc() else {
+        eprintln!("skipped: no disc");
+        return;
+    };
+    let mut disc = disc;
+    let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game)).expect("the package");
+    let maps = sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps");
+    let head = client::hudcompass::mission_anchors(&maps);
+    let tail = client::hudcompass::extraction_anchors(&maps);
+    let key = |a: &Anchor| (a.enabled, a.ty, a.pos.map(f32::to_bits), a.maploc);
+    let (mut lines, mut differ, mut first, mut objectives) = (0, 0, None, 0);
+    for l in log.lines() {
+        let Some(r) = l.strip_prefix("[hd] C ") else { continue };
+        let t: Vec<&str> = r.split_ascii_whitespace().collect();
+        let (.., anchors) = parse_c(&t);
+        let names = c_names(&t);
+        lines += 1;
+        let theirs: Vec<(Vec<u8>, Anchor)> = names.into_iter().zip(anchors).filter_map(|(n, a)| Some((n.into_bytes(), a?))).collect();
+        // TickObjectives' anchors (PRIMARY OBJ / SECONDARY OBJ: the objective list's current one, made
+        // once a second after it) are not computed: left out, counted
+        // (and seal.cpp's HOSTILE ACQUIRED, type 10: a sensed enemy's, the AI's)
+        let core: Vec<&(Vec<u8>, Anchor)> = theirs.iter().filter(|(n, _)| n != b"PRIMARY OBJ" && n != b"SECONDARY OBJ" && n != b"HOSTILE ACQUIRED").collect();
+        objectives += theirs.len() - core.len();
+        let is_mate = |n: &[u8]| n == b"ABLE" || n == b"BRAVO";
+        let mates = core.iter().filter(|(n, _)| is_mate(n)).count();
+        let same_as = |a: &[&(Vec<u8>, Anchor)], b: &[(Vec<u8>, Anchor)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && key(&a.1) == key(&b.1));
+        // theCompass's order: the mission's anchors, the SEALs', the extraction's
+        let same = core.len() == head.len() + mates + tail.len()
+            && same_as(&core[..head.len()], &head)
+            && core[head.len()..head.len() + mates].iter().all(|(n, _)| is_mate(n))
+            && same_as(&core[head.len() + mates..], &tail);
+        if !same {
+            differ += 1;
+            first.get_or_insert_with(|| format!("{t:?}"));
+        }
+    }
+    eprintln!("anchors: {lines} [hd] C lines, {differ} differ ({} nav, {} extraction; {objectives} objective and hostile anchors not computed); first {first:?}", head.len() - 1, tail.len());
+    assert!(lines > 0);
+    assert_eq!(differ, 0);
+    // control: the nav points in the maps' own name order
+    let mut unsorted: Vec<Vec<u8>> = vec![];
+    for m in maps.maps() {
+        for ((_, n), k) in m.names.iter().zip(&m.name_kinds) {
+            if *k == 1 {
+                unsorted.push(n[..n.len().min(15)].to_vec());
+            }
+        }
+    }
+    let sorted: Vec<Vec<u8>> = head.iter().filter(|(_, a)| a.maploc.is_some()).map(|(n, _)| n.clone()).collect();
+    eprintln!("control: the table's order {:?}", unsorted.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>());
+    assert_ne!(unsorted, sorted, "the control should differ");
+}
+
+/// The names of a `[hd] C` line's anchors (as `parse_c` walks them; "-" for an empty slot).
+fn c_names(t: &[&str]) -> Vec<String> {
+    let n: usize = t[9].parse().unwrap();
+    let mut out = vec![];
+    let mut i = 10;
+    for _ in 0..n {
+        if t[i] == "-" {
+            out.push("-".into());
+            i += 1;
+            continue;
+        }
+        i += 10;
+        let s = i;
+        let starts = |j: usize| {
+            j >= t.len()
+                || t[j] == "-"
+                || (t[j].len() == 1
+                    && t.get(j + 6).is_some_and(|w| w.len() == 8 && u32::from_str_radix(w, 16).is_ok())
+                    && t.get(j + 4).is_some_and(|w| w.parse::<u32>().is_ok()))
+        };
+        i += 1;
+        while !starts(i) {
+            i += 1;
+        }
+        out.push(t[s..i].join(" "));
+    }
+    out
+}
