@@ -447,10 +447,10 @@ impl Scene {
                     Ok(_) => {
                         // a seen enemy's Notify(0): the take is open (see PlayerSight::enemy_take), so from the first enemy
                         // take every Navy AI's sightings are refused (ShareTarget may have run)
-                        let team = seals.get(me).map_or(0, |x| x.0);
                         for t in live.player.enemy_take.map(|x| x.1) {
+                            // DistributeNotify walks the player's squad's units: the Navy SEALs (team bit 1)
                             for &m in &awake {
-                                if m != me && seals.get(m).is_some_and(|x| x.0 & team != 0) {
+                                if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
                                     live.sight_lost.entry(m).or_insert_with(|| {
                                         format!("the player's ray at census {t} answered (its take open): a sighting tells the squads (CSealUnit::Notify(0) -> DistributeNotify -> ShareTarget) -- not computed")
                                     });

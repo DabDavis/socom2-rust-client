@@ -823,6 +823,7 @@ impl Free {
                 None => None,
             };
             let mut targets = vec![];
+            let mut unknown: Vec<usize> = vec![];
             for &(i, vis) in &si.targets {
                 let sl = self.seals.get(i).ok_or("a target not in the census")?;
                 let k = self.ctls.get(i).and_then(|k| k.as_ref());
@@ -831,10 +832,11 @@ impl Free {
                     (false, _) => sim::snooze::SnTgt { id: i as u32, ty: 2, ai: false, alive: sl.alive, ..Default::default() },
                     (true, None) => return Err(format!("{}: an AI SEAL with no controller here", String::from_utf8_lossy(&sl.name))),
                     (true, Some(k)) => {
-                        // a refused controller's words are not the game's -- but a dozing one's pass reads only its
-                        // bits (asleep, dozing: SetSleeping's and SetSnoozing's, this side's) and its place
+                        // a refused controller's words are not the game's: its mode and group (whether it may doze) are
+                        // tried both ways below; its bits (asleep, dozing) are SetSleeping's and SetSnoozing's, its place
+                        // the body's
                         if k.refused.is_some() && !k.asleep && !k.snoozing {
-                            return Err(format!("{}: its controller refused (its bits, mode, group not the game's)", String::from_utf8_lossy(&sl.name)));
+                            unknown.push(targets.len());
                         }
                         let awake = !k.asleep && !k.snoozing;
                         sim::snooze::SnTgt {
@@ -865,19 +867,35 @@ impl Free {
             // the player's visibility enters only as `> 0` for an awake AI in its cone; its take is open (lane aibody7's
             // player_take record test), so the pass is taken only where it answers the same with every such visibility
             // 0 and positive -- decided whatever the visibility
-            let run = |v: Option<f32>| {
+            if unknown.len() > 6 {
+                return Err(format!("{} awake AIs' controllers refused (whether each may doze not known)", unknown.len()));
+            }
+            let run = |v: Option<f32>, bits: u32| {
                 let mut t = targets.clone();
                 if let Some(v) = v {
                     for x in t.iter_mut() {
                         x.visibility = v;
                     }
                 }
+                for (b, &u) in unknown.iter().enumerate() {
+                    // mode 7 (unsnoozable) or not
+                    t[u].mode = if bits >> b & 1 != 0 { 7 } else { 0 };
+                    t[u].group = false;
+                }
                 let mut pass = sim::snooze::Pass { frame: 0, limit: si.limits.0, unsnoozable_limit: si.limits.1, player, leader, cone: si.cone, targets: t, contains: vec![] };
                 sim::snooze::pass(&mut pass)
             };
-            let calls = run(None);
-            if run(Some(0.0)) != calls || run(Some(1.0)) != calls {
-                return Err("the player's visibility of an AI in its view cone decides the pass (the player's take is open)".into());
+            let calls = run(None, 0);
+            for bits in 0..1u32 << unknown.len() {
+                for v in [None, Some(0.0), Some(1.0)] {
+                    if run(v, bits) != calls {
+                        return Err(if v.is_some() {
+                            "the player's visibility of an AI in its view cone decides the pass (the player's take is open)".into()
+                        } else {
+                            "whether a refused awake AI may doze (its mode, its group) decides the pass".into()
+                        });
+                    }
+                }
             }
             Ok(calls.into_iter().map(|(id, on)| (id as usize, on)).collect())
         })();
