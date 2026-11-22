@@ -54,7 +54,9 @@ fn vis_record() {
         let note = |first: &mut Option<String>, s: String| {
             first.get_or_insert(s);
         };
-        for c in &calls {
+        // (lane aibody8) VIS_VIEWER=<id>: one viewer's calls alone (2: the player's own takes, PLAT_PV_TRACE=1)
+        let only: Option<u32> = std::env::var("VIS_VIEWER").ok().and_then(|x| x.parse().ok());
+        for c in calls.iter().filter(|c| only.is_none_or(|v| c.viewer == v)) {
             if let Some((p, comp, cw)) = &c.perc {
                 let b = p.band as usize & 3;
                 n[0][1] += 1;
@@ -209,6 +211,7 @@ fn vis_record() {
         );
         assert!(!calls.is_empty(), "{dir}: no V lines");
         assert!(first.is_none(), "{dir}: {first:?}");
-        assert!(neg > 0 && neg_line > 0 && neg_blend > 0, "{dir}: a negative control agreed");
+        // the player's rays (VIS_VIEWER=2 on ab8-pv) cross no translucent material: the opacity control cannot part there
+        assert!(neg > 0 && (neg_line > 0 || only.is_some()) && neg_blend > 0, "{dir}: a negative control agreed");
     }
 }

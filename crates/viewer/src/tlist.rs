@@ -60,11 +60,16 @@ pub(crate) struct Live {
     /// (lane aibody4) EnemyCallout's first call for (the caller's team, the target): the squad told (Notify(0) ->
     /// ShareTarget) -- the callers this frame, read by the hearing (the sighting sound's AIE_VOICE event) and the squad
     pub told: Vec<(usize, u32, usize)>,
-    /// (lane aibody4) the (team, target) pairs the squads were told of (m_UnitsSeenBy's bit, by team)
-    pub told_seen: std::collections::BTreeSet<(u32, usize)>,
-    /// (lane aibody4) the callers whose EnemyCallout played its sighting sound with an AIE_VOICE event (func_0055FEE0:
-    /// PlayAiSound's gap and the event's range not modelled) -- the hearing's to take
-    pub voices: Vec<usize>,
+    /// (lane aibody8) each target's m_UnitsSeenBy (by census place): the squads' bits EnemyCallout set
+    pub seen_by: std::collections::BTreeMap<usize, u32>,
+    /// (lane aibody8) the voice events EnemyCallout made this frame (func_0055FEE0: the caller, its m_posW) -- the next
+    /// hearing frame's to create before the event task ages the pool
+    pub voices: Vec<(usize, [f32; 3])>,
+    /// (lane aibody8) the own events the sightings wrote (SetAiEvent: census, kind, duration, place) -- the next hearing
+    /// frame's to put in place before its EventTicks
+    pub ai_events: Vec<(usize, u8, f32, [f32; 3])>,
+    /// (lane aibody8) each caller's m_event_time[AIE_VOICE] (CreateAiEvent's rate test)
+    pub voice_time: std::collections::BTreeMap<usize, f32>,
     /// (lane aibody4) SetTarget(best) calls that changed the AI's target (frame, AI, target) for the bench
     pub set_targets: Vec<(u32, usize, usize)>,
     /// (lane aibody3) the bench's counts: rays asked, registered, answered (a DiIntersect taken), sightings (seen),
@@ -201,6 +206,10 @@ pub(crate) struct Side<'a> {
     pub body: &'a dyn Fn(usize) -> Option<([f32; 3], [f32; 3])>,
     /// `Rfloat(0, 1) <= p`: one draw of the game's rand (SensorChance)
     pub chance: &'a mut dyn FnMut(f32) -> bool,
+    /// (lane aibody8) the AI's top state (None: the stack not known) -- EnemyCallout's func_00559000
+    pub top: Option<i32>,
+    /// (lane aibody8) one raw draw of the game's rand (Rfloat's)
+    pub draw: &'a mut dyn FnMut() -> Option<i32>,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -357,9 +366,7 @@ impl crate::Scene {
         if let Some(r) = &live.player.lost {
             return Err(format!("the player's sightings: {r}"));
         }
-        if let Some((f, j)) = live.player.enemy_take {
-            return Err(format!("the player's ray at an enemy (census {j}, frame {f}) answered: its take (func_0060AA20 with the player's m_aiParams) is open"));
-        }
+        // (lane aibody8) the take past an enemy's answer is held (visual_sens 2, sense::PLAYER_VISUAL_SENS): no refusal there
         Ok(live.player.sum_read.unwrap_or(0))
     }
 
@@ -936,9 +943,10 @@ impl Live {
     /// sighting time ([`sim::seen::on_visible`]); the react test's SensorChance(0.25) drawn from the game's rand; SetAiAware
     /// through [`sim::aware::Aware::set_band`]; the own target's OnSetVisible and func_0060A6A0 (copy, aim bit). Not
     /// applied, listed in [`Live::unapplied`]: func_00605770's sound 70 and standing order anim, EnemyCallout's sighting
-    /// sound, IncrTimesSeen, sound 64. EnemyCallout's first call for a (team, target) tells the squad ([`Live::told`]).
+    /// sound, IncrTimesSeen, sound 64. EnemyCallout applied (lane aibody8: [`Live::enemy_callout`] -- the squad's ShareTarget, the
+    /// voice event).
     /// Refused (Err): the 0x400 mark's reads not known, the lost event (SetAiEvent(2, Rfloat(1, 3)): the AI's event,
-    /// HandleEvent's -- not live), or an AI whose own target its squad's ShareTarget may have written.
+    /// HandleEvent's -- not live), or EnemyCallout's refusals.
     pub(crate) fn react(&mut self, census: usize, j: usize, visible: bool, fresh: bool, d: f32, side: &mut Side) -> Result<(), String> {
         let tid = self.seal_id(j);
         let sl = self.slots.get(&(census, j)).copied().unwrap_or_default();
@@ -971,7 +979,12 @@ impl Live {
             c
         });
         if o.lost_event {
-            return Err(format!("its own target (census {j}) lost from sight: SetAiEvent(2, Rfloat(1, 3)) -- the AI's event (HandleEvent's) not live"));
+            // (lane aibody8) SetAiEvent(2, Rfloat(1, 3), &target's m_posW): the own event written in place (kind, the
+            // duration drawn from the game's rand, the place) -- the next hearing frame's EventTick ages it
+            let x = (side.draw)().ok_or("SetAiEvent's Rfloat(1, 3): the game's rand stream not carried")?;
+            let dur = 1.0 + 2.0 * (4.656_613e-10f32 * x as f32);
+            let pos = (side.body)(j).ok_or("SetAiEvent: the lost target's m_posW (its body not posed)")?.0;
+            self.ai_events.push((census, sim::aievent::AIE_POINT, dur, pos));
         }
         let note = |u: &mut std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>, w: &str| {
             u.entry(census).or_default().insert(w.to_string());
@@ -980,13 +993,10 @@ impl Live {
             note(&mut self.unapplied, "func_00605770: sound 70 and, standing, the order anim (func_00571010)");
         }
         if o.callout.is_some() {
-            // EnemyCallout(target, player or 0): the unit's m_UnitsSeenBy bit -- the first for the squad tells it
-            // (Notify(0): ShareTarget, the pointing) and plays the sighting's sound with its AIE_VOICE event
-            let team = side.team;
-            if self.told_seen.insert((team, j)) {
-                self.told.push((census, team, j));
-            }
-            note(&mut self.unapplied, "EnemyCallout's sighting sound");
+            // EnemyCallout(target, player or 0) (lane aibody8: applied) -- the squad's m_UnitsSeenBy bit; the first for the
+            // squad tells it (Notify(0): ShareTarget over its SEALs) and plays the sighting's sound with its voice event
+            let fl = if fresh { sl.flags | 2 } else { sl.flags & !2 };
+            self.enemy_callout(census, j, fl, side)?;
         }
         if o.times_seen {
             note(&mut self.unapplied, "IncrTimesSeen (the target's stats)");
@@ -1022,6 +1032,93 @@ impl Live {
         Ok(())
     }
 
+    /// (lane aibody8) CSealCtrlAi::EnemyCallout(e, player) (seal_sensors.cpp, OVL2 0x5C9930) from OnSetTargetVisible --
+    /// `flags` the caller's CTarget's as they stand at the call (the fresh bit written, 0x200 still clear). The squad
+    /// (`sim::aitask::sp_unit_of` over the caller's team: CreateSinglePlayerUnits' squads, an enemy's with no parent) and
+    /// its bit m_5c (1 << number; squads 2 and 3 carry Alpha's 2 too): a target the squad's bit is already on does nothing;
+    /// else the bit set, CSealUnit::Notify(seal, 0, e) -> the top's DistributeNotify -> PrivateNotify(0) -> ShareTarget
+    /// over the squad's SEALs in the entity order ([`Live::share_target`]); the pointing (PointsOut: m_aibit16 &&
+    /// !m_aibit17) never for an enemy (InitAiBrain clears bit 16); then, unless func_00559000 (a HOLD on top with flag
+    /// 0x80), PlayAiSound(snd, 1.0, AIE_UNKNOWN): the chance 1 draws nothing, PlayAt queues the sound (not modelled:
+    /// noted), func_0055FEE0 makes the AIE_VOICE event (CreateAiEvent: data_00650380 s, GetEventRange(0) = 200, not
+    /// visible, at m_posW, userdata AIE_UNKNOWN 0, no sooner than the kind's rate 0 after the last: `now - last > 0`) --
+    /// handed to the next frame's hearing ([`Live::voices`]). Refused: a Navy squad (Alpha's walk of 2 and 3, the
+    /// pointing and the Navy's SetTarget not live), a top state whose flags are not kept.
+    fn enemy_callout(&mut self, census: usize, j: usize, flags: u32, side: &mut Side) -> Result<(), String> {
+        let unit = sim::aitask::sp_unit_of(side.team);
+        if unit <= 3 {
+            return Err(format!("EnemyCallout: Navy squad {unit}'s Notify (Alpha's DistributeNotify, the pointing) not live"));
+        }
+        let bit = 1u32 << (unit & 31);
+        let seen = self.seen_by.entry(j).or_default();
+        if *seen & bit != 0 {
+            return Ok(());
+        }
+        *seen |= bit;
+        self.share_target(census, j, unit, flags, side.clock)?;
+        self.told.push((census, unit, j));
+        match side.top {
+            None => return Err("EnemyCallout's func_00559000: the AI's state stack not known".into()),
+            Some(sim::stack::HOLD) => return Err("EnemyCallout's func_00559000: a HOLD on top (its flag 0x80 not kept)".into()),
+            Some(_) => {}
+        }
+        self.unapplied.entry(census).or_default().insert("EnemyCallout's sighting sound (PlayAt's queue)".into());
+        let pos = (side.body)(census).ok_or("EnemyCallout's voice: the caller's m_posW (its body not posed)")?.0;
+        let last = self.voice_time.get(&census).copied().unwrap_or(0.0);
+        if side.clock - last > 0.0 {
+            self.voice_time.insert(census, side.clock);
+            self.voices.push((census, pos));
+        }
+        Ok(())
+    }
+
+    /// (lane aibody8) CSealUnit::ShareTarget(seal, target, false, 0) (seal_unit.cpp, OVL2 0x5ECF90) over squad `unit`'s
+    /// SEALs (the census in the entity order: InitalizeSealUnit's joins), each with an AI and the target on its list (the
+    /// lists as the caller's take reads them, [`Live::last`]): the entry's 0x100 set; the AI's own target not the target:
+    /// lost unless func_0060A850 and (TargetEngaged -- held, m_6a8's 0x200 -- or its last sighting within 3 s); lost: the
+    /// virtual SetTarget ([`Live::set_target`]); the same: CAiTarget::SetTarget (func_0060A6A0's copy and aim bit, the last
+    /// place, the time lost to sight). The caller's own entry is `flags` mid-OnSetTargetVisible: its refresh putting a
+    /// different 0x800 back is refused (the rest of OnSetTargetVisible reads the word).
+    fn share_target(&mut self, caller: usize, j: usize, unit: u32, flags: u32, clock: f32) -> Result<(), String> {
+        let tid = self.seal_id(j);
+        let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
+        for m in 0..self.ins.len() {
+            let s = &self.ins[m];
+            if s.player || sim::aitask::sp_unit_of(s.team) != unit {
+                continue;
+            }
+            let list = self.last.as_ref().and_then(|l| l.get(&self.seal_id(m))).ok_or_else(|| format!("ShareTarget: census {m}'s target list not known"))?;
+            let Some(vec) = list.iter().find(|t| t.id == tid).map(|t| t.vec) else { continue };
+            let f = if m == caller { flags | 0x100 } else { self.slots.get(&(m, j)).map_or(0, |x| x.flags) | 0x100 };
+            if m != caller {
+                self.slots.entry((m, j)).or_default().flags = f;
+            }
+            let tg = self.own_tg(m);
+            if tg.ent != tid {
+                let lost = if tg.valid { !tg.held() && sim::target::time_since_last_sighting(clock, tg.time_lost_sight) > 3.0 } else { true };
+                if lost {
+                    self.set_target_flags(m, j, vec, f, clock)?;
+                }
+            } else {
+                let own = self.own.entry(m).or_default();
+                let (_, put) = own.aim.set(Some((tid, f)));
+                let put = put.unwrap_or(f);
+                if m == caller && put & 0x800 != f & 0x800 {
+                    return Err("ShareTarget's refresh of the caller's own target put a different 0x800 on its entry mid-OnSetTargetVisible".into());
+                }
+                let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, f)), tpos, clock);
+                sim::target::set_target(&mut own.t, changed, true, tpos, clock);
+                if changed {
+                    own.n40 = None;
+                }
+                if m != caller {
+                    self.slots.entry((m, j)).or_default().flags = put;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// (lane aibody4) CSealCtrlAi::SetTarget(best) at SensorTick's end: the same entity does nothing; else CAiTarget::SetTarget
     /// (func_0060A6A0's copy and aim bits, the acquisition and sighting stamped, the last place and the time lost to sight).
     fn set_target(&mut self, census: usize, j: usize, vec: [f32; 3], frame: u32, side: &mut Side) -> Result<(), String> {
@@ -1033,15 +1130,26 @@ impl Live {
             return Err("SetTarget: a Navy SEAL's ChooseWeapon (the hint by the target's range) not live".into());
         }
         let flags = self.slots.get(&(census, j)).map_or(0, |s| s.flags);
+        self.set_target_flags(census, j, vec, flags, side.clock)?;
+        self.set_targets.push((frame, census, j));
+        Ok(())
+    }
+
+    /// CSealCtrlAi::SetTarget on a target not the AI's own (an enemy's: the Navy's ChooseWeapon is the caller's to
+    /// refuse) with the entry's flags as they stand.
+    fn set_target_flags(&mut self, census: usize, j: usize, vec: [f32; 3], flags: u32, clock: f32) -> Result<(), String> {
+        let tid = self.seal_id(j);
+        if self.ins.get(census).is_some_and(|s| s.team & 2 != 0) {
+            return Err("SetTarget: a Navy SEAL's ChooseWeapon (the hint by the target's range) not live".into());
+        }
         let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
         let own = self.own.entry(census).or_default();
         let _ = own.aim.set(Some((tid, flags)));
-        let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, side.clock);
-        sim::target::set_target(&mut own.t, changed, true, tpos, side.clock);
+        let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, clock);
+        sim::target::set_target(&mut own.t, changed, true, tpos, clock);
         if changed {
             own.n40 = None;
         }
-        self.set_targets.push((frame, census, j));
         if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
             self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
         }

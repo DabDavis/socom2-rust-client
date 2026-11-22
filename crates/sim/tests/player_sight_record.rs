@@ -366,7 +366,7 @@ fn player_take_records() {
                 let max = if consts.min_range > vr { consts.min_range } else { vr };
                 let mut inp = |a: [f32; 3], b: [f32; 3]| -> Result<sim::sight::Inputs, String> {
                     let line = sim::sight::line_visibility(&maps, a, b, 1).map_err(|e| e.to_string())?;
-                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190: false, max, inv: 1.0 / max, speed, vis: 0.0, stance, light, line, fog: 0.0, fog_vis: 0.0, flags: 0, sens: std::env::var("PTAKE_SENS").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0) })
+                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190: false, max, inv: 1.0 / max, speed, vis: 0.0, stance, light, line, fog: 0.0, fog_vis: 0.0, flags: 0, sens: std::env::var("PTAKE_SENS").ok().and_then(|x| x.parse().ok()).unwrap_or(sim::sense::PLAYER_VISUAL_SENS) })
                 };
                 match sim::rayframe::take(&mut pool, sl, &|_| Some(hits.clone()), &mats, &mut inp, &w, &consts, false) {
                     Ok(Some(Some(a))) => sl.flags = sim::seen::on_visible_base(sl.flags, false, a.seen),

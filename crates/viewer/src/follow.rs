@@ -197,7 +197,8 @@ impl Scene {
                 }
                 rnd.borrow_mut().as_mut().is_some_and(|r| sim::airand::chance(p, &mut R(r)))
             };
-            live.voices.clear();
+            // (lane aibody8) a raw draw (SetAiEvent's Rfloat(1, 3)); None without the game's stream
+            let mut draw = || -> Option<i32> { rnd.borrow_mut().as_mut().map(|r| r.next()) };
             // (lane ai19) AttackTick's gate tunings
             let gate_k = sim::airand::GateConsts::new(&self.ovl.zsealetc);
             // (lane ai20) the tail's spots (GetTargetPosW: spinehi through the node) on a VU0 of their own (the cone
@@ -269,7 +270,7 @@ impl Scene {
                 let navy = team & 2 != 0;
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw };
                 let r = match far {
                     Some(far) => {
                         let view = k.view;
@@ -411,13 +412,13 @@ impl Scene {
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw };
                 let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
                 }
             }
-            // (lane aibody7) the player's PostTick: the base SensorTick with its own m_aiParams (AI_PARAMS()'s visual_sens 1,
+            // (lane aibody7) the player's PostTick: the base SensorTick with its own m_aiParams (visual_sens 2: CSealCtrl::Initalize's,
             // visual_range SetViewRange's), no group; a seen enemy tells the Navy squads (Notify(0) -> ShareTarget)
             if let (Some(me), Some(mats), Some((vision, cs))) = (me_at, self.sight_mats.as_ref(), sightk)
                 && live.player.lost.is_none()
@@ -440,19 +441,21 @@ impl Scene {
                     let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
                     let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos)).map_err(|e| e.to_string())?;
                     let max = if cs.min_range > vr { cs.min_range } else { vr };
-                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: 1.0 })
+                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: sim::sense::PLAYER_VISUAL_SENS })
                 };
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
-                    Ok(_) => {
-                        // a seen enemy's Notify(0): the take is open (see PlayerSight::enemy_take), so from the first enemy
-                        // take every Navy AI's sightings are refused (ShareTarget may have run)
-                        for t in live.player.enemy_take.map(|x| x.1) {
+                    Ok(told) => {
+                        // a seen enemy's Notify(0) (CSealCtrl::OnSetTargetVisible, every visible take, no m_UnitsSeenBy gate):
+                        // Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's SetTarget (ChooseWeapon)
+                        // and the pointing (PointsOut on the player's controller) not live: from the first enemy take every
+                        // Navy AI's sightings are refused
+                        for t in told {
                             // DistributeNotify walks the player's squad's units: the Navy SEALs (team bit 1)
                             for &m in &awake {
                                 if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
                                     live.sight_lost.entry(m).or_insert_with(|| {
-                                        format!("the player's ray at census {t} answered (its take open): a sighting tells the squads (CSealUnit::Notify(0) -> DistributeNotify -> ShareTarget) -- not computed")
+                                        format!("the player's ray at census {t} answered: a sighting tells the squads (CSealUnit::Notify(0) -> DistributeNotify -> ShareTarget: the Navy's SetTarget and the pointing) -- not computed")
                                     });
                                 }
                             }
@@ -462,18 +465,7 @@ impl Scene {
                 }
             }
             live.rays_post_tick();
-            // (lane aibody4) EnemyCallout's first call for a (team, target) told the squad (Notify(0) -> ShareTarget: the
-            // squad's AIs may take the target) -- every other awake AI of the caller's team has its own target not known
-            for (c, team, t) in std::mem::take(&mut live.told) {
-                for &m in &awake {
-                    if m != c && seals.get(m).is_some_and(|x| x.0 & team != 0) {
-                        live.sight_lost.entry(m).or_insert_with(|| {
-                            format!("its squad told of census {t} by census {c} (EnemyCallout -> CSealUnit::Notify(0) -> ShareTarget: its own target) not applied")
-                        });
-                    }
-                }
-                live.voices.push(c);
-            }
+            // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             aws_out = Some((aws, rnd.into_inner()));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back

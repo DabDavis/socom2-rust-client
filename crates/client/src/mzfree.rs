@@ -864,9 +864,7 @@ impl Free {
                 };
                 targets.push(t);
             }
-            // the player's visibility enters only as `> 0` for an awake AI in its cone; its take is open (lane aibody7's
-            // player_take record test), so the pass is taken only where it answers the same with every such visibility
-            // 0 and positive -- decided whatever the visibility
+            // the player's visibility enters only as `> 0` for an awake AI in its cone: as the player's SensorTick left it
             if unknown.len() > 6 {
                 return Err(format!("{} awake AIs' controllers refused (whether each may doze not known)", unknown.len()));
             }
@@ -886,15 +884,10 @@ impl Free {
                 sim::snooze::pass(&mut pass)
             };
             let calls = run(None, 0);
+            // (lane aibody8) the player's take is held (visual_sens 2): its visibilities are taken as computed
             for bits in 0..1u32 << unknown.len() {
-                for v in [None, Some(0.0), Some(1.0)] {
-                    if run(v, bits) != calls {
-                        return Err(if v.is_some() {
-                            "the player's visibility of an AI in its view cone decides the pass (the player's take is open)".into()
-                        } else {
-                            "whether a refused awake AI may doze (its mode, its group) decides the pass".into()
-                        });
-                    }
+                if run(None, bits) != calls {
+                    return Err("whether a refused awake AI may doze (its mode, its group) decides the pass".into());
                 }
             }
             Ok(calls.into_iter().map(|(id, on)| (id as usize, on)).collect())

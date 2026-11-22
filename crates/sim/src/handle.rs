@@ -202,8 +202,32 @@ pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist
             }
         }
         AIE_VOICE => {
-            // func_005F8D40: GetLocation, then CanSeePoint(m_posW, pos, m_radius) -- its arms by the sound's kind
-            return Err("HandleEvent's voice (func_005F8D40): the sound's kind and radius (CSoundEventView) not modelled".into());
+            // func_005F8D40(this, ev, seal, comrade, dist): GetLocation, then CanSeePoint(m_posW, pos, m_radius) -- the
+            // view's m_radius is the event's word at 0xC, m_rangeSq -- false: not taken; then by the sound's kind (m_kind:
+            // m_userdata's low byte). (lane aibody8) Kind 0 (AIE_UNKNOWN: EnemyCallout's sighting): a comrade's -- the
+            // own event's kind 2, 1.5 s, the voice's place, written in place -- taken; an enemy's nothing. Kinds 1-4 (a
+            // call for help, a shot's noise) not written.
+            let Some(u) = ev.userdata else {
+                return Err("HandleEvent's voice (func_005F8D40): the sound's kind (the event's m_userdata) not known".into());
+            };
+            let kind = u as u8 as i8;
+            let range = match ev.range_sq {
+                Range::Exact(r) => r,
+                Range::AtMost(_) => return Err("HandleEvent's voice: its range only bounded".into()),
+            };
+            if !w.see_point(ev.pos, range)?.decide(&mut || w.rand()) {
+                return no(fx);
+            }
+            match kind {
+                0 => {
+                    if comrade {
+                        fx.push(Fx::Own { ty: AIE_POINT, pos: ev.pos, duration: 1.5 });
+                        taken = true;
+                    }
+                }
+                1..=4 => return Err(format!("HandleEvent's voice (func_005F8D40): sound kind {kind}'s arm not written")),
+                _ => {}
+            }
         }
         AIE_EXPLOSION => {
             if !comrade {
@@ -319,7 +343,7 @@ mod tests {
     }
 
     fn ev(ty: u8, owner: u32) -> Event {
-        Event { id: 1, ty, duration: 0.1, pos: [10.0, 0.0, 0.0], range_sq: Range::Exact(1e6), owner, visible: false }
+        Event { id: 1, ty, duration: 0.1, pos: [10.0, 0.0, 0.0], range_sq: Range::Exact(1e6), owner, visible: false, userdata: Some(0) }
     }
 
     #[test]

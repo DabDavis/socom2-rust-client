@@ -56,6 +56,7 @@ fn ev9(t: &[&str]) -> Option<Event> {
         range_sq: Range::Exact(hexf(t[4])?),
         visible: t[5] == "1",
         pos: [hexf(t[6])?, hexf(t[7])?, hexf(t[8])?],
+        userdata: None,
     })
 }
 

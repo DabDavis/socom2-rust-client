@@ -80,12 +80,14 @@ pub struct Consts {
     /// (lane aibody6) data_0064FCB0 (the speed's scale) and data_0064FCB8 (the soil's weight) -- `None` not read
     pub foot_speed: Option<f32>,
     pub foot_soil: Option<f32>,
+    /// (lane aibody8) data_00650380: the voice event's duration (func_0055FEE0's CreateAiEvent)
+    pub voice_dur: Option<f32>,
 }
 
 impl Consts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
         let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)?, foot_speed: w(0x0064_FCB0), foot_soil: w(0x0064_FCB8) })
+        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)?, foot_speed: w(0x0064_FCB0), foot_soil: w(0x0064_FCB8), voice_dur: w(0x0065_0380) })
     }
 
     /// The most a living, not-asleep SEAL's footstep range can be (func_00550A80: lo standing, else saturated).
@@ -159,6 +161,9 @@ pub struct Event {
     pub range_sq: Range,
     pub owner: u32,
     pub visible: bool,
+    /// (lane aibody8) m_userdata (0x1C): a voice's sound kind (PlayAiSound's event, CSoundEventView's m_kind -- its low
+    /// byte); None where the maker is not known (a record's Q lines do not print it)
+    pub userdata: Option<u32>,
 }
 
 impl Event {
@@ -182,7 +187,7 @@ pub fn own_event(k: &Consts, owner: u32, pos: [f32; 3], alive: bool, ai_asleep: 
     } else {
         return None;
     };
-    Some(Event { id: 0, ty, duration: NO_EXPIRE, pos, range_sq, owner, visible })
+    Some(Event { id: 0, ty, duration: NO_EXPIRE, pos, range_sq, owner, visible, userdata: Some(0) })
 }
 
 /// CAiEvent's lists: the running ones (made by Create with a duration, aged by the scheduler's Tick) and the
@@ -375,14 +380,14 @@ mod tests {
     #[test]
     fn pool_ages() {
         let mut p = Pool::default();
-        p.create(Event { id: 0, ty: AIE_WEPFIRE, duration: 0.05, pos: [0.0; 3], range_sq: Range::Exact(100.0), owner: 1, visible: false });
+        p.create(Event { id: 0, ty: AIE_WEPFIRE, duration: 0.05, pos: [0.0; 3], range_sq: Range::Exact(100.0), owner: 1, visible: false, userdata: Some(0) });
         assert_eq!(p.inuse[0].duration, MIN_DURATION);
         let h = event_walks(&p, [5.0, 0.0, 0.0], 9, event_mask(4, true, false), 1.0, true, &|_| false);
         assert!(matches!(h, Heard::Found { ty: AIE_WEPFIRE, .. }));
         // its own shot is not heard
         assert_eq!(event_walks(&p, [5.0, 0.0, 0.0], 1, MASK_ALL, 1.0, true, &|_| false), Heard::None);
         // a comrade's footstep at any range: false, nothing done; an enemy's within the bound: not known
-        let k = Consts { foot_lo: 30.0, foot_hi: 60.0, foot_speed: None, foot_soil: None };
+        let k = Consts { foot_lo: 30.0, foot_hi: 60.0, foot_speed: None, foot_soil: None, voice_dur: None };
         let mut q = Pool::default();
         q.create(own_event(&k, 3, [10.0, 0.0, 0.0], true, false, false).unwrap());
         assert_eq!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, true, &|o| o == 3), Heard::None);

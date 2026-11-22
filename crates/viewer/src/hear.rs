@@ -38,6 +38,8 @@ pub(crate) struct Hearing {
     pub lost: std::collections::BTreeMap<usize, String>,
     /// the walks run and the frames heard (the bench's line)
     pub walks: u64,
+    /// (lane aibody8) the callouts' voice events put in the pool
+    pub voices: u64,
     pub frames: u32,
     /// (lane aibody5) zVid.frameNumber at the seed's start frame (Play::frame0); theMission's ambient_noise
     pub frame0: Option<u32>,
@@ -147,10 +149,24 @@ impl crate::Scene {
                 range_sq: Range::Exact(n.range_sq),
                 owner: n.owner,
                 visible: false,
+                userdata: Some(0),
             };
             // weapon_pre_tick's impacts, the event task's ageing, entity_tick's fire
             for n in noises.iter().filter(|n| n.kind != aievent::AIE_WEPFIRE) {
                 h.pool.create(ev(n, 0.1));
+            }
+            // (lane aibody8) the voices EnemyCallout made in the last PostTicks (func_0055FEE0 -> CreateAiEvent), created
+            // before this frame's event task ages them
+            for (c, ty, dur, pos) in std::mem::take(&mut live.ai_events) {
+                h.own.insert(c, (ty, dur, pos));
+            }
+            let voices = std::mem::take(&mut live.voices);
+            if !voices.is_empty() {
+                let dur = k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")?;
+                for (c, pos) in voices {
+                    h.pool.create(Event { id: 0, ty: aievent::AIE_VOICE, duration: dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) });
+                    h.voices += 1;
+                }
             }
             h.pool.tick(dt);
             let live_ids: std::collections::HashSet<u32> = h.pool.inuse.iter().map(|e| e.id).collect();
@@ -196,13 +212,6 @@ impl crate::Scene {
             }
             // each SEAL's own event (func_00550A80), the corpse's kind kept (a corpse's event is judged unwritten)
             h.pool.persist.clear();
-            for &c in &live.voices {
-                for (j, k) in f.ctls.iter().enumerate() {
-                    if j != c && k.is_some() && !h.lost.contains_key(&j) {
-                        h.lost.insert(j, format!("hearing: census {c}'s sighting callout (its AIE_VOICE event: func_0055FEE0) not put in the pool"));
-                    }
-                }
-            }
             for (j, s) in live.ins.iter().enumerate() {
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
                 // (lane aibody6) the footstep's exact range (`aievent::foot_range`) is not held to the records (tests/

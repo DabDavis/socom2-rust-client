@@ -312,6 +312,13 @@ pub fn init_view(
     (p, View { fov, fovtan, fovcos, visrange })
 }
 
+/// (lane aibody8) The player's m_aiParams.visual_sens as the game leaves it: AI_PARAMS()'s 1.0, then
+/// CSealCtrl::Initalize (OVL2 0x597E80, an automatched draft -- byte-exact -- that CZSealBody::PostCreateSeal calls)
+/// stores 0x40000000 at 0xE8 (m_aiParams + 0x18): **2.0**. An AI's is overwritten after (LoadVehicle copies the entry's
+/// m_aiParams in, InitAiBrain merges the type's), so only the player keeps it. Found by a watchpoint in the port (the
+/// `[ai] 2 V` lines of PLAT_PV_TRACE=1 print `sens 0x1p+1`): the player's take's "exact 2x".
+pub const PLAYER_VISUAL_SENS: f32 = 2.0;
+
 /// Lane aibody7: CSealCtrl::UpdateViewCone's three tuning statics (OVL2 data 0x650A78, 0x650A80, 0x650A88:
 /// range_scale 1, point_radius 25, zoom_scale 1 -- 8-byte spaced).
 #[derive(Clone, Copy, Debug, PartialEq)]
