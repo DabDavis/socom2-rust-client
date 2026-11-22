@@ -72,6 +72,9 @@ struct Run {
     /// (`[sim] Ac`): equal, differing, the first differing frame, walks with no `[sim] F`; the switches at the end.
     film: (usize, usize, Option<u32>, usize),
     film_state: Option<client::mzfree::Film>,
+    /// Lane pworld9: while the dynamics are released, the walk's camera node after the walk against the frame's
+    /// `[ms] W` camera: words all equal, differing (the first such frame and the largest difference).
+    film_cam: (usize, usize, Option<u32>, f32),
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -183,6 +186,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         ptex: (0, 0, 0, None),
         film: (0, 0, None, 0),
         film_state: None,
+        film_cam: (0, 0, None, 0.0),
     };
     // lane pworld7: each frame's `[ms] P` list (one a RenderWorld, in the frames' order)
     let plists: Vec<Vec<String>> = gamez::runlog::read(&log)
@@ -219,6 +223,22 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
             (Some(_), None) => r.film.3 += 1,
             // (walks with no [sim] F, and frames with no walk)
             _ => {}
+        }
+        if f.walked
+            && m.film.as_ref().is_some_and(|fl| !fl.dynamics)
+            && let (Some(ours), Some(theirs)) = (m.walk_cam, f.cam)
+        {
+            if ours.iter().zip(&theirs).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                r.film_cam.0 += 1;
+            } else {
+                r.film_cam.1 += 1;
+                r.film_cam.2.get_or_insert(f.frame);
+                let d = ours.iter().zip(&theirs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                r.film_cam.3 = r.film_cam.3.max(d);
+                if std::env::var_os("MZ_FILM_DBG").is_some() {
+                    println!("[filmcam] frame {} walk {k}: ours {ours:?} theirs {theirs:?}", f.frame);
+                }
+            }
         }
         if plists_ok {
             let ours: Vec<String> = m.ps.dyn_tex.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
@@ -757,13 +777,15 @@ fn mzanim_camparams() {
 /// (`client::mzfree::Film`): after every walk `CCamera::m_dynamics_controlled` equal to whether the record's frame
 /// ticked the app camera (its `[sim] Ac` line: CAppCamera::Tick runs only under func_00299C00) -- the mission's films
 /// (m51bs, M51's tutorial cameras: otc_init's release, its cleanup's acquire when the HUD's skip stops the camera's
-/// anim). MZ_FILM_RECS (colon-separated), default rec23s (rec22v traces no `[sim]` lines: nothing to hold). Negative control: MZ_NC=filmnoswitch (the switch
-/// never changed: the released frames differ). Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
+/// anim). MZ_FILM_RECS (colon-separated), default rec23s and rec22v (rec22v traces no `[sim]` lines: no switch to hold). Negative control: MZ_NC=filmnoswitch (the switch
+/// never changed: the released frames differ). Lane pworld9: while released, the walk's camera node after the walk equal
+/// word for word to the frame's `[ms] W` camera (OBJECT_MOTION_SI_SCRIPT computed: m51tut01's camera); control
+/// MZ_NC=sistill (the script's frames played, the node not moved). Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
 #[test]
 fn mzanim_film() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
-    let recs = std::env::var("MZ_FILM_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
+    let recs = std::env::var("MZ_FILM_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s:{home}/.cache/socom-mstart/rec22v"));
     let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
@@ -785,14 +807,32 @@ fn mzanim_film() {
         );
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert!(fl.ticks[0] > 0 && fl.ticks[1] > 0, "{d}: the switch commands ran");
-        assert!(r.film.0 > 0 && r.film.1 == 0, "{d}: the camera's switch against its ticks: first differing {:?}", r.film.2);
+        // (a record with no `[sim]` lines -- rec22v -- has no camera ticks to hold the switch to)
+        let has_sim = r.film.0 + r.film.1 > 0;
+        if has_sim {
+            assert!(r.film.0 > 0 && r.film.1 == 0, "{d}: the camera's switch against its ticks: first differing {:?}", r.film.2);
+        }
+        println!(
+            "{d}: released walks' camera node against the frame's [ms] W: {} equal, {} differ (first {:?}, max {})",
+            r.film_cam.0, r.film_cam.1, r.film_cam.2, r.film_cam.3
+        );
+        assert!(r.film_cam.1 == 0, "{d}: the film's camera against [ms] W: first differing {:?}", r.film_cam.2);
+        println!("{d}: BLUR3D ticks computed {} (the walks' done and dT)", r.st.blur_cmds);
         if std::env::var_os("MZ_FILM_NO_NC").is_some() {
             continue;
         }
-        unsafe { std::env::set_var("MZ_NC", "filmnoswitch") };
+        if has_sim {
+            unsafe { std::env::set_var("MZ_NC", "filmnoswitch") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})", n.film.0, n.film.1, n.film.2);
+            assert!(n.film.1 > 0, "{d}: the filmnoswitch control should differ");
+        }
+        // lane pworld9: OBJECT_MOTION_SI_SCRIPT's frames played without the node moved -- the film's camera differs
+        unsafe { std::env::set_var("MZ_NC", "sistill") };
         let n = run(dir, false, false).unwrap();
         unsafe { std::env::remove_var("MZ_NC") };
-        println!("{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})", n.film.0, n.film.1, n.film.2);
-        assert!(n.film.1 > 0, "{d}: the filmnoswitch control should differ");
+        println!("{d}: negative control sistill: the film's camera {} equal, {} differ (first {:?})", n.film_cam.0, n.film_cam.1, n.film_cam.2);
+        assert!(n.film_cam.1 > 0, "{d}: the sistill control should differ");
     }
 }

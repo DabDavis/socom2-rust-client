@@ -1308,6 +1308,91 @@ pub struct PipeEffect {
     pub idx: usize,
     /// The colour the tick leaves at thePipe+0x6D0: mode, rgba, the register word's halves.
     pub out: [u32; 4],
+    /// Lane pworld9: the pipe's next member, `m_color0` (thePipe+0x6E0, zrndr_pipe.cpp's tag_PipeColor), which BLUR3D
+    /// sets ([`PipeEffect::blur_command`]). Not in `[ms] Ep`'s words.
+    pub color0: PipeColor,
+}
+
+/// `tag_PipeColor` (zrndr_pipe.cpp): BLUR3D's `BlurEffect` view -- a level (`m_0`), a colour (the "amount", the RGBA
+/// expression's four bytes) and a GS ALPHA register word. CPipe's constructor: 0, 0x80808080, 0x80000000A8.
+/// thezoom.cpp's lens code and camera.cpp also write the level (`data_00488EA0`): not modelled here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipeColor {
+    pub m_0: i32,
+    pub rgba: u32,
+    pub reg: u64,
+}
+
+impl Default for PipeColor {
+    fn default() -> Self {
+        PipeColor { m_0: 0, rgba: 0x8080_8080, reg: 0x80_0000_00A8 }
+    }
+}
+
+/// `zAnimRGBAExpr(rgba, expr, n, t)` (zanim_cmd_parse.cpp) over the record's keys (`ZANIM_COLOR_KEY`: t, then x y z w):
+/// `None` at or before the first key (the game writes nothing: its caller's uninitialised local), or where a key is
+/// past the record or a channel's `(unsigned int)(0.5 + 128c)` is not a value the conversion defines.
+pub fn rgba_expr(rec: &[u8], off: usize, n: usize, t: f32) -> Option<[u8; 4]> {
+    let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let key = |i: usize| -> Option<(f32, [f32; 4])> {
+        let o = off + 20 * i;
+        Some((f(o)?, [f(o + 4)?, f(o + 8)?, f(o + 12)?, f(o + 16)?]))
+    };
+    if n == 0 || t <= key(0)?.0 {
+        return None;
+    }
+    let mut c = None;
+    for i in 0..n - 1 {
+        let (t0, c0) = key(i)?;
+        let (t1, c1) = key(i + 1)?;
+        if t <= t1 {
+            let k = (t - t0) / (t1 - t0);
+            c = Some(std::array::from_fn::<f32, 4, _>(|j| c0[j] + k * (c1[j] - c0[j])));
+            break;
+        }
+    }
+    let c = match c {
+        Some(c) => c,
+        None => key(n - 1)?.1,
+    };
+    let mut out = [0u8; 4];
+    for j in 0..4 {
+        let v = 0.5f32 + 128.0 * c[j];
+        if !(v >= 0.0 && v < 2147483648.0) {
+            return None;
+        }
+        out[j] = v as u32 as u8;
+    }
+    Some(out)
+}
+
+/// `zAnimAlphaExpr(alpha, expr, n, t)` (zanim_cmd_parse.cpp) over the record's keys (`ZANIM_EXPR_KEY`: t, v): the FIX
+/// byte it writes, `Ok(None)` at or before the first key (FIX left as it was); `Err` where a key is past the record.
+pub fn alpha_expr(rec: &[u8], off: usize, n: usize, t: f32) -> Result<Option<u8>, String> {
+    let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or("zAnimAlphaExpr: a key past the record".to_string());
+    if t <= f(off)? {
+        return Ok(None);
+    }
+    let mut v = None;
+    for i in 0..n.saturating_sub(1) {
+        let (t0, v0) = (f(off + 8 * i)?, f(off + 8 * i + 4)?);
+        let (t1, v1) = (f(off + 8 * i + 8)?, f(off + 8 * i + 12)?);
+        if t <= t1 {
+            v = Some(v0 + (t - t0) / (t1 - t0) * (v1 - v0));
+            break;
+        }
+    }
+    let v = match v {
+        Some(v) => v,
+        // n == 0: keys[-1] -- the bytes before the expression
+        None if n == 0 => return Err("zAnimAlphaExpr with no keys (keys[n - 1] before the expression)".into()),
+        None => f(off + 8 * (n - 1) + 4)?,
+    };
+    let a = 128.0f32 * v;
+    if !(a > -2147483648.0 && a < 2147483648.0) {
+        return Err(format!("zAnimAlphaExpr: (int)(128 * {v}) out of range"));
+    }
+    Ok(Some((a as i32).clamp(0, 255) as u8))
 }
 
 impl Default for PipeEffect {
@@ -1331,6 +1416,7 @@ impl Default for PipeEffect {
             hist: [0.0; 3],
             idx: 0,
             out: [0; 4],
+            color0: PipeColor::default(),
         }
     }
 }
@@ -1441,6 +1527,54 @@ impl PipeEffect {
         Ok(done)
     }
 
+    /// `func_00264A40`, BLUR3D (zanim_cmd_tick.cpp), on `color0`: the level (flag 1), the colour as the record's word
+    /// (2) or its RGBA expression at `dT + cmd_timer` (expr_len > 0), the blend from the selectors and alpha (4) or the
+    /// alpha expression over a local GsAlpha of 0x44 (8); done after its time. Refused: the RGBA expression at or before
+    /// its first key (the caller's float uninitialised).
+    pub fn blur_command(&mut self, rec: &[u8], cmd_timer: f32, dt: &mut f32) -> Result<bool, String> {
+        let w = |o: usize| rec.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("BLUR3D: the record ends before {o}"));
+        let h = |o: usize| rec.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| format!("BLUR3D: the record ends before {o}"));
+        let flags = rec[4];
+        let sel = rec[6];
+        let mut alpha: u64 = 0x44;
+        let at = *dt + cmd_timer;
+        if flags & 1 != 0 {
+            self.color0.m_0 = rec[5] as i32;
+        }
+        if flags & 2 != 0 {
+            self.color0.rgba = w(0xC)?;
+        }
+        let (n, off) = (h(0x10)?, h(0x12)?);
+        if n > 0 {
+            let c = rgba_expr(rec, off, n, at).ok_or("BLUR3D: its colour expression before its first key (zAnimRGBAExpr writes nothing: the caller's uninitialised float) or past the record")?;
+            self.color0.rgba = u32::from_le_bytes(c);
+        }
+        if flags & 4 != 0 {
+            let fix = ((128.0 * f32::from_bits(w(8)?)) as i32).clamp(0, 255) as u64;
+            let (a, b, c, d) = (sel & 3, sel >> 2 & 3, sel >> 4 & 3, sel >> 6 & 3);
+            alpha = (a as u64) | (b as u64) << 2 | (c as u64) << 4 | (d as u64) << 6 | fix << 32;
+            self.color0.reg = alpha;
+        }
+        if flags & 8 != 0 {
+            let (n, off) = (h(0x14)?, h(0x16)?);
+            if let Some(fix) = alpha_expr(rec, off, n, at)? {
+                alpha = alpha & !(0xFF << 32) | (fix as u64) << 32;
+            }
+            self.color0.reg = alpha;
+        }
+        let time = f32::from_bits(w(0x18)?);
+        let mut done = true;
+        if !(time <= 0.0) {
+            if !(*dt + cmd_timer <= time) {
+                *dt -= time - cmd_timer;
+            } else {
+                done = false;
+                *dt = 0.0;
+            }
+        }
+        Ok(done)
+    }
+
     /// `CPipeEffect::Tick`: the level the ring gives (func_003B1BF0(m_20)), m_34 eased toward the
     /// target and averaged over three frames, the alpha into the register word's high half.
     /// `None` where the tick reads `target` uninitialised (the level at or past m_4 with m_24
@@ -1530,6 +1664,8 @@ pub struct Stats {
     /// Lane pworld5: RIPPLE / RIPPLE_NODE_GROUP run here (func_00263F90 / func_00263E20: done at once, their
     /// effect the ripple manager's -- `client::tick::Ripples`, made from every record at the mission's start).
     pub ripple_cmds: usize,
+    /// Lane pworld9: BLUR3D ticks run here (`PipeEffect::blur_command`; MZ_NC=blurnow: done at once).
+    pub blur_cmds: usize,
     /// Commands whose result was the record's (by type name).
     pub fed: BTreeMap<String, usize>,
     /// Lane M16: the same by type and anim (`<type> <anim>`; an anim's copies by their source's name).
@@ -2720,9 +2856,26 @@ impl Host for MHost<'_> {
                 }
             };
         }
+        if ty == 0x21 && !self.feeds(z, ty) {
+            // lane pworld9: BLUR3D (func_00264A40) on thePipe's m_color0
+            let a = z.cur_anim?;
+            let rec = z.anims[a].seq[pc..pc + (u32::from_le_bytes(z.anims[a].seq[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            let timer = z.cmd_timer();
+            self.stats.blur_cmds += 1;
+            if crate::particles::nc("blurnow") {
+                return Some(true);
+            }
+            return match self.effect.blur_command(&rec, timer, dt) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    Some(true)
+                }
+            };
+        }
         if (ty == 0x24 || ty == 0x23) && self.lens.as_ref().is_some_and(|l| l.dropped) && !self.feeds(z, ty) {
             // lane pworld8: the lens state dropped at a film's clean-up (mzfree::Lens::dropped)
-            z.refused.get_or_insert(format!("{}: the lens state unknown after a film's clean-up (ReleaseLensFx(1)'s lens anims not written)", if ty == 0x24 { "TRUE_COLOR_SCALE" } else { "SCALE_COLOR" }));
+            z.refused.get_or_insert(format!("{}: the lens anims' state unknown (client::mzfree::LensFx refused)", if ty == 0x24 { "TRUE_COLOR_SCALE" } else { "SCALE_COLOR" }));
             return Some(false);
         }
         if (ty == 0x24 || ty == 0x37 || ty == 0x23) && self.lens.is_some() && !self.feeds(z, ty) {
@@ -3043,6 +3196,8 @@ pub struct Mission {
     pub rand_chain: bool,
     /// The last frame's camera matrix (`[ms] W`).
     pub last_cam: Option<[f32; 16]>,
+    /// Lane pworld9: the node universe's camera as the record walk left it (before the frame's own is fed over it).
+    pub walk_cam: Option<[f32; 16]>,
     /// The last Particle::Render's buffer (its frame): what the viewer draws.
     pub drawn: Option<(u32, Vec<crate::particles::Drawn>)>,
     pub others_after_overlay: u64,
@@ -3323,6 +3478,7 @@ impl Mission {
             jb_pending: 0,
             rand_chain: false,
             last_cam: None,
+            walk_cam: None,
             drawn: None,
             others_after_overlay: 0,
             feed_anims: std::env::var("MZ_FEED_ANIMS")
@@ -3410,6 +3566,7 @@ impl Mission {
         let mode = std::env::var("MZ_CAMERA").unwrap_or_default();
         let cam = if mode == "now" { rec.cam } else { self.last_cam };
         let prev_cam = self.last_cam;
+        self.walk_cam = None;
         if let Some(c) = cam
             && mode != "unit"
         {
@@ -3535,14 +3692,10 @@ impl Mission {
                 Some(false) => {
                     self.hud_cam = None;
                     self.istats.mcam_cleared += 1;
-                    // CleanupCamera's ReleaseLensFx(1) with no hold left: RestoreLensFx, the lens colours reset,
-                    // func_002709B0 on the three lens anims, the first-person lens anim stopped -- not written: the
-                    // lens state unknown from here (TRUE_COLOR_SCALE / SCALE_COLOR refused after; MESSAGE goes on)
-                    if let Some(l) = self.lens.as_mut() {
-                        l.dropped = true;
-                    }
+                    // CleanupCamera's ReleaseLensFx(1) (lane pworld9: its lens anims, colours and tints before this walk:
+                    // `LensFx::release`)
                     if let Some(fr) = self.free.as_mut() {
-                        *fr.refused.entry("CleanupCamera: ReleaseLensFx(1)'s lens anims (RestoreLensFx, func_002709B0) not written: the lens state dropped".into()).or_default() += 1;
+                        fr.lensfx.release = true;
                     }
                 }
                 None => {}
@@ -3697,6 +3850,36 @@ impl Mission {
         };
         // lane pworld8: HudTick's skip (the last frame's: func_002707C0 on the camera's anim -- its cleanup sequence
         // runs, the anims it called with stop-on-exit stopped: otc_init's DYNAMICS_ACQUIRE_CAMERA)
+        // lane pworld9: CameraZoom's lens effects with no record -- LoadLensFx before the first walk (CMission::Start),
+        // the last HudTick's CleanupCamera ReleaseLensFx(1): RestoreLensFx, the blindplayer anims resumed, the first
+        // person's stopped, ResetLensColorsOnly (the lens colours white, the tints white at once)
+        if let Some(f) = host.free.as_deref_mut() {
+            let mut lf = std::mem::take(&mut f.lensfx);
+            if !lf.loaded {
+                lf.load(&mut self.z, &mut host);
+            }
+            // the pause menu's HoldLensFx(2) / ReleaseLensFx(2) (CHUD::Tick after the zoom; the walk did not run between):
+            // the hold as the film's but no first-person anim; both reset the colours, the hold thePipe's two words
+            let mut acts: Vec<(bool, u8)> = std::mem::take(&mut lf.pause).into_iter().map(|h| (h, 2)).collect();
+            if std::mem::take(&mut lf.release) {
+                acts.push((false, 1));
+            }
+            for (h, k) in acts {
+                let reset = if h {
+                    lf.hold_fx(k, &mut self.z, &mut host);
+                    host.effect.color0.m_0 = 0;
+                    host.effect.out[0] = 0;
+                    true
+                } else {
+                    lf.release_fx(k, &mut self.z, &mut host)
+                };
+                if reset && let Some(l) = host.lens.as_deref_mut() {
+                    l.color = crate::mzfree::Lens::default().color;
+                    l.set_light_tints([1.0, 1.0, 1.0, 0.0], 0.0);
+                }
+            }
+            host.free.as_deref_mut().unwrap().lensfx = lf;
+        }
         if let Some(n) = film_stop {
             for a in self.z.task_anims(&String::from_utf8_lossy(&n)) {
                 self.z.stop(&mut host, a);
@@ -3931,6 +4114,28 @@ impl Mission {
             }
         }
         self.z.sched_tick(&mut host, rec.dt);
+        // lane pworld9: CameraZoom::Tick after the scheduler -- HandleNewZoom's lens block on the zoom ticks the caller
+        // handed over (`LensFx::zoom`); a weapon's zoom refuses the lens state (TRUE_COLOR_SCALE / SCALE_COLOR after)
+        if let Some(f) = host.free.as_deref_mut() {
+            let mut lf = std::mem::take(&mut f.lensfx);
+            for (c, st) in std::mem::take(&mut lf.zoom) {
+                if lf.refused.is_none()
+                    && let Err(e) = lf.zoom_tick(c, st, &mut self.z, &mut host)
+                {
+                    lf.refused = Some(e);
+                }
+            }
+            if let Some(e) = &lf.refused
+                && let Some(l) = host.lens.as_deref_mut()
+                && !l.dropped
+            {
+                l.dropped = true;
+                if let Some(fr) = host.free.as_deref_mut() {
+                    *fr.refused.entry(format!("the lens anims: {e}")).or_default() += 1;
+                }
+            }
+            host.free.as_deref_mut().unwrap().lensfx = lf;
+        }
         host.task_prio = None;
         // the game's acts after the walk's last task
         host.fire_deferred(&mut self.z, usize::MAX);
@@ -4663,6 +4868,7 @@ impl Mission {
             self.pick_window = picks && split;
             self.jb_pending += self.jukebox_frame(rec, a);
         }
+        self.walk_cam = self.nodes.named.get(&b"camera"[..]).copied();
         let Some(cam) = rec.cam else { return Ok(()) };
         if std::env::var("MZ_PT").is_ok_and(|v| v == "0") {
             return Ok(());

@@ -186,6 +186,13 @@ pub struct Camera {
     pub pause_zoom: f32,
     /// (lane pworld8) a mission film's kept zoom (hud_missioncams.cpp's `cur_camzoom`, 1 none).
     pub film_zoom: f32,
+    /// (lane pworld9) HandleNewZoom's lens block's inputs, one per live zoom tick: whether the zoom state's echo
+    /// changed it (bZoomUp || bZoomDown) and the state -- the lens effects' anims are the walk's (client::mzfree::LensFx),
+    /// which takes them after its walk (the game's CameraZoom::Tick follows the scheduler).
+    pub lens_zoom: Vec<(bool, i8)>,
+    /// (lane pworld9) the pause menu's HoldLensFx(2) (true) / ReleaseLensFx(2) (false), in order: their lens anims are
+    /// the walk's.
+    pub lens_pause: Vec<bool>,
 }
 
 /// (lane pplayer10) The factors SeeFarther pushes the world camera's sight out by: night vision's
@@ -372,6 +379,8 @@ impl Camera {
             lens_hold: 0,
             pause_zoom: 1.0,
             film_zoom: 1.0,
+            lens_zoom: vec![],
+            lens_pause: vec![],
         }
     }
 
@@ -832,6 +841,7 @@ impl Camera {
             self.zoom.aspect = self.zoom.vid_aspect;
         }
         self.lens_hold |= 2;
+        self.lens_pause.push(true);
         self.see_farther = Some(0.0);
         Ok(())
     }
@@ -873,6 +883,7 @@ impl Camera {
             self.pause_zoom = 1.0;
         }
         self.lens_hold ^= 2;
+        self.lens_pause.push(false);
         if self.lens_hold == 0 {
             self.see_farther = self.see_note;
         }
@@ -899,6 +910,7 @@ impl Camera {
             zm.increment = 1e8;
             return;
         }
+        self.lens_zoom.push((up || down, z.state));
         let range = z.range;
         // HandleNewZoom's lens block on a change (also when no lens effect plays nor is held: the
         // lens effects' anims are not modelled, and re-run on the same state it adds the same --

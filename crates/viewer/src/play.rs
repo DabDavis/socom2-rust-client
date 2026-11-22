@@ -68,6 +68,10 @@ pub struct Play {
     pub ctrl_switch: bool,
     pub cross_rising: bool,
     pub opts: sim::pause::Options,
+    /// (lane pworld9) The frame's last tick's camera deferred until after the frame's walk (`finish`): set while the
+    /// mission's walk runs with no record; the pad state of that tick.
+    pub defer_camera: bool,
+    pending: Option<Vec<u8>>,
 }
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
@@ -175,7 +179,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false, defer_camera: false, pending: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -186,7 +190,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false, defer_camera: false, pending: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -202,12 +206,13 @@ impl Play {
             return;
         }
         self.acc = (self.acc + dt).min(4.0 / 60.0);
-        let cx = self.setup.ctx();
-        let st = self.setup.statics(&cx);
-        let mut col = sim::collide::Collide::new(world, assets);
-        col.materials = Some(&self.setup.mats);
         while self.acc >= 1.0 / 60.0 {
             self.acc -= 1.0 / 60.0;
+            let last = self.acc < 1.0 / 60.0;
+            let cx = self.setup.ctx();
+            let st = self.setup.statics(&cx);
+            let mut col = sim::collide::Collide::new(world, assets);
+            col.materials = Some(&self.setup.mats);
             let state: Vec<u8> = (0..16)
                 .map(|i| match (self.prev[i], pad.down[i]) {
                     (false, true) => 1,
@@ -222,6 +227,7 @@ impl Play {
             // (lane pplayer10) CHUD::PauseGame: with the pause menu up the scheduler does not run -- no
             // entity, no camera -- while CInput's pad and CameraZoom::Tick do; then the HUD's pause tick
             if self.pause.open {
+                drop(col);
                 self.player.pad.tick(pad.raw, 1.0 / 60.0);
                 if let Some(c) = self.cam.as_mut() {
                     c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, 1.0 / 60.0);
@@ -255,19 +261,45 @@ impl Play {
                     return;
                 }
             }
+            drop(col);
+            drop(st);
+            drop(cx);
+            if last && self.defer_camera {
+                self.pending = Some(state);
+                break;
+            }
+            self.tail(&mut state, world, assets, effects);
+        }
+    }
+
+    /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:
+    /// CAppCamera::Tick on the walk's switch, the zoom, the pause menu's tick, the reticle's cast.
+    pub fn finish(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+        if let Some(mut state) = self.pending.take() {
+            self.tail(&mut state, world, assets, effects);
+        }
+    }
+
+    /// One 60 Hz tick's part after the entities: the camera, the pause menu, the reticle's cast.
+    fn tail(&mut self, state: &mut Vec<u8>, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        {
             // the game camera after every entity's tick (CAppCamera::Tick), then its CheckDIShoot
             // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
-            // it) -- the walk's switch as the last walk left it: the viewer ticks the camera before this frame's walk,
-            // the game after it (a release takes effect a frame late here, said)
+            // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
+            // the game's scheduler runs the anims before the camera; the earlier ticks' before it
             let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
-            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
-            let Some(m) = m else { continue };
+            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
+            let Some(m) = m else { return };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
-                continue;
+                return;
             }
-            let Some(lim) = st.aim_lim else { continue };
+            let Some(lim) = st.aim_lim else { return };
             let cast = (|| -> Result<sim::shoot::Out, &'static str> {
                 // (lane pplayer10) the plane SeeFarther left: the world's and the zoom's factor (CameraZoom's
                 // last tick: the scope's, the binoculars', night vision's -- p9-zoom-2's Ac lines' 850 / 1150)
