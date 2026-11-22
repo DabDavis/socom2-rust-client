@@ -62,22 +62,46 @@ impl KitView {
         let id = i.and_then(|i| kit.weapons.get(i).copied().flatten()).map(|w| w.id);
         let i = i.unwrap_or(0);
         let reloads = kit.reloads.get(i).copied().unwrap_or([0; 10]);
-        Self::parts(id, kit.fire_modes.get(i).copied().unwrap_or(0), kit.cur_mag.get(i).copied().unwrap_or(0), &reloads, weapons, zoomed)
+        Self::parts(
+            id,
+            kit.fire_modes.get(i).copied().unwrap_or(0),
+            kit.cur_mag.get(i).copied().unwrap_or(0),
+            &reloads,
+            weapons,
+            zoomed,
+        )
     }
 
     /// The same off a record's kit line (`[sim] Wk`: each item's id, fire mode, magazine and rounds).
     pub fn of_line(l: &sim::record::KitLine, weapons: &ui::equip::Weapons, zoomed: bool) -> Result<KitView, &'static str> {
         let it = usize::try_from(l.selected).ok().and_then(|i| l.items.get(i));
-        let id = it.and_then(|it| u8::try_from(it.id).ok()).filter(|&id| id != 0 && id != 254 && id != 255);
+        let id = it
+            .and_then(|it| u8::try_from(it.id).ok())
+            .filter(|&id| id != 0 && id != 254 && id != 255);
         match it {
             Some(it) => Self::parts(id, it.fire_mode, it.cur_mag, &it.reloads, weapons, zoomed),
             None => Self::parts(None, 0, 0, &[0; 10], weapons, zoomed),
         }
     }
 
-    fn parts(id: Option<u8>, mode: i32, cur: i32, reloads: &[i32; 10], weapons: &ui::equip::Weapons, zoomed: bool) -> Result<KitView, &'static str> {
+    fn parts(
+        id: Option<u8>,
+        mode: i32,
+        cur: i32,
+        reloads: &[i32; 10],
+        weapons: &ui::equip::Weapons,
+        zoomed: bool,
+    ) -> Result<KitView, &'static str> {
         let Some(id) = id else {
-            return Ok(KitView { item: None, rounds: 0, clip: 0, mags: 0, fire_mode: 0, icon: None, zoomed });
+            return Ok(KitView {
+                item: None,
+                rounds: 0,
+                clip: 0,
+                mags: 0,
+                fire_mode: 0,
+                icon: None,
+                zoomed,
+            });
         };
         if mode > 3 || ui::equip::is_launcher(id) {
             return Err("a launcher's counts (WeaponIsLauncherMode / GetAmmoCount's cycle): not written");
@@ -98,7 +122,8 @@ impl KitView {
     /// `CurItemHasFiremodeGraphic` (ItemHasFiremodeGraphic: none for the binoculars, grenades,
     /// explosives and the classes 201 and 230).
     fn has_firemode_graphic(&self) -> bool {
-        self.item.is_some_and(|id| !matches!(ui::equip::id_type(id), 201 | 190 | 230 | 121 | 151))
+        self.item
+            .is_some_and(|id| !matches!(ui::equip::id_type(id), 201 | 190 | 230 | 121 | 151))
     }
 }
 
@@ -156,7 +181,11 @@ pub struct Bmp {
 
 impl Default for Bmp {
     fn default() -> Self {
-        Bmp { on: true, b: ui::bitmap::Bitmap::default(), texture: None }
+        Bmp {
+            on: true,
+            b: ui::bitmap::Bitmap::default(),
+            texture: None,
+        }
     }
 }
 
@@ -209,13 +238,17 @@ pub struct Tri {
 
 impl Tri {
     /// The constructor (grey, opaque, the default corners) and C2DBitmapPoly's SetUV for its half.
-    fn new(uv: [f32; 6]) -> Tri {
+    pub(crate) fn new(uv: [f32; 6]) -> Tri {
         let mut t = Tri {
             prim: 3 | 0x10 | 0x40,
             trans: true,
             rgb: [[128.0, 128.0, 128.0, 128.0]; 3],
             uv: [[0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]],
-            vertex: [[-6.3e-05, -4.6e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0]],
+            vertex: [
+                [-6.3e-05, -4.6e-05, 0.0001, 1.0],
+                [-3e-05, -2e-05, 0.0001, 1.0],
+                [-3e-05, -2e-05, 0.0001, 1.0],
+            ],
         };
         for i in 0..3 {
             t.uv[i][0] = uv[2 * i];
@@ -224,7 +257,7 @@ impl Tri {
         t
     }
 
-    fn set_pos(&mut self, p: [[f32; 2]; 3]) {
+    pub(crate) fn set_pos(&mut self, p: [[f32; 2]; 3]) {
         for i in 0..3 {
             self.vertex[i][0] = p[i][0];
             self.vertex[i][1] = p[i][1];
@@ -232,7 +265,7 @@ impl Tri {
     }
 
     /// `C2DPoly::SetTrans`.
-    fn set_trans(&mut self, a: f32) {
+    pub(crate) fn set_trans(&mut self, a: f32) {
         for c in &mut self.rgb {
             c[3] = a;
         }
@@ -246,7 +279,7 @@ impl Tri {
         }
     }
 
-    fn leaf(&self, on: bool, tex: &Option<Vec<u8>>) -> Leaf {
+    pub(crate) fn leaf(&self, on: bool, tex: &Option<Vec<u8>>) -> Leaf {
         Leaf::Poly {
             on,
             flags: F_TEXTURE | if self.trans { F_TRANS } else { 0 } | if on { F_ON } else { 0 },
@@ -443,7 +476,11 @@ pub struct Pose {
 impl Pose {
     /// `Init` and ReInit's `SetPose(POSE_STAND)`.
     pub fn init(font: &Font, translate: &dyn Fn(&[u8]) -> Vec<u8>) -> Pose {
-        let mut p = Pose { on: true, text: Text::load(0.765, &translate(b"stand"), font, 0.0, 0.0), trans: 127.0 };
+        let mut p = Pose {
+            on: true,
+            text: Text::load(0.765, &translate(b"stand"), font, 0.0, 0.0),
+            trans: 127.0,
+        };
         p.set_pose(0, translate);
         p
     }
@@ -585,20 +622,31 @@ impl Hud {
     pub fn tick_reticle(&mut self, f: RetFrame<'_>, weapons: &ui::equip::Weapons, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
         let Some(ret) = self.ret.as_mut() else { return };
         if f.zoom_state > 1 || f.zoom_state < 0 {
-            self.refused.get_or_insert("the reticle zoomed past first person (scope, NVG, binoculars): not written");
+            self.refused
+                .get_or_insert("the reticle zoomed past first person (scope, NVG, binoculars): not written");
             return;
         }
-        let item = usize::try_from(f.kit.selected).ok().and_then(|i| f.kit.weapons.get(i).copied().flatten()).map(|w| w.id);
+        let item = usize::try_from(f.kit.selected)
+            .ok()
+            .and_then(|i| f.kit.weapons.get(i).copied().flatten())
+            .map(|w| w.id);
         let w = item.and_then(|id| weapons.get(id));
         for (ri, recoils, dt) in f.ticks {
             let Some(ri) = ri else { continue };
             if !(0..=2).contains(&ri.stance) {
-                self.refused.get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
+                self.refused
+                    .get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
                 continue;
             }
             let st = ri.stance as usize;
             let mods = w.map(|w| (&w.target_mods[st], ui::equip::id_type(w.id)));
-            let m = crate::hudret::Motion { vel_m: ri.vel_m, vel_r: ri.vel_r, m_60: ri.m_60, airborne: ri.airborne, m_1350: ri.m_1350 };
+            let m = crate::hudret::Motion {
+                vel_m: ri.vel_m,
+                vel_r: ri.vel_r,
+                m_60: ri.m_60,
+                airborne: ri.airborne,
+                m_1350: ri.m_1350,
+            };
             self.spread.tick(mods, &m, *dt);
             if let Some(w) = w {
                 for &b in recoils {
