@@ -558,6 +558,8 @@ impl Scene {
             return;
         };
         f.follow.ai9 = Some(k);
+        // (lane ai27) the rush's globals: InitAi's count 0 and limit 4, data_00651018, the flip's bss
+        f.follow.rush_g = sim::rush::Globals::new(&self.ovl.zsealetc);
         let db = crate::map_name(&self.maps[self.map]).to_ascii_lowercase();
         self.followers_start(&db);
     }

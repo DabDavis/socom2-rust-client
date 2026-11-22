@@ -76,6 +76,7 @@ pub const NOAMMO: i32 = 21;
 pub const HOSTAGE: i32 = 23;
 pub const TARGET: i32 = 26;
 pub const STUNRESPONSE: i32 = 28;
+pub const RUSH: i32 = 29;
 
 /// One stack: its kinds, the top first, and the two words func_005F7470 computes from them.
 #[derive(Clone, Debug, PartialEq, Eq)]

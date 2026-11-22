@@ -32,6 +32,8 @@ pub struct Follower {
     /// m_aibit2 where known (SetAiBit2 under GetAiAware() >= 2: the alertness not computed -- a write of true
     /// makes it unknown, a write of false leaves it false either way)
     pub bit2: Option<bool>,
+    /// lane ai27: m_aibit3 (the strafe's: Strafes), set only by the rush's step 1 here
+    pub bit3: bool,
     /// SetHideLook ran with its look not computed (m_6c bit 1 then unknown)
     pub look_unknown: bool,
     /// m_mapLocValid (the last cell found)
@@ -111,6 +113,7 @@ impl Follower {
             asked: 0,
             m280: 0.0,
             bit2: Some(false),
+            bit3: false,
             here: None,
             look_unknown: false,
             goal: None,

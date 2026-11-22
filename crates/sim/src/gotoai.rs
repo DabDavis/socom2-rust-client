@@ -280,7 +280,7 @@ pub fn mode3(
         leg.stance = f.stance;
         leg.body_state = body.state;
         leg.mode = 3;
-        leg.bits = if f.bit2.ok_or("PathFollowTick: m_aibit2 not known")? { 4 } else { 0 };
+        leg.bits = (if f.bit2.ok_or("PathFollowTick: m_aibit2 not known")? { 4 } else { 0 }) | (if f.bit3 { 8 } else { 0 });
         leg.alert = i.aware;
         leg.look_mode = if i.look9 { 9 } else { 0 };
         let map0 = maps.map(here.map).ok_or("the SEAL's map")?;
