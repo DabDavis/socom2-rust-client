@@ -171,6 +171,9 @@ impl Scene {
                 continue;
             };
             x.play.ai_drive = Some((o.thr, o.stance));
+            if x.play.player.frames % 60 == 0 {
+                eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
+            }
             x.play.step(&pad, 1.0 / 60.0, w, &self.engine.assets, None);
             if let Some(e) = x.play.refused {
                 eprintln!("[ai9] {}: its body refused: {e}", x.name);

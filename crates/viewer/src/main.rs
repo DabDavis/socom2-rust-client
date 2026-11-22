@@ -2353,6 +2353,13 @@ fn main() {
             if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
                 pad.down[10] = true;
             }
+            // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
+            if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
+                && k + t >= n
+            {
+                pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+                pad.raw[0] = 40;
+            }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();

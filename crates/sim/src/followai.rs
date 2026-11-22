@@ -224,7 +224,12 @@ pub fn frame(
             master_weapon_state: m.weapon_state,
             master_pos: m.pos,
             master_row2: m.row2,
-            master_inside: None,
+            // func_005561C0 (OVL2 0x5561C0, disassembled: the map's layer-0 cell by its rows' runs, byte 3 bit 0 --
+            // the cell word's bit 24); a cell off the runs reads the word before the layer (refused)
+            master_inside: match maps.map(m.loc.map) {
+                None => Some(false),
+                Some(mp) => Some(mp.cell(m.loc).ok_or("MasterSees: the master's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0),
+            },
             pos: body.pos,
             body_state: body.state,
             point,
@@ -234,9 +239,7 @@ pub fn frame(
             if f.path.is_planning() {
                 return Err("PathFollowTick on a planning path (the creep's walk) not written here".into());
             }
-            if f.bit2 != Some(false) {
-                return Err("PathFollowTick: m_aibit2 (the turn's) written under an alertness not computed".into());
-            }
+            let bit2 = f.bit2.ok_or("PathFollowTick: m_aibit2 (the turn's) not known")?;
             let tail: Vec<(u32, u8, u8)> = f.path.points.iter().rev().map(|p| (p.loc.word(), p.width as u8, p.flags as u8)).collect();
             let mut leg = f.leg.clone();
             leg.pos = body.pos;
@@ -245,7 +248,7 @@ pub fn frame(
             leg.thr = [f.thr[0], f.thr[1]];
             leg.stance = f.stance;
             leg.body_state = body.state;
-            leg.bits = 2;
+            leg.bits = 2 | if bit2 { 4 } else { 0 };
             let occ_idx = |_: usize| false;
             let _ = occ_idx;
             let map0 = maps.map(here.map).ok_or("the follower's map")?;
@@ -298,9 +301,9 @@ pub fn frame(
                     for _ in 0..popped {
                         f.path.pop_point();
                     }
-                    if mode1 {
-                        return Err("PathFollowTick: the path ran out (SetAiMode(1) inside the follow) not written".into());
-                    }
+                    // the path ran out: SetAiMode(1) inside the follow (state 9) is SetAiMode(6) -- the mode it is in, a
+                    // no-op (CSealCtrlAi::SetAiMode's first test); StopThrottles(false)
+                    let _ = mode1;
                     if !keep {
                         f.thr = [0.0; 4];
                     }
@@ -386,9 +389,11 @@ pub fn frame(
             };
             let mut ops = Ops { path: &mut f.path, w: &w, c: c.plan, snake, here };
             let o = followtick::steps(c.steps, &mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
-            if o.bit2 {
-                f.bit2 = None;
-            }
+            // SetAiBit2(close || hide) under GetAiAware() >= 2. STAND-IN, said: the alertness is taken in band 2 --
+            // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
+            // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
+            // DoReaction, the shots (lane sense's, not run record-free)
+            f.bit2 = Some(o.bit2);
             if let Some(t) = o.speed {
                 f.speed = crate::follow::speed_factor(c.follow, t, false);
             }
