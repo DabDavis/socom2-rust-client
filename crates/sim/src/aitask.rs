@@ -295,6 +295,9 @@ pub struct Ctl {
     /// m_aiParams (the entry's ai_params merged over the type's: InitAiBrain's Merge; `None`: not read -- the decay
     /// refuses). The difficulty's scalings (target_delay, visual_sens) are not applied: nothing here reads them.
     pub ai_params: Option<gamez::chars::AiParams>,
+    /// lane sense4: InitAiBrain's view (SetViewFOV / SetViewRange: [`crate::sense::init_view`], its params replacing
+    /// `ai_params` -- the difficulty's scalings and the Navy SEAL's overrides applied); `None`: not set up
+    pub view: Option<crate::sense::View>,
     /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
     pub courage: Option<crate::aware::Decay>,
     /// lane aistate2: the body's anim set moved off the one it was made with (m_530, func_0058C600's bind) -- an
@@ -327,6 +330,7 @@ impl Default for Ctl {
             ai_params: None,
             courage: None,
             animset_moved: false,
+            view: None,
         }
     }
 }
@@ -359,6 +363,15 @@ impl Ctl {
             }
             self.courage = Some(k);
         }
+    }
+
+    /// Lane sense4: InitAiBrain's view set-up after the merge (`ai_params` as `init_params` left it): `far` the camera's
+    /// reach ([`crate::sense::view_far`]); refused (None left) without the difficulty table.
+    pub fn init_view(&mut self, c: &Consts, vc: &crate::sense::ViewConsts, navy: bool, far: f32) {
+        let (Some(p), Some(t)) = (self.ai_params, c.difficulty_table) else { return };
+        let (q, v) = crate::sense::init_view(vc, &p, navy, &t[c.difficulty as usize], c.difficulty, far);
+        self.ai_params = Some(q);
+        self.view = Some(v);
     }
 
     /// GetAiAware and m_5c8 as the script state's Tick reads them.

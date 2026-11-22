@@ -110,6 +110,11 @@ impl Scene {
         let diff = m.z.valve_by_name(b"ai_difficulty").map(|i| m.z.valves[i].value as i16 as i32);
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
             f.set_ai(c.with_difficulty(diff));
+            // lane sense4: InitAiBrain's view (the camera's reach: LoadWorld's m_mid_plane)
+            match (sim::sense::ViewConsts::new(&self.ovl.zsealetc), self.world.as_ref()) {
+                (Some(vc), Some(w)) => f.set_view(&vc, sim::play::world_mid_plane(w)),
+                _ => eprintln!("[sn] the AI's view not set up (no view constants or world)"),
+            }
             // lane ai8: the follow's tunings
             f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }

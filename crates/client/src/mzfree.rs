@@ -445,6 +445,19 @@ pub struct Ai9Consts {
 impl Free {
     /// The AI task commands run from here on (lane ai4): every non-player SEAL a controller as CSealCtrlAi's
     /// constructor leaves it (its state stack not computed: INSTATE refuses, SetAiMode refuses the controller).
+    /// Lane sense4: InitAiBrain's view for every AI controller (after `set_ai`: the merged params): SetViewFOV /
+    /// SetViewRange with the camera's reach from `mid_plane` (LoadWorld's m_mid_plane: `sim::play::world_mid_plane`).
+    pub fn set_view(&mut self, vc: &sim::sense::ViewConsts, mid_plane: Option<f32>) {
+        let Some(c) = self.ai_consts.clone() else { return };
+        let far = sim::sense::view_far(mid_plane);
+        for (i, k) in self.ctls.iter_mut().enumerate() {
+            let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
+            if let Some(k) = k {
+                k.init_view(&c, vc, navy, far);
+            }
+        }
+    }
+
     pub fn set_ai(&mut self, c: sim::aitask::Consts) {
         // lane aistate2: InitAi's data_0066AFF0 = -2.0 (ai::snooze_time: the first snooze pass ~3 s in)
         self.snooze_time = -2.0;
