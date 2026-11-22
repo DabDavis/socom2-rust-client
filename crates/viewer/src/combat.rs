@@ -551,7 +551,9 @@ impl Combat {
             match seen(i) {
                 None => unknown += 1,
                 Some(false) => {}
-                Some(true) => self.refuse("an AI that sees the player: AttackTick's live state per AI not wired (its CAiTarget's range and wide count, SEAL_AI_PARAMS' trigger words from its making, m_fire carried, the gate's pushes) -- the tail (`aifire::attack_tail`), FireWhenReady, the trigger and the kit's pull are written and held (aiattack_record), SetAimPointW's answer on the AI body not"),
+                // (lane ai21) the attack runs in the AI's SensorPreTick (`tlist::Live::attack_tick`), its pulls into
+                // `queue_round` (`Scene::followers_rounds`): nothing more here
+                Some(true) => {}
             }
         }
         if unknown > 0 {

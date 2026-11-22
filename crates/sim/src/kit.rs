@@ -1425,7 +1425,7 @@ impl Body {
     /// sequence started from rest (the wait's times) unless item 190 is in hand, or the busy bit
     /// cleared once past the rise; putting away (2) the sequence run back from its weight (at most
     /// 0.99) over the fall, the busy put-away (18).
-    fn set_weapon_state(&mut self, state: u32, may: bool) -> R<()> {
+    pub(crate) fn set_weapon_state(&mut self, state: u32, may: bool) -> R<()> {
         let id = self.kit.cur().map(|w| w.id);
         let Some(w) = self.kit.wep.as_mut() else {
             return Ok(());

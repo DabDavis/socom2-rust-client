@@ -12,7 +12,7 @@ fn main() {
             fr = r.split_whitespace().next().unwrap_or("").to_string();
         }
         if a[3..].iter().all(|p| l.contains(p.as_str())) {
-            println!("{fr}: {}", l.chars().take(260).collect::<String>());
+            println!("{fr}: {}", l.chars().take(std::env::var("RLW").ok().and_then(|v| v.parse().ok()).unwrap_or(260)).collect::<String>());
             n += 1;
             if n >= max {
                 break;

@@ -1193,6 +1193,43 @@ impl Player {
         self.look.recoil_on = recoil;
     }
 
+    /// (lane ai21) func_0060FA90 on this (AI) body: `SetAimPointW(point, NULL, false)` -- UpdateAimDir from the body's
+    /// place, turn and m_curr_aimpos, the goal in the stance's limits (held by aiaim_record) -- and its answer. Prone
+    /// (AimAttainable reads a camera this body has none of) refused.
+    pub fn ai_aim_at(&mut self, st: &Statics, vu0: &mut Vu0, point: Option<P>) -> R<bool> {
+        let lim = st.aim_lim.ok_or("SetAimPointW: the aim's limits (dynamics.rdr) not read")?;
+        let s = &self.body;
+        let b = crate::aim::Body { pos_w: self.pos, quat: self.quat.0, state: s.stack.state, base_state: s.peek_base_state(), vel_m: s.vel_m, cam_z: None, ground: Some(self.m_1344) };
+        self.aim.ai_aim_at(vu0, &lim, &b, point)
+    }
+
+    /// (lane ai21) `CZSealBody::SetWeaponState(state)` asked by the controller (AttackTick, func_00565B80,
+    /// FireWhenReady), `m_258`'s bit 0 as the draw's leave.
+    pub fn ai_set_weapon_state(&mut self, state: u32) -> R<()> {
+        self.body.set_weapon_state(state, self.m258)
+    }
+
+    /// (lane ai21) `CanFire(true, true)` on this body (FireWhenReady's).
+    pub fn ai_can_fire(&self, cx: &Ctx) -> R<bool> {
+        self.body.can_fire(cx, true, true)
+    }
+
+    /// (lane ai21) CZKit::WillFireWeapon on this body's kit as AttackTick's end asks it (the weapon-up's Weight, no
+    /// infinite ammunition, CanFire(true, not thrown) on the body where the kit asks it).
+    pub fn ai_will_fire(&mut self, cx: &Ctx) -> R<bool> {
+        let s = &mut self.body;
+        let w = s.wep_weight().ok_or("WillFireWeapon: the body's weapon-up not made")?;
+        let mut k = s.kit.clone();
+        let r = k.will_fire_gate(w, false, &mut |nt| s.can_fire(cx, true, nt));
+        s.kit = k;
+        r
+    }
+
+    /// (lane ai21) `m_weapon_state` (bit 4 kept: FireWhenReady compares it whole with 1); None: no weapon-up.
+    pub fn weapon_state(&self) -> Option<u32> {
+        self.body.kit.wep.as_ref().map(|w| w.state)
+    }
+
     pub fn first_tick_done(&mut self) {
         self.look.interpolate = true;
         self.look.lean = true;
@@ -1679,6 +1716,23 @@ impl Player {
                 let pitch = match inp.ai_pitch {
                     Some(mut p) => {
                         p.quat = self.quat.0;
+                        Some((crate::mrun::can_pitch(cx, s)?, p))
+                    }
+                    // (lane ai21) the body's own aim run (`aim_on`: WeaponsTick's UpdateAimDir and AimWeapon, the controller's
+                    // SetAimPointW through func_0060FA90): PitchAnim's reads are this body's words as Tick_0 finds them --
+                    // m_aim_point_valid, GetAP (m_curr_aimpos placed) else GetFP (m_curr_firepos; by name refused), m_1464,
+                    // m_aim_goal (the record's `ax` group, read off the same fields)
+                    None if wep_w > 0.0 && self.aim_on => {
+                        let a = &self.aim;
+                        let add = |x: P| [x[0] + self.pos[0], x[1] + self.pos[1], x[2] + self.pos[2]];
+                        let ap = if a.aimpt {
+                            add(a.aimpos)
+                        } else if a.firept {
+                            add(a.firepos)
+                        } else {
+                            return Err("an AI's PitchAnim without the aim or fire point's node (GetFirepointPos by name): not written");
+                        };
+                        let p = crate::pose::AiPitch { is_ai: true, aim_valid: a.point_valid, ap: Some(ap), m_1464: a.reticle, goal: a.goal, quat: self.quat.0 };
                         Some((crate::mrun::can_pitch(cx, s)?, p))
                     }
                     None if wep_w > 0.0 => return Err("an AI's PitchAnim with the weapon up: its aim (GetAP/GetFP, the controller's) not given"),

@@ -865,6 +865,7 @@ impl Scene {
             }
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
+            self.followers_rounds();
             // (lane ai14) the down probes asked with bodies near, asked again on the frame's end bodies
             self.probe_recheck(p);
             // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
