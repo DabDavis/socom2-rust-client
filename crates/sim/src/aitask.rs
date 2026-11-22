@@ -228,6 +228,10 @@ pub enum Effect {
     /// ai::STANCE's Begin (SetStance, SetDesiredStance) and End (back unless timeless or prone)
     Stance { stance: i32, peek: i32 },
     StanceEnd,
+    /// lane aibody6: what ai::STANCE's Begin left on the SEAL's body -- DoSetStance's `m_desiredState` (`None`: unchanged,
+    /// the stance already the AI's or one with no state) and SetDesiredStance's `m_desiredStance` (the peek side; the
+    /// stance timer infinite) -- the host's to write before the body's next tick
+    BodyStance { state: Option<i32>, peek: i32 },
     /// ai::STATE: the AI's stack pushed or popped (CTState's kinds)
     State { kind: u16, state: u16 },
     /// ai::SOUND: a sound of the task's (its name) played at the SEAL (`plays`: None where the alertness test is
@@ -1108,6 +1112,12 @@ pub trait Host {
     fn goto_route_end(&mut self, _s: usize) -> Option<Result<(), String>> {
         None
     }
+    /// lane aibody6: CSealCtrlAi::SetStance(stance) (OVL2 0x5631A0: m_stance_asked, m_280 0, DoSetStance 0x562B70) on the
+    /// host's controller words -- `Ok(state)` the body's m_desiredState DoSetStance asks (`None`: unchanged); `None`: not
+    /// this host's (refused)
+    fn ai_stance(&mut self, _s: usize, _stance: i32) -> Option<Result<Option<i32>, String>> {
+        None
+    }
     /// func_005629B0: the AI's path free (in none of the planning states 1-3 nor a held 4), when computed
     fn path_free(&mut self, _s: usize) -> Option<bool> {
         None
@@ -1608,8 +1618,15 @@ fn begin2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(),
             if let Some(s) = seal
                 && let Some(ai) = h.ctl(s)
             {
-                ai.effects.push(Effect::Stance { stance: rd32(block, 0xC) as i32, peek: rd32(block, 8) as i32 });
-                ai.refuse("ai::STANCE: SetStance / SetDesiredStance (the AI's stance: not run here)".into());
+                let (stance, peek) = (rd32(block, 0xC) as i32, rd32(block, 8) as i32);
+                ai.effects.push(Effect::Stance { stance, peek });
+                // lane aibody6: SetStance(m_stance) -- m_stance_asked, m_280 0, DoSetStance -- on the host's controller
+                // words; SetDesiredStance(m_peek, infinite, true): forced, the body's m_desiredStance
+                match h.ai_stance(s, stance) {
+                    Some(Ok(state)) => h.ctl(s).unwrap().effects.push(Effect::BodyStance { state, peek }),
+                    Some(Err(e)) => h.ctl(s).unwrap().refuse(e),
+                    None => h.ctl(s).unwrap().refuse("ai::STANCE: SetStance / SetDesiredStance (the AI's stance: not run here)".into()),
+                }
                 let t = rdf(block, 0x10);
                 wrf(block, 0x14, t);
             }

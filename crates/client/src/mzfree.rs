@@ -1211,6 +1211,37 @@ impl sim::aitask::Host for TaskHost<'_> {
         })();
         Some(r)
     }
+    /// lane aibody6: CSealCtrlAi::SetStance (OVL2 0x5631A0) -- m_stance_asked = stance, m_280 0, then DoSetStance
+    /// (0x562B70): the stance already m_stance (PostTick's GetStanceFromState, the last frame's) keeps the body's state;
+    /// else STAND / CROUCH the body's stateStand / stateCrouch (0 / 1), any other stance no state; m_stance taken, the
+    /// asked one dropped (-1), m_280 0 (m_stance_delay's stamp: no reader). PRONE's func_00562C80 (the room to lie
+    /// down: the AI's stack m_10 and its target's exposure) is refused; a Navy SEAL is not this host's.
+    fn ai_stance(&mut self, s: usize, stance: i32) -> Option<Result<Option<i32>, String>> {
+        if self.seals.get(s)?.team & 2 != 0 {
+            return None;
+        }
+        let f = match self.mover(s) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        if stance == 2 && f.stance != 2 {
+            return Some(Err("ai::STANCE: DoSetStance(PRONE)'s func_00562C80 (the room to lie down) not given here".into()));
+        }
+        f.asked = stance;
+        f.m280 = 0.0;
+        let state = if f.stance == stance {
+            None
+        } else {
+            match stance {
+                0 | 1 => Some(stance),
+                _ => None,
+            }
+        };
+        f.stance = stance;
+        f.asked = -1;
+        f.m280 = 0.0;
+        Some(Ok(state))
+    }
     /// Lane aigoto: func_005629B0 on the controller's path (the constructor's, idle, when none was made: free).
     fn path_free(&mut self, s: usize) -> Option<bool> {
         if self.seals.get(s)?.team & 2 != 0 {

@@ -633,12 +633,23 @@ impl Scene {
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
+        let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, i32)>> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
                 c.effects.retain(|e| match e {
                     sim::aitask::Effect::TakeWeapon(w, d) => {
                         takes.entry(j).or_default().push((*w, d.clone()));
+                        false
+                    }
+                    // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance
+                    // (forced, the timer infinite); its End: SetDesiredStance(2, 0, true) -- the peek none
+                    sim::aitask::Effect::BodyStance { state, peek } => {
+                        stances.entry(j).or_default().push((*state, *peek));
+                        false
+                    }
+                    sim::aitask::Effect::StanceEnd => {
+                        stances.entry(j).or_default().push((None, 2));
                         false
                     }
                     _ => true,
@@ -682,6 +693,14 @@ impl Scene {
                         continue;
                     }
                 }
+            }
+            for (st, peek) in stances.remove(&x.idx).unwrap_or_default() {
+                let b = &mut x.play.player.body;
+                if let Some(st) = st {
+                    b.desired_state = st;
+                }
+                b.desired_stance = peek;
+                self.ab.stances += 1;
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
@@ -858,7 +877,7 @@ impl Scene {
             && x.play.player.frames % 100 == 0
             && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
         {
-            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws);
+            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances);
             for (j, k) in f.ctls.iter().enumerate() {
                 let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
                 let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
@@ -1005,6 +1024,8 @@ pub(crate) struct AbCounts {
     pub weapon_taken: usize,
     /// (lane aibody6) func_0057D710's PickVariant draws taken from the game's stream at the call
     pub weapon_draws: usize,
+    /// (lane aibody6) ai::STANCE's Begin/End written on the bodies
+    pub stances: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 
