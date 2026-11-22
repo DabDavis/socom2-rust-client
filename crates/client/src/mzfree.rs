@@ -136,8 +136,34 @@ impl Free {
     /// The AI task commands run from here on (lane ai4): every non-player SEAL a controller as CSealCtrlAi's
     /// constructor leaves it (its state stack not computed: INSTATE refuses, SetAiMode refuses the controller).
     pub fn set_ai(&mut self, c: sim::aitask::Consts) {
-        self.ctls = self.seals.iter().map(|s| (!s.player).then(sim::aitask::Ctl::default)).collect();
+        // lane ai6: the creation's PopAll (an empty stack, `sim::aitask::Ctl::created_stack`'s words); a Navy SEAL's
+        // FOLLOW (CSealUnit::Tick's m_a1 chain: IssueCommand(4) -- the chain's trigger not run here, its push held on
+        // every Navy AI SEAL of five m51 records, tests/ai_created) pushed here, before the first walk; anyone else's
+        // SCRIPT when the walk's first activation of its `<name>_start` (OnMissionStart's ActivateEx(1, push)) runs
+        // ([`Free::started`])
+        self.ctls = self
+            .seals
+            .iter()
+            .map(|s| {
+                (!s.player).then(|| sim::aitask::Ctl {
+                    stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
+                    ..Default::default()
+                })
+            })
+            .collect();
         self.ai_consts = Some(c);
+    }
+
+    /// Lane ai6: an anim of the game's start activations ran: `<name>_start` is OnMissionStart's ActivateEx(1, true) --
+    /// it activated, so PushAiState(AI_STATE_SCRIPT, 1) on the SEAL's (empty, the creation's) stack.
+    pub fn started(&mut self, anim: &str) {
+        let Some(name) = anim.strip_suffix("_start") else { return };
+        let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else { return };
+        if let Some(Some(c)) = self.ctls.get_mut(i)
+            && c.stack.as_ref().is_some_and(|st| st.kinds.is_empty())
+        {
+            c.stack = Some(sim::aitask::Ctl::created_stack(false));
+        }
     }
 
     /// Lane ai4: a SEAL's AI awake as the task commands left it (SETMODE's / COMM's / PARAM's SetSleeping: 0x264's

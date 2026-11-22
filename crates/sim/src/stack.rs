@@ -63,6 +63,7 @@ pub const DEPLOY: i32 = 4;
 pub const SURRENDER: i32 = 6;
 pub const USEVEHICLE: i32 = 7;
 pub const GOTO: i32 = 8;
+pub const FOLLOW: i32 = 9;
 pub const BREACH: i32 = 10;
 pub const ACTION: i32 = 11;
 pub const PURSUE: i32 = 12;
