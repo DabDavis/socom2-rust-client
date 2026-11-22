@@ -75,11 +75,7 @@ impl Default for Tri {
             gouraud: false,
             rgb: [[255.0, 255.0, 255.0, 100.0]; 3],
             uv: [[0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]],
-            vertex: [
-                [-6.3e-05, -4.6e-05, 0.0001, 1.0],
-                [-3e-05, -2e-05, 0.0001, 1.0],
-                [-3e-05, -2e-05, 0.0001, 1.0],
-            ],
+            vertex: [[-6.3e-05, -4.6e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0], [-3e-05, -2e-05, 0.0001, 1.0]],
             texture: None,
         };
         t.trans = true;
@@ -173,10 +169,7 @@ pub struct BitmapPoly {
 
 impl Default for BitmapPoly {
     fn default() -> BitmapPoly {
-        let mut b = BitmapPoly {
-            on: true,
-            tris: [Tri::default(), Tri::default()],
-        };
+        let mut b = BitmapPoly { on: true, tris: [Tri::default(), Tri::default()] };
         b.tris[0].set_uv([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         b.tris[1].set_uv([0.0, 0.0, 1.0, 1.0, 1.0, 0.0]);
         b.set_color(128.0, 128.0, 128.0);
@@ -546,16 +539,7 @@ impl Queue {
 
     /// `Add_Message(text, type, centered, time, scale)`; `translate` is TranslateString (the scratch
     /// string's measure reads the translated text). Refused: a type past the six colours.
-    pub fn add(
-        &mut self,
-        text: &[u8],
-        ty: usize,
-        centered: bool,
-        time: i32,
-        scale: f32,
-        font: &Font,
-        translate: &dyn Fn(&[u8]) -> Vec<u8>,
-    ) -> Result<(), &'static str> {
+    pub fn add(&mut self, text: &[u8], ty: usize, centered: bool, time: i32, scale: f32, font: &Font, translate: &dyn Fn(&[u8]) -> Vec<u8>) -> Result<(), &'static str> {
         if !self.has_font || !self.enabled {
             return Ok(());
         }
@@ -580,13 +564,7 @@ impl Queue {
         if !self.scrolling {
             let s = if scale == 0.0 { self.scale } else { scale * 1.1429 };
             let time = if time == 0 { self.transstep as i32 } else { time };
-            let mut msg = Line {
-                s: Str::default(),
-                display_time: time as f32,
-                time: 0.0,
-                tty_speed: 10000.0,
-                text: vec![],
-            };
+            let mut msg = Line { s: Str::default(), display_time: time as f32, time: 0.0, tty_speed: 10000.0, text: vec![] };
             // SetString(text + i, true): C2DString::SetString("", true), the text kept
             msg.s.text.clear();
             msg.text = rest.to_vec();
@@ -597,11 +575,7 @@ impl Queue {
             msg.tty_speed = self.tty_speed;
             msg.s.centered = centered;
             msg.s.update_pos(font);
-            let mut tmp = Str {
-                text: translate(rest),
-                scale: s,
-                ..Str::default()
-            };
+            let mut tmp = Str { text: translate(rest), scale: s, ..Str::default() };
             set_font(&mut tmp, font);
             tmp.update_pos(font);
             let width = (WRAP_PAD as f32 + (self.maxlength - (self.xmargin * 2) as f32)) as i32;
@@ -772,11 +746,7 @@ impl Queue {
             self.background2.set_trans_at(2, SUBTITLES_CORNER_TRANS);
             let x = self.left as f32 - self.maxlength / 2.0 - self.xmargin as f32;
             let w = self.left as f32 - x;
-            let (top, h) = if count <= 0 {
-                (0.0, 0.0)
-            } else {
-                (y + SUBTITLES_TOP, SUBTITLES_PAD + (first - y))
-            };
+            let (top, h) = if count <= 0 { (0.0, 0.0) } else { (y + SUBTITLES_TOP, SUBTITLES_PAD + (first - y)) };
             self.background1.set_rect(x, top, w, h);
             self.background2.set_rect(self.left as f32, top, w, h);
         } else {

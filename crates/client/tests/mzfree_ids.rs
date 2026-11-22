@@ -24,9 +24,7 @@ fn mzfree_ids() {
         if w.len() < 6 {
             continue;
         }
-        let Ok(t) = u16::from_str_radix(&String::from_utf8_lossy(w[3]), 16) else {
-            continue;
-        };
+        let Ok(t) = u16::from_str_radix(&String::from_utf8_lossy(w[3]), 16) else { continue };
         names.entry(t).or_default().insert(String::from_utf8_lossy(w[4]).into_owned());
         if t == 0x25 || t == 0x26 {
             ripples += 1;

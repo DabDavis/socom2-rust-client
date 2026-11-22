@@ -23,40 +23,9 @@ use ui::exec::{Arg, Zanim};
 /// `CSealCtrlAi::RegisterCommands`' names in its order: the ai set's ids from 0x201 (AddCmd: the set in the high
 /// byte, the place in the low). rec24a's `[fe] C` names agree for every id it ran (lane pworld2's check).
 pub const AI_CMDS: [&str; 34] = [
-    "COMM",
-    "CREATE",
-    "DEBUG",
-    "DRAIN",
-    "EVENT",
-    "FIREMODE",
-    "FIREWEAPON",
-    "GOTO",
-    "GROUP",
-    "HOLD",
-    "INSTATE",
-    "INVIEW",
-    "LOOKAT",
-    "MACRO",
-    "MAP",
-    "MOVE",
-    "PAINT",
-    "PARAM",
-    "PURSUE",
-    "ANIMATE",
-    "INRANGE",
-    "INREGION",
-    "SELECT",
-    "SETMODE",
-    "SETANIMSET",
-    "SIGNAL",
-    "SOUND",
-    "STANCE",
-    "STATE",
-    "STOPALL",
-    "TEAM",
-    "TURRET",
-    "VALVE",
-    "WAIT",
+    "COMM", "CREATE", "DEBUG", "DRAIN", "EVENT", "FIREMODE", "FIREWEAPON", "GOTO", "GROUP", "HOLD", "INSTATE", "INVIEW", "LOOKAT", "MACRO", "MAP",
+    "MOVE", "PAINT", "PARAM", "PURSUE", "ANIMATE", "INRANGE", "INREGION", "SELECT", "SETMODE", "SETANIMSET", "SIGNAL", "SOUND", "STANCE", "STATE",
+    "STOPALL", "TEAM", "TURRET", "VALVE", "WAIT",
 ];
 
 /// Lane pworld5: the core set's ids past the core's own table (`ui::zanim::cmd_name`) -- the systems' AddCmd calls in
@@ -92,9 +61,7 @@ pub const REGISTERED: [(u16, &str); 22] = [
 
 /// An AI command's name by id (`None`: not the ai set's).
 pub fn ai_cmd(ty: u16) -> Option<&'static str> {
-    (ty >> 8 == 2 && ty & 0xFF != 0)
-        .then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied())
-        .flatten()
+    (ty >> 8 == 2 && ty & 0xFF != 0).then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied()).flatten()
 }
 
 /// A SEAL as the walk's census sees it (it stands where the mission's start put it: nothing moves it yet).
@@ -136,8 +103,7 @@ impl Mpeg {
         let was = self.alt;
         self.alt = !was;
         if !was {
-            self.films
-                .push(film.map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default());
+            self.films.push(film.map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default());
             self.calls.0 += 1;
         } else {
             self.calls.1 += 1;
@@ -285,11 +251,7 @@ impl LensFx {
             // binoculars: SetLensFx only with LensFxOn
             4 if self.on => 6,
             4 => return Ok(()),
-            5..=12 => {
-                return Err(format!(
-                    "HandleNewZoom: a weapon's zoom state {state} (the lens effect by HasThermal, the night, the scope's starlight: the kit's)"
-                ));
-            }
+            5..=12 => return Err(format!("HandleNewZoom: a weapon's zoom state {state} (the lens effect by HasThermal, the night, the scope's starlight: the kit's)")),
             // default: with LensFxOn no lens's effect (else the kit's Apply_LensEffects(false) alone)
             _ if self.on => 1,
             _ => return Ok(()),
@@ -398,11 +360,7 @@ impl Free {
             .iter()
             .map(|s| {
                 (!s.player).then(|| sim::aitask::Ctl {
-                    stack: Some(if s.team & 2 != 0 {
-                        sim::aitask::Ctl::created_stack(true)
-                    } else {
-                        Default::default()
-                    }),
+                    stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
                     ..Default::default()
                 })
             })
@@ -449,9 +407,7 @@ impl Free {
     /// Lane ai7: the script's words with it (`Ctl::push_script`: m_58 the anim `a`, SetupAnimations' `<name>_start`).
     pub fn started(&mut self, anim: &str, a: usize) {
         let Some(name) = anim.strip_suffix("_start") else { return };
-        let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else {
-            return;
-        };
+        let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else { return };
         if let Some(Some(c)) = self.ctls.get_mut(i)
             && c.stack.as_ref().is_some_and(|st| st.kinds.is_empty())
         {
@@ -499,12 +455,7 @@ impl Free {
                     // CZAnim::Running: the state, or a particle source (none of the walk's free path goes on past its
                     // anim: `sources_live` is false here)
                     let running = a.map(|a| zz.anim_running(a));
-                    let inp = sim::aitask::ScriptIn {
-                        running,
-                        aware: aware(i),
-                        exists: &exists,
-                        dt,
-                    };
+                    let inp = sim::aitask::ScriptIn { running, aware: aware(i), exists: &exists, dt };
                     k.script_tick(&c, &inp);
                 }
                 Some(sim::stack::FOLLOW) => {
@@ -513,8 +464,7 @@ impl Free {
                     }
                 }
                 Some(t) => {
-                    k.refused
-                        .get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
+                    k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
                 }
                 // StateTick over an empty stack returns at once (the script is pushed by the walk's `<name>_start`)
                 None if k.stack.is_some() => {}
@@ -607,36 +557,23 @@ struct TaskHost<'a> {
 impl sim::aitask::Host for TaskHost<'_> {
     fn arg_seal(&mut self, index: i32) -> Option<usize> {
         let args = self.z.anims[self.a].args.as_ref()?;
-        let mut sel = args
-            .iter()
-            .filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
+        let mut sel = args.iter().filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
         sel.nth(usize::try_from(index).ok()?)
     }
     fn anim_name(&self, i: u16) -> Option<Vec<u8>> {
         self.z.name(self.a, i as usize).map(<[u8]>::to_vec)
     }
     fn anim(&self) -> String {
-        self.z
-            .name(self.a, self.z.anims[self.a].name_index as usize)
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .unwrap_or_default()
+        self.z.name(self.a, self.z.anims[self.a].name_index as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()
     }
     fn entity_by_name(&self, name: &[u8]) -> Option<sim::aitask::Ent> {
         // the census's SEALs (no other entity is made yet); m_bit13 not computed -- by name and by id find the
         // same SEAL here (the list does not change)
         let i = self.seals.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
-        Some(sim::aitask::Ent {
-            id: i as u32,
-            seal: Some(i),
-            bit13: false,
-        })
+        Some(sim::aitask::Ent { id: i as u32, seal: Some(i), bit13: false })
     }
     fn entity_by_id(&self, id: u32) -> Option<sim::aitask::Ent> {
-        ((id as usize) < self.seals.len()).then_some(sim::aitask::Ent {
-            id,
-            seal: Some(id as usize),
-            bit13: false,
-        })
+        ((id as usize) < self.seals.len()).then_some(sim::aitask::Ent { id, seal: Some(id as usize), bit13: false })
     }
     fn seal_count(&self) -> usize {
         self.seals.len()
@@ -669,8 +606,7 @@ impl MHost<'_> {
             self.ai_group_unrun(z);
         }
         if let Some(n) = ai_cmd(ty) {
-            z.refused
-                .get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
+            z.refused.get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
         }
         true
     }
@@ -703,11 +639,7 @@ impl MHost<'_> {
             (Some(_), Some((a, _, _))) => format!("{name} ({})", a.split('#').next().unwrap_or(&a)),
             _ => name,
         };
-        let why = if ai_cmd(ty).is_some() {
-            "the AI's command (sim::ai does not run it record-free)"
-        } else {
-            "a record fed it: not computed here"
-        };
+        let why = if ai_cmd(ty).is_some() { "the AI's command (sim::ai does not run it record-free)" } else { "a record fed it: not computed here" };
         z.refused.get_or_insert(format!("{name}: {why}"));
         false
     }
@@ -724,13 +656,7 @@ impl MHost<'_> {
         let seq = &z.anims[a].seq;
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
-        let mut h = TaskHost {
-            seals: &f.seals,
-            ctls: &mut f.ctls,
-            z,
-            a,
-            rand: &mut self.ps.rand,
-        };
+        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -744,16 +670,8 @@ impl MHost<'_> {
 
     /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
     fn ai_group_unrun(&mut self, z: &Zanim) {
-        let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else {
-            return;
-        };
-        let mut h = TaskHost {
-            seals: &f.seals,
-            ctls: &mut f.ctls,
-            z,
-            a,
-            rand: &mut self.ps.rand,
-        };
+        let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
+        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         sim::aitask::group_unrun(&mut h);
     }
 
@@ -808,11 +726,7 @@ impl crate::mzanim::Mission {
             }
             pending.push((format!("{name}_ambient"), args()));
         }
-        self.free = Some(Free {
-            seals,
-            pending,
-            ..Default::default()
-        });
+        self.free = Some(Free { seals, pending, ..Default::default() });
     }
 
     /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
@@ -823,13 +737,7 @@ impl crate::mzanim::Mission {
 
     /// One walk with no record at `dt` (the scheduler's), the camera `cam` (the node universe's, the last frame's).
     /// `Err` only where the walk itself cannot go on.
-    pub fn tick_free(
-        &mut self,
-        tree: &mut gamez::node::Node,
-        assets: &mut gamez::world::Assets,
-        dt: f32,
-        cam: Option<[f32; 16]>,
-    ) -> Result<(), String> {
+    pub fn tick_free(&mut self, tree: &mut gamez::node::Node, assets: &mut gamez::world::Assets, dt: f32, cam: Option<[f32; 16]>) -> Result<(), String> {
         let f = self.free.as_mut().ok_or("not started (start_free)")?;
         f.walks += 1;
         let frame = f.walks;
@@ -854,11 +762,7 @@ impl crate::mzanim::Mission {
             wt: Some(dt),
             walked: true,
             cam,
-            census: vec![Census {
-                at: 0,
-                ents,
-                pickups: vec![],
-            }],
+            census: vec![Census { at: 0, ents, pickups: vec![] }],
             ..Default::default()
         };
         let before = self.z.task_names();
@@ -880,14 +784,8 @@ impl crate::mzanim::Mission {
         // lane pworld8: while a film has the dynamics released, the world camera is the node the walk's anim placed
         // (CAppCamera::Tick does not run): the frame's camera is the walk's, not the caller's
         let released = self.film.as_ref().is_some_and(|f| !f.dynamics);
-        let walked = if released {
-            self.nodes.named.get(&b"camera"[..]).copied()
-        } else {
-            None
-        };
-        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else {
-            return Ok(());
-        };
+        let walked = if released { self.nodes.named.get(&b"camera"[..]).copied() } else { None };
+        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else { return Ok(()) };
         self.nodes.named.insert(b"camera".to_vec(), cam);
         let campos = [cam[12], cam[13], cam[14]];
         if self.ps.wind_known {
@@ -921,9 +819,7 @@ impl crate::mzanim::Mission {
             if self.ps.sources[s].deleted {
                 continue;
             }
-            let mtw = self.ps.sources[s]
-                .node
-                .and_then(|n| crate::mzanim::node_world_matrix(tree, &self.nodes, n));
+            let mtw = self.ps.sources[s].node.and_then(|n| crate::mzanim::node_world_matrix(tree, &self.nodes, n));
             if let Err(e) = self.ps.source_tick(s, rec.dt, mtw) {
                 *f.refused.entry(format!("a source's tick: {e}")).or_default() += 1;
             }
@@ -982,11 +878,7 @@ impl Lens {
     /// every channel (flag 0x10, CVisual::SetLightTints) or each whose bit 0-3 is set (SetLightTint).
     pub fn scale_color(&mut self, rec: &[u8]) -> Result<bool, String> {
         let ch = *rec.get(4).ok_or("SCALE_COLOR: a short record")?;
-        let f = |o: usize| {
-            rec.get(o..o + 4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"))
-        };
+        let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"));
         let color = [f(8)?, f(12)?, f(16)?, f(20)?];
         let time = f(24)?;
         self.scale_ticks += 1;
@@ -1091,9 +983,7 @@ pub struct Message {
 }
 
 fn f32_at(rec: &[u8], o: usize) -> Result<f32, String> {
-    rec.get(o..o + 4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .ok_or_else(|| format!("TRUE_COLOR_SCALE: the record ends before {o}"))
+    rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("TRUE_COLOR_SCALE: the record ends before {o}"))
 }
 
 impl Lens {
@@ -1122,10 +1012,7 @@ impl Lens {
             let o = expr_off as usize;
             let key = |i: usize| -> Result<(f32, [f32; 4]), String> {
                 let b = o + 20 * i;
-                Ok((
-                    f32_at(rec, b)?,
-                    [f32_at(rec, b + 4)?, f32_at(rec, b + 8)?, f32_at(rec, b + 12)?, f32_at(rec, b + 16)?],
-                ))
+                Ok((f32_at(rec, b)?, [f32_at(rec, b + 4)?, f32_at(rec, b + 8)?, f32_at(rec, b + 12)?, f32_at(rec, b + 16)?]))
             };
             let mut t = *dt + cmd_timer;
             if !(time <= 0.0) && !(t <= time) {
@@ -1188,11 +1075,7 @@ impl Lens {
         } else {
             MessageText::Name(name(ni as usize).ok_or("MESSAGE: the anim has no such name")?)
         };
-        self.messages.push(Message {
-            text,
-            centered: b[11] != 0,
-            scale: f32::from_le_bytes(b[12..16].try_into().unwrap()),
-        });
+        self.messages.push(Message { text, centered: b[11] != 0, scale: f32::from_le_bytes(b[12..16].try_into().unwrap()) });
         Ok(true)
     }
 }
@@ -1290,12 +1173,7 @@ impl Default for Film {
 }
 
 /// The names of [`Film::ids`]' commands, in order.
-pub const FILM_CMDS: [&str; 4] = [
-    "DYNAMICS_RELEASE_CAMERA",
-    "DYNAMICS_ACQUIRE_CAMERA",
-    "SET_CAMERA_REGION_TEST",
-    "GET_CAMERA_REGION_TEST",
-];
+pub const FILM_CMDS: [&str; 4] = ["DYNAMICS_RELEASE_CAMERA", "DYNAMICS_ACQUIRE_CAMERA", "SET_CAMERA_REGION_TEST", "GET_CAMERA_REGION_TEST"];
 
 impl Film {
     /// One of the camera's switch commands (`k` its place in [`FILM_CMDS`]) on its record `rec`: its answer.
@@ -1328,9 +1206,7 @@ impl Film {
         if playing {
             return Ok(false);
         }
-        let alive = self
-            .owner_alive
-            .ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
+        let alive = self.owner_alive.ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
         let go = alive && !matches!(abort, Some(1 | 2));
         if !go {
             self.refused_by_game += 1;
@@ -1342,9 +1218,7 @@ impl Film {
             let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
             let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
             if night && zs != -1 {
-                return Err(format!(
-                    "PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"
-                ));
+                return Err(format!("PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"));
             }
         }
         Ok(true)
@@ -1410,26 +1284,13 @@ impl MHost<'_> {
         }
         // a camera with no ON_CALL_ANIMATION: CMissionCam's m_anim null -- PlayCamera returns
         let Some(name) = cam.1 else { return Ok(()) };
-        let Some(a) = z.get_anim(&name) else {
-            return Err(format!(
-                "PlayCamera: the camera's anim {} not loaded",
-                String::from_utf8_lossy(&name)
-            ));
-        };
+        let Some(a) = z.get_anim(&name) else { return Err(format!("PlayCamera: the camera's anim {} not loaded", String::from_utf8_lossy(&name))) };
         z.refresh_anim(self, a);
         if std::env::var_os("PW_FILM_DBG").is_some() {
             for i in 1..6 {
                 let n = z.get_node(self, a, i, true);
-                let names: Vec<String> = (0..8)
-                    .filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned()))
-                    .collect();
-                eprintln!(
-                    "[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}",
-                    String::from_utf8_lossy(&name),
-                    z.node_ref_word(a, i),
-                    n,
-                    n.and_then(|n| self.nodes.places.get(n).cloned())
-                );
+                let names: Vec<String> = (0..8).filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned())).collect();
+                eprintln!("[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}", String::from_utf8_lossy(&name), z.node_ref_word(a, i), n, n.and_then(|n| self.nodes.places.get(n).cloned()));
             }
         }
         if z.activate(self, a, None).is_none() {

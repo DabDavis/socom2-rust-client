@@ -90,10 +90,7 @@ fn ai_draws(log: &std::path::Path, files: &mut gamez::files::Files, zsealetc: &o
     if let Some(a) = CACHE.lock().unwrap().get_or_insert_with(Default::default).get(&key) {
         return a.clone();
     }
-    let neg = (nc == "ainorundown").then(|| sim::airand::Neg {
-        no_rundown: true,
-        ..Default::default()
-    });
+    let neg = (nc == "ainorundown").then(|| sim::airand::Neg { no_rundown: true, ..Default::default() });
     let a = client::aidraws::load_m51(log, files, zsealetc, neg);
     CACHE.lock().unwrap().get_or_insert_with(Default::default).insert(key, a.clone());
     a
@@ -101,11 +98,7 @@ fn ai_draws(log: &std::path::Path, files: &mut gamez::files::Files, zsealetc: &o
 
 fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     let disc = oracle::disc()?;
-    let game = disc
-        .entries()
-        .iter()
-        .map(|e| e.path.to_ascii_lowercase())
-        .find(|p| p.ends_with("/m51.zdb"))?;
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb"))?;
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game))?;
     let mz = ui::zanim::load(&mut files, "/run/sp/m51/mzanim.zar")?;
@@ -133,10 +126,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         m.campar = Some(client::camparams::CamPar::new(p));
     }
     // lane pworld6: PlayMPEG computed (the player alive: the record's run, an input)
-    m.mpeg = Some(client::mzfree::Mpeg {
-        player_alive: Some(true),
-        ..Default::default()
-    });
+    m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
     // lane pworld7: TRUE_COLOR_SCALE and MESSAGE computed (MZ_NC=nolens: fed, the control)
     if !std::env::var("MZ_NC").is_ok_and(|v| v == "nolens") {
         m.lens = Some(client::mzfree::Lens::default());
@@ -227,12 +217,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
                 r.film.1 += 1;
                 r.film.2.get_or_insert(f.frame);
                 if std::env::var_os("MZ_FILM_DBG").is_some() {
-                    println!(
-                        "[film] frame {} walk {k}: dynamics {} cam_ticked {:?}",
-                        f.frame,
-                        m.film.as_ref().unwrap().dynamics,
-                        f.cam_ticked
-                    );
+                    println!("[film] frame {} walk {k}: dynamics {} cam_ticked {:?}", f.frame, m.film.as_ref().unwrap().dynamics, f.cam_ticked);
                 }
             }
             (Some(_), None) => r.film.3 += 1,
@@ -290,13 +275,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
             r.inst_bad += b.len();
         }
         if let Some(ep) = &f.ep {
-            let ring = if stale {
-                rec.get(k.wrapping_sub(1)).and_then(|p| p.ep.as_ref()).map_or(ep.ring, |p| p.ring)
-            } else {
-                ep.ring
-            };
-            m.effect
-                .tick_with(&ring, ep.ring_index, ep.frame_time, None, Some(f32::from_bits(ep.after[13])));
+            let ring = if stale { rec.get(k.wrapping_sub(1)).and_then(|p| p.ep.as_ref()).map_or(ep.ring, |p| p.ring) } else { ep.ring };
+            m.effect.tick_with(&ring, ep.ring_index, ep.frame_time, None, Some(f32::from_bits(ep.after[13])));
             if m.effect.differs(&ep.after).is_empty() {
                 r.post_eq += 1;
             } else {
@@ -357,27 +337,18 @@ fn mzanim_record() {
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         // lane M13: the game's acts (an activation, a stop) made where the record's walk has them,
         // the activations in the record's task order -- every line in the walk's order
-        println!(
-            "{d}: {} of {} lines in the walk's order, {} acts of the game made mid-walk",
-            r.in_order, r.lines, r.deferred
-        );
+        println!("{d}: {} of {} lines in the walk's order, {} acts of the game made mid-walk", r.in_order, r.lines, r.deferred);
         assert_eq!(r.in_order, r.lines, "{d}: the walk's order");
         if r.deferred > 0 {
             unsafe { std::env::set_var("MZ_NC", "actfirst") };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control actfirst: {} of {} lines in the walk's order",
-                n.in_order, n.lines
-            );
+            println!("{d}: negative control actfirst: {} of {} lines in the walk's order", n.in_order, n.lines);
             assert!(n.in_order < n.lines, "{d}: the actfirst control should differ");
         }
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(r.post_eq > 0 && r.post_bad == 0, "{d}: the post effect");
-        println!(
-            "{d}: held to {:?} ({} frames past it not held); {} game activations given [ms] Aa's arguments",
-            r.hold, r.unheld, r.aa_used
-        );
+        println!("{d}: held to {:?} ({} frames past it not held); {} game activations given [ms] Aa's arguments", r.hold, r.unheld, r.aa_used);
         if r.aa_used > 0 {
             // lane M13: the game's activations without their arguments (lane M12's): the firefight's
             // sources diverge
@@ -388,10 +359,7 @@ fn mzanim_record() {
                 "{d}: negative control noargs: {:?}; source ticks before {} differ, after {}; buffer elements {} differ; instances {} differ",
                 n.err, n.p.before.1, n.p.after.1, n.p.elems.1, n.inst_bad
             );
-            assert!(
-                n.err.is_some() || n.p.before.1 + n.p.after.1 + n.p.elems.1 + n.inst_bad > 0,
-                "{d}: the noargs control should differ"
-            );
+            assert!(n.err.is_some() || n.p.before.1 + n.p.after.1 + n.p.elems.1 + n.inst_bad > 0, "{d}: the noargs control should differ");
             // a rotated particle's first angle 0 (not the heap's); a done anim's going source not
             // keeping it running (GetAvailable reusing it); the node arguments through their world
             // matrices (not TransformToWorld's chain)
@@ -408,10 +376,7 @@ fn mzanim_record() {
                 unsafe { std::env::set_var("MZ_NC", nc) };
                 let n = run(dir, false, false).unwrap();
                 unsafe { std::env::remove_var("MZ_NC") };
-                println!(
-                    "{d}: negative control {nc}: buffer elements {} differ, instances {} differ",
-                    n.p.elems.1, n.inst_bad
-                );
+                println!("{d}: negative control {nc}: buffer elements {} differ, instances {} differ", n.p.elems.1, n.inst_bad);
                 assert!(n.p.elems.1 + n.inst_bad > 0, "{d}: the {nc} control should differ");
             }
         }
@@ -423,23 +388,10 @@ fn mzanim_record() {
         let st = &r.st;
         println!(
             "{d}: OBJECT_MOTION computed {}: nodes at their next task {}/{}, velocity after each tick {}/{}, ground tests (AI map, none, liquid) {:?}; chains from [fe] Tc {}, [ms] T {} / not {}; rotated angles fed {}; {:?}",
-            r.motion_on,
-            st.motion_nodes.0,
-            st.motion_nodes.0 + st.motion_nodes.1,
-            st.motion_r.0,
-            st.motion_r.0 + st.motion_r.1,
-            st.ground,
-            st.chains_tc,
-            st.chains.0,
-            st.chains.1,
-            r.p.angle_fed,
-            st.motion_first
+            r.motion_on, st.motion_nodes.0, st.motion_nodes.0 + st.motion_nodes.1, st.motion_r.0, st.motion_r.0 + st.motion_r.1, st.ground, st.chains_tc, st.chains.0, st.chains.1, r.p.angle_fed, st.motion_first
         );
         if r.motion_on {
-            assert!(
-                st.motion_nodes.0 > 0 && st.motion_nodes.1 == 0 && st.motion_r.0 > 0 && st.motion_r.1 == 0,
-                "{d}: OBJECT_MOTION"
-            );
+            assert!(st.motion_nodes.0 > 0 && st.motion_nodes.1 == 0 && st.motion_r.0 > 0 && st.motion_r.1 == 0, "{d}: OBJECT_MOTION");
             assert!(st.chains_tc > 0, "{d}: the [fe] Tc chains");
             assert_eq!(r.p.angle_fed, 0, "{d}: no rotated angle fed");
             // negative controls: the ground answering none (the node falls on); the fresh angle 1.0
@@ -451,65 +403,35 @@ fn mzanim_record() {
                     "{d}: negative control {nc}: {:?}; nodes {} differ, velocities {} differ, buffer elements {} differ",
                     n.err, n.st.motion_nodes.1, n.st.motion_r.1, n.p.elems.1
                 );
-                assert!(
-                    n.err.is_some() || n.st.motion_nodes.1 + n.st.motion_r.1 + n.p.elems.1 > 0,
-                    "{d}: the {nc} control should differ"
-                );
+                assert!(n.err.is_some() || n.st.motion_nodes.1 + n.st.motion_r.1 + n.p.elems.1 > 0, "{d}: the {nc} control should differ");
             }
         }
         // lane M16: RANDOM_WEIGHT's draw (zAnimRandomWeightTick: the walk's stream at the record's place)
         // and RANGE_TEST (zAnimRangeTestTick: the ends through their nodes) computed, none fed; the
         // walk draws fed only before the stream runs. Negative controls: the draws one place early
         // (randplace), RANGE_TEST's ends without their nodes (rangenode)
-        let fed_of = |st: &client::mzanim::Stats, t: &str| {
-            st.fed_by_anim
-                .iter()
-                .filter(|(k, _)| k.starts_with(&format!("{t} ")))
-                .map(|x| *x.1)
-                .sum::<usize>()
-        };
+        let fed_of = |st: &client::mzanim::Stats, t: &str| st.fed_by_anim.iter().filter(|(k, _)| k.starts_with(&format!("{t} "))).map(|x| *x.1).sum::<usize>();
         println!(
             "{d}: walk draws computed {}/{} ({} fed: {:?}); RANDOM_WEIGHT fed {}, RANGE_TEST fed {}",
-            st.motion_rand.0,
-            st.motion_rand.0 + st.motion_rand.1,
-            st.motion_rand.2,
-            st.walk_rand_fed,
-            fed_of(st, "RANDOM_WEIGHT"),
-            fed_of(st, "RANGE_TEST")
+            st.motion_rand.0, st.motion_rand.0 + st.motion_rand.1, st.motion_rand.2, st.walk_rand_fed, fed_of(st, "RANDOM_WEIGHT"), fed_of(st, "RANGE_TEST")
         );
         assert!(st.motion_rand.0 > 0 && st.motion_rand.1 == 0, "{d}: the walk's draws");
         // lane M16: the draws before the stream runs from the seed (zsys_init's, computed from the
         // pinned RTC): none fed, the stream at the first overlay computed (not set from the record)
         println!(
             "{d}: walk draws from the seed {}; the seed equal {}/{}; the first overlay's stream from the seed {}, set from the record {}",
-            st.walk_rand_seed,
-            st.seed_eq.0,
-            st.seed_eq.0 + st.seed_eq.1,
-            r.p.rand_seeded,
-            r.p.rand_fed
+            st.walk_rand_seed, st.seed_eq.0, st.seed_eq.0 + st.seed_eq.1, r.p.rand_seeded, r.p.rand_fed
         );
         assert!(st.walk_rand_fed.is_empty() && st.motion_rand.2 == 0, "{d}: walk draws fed");
-        assert!(
-            st.seed_eq.0 > 0 && st.seed_eq.1 == 0 && r.p.rand_seeded == 1 && r.p.rand_fed == 0,
-            "{d}: the stream from the seed"
-        );
-        assert!(
-            fed_of(st, "RANDOM_WEIGHT") == 0 && fed_of(st, "RANGE_TEST") == 0,
-            "{d}: RANDOM_WEIGHT / RANGE_TEST fed"
-        );
+        assert!(st.seed_eq.0 > 0 && st.seed_eq.1 == 0 && r.p.rand_seeded == 1 && r.p.rand_fed == 0, "{d}: the stream from the seed");
+        assert!(fed_of(st, "RANDOM_WEIGHT") == 0 && fed_of(st, "RANGE_TEST") == 0, "{d}: RANDOM_WEIGHT / RANGE_TEST fed");
         // (seedclock: the RTC a second late -- the seed and every draw from it differ)
         for nc in ["randplace", "rangenode", "seedclock"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control {nc}: {} of {} walks, walk draws {} differ, seed {} differ, stream set from the record {}, buffer elements {} differ",
-                n.agreed, n.walks, n.st.motion_rand.1, n.st.seed_eq.1, n.p.rand_fed, n.p.elems.1
-            );
-            assert!(
-                n.agreed < n.walks || n.st.motion_rand.1 + n.p.elems.1 + n.p.rand_fed > 0,
-                "{d}: the {nc} control should differ"
-            );
+            println!("{d}: negative control {nc}: {} of {} walks, walk draws {} differ, seed {} differ, stream set from the record {}, buffer elements {} differ", n.agreed, n.walks, n.st.motion_rand.1, n.st.seed_eq.1, n.p.rand_fed, n.p.elems.1);
+            assert!(n.agreed < n.walks || n.st.motion_rand.1 + n.p.elems.1 + n.p.rand_fed > 0, "{d}: the {nc} control should differ");
         }
         // lane M14: SetDynamicLOD's level where the frame's zVid_Swap set it (before its particle
         // tick: rec21v's dropped frame 8896, the level 100 for frame 8897's tick); MZ_NC=lodlate: the
@@ -519,10 +441,7 @@ fn mzanim_record() {
             unsafe { std::env::set_var("MZ_NC", "lodlate") };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control lodlate: buffer elements {} differ, source ticks after {} differ",
-                n.p.elems.1, n.p.after.1
-            );
+            println!("{d}: negative control lodlate: buffer elements {} differ, source ticks after {} differ", n.p.elems.1, n.p.after.1);
             assert!(n.p.elems.1 > 0, "{d}: the lodlate control should differ");
         }
         // the particles (lane M10): every source tick's words and draws, every frame's buffer, the
@@ -530,29 +449,11 @@ fn mzanim_record() {
         let p = &r.p;
         println!(
             "{d}: particles: source ticks before {}/{} after {}/{} draws {}/{}; buffer {} frames equal / {} differ, {} elements equal / {} differ; overlay's place {}/{} (others fed {}); {:?}",
-            p.before.0,
-            p.before.0 + p.before.1,
-            p.after.0,
-            p.after.0 + p.after.1,
-            p.draws.0,
-            p.draws.0 + p.draws.1,
-            p.frames.0,
-            p.frames.1,
-            p.elems.0,
-            p.elems.1,
-            p.zr.0,
-            p.zr.0 + p.zr.1,
-            p.others_fed,
-            &p.first[..p.first.len().min(5)]
+            p.before.0, p.before.0 + p.before.1, p.after.0, p.after.0 + p.after.1, p.draws.0, p.draws.0 + p.draws.1,
+            p.frames.0, p.frames.1, p.elems.0, p.elems.1, p.zr.0, p.zr.0 + p.zr.1, p.others_fed, &p.first[..p.first.len().min(5)]
         );
-        assert!(
-            p.before.0 > 0 && p.before.1 == 0 && p.after.1 == 0 && p.draws.1 == 0 && p.refused == 0,
-            "{d}: the sources' ticks"
-        );
-        assert!(
-            p.frames.0 > 0 && p.frames.1 == 0 && p.elems.1 == 0 && p.elems_unknown == 0,
-            "{d}: the particle buffer"
-        );
+        assert!(p.before.0 > 0 && p.before.1 == 0 && p.after.1 == 0 && p.draws.1 == 0 && p.refused == 0, "{d}: the sources' ticks");
+        assert!(p.frames.0 > 0 && p.frames.1 == 0 && p.elems.1 == 0 && p.elems_unknown == 0, "{d}: the particle buffer");
         assert!(p.zr.0 > 0 && p.zr.1 == 0, "{d}: the rand census");
         // negative controls: the instance list appended at its tail; the perturbations drawn out of
         // order; a distance-interval source's phase by time (each set alone, in turn)
@@ -560,10 +461,7 @@ fn mzanim_record() {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control {nc}: buffer elements {} equal / {} differ, source ticks after {} differ",
-                n.p.elems.0, n.p.elems.1, n.p.after.1
-            );
+            println!("{d}: negative control {nc}: buffer elements {} equal / {} differ, source ticks after {} differ", n.p.elems.0, n.p.elems.1, n.p.after.1);
             assert!(n.p.elems.1 > 0, "{d}: the {nc} control should differ");
         }
         if r.census {
@@ -574,63 +472,22 @@ fn mzanim_record() {
             let (rs, z) = (&r.r, &r.z);
             println!(
                 "{d}: INREGION ticks {:?} ({} true), m_mapLoc {}/{} ({} from the census); ripple places {} ({} unbound); rand at the particle tick {}/{}, at the overlay {}/{}, fed {} + {} others' draws, {} splits negative, set from the record {}; jukebox ticks {}/{} ({} refused), windows {}/{}, state {}/{}",
-                rs.ticks,
-                rs.true_ticks,
-                rs.locs.0,
-                rs.locs.0 + rs.locs.1,
-                rs.locs_fed,
-                p.seals_bound,
-                r.hw_unbound,
-                z.zp.0,
-                z.zp.0 + z.zp.1,
-                z.zr.0,
-                z.zr.0 + z.zr.1,
-                z.fed_a,
-                z.fed_b,
-                z.split_bad,
-                p.rand_fed,
-                z.jb.0,
-                z.jb.0 + z.jb.1,
-                z.jb_refused,
-                z.jb_window.0,
-                z.jb_window.0 + z.jb_window.1,
-                z.jb_state.0,
-                z.jb_state.0 + z.jb_state.1
+                rs.ticks, rs.true_ticks, rs.locs.0, rs.locs.0 + rs.locs.1, rs.locs_fed, p.seals_bound, r.hw_unbound,
+                z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, p.rand_fed,
+                z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_state.0, z.jb_state.0 + z.jb_state.1
             );
             assert!(rs.ticks.len() == 3 && rs.locs.0 > 0 && rs.locs.1 == 0, "{d}: INREGION / m_mapLoc");
             assert!(p.seals_bound > 0 && r.hw_unbound == 0, "{d}: the ripple nodes");
-            assert!(
-                z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 0,
-                "{d}: the rand stream by frame"
-            );
-            assert!(
-                z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0 && z.jb_refused == 0,
-                "{d}: the jukebox's draws"
-            );
+            assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0 && p.rand_fed == 0, "{d}: the rand stream by frame");
+            assert!(z.jb.0 > 0 && z.jb.1 == 0 && z.jb_window.1 == 0 && z.jb_refused == 0, "{d}: the jukebox's draws");
             // lane M12: the whole jukebox -- its state before and after each tick, the weights after
             // each pick, the first draw's place, the walk's music cues
             println!(
                 "{d}: jukebox (M12): state before {}/{}, after {}/{}, weights {}/{}, place {}/{} computed ({} from the record), {} picks, cues {}/{} ({} without Jp), dT the walk's {} / the line's {}",
-                z.jb_state.0,
-                z.jb_state.0 + z.jb_state.1,
-                z.jb_after.0,
-                z.jb_after.0 + z.jb_after.1,
-                z.jb_weights.0,
-                z.jb_weights.0 + z.jb_weights.1,
-                z.jb_place.0,
-                z.jb_place.0 + z.jb_place.1,
-                z.jb_place_fed,
-                z.jb_picks,
-                z.jb_cues.0,
-                z.jb_cues.0 + z.jb_cues.1,
-                z.jb_cues_unheld,
-                z.jb_dt.0,
-                z.jb_dt.1
+                z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1,
+                z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1
             );
-            assert!(
-                z.jb_state.1 == 0 && z.jb_after.1 == 0 && z.jb_weights.1 == 0 && z.jb_place.1 == 0 && z.jb_cues.1 == 0,
-                "{d}: the jukebox's state"
-            );
+            assert!(z.jb_state.1 == 0 && z.jb_after.1 == 0 && z.jb_weights.1 == 0 && z.jb_place.1 == 0 && z.jb_cues.1 == 0, "{d}: the jukebox's state");
             let m12 = z.jb_after.0 > 0;
             if m12 {
                 // lane M12's walk enters the regions: INREGION answers true on real ticks
@@ -666,10 +523,7 @@ fn mzanim_record() {
                     unsafe { std::env::set_var("MZ_NC", nc) };
                     let n = run(dir, false, false).unwrap();
                     let bad = n.z.jb.1 + n.z.jb_after.1 + n.z.jb_weights.1 + n.z.jb_state.1 + n.z.jb_place.1;
-                    println!(
-                        "{d}: negative control {nc}: jukebox ticks {} draws differ, {} states after, {} weights, {} before",
-                        n.z.jb.1, n.z.jb_after.1, n.z.jb_weights.1, n.z.jb_state.1
-                    );
+                    println!("{d}: negative control {nc}: jukebox ticks {} draws differ, {} states after, {} weights, {} before", n.z.jb.1, n.z.jb_after.1, n.z.jb_weights.1, n.z.jb_state.1);
                     assert!(bad > 0, "{d}: the {nc} control should differ");
                 }
                 unsafe { std::env::remove_var("MZ_NC") };
@@ -683,35 +537,21 @@ fn mzanim_record() {
             assert!(n.agreed < n.walks, "{d}: the team control should diverge");
             unsafe { std::env::set_var("MZ_NC", "map0") };
             let n = run(dir, false, false).unwrap();
-            println!(
-                "{d}: negative control map0: m_mapLoc {} of {} differ",
-                n.r.locs.1,
-                n.r.locs.0 + n.r.locs.1
-            );
+            println!("{d}: negative control map0: m_mapLoc {} of {} differ", n.r.locs.1, n.r.locs.0 + n.r.locs.1);
             assert!(n.r.locs.1 > 0, "{d}: the map0 control should differ");
             for nc in ["zporder", "hwearly"] {
                 unsafe { std::env::set_var("MZ_NC", nc) };
                 let n = run(dir, false, false).unwrap();
-                println!(
-                    "{d}: negative control {nc}: buffer elements {} differ, rand at the particle tick {} differ",
-                    n.p.elems.1, n.z.zp.1
-                );
+                println!("{d}: negative control {nc}: buffer elements {} differ, rand at the particle tick {} differ", n.p.elems.1, n.z.zp.1);
                 assert!(n.p.elems.1 > 0, "{d}: the {nc} control should differ");
             }
             unsafe { std::env::remove_var("MZ_NC") };
         }
         let n = run(dir, true, false).unwrap();
-        println!(
-            "{d}: negative control, each walk the next walk's dT: {} of {} walks ({:?})",
-            n.agreed, n.walks, n.err
-        );
+        println!("{d}: negative control, each walk the next walk's dT: {} of {} walks ({:?})", n.agreed, n.walks, n.err);
         assert!(n.agreed < n.walks, "{d}: the dT control should diverge");
         let n = run(dir, false, true).unwrap();
-        println!(
-            "{d}: negative control, the ring a frame late: {} of {} post ticks differ",
-            n.post_bad,
-            n.post_bad + n.post_eq
-        );
+        println!("{d}: negative control, the ring a frame late: {} of {} post ticks differ", n.post_bad, n.post_bad + n.post_eq);
         assert!(n.post_bad > 0, "{d}: the stale ring should differ");
     }
 }
@@ -754,52 +594,19 @@ fn mzanim_shells() {
         let p = &r.p;
         println!(
             "{d}: {} of {} walks agree ({} lines, {} in order); OBJECT_MOTION whole records {}/{}; walk draws computed {}/{} ({} fed); wall rays' ends {}/{} ({} without a line); walls computed {}/{} ({} fed, {} hits); bounce sounds {}; instances {} equal / {} differ; particle buffer {} frames / {} differ, {} elements differ; {:?}; {:?}",
-            r.agreed,
-            r.walks,
-            r.lines,
-            r.in_order,
-            st.motion_whole.0,
-            st.motion_whole.0 + st.motion_whole.1,
-            st.motion_rand.0,
-            st.motion_rand.0 + st.motion_rand.1,
-            st.motion_rand.2,
-            st.motion_rays.0,
-            st.motion_rays.0 + st.motion_rays.1,
-            st.motion_rays.2,
-            st.motion_walls.0,
-            st.motion_walls.0 + st.motion_walls.1,
-            st.motion_walls.2,
-            st.motion_wall_hits,
-            st.motion_sounds,
-            r.inst_eq,
-            r.inst_bad,
-            p.frames.0,
-            p.frames.1,
-            p.elems.1,
-            r.err,
-            st.motion_first
+            r.agreed, r.walks, r.lines, r.in_order, st.motion_whole.0, st.motion_whole.0 + st.motion_whole.1, st.motion_rand.0, st.motion_rand.0 + st.motion_rand.1, st.motion_rand.2,
+            st.motion_rays.0, st.motion_rays.0 + st.motion_rays.1, st.motion_rays.2, st.motion_walls.0, st.motion_walls.0 + st.motion_walls.1, st.motion_walls.2, st.motion_wall_hits, st.motion_sounds,
+            r.inst_eq, r.inst_bad, p.frames.0, p.frames.1, p.elems.1, r.err, st.motion_first
         );
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert_eq!(r.in_order, r.lines, "{d}: the walk's order");
         assert!(st.motion_whole.0 > 0 && st.motion_whole.1 == 0, "{d}: OBJECT_MOTION's records");
-        assert!(
-            st.motion_rand.0 > 0 && st.motion_rand.1 == 0 && st.motion_rand.2 == 0,
-            "{d}: the walk's draws (lane M16: none fed -- before the stream, from the seed)"
-        );
-        assert!(
-            st.motion_rays.0 > 0 && st.motion_rays.1 == 0 && st.motion_rays.2 == 0,
-            "{d}: the walls' rays"
-        );
+        assert!(st.motion_rand.0 > 0 && st.motion_rand.1 == 0 && st.motion_rand.2 == 0, "{d}: the walk's draws (lane M16: none fed -- before the stream, from the seed)");
+        assert!(st.motion_rays.0 > 0 && st.motion_rays.1 == 0 && st.motion_rays.2 == 0, "{d}: the walls' rays");
         // fed only where the record's hits are this world's and more (the mission's own nodes: a
         // vehicle's DI, a character's box -- not in LoadWorld's world)
-        println!(
-            "{d}: wall answers on the mission's own nodes (the record's) {}: {:?}",
-            st.motion_walls_mission, st.motion_walls_nodes
-        );
-        assert!(
-            st.motion_walls.0 > 0 && st.motion_walls.1 == 0 && st.motion_walls.2 == st.motion_walls_mission && st.motion_wall_hits > 0,
-            "{d}: the walls' answers"
-        );
+        println!("{d}: wall answers on the mission's own nodes (the record's) {}: {:?}", st.motion_walls_mission, st.motion_walls_nodes);
+        assert!(st.motion_walls.0 > 0 && st.motion_walls.1 == 0 && st.motion_walls.2 == st.motion_walls_mission && st.motion_wall_hits > 0, "{d}: the walls' answers");
         assert!(r.inst_eq > 0 && r.inst_bad == 0, "{d}: the instances");
         assert!(p.elems.1 == 0 && p.after.1 == 0, "{d}: the particles");
         // (hwowner, lane M15: a SEAL's ripple bound by the old [ms] Hw owner, not its [ms] Aa node)
@@ -807,10 +614,7 @@ fn mzanim_shells() {
         // (srcidle, lane M13's: a done anim's going source not keeping it running -- moved here by lane M16)
         // (mcamnoskip, lane M17: HudTick's cross skip not holding the mission camera three frames --
         // rec23s's front end skips m51bs)
-        println!(
-            "{d}: lane M17: HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {}, cross skips {}",
-            r.i.mcam, r.i.mcam_cleared, r.i.mcam_skips
-        );
+        println!("{d}: lane M17: HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {}, cross skips {}", r.i.mcam, r.i.mcam_cleared, r.i.mcam_skips);
         assert!(r.i.mcam.0 > 0 && r.i.mcam.3 > 0 && r.i.mcam_skips > 0, "{d}: the mission camera");
         for nc in ["randplace", "nowalls", "hwowner", "rangenode", "srcidle", "mcamnoskip"] {
             unsafe { std::env::set_var("MZ_NC", nc) };
@@ -819,16 +623,7 @@ fn mzanim_shells() {
             let bad = n.st.motion_whole.1 + n.st.motion_rand.1 + n.st.motion_rays.1 + n.st.motion_walls.1 + n.inst_bad + n.p.elems.1;
             println!(
                 "{d}: negative control {nc}: {} of {} walks; records {} differ, draws {} differ, rays {} differ, walls {} differ, instances {} differ, buffer elements {} differ; answers taken as the mission's {} (was {})",
-                n.agreed,
-                n.walks,
-                n.st.motion_whole.1,
-                n.st.motion_rand.1,
-                n.st.motion_rays.1,
-                n.st.motion_walls.1,
-                n.inst_bad,
-                n.p.elems.1,
-                n.st.motion_walls_mission,
-                st.motion_walls_mission
+                n.agreed, n.walks, n.st.motion_whole.1, n.st.motion_rand.1, n.st.motion_rays.1, n.st.motion_walls.1, n.inst_bad, n.p.elems.1, n.st.motion_walls_mission, st.motion_walls_mission
             );
             assert!(n.agreed < n.walks || bad > 0, "{d}: the {nc} control should differ");
         }
@@ -868,53 +663,20 @@ fn mzanim_ai() {
         let z = &r.z;
         println!(
             "{d}: {} of {} walks agree; rand at the particle tick {}/{}, at the overlay {}/{}; particle buffer {} elements differ; {:?}",
-            r.agreed,
-            r.walks,
-            z.zp.0,
-            z.zp.0 + z.zp.1,
-            z.zr.0,
-            z.zr.0 + z.zr.1,
-            r.p.elems.1,
-            r.err
+            r.agreed, r.walks, z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, r.p.elems.1, r.err
         );
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
-        assert!(
-            z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0,
-            "{d}: the rand stream by frame"
-        );
+        assert!(z.zp.0 > 0 && z.zp.1 == 0 && z.zr.1 == 0 && z.split_bad == 0, "{d}: the rand stream by frame");
         assert!(r.p.elems.1 == 0, "{d}: the particles");
-        let Some(ai) = &r.ai else {
-            panic!("{d}: no AI trace ([ai] At lines)")
-        };
+        let Some(ai) = &r.ai else { panic!("{d}: no AI trace ([ai] At lines)") };
         let rc = &ai.recon;
         println!(
             "{d}: the AI's draws (M16): stream rebuilt -- {} traced, {} restored, anchors {}/{}, overlay {}/{}, values bad {}, gaps bad {}; {} At lines over {} frames with draws: model {} computed + {} fed = the record's {} ({} ticks differ: {:?}); in the windows {} computed + {} fed of {}, {} split bad; the rest fed {} + {}",
-            rc.traced,
-            rc.restored,
-            rc.anchors.0,
-            rc.anchors.0 + rc.anchors.1,
-            rc.overlay.0,
-            rc.overlay.0 + rc.overlay.1,
-            rc.values_bad,
-            rc.gaps_bad,
-            ai.ticks.len(),
-            ai.frames,
-            ai.ticks.iter().map(|t| u64::from(t.ours)).sum::<u64>(),
-            ai.ticks.iter().map(|t| u64::from(t.fed)).sum::<u64>(),
-            ai.ticks.iter().map(|t| u64::from(t.nd)).sum::<u64>(),
-            ai.nd_diff,
-            ai.nd_first_diff,
-            z.ai_ours,
-            z.ai_fed,
-            z.ai_nd,
-            z.ai_split_bad,
-            z.fed_a,
-            z.fed_b
+            rc.traced, rc.restored, rc.anchors.0, rc.anchors.0 + rc.anchors.1, rc.overlay.0, rc.overlay.0 + rc.overlay.1, rc.values_bad, rc.gaps_bad,
+            ai.ticks.len(), ai.frames, ai.ticks.iter().map(|t| u64::from(t.ours)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.fed)).sum::<u64>(), ai.ticks.iter().map(|t| u64::from(t.nd)).sum::<u64>(),
+            ai.nd_diff, ai.nd_first_diff, z.ai_ours, z.ai_fed, z.ai_nd, z.ai_split_bad, z.fed_a, z.fed_b
         );
-        assert!(
-            rc.anchors.1 == 0 && rc.values_bad == 0 && rc.overlay.1 == 0 && rc.gaps_bad == 0,
-            "{d}: the stream rebuilt"
-        );
+        assert!(rc.anchors.1 == 0 && rc.values_bad == 0 && rc.overlay.1 == 0 && rc.gaps_bad == 0, "{d}: the stream rebuilt");
         assert!(z.ai_ours > 0 && z.ai_split_bad == 0 && ai.nd_diff == 0, "{d}: the AI's draws");
         // lane M17: camera_jiggle on the player's camera_effects node, PLAYER_INDOORS (the body's
         // m_inside from its altitude polygon) and CAMERA_INDOORS (the camera's ground) computed
@@ -923,10 +685,7 @@ fn mzanim_ai() {
             "{d}: lane M17: PLAYER_INDOORS + CAMERA_INDOORS computed {} (altitude hits found {}, not {}; inside bits taken {}; walks with the player inside {}, the camera {}); HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {}; camera_effects at the end {:?}",
             i.ticks, i.alt_found, i.alt_missing, i.taken, i.inside_frames, i.cam_inside_frames, i.mcam, i.mcam_cleared, r.fx
         );
-        assert!(
-            i.ticks > 0 && i.inside_frames > 0 && i.cam_inside_frames > 0 && r.fx.is_some(),
-            "{d}: the indoors tests and the camera's effects node"
-        );
+        assert!(i.ticks > 0 && i.inside_frames > 0 && i.cam_inside_frames > 0 && r.fx.is_some(), "{d}: the indoors tests and the camera's effects node");
         assert!(i.mcam.0 > 0 && i.mcam.3 > 0 && i.mcam.2 == 0, "{d}: the mission cameras");
         println!("{d}: lane M17: LIGHT computed {}", i.light_ticks);
         assert!(i.light_ticks > 0, "{d}: LIGHT");
@@ -951,10 +710,7 @@ fn mzanim_ai() {
                 "{d}: negative control {nc}: rand at the particle tick {} differ, at the overlay {} differ, ticks {} differ ({:?}), stream values bad {} anchors bad {}, buffer elements {} differ",
                 nz.zp.1, nz.zr.1, na.nd_diff, na.nd_first_diff, na.recon.values_bad, na.recon.anchors.1, n.p.elems.1
             );
-            assert!(
-                (nz.zp.1 + nz.zr.1 + n.p.elems.1) as u64 + na.recon.values_bad > 0 && na.nd_diff > 0 || na.recon.values_bad > 0,
-                "{d}: the {nc} control should differ"
-            );
+            assert!((nz.zp.1 + nz.zr.1 + n.p.elems.1) as u64 + na.recon.values_bad > 0 && na.nd_diff > 0 || na.recon.values_bad > 0, "{d}: the {nc} control should differ");
         }
     }
 }
@@ -989,19 +745,7 @@ fn mzanim_camparams() {
         };
         println!(
             "{d}: {} of {} walks agree; CAMERA_PARAMS {} begins, {} ticks; the camera's parameters {} walks equal, {} differ; first differing words {:x?}; the far plane at a source's making equal to the frame's {}, differing {}; particle buffer {} frames / {} differ, {} elements differ; {:?}",
-            r.agreed,
-            r.walks,
-            r.cp.3,
-            r.cp.4,
-            r.cp.0,
-            r.cp.1,
-            r.cp.2,
-            r.cp_far.0,
-            r.cp_far.1,
-            r.p.frames.0,
-            r.p.frames.1,
-            r.p.elems.1,
-            r.err
+            r.agreed, r.walks, r.cp.3, r.cp.4, r.cp.0, r.cp.1, r.cp.2, r.cp_far.0, r.cp_far.1, r.p.frames.0, r.p.frames.1, r.p.elems.1, r.err
         );
         assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
         assert!(r.cp.3 > 0 && r.cp.4 > 0, "{d}: CAMERA_PARAMS ran");
@@ -1009,18 +753,9 @@ fn mzanim_camparams() {
         let mp = r.mpeg.clone().unwrap_or_default();
         println!("{d}: PlayMPEG {} waiting, {} done; films {:?}", mp.calls.0, mp.calls.1, mp.films);
         let l = r.lens.clone().unwrap_or_default();
-        println!(
-            "{d}: TRUE_COLOR_SCALE {} ticks, the lens colours after {:?}; MESSAGE {} lines {:?}",
-            l.ticks,
-            l.color,
-            l.messages.len(),
-            l.messages
-        );
+        println!("{d}: TRUE_COLOR_SCALE {} ticks, the lens colours after {:?}; MESSAGE {} lines {:?}", l.ticks, l.color, l.messages.len(), l.messages);
         assert!(l.ticks > 0 && !l.messages.is_empty(), "{d}: TRUE_COLOR_SCALE and MESSAGE ran");
-        println!(
-            "{d}: the particles' texture list: {} frames equal to [ms] P, {} ours a prefix (the weapons' adds), {} differ {:?}",
-            r.ptex.0, r.ptex.1, r.ptex.2, r.ptex.3
-        );
+        println!("{d}: the particles' texture list: {} frames equal to [ms] P, {} ours a prefix (the weapons' adds), {} differ {:?}", r.ptex.0, r.ptex.1, r.ptex.2, r.ptex.3);
         assert!(r.ptex.0 > 0 && r.ptex.2 == 0, "{d}: the particles' texture list");
         assert!(mp.calls.0 > 0 && mp.calls.1 == mp.calls.0, "{d}: PlayMPEG's calls");
         if std::env::var_os("MZ_CP_NO_NC").is_some() {
@@ -1030,10 +765,7 @@ fn mzanim_camparams() {
             unsafe { std::env::set_var("MZ_NC", nc) };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control {nc}: {} of {} walks; parameters {} equal, {} differ",
-                n.agreed, n.walks, n.cp.0, n.cp.1
-            );
+            println!("{d}: negative control {nc}: {} of {} walks; parameters {} equal, {} differ", n.agreed, n.walks, n.cp.0, n.cp.1);
             if nc != "cpnolerp" {
                 assert!(n.cp.1 > 0 || n.agreed < n.walks, "{d}: the {nc} control should differ");
             }
@@ -1078,21 +810,13 @@ fn mzanim_film() {
         // (a record with no `[sim]` lines -- rec22v -- has no camera ticks to hold the switch to)
         let has_sim = r.film.0 + r.film.1 > 0;
         if has_sim {
-            assert!(
-                r.film.0 > 0 && r.film.1 == 0,
-                "{d}: the camera's switch against its ticks: first differing {:?}",
-                r.film.2
-            );
+            assert!(r.film.0 > 0 && r.film.1 == 0, "{d}: the camera's switch against its ticks: first differing {:?}", r.film.2);
         }
         println!(
             "{d}: released walks' camera node against the frame's [ms] W: {} equal, {} differ (first {:?}, max {})",
             r.film_cam.0, r.film_cam.1, r.film_cam.2, r.film_cam.3
         );
-        assert!(
-            r.film_cam.1 == 0,
-            "{d}: the film's camera against [ms] W: first differing {:?}",
-            r.film_cam.2
-        );
+        assert!(r.film_cam.1 == 0, "{d}: the film's camera against [ms] W: first differing {:?}", r.film_cam.2);
         println!("{d}: BLUR3D ticks computed {} (the walks' done and dT)", r.st.blur_cmds);
         if std::env::var_os("MZ_FILM_NO_NC").is_some() {
             continue;
@@ -1101,20 +825,14 @@ fn mzanim_film() {
             unsafe { std::env::set_var("MZ_NC", "filmnoswitch") };
             let n = run(dir, false, false).unwrap();
             unsafe { std::env::remove_var("MZ_NC") };
-            println!(
-                "{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})",
-                n.film.0, n.film.1, n.film.2
-            );
+            println!("{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})", n.film.0, n.film.1, n.film.2);
             assert!(n.film.1 > 0, "{d}: the filmnoswitch control should differ");
         }
         // lane pworld9: OBJECT_MOTION_SI_SCRIPT's frames played without the node moved -- the film's camera differs
         unsafe { std::env::set_var("MZ_NC", "sistill") };
         let n = run(dir, false, false).unwrap();
         unsafe { std::env::remove_var("MZ_NC") };
-        println!(
-            "{d}: negative control sistill: the film's camera {} equal, {} differ (first {:?})",
-            n.film_cam.0, n.film_cam.1, n.film_cam.2
-        );
+        println!("{d}: negative control sistill: the film's camera {} equal, {} differ (first {:?})", n.film_cam.0, n.film_cam.1, n.film_cam.2);
         assert!(n.film_cam.1 > 0, "{d}: the sistill control should differ");
     }
 }

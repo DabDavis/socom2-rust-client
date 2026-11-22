@@ -334,9 +334,7 @@ impl Source {
 
     /// The words this side knows whole (of the compared ones).
     pub fn known_words(&self) -> usize {
-        (0..WORDS)
-            .filter(|&k| compare_mask(k) != 0 && self.known[k] & compare_mask(k) == compare_mask(k))
-            .count()
+        (0..WORDS).filter(|&k| compare_mask(k) != 0 && self.known[k] & compare_mask(k) == compare_mask(k)).count()
     }
 }
 
@@ -594,14 +592,7 @@ impl Wind {
         }
         offset(&mut self.az_off, self.az_off_vel, self.az_off_min, self.az_off_max, dt, r);
         offset(&mut self.zen_off, self.zen_off_vel, self.zen_off_min, self.zen_off_max, dt, r);
-        offset(
-            &mut self.speed_off,
-            self.speed_off_vel,
-            self.speed_off_min,
-            self.speed_off_max,
-            dt,
-            r,
-        );
+        offset(&mut self.speed_off, self.speed_off_vel, self.speed_off_min, self.speed_off_max, dt, r);
         let mut az = self.az + self.az_off;
         let mut zen = self.zen + self.zen_off;
         let mut speed = self.speed + self.speed_off;
@@ -842,17 +833,14 @@ impl System {
         src.node = None;
         src.set_i(off::NODE, 0);
         src.set_byte(off::PER_PARTICLE_VEL, 0);
-        let slots = (0..6)
-            .map(|k| off::PERTURB_POS + 4 * k)
-            .chain((0..6).map(|k| off::PERTURB_VEL + 4 * k))
-            .chain([
-                off::RADIUS,
-                off::RADIUS + 4,
-                off::LIFESPAN,
-                off::LIFESPAN + 4,
-                off::INITIAL_AGE,
-                off::INITIAL_AGE + 4,
-            ]);
+        let slots = (0..6).map(|k| off::PERTURB_POS + 4 * k).chain((0..6).map(|k| off::PERTURB_VEL + 4 * k)).chain([
+            off::RADIUS,
+            off::RADIUS + 4,
+            off::LIFESPAN,
+            off::LIFESPAN + 4,
+            off::INITIAL_AGE,
+            off::INITIAL_AGE + 4,
+        ]);
         for (k, o) in slots.enumerate() {
             match d {
                 Some(d) => src.set_f(o, d[k]),
@@ -881,14 +869,7 @@ impl System {
     /// `Particle::Source::Create()`: a new 0x138 bytes (the heap's), its constructor (the texture
     /// vector, no collision node), the defaults; appended to `Source::list`.
     pub fn create(&mut self) -> usize {
-        let mut s = Source {
-            w: [0; WORDS],
-            known: [0; WORDS],
-            props: 0,
-            textures: vec![],
-            node: None,
-            deleted: false,
-        };
+        let mut s = Source { w: [0; WORDS], known: [0; WORDS], props: 0, textures: vec![], node: None, deleted: false };
         s.set_i(off::DI_NODE, 0);
         for k in 0..6 {
             s.set_i(off::DI_NODE + 4 + 4 * k, 0);
@@ -995,11 +976,7 @@ impl System {
                 if wf != 0.0 && !wind_known {
                     it.known = false;
                 }
-                let f = if nc("exp") {
-                    (-friction * mdt).exp()
-                } else {
-                    fast_exp(-friction * mdt)
-                };
+                let f = if nc("exp") { (-friction * mdt).exp() } else { fast_exp(-friction * mdt) };
                 for k in 0..3 {
                     let w = wind[k] * wf;
                     let mut d = it.vel[k] - w;
@@ -1053,17 +1030,10 @@ impl System {
             }
         };
         let ty = self.sources[s].byte(off::DRAW_TYPE);
-        let rot = [
-            self.sources[s].f(off::MIN_ROT),
-            self.sources[s].f(off::MIN_ROT + 4),
-            self.sources[s].f(off::MIN_ROT + 8),
-            self.sources[s].f(off::MIN_ROT + 12),
-        ];
+        let rot = [self.sources[s].f(off::MIN_ROT), self.sources[s].f(off::MIN_ROT + 4), self.sources[s].f(off::MIN_ROT + 8), self.sources[s].f(off::MIN_ROT + 12)];
         let fresh_angle = self.fresh_angle;
         let it = &mut self.insts[i];
-        if it.m10[0].is_none()
-            && let Some(a) = fresh_angle
-        {
+        if it.m10[0].is_none() && let Some(a) = fresh_angle {
             // lane M14: a slot whose m_10 nothing wrote since the pool made it (new, or a particle
             // neither rotated nor streaked before): the port's Z_PORT 0
             it.m10[0] = Some(a);
@@ -1223,17 +1193,7 @@ impl System {
 
     /// Source::Tick's emission: `count` periods' particles, each placed along the tick by its share.
     #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &mut self,
-        s: usize,
-        dt: f32,
-        periods: f32,
-        old_phase: f32,
-        count: i32,
-        delta: &mut [f32; 3],
-        old: [f32; 3],
-        mtw: Option<[f32; 16]>,
-    ) -> Result<(), String> {
+    fn emit(&mut self, s: usize, dt: f32, periods: f32, old_phase: f32, count: i32, delta: &mut [f32; 3], old: [f32; 3], mtw: Option<[f32; 16]>) -> Result<(), String> {
         let src = &self.sources[s];
         for (o, n, what) in [
             (off::PERTURB_POS, 6, "the position's perturbation"),
@@ -1261,11 +1221,7 @@ impl System {
         let mut tex: Option<Tex> = None;
         let mut pos = [0.0f32; 3];
         if !ppv {
-            pos = if has_node {
-                transform_vec(mtw.as_ref().unwrap(), local)
-            } else {
-                local
-            };
+            pos = if has_node { transform_vec(mtw.as_ref().unwrap(), local) } else { local };
             for k in 0..3 {
                 pos[k] += world[k];
             }
@@ -1294,8 +1250,7 @@ impl System {
                 let age = self.age_factor * (t + src.range(off::INITIAL_AGE, &mut self.rand));
                 if age < life {
                     let mut vel = [0.0f32; 4];
-                    let early: Option<[f32; 3]> =
-                        nc("order").then(|| std::array::from_fn(|k| src.range(off::PERTURB_POS + 8 * k, &mut self.rand)));
+                    let early: Option<[f32; 3]> = nc("order").then(|| std::array::from_fn(|k| src.range(off::PERTURB_POS + 8 * k, &mut self.rand)));
                     if ppv {
                         let mut p = [0.0f32; 3];
                         for k in 0..3 {
@@ -1315,11 +1270,10 @@ impl System {
                     }
                     let mut p = [0.0f32; 4];
                     for k in 0..3 {
-                        p[k] = old[k]
-                            + match early {
-                                Some(e) => e[k],
-                                None => src.range(off::PERTURB_POS + 8 * k, &mut self.rand),
-                            };
+                        p[k] = old[k] + match early {
+                            Some(e) => e[k],
+                            None => src.range(off::PERTURB_POS + 8 * k, &mut self.rand),
+                        };
                     }
                     let mut v = [0.0f32; 4];
                     for k in 0..3 {
@@ -1426,14 +1380,7 @@ impl System {
                 Some(t) => Some(t.clone()),
                 None => p.texture(age).cloned(),
             };
-            out.push(Elem {
-                color,
-                scale,
-                tex,
-                depth: dist,
-                inst: i,
-                source: s,
-            });
+            out.push(Elem { color, scale, tex, depth: dist, inst: i, source: s });
         }
         Ok(out)
     }
@@ -1546,9 +1493,7 @@ impl System {
             if flags2 & flag_dir != 0 {
                 let Some(a) = arg_pnt(6) else { return Ok(None) };
                 let mut v = if flags2 & norm != 0 { normalize(a) } else { a };
-                if flags2 & flag_plane != 0
-                    && let Some(p) = arg_pnt(7)
-                {
+                if flags2 & flag_plane != 0 && let Some(p) = arg_pnt(7) {
                     v = reflect(v, p);
                 }
                 return Ok(Some(scale(v, f(base))));
@@ -1631,11 +1576,7 @@ impl System {
             self.prop_mut(p).wind_factor = f(0x94);
         }
         let src = &mut self.sources[s];
-        for (bit, at, from) in [
-            (0x100000, off::RADIUS, 0x9C),
-            (0x200000, off::INITIAL_AGE, 0xA4),
-            (0x400000, off::LIFESPAN, 0xAC),
-        ] {
+        for (bit, at, from) in [(0x100000, off::RADIUS, 0x9C), (0x200000, off::INITIAL_AGE, 0xA4), (0x400000, off::LIFESPAN, 0xAC)] {
             if flags & bit != 0 {
                 src.set_f(at, f(from));
                 src.set_f(at + 4, f(from + 4));

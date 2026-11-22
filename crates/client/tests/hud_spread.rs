@@ -35,14 +35,7 @@ fn parse(log: &str) -> Vec<K> {
         out.push(K {
             frame: t[0].parse().unwrap(),
             dt: f(1),
-            s: Spread {
-                offset: [f(4), f(5)],
-                retsize: f(6),
-                prev_retsize: f(7),
-                goal: f(8),
-                min: f(9),
-                max: f(10),
-            },
+            s: Spread { offset: [f(4), f(5)], retsize: f(6), prev_retsize: f(7), goal: f(8), min: f(9), max: f(10) },
             m: Motion {
                 vel_m: [g(1), g(2), g(3)],
                 vel_r: [g(4), g(5), g(6)],
@@ -80,25 +73,13 @@ fn run(log: &str, wl: &ui::equip::Weapons, stance_mods: bool) -> Run {
         let it = k.items.get(usize::try_from(k.selected).ok()?)?;
         Some(it.id)
     };
-    let mut r = Run {
-        lines: 0,
-        shots: 0,
-        differ: 0,
-        skipped: 0,
-        first: vec![],
-    };
+    let mut r = Run { lines: 0, shots: 0, differ: 0, skipped: 0, first: vec![] };
     let Some(k0) = ks.first() else { return r };
     let mut s = k0.s;
     for k in &ks[1..] {
         let id = sel(k.frame);
         let w = id.filter(|&i| i > 0).and_then(|i| wl.get(i as u8));
-        let mods = w.map(|w| {
-            &w.target_mods[if stance_mods && (0..=2).contains(&k.stance) {
-                k.stance as usize
-            } else {
-                0
-            }]
-        });
+        let mods = w.map(|w| &w.target_mods[if stance_mods && (0..=2).contains(&k.stance) { k.stance as usize } else { 0 }]);
         if k.eb8 || id.is_none() || (id.is_some_and(|i| i > 0) && w.is_none()) {
             // a turret's mover, or an item the list has not: not modelled -- the record's state taken
             r.skipped += 1;
@@ -120,10 +101,7 @@ fn run(log: &str, wl: &ui::equip::Weapons, stance_mods: bool) -> Run {
         if bits(&s) != bits(&k.s) {
             r.differ += 1;
             if r.first.len() < 4 {
-                r.first.push(format!(
-                    "frame {} dT {} id {id:?} stance {}: ours {s:?} record {:?}",
-                    k.frame, k.dt, k.stance, k.s
-                ));
+                r.first.push(format!("frame {} dT {} id {id:?} stance {}: ours {s:?} record {:?}", k.frame, k.dt, k.stance, k.s));
             }
         }
         if k.dt < 0.0 {
@@ -143,11 +121,7 @@ fn hud_spread() {
         return;
     };
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(
-            std::env::var("SIM_ALLOW_SKIP").as_deref(),
-            Ok("1"),
-            "hud_spread: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
-        );
+        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_spread: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
         println!("SKIP: no {dir}/run.log");
         return;
     };
@@ -156,10 +130,7 @@ fn hud_spread() {
     let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").expect("ZWEAPON.ZAR"), 0, 1).expect("ZWEAPON.ZAR");
     let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").unwrap()).unwrap()).unwrap());
     let r = run(&log, &wl, true);
-    println!(
-        "{dir}: {} K lines computed ({} shots, {} skipped), {} differ; {:#?}",
-        r.lines, r.shots, r.skipped, r.differ, r.first
-    );
+    println!("{dir}: {} K lines computed ({} shots, {} skipped), {} differ; {:#?}", r.lines, r.shots, r.skipped, r.differ, r.first);
     let n = run(&log, &wl, false);
     println!("negative control (STANCE_STAND's mods whatever the stance): {} differ", n.differ);
     assert!(r.lines > 0);

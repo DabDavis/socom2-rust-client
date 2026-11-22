@@ -18,15 +18,9 @@ pub fn gif_lines(w: &[u32]) -> Vec<String> {
         let pre = lo >> 46 & 1;
         let prim = lo >> 47 & 0x7FF;
         let flg = lo >> 58 & 3;
-        let nreg = match (lo >> 60) as usize {
-            0 => 16,
-            n => n,
-        };
+        let nreg = match (lo >> 60) as usize { 0 => 16, n => n };
         let regs_s = (0..nreg).map(|k| format!("{:x}", regs >> (4 * k) & 0xF)).collect::<String>();
-        out.push(format!(
-            "TAG n{nloop} e{eop} f{flg}{} r{regs_s}",
-            if pre == 1 { format!(" prim {prim:x}") } else { String::new() }
-        ));
+        out.push(format!("TAG n{nloop} e{eop} f{flg}{} r{regs_s}", if pre == 1 { format!(" prim {prim:x}") } else { String::new() }));
         i += 4;
         match flg {
             0 => {
@@ -39,23 +33,10 @@ pub fn gif_lines(w: &[u32]) -> Vec<String> {
                         let r = regs >> (4 * k) & 0xF;
                         out.push(match r {
                             0xE => format!("  AD {:02x} = {:08x}{:08x}", q[2] & 0xFF, q[1], q[0]),
-                            0x1 => format!(
-                                "  RGBAQ {:02x}{:02x}{:02x}{:02x}",
-                                q[0] & 0xFF,
-                                q[1] & 0xFF,
-                                q[2] & 0xFF,
-                                q[3] & 0xFF
-                            ),
+                            0x1 => format!("  RGBAQ {:02x}{:02x}{:02x}{:02x}", q[0] & 0xFF, q[1] & 0xFF, q[2] & 0xFF, q[3] & 0xFF),
                             0x2 => format!("  ST {:08x} {:08x} {:08x}", q[0], q[1], q[2]),
                             0x3 => format!("  UV {:x} {:x}", q[0] & 0x3FFF, q[1] & 0x3FFF),
-                            0x4 | 0x5 => format!(
-                                "  XYZ{} {:x} {:x} {:x} adc{}",
-                                if r == 4 { "F2" } else { "2" },
-                                q[0] & 0xFFFF,
-                                q[1] & 0xFFFF,
-                                if r == 4 { q[2] >> 4 & 0xFFFFFF } else { q[2] },
-                                q[3] >> 15 & 1
-                            ),
+                            0x4 | 0x5 => format!("  XYZ{} {:x} {:x} {:x} adc{}", if r == 4 { "F2" } else { "2" }, q[0] & 0xFFFF, q[1] & 0xFFFF, if r == 4 { q[2] >> 4 & 0xFFFFFF } else { q[2] }, q[3] >> 15 & 1),
                             0xF => "  NOP".to_string(),
                             _ => format!("  r{r:x} {:08x?}", q),
                         });
@@ -116,11 +97,7 @@ pub fn diff(a: &[String], b: &[String]) -> Vec<(char, String)> {
     let mut t = vec![0u32; (n + 1) * (m + 1)];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            t[i * (m + 1) + j] = if a[i] == b[j] {
-                t[(i + 1) * (m + 1) + j + 1] + 1
-            } else {
-                t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1])
-            };
+            t[i * (m + 1) + j] = if a[i] == b[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
         }
     }
     let (mut i, mut j, mut out) = (0, 0, vec![]);
@@ -148,10 +125,7 @@ pub fn restore_fbp(field: &gs::record::Field) -> Option<u32> {
         gs::record::Event::Data { path: 2, words } => Some(words),
         _ => None,
     })?;
-    w.chunks(4)
-        .skip(1)
-        .find(|q| q.len() == 4 && q[2] & 0xFF == 0x4C)
-        .map(|q| q[0] & 0x1FF)
+    w.chunks(4).skip(1).find(|q| q.len() == 4 && q[2] & 0xFF == 0x4C).map(|q| q[0] & 0x1FF)
 }
 
 /// Two GSs after the same field: the bytes of GS memory that differ, and the displayed frame
@@ -161,9 +135,7 @@ pub fn compare(port: &gs::Gs, mine: &gs::Gs, zvid: &crate::zvid::ZVid) -> (usize
     let diff = port.mem.bytes.iter().zip(mine.mem.bytes.iter()).filter(|(x, y)| x != y).count();
     let mut z = zvid.clone();
     z.swap(true, false);
-    let Some(r) = gs::display::rect(&z.privr) else {
-        return (diff, 0.0, (vec![], 0, 0));
-    };
+    let Some(r) = gs::display::rect(&z.privr) else { return (diff, 0.0, (vec![], 0, 0)) };
     let pimg = gs::display::read_rgb(&port.mem, &r);
     let mimg = gs::display::read_rgb(&mine.mem, &r);
     let (w, h) = (r.w as usize, r.h as usize);
@@ -202,20 +174,11 @@ pub fn divergence(port: &[(u8, Vec<u32>)], mine: &[(u8, Vec<u32>)]) -> Vec<Strin
         let a: Vec<u32> = port.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
         let b: Vec<u32> = mine.iter().filter(|e| e.0 == p).flat_map(|e| e.1.iter().copied()).collect();
         let (la, lb) = (gif_lines(&a), gif_lines(&b));
-        let keep = |l: &Vec<String>| {
-            l.iter()
-                .filter(|x| !ADDR.iter().any(|r| x.starts_with(r)))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let keep = |l: &Vec<String>| l.iter().filter(|x| !ADDR.iter().any(|r| x.starts_with(r))).cloned().collect::<Vec<_>>();
         let (na, nb) = (keep(&la), keep(&lb));
         let show = |a: &[String], b: &[String], k: Option<usize>| match k {
             None => "none".to_string(),
-            Some(k) => format!(
-                "{k} ({:?} | {:?})",
-                a.get(k).map_or("-", |s| s.trim()),
-                b.get(k).map_or("-", |s| s.trim())
-            ),
+            Some(k) => format!("{k} ({:?} | {:?})", a.get(k).map_or("-", |s| s.trim()), b.get(k).map_or("-", |s| s.trim())),
         };
         out.push(format!(
             "P{p}: port {} lines, rust {}; first difference {}; past the texture addresses {}",

@@ -101,18 +101,7 @@ impl Reticule {
             f.set_uv(0.03, 0.03, 1.0, 1.0);
             f.on = false;
         }
-        let mut r = Reticule {
-            rettype: -1,
-            floating,
-            tex_size: [0.0; 2],
-            pos: [0.0; 2],
-            retsize: 0.0,
-            bitmap_xy: [0; 2],
-            bitmap_tex: None,
-            bitmap_on: false,
-            bitmap_half: false,
-            refused: None,
-        };
+        let mut r = Reticule { rettype: -1, floating, tex_size: [0.0; 2], pos: [0.0; 2], retsize: 0.0, bitmap_xy: [0; 2], bitmap_tex: None, bitmap_on: false, bitmap_half: false, refused: None };
         r.change(0, size, false);
         r.pos = [320.0, 224.0];
         r
@@ -149,8 +138,7 @@ impl Reticule {
             return;
         }
         if !(0..=1).contains(&t) {
-            self.refused
-                .get_or_insert("a reticle type but the sidearm's, the rifle's and the grenade's: not written");
+            self.refused.get_or_insert("a reticle type but the sidearm's, the rifle's and the grenade's: not written");
             return;
         }
         let ft = FLOATING[t as usize];
@@ -296,11 +284,7 @@ fn sq(v: [f32; 3]) -> f32 {
 impl Spread {
     /// The HUD's view of it (BitmapReticule::HudTick's reads), `pos` the kit's `m_18`/`m_1c`.
     pub fn ret(&self, pos: [f32; 2]) -> KitRet {
-        KitRet {
-            pos,
-            offset: self.offset,
-            retsize: self.retsize,
-        }
+        KitRet { pos, offset: self.offset, retsize: self.retsize }
     }
 
     /// `CZKit::TickReticule(dT)` for the player's kit, `mods` the item's `TargetMods(GetStance(true))` and
@@ -369,14 +353,7 @@ impl Spread {
     /// (`m_screenAspect[1]` by the aim point's and the eye's depths, GetZ) and `m_screenAspect[0]`: `lim`
     /// gives those two scales; `None` leaves the offsets unclamped and answers false (refused: the caller
     /// must not trust the offsets past a knock). The spread's dilation needs no camera.
-    pub fn recoil(
-        &mut self,
-        w: &ui::equip::Weapon,
-        mods: &ui::equip::TargetMods,
-        burst: i32,
-        mounted: bool,
-        lim: Option<(f32, f32)>,
-    ) -> bool {
+    pub fn recoil(&mut self, w: &ui::equip::Weapon, mods: &ui::equip::TargetMods, burst: i32, mounted: bool, lim: Option<(f32, f32)>) -> bool {
         let n = burst.wrapping_add(1).wrapping_sub(w.acc_burst_min);
         let mut b = 0.0f32;
         if n > 0 {
