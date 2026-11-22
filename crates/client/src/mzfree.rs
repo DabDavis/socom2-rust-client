@@ -487,6 +487,33 @@ pub struct FollowFree {
     /// lane ai11: the game clock (theMission's m_timer: the AI frames' dT summed in single precision, added before
     /// the AIs tick -- the records' first `ck` is the first frame's dT)
     pub clock: f32,
+    /// lane aigoto2: each AI SEAL an ai::STATE made a master (by census place): its follow parameters, snake path and
+    /// m_mapLocValid, and its body's state, weapon state and GetMaxZMotion forward speed (the caller's, as
+    /// `master_body` for the player)
+    pub ai_masters: BTreeMap<usize, MasterFree>,
+    pub ai_body: BTreeMap<usize, (i32, i32, Option<f32>)>,
+    /// lane aigoto2: data_0066AFE8 (the world's vehicles: the hookups not turrets), as the GOTO frame reads it
+    pub vehicles: Option<usize>,
+}
+
+/// Lane aigoto2: an AI master's words the follow reads -- UpdateFollowParams' (`params`), m_snakePath and its switch
+/// m_snake_path (off as made: CSealCtrlAi's creation leaves it off -- every AI master's first F line of the meets
+/// shows 0 points though its creation's UpdateAiMapLoc ran), m_mapLocValid.
+#[derive(Clone, Debug, Default)]
+pub struct MasterFree {
+    pub params: sim::followtick::Params,
+    pub snake: sim::snake::Snake,
+    pub snake_on: bool,
+    pub valid: Option<sim::aimap::Loc>,
+}
+
+/// Lane aigoto2: what follow_frame takes of an AI master: its census place, its controller's m_speed and whether
+/// its top state is a HOLD (None: its stack not computed).
+#[derive(Clone, Copy, Debug)]
+struct AiMaster {
+    idx: usize,
+    speed: f32,
+    hold: Option<bool>,
 }
 
 /// Lane ai9: the tunings `sim::followai` reads (OVL2), read once by the caller.
@@ -611,6 +638,13 @@ impl Free {
                     }
                     return false;
                 }
+                // lane aigoto2: CAiSScript::OnSignal(3)'s func_002709B0(m_58, 0): the script's anim going on
+                if let Effect::AnimResume(a) = e {
+                    if *a < z.anims.len() {
+                        z.resume_chain(*a, false);
+                    }
+                    return false;
+                }
                 let Effect::Seq { anim, op, name } = e else { return true };
                 if *anim < z.anims.len() {
                     let n = name.as_bytes();
@@ -667,8 +701,48 @@ impl Free {
             }
         }
         apply_deploys(&mut self.ctls, &mut self.follow, &self.seals, maps);
+        self.follow.vehicles = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+        // lane aigoto2: every AI SEAL an ai::STATE made a master (SetFollowMaster: its m_followers the controllers that
+        // name it); its body's UpdateAiMapLoc from the last tick (the cell kept when walkable and moved, AddSnakePoint(loc,
+        // 5, 0) while its snake is on: no jump's fall in the free loop)
+        let mut counts: BTreeMap<usize, i32> = BTreeMap::new();
+        for k in self.ctls.iter().flatten() {
+            if let Some(m) = k.follow_master.filter(|&m| self.seals.get(m).is_some_and(|s| !s.player)) {
+                *counts.entry(m).or_default() += 1;
+            }
+        }
+        for &m in counts.keys() {
+            self.follow.ai_masters.entry(m).or_default();
+        }
+        if let Some(maps) = maps {
+            for (m, mf) in self.follow.ai_masters.iter_mut() {
+                let Some(b) = self.follow.bodies.get(m) else { continue };
+                let Some(l) = maps.location(b.pos) else { continue };
+                let walk = maps.map(l.map).and_then(|x| x.cell(l)).is_some_and(sim::aimap::Map::traversable);
+                if !walk || mf.valid.is_some_and(|v| v.x == l.x && v.y == l.y) {
+                    continue;
+                }
+                mf.valid = Some(l);
+                if mf.snake_on && mf.snake.add_point(maps, l, 5, 0).is_err() {
+                    mf.snake = Default::default();
+                    mf.snake_on = false;
+                }
+            }
+        }
         for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
+            // lane aigoto2: the AI master this controller follows, as its follow reads it
+            let am = self.ctls[i].as_ref().and_then(|k| k.follow_master).filter(|&m| self.seals.get(m).is_some_and(|s| !s.player)).map(|m| {
+                let mk = self.ctls.get(m).and_then(|x| x.as_ref());
+                (
+                    AiMaster {
+                        idx: m,
+                        speed: mk.map_or(1.0, |x| x.speed),
+                        hold: mk.and_then(|x| x.stack.as_ref()).map(|s| s.top() == sim::stack::HOLD),
+                    },
+                    mk.and_then(|x| x.refused.clone()),
+                )
+            });
             let Some(k) = self.ctls[i].as_mut() else { continue };
             if k.refused.is_some() {
                 // lane aigoto: a refused enemy's frame is not run -- its last out is not this frame's
@@ -682,6 +756,14 @@ impl Free {
             // stand still until it wakes -- not ticked here either (was refused when not at rest)
             if k.asleep || k.snoozing {
                 continue;
+            }
+            // lane aigoto2: an awake AI's PreTick: InvalidateFollowParams -- the params stale, and with no follower the
+            // snake path's update stopped (SetSnakePathUpdate(false, 50): the points emptied)
+            if let Some(mf) = self.follow.ai_masters.get_mut(&i) {
+                mf.params.current = false;
+                if counts.get(&i).copied().unwrap_or(0) <= 0 {
+                    mf.snake.set_update(&mut mf.snake_on, false, 50);
+                }
             }
             // lane ai11: an awake AI's PreTick writes its look (SetLookPosW(7) on a target held or seen, ClearLook(7), the
             // sensing's and the states' looks) -- the follow's frame keeps its own; any other's look mode is unknown from
@@ -724,18 +806,31 @@ impl Free {
                         *r = format!("{r} -- the alertness's input: {why}");
                     }
                 }
-                // lane aistate3: a follow an ai::STATE pushed with an AI SEAL its master (Road2 behind Road1): the follow's
-                // tick here is the Navy SEALs' behind the player (its params and snake path the player's)
-                Some(sim::stack::FOLLOW) if k.follow_master.is_some_and(|m| !self.seals.get(m).is_some_and(|s| s.player)) => {
-                    let m = k.follow_master.unwrap();
-                    let name = self.seals.get(m).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
-                    k.refused.get_or_insert(format!(
-                        "CAiSFollow::Tick: the master an AI SEAL ({name}, census {m}: its UpdateFollowParams and snake path -- the \
-                         follow's tick is written for the player's)"
-                    ));
+                // lane aigoto2: a follow an ai::STATE pushed with an AI SEAL its master (Road2 behind Road1): the master's
+                // own params, snake path and cell, its body as the caller ticked it
+                Some(sim::stack::FOLLOW) if am.is_some() => {
+                    let (a, mref) = am.unwrap();
+                    let name = self.seals.get(a.idx).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    if let Some(r) = mref {
+                        k.refused.get_or_insert(format!("CAiSFollow::Tick: the master {name} refused ({r})"));
+                    } else if !self.follow.bodies.contains_key(&i) || !self.follow.bodies.contains_key(&a.idx) {
+                        k.refused.get_or_insert(format!("CAiSFollow::Tick: the follower's or its master {name}'s body not ticked"));
+                    } else if let Err(e) = follow_frame(
+                        &mut self.follow,
+                        &self.seals,
+                        maps,
+                        i,
+                        k.group,
+                        k.stack.as_ref().map(|s| s.m10),
+                        Some((a, k.follow_cells)),
+                        dt,
+                        rand,
+                    ) {
+                        k.refused.get_or_insert(e);
+                    }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), dt, rand) {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -929,31 +1024,71 @@ fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
 /// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
 /// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
 /// order of the AI's draws against the walk's and the particles' within a frame is not measured.
-fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, group: Option<bool>, stack_m10: Option<u32>, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn follow_frame(
+    f: &mut FollowFree,
+    seals: &[FreeSeal],
+    maps: Option<&sim::aimap::AiMaps>,
+    i: usize,
+    group: Option<bool>,
+    stack_m10: Option<u32>,
+    ai_master: Option<(AiMaster, Option<[i32; 2]>)>,
+    dt: f32,
+    rand: &mut dyn FnMut() -> i32,
+) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
     let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
-    let (mpos, mvel, row2) = f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?;
-    let (mstate, mweapon, max_fwd) = f.master_body.ok_or("the follow: the player's body state not given")?;
+    let (mpos, mvel, row2) = match ai_master {
+        None => f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?,
+        Some((a, _)) => f.bodies.get(&a.idx).map(|b| (b.pos, b.vel, b.row2)).ok_or("the follow: the AI master's body not ticked")?,
+    };
+    let (mstate, mweapon, max_fwd) = match ai_master {
+        None => f.master_body.ok_or("the follow: the player's body state not given")?,
+        Some((a, _)) => *f.ai_body.get(&a.idx).ok_or("the follow: the AI master's body state not given")?,
+    };
     if !f.followers.contains_key(&i) {
-        let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
-        let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
+        let off = match ai_master {
+            // CTState's SetOffset(cells) over SIGNAL_0's SetFormation(1, 0)
+            Some((_, Some(cells))) => cells,
+            Some((_, None)) => return Err("the follow behind an AI master: CTState's offset not kept".into()),
+            None => {
+                let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
+                sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?
+            }
+        };
         let mut fo = sim::followai::Follower::new(off);
+        fo.navy = seals[i].team & 2 != 0;
         fo.unit = unit_look(seals, i);
         f.followers.insert(i, fo);
     }
-    if f.params.update(mvel, row2, dt) {
-        f.snake.set_update(&mut f.snake_on, true, 75);
+    // lane aigoto2: IsNavySeal by the team, whoever made the words (GOTO's mover, STATE's stance read)
+    if let Some(fo) = f.followers.get_mut(&i) {
+        fo.navy = seals[i].team & 2 != 0;
+    }
+    let (params, snake, snake_on, valid) = match ai_master {
+        None => (&mut f.params, &mut f.snake, &mut f.snake_on, f.valid),
+        Some((a, _)) => {
+            let mf = f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?;
+            (&mut mf.params, &mut mf.snake, &mut mf.snake_on, mf.valid)
+        }
+    };
+    if params.update(mvel, row2, dt) {
+        snake.set_update(snake_on, true, 75);
     }
     let m = sim::followai::Master {
         pos: mpos,
         vel: mvel,
         row2,
-        fdir: f.params.formation_dir,
-        loc: f.valid.ok_or("the player's cell not known")?,
+        fdir: params.formation_dir,
+        loc: valid.ok_or("the master's cell (m_mapLocValid) not known")?,
         state: mstate,
         weapon_state: mweapon,
         max_fwd,
+        player: ai_master.is_none(),
+        // the player's CSealCtrl::m_speed: the constructor's 1.0 (only func_00570F90, an AI's, writes it)
+        ctl_speed: Some(ai_master.map_or(1.0, |(a, _)| a.speed)),
+        hold: ai_master.and_then(|(a, _)| a.hold),
     };
     let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims, hide: &k.hide };
     let occ = f.occupied.clone();
@@ -964,7 +1099,12 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
     let mut known: Vec<(u32, [f32; 3], [f32; 3], Option<sim::aimap::Loc>, Option<i32>)> = Vec::new();
     for (j, s) in seals.iter().enumerate() {
         if s.player {
-            known.push((j as u32 + 1, mpos, mvel, f.valid, None));
+            // the player's own place (the master's only when it is the player)
+            let (ppos, pvel) = f.master.map_or((mpos, mvel), |p| (p.0, p.1));
+            if ai_master.is_some() && f.master.is_none() {
+                continue;
+            }
+            known.push((j as u32 + 1, ppos, pvel, f.valid, None));
         } else if let (Some(b), Some(fo)) = (f.bodies.get(&j), f.followers.get(&j)) {
             known.push((j as u32 + 1, b.pos, b.vel, fo.here, Some(fo.stance)));
         }
@@ -1014,9 +1154,14 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
         k: &k.alert,
         stack_m10,
         target_seen: Some(false),
+        vehicles: f.vehicles,
     };
     let fo = f.followers.get_mut(&i).unwrap();
-    let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
+    let snake = match ai_master {
+        None => &mut f.snake,
+        Some((a, _)) => &mut f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?.snake,
+    };
+    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);
@@ -1127,7 +1272,7 @@ fn goto_frame(
             sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
         })
     };
-    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false) };
+    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
     let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
@@ -1198,13 +1343,62 @@ impl TaskHost<'_> {
         if !self.follow.followers.contains_key(&s) {
             let maps = self.maps.as_deref().ok_or("ai::GOTO: no AI maps")?;
             let pos = self.follow.bodies.get(&s).map_or(self.seals[s].pos, |b| b.pos);
-            self.follow.followers.insert(s, sim::gotoai::mover(maps.location(pos)));
+            let mut m = sim::gotoai::mover(maps.location(pos));
+            // lane aigoto2: m_navyseal by the team (the mover's words are the follow's too)
+            m.navy = self.seals[s].team & 2 != 0;
+            self.follow.followers.insert(s, m);
         }
         Ok(self.follow.followers.get_mut(&s).unwrap())
     }
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    /// Lane aigoto2: m_stance and m_aibit2 on the controller's words (the creation's when no frame made them yet:
+    /// `sim::gotoai::mover`)
+    fn stance_bits(&mut self, s: usize) -> Option<(i32, Option<bool>)> {
+        let f = self.mover(s).ok()?;
+        Some((f.stance, f.bit2))
+    }
+    /// Lane aigoto2: CAiSFollow::OnSignal(1) on the follower's words: AbortPathPlan, the path's m_20 bit 0 and m_1c
+    /// bit 3 cleared and its template dropped, SetDoAiMapCollide(true); a prone SEAL's SetStance(1) refused. The
+    /// follow's own words are deleted with the state (a later push makes them anew).
+    fn follow_end(&mut self, s: usize) -> Option<Result<(), String>> {
+        let maps = self.maps.as_deref()?;
+        let occ = self.follow.occupied.clone();
+        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+        let w = sim::aipath::World { maps, occupied: &occupied };
+        let f = self.follow.followers.get_mut(&s)?;
+        if f.stance == 2 {
+            return Some(Err("CAiSFollow::OnSignal(1): a prone follower's SetStance(1) not written".into()));
+        }
+        if let Err(e) = f.path.abort_plan(&w) {
+            return Some(Err(format!("CAiSFollow::OnSignal(1): AbortPathPlan: {e}")));
+        }
+        f.path.set_flags20(0, 1);
+        f.path.set_template(None);
+        f.path.flags &= !8;
+        f.collide = true;
+        let off = f.st.off;
+        f.st = sim::followtick::State::pushed(off, 15.0);
+        self.follow.outs.remove(&s);
+        Some(Ok(()))
+    }
+    /// Lane aigoto2: func_005F6350(3) -- SetStanceDelayed(stance, -1) (CSealCtrlAi 0x563100: a new asked stance takes
+    /// the delay drawn from the stream, as `goto_stance`'s) and SetAiBit2(bit2)
+    fn stance_restore(&mut self, s: usize, stance: i32, bit2: bool) -> Option<Result<(), String>> {
+        let asks = match self.mover(s) {
+            Ok(f) => f.asked != stance,
+            Err(e) => return Some(Err(e)),
+        };
+        if asks {
+            let r = 4.656_613e-10f32 * self.rand.next() as f32;
+            let f = self.follow.followers.get_mut(&s).unwrap();
+            f.m280 = 0.25 + (1.2f32 - 0.25) * r;
+            f.asked = stance;
+        }
+        self.follow.followers.get_mut(&s).unwrap().bit2 = Some(bit2);
+        Some(Ok(()))
+    }
     /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
     fn health(&mut self, s: usize) -> Option<f32> {
         Some(self.health.get(&s).copied().unwrap_or(1.0))
