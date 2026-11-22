@@ -1112,6 +1112,11 @@ impl crate::mzanim::Mission {
         }
     }
 
+    /// (lane combat2) a draw from the mission's one stream (`rand()`, continued from the start): the death anim's pick.
+    pub fn draw(&mut self) -> i32 {
+        self.ps.rand.next()
+    }
+
     /// Lane combat: SEAL `i` (the free walk's order) dead -- `kill_seal` on the walk's valves; the team valves stay
     /// unknown while the turrets and vehicles are not given (`set_hookups`).
     pub fn kill(&mut self, i: usize) {

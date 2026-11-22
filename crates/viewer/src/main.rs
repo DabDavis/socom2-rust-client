@@ -491,7 +491,7 @@ impl Scene {
                     Some((ch.cast.chars.types.get(pl.seal.ty)?.health, pl.child))
                 })
                 .collect();
-            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl));
+            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref()));
         }
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz);
