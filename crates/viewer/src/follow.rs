@@ -157,7 +157,9 @@ impl Scene {
             let dt = self.sn4_dt;
             let clock = f.follow.clock;
             let awake: Vec<usize> = (0..f.seals.len())
-                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && k.refused.is_none()))
+                // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
+                // computed, its controller is not refused)
+                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none()))
                 .collect();
             // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
             // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
