@@ -578,8 +578,10 @@ pub fn steps_after(c: &StepConsts, s: &mut State, i: &StepIn, hide: bool, path: 
             s.c8 = i.mloc.word();
             s.c4 = 1;
             step = 7;
+            // lane aigoto2: behind an AI master step 4 is the wait alone (the hide cell, look and goal are the player's)
             if !i.master_is_player {
-                return Err("CAiSFollow::Tick step 4 (an AI master: nothing but the wait; its snake not carried)");
+                s.step = step;
+                return Ok(out);
             }
             path.set_template(false)?;
             let to = path.hide_cell(i.at, i.mloc, i.fdir)?;

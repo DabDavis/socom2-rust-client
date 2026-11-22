@@ -358,6 +358,8 @@ pub struct Ctl {
     /// lane aistate3: m_follow_master as an ai::STATE push set it (`None`: none set by a command -- a Navy SEAL's creation
     /// FOLLOW follows the player)
     pub follow_master: Option<usize>,
+    /// lane aigoto2: CTState's SetOffset(cells) after the push (the follow's m_5c: its formation slot replaced)
+    pub follow_cells: Option<[i32; 2]>,
     /// Lane ai20: the goal (m_goal_type, the point and the direction: CSealCtrl's constructor zeroes them, InitParams
     /// seal_control.cpp 95-99) as the live writers leave it: the own-stack signals 0-3's ClearGoal(GOAL_NONE)
     /// ([`Ctl::own_signal_goal`]), AttackTick's let-go ClearGoal(GOAL_SHOOT) and its aim's SetGoalDir(4). The writers
@@ -398,6 +400,7 @@ impl Default for Ctl {
             alert_band: 0,
             weapon_kind_kept: None,
             follow_master: None,
+            follow_cells: None,
             view: None,
             goal: Default::default(),
         }
@@ -1913,6 +1916,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                         match m {
                             Some(m) => {
                                 ai.follow_master = Some(m);
+                                ai.follow_cells = Some(cells);
                                 ai.effects.push(Effect::FollowMaster { master: m, cells });
                             }
                             None => ai.refuse("ai::STATE: a follow pushed without a SEAL named (its master none: not written)".into()),
