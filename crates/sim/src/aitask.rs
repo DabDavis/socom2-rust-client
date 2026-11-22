@@ -1977,8 +1977,46 @@ mod ai6_tests {
         k.init_params(&c, p);
         assert_eq!(k.courage.unwrap().value, 0.3);
         k.aware.decay = crate::aware::Decay { value: 0.7, goal: 0.4, exponential: false };
+        // (lane aistate3) the alert valve at the band the value is in (a band change refuses: func_005604C0/D0 unwritten)
+        k.alert_band = 3;
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!(k.aware.decay.value, 0.7 + 0.025 * (0.4 - 0.7));
         assert_eq!(k.aware_band(), (3, 0.1));
+        k.alert_band = 2;
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("alert band")));
+    }
+
+    #[test]
+    fn weapon_kind_and_follow_push() {
+        let mut c = consts();
+        c.kinds = Some([0, 4, 4, 5, 3, 1, 2]);
+        c.speed_lo = Some(0.0);
+        let mut k = Ctl::default();
+        // func_005605A0(ai, 2): bored02's kind taken, the speed 0.12 (func_005609F0(ai, 1))
+        assert_eq!(k.weapon_kind(&c, 2, false), Ok(true));
+        assert_eq!((k.weapon, k.speed, k.m_768), (4, f32::from_bits(0x3DF5_C28F), 1.0));
+        assert_eq!(k.effects, vec![Effect::TakeWeapon(4)]);
+        // the kind held: nothing; in a group (not kind 6): nothing
+        assert_eq!(k.weapon_kind(&c, 2, false), Ok(false));
+        assert_eq!(k.weapon_kind(&c, 5, true), Ok(false));
+        // ready (kind 5): taken, the speed m_768 again
+        assert_eq!(k.weapon_kind(&c, 5, false), Ok(true));
+        assert_eq!((k.weapon, k.speed), (1, 1.0));
+        // the follow pushed over the script: its anim paused, mode 6 (from 1), the speed asked at 1.0
+        let mut k = Ctl::default();
+        k.push_script(Some(7));
+        assert_eq!(k.weapon_kind(&c, 3, false), Ok(true));
+        assert_eq!(k.push_state(&c, crate::stack::FOLLOW, 8, Some(true)), Some(true));
+        let st = k.stack.clone().unwrap();
+        assert_eq!((st.kinds, st.c, st.m10), (vec![9, 1], 0x1FFF_F9D6, 0x202));
+        assert_eq!((k.mode, k.mode_prev, k.speed), (6, 1, f32::from_bits(0x3DF5_C28F)));
+        assert!(k.effects.contains(&Effect::AnimPause(7)));
+        // again: the top's own kind (no flag 1) -- not pushed
+        assert_eq!(k.push_state(&c, crate::stack::FOLLOW, 8, Some(true)), Some(false));
+        // dead: not pushed; alive unknown: refused
+        let mut k = Ctl::default();
+        k.push_script(None);
+        assert_eq!(k.push_state(&c, crate::stack::FOLLOW, 8, Some(false)), Some(false));
+        assert_eq!(k.push_state(&c, crate::stack::FOLLOW, 8, None), None);
     }
 }
