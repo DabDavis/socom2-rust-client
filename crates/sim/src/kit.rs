@@ -735,6 +735,17 @@ impl Kit {
         self.weapons.iter().position(|w| w.is_some_and(|w| w.id == id)).is_some_and(|i| self.item_has_ammo(i))
     }
 
+    /// (lane ai24) `CZKit::SetCurFireMode(mode)` (OVL2 0x5C37B0) for a mode up to AUTOFIRE (3): set when the item has
+    /// it (`m_maxfiremode`) and the ammunition (ItemHasAmmo); m_weaponinfoChanged (the HUD's) not kept. False with no item.
+    pub fn set_cur_fire_mode(&mut self, mode: i32) -> bool {
+        let Some(w) = self.cur() else { return false };
+        let sel = self.selected.max(0) as usize;
+        if mode <= w.max_fire_mode && self.item_has_ammo(sel) && sel < self.fire_modes.len() {
+            self.fire_modes[sel] = mode;
+        }
+        true
+    }
+
     /// `ItemHasAmmo(index)`: a magazine of the item holding rounds.
     fn item_has_ammo(&self, i: usize) -> bool {
         i < self.reloads.len() && self.reloads[i].iter().any(|&r| r > 0)

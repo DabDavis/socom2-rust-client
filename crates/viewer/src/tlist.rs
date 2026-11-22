@@ -634,8 +634,21 @@ impl Live {
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
             self.attack.get_mut(&census).unwrap().spray = sp.timer;
             if sp.fired {
+                // (lane ai24) func_005659E0's effects: m_fire.m_spread 0, func_0060A2D0(m_67c, true) -- the own target's
+                // wide count m_40 = m_44 --, SetCurFireMode(AUTOFIRE), SetTrigger(true, 0) (m_trigger_power 0: read by
+                // nothing live); then AttackTick's WillFireWeapon, m_5c0 on a shot (not carried)
                 self.attack_counts[0] += 1;
-                return Err("func_005659E0's spray (its effects: AUTOFIRE, the wide count, WillFireWeapon) not wired".into());
+                self.attack.get_mut(&census).unwrap().fire.spread = 0.0;
+                self.own.entry(census).or_default().n40 = None;
+                kit.set_cur_fire_mode(3);
+                kit.set_trigger(true);
+                let cx = play.setup.ctx();
+                let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("the spray's WillFireWeapon: {e}"))?;
+                if fired {
+                    self.attack_counts_tail[2] += 1;
+                    self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
+                }
+                return Ok(fired);
             }
             let states = i.states.take().ok_or("the AI's state stack")?;
             let may = sim::aifire::may_attack(&states)?;
@@ -1178,6 +1191,17 @@ impl Live {
 
 /// (lane ai21) func_0060FA90 on a follower's body: `SetAimPointW(point, NULL, false)` ([`sim::play::Player::ai_aim_at`]);
 /// the controller's copy (m_7b0, m_7a4: read by nothing live) not kept.
+/// (lane ai24) SetSprayTimer(t) on a follower: SetWeaponState(1), SetAimDirR(unit -z, false) on its body (the
+/// controller's mode-2 / item / fire-mode tests the caller's), the timer on its attack words.
+pub(crate) fn spray_timer(l: &mut Live, census: usize, play: &mut crate::play::Play, t: f32) -> Result<(), String> {
+    play.player.ai_set_weapon_state(1).map_err(|e| format!("SetSprayTimer's SetWeaponState(1): {e}"))?;
+    let cx = play.setup.ctx();
+    let st = play.setup.statics(&cx);
+    play.player.ai_aim_dir_r(&st, &mut play.vu0, [0.0, 0.0, -1.0], false).map_err(|e| format!("SetSprayTimer's SetAimDirR: {e}"))?;
+    l.attack.get_mut(&census).ok_or("SetSprayTimer: the AI's attack words (m_spraytimer) not made")?.spray = t;
+    Ok(())
+}
+
 fn body_aim(play: &mut crate::play::Play, point: Option<[f32; 3]>) -> Result<bool, String> {
     let cx = play.setup.ctx();
     let st = play.setup.statics(&cx);

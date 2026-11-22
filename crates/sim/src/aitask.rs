@@ -237,6 +237,9 @@ pub enum Effect {
     BodyStance { state: Option<i32>, peek: i32 },
     /// lane ai24: the pursuit's SetStance on an enemy -- DoSetStance's `m_desiredState` alone (the peek left)
     BodyState(i32),
+    /// lane ai24: SetSprayTimer(t) acting (an item firing fully automatic, not mode 2): the body's SetWeaponState(1) and
+    /// SetAimDirR(unit -z, false), the attack words' m_spraytimer -- the viewer's
+    Spray(f32),
     /// ai::STATE: the AI's stack pushed or popped (CTState's kinds)
     State { kind: u16, state: u16 },
     /// ai::SOUND: a sound of the task's (its name) played at the SEAL (`plays`: None where the alertness test is

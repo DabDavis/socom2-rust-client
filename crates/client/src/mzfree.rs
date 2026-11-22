@@ -632,12 +632,14 @@ impl sim::pursue::Host for PursueHost<'_> {
         self.fo()?.bit2 = Some(b);
         Ok(())
     }
-    fn spray(&mut self, _t: f32) -> Result<(), String> {
-        // SetSprayTimer: nothing in mode 2, with nothing in hand, or an item that cannot fire fully automatic
+    fn spray(&mut self, t: f32) -> Result<(), String> {
+        // SetSprayTimer: nothing in mode 2, with nothing in hand, or an item that cannot fire fully automatic; else the
+        // body's and the attack words' part (the viewer's)
         if self.k.mode == 2 || self.v.full_auto != Some(true) {
             return Ok(());
         }
-        Err("SetSprayTimer on a fully automatic item: SetWeaponState(1), SetAimDirR(unit_nz) and m_spraytimer (the viewer's attack words) not carried".into())
+        self.k.effects.push(sim::aitask::Effect::Spray(t));
+        Ok(())
     }
     fn path_free(&mut self) -> Result<bool, String> {
         Ok(sim::gotoai::path_free(&self.fo()?.path))

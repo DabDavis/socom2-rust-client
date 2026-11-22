@@ -1203,6 +1203,19 @@ impl Player {
         self.aim.ai_aim_at(vu0, &lim, &b, point)
     }
 
+    /// (lane ai24) `CZSealBody::SetAimDirR(dir, reset)` (seal_weapon.cpp, OVL2 0x5DF8B0): CalcAimGoal from the aim's
+    /// origin along `dir` (SetSprayTimer's unit -z); with no goal and `reset` the goal the unit -z.
+    pub fn ai_aim_dir_r(&mut self, st: &Statics, vu0: &mut Vu0, dir: P, reset: bool) -> R<bool> {
+        let lim = st.aim_lim.ok_or("SetAimDirR: the aim's limits (dynamics.rdr) not read")?;
+        let s = &self.body;
+        let b = crate::aim::Body { pos_w: self.pos, quat: self.quat.0, state: s.stack.state, base_state: s.peek_base_state(), vel_m: s.vel_m, cam_z: None, ground: Some(self.m_1344) };
+        let ok = self.aim.calc_aim_goal(vu0, &lim, &b, dir)?;
+        if !ok && reset {
+            self.aim.goal = [0.0, 0.0, -1.0];
+        }
+        Ok(ok)
+    }
+
     /// (lane ai21) `CZSealBody::SetWeaponState(state)` asked by the controller (AttackTick, func_00565B80,
     /// FireWhenReady), `m_258`'s bit 0 as the draw's leave.
     pub fn ai_set_weapon_state(&mut self, state: u32) -> R<()> {

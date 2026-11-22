@@ -725,6 +725,7 @@ impl Scene {
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
         let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
+        let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -742,6 +743,10 @@ impl Scene {
                     // (lane ai24) the pursuit's SetStance: the state alone
                     sim::aitask::Effect::BodyState(st) => {
                         stances.entry(j).or_default().push((Some(*st), None));
+                        false
+                    }
+                    sim::aitask::Effect::Spray(t) => {
+                        sprays.insert(j, *t);
                         false
                     }
                     sim::aitask::Effect::StanceEnd => {
@@ -788,6 +793,18 @@ impl Scene {
                         x.refused = Some(e);
                         continue;
                     }
+                }
+            }
+            // (lane ai24) the pursuit's SetSprayTimer on this body and its attack words
+            if let Some(t) = sprays.remove(&x.idx) {
+                let r = match self.tlive.as_mut() {
+                    Some(l) => crate::tlist::spray_timer(l, x.idx, &mut x.play, t),
+                    None => Err("SetSprayTimer: the target lists not live".into()),
+                };
+                if let Err(e) = r {
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                    continue;
                 }
             }
             for (st, peek) in stances.remove(&x.idx).unwrap_or_default() {
