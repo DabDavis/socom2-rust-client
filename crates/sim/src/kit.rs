@@ -829,7 +829,10 @@ impl Body {
         if !matches!(self.stack.state, 0 | 1 | 2 | 3 | 6) {
             return Ok(false);
         }
-        // (m_iszooming: the caller refuses a zoomed SEAL)
+        // (lane pplayer9) m_iszooming: set by SetCurZoomState, cleared by CameraZoom's goal
+        if self.iszooming {
+            return Ok(false);
+        }
         let top = self.top()?;
         if top.state == 8 {
             return Ok(false);

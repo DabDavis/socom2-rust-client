@@ -270,6 +270,13 @@ pub struct Phase {
     pub alt_poly: bool,
     pub alt_norm: [f32; 3],
     pub gate: Option<Gate>,
+    /// (lane pplayer9) port 4c6a00b's `zs`: m_zoomstate, m_zoomstate_prev, m_zoomstate_echo,
+    /// m_zoom_range, m_iszooming, the controller's m_update_zoom (-1 none).
+    pub zs: Option<ZoomTrace>,
+    /// (lane pplayer9) port 4c6a00b's `cz` (the player's lines): the app camera's mode, last mode, view,
+    /// saved view, CameraZoom's current, goal, increment, iszoom, goal hit, old view, the zoomed SEAL's
+    /// m_zooming (-1 none), the camera's m_screenAspect[0], m_45, m_46, m_easeT, peekCur.
+    pub cz: Option<CamTrace>,
     pub cut: Option<Cut>,
     pub stance: Option<Stance>,
     pub mv: Option<Move>,
@@ -287,6 +294,36 @@ pub struct Phase {
     pub switch: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ZoomTrace {
+    pub state: i32,
+    pub prev: i32,
+    pub echo: i32,
+    pub range: f32,
+    pub iszooming: i32,
+    pub update_zoom: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CamTrace {
+    pub mode: i32,
+    pub last_mode: i32,
+    pub view: i32,
+    pub save_view: i32,
+    pub cur: f32,
+    pub goal: f32,
+    pub inc: f32,
+    pub iszoom: i32,
+    pub goal_hit: i32,
+    pub old_view: i32,
+    pub zooming: i32,
+    pub aspect: f32,
+    pub m_45: i32,
+    pub m_46: i32,
+    pub ease_t: f32,
+    pub peek_cur: f32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub n: usize,
@@ -297,6 +334,9 @@ pub struct Frame {
     pub mfc: i32,
     /// a b c d e
     pub phases: [Option<Phase>; 5],
+    /// (lane pplayer9) `[sim] O`: hackPitchFactor and CSealCtrl::m_bobbing1stperson_enabled at the
+    /// frame's start.
+    pub options: Option<(f32, bool)>,
     pub hash: Option<(u32, usize)>,
     pub pad: Option<PadRead>,
     /// The frame's `[di]` lines (PLAT_DI_TRACE: the grid's queries), each with the count of phase
@@ -1094,6 +1134,32 @@ fn phase(t: &[&str]) -> Option<Phase> {
         }),
         _ => None,
     };
+    let int = |x: &str| x.parse::<i32>().ok();
+    let zs = at("zs").and_then(|z| {
+        Some(ZoomTrace { state: int(z.first()?)?, prev: int(z.get(1)?)?, echo: int(z.get(2)?)?, range: hexf(z.get(3)?)?, iszooming: int(z.get(4)?)?, update_zoom: int(z.get(5)?)? })
+    });
+    let cz = at("cz").and_then(|z| {
+        let i = |k: usize| z.get(k).and_then(|x| int(x));
+        let f = |k: usize| z.get(k).and_then(|x| hexf(x));
+        Some(CamTrace {
+            mode: i(0)?,
+            last_mode: i(1)?,
+            view: i(2)?,
+            save_view: i(3)?,
+            cur: f(4)?,
+            goal: f(5)?,
+            inc: f(6)?,
+            iszoom: i(7)?,
+            goal_hit: i(8)?,
+            old_view: i(9)?,
+            zooming: i(10)?,
+            aspect: f(11)?,
+            m_45: i(12)?,
+            m_46: i(13)?,
+            ease_t: f(14)?,
+            peek_cur: f(15)?,
+        })
+    });
     let b1 = |x: &str| x == "1";
     let cut = at("cut").and_then(|c| {
         Some(Cut {
@@ -1256,6 +1322,8 @@ fn phase(t: &[&str]) -> Option<Phase> {
         alt_poly,
         alt_norm,
         gate,
+        zs,
+        cz,
         cut,
         stance,
         mv,
@@ -1342,6 +1410,11 @@ pub fn parse(log: &str) -> Record {
                 if let (Some(f), Some(mut l)) = (r.frames.last_mut(), aim_line(kind.as_bytes()[1] as char, t)) {
                     l.phase = seen;
                     f.aim.push(l);
+                }
+            }
+            "O" => {
+                if let (Some(f), Some(h), Some(b)) = (r.frames.last_mut(), t.first().and_then(|x| hexf(x)), t.get(1)) {
+                    f.options = Some((h, *b == "1"));
                 }
             }
             "F" => {

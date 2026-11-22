@@ -339,7 +339,7 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
+            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
             _ => None,
         };
         let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
@@ -417,7 +417,7 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b)),
+            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
             _ => None,
         };
         let p = play::Play::created(setup, c, child, vu0, cam)?;
@@ -1935,9 +1935,10 @@ fn main() {
                             s.world_start(&db, &seals, &teams, rand);
                         }
                         let peek = sim::camera::Camera::peek_decay_rate(&mut s.files).unwrap_or(0.0);
+                        let presets = sim::camera::Camera::view_presets(&mut s.files);
                         let ftscore = &s.ovl.ftscore;
                         match (sim::body::Vu0::new(ftscore), sim::body::Vu0::new(ftscore)) {
-                            (Some(a), Some(b)) => live = Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2), a, b, aim)),
+                            (Some(a), Some(b)) => live = Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(presets), a, b, aim)),
                             _ => eprintln!("[pw] no VU0 microcode: the camera not computed"),
                         }
                     }
@@ -2123,9 +2124,9 @@ fn main() {
         let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
         let mut last = None;
         let sync_all = args.iter().any(|a| a == "--sync-all");
-        // (lane pplayer8) `--full-pad`: a two-second cycle of everything -- walk, turn, crouch (the stance
-        // button lightly), prone (hard), up, a jump, fire, first person and the zoom stepped in and out
-        // (slots 4/5), a hot swap and back -- repeated to n
+        // (lane pplayer8) `--full-pad`: a 25-second cycle of everything -- walk, turn, crouch (the stance
+        // button lightly), prone (hard), up (hard), a jump, fire, prone, first person and the zoom stepped
+        // in and out (slots 4/5), up, a hot swap and back -- repeated to n
         let full = args.iter().any(|a| a == "--full-pad");
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
@@ -2151,7 +2152,10 @@ fn main() {
                 if (520..600).contains(&c) {
                     pad.raw[1] = 60;
                 }
-                if tap(620) || tap(720) {
+                // (lane pplayer9) one hard press stands a prone SEAL (stance.rs: prone -> stand): the
+                // second press pplayer8 had here put it prone again; prone again for the zoom (prone
+                // first person) and up before the swap
+                if tap(620) || tap(940) || tap(1310) {
                     pad.down[6] = true;
                     pad.pressure = 1.0;
                 }

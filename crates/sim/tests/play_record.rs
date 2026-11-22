@@ -36,9 +36,37 @@ thread_local! {
     /// (lane pplayer7) The player as created (`Player::created`): the run starts BEFORE the record's
     /// first frame and ticks it too (PLAY_START=created).
     static CREATED: std::cell::RefCell<Option<sim::play::Created>> = const { std::cell::RefCell::new(None) };
+    /// (lane pplayer9) The game camera's setup for a run from the creation: the peek's decay, the views'
+    /// presets and two VU0s (the camera's, the world's) -- `sim::camera` run after the player's tick.
+    static CAMSET: std::cell::RefCell<Option<(f32, Option<[([f32; 3], [f32; 3]); 5]>, sim::body::Vu0, sim::body::Vu0)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The effects matrix the record's camera matrix implies over ours (`rec = eff * ours`, ours rigid),
+/// as camera_record.rs: the translation row's rounding zeroed.
+fn implied(ours: &[f32; 16], rec: &[f32; 16]) -> [f32; 16] {
+    let m = ours;
+    let mut o = [0f32; 16];
+    for i in 0..3 {
+        for j in 0..3 {
+            o[4 * i + j] = m[4 * j + i];
+        }
+    }
+    for j in 0..3 {
+        o[12 + j] = -(m[12] * o[j] + m[13] * o[4 + j] + m[14] * o[8 + j]);
+    }
+    o[15] = 1.0;
+    let mut e = sim::camera::mul_matrix(&o, rec);
+    for k in 12..15 {
+        if e[k].abs() < 1e-3 {
+            e[k] = 0.0;
+        }
+    }
+    e
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
+
+const UNIT: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 fn bits<const N: usize>(a: &[f32; N]) -> [u32; N] {
     a.map(f32::to_bits)
@@ -233,6 +261,10 @@ fn play_records() {
             assert_eq!(s2.kit_buttons, setup.kit_buttons);
             println!("record-free setup: {} anim types the record's, the layout Default", rec.types.len());
             CREATED.with(|x| *x.borrow_mut() = Some(c));
+            let peek = sim::camera::Camera::peek_decay_rate(&mut files).expect("cam_peek_decay_rate");
+            let presets = if std::env::var("PLAY_PRESETS").is_ok_and(|v| v == "0") { None } else { sim::camera::Camera::view_presets(&mut files) };
+            let v = || sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+            CAMSET.with(|x| *x.borrow_mut() = Some((peek, presets, v(), v())));
         }
         let mats = &setup.mats;
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
@@ -442,7 +474,17 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
     p.ctl_pause_ctrl = PAUSE_CTRL.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws"];
+    // (lane pplayer9) the game camera from the creation (CAppCamera's constructor, AttachTo's third view)
+    let mut camset = CAMSET.with(|c| c.borrow_mut().take());
+    let mut cam = camset.as_ref().map(|(peek, presets, _, _)| {
+        let mut c = sim::camera::Camera::new(*peek, sim::camera::KindRule::Port).with_presets(*presets);
+        c.attach_to(&p.node_matrix());
+        c
+    });
+    let mut cam_refused: Option<(usize, &'static str)> = None;
+    let mut cam_after: Option<sim::camera::Camera> = None;
+    let mut cam_prev_mat: Option<[f32; 16]> = None;
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -450,8 +492,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let cast = (CAST.with(|c| c.get()) != 0).then_some(());
     CAST_N.with(|c| c.set((0, 0)));
     let mut prev_ac: Option<([f32; 3], [f32; 16], f32, bool, bool, i32)> = None;
+    let (mut prev_scoped, mut next_scoped): (Option<bool>, Option<bool>) = (None, None);
     for f in &rec.frames[first..] {
         let n0 = f.n;
+        prev_scoped = next_scoped.take().or(prev_scoped);
         if ran >= limit {
             break;
         }
@@ -465,6 +509,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             continue;
         };
         let inp = Input {
+            // (lane pplayer9) the record's O line (none before port pplayer9's trace)
+            options: f.options,
             raw: pad.raw,
             state: pad.state.clone(),
             held: a.stance.as_ref().map_or(0.0, |s| s.held),
@@ -511,7 +557,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     may_fire: if off { Some(false) } else { fed.then(|| t0.is_some_and(|t| t.may_fire)) },
                     tick_may_fire: if off { Some(false) } else { fed.then(|| t3.is_some_and(|t| t.may_fire)) },
                     target_sum: Some(k.wep.as_ref().map_or(0, |w| w.target_sum)),
-                    scoped: Some(k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs),
+                    // (lane pplayer9) IsZoomed && !IsUsingBinocs as the controller reads it -- BEFORE its
+                    // zoom buttons (seal_control.cpp's ws, PreTick's start): the last frame's kit line,
+                    // not this frame's W line (printed after PreTick: p9-zoom-2 390's press)
+                    scoped: Some(prev_scoped.unwrap_or(k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs)),
                     aim_valid: if fed { t3.map(|t| t.aim_valid) } else { None },
                     aim_dot: if fed { t3.and_then(|t| t.aim_dot) } else { None },
                     infinite: t3.and_then(|t| t.infinite).unwrap_or(false),
@@ -520,6 +569,11 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         };
         if ac.is_some() {
             prev_ac = ac;
+        }
+        // the kit's zoom as this frame leaves it (its last W line; the last gate's binoculars)
+        if let Some(k) = f.kit.iter().rev().find_map(|k| k.as_ref()) {
+            let binocs = f.phases.iter().rev().find_map(|ph| ph.as_ref().and_then(|x| x.gate.as_ref())).is_some_and(|g| g.binocs);
+            next_scoped = Some(k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs);
         }
         ran += 1;
         if from_created && n0 != rec.frames[at].n && !p.look.lean {
@@ -758,8 +812,86 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 cmp[13].check(n, o.m_alt.to_bits() == pp.alt.to_bits(), || format!("{} the port's {}", o.m_alt, pp.alt));
             }
         }
+        // (lane pplayer9) the zoom state as the player's tick leaves it (the e line's zs: before
+        // CameraZoom's tick clears m_iszooming)
+        if let Some(z) = f.phases[4].as_ref().and_then(|e| e.zs) {
+            let m = &p.zoom;
+            let mine = (m.state as i32, m.prev as i32, m.echo as i32, m.range.to_bits(), m.iszooming as i32);
+            let theirs = (z.state, z.prev, z.echo, z.range.to_bits(), z.iszooming);
+            cmp[34].check(n, mine == theirs, || format!("{mine:?} the port's {theirs:?}"));
+        }
+        // (lane pplayer9) the camera as the last frame's tick left it, against this frame's e line's cz
+        // (the camera ticks after the entities): the mode, views, CameraZoom and the aspect; m_45 0 and
+        // m_46 1 (the ease never started offline: m_easeT unread, not compared -- the port's host word
+        // before decomp b198f0de9) and peekCur not compared (p9 records' trace read a text symbol)
+        if let (Some(c), Some(z)) = (cam_after.as_ref(), f.phases[4].as_ref().and_then(|e| e.cz)) {
+            let zm = &c.zoom;
+            let mine = (c.mode as i32, c.last_mode as i32, c.ctrl_view as i32, c.save_view as i32, zm.current.to_bits(), zm.goal.to_bits(), zm.increment.to_bits(), zm.iszoom as i32, zm.goal_hit as i32, zm.oldview as i32, (zm.aspect.to_bits(), 0, 1));
+            let theirs = (z.mode, z.last_mode, z.view, z.save_view, z.cur.to_bits(), z.goal.to_bits(), z.inc.to_bits(), z.iszoom, z.goal_hit, z.old_view, (z.aspect.to_bits(), z.m_45, z.m_46));
+            cmp[35].check(n, mine == theirs, || format!("{mine:?} the port's {theirs:?}"));
+        }
+        // (lane pplayer9) the camera's tick (FTSTick's view change, Tick, CameraZoom::Tick), as the
+        // viewer runs it; its matrix against the frame's Ac (CheckDIShoot's: the camera's SetMatrix):
+        // the eye bit for bit and the effects matrix it implies a rotation within 1e-3 of the unit (the
+        // camera_jiggle ZAnim is not a sim record's, as camera_record.rs)
+        if let (Some(c), Some((_, _, va, vb))) = (cam.as_mut(), camset.as_mut())
+            && cam_refused.is_none()
+        {
+            let root = sim::pose::named(&p.ps.parts, "skel_root").and_then(|i| p.ps.parts.parts[i].as_ref()).map(|x| x.pos);
+            let fl = root.map(|root| sim::camera::Followed {
+                node: p.node_matrix(),
+                pos_w: p.pos,
+                root,
+                aim_pitch: p.ctrl.aim_pitch,
+                state: p.body.stack.state,
+                top_state: p.body.stack.top().map_or(0, |t| t.state as i32),
+                desired_peek: p.body.desired_stance,
+                is_player: true,
+                alive: p.body.alive,
+                inwater: p.body.inwater,
+                mounted_or_ladder: false,
+                m_1344: p.m_1344,
+                aim_point: p.aim.point,
+                fp_no_pullback: p.fp_no_pullback(st.cx),
+            });
+            match fl {
+                None => cam_refused = Some((n, "no skeleton root")),
+                Some(fl) => {
+                    // the camera's matrix as the game left it last frame (the last Ac): what prone
+                    // first person's lift reads ([2][1]) -- the camera_jiggle's effects in it, which
+                    // a sim record does not run (PLAY_CAM_FEED=0: ours, the control)
+                    if let Some(m) = cam_prev_mat.filter(|_| !std::env::var("PLAY_CAM_FEED").is_ok_and(|v| v == "0")) {
+                        c.matrix = m;
+                    }
+                    c.fts_tick(&fl.node);
+                    let was_fp = c.mode == sim::camera::MODE_FP;
+                    let mut w = sim::camera::CollideWorld { col: &mut *col, vu0: vb };
+                    let mut tr = sim::camera::Trace::default();
+                    match c.tick(va, &fl, &mut w, None, f.dt, f.dt, &mut tr) {
+                        Err(e) => cam_refused = Some((n, e)),
+                        Ok(m) => {
+                            if let Some(pitch) = tr.aim_pitch {
+                                p.ctrl.aim_pitch = pitch;
+                            }
+                            c.zoom_tick(&mut p.zoom, p.body.alive, f.dt);
+                            if let Some((_, mat, ..)) = ac {
+                                let e = implied(&m, &mat);
+                                let ok = (0..16).all(|k| (e[k] - UNIT[k]).abs() < 1e-3) && e[12] == 0.0 && e[13] == 0.0 && e[14] == 0.0 && bits(&[m[12], m[13], m[14]]) == bits(&[mat[12], mat[13], mat[14]]);
+                                cmp[if was_fp { 36 } else { 37 }].check(n, ok, || format!("mode {} eye {:?} the port's {:?}; implied {:?}", c.mode, &m[12..15], &mat[12..15], e.map(|x| (x * 1e5).round() / 1e5)));
+                            }
+                            cam_after = Some(c.clone());
+                            cam_prev_mat = ac.map(|a| a.1);
+                        }
+                    }
+                }
+            }
+        }
     }
     println!("{dir}: seeded at frame {}, ran {ran} ({ticked} ticked); refused {refused:?}", rec.frames[at].n);
+    if cam.is_some() {
+        println!("{dir}: the camera refused {cam_refused:?}");
+    }
+    CAMSET.with(|c| *c.borrow_mut() = camset);
     for (k, c) in cmp.iter().enumerate() {
         println!("  {:<11} {:>5} of {:>5}  first diff {:?}", names[k], c.same, c.n, c.first);
     }

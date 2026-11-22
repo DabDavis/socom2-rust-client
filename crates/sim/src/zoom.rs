@@ -64,7 +64,8 @@ fn id_type(item: u8) -> u8 {
 /// The body's zoom fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Zoom {
-    /// `m_zoomstate`, `m_zoomstate_prev`, `m_zoomstate_echo`, `m_zoom_range`, `m_iszooming`.
+    /// `m_zoomstate`, `m_zoomstate_prev`, `m_zoomstate_echo`, `m_zoom_range`, `m_iszooming` (the
+    /// constructor's 0, ZOOMSTATE_UNKNOWN -1, false, 1, false).
     pub state: i8,
     pub prev: i8,
     pub echo: bool,
@@ -76,7 +77,7 @@ pub struct Zoom {
 
 impl Default for Zoom {
     fn default() -> Zoom {
-        Zoom { state: 0, prev: 0, echo: false, range: 1.0, iszooming: false, sniper_kicks: 0 }
+        Zoom { state: 0, prev: -1, echo: false, range: 1.0, iszooming: false, sniper_kicks: 0 }
     }
 }
 

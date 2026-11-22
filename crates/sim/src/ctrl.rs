@@ -181,6 +181,10 @@ pub struct AimLimits {
     /// degrees without the tags).
     pub prone_min: f32,
     pub prone_max: f32,
+    /// (lane pplayer9) dynamics.rdr's BOBBING_FIRSTPERSON: `data_0044D4E8[2]` (Walk_Amplitude,
+    /// Crawl_Amplitude) and `data_0044D4F0[2]` (Walk_Rate, Crawl_Rate) -- OVL1 bss, 0 without the tags.
+    pub bob_amp: [f32; 2],
+    pub bob_rate: [f32; 2],
 }
 
 const DEG2RAD: f32 = 0.017453292;
@@ -191,6 +195,18 @@ pub fn aim_limits(files: &mut gamez::files::Files) -> Option<AimLimits> {
         let mut v = [0.0f32];
         rdr::find_real(&r, t, &mut v).then_some(v[0])
     };
+    let bob = |a: &[u8], b: &[u8]| {
+        let mut v = [0.0f32; 2];
+        if let Some(blk) = rdr::findtag(&r, b"BOBBING_FIRSTPERSON").and_then(|f| f.value()).filter(|b| b.is_array()) {
+            for (k, t) in [a, b].into_iter().enumerate() {
+                let mut x = [0.0f32];
+                if rdr::find_real(blk, t, &mut x) {
+                    v[k] = x[0];
+                }
+            }
+        }
+        v
+    };
     // no tag: the member keeps the bss's zero (theCharacterDynamics is never constructed with others)
     Some(AimLimits {
         init: get(b"init_aim_pitch").map(|d| DEG2RAD * d)?,
@@ -199,6 +215,8 @@ pub fn aim_limits(files: &mut gamez::files::Files) -> Option<AimLimits> {
         pitch_rate: get(b"pitch_rate")?,
         prone_min: get(b"prone_min_aim_pitch").map_or(-0.34906584, |d| DEG2RAD * d),
         prone_max: get(b"prone_max_aim_pitch").map_or(0.34906584, |d| DEG2RAD * d),
+        bob_amp: bob(b"Walk_Amplitude", b"Crawl_Amplitude"),
+        bob_rate: bob(b"Walk_Rate", b"Crawl_Rate"),
     })
 }
 
@@ -210,6 +228,14 @@ pub struct Ctrl {
     pub m_138: f32,
     /// `data_0066B3D8`, the look's latch (1 armed, 2 set once the stick moves forward).
     pub look_latch: u8,
+    /// (lane pplayer9) The first-person bob's phase (`data_0066B3F0`, OVL2 bss: 0 at boot).
+    pub bob_phase: f32,
+    /// (lane pplayer9) The kit's `m_screenoffset_y` as PreTick leaves it (ResetScreenOffsetXY, then
+    /// the bob's IncrScreenOffsetY): the camera's screen offset y the frame (SetScreenOffsetY).
+    pub screen_offset_y: f32,
+    /// (lane pplayer9) A moving frame ran with the bob's inputs unknown: `bob_phase` and
+    /// `screen_offset_y` are not the game's from then on.
+    pub bob_unknown: bool,
 }
 
 /// The kit and menu state ThrottlesPreTick reads, from the record.
@@ -224,6 +250,21 @@ pub struct Gate {
     /// (`TransformVectors(m_matrix, unit_nz)`) and the ground's normal `m_1344`. `None` refuses a
     /// prone TickAimPitch.
     pub tilt: Option<([f32; 3], [f32; 3])>,
+    /// (lane pplayer9) `hackPitchFactor` (the options' pitch inversion: 1.0 in the image's data,
+    /// UIStoreOptions' INVERT_PITCH_CONTROLLER -1.0 / 1.0). `None` refuses a pitch stick off zero.
+    pub pitch_factor: Option<f32>,
+    /// (lane pplayer9) The body's `m_eb8` (TickAimPitch moves no pitch with it) and `m_zoomval`
+    /// (the constructor's 500, never written again).
+    pub eb8: bool,
+    pub zoomval: f32,
+    /// (lane pplayer9) The first-person bob's inputs: `m_bobbing1stperson_enabled && IsPlayer &&
+    /// !m_eb8` (`None`: the option not known -- refused where the bob would run), the body's
+    /// `m_zoomstate` and `GetStance(false)` (m_state). `None` (a record without the zoom state): the bob
+    /// not run, `bob_unknown` set on a moving frame.
+    pub bob: Option<(Option<bool>, i32, i32)>,
+    /// (lane pplayer9) TickAimPitch's last clamp: `m_netlife == NETLIFE_UP` (the constructor's, until
+    /// a death; offline nothing else writes it). `None` refuses an aim where the two ranges differ.
+    pub netlife_up: Option<bool>,
 }
 
 impl Ctrl {
@@ -241,6 +282,8 @@ impl Ctrl {
         aim: &AimLimits,
         dt: f32,
     ) -> Result<(), &'static str> {
+        // PreTick's kit->ResetScreenOffsetXY() (before the menu test)
+        self.screen_offset_y = 0.0;
         if g.menu_up {
             self.throttle[0] = 0.0;
             self.throttle[2] = 0.0;
@@ -284,10 +327,9 @@ impl Ctrl {
         }
         raw = raw.clamp(-1.0, 1.0);
         self.m_138 = raw;
-        if raw != 0.0 {
-            return Err("a pitch stick off zero: hackPitchFactor (the options' inversion) is not in the record");
-        }
-        let mut pitch = 0.0f32 * 1.72;
+        let factor = if raw != 0.0 { g.pitch_factor.ok_or("a pitch stick off zero: hackPitchFactor (the options' inversion) not given")? } else { g.pitch_factor.unwrap_or(1.0) };
+        let mut pitch = factor * raw;
+        pitch *= 1.72f32;
         turn *= 1.72f32;
         if self.look_latch == 1 && fwd != 0.0 {
             self.look_latch = 2;
@@ -306,6 +348,37 @@ impl Ctrl {
             fwd *= 0.2f32;
             side *= 0.2f32;
         }
+        // (lane pplayer9) the first-person bob: zoom states 1-3 (first person, the zooms), standing,
+        // crouched or prone and moving -- the kit's screen offset y and the phase stepped
+        let moving = !(fwd == 0.0 && side == 0.0);
+        let (bob_on, zs, stance) = match g.bob {
+            Some((Some(on), zs, st)) => (on, zs, st),
+            Some((None, zs, st)) if (1..=3).contains(&zs) && st < 3 && moving => {
+                let _ = (zs, st);
+                return Err("the first-person bob with the option (m_bobbing1stperson_enabled) not given");
+            }
+            Some(_) => (false, 0, 0),
+            None => {
+                self.bob_unknown |= moving;
+                (false, 0, 0)
+            }
+        };
+        if bob_on && (1..=3).contains(&zs) && stance < 3 && moving {
+            let bob = self.bob_phase.cos();
+            let i = (stance == 2) as usize;
+            let speed = if fwd != 0.0 && side != 0.0 {
+                0.5f32 * (fwd.abs() + side.abs())
+            } else if fwd != 0.0 {
+                fwd
+            } else {
+                side
+            };
+            self.screen_offset_y += bob * aim.bob_amp[i];
+            self.bob_phase += speed * (dt * aim.bob_rate[i]);
+            if self.bob_phase > 6.2831855f32 {
+                self.bob_phase -= 6.2831855f32;
+            }
+        }
         self.throttle[0] = if fwd == 0.0 { 0.0 } else { fwd };
         self.throttle[2] = turn;
         self.throttle[1] = if side == 0.0 { 0.0 } else { side };
@@ -315,9 +388,6 @@ impl Ctrl {
     /// `TickAimPitch` for a zero pitch throttle: the limits (the latch pins both at the initial
     /// pitch), the throttle's step zero, an aim outside them eased back at 0.5 a second.
     fn tick_aim_pitch(&mut self, dt: f32, throttle: f32, g: &Gate, aim: &AimLimits) -> Result<(), &'static str> {
-        if throttle != 0.0 {
-            return Err("TickAimPitch with a pitch throttle (not reached: refused above)");
-        }
         let (mut lo, mut hi) = match (self.look_latch == 2, g.prone) {
             (true, false) => (aim.init, aim.init),
             (false, false) => (aim.min, aim.max),
@@ -348,7 +418,27 @@ impl Ctrl {
             lo += tilt;
             hi += tilt;
         }
-        self.throttle[3] = 0.0;
+        if throttle != 0.0 {
+            let rate = 500.0f32 * aim.pitch_rate / g.zoomval;
+            let mut step = rate * throttle;
+            self.throttle[3] = step;
+            step *= dt;
+            if !g.eb8 {
+                if throttle > 0.0 && self.aim_pitch < hi {
+                    self.aim_pitch += step;
+                    if self.aim_pitch > hi {
+                        self.aim_pitch = hi;
+                    }
+                } else if throttle < 0.0 && self.aim_pitch > lo {
+                    self.aim_pitch += step;
+                    if self.aim_pitch < lo {
+                        self.aim_pitch = lo;
+                    }
+                }
+            }
+        } else {
+            self.throttle[3] = 0.0;
+        }
         if self.aim_pitch > hi {
             self.aim_pitch -= 0.5f32 * dt;
             if self.aim_pitch < hi {
@@ -363,10 +453,12 @@ impl Ctrl {
         if self.look_latch == 2 && lo == self.aim_pitch {
             self.look_latch = 0;
         }
-        // offline: m_netlife 1 holds the aim to [-1.4, 1.4], any other to [-0.4, -0.1]; m_netlife is
-        // not in the record, so an aim where the two differ is refused
-        if !(-0.4..=-0.1).contains(&self.aim_pitch) {
-            return Err("TickAimPitch's last clamp: m_netlife (which range) is not in the record");
+        // offline: m_netlife 1 holds the aim to [-1.4, 1.4], any other to [-0.4, -0.1]
+        match g.netlife_up {
+            Some(true) => self.aim_pitch = self.aim_pitch.clamp(-1.4, 1.4),
+            Some(false) => self.aim_pitch = self.aim_pitch.clamp(-0.4, -0.1),
+            None if (-0.4..=-0.1).contains(&self.aim_pitch) => {}
+            None => return Err("TickAimPitch's last clamp: m_netlife (which range) not given"),
         }
         Ok(())
     }

@@ -32,6 +32,9 @@ type R<T> = Result<T, &'static str>;
 pub struct Body {
     /// The blends, the interpolations and `m_state` (`stack.state`).
     pub stack: Stack,
+    /// (lane pplayer9) `m_iszooming` (CanFire's test): the player's zoom's (`Player::zoom`), copied
+    /// in before the body's tick.
+    pub iszooming: bool,
     pub desired_state: i32,
     pub stance_changed: bool,
     pub is_moving: bool,
