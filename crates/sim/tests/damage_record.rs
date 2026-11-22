@@ -1,0 +1,276 @@
+//! Lane combat: a weapon's hit on a SEAL (`sim::damage`) held to the port's record (socom-port lane combat:
+//! `SIM=2 PLAT_POSE_TRACE=2 PLAT_POSE_IDS=3,4,5,6,7,23 PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_AI_TRACE=1 PLAT_CB_TRACE=1
+//! tools/sim_record.sh ~/.cache/socom-combat/cb-shoot-1 test/sim_combat_shoot.pad`; SOCOM_CB_REC overrides).
+//!
+//! Every `[cb] H` (OnWeaponHit's entry: the SEAL's six values, maxima and armours, the shot's damage inputs and the
+//! hit's body part) is run through `damage::on_weapon_hit` and held bit for bit to its `[cb] h` (the return: health,
+//! values, armours, alive, m_lastprojectile) and its `[cb] U` (UpdateHealth's location and kind); GetDamage to the
+//! line's `dmg`. Every `[cb] I` (HandleImpact) on a bullet: the range cut by the material and the answer held
+//! (`damage::impact_range`). Negative controls: no armour, the head weighted once, the limbs not capped by the
+//! body's share, no FTS scale -- each must break a line the record has.
+
+use sim::damage::{self, Health, Shot, Victim};
+
+fn rec() -> String {
+    std::env::var("SOCOM_CB_REC").unwrap_or_else(|_| format!("{}/.cache/socom-combat/cb-shoot-1/run.log", std::env::var("HOME").unwrap()))
+}
+
+fn f(s: &str) -> f32 {
+    if s == "-" {
+        return f32::NAN;
+    }
+    let neg = s.starts_with('-');
+    let t = s.trim_start_matches('-');
+    let v = parse_hex(t);
+    if neg {
+        -v
+    } else {
+        v
+    }
+}
+
+fn parse_hex(t: &str) -> f32 {
+    // %a of a double: 0x1.xxxp+e or 0x0p+0
+    let t = t.trim_start_matches("0x");
+    let (m, e) = t.split_once('p').unwrap();
+    let e: i32 = e.parse().unwrap();
+    let (i, frac) = m.split_once('.').unwrap_or((m, ""));
+    let mut v = i.parse::<u64>().unwrap() as f64;
+    let mut scale = 1.0 / 16.0;
+    for c in frac.chars() {
+        v += c.to_digit(16).unwrap() as f64 * scale;
+        scale /= 16.0;
+    }
+    (v * 2f64.powi(e)) as f32
+}
+
+fn after<'a>(t: &'a [&'a str], tag: &str) -> &'a [&'a str] {
+    let i = t.iter().position(|w| *w == tag).unwrap_or_else(|| panic!("no {tag}"));
+    &t[i + 1..]
+}
+
+fn six(t: &[&str], tag: &str) -> [f32; 6] {
+    let a = after(t, tag);
+    std::array::from_fn(|i| f(a[i]))
+}
+
+#[derive(Debug)]
+struct Case {
+    line: String,
+    v: Victim,
+    s: Shot,
+    part: Option<Vec<u8>>,
+    dmg: f32,
+    lpj: bool,
+    after: Option<(f32, [f32; 6], [f32; 6], bool, bool)>,
+    upd: Vec<(usize, u8, f32, f32, bool, bool)>,
+}
+
+fn cases(log: &str) -> (Vec<Case>, Vec<String>) {
+    let r = gamez::runlog::open(log).expect("the record");
+    let mut out: Vec<Case> = vec![];
+    let mut imps = vec![];
+    use std::io::BufRead;
+    for l in r.split(b'\n') {
+        let l = String::from_utf8_lossy(&l.unwrap()).into_owned();
+        if !l.starts_with("[cb] ") {
+            continue;
+        }
+        let t: Vec<&str> = l.split_whitespace().collect();
+        match t[1] {
+            "I" => imps.push(l.clone()),
+            "H" => {
+                if after(&t, "imp")[0] == "-" {
+                    continue;
+                }
+                let w = after(&t, "w");
+                let ip = after(&t, "ip");
+                let pos = after(&t, "pos");
+                let part = after(&t, "part");
+                let s = Shot {
+                    shooter: after(&t, "sh")[0].parse::<i64>().unwrap() as u32,
+                    item: w[0].parse::<i32>().unwrap() as u8,
+                    id_type: w[1].parse::<i32>().unwrap() as u8,
+                    first_hit: after(&t, "fh")[0] == "1",
+                    inst: [f(ip[0]), f(ip[1]), f(ip[2])],
+                    impact: f(after(&t, "imp")[0]),
+                    explosion: f(after(&t, "xd")[0]),
+                    radius: f(after(&t, "xr")[0]),
+                    pierce: f(after(&t, "ap")[0]),
+                    bonus: f(after(&t, "bon")[0]),
+                    effective: f(after(&t, "eff")[0]),
+                    max_range: f(after(&t, "max")[0]),
+                    detonated: after(&t, "det")[0] == "1",
+                };
+                let lpj = after(&t, "lpj")[0] == "1";
+                let v = Victim {
+                    id: t[2].parse().unwrap(),
+                    pos: [f(pos[0]), f(pos[1]), f(pos[2])],
+                    health: Health {
+                        ffc: six(&t, "ffc"),
+                        max: six(&t, "mx"),
+                        armor: six(&t, "ar"),
+                        health: f(after(&t, "hp")[0]),
+                        alive: after(&t, "alive")[0] == "1",
+                    },
+                    active: after(&t, "act")[0] == "1",
+                    last_projectile: if lpj { Some(1) } else { None },
+                    last_shooter: 0,
+                };
+                let part = if part[0] == "-1" { None } else { Some(part[1].as_bytes().to_vec()) };
+                out.push(Case {
+                    line: l.clone(),
+                    v,
+                    s,
+                    part,
+                    dmg: f(after(&t, "dmg")[0]),
+                    lpj,
+                    after: None,
+                    upd: vec![],
+                });
+            }
+            "U" => {
+                if let Some(c) = out.last_mut() {
+                    if c.after.is_none() {
+                        let hp = after(&t, "hp");
+                        let al = after(&t, "alive");
+                        c.upd.push((
+                            t[3].parse().unwrap(),
+                            t[4].parse().unwrap(),
+                            f(hp[0]),
+                            f(hp[1]),
+                            al[0] == "1",
+                            al[1] == "1",
+                        ));
+                    }
+                }
+            }
+            "h" => {
+                if let Some(c) = out.last_mut() {
+                    if c.after.is_none() && c.v.id.to_string() == t[2] {
+                        c.after = Some((
+                            f(after(&t, "hp")[0]),
+                            six(&t, "ffc"),
+                            six(&t, "ar"),
+                            after(&t, "alive")[0] == "1",
+                            after(&t, "lpj")[0] == "1",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (out, imps)
+}
+
+fn bits6(a: &[f32; 6]) -> [u32; 6] {
+    a.map(|x| x.to_bits())
+}
+
+/// Runs every case; answers (held, differing, refused) and the first difference.
+fn run(cs: &[Case]) -> (usize, usize, usize, Option<String>) {
+    let (mut held, mut bad, mut refused) = (0, 0, 0);
+    let mut first = None;
+    for c in cs {
+        let mut v = c.v;
+        let r = damage::on_weapon_hit(&mut v, &c.s, c.part.as_deref(), 1);
+        let o = match r {
+            Ok(o) => o,
+            Err(e) => {
+                refused += 1;
+                if first.is_none() {
+                    first = Some(format!("refused: {e}: {}", c.line));
+                }
+                continue;
+            }
+        };
+        let Some((hp, ffc, ar, alive, lpj)) = c.after else { continue };
+        let mut ok = hp.to_bits() == v.health.health.to_bits()
+            && bits6(&ffc) == bits6(&v.health.ffc)
+            && bits6(&ar) == bits6(&v.health.armor)
+            && alive == v.health.alive
+            && lpj == (v.last_projectile == Some(1));
+        if let Some(d) = o.damage {
+            ok &= d.to_bits() == c.dmg.to_bits();
+        }
+        // UpdateHealth's call: HandleDamage's (the last U before the return), its location and kind
+        if let (Some(u), Some(&(w, ty, ..))) = (o.update, c.upd.last()) {
+            ok &= w == o.where_ && ty == 1;
+            let _ = u;
+        } else if o.update.is_some() != !c.upd.is_empty() {
+            ok = false;
+        }
+        if ok {
+            held += 1;
+        } else {
+            bad += 1;
+            if first.is_none() {
+                first = Some(format!(
+                    "{}\n  got hp {:?} ffc {:?} ar {:?} alive {} out {:?}\n  want {:?} upd {:?}",
+                    c.line, v.health.health, v.health.ffc, v.health.armor, v.health.alive, o, c.after, c.upd
+                ));
+            }
+        }
+    }
+    let _ = cs.iter().filter(|c| c.lpj).count();
+    (held, bad, refused, first)
+}
+
+#[test]
+fn damage_record() {
+    let log = rec();
+    if !gamez::runlog::exists(&log) {
+        eprintln!("no record at {log}: skipped");
+        return;
+    }
+    let (cs, imps) = cases(&log);
+    assert!(!cs.is_empty(), "the record has no [cb] H line");
+    let (held, bad, refused, first) = run(&cs);
+    let player = cs.iter().filter(|c| c.s.shooter == 2).count();
+    let kills = cs
+        .iter()
+        .filter(|c| c.v.health.alive && matches!(c.after, Some((_, _, _, false, _))))
+        .count();
+    eprintln!(
+        "damage: {} hits ({} the player's, {} kills): {held} held, {bad} differ, {refused} refused",
+        cs.len(),
+        player,
+        kills
+    );
+    if let Some(m) = &first {
+        eprintln!("first: {m}");
+    }
+    assert_eq!(bad, 0);
+    assert_eq!(refused, 0);
+
+    // HandleImpact on a bullet (no grenade-launcher round, no arming distance): the range and answer
+    let mut ih = 0;
+    for l in &imps {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        let pen = after(&t, "pen")[0];
+        let ad = f(after(&t, "ad")[0]);
+        let w = after(&t, "w");
+        if pen == "-" || ad > 0.0 || matches!(w[1], "121" | "151") {
+            continue;
+        }
+        let d = f(after(&t, "d")[0]);
+        let rg = f(after(&t, "rg")[0]);
+        let ap = f(after(&t, "ap")[0]);
+        let ret: u8 = after(&t, "->")[0].parse().unwrap();
+        let rg2 = f(after(&t, "->")[2]);
+        let (r, cur) = damage::impact_range(rg, d, f(pen), ap);
+        assert_eq!((r, cur.to_bits()), (ret, rg2.to_bits()), "{l}");
+        ih += 1;
+    }
+    eprintln!("impacts: {} lines, {ih} bullets held", imps.len());
+
+    // the negative controls: each must break a line
+    for k in 1..=4u8 {
+        damage::set_control(k);
+        let (_, bad, _, _) = run(&cs);
+        damage::set_control(0);
+        eprintln!("control {k}: {bad} differ");
+        assert!(bad > 0, "control {k} broke nothing");
+    }
+}
