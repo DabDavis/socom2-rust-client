@@ -177,5 +177,18 @@ impl Scene {
             eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
         }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
+        // lane ai6: each AI SEAL's controller at the end -- asleep, awake (its tick not run record-free), or refused
+        // (the first thing asked of it this side does not compute), counted by reason
+        let mut ai: std::collections::BTreeMap<String, usize> = Default::default();
+        for s in f.seals.iter().filter(|s| !s.player) {
+            let k = match (f.ai_awake(&s.name), f.ai_refused(&s.name)) {
+                (Some(false), _) => "asleep".to_string(),
+                (Some(true), _) => "awake (CSealCtrlAi's tick not run record-free)".to_string(),
+                (None, Some(r)) => format!("refused: {r}"),
+                (None, None) => "no controller".to_string(),
+            };
+            *ai.entry(k).or_default() += 1;
+        }
+        eprintln!("[pw] the AI controllers: {ai:?}");
     }
 }
