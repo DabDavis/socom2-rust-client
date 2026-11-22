@@ -180,6 +180,10 @@ pub struct Input {
     /// camera this frame (`ShootCam`), its SetAimPointW calls computed -- taken when `aim_points` is
     /// `None`.
     pub shoot: Option<ShootCam>,
+    /// (lane ai9) An AI-driven SEAL (CSealCtrlAi): its controller's `m_throttle` after its PreTick's ramp and
+    /// the stance its PostTick's DoSetStance asked (`m_desiredStance`), in place of the pad's ThrottlesPreTick
+    /// and the stance button. The body's tick (CZSealBody) is the same class for the player and an AI.
+    pub ai: Option<([f32; 4], Option<i32>)>,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -214,7 +218,7 @@ pub struct ShootCam {
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS) }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None }
     }
 }
 
@@ -1160,6 +1164,9 @@ impl Player {
         if inp.ticks || self.ctl_pause_ctrl {
             self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
         }
+        if let Some((t, _)) = inp.ai {
+            self.ctrl.throttle = t;
+        }
         let thr = self.ctrl.throttle;
         out.thr = thr;
         let s = &mut self.body;
@@ -1173,7 +1180,11 @@ impl Player {
             waterdepth: s.waterdepth,
             vel_m: s.vel_m,
         };
-        if inp.ticks {
+        if let Some((_, st)) = inp.ai {
+            if let Some(st) = st {
+                s.desired_state = st;
+            }
+        } else if inp.ticks {
             s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
         }
         out.desired_state = s.desired_state;

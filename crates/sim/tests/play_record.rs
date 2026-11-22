@@ -674,6 +674,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     infinite: t3.and_then(|t| t.infinite).unwrap_or(false),
                 }
             }),
+            ai: None,
         };
         if ac.is_some() {
             prev_ac = ac;

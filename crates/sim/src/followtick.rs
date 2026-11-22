@@ -62,6 +62,16 @@ pub struct State {
     pub dist_master: f32,
     /// the follower's path's flag 8 (m_75's): set by `SetFlags1c(8, 0)`, cleared with it
     pub path_flag8: bool,
+    /// lane ai9: the step (m_phase: SIGNAL_0's 0), m_79, m_7c, m_7d, m_80, m_84, m_6c, m_c4, m_c8
+    pub step: u32,
+    pub m79: bool,
+    pub m7c: bool,
+    pub m7d: bool,
+    pub m80: f32,
+    pub m84: f32,
+    pub m6c: u32,
+    pub c4: i32,
+    pub c8: u32,
 }
 
 impl State {
@@ -79,6 +89,16 @@ impl State {
             dist_goal: 0.0,
             dist_master: 0.0,
             path_flag8: false,
+            step: 0,
+            m79: false,
+            m7c: false,
+            m7d: false,
+            m80: 0.0,
+            m84: 0.0,
+            // OnSignal(SIGNAL_0): the flag word 8
+            m6c: 8,
+            c4: 0,
+            c8: 0,
         }
     }
 }
@@ -314,4 +334,399 @@ impl Params {
         self.current = true;
         true
     }
+}
+
+/// Lane ai9: the Tick's tunings past the goal (OVL2 .data, r0001: data_00650CD0..0x650D30).
+#[derive(Clone, Debug)]
+pub struct StepConsts {
+    /// 0.1: cells per world unit (`there`)
+    pub cells_k: f32,
+    /// 3: the path's slack in cells before a new route
+    pub slack: i32,
+    /// 10, 15: the route's first point far / the goal near it
+    pub first_far: i32,
+    pub goal_near: i32,
+    /// 7: no extension and no nearer than this: a new route
+    pub no_ext: i32,
+    /// 4.5, 1.2, 0.25, 1.0: the throttle following the master's speed
+    pub thr_k: f32,
+    pub speed_k: f32,
+    pub thr_lo: f32,
+    pub thr_hi: f32,
+}
+
+impl StepConsts {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<StepConsts> {
+        let w = |va: u32| -> Option<[u8; 4]> { zsealetc.at(va, 4)?.try_into().ok() };
+        let f = |va: u32| Some(f32::from_le_bytes(w(va)?));
+        let i = |va: u32| Some(i32::from_le_bytes(w(va)?));
+        Some(StepConsts {
+            cells_k: f(0x0065_0CD0)?,
+            slack: i(0x0065_0CD8)?,
+            first_far: i(0x0065_0CE0)?,
+            goal_near: i(0x0065_0CE8)?,
+            no_ext: i(0x0065_0CF0)?,
+            thr_k: f(0x0065_0CF8)?,
+            speed_k: f(0x0065_0D00)?,
+            thr_lo: f(0x0065_0D08)?,
+            thr_hi: f(0x0065_0D10)?,
+        })
+    }
+}
+
+/// Lane ai9: the follower's route (`m_path`, a CAiPath) and the planner as the Tick's steps call them.
+pub trait PathOps {
+    /// SetTemplatePath(the master's snake path when `snake`, else 0)
+    fn set_template(&mut self, snake: bool) -> Result<(), &'static str>;
+    /// m_flags (0x1c): SetFlags1c(set, clear)
+    fn flags1c(&mut self, set: u32, clear: u32);
+    /// the word at 0x20: SetFlags(set, clear)
+    fn flags20(&mut self, set: u32, clear: u32);
+    /// ai::AbortPathPlan
+    fn abort_plan(&mut self) -> Result<(), &'static str>;
+    /// CSealCtrlAi::SetRoute(loc): the plan registered (its answer the next frame), mode 3
+    fn set_route(&mut self, goal: Loc) -> Result<bool, &'static str>;
+    fn is_idle(&self) -> bool;
+    /// the points: the first (m_points[0]: the goal end) when any
+    fn first(&self) -> Option<Loc>;
+    fn rebuild_legs(&mut self) -> Result<(), &'static str>;
+    /// GetLength(true), as an int (the Tick's cast)
+    fn length(&mut self) -> f32;
+    /// CAiMaps::CanTravelLine(at, goal, 0)
+    fn can_travel_line(&self, from: Loc, to: Loc) -> Result<bool, &'static str>;
+    /// CAiMaps::ExtendPath(path, at, goal)
+    fn extend(&mut self, from: Loc, to: Loc) -> Result<bool, &'static str>;
+}
+
+/// Lane ai9: what the steps read besides the follow's words.
+pub struct StepIn {
+    pub close: bool,
+    pub near: bool,
+    pub in_path: bool,
+    /// the follower's m_mapLocValid, the master's (m_c0)
+    pub at: Loc,
+    pub mloc: Loc,
+    /// m_bc: the master's speed (its m_velW's length), m_64 (the offset's length)
+    pub master_speed: f32,
+    pub m64: f32,
+    /// the master's GetMaxZMotion forward speed for its state (GetThrottleFromSpeed's axis 0), None where not known
+    pub master_max_fwd: Option<f32>,
+    /// the master's controller m_speed (the throttle floor's other bound)
+    pub master_ctl_speed: Option<f32>,
+    pub master_is_player: bool,
+    pub dt: f32,
+}
+
+/// What the steps leave for the controller: the speed factor asked (func_00570F90's `t`), and the
+/// stance asked by StanceCheck (SetStanceDelayed(stance, delay); `None` none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepOut {
+    pub speed: Option<f32>,
+    /// m_aibit2 written (SetAiBit2) where GetAiAware() >= 2: the caller's alertness decides (the value asked)
+    pub bit2: bool,
+}
+
+fn cell_dist(a: Loc, b: Loc) -> i32 {
+    (a.x as i32 - b.x as i32).abs() + (a.y as i32 - b.y as i32).abs()
+}
+
+/// Lane ai9: `CAiSFollow::Tick` from HideCheck to its return (seal_aifollow.cpp), after [`front`]'s goal
+/// (`Front::Goal`). HideCheck and the step machine 0/2/3 are written; StanceCheck is the caller's
+/// ([`stance_check`]); the hide steps 4 (with the player: func_00559580's hide cell and SetHideLook) and 5,
+/// and the waits 7/8 (the state stack's m_timer) refuse by name.
+pub fn steps(c: &StepConsts, s: &mut State, i: &StepIn, path: &mut dyn PathOps) -> Result<StepOut, &'static str> {
+    let mut out = StepOut::default();
+    let mut step = s.step;
+    // HideCheck(ai, close, Hiding(step), &step)
+    let hiding = matches!(step, 4..=7);
+    if s.m79 && !hiding {
+        s.m79 = false;
+    }
+    if !s.m79 && hiding {
+        s.m79 = true;
+    }
+    let mut hide = hiding;
+    if hiding && !i.close && cell_dist(Loc::from_word(i.mloc.word()), Loc::from_word(s.c8)) > s.c4 {
+        step = 0;
+        hide = false;
+    }
+    if hide {
+        return Err("HideCheck's SetHideLook (GetMyLookDir, func_00559580)");
+    }
+    out.bit2 = i.close || hide;
+    match step {
+        0 => {
+            if i.close {
+                path.set_template(false)?;
+                s.m80 = 0.0;
+                step = 4;
+            } else {
+                if i.in_path {
+                    path.set_template(true)?;
+                    path.flags1c(0x20, 0);
+                } else {
+                    path.set_template(false)?;
+                    path.flags1c(0, 0x20);
+                }
+                path.abort_plan()?;
+                path.set_route(Loc::from_word(s.goal_loc))?;
+                step = 2;
+            }
+        }
+        2 | 3 => {
+            if step == 2 {
+                if path.is_idle() {
+                    if path.first().is_none() {
+                        s.m80 = 2.5;
+                        step = 8;
+                    } else {
+                        path.rebuild_legs()?;
+                        step = 3;
+                    }
+                }
+            }
+            if step == 3 {
+                let goal = Loc::from_word(s.goal_loc);
+                if let Some(first) = path.first() {
+                    let d_goal = cell_dist(first, goal);
+                    let d_seal = cell_dist(goal, i.at);
+                    let d_first = cell_dist(first, i.at);
+                    let there = d_seal as f32 <= c.cells_k * (i.m64 + s.m68);
+                    if i.at.map == goal.map {
+                        let len = path.length() as i32;
+                        let d = cell_dist(i.at, goal);
+                        if path.can_travel_line(i.at, goal)? && d + c.slack < len {
+                            step = 0;
+                        }
+                    }
+                    let keep = (c.first_far < d_first && d_goal < c.goal_near) || d_goal == 0;
+                    path.flags20((!there) as u32, there as u32);
+                    if !i.close && !keep && !path.extend(i.at, goal)? && d_first <= c.no_ext {
+                        step = 0;
+                    }
+                    if i.close && (d_first == 0 || i.master_speed < 10.0) {
+                        step = 4;
+                        s.m80 = 0.0;
+                    }
+                    let mut thr = 1.0f32;
+                    if s.dist_goal <= c.thr_k * s.m68 {
+                        let max = i.master_max_fwd.ok_or("GetThrottleFromSpeed: the master's GetMaxZMotion for its state")?;
+                        thr = (i.master_speed * c.speed_k / max).abs();
+                        let lo = i.master_ctl_speed.ok_or("the master's m_speed")?.min(c.thr_lo);
+                        thr = if thr > c.thr_hi { c.thr_hi } else if thr < lo { lo } else { thr };
+                    }
+                    out.speed = Some(thr);
+                    s.m7d = true;
+                } else if i.close {
+                    s.m80 = 0.0;
+                    step = 4;
+                } else {
+                    step = 0;
+                }
+            }
+        }
+        4 => {
+            if i.master_is_player {
+                return Err("CAiSFollow::Tick step 4 with the player (func_00559580's hide cell, SetHideLook)");
+            }
+            return Err("CAiSFollow::Tick step 4 (an AI master)");
+        }
+        5 => return Err("CAiSFollow::Tick step 5 (the hide cell's walk)"),
+        7 | 8 => return Err("CAiSFollow::Tick steps 7/8 (the state stack's m_timer)"),
+        _ => return Err("CAiSFollow::Tick: an unknown step"),
+    }
+    s.step = step;
+    Ok(out)
+}
+
+/// Lane ai9: what StanceCheck reads: the follower's m_stance and m_stance_asked, its place, its top state the
+/// follow (AiStateIs(9): GetDuckStance's CQB reach), the master's stance (GetStance(false): 0 stand, 1 crouch,
+/// 2 prone, else none of them), place and node row 2, a player or not; the follower a Navy SEAL.
+pub struct StanceIn {
+    pub stance: i32,
+    pub asked: i32,
+    pub pos: [f32; 3],
+    pub master_stance: i32,
+    pub master_pos: [f32; 3],
+    pub master_row2: [f32; 3],
+    pub master_is_player: bool,
+    pub navy: bool,
+    pub team: u32,
+}
+
+/// `CSealCtrlAi::GetDuckStance(leader, stance)` (OVL2 0x5632A0) for a Navy SEAL in the follow (reach 100: its
+/// state 9), the switches data_0066B040 / data_0066B038 clear (bss, written by no offline path: every record's
+/// `fg` line has B038 0): the leader within reach and the SEAL in front of its facing (cos 0.9) -- a crouch when
+/// the leader stands, else prone.
+pub fn duck_stance(i: &StanceIn) -> Option<i32> {
+    if !i.navy {
+        return None;
+    }
+    let d = [i.pos[0] - i.master_pos[0], i.pos[1] - i.master_pos[1], i.pos[2] - i.master_pos[2]];
+    let (d, dist) = normalize(d);
+    if !(dist < 100.0) {
+        return None;
+    }
+    let m = i.master_row2;
+    if -m[0] * d[0] + -m[1] * d[1] + -m[2] * d[2] > 0.9 {
+        Some(if i.master_stance == 0 { 1 } else { 2 })
+    } else {
+        None
+    }
+}
+
+/// `CAiSFollow::StanceCheck(ai, match, moving)` (OVL2 0x5FCD30) with SetStanceDelayed: the stance asked and its
+/// delay (the asked stance changed: m_stance_asked, m_280), drawing from `rand` (FollowRand's and
+/// SetStanceDelayed's -1 draw: the game's one stream). None: nothing asked.
+pub fn stance_check(i: &StanceIn, matched: bool, moving: bool, rand: &mut dyn FnMut() -> i32) -> Option<(i32, f32)> {
+    let cur = i.stance;
+    let mut delay = -1.0f32;
+    let mut stance = cur;
+    if i.team & 0x20000 != 0 {
+        stance = 0;
+    } else {
+        let want = if (0..=2).contains(&i.master_stance) { i.master_stance } else { cur };
+        if matched || moving {
+            if moving && cur == 0 {
+                stance = if i.master_is_player { 1 } else { want };
+            }
+            if let Some(s) = duck_stance(i) {
+                stance = s;
+                delay = 2.0 + 1.0 * (4.656_613e-10f32 * rand() as f32);
+            } else if want != 0 {
+                stance = want;
+            }
+        } else if i.master_is_player || i.navy {
+            stance = 1;
+        } else {
+            stance = 0;
+        }
+    }
+    if stance == cur {
+        return None;
+    }
+    // SetStanceDelayed
+    if stance == i.asked {
+        return None;
+    }
+    if delay == -1.0 {
+        let r = 4.656_613e-10f32 * rand() as f32;
+        delay = 0.25 + (1.2 - 0.25) * r;
+    }
+    Some((stance, delay))
+}
+
+/// `func_005FE4C0`: a segment against a wedge's edge in the XZ plane (0 outside, 1 inside, 3 crossing).
+fn edge_test(e0: [f32; 3], e1: [f32; 3], s0: [f32; 3], s1: [f32; 3]) -> i32 {
+    let eps = 0.0f32;
+    let mut nz = e0[0] - e1[0];
+    let mut nx = e1[2] - e0[2];
+    let d1 = [s1[0] - e1[0], s1[2] - e1[2]];
+    let d0 = [s0[0] - e1[0], s0[2] - e1[2]];
+    let mut a = nx * d1[0] + nz * d1[1];
+    let mut b = nx * d0[0] + nz * d0[1];
+    if a < -eps && b < -eps {
+        return 0;
+    }
+    if !(a <= eps) && !(b <= eps) {
+        return 1;
+    }
+    nz = s0[0] - s1[0];
+    nx = s1[2] - s0[2];
+    let d2 = [e1[0] - s1[0], e1[2] - s1[2]];
+    let d3 = [e0[0] - s1[0], e0[2] - s1[2]];
+    a = nx * d2[0] + nz * d2[1];
+    b = nx * d3[0] + nz * d3[1];
+    if a < -eps && b < -eps {
+        return 0;
+    }
+    if !(a <= eps) && !(b <= eps) {
+        return 0;
+    }
+    3
+}
+
+/// `func_005FE1F0`: whether the segment a-b crosses the wedge from `origin` along `dir`.
+pub fn wedge_crossed(origin: [f32; 3], dir: [f32; 3], a: [f32; 3], b: [f32; 3], len: f32, back: f32, spread: f32) -> bool {
+    let side = [-dir[2], 0.0, dir[0]];
+    let mul = |v: [f32; 3], k: f32| [v[0] * k, v[1] * k, v[2] * k];
+    let t0 = mul(dir, -back);
+    let w = len * spread;
+    let dl = mul(dir, len);
+    let sw = mul(side, w);
+    let t1 = [dl[0] + sw[0], dl[1] + sw[1], dl[2] + sw[2]];
+    let t2 = [dl[0] - sw[0], dl[1] - sw[1], dl[2] - sw[2]];
+    let s0 = [a[0] - origin[0], a[1] - origin[1], a[2] - origin[2]];
+    let s1 = [b[0] - origin[0], b[1] - origin[1], b[2] - origin[2]];
+    let mut n = edge_test(t0, t1, s0, s1);
+    if n < 3 {
+        n += edge_test(t1, t2, s0, s1);
+        if n < 3 {
+            n += edge_test(t2, t0, s0, s1);
+        }
+    }
+    n >= 3
+}
+
+/// Lane ai9: what MasterSees (func_005FAE70's inline over func_005FD150) reads.
+pub struct SeeIn {
+    pub team: u32,
+    /// the master's weapon state (GetWeaponState), m_posW, node row 2, its cell inside (func_005561C0: None not
+    /// known)
+    pub master_weapon_state: i32,
+    pub master_pos: [f32; 3],
+    pub master_row2: [f32; 3],
+    pub master_inside: Option<bool>,
+    /// the follower's m_posW, its body m_state (func_00569530: 4), and the point its follow mode sends it to
+    /// (func_005FD460: None when it finds none)
+    pub pos: [f32; 3],
+    pub body_state: i32,
+    pub point: Option<[f32; 3]>,
+}
+
+/// `MasterSees(f, ai, mark)` for a player master, offline, the duck switch clear: Ok(sees); flag 4 of m_6c set
+/// when it does not, if `mark`. Refused where the master's cell inside (40 or 100 deep) decides and is not known.
+pub fn master_sees(s: &mut State, i: &SeeIn, mark: bool) -> Result<bool, &'static str> {
+    if i.team & 0x20000 != 0 && i.master_weapon_state != 1 {
+        return Ok(true);
+    }
+    let b = s.m6c & 4 == 0;
+    let dist = s.dist_master;
+    let r = if i.body_state == 4 {
+        true
+    } else {
+        let spread = (0.698_131_7f32 as f64).tan() as f32;
+        let dir = [-i.master_row2[0], -i.master_row2[1], -i.master_row2[2]];
+        let one = |inside: bool| -> bool {
+            let mut range = if inside { 40.0f32 } else { 100.0 };
+            if i.master_weapon_state == 2 {
+                range *= 0.5;
+            }
+            if !(dist <= range * 1.25) && b {
+                return true;
+            }
+            match i.point {
+                None => false,
+                Some(pt) => !wedge_crossed(i.master_pos, dir, i.pos, pt, range, 20.0, spread),
+            }
+        };
+        match i.master_inside {
+            Some(k) => one(k),
+            None => {
+                let (x, y) = (one(true), one(false));
+                if x != y {
+                    return Err("MasterSees: the master's cell inside (func_005561C0) decides the range");
+                }
+                x
+            }
+        }
+    };
+    if mark {
+        if r {
+            s.m6c &= !4;
+        } else {
+            s.m6c |= 4;
+        }
+    }
+    Ok(r)
 }

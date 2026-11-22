@@ -47,6 +47,11 @@ pub struct Action {
     pub id: u32,
     pub kind: u32,
     pub offset: u32,
+    /// (lane ai9) m_direction (4 bits, 8 for none: the A* search's door test), m_state (3 bits, the
+    /// file's: _reset_cell zeroes it at load, a door's opening sets it at run time), m_type_invalid
+    pub direction: u32,
+    pub state: u32,
+    pub type_invalid: bool,
 }
 
 /// A rectangle of cells, named and typed (`CAiMap::region`, 0x1C bytes): its corner cell, its
@@ -105,6 +110,8 @@ pub struct Map {
     /// index) -- `CAiMap::GetMapEx`, whose byte 3 ftsGetAltitudeApprox takes for the ground's material.
     pub ex_bytes: u32,
     pub ex: Vec<u8>,
+    /// (lane ai9) whether the map carries a graph (header flag 1: `m_graph`, CAiPath::plan_addleg's detour)
+    pub has_graph: bool,
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -192,6 +199,9 @@ impl Map {
                 id: (w4 >> 4) & 0xffff,
                 kind: (w4 >> 23) & 0x1f,
                 offset: w8 & 0xf,
+                direction: w4 & 0xf,
+                state: (w4 >> 20) & 7,
+                type_invalid: (w8 >> 4) & 1 != 0,
             });
         }
         o += 0x28 * n.max(0) as usize;
@@ -289,6 +299,7 @@ impl Map {
             name_kinds,
             ex_bytes: mapex,
             ex,
+            has_graph: flags & 1 != 0,
         };
         Ok((map, o))
     }

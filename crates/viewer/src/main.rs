@@ -42,6 +42,7 @@
 mod aibody;
 mod chars;
 mod fe;
+mod follow;
 mod hud;
 mod mission;
 mod pad;
@@ -108,6 +109,9 @@ struct Scene {
     mz: Option<client::mzanim::Mission>,
     /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
     ai_bodies: Option<aibody::Bodies>,
+    /// lane ai9: the Navy SEALs following the player, their bodies driven by their controllers
+    followers: Vec<follow::Follower>,
+    followers_tried: bool,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -178,6 +182,8 @@ impl Scene {
             rec_has_wt: false,
             mz: None,
             ai_bodies: None,
+            followers: Vec::new(),
+            followers_tried: false,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -376,6 +382,13 @@ impl Scene {
         if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
             self.world_start(&db, &seals, &teams, rand);
         }
+        // lane ai9: the other SEALs made where the start put them and their first frame (as `start_play`'s, lane ai5;
+        // PW_AI_BODIES=0: not made) -- the created run made none, so its Navy SEALs had no body to follow with
+        if std::env::var("PW_AI_BODIES").map_or(true, |v| v != "0") {
+            let crew = self.crew(&db, &[]);
+            self.make_ai_seals(&seals, &crew);
+            self.ai_bodies_start(1.0 / 60.0);
+        }
         let (pos, quat, _) = place.ok_or("LoadVehicles placed no player")?;
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
@@ -529,6 +542,14 @@ impl Scene {
             {
                 f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
             }
+            // lane ai9: the followers' bodies made once the walk runs free, then as their AI reads them this frame
+            if !self.followers_tried && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
+                self.followers_tried = true;
+                self.followers_setup();
+            }
+            if let Some(r) = row2 {
+                self.followers_pre(p, [r[8], r[9], r[10]]);
+            }
             // (lane pworld8) the films' inputs: the player's menu state, input switch, life, zoom state, the cross
             if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
                 f.menu = p.player.gate.menustate;
@@ -562,6 +583,8 @@ impl Scene {
                     }
                 }
             }
+            // lane ai9: the followers' bodies on their controllers' throttles
+            self.followers_tick();
             // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
             // the camera's hold, the pad's flush
             if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
@@ -2419,6 +2442,13 @@ fn main() {
             // weapon raised, then the shot once the aim is within func_005DEE90's 0.9), tapped after
             if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
                 pad.down[10] = true;
+            }
+            // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
+            if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
+                && k + t >= n
+            {
+                pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+                pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
             }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);

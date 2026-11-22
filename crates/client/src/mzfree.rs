@@ -393,6 +393,26 @@ pub struct FollowFree {
     /// each follower's state (by its place in `Free::seals`), and the Tick's last answer
     pub states: BTreeMap<usize, sim::followtick::State>,
     pub fronts: BTreeMap<usize, sim::followtick::Front>,
+    /// Lane ai9: the follower's whole frame (`sim::followai`) for each follower whose body the caller ticks
+    /// (`bodies`, given before `ai_tick`): its controller, and what the frame left for the body (`outs`)
+    pub ai9: Option<Ai9Consts>,
+    pub followers: BTreeMap<usize, sim::followai::Follower>,
+    pub bodies: BTreeMap<usize, sim::followai::Body>,
+    pub outs: BTreeMap<usize, sim::followai::Out>,
+    /// the player's body state, weapon state and GetMaxZMotion forward speed (the caller's, each frame)
+    pub master_body: Option<(i32, i32, Option<f32>)>,
+    /// each SEAL's cell this frame (the occupied cells: UpdateAiMapLoc's SetOccupied of every SEAL)
+    pub occupied: Vec<sim::aimap::Loc>,
+}
+
+/// Lane ai9: the tunings `sim::followai` reads (OVL2), read once by the caller.
+#[derive(Clone, Debug)]
+pub struct Ai9Consts {
+    pub steps: sim::followtick::StepConsts,
+    pub plan: sim::aipath::Consts,
+    pub ai: sim::ai::Consts,
+    pub follow: sim::follow::Consts,
+    pub ladder_anims: [i32; 3],
 }
 
 impl Free {
@@ -502,7 +522,7 @@ impl Free {
     /// (PreTick's) reads GetAiAware and m_5c8 as the last Tick left them; then Tick's part runs (`Ctl::aware_tick`:
     /// the timer, DecayTick at the AI params' rate, Saturate01, m_5c8 += dT). An asleep or dozing AI is not ticked
     /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
-    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
+    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, rand: &mut dyn FnMut() -> i32) {
         let Some(c) = self.ai_consts else { return };
         // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
         if self.ai_enabled {
@@ -544,6 +564,11 @@ impl Free {
                         && r.contains("m_5c8")
                     {
                         *r = format!("{r} -- the alertness's input: {why}");
+                    }
+                }
+                Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, dt, rand) {
+                        k.refused.get_or_insert(e);
                     }
                 }
                 Some(sim::stack::FOLLOW) => {
@@ -682,6 +707,52 @@ fn follow_tick(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap:
             "CAiSFollow::Tick: the steps past the goal (HideCheck, StanceCheck, {}) not written",
             if close { "step 4's hide" } else { "SetRoute's A* planner" }
         )),
+    }
+}
+
+/// Lane ai9: the follower `i`'s whole frame (`sim::followai::frame`) on its body as the caller ticked it: the
+/// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
+/// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
+/// order of the AI's draws against the walk's and the particles' within a frame is not measured.
+fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+    let maps = maps.ok_or("the follow: no AI maps")?;
+    let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
+    let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
+    let (mpos, mvel, row2) = f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?;
+    let (mstate, mweapon, max_fwd) = f.master_body.ok_or("the follow: the player's body state not given")?;
+    if !f.followers.contains_key(&i) {
+        let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
+        let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
+        f.followers.insert(i, sim::followai::Follower::new(off));
+    }
+    if f.params.update(mvel, row2, dt) {
+        f.snake.set_update(&mut f.snake_on, true, 75);
+    }
+    let m = sim::followai::Master {
+        pos: mpos,
+        vel: mvel,
+        row2,
+        fdir: f.params.formation_dir,
+        loc: f.valid.ok_or("the player's cell not known")?,
+        state: mstate,
+        weapon_state: mweapon,
+        max_fwd,
+    };
+    let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims };
+    let occ = f.occupied.clone();
+    let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let body = f.bodies.get(&i).ok_or("no body")?;
+    let fo = f.followers.get_mut(&i).unwrap();
+    let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, rand, dt);
+    match r {
+        Ok(o) => {
+            f.outs.insert(i, o);
+            Ok(())
+        }
+        Err(e) => {
+            f.outs.remove(&i);
+            Err(e)
+        }
     }
 }
 
@@ -834,7 +905,8 @@ impl crate::mzanim::Mission {
     pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         if let Some(f) = self.free.as_mut() {
             f.ai_enabled = self.film.as_ref().is_none_or(|m| m.ai_enabled);
-            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense);
+            let r = &mut self.ps.rand;
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, &mut || r.next());
         }
     }
 

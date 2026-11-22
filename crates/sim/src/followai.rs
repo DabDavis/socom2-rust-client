@@ -1,0 +1,430 @@
+//! Lane ai9: a Navy SEAL following the player with no record -- its controller's frame as far as written:
+//! the planner's tick for its queued route (`crate::aipath::tick_planner`: in every record the answer is there
+//! the next frame), CSealCtrlAi::PreTick's follow dispatch (func_005FAE70: MasterSees, then PathFollowTick --
+//! `crate::ai::path_follow_tick` -- or the creep's stop) and the throttles' ramp (`crate::ai::approach`),
+//! CAiSFollow::Tick (`crate::followtick::front` then `steps`, StanceCheck), and PostTick's delayed stance
+//! (DoSetStance once m_280 runs out). The body is the caller's (`crate::play::Player` fed `Input::ai`).
+//!
+//! Taken as the creation leaves them and nothing here writes (each the value every follower's first `p`
+//! line of the eight meets shows, and no writer on the follow's path): the look mode 0, the stack word ss 2,
+//! the goal none, data_0066B200 / data_0066B1E8 0, m_restrained false. Not computed, so refused where read:
+//! the alert record's level (m_stamp: the line walk's raise refuses before it would rise; the sense's raises
+//! are lane sense's) is taken 0 -- said in the refusal list, a stand-in until the perception runs record-free.
+
+use crate::aimap::{AiMaps, Loc};
+use crate::aipath::{self, Path};
+use crate::followtick::{self, State};
+
+/// The controller's words the follow's frame carries (CSealCtrlAi's, a Navy SEAL in mode 6).
+#[derive(Clone, Debug)]
+pub struct Follower {
+    pub st: State,
+    pub path: Path,
+    pub leg: crate::ai::LegIn,
+    pub thr: [f32; 4],
+    pub thg: [f32; 3],
+    /// m_speed (func_00570F90's)
+    pub speed: f32,
+    /// m_stance, m_stance_asked, m_280
+    pub stance: i32,
+    pub asked: i32,
+    pub m280: f32,
+    /// m_aibit2 where known (SetAiBit2 under GetAiAware() >= 2: the alertness not computed -- a write of true
+    /// makes it unknown, a write of false leaves it false either way)
+    pub bit2: Option<bool>,
+    /// SetHideLook ran with its look not computed (m_6c bit 1 then unknown)
+    pub look_unknown: bool,
+    /// m_mapLocValid (the last cell found)
+    pub here: Option<Loc>,
+}
+
+impl Follower {
+    /// The follow pushed (SIGNAL_0) on a fresh controller: `off` its formation offset.
+    pub fn new(off: [i32; 2]) -> Follower {
+        let leg = crate::ai::LegIn { mode: 6, ss: 2, bits: 2, speed: 1.0, ..Default::default() };
+        Follower {
+            st: State::pushed(off, 15.0),
+            path: Path::default(),
+            leg,
+            thr: [0.0; 4],
+            thg: [0.0; 3],
+            speed: 1.0,
+            stance: 0,
+            asked: 0,
+            m280: 0.0,
+            bit2: Some(false),
+            here: None,
+            look_unknown: false,
+        }
+    }
+}
+
+/// The follower's body as the frame finds it, and the master's.
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub pos: [f32; 3],
+    pub row2: [f32; 3],
+    /// m_state (stand 0, crouch 1, prone 2, ...), the top blend's state and anim type
+    pub state: i32,
+    pub top_state: i32,
+    pub top_anim: i32,
+}
+
+pub struct Master {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub row2: [f32; 3],
+    pub fdir: [f32; 3],
+    pub loc: Loc,
+    pub state: i32,
+    pub weapon_state: i32,
+    /// GetMaxZMotion's forward speed for its state (None: prone or another not read)
+    pub max_fwd: Option<f32>,
+}
+
+pub struct Consts<'a> {
+    pub front: &'a followtick::Consts,
+    pub steps: &'a followtick::StepConsts,
+    pub plan: &'a aipath::Consts,
+    pub ai: &'a crate::ai::Consts,
+    pub follow: &'a crate::follow::Consts,
+    pub ladder_anims: [i32; 3],
+}
+
+/// What the frame leaves for the body: the throttles and the stance asked of it (DoSetStance's state).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Out {
+    pub thr: [f32; 4],
+    pub stance: Option<i32>,
+    pub step: u32,
+}
+
+struct Ops<'a, 'w> {
+    path: &'a mut Path,
+    w: &'a aipath::World<'w>,
+    c: &'a aipath::Consts,
+    snake: &'a crate::snake::Snake,
+    here: Loc,
+}
+
+impl followtick::PathOps for Ops<'_, '_> {
+    fn set_template(&mut self, snake: bool) -> Result<(), &'static str> {
+        self.path.set_template(snake.then(|| aipath::Template::from_snake(self.snake)));
+        Ok(())
+    }
+    fn flags1c(&mut self, set: u32, clear: u32) {
+        self.path.set_flags1c(set, clear);
+    }
+    fn flags20(&mut self, set: u32, clear: u32) {
+        self.path.set_flags20(set, clear);
+    }
+    fn abort_plan(&mut self) -> Result<(), &'static str> {
+        self.path.abort_plan(self.w)
+    }
+    /// CSealCtrlAi::SetRoute(loc) (OVL2 0x5623B0) for a Navy SEAL in the follow: DropRoute, RegisterPathPlan from
+    /// m_mapLocValid; the path type PATH_DEFAULT (GetDefaultRouteType: a Navy SEAL not in GOTO), bias 1, the search
+    /// limit and m_pathTolerance 0. SetAiMode(3) inside a follow: refused below (the controller's mode words are
+    /// not carried here -- every record's g line after the step keeps mode 6).
+    fn set_route(&mut self, goal: Loc) -> Result<bool, &'static str> {
+        let drop = |p: &mut Path, w: &aipath::World| -> Result<(), &'static str> {
+            p.abort_plan(w)?;
+            if p.clear(w)? {
+                if p.set_path_type(0) {
+                    p.type_bias = 1.0;
+                }
+                p.search_limit = 0;
+            }
+            Ok(())
+        };
+        let start = self.here;
+        let ok = if start == goal {
+            drop(self.path, self.w)?;
+            true
+        } else {
+            let trav = self.w.maps.map(goal.map).and_then(|m| m.cell(goal)).is_some_and(crate::aimap::Map::traversable);
+            if trav {
+                drop(self.path, self.w)?;
+                aipath::register(self.c, self.w, start, &[goal], self.path)?
+            } else {
+                false
+            }
+        };
+        if ok {
+            if self.path.set_path_type(aipath::PATH_DEFAULT) {
+                self.path.type_bias = 1.0;
+            }
+            self.path.search_limit = 0;
+        }
+        Ok(ok)
+    }
+    fn is_idle(&self) -> bool {
+        self.path.is_idle()
+    }
+    fn first(&self) -> Option<Loc> {
+        self.path.points.first().map(|p| p.loc)
+    }
+    fn rebuild_legs(&mut self) -> Result<(), &'static str> {
+        if self.path.template.is_some() {
+            self.path.set_template(Some(aipath::Template::from_snake(self.snake)));
+        }
+        self.path.rebuild_legs(self.w, true)
+    }
+    fn length(&mut self) -> f32 {
+        self.path.get_length(true)
+    }
+    fn can_travel_line(&self, from: Loc, to: Loc) -> Result<bool, &'static str> {
+        let m = self.w.maps.map(from.map).ok_or("CanTravelLine on no map")?;
+        Ok(m.can_travel_line(from, to, self.w.maps.action_offset))
+    }
+    fn extend(&mut self, from: Loc, to: Loc) -> Result<bool, &'static str> {
+        if self.path.template.is_some() {
+            self.path.set_template(Some(aipath::Template::from_snake(self.snake)));
+        }
+        aipath::extend_path(self.c, self.w, self.path, from, to)
+    }
+}
+
+/// One frame of the follower `f` after its master (the player). `occupied`: the map's occupied cells (each
+/// SEAL's cell); `rand`: the game's one stream.
+#[allow(clippy::too_many_arguments)]
+pub fn frame(
+    c: &Consts,
+    maps: &AiMaps,
+    f: &mut Follower,
+    snake: &mut crate::snake::Snake,
+    body: &Body,
+    m: &Master,
+    team: u32,
+    occupied: &dyn Fn(Loc) -> bool,
+    rand: &mut dyn FnMut() -> i32,
+    dt: f32,
+) -> Result<Out, String> {
+    let w = aipath::World { maps, occupied };
+    // m_mapLocValid: the cell under the SEAL, the last found kept
+    if let Some(l) = maps.location(body.pos) {
+        f.here = Some(l);
+    }
+    let here = f.here.ok_or("the follower's cell (m_mapLocValid) never found")?;
+    // the planner's task: the queued route planned (the records' answer the next frame); the template is the
+    // master's snake by pointer in the game: its state now
+    if f.path.template.is_some() {
+        f.path.set_template(Some(aipath::Template::from_snake(snake)));
+    }
+    aipath::tick_planner(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
+    // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70) on the last Tick's flags
+    let face = [-body.row2[0], -body.row2[2]];
+    let mut goal = [0.0f32; 3];
+    if f.st.m7c {
+        return Err("func_005FAE70's creep (m_7c: the hide steps') not written".into());
+    } else if f.st.m7d {
+        let point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
+            maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
+        } else {
+            None
+        };
+        let see = followtick::SeeIn {
+            team,
+            master_weapon_state: m.weapon_state,
+            master_pos: m.pos,
+            master_row2: m.row2,
+            // func_005561C0 (OVL2 0x5561C0, disassembled: the map's layer-0 cell by its rows' runs, byte 3 bit 0 --
+            // the cell word's bit 24); a cell off the runs reads the word before the layer (refused)
+            master_inside: match maps.map(m.loc.map) {
+                None => Some(false),
+                Some(mp) => Some(mp.cell(m.loc).ok_or("MasterSees: the master's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0),
+            },
+            pos: body.pos,
+            body_state: body.state,
+            point,
+        };
+        if followtick::master_sees(&mut f.st, &see, true).map_err(|e| e.to_string())? {
+            // PathFollowTick (the path's points last first: the next point the vector's end)
+            if f.path.is_planning() {
+                return Err("PathFollowTick on a planning path (the creep's walk) not written here".into());
+            }
+            let bit2 = f.bit2.ok_or("PathFollowTick: m_aibit2 (the turn's) not known")?;
+            let tail: Vec<(u32, u8, u8)> = f.path.points.iter().rev().map(|p| (p.loc.word(), p.width as u8, p.flags as u8)).collect();
+            let mut leg = f.leg.clone();
+            leg.pos = body.pos;
+            leg.face = face;
+            leg.speed = f.speed;
+            leg.thr = [f.thr[0], f.thr[1]];
+            leg.stance = f.stance;
+            leg.body_state = body.state;
+            leg.bits = 2 | if bit2 { 4 } else { 0 };
+            let occ_idx = |_: usize| false;
+            let _ = occ_idx;
+            let map0 = maps.map(here.map).ok_or("the follower's map")?;
+            let occ = |i: usize| -> bool {
+                let (nx, _) = (map0.nx as usize, 0);
+                let l = Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 };
+                occupied(l)
+            };
+            let t = crate::ai::TickIn {
+                leg,
+                path_len: tail.len(),
+                tail,
+                here,
+                map_loc: Some(here),
+                restrained: Some(false),
+                alert_rec: None,
+                ai_state: 9,
+                body_state: body.state,
+                top_state: body.top_state,
+                top_anim: body.top_anim,
+                ladder_anims: c.ladder_anims,
+                maps,
+                occupied: &occ,
+                vehicles: None,
+                ai_present: true,
+                alert: None,
+                dt,
+                neg_last_refused: false,
+            };
+            match crate::ai::path_follow_tick(c.ai, &t, dt).map_err(|e| format!("PathFollowTick: {e}"))? {
+                crate::ai::TickOut::Leg { out, popped, leg } => {
+                    for _ in 0..popped {
+                        f.path.pop_point();
+                    }
+                    if let Some((from, to, len)) = leg {
+                        f.leg.leg_from = from;
+                        f.leg.leg_to = to;
+                        f.leg.leg_len = len;
+                    }
+                    if out.push.is_some() {
+                        return Err("PathFollowTick's push onto the leg (m_fudge_velM: the body's fudge not carried by sim::play)".into());
+                    }
+                    f.leg.leg_dot = out.leg_dot;
+                    f.leg.leg_done = out.leg_done;
+                    f.leg.strafe_time = out.strafe_time;
+                    f.leg.strafe = out.strafe;
+                    goal = out.thg;
+                }
+                crate::ai::TickOut::Stop { keep, mode1, popped } => {
+                    for _ in 0..popped {
+                        f.path.pop_point();
+                    }
+                    // the path ran out: SetAiMode(1) inside the follow (state 9) is SetAiMode(6) -- the mode it is in, a
+                    // no-op (CSealCtrlAi::SetAiMode's first test); StopThrottles(false)
+                    let _ = mode1;
+                    if !keep {
+                        f.thr = [0.0; 4];
+                    }
+                }
+            }
+            f.st.m6c &= !2;
+        } else {
+            // the master does not see it: SetHideLook (true: CreepTick(dT, false), the AI-map collision on; false:
+            // StopThrottles(false)) -- with no goal point both stop the throttles (`crate::follow::creep_stops`). The
+            // look itself (func_00559580's direction, GetMyLookDir) and the flag it sets (m_6c bit 1) are not
+            // computed: `look_unknown` (read by nothing written here: HideCheck's hide arm refuses); the body's
+            // AI-map collision is not modelled by the player's body either way
+            if f.st.m6c & 2 == 0 {
+                f.look_unknown = true;
+            }
+            f.thr = [0.0; 4];
+        }
+    } else {
+        // CreepTick(dT, false) with no goal: StopThrottles (crate::follow::creep_stops)
+        f.thr = [0.0; 4];
+    }
+    f.thg = goal;
+    // the ramp (CSealCtrlAi's throttles toward the goals)
+    let a = crate::ai::ApproachIn { mode: 6, state: 9, look_mode: 0, thr: f.thr, goal, thr3: f.thr[3] };
+    f.thr = crate::ai::approach(c.ai, &a, dt);
+    // CSealCtrlAi::Tick: the follow's Tick
+    let sloc = here;
+    let inp = followtick::In {
+        mpos: m.pos,
+        mvel: m.vel,
+        fdir: m.fdir,
+        mloc: m.loc.word(),
+        spos: body.pos,
+        sloc: sloc.word(),
+        free_navy_seal: true,
+        team,
+        point_mode: false,
+    };
+    let st_in = followtick::StanceIn {
+        stance: f.stance,
+        asked: f.asked,
+        pos: body.pos,
+        master_stance: m.state,
+        master_pos: m.pos,
+        master_row2: m.row2,
+        master_is_player: true,
+        navy: true,
+        team,
+    };
+    let fr = followtick::front(c.front, maps, &mut f.st, snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+    match fr {
+        followtick::Front::Start => {
+            // GetDuckStance(master, StanceOf(master)), SetStanceDelayed(stance, -1), CreepTick(dT, false)
+            let mut s = if (0..=2).contains(&m.state) { m.state } else { return Err("the start's StanceOf(the master's state)".into()) };
+            if let Some(d) = followtick::duck_stance(&st_in) {
+                s = d;
+            }
+            if s != f.asked {
+                let r = 4.656_613e-10f32 * rand() as f32;
+                f.m280 = 0.25 + (1.2 - 0.25) * r;
+                f.asked = s;
+            }
+            f.thr = [0.0; 4];
+        }
+        followtick::Front::PointMode => return Err("the point-out's look not written".into()),
+        followtick::Front::Goal { close, near, in_path } => {
+            if f.st.path_flag8 {
+                f.path.set_flags1c(8, 0);
+            } else {
+                f.path.flags &= !8;
+            }
+            // StanceCheck(ai, close || near, hide): hide false on the steps written (HideCheck refuses a hide)
+            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, false, rand) {
+                f.asked = s;
+                f.m280 = d;
+            }
+            let si = followtick::StepIn {
+                close,
+                near,
+                in_path,
+                at: here,
+                mloc: m.loc,
+                master_speed: crate::follow::length(m.vel),
+                m64: ((f.st.off[1] as f32 * c.front.cell).powi(2) + 0.0 + (-(f.st.off[0] as f32) * c.front.cell).powi(2)).sqrt(),
+                master_max_fwd: m.max_fwd,
+                // the player's CSealCtrl::m_speed: the constructor's 1.0 (seal_control.cpp; only func_00570F90, an
+                // AI's, writes it)
+                master_ctl_speed: Some(1.0),
+                master_is_player: true,
+                dt,
+            };
+            let mut ops = Ops { path: &mut f.path, w: &w, c: c.plan, snake, here };
+            let o = followtick::steps(c.steps, &mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+            // SetAiBit2(close || hide) under GetAiAware() >= 2. STAND-IN, said: the alertness is taken in band 2 --
+            // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
+            // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
+            // DoReaction, the shots (lane sense's, not run record-free)
+            f.bit2 = Some(o.bit2);
+            if let Some(t) = o.speed {
+                f.speed = crate::follow::speed_factor(c.follow, t, false);
+            }
+        }
+    }
+    // PostTick: m_stance from the body's state, the asked stance once m_280 runs out (DoSetStance)
+    f.stance = match body.state {
+        0..=2 => body.state,
+        _ => f.stance,
+    };
+    let mut stance = None;
+    if f.stance != f.asked && f.asked != -1 {
+        f.m280 -= dt;
+        if f.m280 < 0.0 {
+            if f.asked == 2 {
+                return Err("DoSetStance(prone): func_00562C80's room test not written".into());
+            }
+            f.m280 = 0.0;
+            stance = Some(f.asked);
+        }
+    }
+    Ok(Out { thr: f.thr, stance, step: f.st.step })
+}
