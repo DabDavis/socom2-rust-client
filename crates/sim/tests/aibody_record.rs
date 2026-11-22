@@ -27,10 +27,17 @@ struct Run {
     refused: Option<(usize, String)>,
     end: Option<(usize, &'static str)>,
     stage: Option<(usize, String)>,
+    /// Frames the controller's look write was fed (an `l` line of the SEAL's since the last frame, the pose line's
+    /// look not ours), and frames LookTick turned a look not done.
+    looks_fed: usize,
+    looks_ticked: usize,
+    /// Frames the controller placed the body in its PreTick (the `a` line's place, turn or altitude not the last
+    /// `e` line's: CSealCtrlAi's, outside the body) -- fed from the `a` line.
+    placed: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>; 2]>, at: usize, st: &sim::play::Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, gear: [Option<([f32; 3], [f32; 4])>; 3], limit: usize, zero_thr: bool) -> Run {
+fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>; 2]>, lframes: &std::collections::HashSet<usize>, at: usize, st: &sim::play::Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, gear: [Option<([f32; 3], [f32; 4])>; 3], limit: usize, zero_thr: bool) -> Run {
     let mut r = Run::default();
     let Some(mut p) = Player::seed_ai(rec, at, st, gear) else {
         r.refused = Some((rec.frames[at].n, "the seed frame lacks a group".into()));
@@ -46,6 +53,21 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
             r.end = Some((f.n, "the record's frame has no a/e line"));
             break;
         };
+        // the controller's placing (its PreTick, before the a line): the place, the turn and the altitude fed
+        if bits(&a.pos) != bits(&p.pos) || bits(&a.quat) != bits(&p.quat.0) || bits(&a.alt_pos) != bits(&p.alt.pos) || bits(&a.alt_norm) != bits(&p.alt.norm) {
+            if a.alt_poly && (bits(&a.alt_pos) != bits(&p.alt.pos) || bits(&a.alt_norm) != bits(&p.alt.norm)) {
+                r.end = Some((f.n, "the controller placed the body on a polygon (its flags unprinted)"));
+                break;
+            }
+            p.pos = a.pos;
+            p.quat = sim::body::Quat(a.quat);
+            if !a.alt_poly {
+                // no polygon printed: an altitude with neither node nor polygon (TeleportTo's, lane pplayer7: the
+                // material 0's foot offset) -- every SEAL's at sn3-meet6A 146 / cb-shoot 122, the normal up
+                p.alt = sim::play::Ground { pos: a.alt_pos, norm: a.alt_norm, flags: 0, region: u32::MAX };
+            }
+            r.placed += 1;
+        }
         let Some(thr) = a.thr else {
             r.end = Some((f.n, "the a line prints no throttles"));
             break;
@@ -61,6 +83,30 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
         inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
         let thr = if zero_thr { [0.0; 4] } else { thr };
         inp.ai = Some((thr, a.stance.as_ref().map(|s| s.desired_state), [0.0; 3], [0.0; 3]));
+        // (lane aibody2) the look: the controller's writes (CLook::SetDir: ScanTick's, lane ai15's) fed from the
+        // pose line before Tick_0 where the SEAL printed a look call (`l`) since the last frame and its look is not
+        // ours; LookTick and ApplyLookAnim are the body's
+        if let Some(q) = f.pose('q')
+            && let Some((quat0, cross)) = q.look_q
+        {
+            let l = &q.looks[0];
+            let theirs = sim::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done };
+            if p.ai_look != Some(theirs) {
+                if lframes.contains(&f.n) || lframes.contains(&(f.n - 1)) {
+                    inp.ai_look = Some(theirs);
+                    r.looks_fed += 1;
+                } else if r.stage.is_none() {
+                    r.stage = Some((f.n, format!("the look before Tick_0 {:?} the port's {:?}", p.ai_look, theirs)));
+                }
+            }
+            if !theirs.done {
+                r.looks_ticked += 1;
+            }
+            // PitchAnim's aim (IsAi: GetAP, else GetFP; m_1464; the aim goal) -- the controller's
+            if let Some(x) = &q.ax {
+                inp.ai_pitch = Some(sim::pose::AiPitch { is_ai: x.is_ai, aim_valid: x.aim_valid, ap: x.ap.or(x.fp), m_1464: x.m_1464, goal: q.aim_goal, quat: a.quat });
+            }
+        }
         // the AI's LOD flags (UpdateLODFlags', the record's pose line)
         if let Some(q) = f.pose('q') {
             p.set_lod(q.interpolate, q.lean, q.recoil_on);
@@ -133,6 +179,21 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
         }
     }
     r
+}
+
+/// The frames SEAL `id` printed a look call in (`[ai] <id> l ...`: goal.rs's SetDefaultLookParams/LookAt lines).
+fn look_frames(log: &str, id: u32) -> std::collections::HashSet<usize> {
+    let me = format!("[ai] {id} l ");
+    let mut frame = 0usize;
+    let mut out = std::collections::HashSet::new();
+    for l in log.lines() {
+        if let Some(r) = l.strip_prefix("[sim] F ") {
+            frame = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(frame);
+        } else if l.starts_with(&me) {
+            out.insert(frame);
+        }
+    }
+    out
 }
 
 /// The `[rand]` return address inside the player's PickVariant brackets (`[sim] Vb` .. `[sim] V`).
@@ -239,6 +300,7 @@ fn aibody_record() {
             };
             let rec = record::seal_pose_record(&log, id);
             let draws = pick_draws(&log, id, pv.clone());
+            let lframes = look_frames(&log, id);
             let items: Vec<i32> = kits.get(&id).map(|k| k.1.items.iter().map(|i| i.id).collect()).unwrap_or_default();
             let mut setup = match Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &items, &model) {
                 Ok(s) => s,
@@ -272,8 +334,8 @@ fn aibody_record() {
                 continue;
             };
             tried += 1;
-            let r = run(&rec, &draws, at, &st, &mut col, &mut vu0, gear, limit, false);
-            let c = run(&rec, &draws, at, &st, &mut col, &mut vu0, gear, limit, true);
+            let r = run(&rec, &draws, &lframes, at, &st, &mut col, &mut vu0, gear, limit, false);
+            let c = run(&rec, &draws, &lframes, at, &st, &mut col, &mut vu0, gear, limit, true);
             let ok = r.first_diff.is_none() && r.refused.is_none();
             held += ok as usize;
             if r.moved + r.turned > 0 {
@@ -281,11 +343,14 @@ fn aibody_record() {
                 ctl_parted += c.first_diff.is_some() as usize;
             }
             println!(
-                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}){}{}; control (zero throttles): {} frames{}",
+                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}, looks fed {} ticking {}, placed by the controller {}){}{}; control (zero throttles): {} frames{}",
                 rec.frames[at].n,
                 r.frames - r.first_diff.is_some() as usize,
                 r.moved,
                 r.turned,
+                r.looks_fed,
+                r.looks_ticked,
+                r.placed,
                 r.first_diff.as_ref().map_or(String::new(), |(n, d)| format!("; PARTS at {n}: {d}")),
                 r.refused.as_ref().map_or(String::new(), |(n, d)| format!("; refused at {n}: {d}")) + &r.end.map_or(String::new(), |(n, d)| format!("; the record ends at {n}: {d}")) + &r.stage.as_ref().map_or(String::new(), |(n, d)| format!("; first stage parting at {n}: {d}")),
                 c.frames,

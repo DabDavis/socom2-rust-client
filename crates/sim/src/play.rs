@@ -84,6 +84,9 @@ pub struct Statics<'a> {
     /// weapon_overrides) and the world's `NightMission` (`crate::zoom`).
     pub zoom_prefs: crate::zoom::Prefs,
     pub night: bool,
+    /// (lane aibody2) the look's tables and the prone look's anim 82 (an AI body's Tick_0 look); `None` refuses it.
+    pub look_tables: Option<&'a crate::pose::LookTables>,
+    pub prone: Option<&'a gamez::motion::Common>,
 }
 
 /// Lane pplayer2: what the kit's controller and its shot read -- a record's `W` lines' `tr`/`ws`
@@ -185,6 +188,12 @@ pub struct Input {
     /// and the stance button. The body's tick (CZSealBody) is the same class for the player and an AI.
     /// (lane ai10) and the controller's m_fudge_velM (ComputeNextPosition's: PathFollowTick's push).
     pub ai: Option<([f32; 4], Option<i32>, [f32; 3], [f32; 3])>,
+    /// (lane aibody2) An AI SEAL's `m_look` as its controller left it this frame when the controller wrote it
+    /// (CLook::SetDir / SetDefaultLookParams: ScanTick's, lane ai15's) -- `None`, the body's own (LookTick's) kept.
+    pub ai_look: Option<crate::pose::LookState>,
+    /// (lane aibody2) An AI SEAL's aim as Tick_0's PitchAnim reads it (IsAi's branch: GetAP/GetFP, m_1464,
+    /// the aim goal -- the controller's); `None` refuses PitchAnim when the weapon is up.
+    pub ai_pitch: Option<crate::pose::AiPitch>,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -251,7 +260,7 @@ pub struct ShootCam {
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None, ai_look: None, ai_pitch: None }
     }
 }
 
@@ -404,6 +413,9 @@ pub struct Player {
     pub ps: PoseState,
     pub pad: crate::pad::Pad,
     pub ctrl: crate::ctrl::Ctrl,
+    /// (lane aibody2) An AI SEAL's `m_look` (CLook: LookTick's state, Tick_0's look); `None` for the player
+    /// (its look straight ahead, `Look::look_dir`) and an AI seeded without one.
+    pub ai_look: Option<crate::pose::LookState>,
     /// `m_posW` (the node's place between frames), `m_quat`, `m_velW`.
     pub pos: P,
     pub quat: Quat,
@@ -779,6 +791,13 @@ impl Player {
     pub fn seed_ai(rec: &record::Record, at: usize, st: &Statics, gear: [Option<(P, [f32; 4])>; 3]) -> Option<Player> {
         let mut p = Self::seed_with(rec, at, st, gear, true)?;
         p.body.ai = crate::machine::AiCtl(true);
+        // (lane aibody2) m_look as the seed leaves it: the first pose line after it (`q`: Tick_0's input, before
+        // LookTick) -- its look and LookTick's start and axis (`lq`)
+        p.ai_look = rec.frames[at + 1..].iter().find_map(|f| f.pose('q')).and_then(|q| {
+            let (quat0, cross) = q.look_q?;
+            let l = &q.looks[0];
+            Some(crate::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done })
+        });
         Some(p)
     }
 
@@ -940,6 +959,7 @@ impl Player {
             },
             h1100: pp.held[0].then_some((pq.m_1100_pos, pq.m_1100_norm)),
             h1120: pp.held[1],
+            ai_look: None,
             look: Look {
                 animate_me: q.animate_me,
                 interpolate: q.interpolate,
@@ -1110,6 +1130,7 @@ impl Player {
             alt: Ground { pos: c.place, norm: [0.0, 1.0, 0.0], flags: 0, region: u32::MAX },
             h1100: None,
             h1120: false,
+            ai_look: None,
             look: Look { animate_me: true, interpolate: true, lean: false, recoil_on: false, recoil: 0.0, look_dir: [0.0, 0.0, -1.0], look_done: true },
             gate: constructed_gate(),
             gate_computed: true,
@@ -1342,6 +1363,10 @@ impl Player {
         // (p6-pstrafe-1 843: the pause menu opened on a turn, the port's turn throttle held)
         if inp.ticks || self.ctl_pause_ctrl {
             self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
+        }
+        // (lane aibody2) the controller's look write (its PreTick's SetDir: before Tick_0's LookTick)
+        if let Some(l) = inp.ai_look {
+            self.ai_look = Some(l);
         }
         if let Some((t, _, fv, fw)) = inp.ai {
             self.ctrl.throttle = t;
@@ -1643,11 +1668,31 @@ impl Player {
         } else {
             None
         };
+        // (lane aibody2) an AI's Tick_0 look and PitchAnim (IsAi): its m_look ticked (LookTick) and turned
+        // (ApplyLookAnim / the prone look), the pitch from the controller's aim; the player's as before
+        let top_state = top.state as i32;
+        let wep_w = s.wep_weight().unwrap_or(ws_weight);
+        let (ai_look_in, ai_pitch) = match (s.ai.0, self.ai_look) {
+            (true, Some(state)) => {
+                let tables = st.look_tables.ok_or("the look's tables (OVL2's ApplyLookAnim tables) not loaded")?;
+                let look = crate::pose::LookIn { state, can_head_look: crate::mrun::can_head_look(cx, s)?, dt: s.m_2e0, tables, prone: st.prone };
+                let pitch = match inp.ai_pitch {
+                    Some(mut p) => {
+                        p.quat = self.quat.0;
+                        Some((crate::mrun::can_pitch(cx, s)?, p))
+                    }
+                    None if wep_w > 0.0 => return Err("an AI's PitchAnim with the weapon up: its aim (GetAP/GetFP, the controller's) not given"),
+                    None => None,
+                };
+                (Some(look), pitch)
+            }
+            _ => (None, None),
+        };
         let after = crate::pose::After {
             eae0: false,
             animate_me: self.look.animate_me,
-            top_state: top.state as i32,
-            wep_weight: s.wep_weight().unwrap_or(ws_weight),
+            top_state,
+            wep_weight: wep_w,
             state: s.stack.state,
             blend_26: s.is_current(cx, 26),
             look_dir: self.look.look_dir,
@@ -1669,10 +1714,13 @@ impl Player {
                 item: s.item,
                 eb8: g.eb8,
             }),
-            look: None,
-            ai_pitch: None,
+            look: ai_look_in,
+            ai_pitch,
         };
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
+        if let Some(l) = pout.look {
+            self.ai_look = Some(l);
+        }
         // (lane pplayer5) PitchAnim's wall steeper than the slope limit at the reticle: m_258 bit 0 off
         if pout.cleared_258 && !self.ctl_no_258_clear {
             self.m258 = false;
@@ -2308,6 +2356,8 @@ pub struct Setup {
     /// (lane pplayer8) [`Statics::zoom_prefs`], [`Statics::night`].
     pub zoom_prefs: crate::zoom::Prefs,
     pub night: bool,
+    /// (lane aibody2) ApplyLookAnim's tables (OVL2's, through VU0: `pose::LookTables::from_overlay`).
+    pub look_tables: Option<crate::pose::LookTables>,
 }
 
 impl Setup {
@@ -2418,6 +2468,7 @@ impl Setup {
                     .unwrap_or_default()
             },
             night: world.night_mission,
+            look_tables: crate::body::Vu0::new(&ovl.ftscore).and_then(|mut v| crate::pose::LookTables::from_overlay(&ovl.zsealetc, &mut v)),
         })
     }
 
@@ -2483,6 +2534,8 @@ impl Setup {
             aim_lim: Some(self.aim_lim),
             zoom_prefs: self.zoom_prefs,
             night: self.night,
+            look_tables: self.look_tables.as_ref(),
+            prone: crate::aipose::prone_script(&self.sets, &self.motion),
         }
     }
 }
