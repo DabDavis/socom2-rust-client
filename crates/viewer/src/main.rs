@@ -661,6 +661,25 @@ impl Scene {
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
         }
+        // (lane ai12) AI12_CAM=1: a DEBUG view, not the game's -- from above and behind the player, looking at the
+        // middle of the player and the followers (the walk still reads the game's camera, above); AI12_CAM_UP and
+        // AI12_CAM_BACK the eye's height and distance (default 120, 160 units)
+        if std::env::var_os("AI12_CAM").is_some() && !self.followers.is_empty() {
+            let pos: Vec<[f32; 3]> = std::iter::once(p.player.pos).chain(self.followers.iter().map(|f| f.play.player.pos)).collect();
+            let n = pos.len() as f32;
+            let c = pos.iter().fold([0.0f32; 3], |a, q| [a[0] + q[0] / n, a[1] + q[1] / n, a[2] + q[2] / n]);
+            let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let (up, back) = (env("AI12_CAM_UP", 120.0), env("AI12_CAM_BACK", 160.0));
+            // behind the centre along the player's facing (the node's row 2 points backward for a SEAL)
+            let r = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+            let f = r.map_or([0.0, 0.0, 1.0], |m| [m[8], 0.0, m[10]]);
+            let l = (f[0] * f[0] + f[2] * f[2]).sqrt().max(1e-6);
+            let eye = [c[0] + f[0] / l * back, c[1] + up, c[2] + f[2] / l * back];
+            if p.ticks % 60 == 0 {
+                eprintln!("[ai12] cam: centre {c:?} eye {eye:?} followers {:?}", self.followers.iter().map(|f| f.play.player.pos).collect::<Vec<_>>());
+            }
+            return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
+        }
         cam
     }
 
