@@ -377,6 +377,19 @@ pub struct Free {
     /// film's SetAiEnabled: `Film::ai_enabled`)
     pub snooze_time: f32,
     pub ai_enabled: bool,
+    /// Lane pworld12: the turrets and vehicles the load made (`sim::hookups::load`); `None`: not given -- the team
+    /// valves stay unknown
+    pub hookups: Option<Vec<Hookup>>,
+}
+
+/// Lane pworld12: a turret or vehicle the mission's load made (CTurret::LoadTurrets / CVehicle::LoadVehicles), as
+/// RefreshTeamValves counts it: its node's name, its team mask (the definition's, joined to 27 / 26), alive.
+#[derive(Clone, Debug)]
+pub struct Hookup {
+    pub name: Vec<u8>,
+    pub team: u32,
+    pub turret: bool,
+    pub alive: bool,
 }
 
 /// Lane ai8: what the follow reads of its master, the player (`Free::player_moved`), and each follower's state.
@@ -968,6 +981,15 @@ impl crate::mzanim::Mission {
 
     /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
     /// dynamics are released: the view then).
+    /// Lane pworld12: the turrets and vehicles the load made, given after `start_free` (CMission::LoadVehicles makes
+    /// them before the SEALs' last RefreshTeamValves): the team valves recomputed and known from here on.
+    pub fn set_hookups(&mut self, hookups: Vec<Hookup>) {
+        if let Some(f) = self.free.as_mut() {
+            refresh_team_valves(&mut self.z, &f.seals, &hookups);
+            f.hookups = Some(hookups);
+        }
+    }
+
     pub fn walk_camera(&self) -> Option<[f32; 16]> {
         self.nodes.named.get(&b"camera"[..]).copied()
     }
@@ -1582,23 +1604,55 @@ pub fn load_valves(z: &mut Zanim, seals: &[FreeSeal]) {
         let _ = z.valve_create(format!("{name}_valve_aware").as_bytes(), 2);
         z.set_valve(alive, 1);
     }
+    if seals.iter().any(|s| s.player) {
+        z.set_valve(player, 1);
+    }
+    // the SEALs' share only until the turrets and vehicles are given (`refresh_team_valves`): a test of a team valve
+    // refuses meanwhile (rec22v: aiteam_26 5, _27 2, _30 34 where the SEALs as made give 2, 0, 32)
+    let count = team_counts(seals, &[]);
+    for (i, &v) in teams.iter().enumerate() {
+        z.set_valve(v, count[i]);
+        z.unknown_valves.push((v, format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+    }
+}
+
+/// Lane pworld12: a SEAL's team mask as RefreshTeamValves reads it after the load: an AI SEAL on team 1 (the navy
+/// SEALs) joined team 26 by LoadVehicle's InitAiBrain (seal_ai.cpp, OVL2 0x573130: `m_team & 2` -> JoinTeam(26)).
+/// (FreeSeal's `team` stays the vehicles.rdr mask the other lanes read.)
+pub fn loaded_team(s: &FreeSeal) -> u32 {
+    if !s.player && s.team & 2 != 0 { s.team | 1 << 26 } else { s.team }
+}
+
+/// Lane pworld12: CMission::RefreshTeamValves' counts (fts_player.cpp, OVL1 0x2B23A0; offline): every live entity on
+/// each bit of its mask -- the SEALs (alive: the free loop computes no death) and the turrets and vehicles; the
+/// spawners' waiting list (none: M51's vehicles.rdr recycles no entry -- `sim::mstart::Outcome::Spawner`, said by the
+/// caller) adds nothing.
+pub fn team_counts(seals: &[FreeSeal], hookups: &[Hookup]) -> [i32; 32] {
     let mut count = [0i32; 32];
-    for s in seals {
-        if s.player {
-            z.set_valve(player, 1);
-        }
+    let masks = seals.iter().map(loaded_team).chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
+    for m in masks {
         for (i, c) in count.iter_mut().enumerate() {
-            if s.team & (1 << i) != 0 {
+            if m & (1 << i) != 0 {
                 *c += 1;
             }
         }
     }
-    // the SEALs' share only: the game's count adds every other live entity -- each turret (CTurret::Init: its
-    // definition's TEAM, then JoinTeam(27); veh_turret.cpp) and vehicle -- which this run does not make (rec22v:
-    // aiteam_26 5, _27 2, _30 34 where the SEALs give 2, 0, 32; the other 29 equal). So a test of any team valve
-    // refuses.
-    for (i, &v) in teams.iter().enumerate() {
-        z.set_valve(v, count[i]);
-        z.unknown_valves.push((v, format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+    count
+}
+
+/// Lane pworld12: RefreshTeamValves with the turrets and vehicles known: the 32 team valves set to `team_counts` (the
+/// valve made by load_valves; SetValue, so the look lists a change) and no longer unknown; `player_valve_alive` from
+/// the player's SEAL (alive). The game runs it at the load and on a SEAL's Destroy / ReCreate and the TEAM command,
+/// not each frame; the free loop computes no death, so the start's counts hold.
+pub fn refresh_team_valves(z: &mut Zanim, seals: &[FreeSeal], hookups: &[Hookup]) {
+    let count = team_counts(seals, hookups);
+    for (i, c) in count.iter().enumerate() {
+        let v = z.valve_create(format!("aiteam_{i:02}").as_bytes(), 2);
+        z.set_valve(v, *c);
+        z.unknown_valves.retain(|u| u.0 != v);
+    }
+    if seals.iter().any(|s| s.player) {
+        let p = z.valve_create(b"player_valve_alive", 2);
+        z.set_valve(p, 1);
     }
 }

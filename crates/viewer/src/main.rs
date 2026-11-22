@@ -1413,7 +1413,9 @@ impl Scene {
             if missing > 0 {
                 eprintln!("[ms] frame {}: {missing} particles' textures not in the manager's table", f.frame_number);
             }
-            self.pipe.particles = elems;
+            // (lane pworld12) MSTART_PARTICLES=none: the negative control -- no particle drawn, so a field whose
+            // particles are in view differs from the port's
+            self.pipe.particles = if std::env::var("MSTART_PARTICLES").is_ok_and(|v| v == "none") { vec![] } else { elems };
             // the sets' visible counts (the port's TestFOV: MSTART_VISIBLE=0 computes them here)
             self.pipe.set_visible = (!f.sets.is_empty() && std::env::var("MSTART_VISIBLE").map_or(true, |v| v != "0"))
                 .then(|| f.sets.iter().map(|s| s.visible).collect());

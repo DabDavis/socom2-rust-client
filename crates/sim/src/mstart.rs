@@ -44,7 +44,7 @@ pub struct Entry {
 }
 
 /// ParseTeams: an array of team numbers into a mask; a number outside 0-31 is the mask itself.
-fn parse_teams(v: Option<&Value>) -> u32 {
+pub fn parse_teams(v: Option<&Value>) -> u32 {
     let Some(v) = v.filter(|v| v.is_array()) else { return 0 };
     let mut mask = 0u32;
     for it in v.items() {

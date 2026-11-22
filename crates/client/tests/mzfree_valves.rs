@@ -7,6 +7,11 @@
 //! the record counts more on are the ones the turrets join (27 always: CTurret::Init's JoinTeam(27)) -- every team
 //! valve is marked unknown here. Negative control MZ_NC=valvesnone: no load valves (the record's Foreman_valve_alive 1
 //! missing).
+//!
+//! Lane pworld12: with the load's turrets and vehicles (`sim::hookups::load`: ai_turrets.rdr / ai_vehicles.rdr over the
+//! world) and InitAiBrain's JoinTeam(26), RefreshTeamValves (`client::mzfree::refresh_team_valves`) gives all 32 team
+//! valves equal and known. Negative controls MZ_NC=hooknone (no turrets: 27 and 30 differ) and MZ_NC=brainnone (no
+//! JoinTeam(26): 26 differs) -- each must fail.
 
 #[test]
 fn mzfree_valves() {
@@ -37,9 +42,32 @@ fn mzfree_valves() {
         .filter_map(|o| if let sim::mstart::Outcome::Placed(p) = o { Some(p) } else { None })
         .map(|p| client::mzfree::FreeSeal { name: p.name.clone(), team: p.teams, player: p.player, pos: p.pos, child: None, ai_params: None })
         .collect();
+    let nc = std::env::var("MZ_NC").unwrap_or_default();
+    let mut seals = seals;
+    if nc == "brainnone" {
+        // the control: InitAiBrain's join undone (a navy SEAL counted as an AI not on team 1)
+        for s in seals.iter_mut().filter(|s| !s.player) {
+            s.team &= !2;
+        }
+    }
     let mut zz = ui::exec::Zanim::default();
-    if !std::env::var("MZ_NC").is_ok_and(|v| v == "valvesnone") {
+    if nc != "valvesnone" {
         client::mzfree::load_valves(&mut zz, &seals);
+    }
+    // lane pworld12: the turrets and vehicles
+    let td = gamez::chars::read_rdr(&mut files, b"ai_turrets.rdr").map(|t| sim::hookups::defs(&t, b"TURRET")).expect("ai_turrets.rdr");
+    let vd = gamez::chars::read_rdr(&mut files, b"ai_vehicles.rdr").map(|v| sim::hookups::defs(&v, b"VEHICLE")).expect("ai_vehicles.rdr");
+    let mut eng = gamez::world::Engine::new();
+    let w = eng.load_world(&mut files, "m51").flatten().expect("the world");
+    let hookups: Vec<client::mzfree::Hookup> = if nc == "hooknone" {
+        vec![]
+    } else {
+        sim::hookups::load(&w.landmarks, &w.tree, &td, &vd).into_iter().map(|(name, team, turret)| client::mzfree::Hookup { name, team, turret, alive: true }).collect()
+    };
+    println!("turrets and vehicles: {:?}", hookups.iter().map(|h| (String::from_utf8_lossy(&h.name).into_owned(), format!("{:08x}", h.team))).collect::<Vec<_>>());
+    let unknown_before = zz.unknown_valves.len();
+    if nc != "valvesnone" {
+        client::mzfree::refresh_team_valves(&mut zz, &seals, &hookups);
     }
     let ours: Vec<(String, i32)> = zz.valves.iter().map(|v| (String::from_utf8_lossy(&v.name).into_owned(), v.value as i32)).collect();
     for d in present {
@@ -81,12 +109,11 @@ fn mzfree_valves() {
             if o == t {
                 same += 1;
             } else {
-                assert!(t > o, "{d}: {n} the record's {t} below the SEALs' {o}");
                 differ.push(i);
             }
         }
-        assert!(differ.contains(&27) || !block.iter().any(|x| x.0 == "aiteam_27" && x.1 > 0), "{d}: team 27 (the turrets') unexplained");
-        println!("{d}: {} SEAL valves in order; team valves {same} equal, the turrets' teams {differ:?} more in the record", theirs.len());
-        assert!(zz.unknown_valves.len() == 32, "every team valve unknown");
+        println!("{d}: {} SEAL valves in order; team valves {same} equal, differ {differ:?}", theirs.len());
+        assert!(differ.is_empty(), "{d}: team valves {differ:?} differ from the record");
+        assert!(unknown_before == 32 && zz.unknown_valves.is_empty(), "every team valve unknown before the hookups, known after");
     }
 }
