@@ -2,11 +2,12 @@
 //! port record (socom-port `tools/hud_record.sh`, the `[hd] M` lines -- every Add_Message, its queue,
 //! kind, centring, time, scale and text -- and on traced frames each queue's `[hd] Q` line, its
 //! backgrounds' and lines' leaves after it). The three queues are made as CHUD::Init makes them (Init
-//! over messages.rdr / small_messages.rdr / subtitles.rdr), the record's adds put in at their frames
-//! (before the frame's CHUD::Tick: the MESSAGE command runs in the scheduler), never ticked
-//! (CHUD::Tick's call binds to C2D's empty Tick), and drawn: every leaf compared field
-//! for field. Negative control: the queues ticked as fts_message.cpp's Tick is written. `HUD_REC` the record (default
-//! ~/.cache/socom-hud/hd3).
+//! over messages.rdr / small_messages.rdr / subtitles.rdr), the record's adds put in at their frames,
+//! ticked (C2DMessage_Q::Tick: virtual in r0001 -- lane hud5, decomp 017fac6c2) and drawn: every leaf
+//! compared field for field. (lane hud6) The queues' On / Off every frame from the record's `[hd] N` /
+//! `[hd] T` lines (`client::hud::Hud::on` / `off` / `owner_died`'s rules), held to its `[hd] Q` draws.
+//! Negative control: the queues never ticked (what the port's records before 017fac6c2 show). `HUD_REC`
+//! the record (default ~/.cache/socom-hud/hd6; hd1-hd5 were recorded with the devirtualised tick).
 use client::hudmsg::Queue;
 use std::collections::BTreeMap;
 use ui::hud::Leaf;
@@ -42,7 +43,16 @@ fn unescape(s: &str) -> Vec<u8> {
 /// A traced frame's queues: each queue's leaves (backgrounds, then lines) in draw order.
 type QFrame = BTreeMap<u64, Vec<Leaf>>;
 
-fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>) {
+/// A `[hd] N` (CHUD::On / Off) or `[hd] T` (after CHUD::Tick: data_00408F08 before, after) line.
+enum Ev {
+    On,
+    Off,
+    Ticked(bool, bool),
+}
+
+fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>, BTreeMap<u32, Vec<Ev>>) {
+    let mut evs: BTreeMap<u32, Vec<Ev>> = BTreeMap::new();
+    let mut pending = vec![];
     let mut adds: BTreeMap<u32, Vec<Add>> = BTreeMap::new();
     let mut frames: BTreeMap<u32, QFrame> = BTreeMap::new();
     let mut cur: Option<u32> = None;
@@ -77,6 +87,21 @@ fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>) {
                 }
             }
             "P" => q = None,
+            // keyed by the CHUD::Tick they come before: `[hd] T n` is the tick of our sim frame n - 1 (the
+            // record's frame counter, one past the sim's) -- an On / Off between T n-1 and T n comes before it
+            // (zVid's counter does not step with the ticks: the mission cameras' Off is numbered 2716, no
+            // Tick is, and CleanupCamera's On 2749 comes before Tick 2749)
+            "N" => {
+                let t: Vec<&str> = it.collect();
+                pending.push(if t[1] == "1" { Ev::On } else { Ev::Off });
+            }
+            "T" => {
+                let t: Vec<&str> = it.collect();
+                let f: u32 = t[0].parse().unwrap();
+                let e = evs.entry(f - 1).or_default();
+                e.append(&mut pending);
+                e.push(Ev::Ticked(t[1] == "1", t[2] == "1"));
+            }
             _ => match ui::hud::parse(kind, &mut it, l) {
                 // a queue's leaves: its backgrounds (theMission's) and its lines (the heap's)
                 Some(Leaf::Obj { space, off }) => {
@@ -104,7 +129,7 @@ fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>) {
             },
         }
     }
-    (adds, frames)
+    (adds, frames, evs)
 }
 
 fn same(a: &Leaf, b: &Leaf) -> bool {
@@ -129,13 +154,14 @@ struct Run {
     frames: usize,
     leaves: usize,
     differ: usize,
+    on_differ: usize,
     lines_seen: usize,
     first: Vec<String>,
 }
 
 fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
     let rec = sim::record::parse(log);
-    let (adds, frames) = parse(log);
+    let (adds, frames, evs) = parse(log);
     let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
@@ -158,7 +184,8 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
         })
         .collect();
     let start = sim::play::mission_start(&rec).expect("the mission's first ticked frame");
-    let mut out = Run { frames: 0, leaves: 0, differ: 0, lines_seen: 0, first: vec![] };
+    let mut out = Run { frames: 0, leaves: 0, differ: 0, on_differ: 0, lines_seen: 0, first: vec![] };
+    let mut alive = false;
     for f in &rec.frames[start..] {
         for a in adds.get(&f.frame_number).map(|v| v.as_slice()).unwrap_or(&[]) {
             if let Some((_, q)) = qs.iter_mut().find(|(o, _)| *o == a.queue) {
@@ -171,15 +198,40 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
         }
         let r = frames.get(&(f.frame_number + 1));
         for (off, q) in qs.iter_mut() {
-            // on while the record draws it -- Draw's `[hd] Q` line comes before its IsOn test, so a queue
-            // traced with no leaves is off (CHUD's On/Off of the queues is not modelled here: taken
-            // from the record, and held only on traced frames)
-            q.on = r.is_none_or(|r| r.get(off).is_some_and(|v| !v.is_empty()));
-            // CHUD::Tick's `theMission.m_messages.Tick(dT)` binds through hud_main.cpp's view of the
-            // class (no Tick declared) to C2D's empty inline one: no queue is ticked in r0001. The
-            // control ticks them as fts_message.cpp writes it.
+            // (lane hud6) CHUD::On / Off and the owner-died arm as the record's `[hd] N` / `[hd] T` lines
+            // say they ran this frame (`client::hud::Hud::on` / `off` / `owner_died`'s rules: m_messages
+            // on, m_messages3 on for a living owner; both off; the subtitles untouched) -- every frame,
+            // where the record's `[hd] Q` draws are only every third
+            if *off != 0x6a0 {
+                for e in evs.get(&f.frame_number).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    match *e {
+                        Ev::On if *off == 0x1c0 || alive => q.on = true,
+                        Ev::On => {}
+                        Ev::Off => q.on = false,
+                        Ev::Ticked(b, a) => {
+                            if b && !a {
+                                q.on = false;
+                            }
+                        }
+                    }
+                }
+            }
+            // held to the record's draws: Draw's `[hd] Q` line comes before its IsOn test, so a queue
+            // traced with no leaves is off
+            if let Some(d) = r.and_then(|r| r.get(off))
+                && d.is_empty() == q.on
+            {
+                out.on_differ += 1;
+            }
+            // CHUD::Tick's `theMission.m_messages.Tick(dT)` (C2DMessage_Q::Tick, virtual in r0001); the
+            // control (`ticked` false) never ticks them -- the port's records before decomp 017fac6c2
             if ticked {
                 q.tick(f.dt, &font);
+            }
+        }
+        for e in evs.get(&f.frame_number).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if let Ev::Ticked(_, a) = *e {
+                alive = a;
             }
         }
         let Some(r) = r else { continue };
@@ -191,7 +243,7 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
             out.lines_seen += q.lines.len();
             if ours.len() != theirs.len() {
                 out.differ += 1;
-                if out.first.len() < 4 {
+                if out.first.len() < 12 {
                     out.first.push(format!("frame {}: queue {off:x}: {} leaves ours, {} the record's; ours {ours:?} record {theirs:?}", f.frame_number, ours.len(), theirs.len()));
                 }
                 continue;
@@ -200,7 +252,7 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
                 out.leaves += 1;
                 if !same(a, b) {
                     out.differ += 1;
-                    if out.first.len() < 4 {
+                    if out.first.len() < 12 {
                         out.first.push(format!("frame {}: queue {off:x}: ours {a:?} record {b:?}", f.frame_number));
                     }
                 }
@@ -213,7 +265,7 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
 #[test]
 fn hud_messages() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd3"));
+    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd6"));
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
@@ -227,12 +279,13 @@ fn hud_messages() {
     // (the MESSAGE command's text is GetString(10089) / GetString(10041): the mission's own table,
     // m51LOC.rdr in run/locale/states/m51loc.zar of M51.ZDB -- `hud_strings` holds it to the record's
     // adds; the replay here takes the adds' text as recorded)
-    let r = run(&log, false, disc);
-    println!("{dir}: {} frames, {} leaves compared, {} differ, {} lines drawn; {:#?}", r.frames, r.leaves, r.differ, r.lines_seen, r.first);
-    let n = run(&log, true, oracle::disc().unwrap());
-    println!("negative control (the queues ticked as fts_message.cpp writes Tick): {} leaves compared, {} differ", n.leaves, n.differ);
+    let r = run(&log, true, disc);
+    println!("{dir}: {} frames, {} leaves compared, {} differ, {} on/off differ, {} lines drawn; {:#?}", r.frames, r.leaves, r.differ, r.on_differ, r.lines_seen, r.first);
+    let n = run(&log, false, oracle::disc().unwrap());
+    println!("negative control (the queues never ticked): {} leaves compared, {} differ", n.leaves, n.differ);
     assert!(r.frames > 0 && r.lines_seen > 0, "no message lines in the record");
     assert_eq!(r.differ, 0);
+    assert_eq!(r.on_differ, 0);
     assert!(n.differ > 0, "the control should differ");
 }
 
@@ -242,7 +295,7 @@ fn hud_messages() {
 #[test]
 fn hud_strings() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd3"));
+    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd6"));
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
