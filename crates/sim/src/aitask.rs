@@ -112,8 +112,14 @@ impl Consts {
 /// them; each one refuses the controller until something runs it).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-    /// CAiState::Signal(&m_stateStack, sig) (SetSleeping's 5 and 6)
+    /// CAiState::Signal(&m_stateStack, sig) (SetSleeping's 5 and 6): lane ai6 -- its own-stack part on a state
+    /// on top (OVL2 0x5F6FA0: the SEAL's m_signalled -- and, squad mode 2, its leader's --, SetTrigger(false)
+    /// twice, SetDesiredStance(2, 0, true): the body's m_desiredStance 2, the stance timer 0); the top state's
+    /// OnSignal is [`Effect::NodeActive`] or nothing (the follow's)
     StackSignal(i32),
+    /// lane ai6: the SEAL's node set active or not (CAiSSuspended::OnSignal(6): node->SetActive(false) -- a
+    /// suspended SEAL woken stays out of the world)
+    NodeActive(bool),
     /// CSealCtrlAi::AnimSignal(the running anim, signal) (ai::SIGNAL)
     AnimSignal { anim: String, signal: i32 },
     /// CSealUnit::GetUnitByTeam(team)->IssueCommand(seal, cmd) (ai::COMM)
@@ -212,6 +218,22 @@ impl Ctl {
         self.refused.get_or_insert(why);
     }
 
+    /// Lane ai6: the state stack a mission's AI SEAL has before its first frame (held by `tests/ai_created.rs` on
+    /// four records, every AI SEAL of m51): the creation's PopAll (`P * -1`: empty, m_c -1, m_10 0) and then one
+    /// push -- a Navy SEAL's FOLLOW (9: CSealUnit::Tick's m_a1 chain, IssueCommand(4)'s ClearAiState and
+    /// PushAiState(AI_STATE_FOLLOW, 0), seal_unit.cpp / seal_command.cpp) or anyone else's SCRIPT (1: ActivateEx's
+    /// PushAiState(AI_STATE_SCRIPT, 1) on the task's anim activated). The words func_005F7470 leaves
+    /// ([`crate::stack::Stack::update`], no group with cameras). Which push a SEAL gets is the caller's
+    /// (`navy`: IsNavySeal) -- the two callers themselves are not run here.
+    pub fn created_stack(navy: bool) -> crate::stack::Stack {
+        let mut st = crate::stack::Stack {
+            kinds: vec![if navy { crate::stack::FOLLOW } else { crate::stack::SCRIPT }],
+            ..Default::default()
+        };
+        st.update(false);
+        st
+    }
+
     /// `AiStateIs(kind)`, or `None` with the stack not known.
     pub fn state_is(&self, kind: i32) -> Option<bool> {
         self.stack.as_ref().map(|s| s.is(kind))
@@ -292,15 +314,30 @@ impl Ctl {
         // m_stamp.Reset(), UpdateEventMask(): the stamp's and the event mask's own words (not kept here)
     }
 
+    /// CAiState::Signal(&m_stateStack, sig, ai) (OVL2 0x5F7420 over 0x5F6FA0) for SetSleeping's 5 and 6. Lane ai6:
+    /// the two fall through the first switch (cases 0-4), then the own stack's part ([`Effect::StackSignal`]),
+    /// then the top state's OnSignal -- written for the follow (CAiSFollow::OnSignal 0x5FDF80: no case 5 or 6)
+    /// and the suspended state (0x5F1E40: 5 clears its m_nodeActive, 6 reads the node's and the target-list flags back
+    /// and shuts the node: `Effect::NodeActive(false)` -- its own words are read only by its pop, which this side
+    /// refuses with the state's words not kept). The script state's (0x5F3BA0: Pause/ResumeSequence of
+    /// get_aiseq(m_mode) on its m_58) and every other state's are refused.
     fn signal(&mut self, sig: i32) {
-        // CAiState::Signal over an empty stack does nothing
-        match &self.stack {
-            Some(s) if s.kinds.is_empty() => {}
-            Some(_) => {
-                self.effects.push(Effect::StackSignal(sig));
-                self.refuse(format!("CAiState::Signal({sig}) into the states (not run here)"));
-            }
-            None => self.refuse(format!("CAiState::Signal({sig}): the state stack is not computed")),
+        let top = match &self.stack {
+            // CAiState::Signal over an empty stack does nothing
+            Some(s) if s.kinds.is_empty() => return,
+            Some(s) => s.top(),
+            None => return self.refuse(format!("CAiState::Signal({sig}): the state stack is not computed")),
+        };
+        self.effects.push(Effect::StackSignal(sig));
+        match (top, sig) {
+            (crate::stack::FOLLOW, 5 | 6) => {}
+            (crate::stack::SUSPENDED, 5) => {}
+            (crate::stack::SUSPENDED, 6) => self.effects.push(Effect::NodeActive(false)),
+            (crate::stack::SCRIPT, _) => self.refuse(format!(
+                "CAiSScript::OnSignal({sig}): {} of the script's sequence (m_58, m_mode: the state's words not kept)",
+                if sig == 5 { "PauseSequence" } else { "ResumeSequence" }
+            )),
+            _ => self.refuse(format!("CAiState::Signal({sig}): state {top}'s OnSignal not written")),
         }
     }
 }
@@ -1120,4 +1157,32 @@ fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn H
     }
     *dt = 0.0;
     Ok(done)
+}
+
+#[cfg(test)]
+mod ai6_tests {
+    use super::*;
+
+    fn consts() -> Consts {
+        Consts { glance: 0.0, cqb: None, neg: Neg::default() }
+    }
+
+    #[test]
+    fn sleep_signals() {
+        let c = consts();
+        // a Navy SEAL following: SetSleeping(true) signals 5 into the follow (no case of its own)
+        let mut f = Ctl { stack: Some(Ctl::created_stack(true)), ..Default::default() };
+        f.set_sleeping(&c, true, Some(false));
+        assert!(f.refused.is_none() && f.asleep && !f.entity_on);
+        assert_eq!(f.effects, vec![Effect::StackSignal(5)]);
+        // a suspended SEAL woken: the node shut again
+        let mut s = Ctl { stack: Some(crate::stack::Stack { kinds: vec![18, 9], ..Default::default() }), asleep: true, ..Default::default() };
+        s.set_sleeping(&c, false, Some(false));
+        assert!(s.refused.is_none(), "{:?}", s.refused);
+        assert_eq!(s.effects, vec![Effect::StackSignal(6), Effect::NodeActive(false)]);
+        // a script on top: its sequence's pause not run here
+        let mut k = Ctl { stack: Some(Ctl::created_stack(false)), ..Default::default() };
+        k.set_sleeping(&c, true, Some(false));
+        assert!(k.refused.as_deref().is_some_and(|r| r.contains("PauseSequence")));
+    }
 }
