@@ -102,6 +102,15 @@ impl Free {
         self.ctls = self.seals.iter().map(|s| (!s.player).then(sim::aitask::Ctl::default)).collect();
         self.ai_consts = Some(c);
     }
+
+    /// Lane ai4: a SEAL's AI awake as the task commands left it (SETMODE's / COMM's / PARAM's SetSleeping: 0x264's
+    /// bit 8 clear) -- the viewer's `AiFrame::awake`. `None`: no AI (the player's), not set up, or the controller
+    /// refused (its words not the game's from then on).
+    pub fn ai_awake(&self, name: &[u8]) -> Option<bool> {
+        let i = self.seals.iter().position(|s| s.name == name)?;
+        let c = self.ctls.get(i)?.as_ref()?;
+        c.refused.is_none().then_some(!c.asleep)
+    }
 }
 
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
