@@ -61,6 +61,7 @@ pub mod step;
 pub mod stun;
 pub mod target;
 pub mod throw;
+pub mod seen;
 pub mod sight;
 pub mod snooze;
 pub mod tlist;

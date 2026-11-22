@@ -1,0 +1,150 @@
+//! Lane sense2: CSealCtrlAi::OnSetTargetVisible (seal_sensors.cpp, OVL2 0x5CA470) -- what a target
+//! seen or lost does to the target's flags and sighting time, and the requests it makes of the AI:
+//! the react test's callout ([`crate::airand::react`]: func_00605770 at once or by
+//! `SensorChance(0.25)`), a Navy SEAL's or the enemy's callout (EnemyCallout), the sighting counted,
+//! the rush/armed mark (0x400) and its sound (64), the AI's event reset, the AI's own target told,
+//! the alertness asked (SetAiAware(SPECIFIC, 0, aware) seen; SetAiAware(DIRECTION, 0, -1) lost) and,
+//! lost while it is the AI's own target, the event of kind 2 for `Rfloat(1, 3)` seconds.
+//!
+//! The flags: bit 1 (2) the ray's fresh sighting (`di ? diNonVolCount > 0 : true`), bit 8 (0x100) heard /
+//! seen once, bit 9 (0x200) visible, bit 10 (0x400) rushing or armed beyond 250, bit 11 (0x800) seen
+//! for longer than the AI's `target_delay` (cleared once lost for 5 s); `m_unk20` the clock at a fresh
+//! sighting (func_005750B0: theMission's clock).
+//!
+//! CSealCtrl::OnSetTargetVisible (the base, the player's and a non-AI's: OVL2 0x5CA170) is
+//! [`on_visible_base`]: bits 1 and 9, the squad told (message 0) of a seen enemy, and offline the
+//! hostage/escortee and turret anchors shown.
+
+use crate::airand::{React, ReactIn, ReactNeg, react};
+
+/// What the body reads besides the react test's inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SeenIn {
+    /// `di ? diNonVolCount > 0 : true`: the ray's non-volume hits (none given: fresh)
+    pub fresh: bool,
+    /// the target's team shares a bit with the AI's
+    pub friendly: bool,
+    /// the target is a SEAL (SensorSeal)
+    pub seal: bool,
+    /// the target SEAL's AI in AI_STATE_RUSH
+    pub rushing: bool,
+    /// the target SEAL's GetWeaponState (1: armed)
+    pub weapon_state: i32,
+    pub unk20: f32,
+    /// the AI's params' target_delay (character.rdr)
+    pub target_delay: f32,
+    /// the AI's own target is this one (`*m_67c == target.m_ent`)
+    pub current: bool,
+    /// Bit16(this) && NotBit17(this): sound 64 allowed
+    pub sound64: bool,
+}
+
+/// What the body did and asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SeenOut {
+    pub flags: u32,
+    pub unk20: f32,
+    /// the react test's outcome (seen, not before)
+    pub react: Option<React>,
+    /// EnemyCallout(target, player) (a Navy SEAL) or EnemyCallout(target, 0)
+    pub callout: Option<bool>,
+    /// m_stats.IncrTimesSeen(1) on the target SEAL
+    pub times_seen: bool,
+    /// PlayAiSound(64, 1.0, -1)
+    pub sound64: bool,
+    /// m_event.Initalize()
+    pub event_reset: bool,
+    /// the AI's target's OnSetVisible(seen)
+    pub own_visible: Option<bool>,
+    /// func_0060A6A0(mine, &target) at the end
+    pub own_update: bool,
+    /// SetAiAware(level, 0, time): (3 SPECIFIC, -1 at once near and unaware / 0) or (1 DIRECTION, -1)
+    pub aware: Option<(u32, f32)>,
+    /// SetAiEvent(2, Rfloat(1, 3), &target's place): one draw
+    pub lost_event: bool,
+}
+
+/// CSealCtrlAi::OnSetTargetVisible. `r` the react test's inputs (the W line's); `s` the rest. The
+/// react test's chance and the callouts' draws are the caller's ([`crate::airand`]); `chance` answers
+/// the 0.25 when the test reaches it (the aware time then 0, func_00605770 called when it comes up).
+pub fn on_visible(r: &ReactIn, s: &SeenIn, chance: impl FnOnce() -> bool) -> SeenOut {
+    let mut o = SeenOut { flags: r.flags, unk20: s.unk20, ..Default::default() };
+    let f = &mut o.flags;
+    if s.fresh {
+        *f |= 2;
+    } else {
+        *f &= !2;
+    }
+    let valid = r.tg.valid;
+    if r.visible {
+        let heard = *f & 0x100 != 0;
+        let mut aware = 0.0f32;
+        if *f & 0x200 == 0 {
+            if r.navy {
+                o.callout = Some(true);
+            } else {
+                let rx = react(&ReactIn { flags: *f, ..*r }, ReactNeg::default());
+                o.react = Some(rx);
+                match rx {
+                    React::Callout => aware = -1.0,
+                    React::Chance => {
+                        let _ = chance();
+                        aware = 0.0;
+                    }
+                    React::None => {}
+                }
+                o.callout = Some(false);
+            }
+            if s.seal && !s.friendly && !heard {
+                o.times_seen = true;
+            }
+            if *f & 0x400 == 0 && s.seal && !s.friendly {
+                if r.dist_sq < 62500.0 {
+                    if s.rushing {
+                        *f |= 0x400;
+                    }
+                } else if s.weapon_state == 1 {
+                    *f |= 0x400;
+                    o.sound64 = s.sound64;
+                }
+            }
+            *f |= 0x100;
+            o.event_reset = true;
+            o.unk20 = r.clock;
+            if s.current {
+                o.own_visible = Some(true);
+            }
+        }
+        if !(r.clock - o.unk20 <= s.target_delay) {
+            *f |= 0x800;
+        }
+        *f |= 0x200;
+        o.aware = Some((3, aware));
+        o.own_update = valid && s.current;
+    } else {
+        if *f & 0x200 != 0 {
+            if s.current && valid {
+                o.lost_event = true;
+                o.own_visible = Some(false);
+            }
+            o.aware = Some((1, -1.0));
+        }
+        if !(r.clock - o.unk20 <= 5.0) {
+            *f &= !0x800;
+        }
+        *f &= !0x200;
+        o.own_update = s.current;
+    }
+    o
+}
+
+/// CSealCtrl::OnSetTargetVisible's bits: 1 (2) fresh, 9 (0x200) visible.
+pub fn on_visible_base(flags: u32, fresh: bool, visible: bool) -> u32 {
+    let mut f = flags;
+    if fresh {
+        f |= 2;
+    } else {
+        f &= !2;
+    }
+    if visible { f | 0x200 } else { f & !0x200 }
+}
