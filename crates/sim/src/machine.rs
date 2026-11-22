@@ -102,6 +102,10 @@ pub struct Body {
     /// at PreTick from the record's last `d` pose (func_00596D60's, a run not posed).
     pub peeks_begun: u32,
     pub root_y_fed: Option<f32>,
+    /// (lane pplayer5) func_0059B440 stood the SEAL on its ground hit this tick (the branch that
+    /// also keeps the ground's normal in m_1344 and the polygon's inside bit: the caller's, who holds
+    /// the hit).
+    pub stood: bool,
 }
 
 /// The jump's and the fall's fields of `CZSealBody` (lane S8; the names the decomp's).
@@ -793,8 +797,9 @@ impl Body {
             f.m_alt = hit.0 + hit.1.ok_or("a landing on an altitude without a polygon (its material's foot offset)")?;
         }
         if !(f.m_1340 <= 0.001) || (f.m_alt <= hit.0 + dist && !(f.m_133c < 0.0)) {
-            // (the ground's normal kept and the polygon's inside flag: the step's)
+            // (the ground's normal kept and the polygon's inside flag: the caller's, `stood`)
             self.airborne = false;
+            self.stood = true;
         }
         Ok(())
     }
@@ -832,6 +837,7 @@ impl Body {
         }
         let grounded = !self.airborne;
         self.airborne = true;
+        self.stood = false;
         if let Some(h) = self.fall.alt_hit
             && !self.is_current(cx, cx.t("ClimbOver"))
         {

@@ -370,6 +370,11 @@ impl Scene {
         // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
             let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
+            // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
+            // until it has stood on a polygon flagged 26: the command refuses)
+            if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+                f.player_inside = p.player.inside;
+            }
             self.world_tick(dt, last);
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
@@ -2058,6 +2063,7 @@ fn main() {
                 kit.recoil
             );
         }
+        eprintln!("[play] m_inside (PLAYER_INDOORS) {:?}, m_1344 {:?}", p.player.inside, p.player.m_1344);
         eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
         s.world_report();
         print_times(&t, wall);

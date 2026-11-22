@@ -28,6 +28,8 @@ thread_local! {
     static CROSS_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The fire control (lane pplayer5): m_258's bit 0 fed clear at both reads (the shot withheld).
     static NO_FIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The ground control (lane pplayer5): m_1344 and m_inside not kept by func_0059B440's stand.
+    static NO_GROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
@@ -58,7 +60,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1", "p5-pstrafe-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -173,6 +175,18 @@ fn play_records() {
             let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
             println!("kit control (the kit not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the kit control's run agreed with the record");
+        }
+        // lane pplayer5's ground control: m_1344 not kept on a record whose ground normal changes
+        {
+            let mut ns = rec.frames.iter().filter_map(|f| f.phases[4].as_ref().and_then(|e| e.pq.as_ref()).map(|q| q.m_1344.map(f32::to_bits)));
+            let first = ns.next();
+            if ns.any(|x| Some(x) != first) {
+                NO_GROUND.with(|c| c.set(true));
+                let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+                NO_GROUND.with(|c| c.set(false));
+                println!("ground control (m_1344 held from the seed) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+                assert!(!ok, "the ground control's run agreed with the record");
+            }
         }
         // lane pplayer5's fire control: m_258's bit 0 fed clear on a record that pulls the trigger
         // (the shot withheld: its round, its kick) -- the run must differ
@@ -311,9 +325,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     };
     p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
+    p.ctl_no_ground_keep = NO_GROUND.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -542,6 +557,8 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         }
         if let Some(pq) = f.phases[4].as_ref().and_then(|e| e.pq.as_ref()) {
             cmp[21].check(n, bits(&p.body.firepos) == bits(&pq.firepos), || format!("{:?} the port's {:?}", p.body.firepos, pq.firepos));
+            // (lane pplayer5) m_1344, func_0059B440's stand's (was held from the seed)
+            cmp[30].check(n, bits(&p.m_1344) == bits(&pq.m_1344), || format!("{:?} the port's {:?}", p.m_1344, pq.m_1344));
         }
         if let (true, Some(l)) = (p.aim_on, f.aim.last()) {
             // (lane pplayer3) the aim as the frame's last aim call leaves it

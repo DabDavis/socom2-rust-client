@@ -305,6 +305,12 @@ pub struct Player {
     pub m258: bool,
     /// A negative control's switch (lane pplayer5): m_258's clears not applied.
     pub ctl_no_258_clear: bool,
+    /// (lane pplayer5) `m_inside` (bit 2 of 0x1060): the ground polygon's inside bit, kept by
+    /// func_0059B440's stand when the polygon is flagged 26 -- `None` until then (the seed's is not
+    /// traced). PLAYER_INDOORS reads it.
+    pub inside: Option<bool>,
+    /// A negative control's switch (lane pplayer5): m_1344 and m_inside not kept (the seed's held).
+    pub ctl_no_ground_keep: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -652,6 +658,8 @@ impl Player {
             ctl_ppt: 0,
             m258: prev.kit[3].as_ref().and_then(|k| k.trigger.as_ref()).is_none_or(|t| t.may_fire),
             ctl_no_258_clear: false,
+            inside: None,
+            ctl_no_ground_keep: false,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -992,6 +1000,7 @@ impl Player {
         s.fall.m_1344_y = self.m_1344[1];
         s.fall.vel_w = self.vel_w;
         s.fall.alt_hit = Some((self.alt.pos[1], foot));
+        s.stood = false;
         s.fall.carry = false;
         // (lane pplayer3) the weapon-up's weight this side's for Tick_0's item overlays (mrun's:
         // WeaponsTick in PreTick changed it)
@@ -1201,6 +1210,18 @@ impl Player {
             }
             _ => None,
         };
+        // (lane pplayer5) func_0059B440's stand (PostCheckDIDown, in the anim step) on m_last_altitude:
+        // not a SEAL's node -- m_1344 its normal and, a polygon flagged 26 (the flag word's bit 26),
+        // m_inside its bit 23 (PLAYER_INDOORS' answer)
+        if s.stood && !self.ctl_no_ground_keep {
+            if self.alt.flags == 0 {
+                return Err("func_0059B440's stand on a ground with no polygon (a SEAL's node or none: GetSeal not modelled)");
+            }
+            self.m_1344 = self.alt.norm;
+            if self.alt.flags & (1 << 26) != 0 {
+                self.inside = Some(self.alt.flags & (1 << 23) != 0);
+            }
+        }
         let ci = crate::step::CnpIn {
             pos: self.pos,
             f44,
@@ -1222,7 +1243,20 @@ impl Player {
             wall_ray,
             wall_tail,
             top_flags: top.flags as u32,
-            ws: self.ws.clone(),
+            // (lane pplayer5) the wall step's gates from this side's state where it holds them: the
+            // aim and fire points' nodes and m_curr_aimpos (the last UpdateAimParams', when the aim
+            // runs), m_wep_seq.Weight() (the kit's); m_interp1 still the seed's
+            ws: self.ws.clone().map(|mut w| {
+                if self.aim_on {
+                    w.aimpt = self.aim.aimpt;
+                    w.firept = self.aim.firept;
+                    w.aimpos = self.aim.aimpos;
+                }
+                if let Some(x) = s.wep_weight() {
+                    w.wep_weight = x;
+                }
+                w
+            }),
             firepos: s.firepos,
         };
         // (lane pplayer2) the push m_1350 run: in the air the world velocity's x and z are the push's
