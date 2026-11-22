@@ -164,6 +164,22 @@ fn cases(log: &str) -> (Vec<Case>, Vec<String>) {
     (out, imps)
 }
 
+/// Each posed SEAL's character type (`[sim] PN type <name>` the player's, `[ai] <id> PN type <name>` another's).
+fn pn_types(log: &str) -> std::collections::HashMap<u32, String> {
+    use std::io::BufRead;
+    let mut m = std::collections::HashMap::new();
+    for l in gamez::runlog::open(log).expect("the record").split(b'\n') {
+        let l = String::from_utf8_lossy(&l.unwrap()).into_owned();
+        let t: Vec<&str> = l.split_whitespace().collect();
+        if l.starts_with("[sim] PN type ") {
+            m.entry(2).or_insert(t[3].to_string());
+        } else if l.starts_with("[ai] ") && t.get(2) == Some(&"PN") && t.get(3) == Some(&"type") {
+            m.entry(t[1].parse().unwrap()).or_insert(t[4].to_string());
+        }
+    }
+    m
+}
+
 fn bits6(a: &[f32; 6]) -> [u32; 6] {
     a.map(|x| x.to_bits())
 }
@@ -264,6 +280,52 @@ fn damage_record() {
         ih += 1;
     }
     eprintln!("impacts: {} lines, {ih} bullets held", imps.len());
+
+    // HEALTH_PARAMS (character.rdr, `gamez::chars::parse_health`): each SEAL's first hit while whole (values at their
+    // maxima) against its type's (the PN line names it); a custom type (UiCharType*) named by the types it could be
+    if let Some(disc) = oracle::disc() {
+        let game = disc
+            .entries()
+            .iter()
+            .map(|e| e.path.to_ascii_lowercase())
+            .find(|p| p.ends_with("/m51.zdb"))
+            .expect("m51.zdb");
+        let mut files = gamez::files::Files::new(disc);
+        files.mount(Some(&game)).expect("the package");
+        let crdr = gamez::chars::read_rdr(&mut files, b"character.rdr").expect("character.rdr");
+        let chars = gamez::chars::Characters::open(&crdr, &mut gamez::chars::BodyIds::default());
+        let types = pn_types(&log);
+        let mut seen = std::collections::HashSet::new();
+        let (mut held, mut custom) = (0, 0);
+        for c in &cs {
+            if !seen.insert(c.v.id) || c.v.health.ffc != c.v.health.max {
+                continue;
+            }
+            let t = types.get(&c.v.id).expect("the SEAL's PN line");
+            let want = [c.v.health.ffc, c.v.health.armor, c.v.health.max];
+            match chars.find(t.as_bytes()) {
+                Some(i) => {
+                    let mut h = chars.types[i].health;
+                    // (the kit's vest, PostSetupItems: none of these SEALs carries item 201 / 202 -- their Wk lines)
+                    h[1][3] = h[1][3].max(0.0);
+                    assert_eq!(h, want, "SEAL {} type {t}: HEALTH_PARAMS", c.v.id);
+                    held += 1;
+                }
+                None => {
+                    let could: Vec<String> = chars
+                        .types
+                        .iter()
+                        .filter(|x| x.health == want)
+                        .map(|x| String::from_utf8_lossy(&x.name).into_owned())
+                        .collect();
+                    eprintln!("SEAL {} custom type {t}: HEALTH_PARAMS as {could:?}", c.v.id);
+                    assert!(!could.is_empty(), "SEAL {}: no type carries its health", c.v.id);
+                    custom += 1;
+                }
+            }
+        }
+        eprintln!("HEALTH_PARAMS: {held} SEALs held to their types, {custom} custom types matched");
+    }
 
     // the negative controls: each must break a line
     for k in 1..=4u8 {
