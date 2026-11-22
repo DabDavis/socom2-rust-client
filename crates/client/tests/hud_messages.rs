@@ -68,7 +68,14 @@ fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>) {
                 let time = it.next().unwrap().parse().unwrap();
                 let scale = f32::from_bits(u32::from_str_radix(it.next().unwrap(), 16).unwrap());
                 let t = &r[r.find('"').unwrap() + 1..r.len() - 1];
-                adds.entry(f).or_default().push(Add { queue, ty, centered, time, scale, text: unescape(t) });
+                adds.entry(f).or_default().push(Add {
+                    queue,
+                    ty,
+                    centered,
+                    time,
+                    scale,
+                    text: unescape(t),
+                });
             }
             "Q" => {
                 q = Some(u64::from_str_radix(it.next().unwrap(), 16).unwrap());
@@ -110,16 +117,106 @@ fn parse(log: &str) -> (BTreeMap<u32, Vec<Add>>, BTreeMap<u32, QFrame>) {
 fn same(a: &Leaf, b: &Leaf) -> bool {
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     match (a, b) {
-        (Leaf::Poly { on, flags, prim, rgb, uv, vertex, texture }, Leaf::Poly { on: o2, flags: f2, prim: p2, rgb: r2, uv: u2, vertex: v2, texture: t2 }) => {
-            (on, flags & 0x4C, prim, bits(rgb.as_flattened()), bits(uv.as_flattened()), bits(vertex.as_flattened()), texture)
-                == (o2, f2 & 0x4C, p2, bits(r2.as_flattened()), bits(u2.as_flattened()), bits(v2.as_flattened()), t2)
+        (
+            Leaf::Poly {
+                on,
+                flags,
+                prim,
+                rgb,
+                uv,
+                vertex,
+                texture,
+            },
+            Leaf::Poly {
+                on: o2,
+                flags: f2,
+                prim: p2,
+                rgb: r2,
+                uv: u2,
+                vertex: v2,
+                texture: t2,
+            },
+        ) => {
+            (
+                on,
+                flags & 0x4C,
+                prim,
+                bits(rgb.as_flattened()),
+                bits(uv.as_flattened()),
+                bits(vertex.as_flattened()),
+                texture,
+            ) == (
+                o2,
+                f2 & 0x4C,
+                p2,
+                bits(r2.as_flattened()),
+                bits(u2.as_flattened()),
+                bits(v2.as_flattened()),
+                t2,
+            )
         }
         (
-            Leaf::Str { on, flags, num_chars, font, pos, scale, scale2, off, color, centered, first_char, charwidth: _, length, text, .. },
-            Leaf::Str { on: o2, flags: f2, num_chars: n2, font: fo2, pos: p2, scale: s2, scale2: ss2, off: of2, color: c2, centered: ce2, first_char: fc2, length: l2, text: t2, .. },
+            Leaf::Str {
+                on,
+                flags,
+                num_chars,
+                font,
+                pos,
+                scale,
+                scale2,
+                off,
+                color,
+                centered,
+                first_char,
+                charwidth: _,
+                length,
+                text,
+                ..
+            },
+            Leaf::Str {
+                on: o2,
+                flags: f2,
+                num_chars: n2,
+                font: fo2,
+                pos: p2,
+                scale: s2,
+                scale2: ss2,
+                off: of2,
+                color: c2,
+                centered: ce2,
+                first_char: fc2,
+                length: l2,
+                text: t2,
+                ..
+            },
         ) => {
-            (on, flags & 0x4C, num_chars, font, bits(pos), bits(&[*scale, *scale2]), bits(off), bits(color), centered, first_char, length.to_bits(), text)
-                == (o2, f2 & 0x4C, n2, fo2, bits(p2), bits(&[*s2, *ss2]), bits(of2), bits(c2), ce2, fc2, l2.to_bits(), t2)
+            (
+                on,
+                flags & 0x4C,
+                num_chars,
+                font,
+                bits(pos),
+                bits(&[*scale, *scale2]),
+                bits(off),
+                bits(color),
+                centered,
+                first_char,
+                length.to_bits(),
+                text,
+            ) == (
+                o2,
+                f2 & 0x4C,
+                n2,
+                fo2,
+                bits(p2),
+                bits(&[*s2, *ss2]),
+                bits(of2),
+                bits(c2),
+                ce2,
+                fc2,
+                l2.to_bits(),
+                t2,
+            )
         }
         _ => false,
     }
@@ -136,7 +233,12 @@ struct Run {
 fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
     let rec = sim::record::parse(log);
     let (adds, frames) = parse(log);
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
@@ -158,7 +260,13 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
         })
         .collect();
     let start = sim::play::mission_start(&rec).expect("the mission's first ticked frame");
-    let mut out = Run { frames: 0, leaves: 0, differ: 0, lines_seen: 0, first: vec![] };
+    let mut out = Run {
+        frames: 0,
+        leaves: 0,
+        differ: 0,
+        lines_seen: 0,
+        first: vec![],
+    };
     for f in &rec.frames[start..] {
         for a in adds.get(&f.frame_number).map(|v| v.as_slice()).unwrap_or(&[]) {
             if let Some((_, q)) = qs.iter_mut().find(|(o, _)| *o == a.queue) {
@@ -185,14 +293,21 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
         let Some(r) = r else { continue };
         out.frames += 1;
         for (off, q) in qs.iter_mut() {
-            let Some(theirs) = r.get(off).filter(|v| !v.is_empty()) else { continue };
+            let Some(theirs) = r.get(off).filter(|v| !v.is_empty()) else {
+                continue;
+            };
             let mut ours = vec![];
             q.draw("font_text_01", &mut ours);
             out.lines_seen += q.lines.len();
             if ours.len() != theirs.len() {
                 out.differ += 1;
                 if out.first.len() < 4 {
-                    out.first.push(format!("frame {}: queue {off:x}: {} leaves ours, {} the record's; ours {ours:?} record {theirs:?}", f.frame_number, ours.len(), theirs.len()));
+                    out.first.push(format!(
+                        "frame {}: queue {off:x}: {} leaves ours, {} the record's; ours {ours:?} record {theirs:?}",
+                        f.frame_number,
+                        ours.len(),
+                        theirs.len()
+                    ));
                 }
                 continue;
             }
@@ -201,7 +316,8 @@ fn run(log: &str, ticked: bool, disc: iso::Iso) -> Run {
                 if !same(a, b) {
                     out.differ += 1;
                     if out.first.len() < 4 {
-                        out.first.push(format!("frame {}: queue {off:x}: ours {a:?} record {b:?}", f.frame_number));
+                        out.first
+                            .push(format!("frame {}: queue {off:x}: ours {a:?} record {b:?}", f.frame_number));
                     }
                 }
             }
@@ -219,7 +335,11 @@ fn hud_messages() {
         return;
     };
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_messages: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
+        assert_eq!(
+            std::env::var("SIM_ALLOW_SKIP").as_deref(),
+            Ok("1"),
+            "hud_messages: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
+        );
         println!("SKIP: no {dir}/run.log");
         return;
     };
@@ -228,9 +348,15 @@ fn hud_messages() {
     // m51LOC.rdr in run/locale/states/m51loc.zar of M51.ZDB -- `hud_strings` holds it to the record's
     // adds; the replay here takes the adds' text as recorded)
     let r = run(&log, false, disc);
-    println!("{dir}: {} frames, {} leaves compared, {} differ, {} lines drawn; {:#?}", r.frames, r.leaves, r.differ, r.lines_seen, r.first);
+    println!(
+        "{dir}: {} frames, {} leaves compared, {} differ, {} lines drawn; {:#?}",
+        r.frames, r.leaves, r.differ, r.lines_seen, r.first
+    );
     let n = run(&log, true, oracle::disc().unwrap());
-    println!("negative control (the queues ticked as fts_message.cpp writes Tick): {} leaves compared, {} differ", n.leaves, n.differ);
+    println!(
+        "negative control (the queues ticked as fts_message.cpp writes Tick): {} leaves compared, {} differ",
+        n.leaves, n.differ
+    );
     assert!(r.frames > 0 && r.lines_seen > 0, "no message lines in the record");
     assert_eq!(r.differ, 0);
     assert!(n.differ > 0, "the control should differ");
@@ -248,23 +374,46 @@ fn hud_strings() {
         return;
     };
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_strings: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
+        assert_eq!(
+            std::env::var("SIM_ALLOW_SKIP").as_deref(),
+            Ok("1"),
+            "hud_strings: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
+        );
         println!("SKIP: no {dir}/run.log");
         return;
     };
     let log = String::from_utf8_lossy(&log);
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut tables = ui::loc::Tables::default();
     tables.load(&mut files, "HudC", 0);
     let control = tables.string(10089).to_vec();
     tables.load(&mut files, "m51", 0);
-    let z = files.open("run/sp/m51/readerm.zar").and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).expect("readerm.zar");
-    let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create).expect("mission.rdr");
+    let z = files
+        .open("run/sp/m51/readerm.zar")
+        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+        .expect("readerm.zar");
+    let m = z
+        .root
+        .find(b"mission.rdr")
+        .and_then(|k| z.fetch(k))
+        .and_then(gamez::rdr::create)
+        .expect("mission.rdr");
     let extra: Vec<String> = gamez::rdr::findtag(&m, b"ExtraStringTables")
         .and_then(|f| f.value())
-        .map(|l| l.items().iter().filter_map(|i| i.string()).map(|b| String::from_utf8_lossy(b).into_owned()).collect())
+        .map(|l| {
+            l.items()
+                .iter()
+                .filter_map(|i| i.string())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect()
+        })
         .unwrap_or_default();
     for n in &extra {
         tables.load(&mut files, n, 0);
@@ -277,7 +426,12 @@ fn hud_strings() {
         .filter_map(|r| r.split_once(" \"").map(|(_, t)| t.trim_end_matches('"').to_string()))
         .collect();
     let ours = [tables.string(10089), tables.string(10041)].map(|b| String::from_utf8_lossy(b).into_owned());
-    println!("{dir}: extra tables {extra:?}; GetString 10089 {:?}, 10041 {:?}; the record's adds {adds:?}; control (HudC alone) {:?}", ours[0], ours[1], String::from_utf8_lossy(&control));
+    println!(
+        "{dir}: extra tables {extra:?}; GetString 10089 {:?}, 10041 {:?}; the record's adds {adds:?}; control (HudC alone) {:?}",
+        ours[0],
+        ours[1],
+        String::from_utf8_lossy(&control)
+    );
     assert!(!adds.is_empty(), "no MESSAGE adds in the record");
     assert_eq!(adds, ours.to_vec());
     assert_eq!(control, b"(UNLOCALIZED)");

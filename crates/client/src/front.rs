@@ -107,7 +107,9 @@ impl Front {
         let mut tx = TexMgr::new(&eng.assets, None).map_err(|e| format!("the texture manager: {e:?}"))?;
         // ZuiInit; uisk referenced and hooked up; the font library referenced
         for (name, hook) in [(&b"ui/assetlib/uisk"[..], true), (b"common/assetlib/font", false)] {
-            let l = eng.lib_ref(&mut files, name).ok_or_else(|| format!("the library {}", String::from_utf8_lossy(name)))?;
+            let l = eng
+                .lib_ref(&mut files, name)
+                .ok_or_else(|| format!("the library {}", String::from_utf8_lossy(name)))?;
             if l == tx.m.lib_count() {
                 tx.m.add_lib(&eng.assets, l).map_err(|e| format!("{e:?}"))?;
             }
@@ -155,7 +157,9 @@ impl Front {
             libs.push(b"common/assetlib/font".to_vec());
         }
         for (k, name) in libs.iter().enumerate() {
-            let Some(l) = self.eng.lib_ref(&mut self.files, name) else { continue };
+            let Some(l) = self.eng.lib_ref(&mut self.files, name) else {
+                continue;
+            };
             let m = tm(pipe);
             if l == m.lib_count() {
                 m.add_lib(&self.eng.assets, l).map_err(|e| format!("{e:?}"))?;
@@ -185,7 +189,9 @@ impl Front {
                 return Err("a model named by a UI variable".into());
             }
             let Some(at) = self.eng.assets.find_model(&m.model) else { continue };
-            let Some(mut node) = self.eng.assets.instance_of(at) else { continue };
+            let Some(mut node) = self.eng.assets.instance_of(at) else {
+                continue;
+            };
             let mut mx = node.matrix();
             mx[12] = 320.0 + m.azimuth;
             mx[13] = m.elev;
@@ -218,7 +224,11 @@ impl Front {
                     }
                     let f = n.flags();
                     let on = menu.nodes[*k].active;
-                    n.set_flags(if on { f | gamez::node::F_ACTIVE } else { f & !gamez::node::F_ACTIVE });
+                    n.set_flags(if on {
+                        f | gamez::node::F_ACTIVE
+                    } else {
+                        f & !gamez::node::F_ACTIVE
+                    });
                 }
             });
             if moved {
@@ -356,7 +366,11 @@ fn descendant_visuals(n: &mut gamez::node::Node) -> bool {
     }
     let has = !n.visuals.is_empty() || any;
     let f = n.flags();
-    n.set_flags(if has { f | gamez::node::F_HAS_VISUALS } else { f & !gamez::node::F_HAS_VISUALS });
+    n.set_flags(if has {
+        f | gamez::node::F_HAS_VISUALS
+    } else {
+        f & !gamez::node::F_HAS_VISUALS
+    });
     has
 }
 
@@ -371,7 +385,11 @@ fn font_of(fonts: &Value, assets: &gamez::world::Assets, cache: &FontCache, face
         let (l, i) = ((id >> 16) as usize, (id & 0xFFFF) as usize);
         Some(FontTex::from_texture(&assets.libs[l].textures[i], assets.libs[l].texdata.get(i)?))
     };
-    cache.borrow_mut().entry(face.to_vec()).or_insert_with(|| Font::load(fonts, face, &tex)).clone()
+    cache
+        .borrow_mut()
+        .entry(face.to_vec())
+        .or_insert_with(|| Font::load(fonts, face, &tex))
+        .clone()
 }
 
 /// `PrepTexture`'s test: a loaded library holds the texture.

@@ -100,9 +100,23 @@ fn main() {
     p.gs.rasterize = true;
     let tm = client::textures::TexMgr::new(&e.assets, boundary).unwrap();
     p.set_textures(Box::new(tm), &e.assets);
-    let ctl = if control == 0 { gamez::chars::Control::Player } else { gamez::chars::Control::Ai };
-    let placed = client::seals::spawn(&mut cast, &mut e.assets, &mut w, &mut [&mut p], ty_i, b"charpic", ctl, &m, (!anim.is_empty()).then(|| (anim.as_bytes(), t)))
-        .expect("spawned");
+    let ctl = if control == 0 {
+        gamez::chars::Control::Player
+    } else {
+        gamez::chars::Control::Ai
+    };
+    let placed = client::seals::spawn(
+        &mut cast,
+        &mut e.assets,
+        &mut w,
+        &mut [&mut p],
+        ty_i,
+        b"charpic",
+        ctl,
+        &m,
+        (!anim.is_empty()).then(|| (anim.as_bytes(), t)),
+    )
+    .expect("spawned");
     let differ = placed
         .seal
         .parts
@@ -131,5 +145,9 @@ fn main() {
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);
     e.write_header().unwrap().write_image_data(&rgb2).unwrap();
-    eprintln!("this side -> {} ({})", path.display(), if same { "the same picture" } else { "DIFFERS from the port's" });
+    eprintln!(
+        "this side -> {} ({})",
+        path.display(),
+        if same { "the same picture" } else { "DIFFERS from the port's" }
+    );
 }

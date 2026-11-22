@@ -77,7 +77,11 @@ fn parse_anchor(l: &str) -> Option<Ev> {
     if let Some(r) = l.strip_prefix("[ms] Zr ") {
         let w: Vec<&str> = r.split(' ').collect();
         let (d, s) = anchor(w.get(1)?, w.get(2)?)?;
-        return Some(Ev::Anchor { d, s, px: Some(w.get(3)?.parse().ok()?) });
+        return Some(Ev::Anchor {
+            d,
+            s,
+            px: Some(w.get(3)?.parse().ok()?),
+        });
     }
     None
 }
@@ -170,7 +174,10 @@ pub fn stream_log_if(path: &std::path::Path, need_ai: bool) -> std::io::Result<(
                 rc.anchors.0 += 1;
             } else {
                 rc.anchors.1 += 1;
-                bad(&mut rc, format!("anchor {k}: draw {cnt} state {st:016x} here, {d} {s:016x} the record's"));
+                bad(
+                    &mut rc,
+                    format!("anchor {k}: draw {cnt} state {st:016x} here, {d} {s:016x} the record's"),
+                );
                 (cnt, st) = (d, s);
             }
             let mut g = gaps.get(k).copied().unwrap_or(0);
@@ -239,7 +246,11 @@ impl AiDraws {
 /// The AI's AttackTick draws of a record carrying the AI's trace (`PLAT_AI_TRACE=1`: the `[ai] At`
 /// lines), None on one without. The model is `sim::airand::frame_draws` with the gate (`gate`), or
 /// with `neg` set `check_gate` under those switches (the negative controls).
-pub fn load(path: &std::path::Path, gate: Option<&sim::airand::GateCtx>, neg: Option<sim::airand::Neg>) -> std::io::Result<Option<AiDraws>> {
+pub fn load(
+    path: &std::path::Path,
+    gate: Option<&sim::airand::GateCtx>,
+    neg: Option<sim::airand::Neg>,
+) -> std::io::Result<Option<AiDraws>> {
     let (log, recon) = stream_log_if(path, true)?;
     if recon.at.is_empty() {
         return Ok(None);
@@ -251,7 +262,11 @@ pub fn load(path: &std::path::Path, gate: Option<&sim::airand::GateCtx>, neg: Op
             a.frames = fd.len();
             fd.into_iter().flat_map(|f| f.ticks).collect()
         }
-        Some(n) => sim::airand::check_gate(&log, n, gate).tick_draws.into_iter().filter(|t| t.ours + t.fed > 0).collect(),
+        Some(n) => sim::airand::check_gate(&log, n, gate)
+            .tick_draws
+            .into_iter()
+            .filter(|t| t.ours + t.fed > 0)
+            .collect(),
     };
     drop(log);
     // every At line of the record (nd), the model's draws at its place (a tick the model gives no draw
@@ -264,12 +279,18 @@ pub fn load(path: &std::path::Path, gate: Option<&sim::airand::GateCtx>, neg: Op
     at.sort_by_key(|x| (x.0, std::cmp::Reverse(x.1)));
     let mut last = None;
     for (start, n) in at {
-        let (ours, fed, frame, id) = if last == Some(start) { (0, 0, 0, 0) } else { model.remove(&start).unwrap_or((0, 0, 0, 0)) };
+        let (ours, fed, frame, id) = if last == Some(start) {
+            (0, 0, 0, 0)
+        } else {
+            model.remove(&start).unwrap_or((0, 0, 0, 0))
+        };
         last = Some(start);
         if ours + fed != n {
             a.nd_diff += 1;
             if a.nd_first_diff.is_none() {
-                a.nd_first_diff = Some(format!("frame {frame} seal {id} at draw {start}: the model's {ours} + {fed} fed, the record's nd {n}"));
+                a.nd_first_diff = Some(format!(
+                    "frame {frame} seal {id} at draw {start}: the model's {ours} + {fed} fed, the record's nd {n}"
+                ));
             }
         }
         a.ticks.push(Tick { start, nd: n, ours, fed });
@@ -288,7 +309,12 @@ pub fn load(path: &std::path::Path, gate: Option<&sim::airand::GateCtx>, neg: Op
 
 /// [`load`] for M51 with the firing path's gate (`GateConsts` from the zsealetc overlay, M51's AI
 /// maps); `neg` as [`load`]'s. None where the gate cannot be built or the record has no AI trace.
-pub fn load_m51(path: &std::path::Path, files: &mut gamez::files::Files, zsealetc: &overlay::Overlay, neg: Option<sim::airand::Neg>) -> Option<AiDraws> {
+pub fn load_m51(
+    path: &std::path::Path,
+    files: &mut gamez::files::Files,
+    zsealetc: &overlay::Overlay,
+    neg: Option<sim::airand::Neg>,
+) -> Option<AiDraws> {
     let k = sim::airand::GateConsts::new(zsealetc)?;
     let maps = sim::aimap::AiMaps::load(files, "m51", zsealetc).ok()?;
     let gc = sim::airand::GateCtx { k, maps: &maps };

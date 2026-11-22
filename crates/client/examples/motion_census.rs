@@ -2,15 +2,28 @@
 //! sets (the maps' mzanim.zar, run/czanim.zar, the UI's), each OBJECT_MOTION command's flag word (`motion_census`; FLAG=0x20000 lists the commands with it).
 fn main() {
     let disc = oracle::disc().expect("disc");
-    let want: u32 = std::env::var("FLAG").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0x20000);
-    let zdbs: Vec<String> = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).filter(|p| p.ends_with(".zdb")).collect();
+    let want: u32 = std::env::var("FLAG")
+        .ok()
+        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0x20000);
+    let zdbs: Vec<String> = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .filter(|p| p.ends_with(".zdb"))
+        .collect();
     let mut by_flag = std::collections::BTreeMap::<u32, usize>::new();
     let mut seen = std::collections::HashSet::new();
     let (mut loaded, mut cmds) = (0usize, 0usize);
     let mut files = gamez::files::Files::new(disc);
     for z in &zdbs {
         let Some(pk) = files.mount(Some(z)) else { continue };
-        let names: Vec<String> = pk.entries.iter().map(|e| String::from_utf8_lossy(&e.name).to_ascii_lowercase()).filter(|n| n.ends_with(".zar")).collect();
+        let names: Vec<String> = pk
+            .entries
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.name).to_ascii_lowercase())
+            .filter(|n| n.ends_with(".zar"))
+            .collect();
         for path in names {
             if !seen.insert(path.clone()) {
                 continue;
@@ -42,5 +55,8 @@ fn main() {
             }
         }
     }
-    println!("{} archives, {loaded} loaded as ZAnim sets; {cmds} OBJECT_MOTION commands by flags: {by_flag:x?}", seen.len());
+    println!(
+        "{} archives, {loaded} loaded as ZAnim sets; {cmds} OBJECT_MOTION commands by flags: {by_flag:x?}",
+        seen.len()
+    );
 }

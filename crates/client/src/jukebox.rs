@@ -61,7 +61,15 @@ pub struct Seq {
 impl Seq {
     pub fn new(name: String, entries: Vec<Entry>) -> Seq {
         let n = entries.len();
-        Seq { name, entries, current: -1, done: false, fading: false, timers: vec![0.0; n], voices: vec![None; n] }
+        Seq {
+            name,
+            entries,
+            current: -1,
+            done: false,
+            fading: false,
+            timers: vec![0.0; n],
+            voices: vec![None; n],
+        }
     }
 
     /// `CSndSequenceEntry::Tick`.
@@ -155,7 +163,12 @@ impl Seq {
     /// whether it holds a voice.
     pub fn current_entry(&self) -> Option<(bool, f32, f32, bool)> {
         let i = usize::try_from(self.current).ok().filter(|&i| i < self.entries.len())?;
-        Some((self.entries[i].sound.is_some(), self.timers[i], self.entries[i].pause, self.voices[i].is_some()))
+        Some((
+            self.entries[i].sound.is_some(),
+            self.timers[i],
+            self.entries[i].pause,
+            self.voices[i].is_some(),
+        ))
     }
 }
 
@@ -188,7 +201,14 @@ impl Jukebox {
             let n = playlists[m].len();
             vec![1.0f32 / n as f32; n]
         });
-        Jukebox { stopped: true, current: -1, queued_mode: -1, playlists, weights, ..Default::default() }
+        Jukebox {
+            stopped: true,
+            current: -1,
+            queued_mode: -1,
+            playlists,
+            weights,
+            ..Default::default()
+        }
     }
 
     fn seq(&mut self) -> Option<&mut Seq> {
@@ -395,20 +415,31 @@ pub fn playlists(rdr: &gamez::rdr::Value) -> Result<[Vec<Seq>; 4], String> {
         }
     };
     let find = |v: &[gamez::rdr::Value], tag: &str| -> Option<gamez::rdr::Value> {
-        let k = v.iter().position(|x| matches!(&x.data, Data::Str(s) if s.eq_ignore_ascii_case(tag.as_bytes())))?;
+        let k = v
+            .iter()
+            .position(|x| matches!(&x.data, Data::Str(s) if s.eq_ignore_ascii_case(tag.as_bytes())))?;
         v.get(k + 1).cloned()
     };
     let top = items(rdr);
     let jb = find(&top, "JUKEBOX").ok_or("no JUKEBOX")?;
     let jb = items(&jb);
     let mut out: [Vec<Seq>; 4] = Default::default();
-    for (m, tag) in ["STEALTH_MUSIC", "FIGHT_MUSIC", "MED_FIGHT_MUSIC", "HEAVY_FIGHT_MUSIC"].iter().enumerate() {
+    for (m, tag) in ["STEALTH_MUSIC", "FIGHT_MUSIC", "MED_FIGHT_MUSIC", "HEAVY_FIGHT_MUSIC"]
+        .iter()
+        .enumerate()
+    {
         let Some(list) = find(&jb, tag) else { continue };
         for s in items(&list) {
             let it = items(&s);
             let name = find(&it, "SEQ_NAME")
                 .and_then(|v| items(&v).first().cloned())
-                .and_then(|v| if let Data::Str(t) = v.data { Some(String::from_utf8_lossy(&t).into_owned()) } else { None })
+                .and_then(|v| {
+                    if let Data::Str(t) = v.data {
+                        Some(String::from_utf8_lossy(&t).into_owned())
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_default();
             let mut entries = vec![];
             for item in it.iter().skip(2) {
@@ -422,8 +453,18 @@ pub fn playlists(rdr: &gamez::rdr::Value) -> Result<[Vec<Seq>; 4], String> {
                     },
                     None => 0.0,
                 };
-                let sound = val("SNDNAME").and_then(|v| if let Data::Str(t) = v.data { Some(String::from_utf8_lossy(&t).into_owned()) } else { None });
-                entries.push(Entry { name: sound.clone(), sound, pause });
+                let sound = val("SNDNAME").and_then(|v| {
+                    if let Data::Str(t) = v.data {
+                        Some(String::from_utf8_lossy(&t).into_owned())
+                    } else {
+                        None
+                    }
+                });
+                entries.push(Entry {
+                    name: sound.clone(),
+                    sound,
+                    pause,
+                });
             }
             out[m].push(Seq::new(name, entries));
         }
@@ -500,7 +541,7 @@ pub fn sound_list(files: &mut gamez::files::Files, db: &str) -> Result<SoundList
 }
 
 pub fn sound_list_of(rdr: &gamez::rdr::Value, db: &str) -> Result<SoundList, String> {
-    use gamez::rdr::{findtag, Found, Value};
+    use gamez::rdr::{Found, Value, findtag};
     let found = |v: &Value, tag: &str| -> Result<Option<Value>, String> {
         match findtag(v, tag.as_bytes()) {
             None => Ok(None),
@@ -539,7 +580,9 @@ pub fn sound_list_of(rdr: &gamez::rdr::Value, db: &str) -> Result<SoundList, Str
             m
         };
         for r in set.items() {
-            let h = r.item(0).ok_or_else(|| format!("{bank}: a record that is not an array (LoadCSnd's Item(0) is null)"))?;
+            let h = r
+                .item(0)
+                .ok_or_else(|| format!("{bank}: a record that is not an array (LoadCSnd's Item(0) is null)"))?;
             let hash = match h.string() {
                 Some(s) => gamez::crc::crc32_string(s),
                 None => h.int() as u32,
@@ -560,7 +603,11 @@ pub fn sound_list_of(rdr: &gamez::rdr::Value, db: &str) -> Result<SoundList, Str
     let groups: &[&str] = if db.as_bytes().get(1) == Some(&b'p') {
         &["MULTI", "HOSTAGE"]
     } else {
-        let n: i32 = db.get(1..).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let n: i32 = db
+            .get(1..)
+            .map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
         match n {
             51 => &["HQ", "ABLE", "BRAVO_SEAL", "ALBANIAN"],
             52 | 53 => &["HQ", "ABLE", "BRAVO_SAS", "ALBANIAN"],
@@ -590,7 +637,12 @@ mod tests {
             println!("SKIP: no disc");
             return;
         };
-        let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
+        let game = disc
+            .entries()
+            .iter()
+            .map(|e| e.path.to_ascii_lowercase())
+            .find(|p| p.ends_with("/m51.zdb"))
+            .unwrap();
         let mut files = gamez::files::Files::new(disc);
         files.mount(Some(&game)).unwrap();
         let l = sound_list(&mut files, "m51").unwrap();
@@ -617,7 +669,18 @@ mod tests {
     /// `[ms] Jw` after its first pick (lane M12's trial) -- 0x3de10e10 each, 0x3c340b41 the cut one.
     #[test]
     fn cut_and_normalize() {
-        let seqs: Vec<Seq> = (0..10).map(|i| Seq::new(format!("s{i}"), vec![Entry { sound: None, pause: 1.0, name: None }])).collect();
+        let seqs: Vec<Seq> = (0..10)
+            .map(|i| {
+                Seq::new(
+                    format!("s{i}"),
+                    vec![Entry {
+                        sound: None,
+                        pause: 1.0,
+                        name: None,
+                    }],
+                )
+            })
+            .collect();
         let mut j = Jukebox::with_playlists([seqs, vec![], vec![], vec![]]);
         j.stopped = false;
         j.mode = 0;

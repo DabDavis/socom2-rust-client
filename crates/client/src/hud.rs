@@ -11,12 +11,11 @@
 //!   every frame -- the same counts whenever the flag follows every change, which the records hold.
 //!   SetElemsTrans' fade-in (`g_fElemsFadeInTime`: 0 for 1 s, then up over 0.5 s).
 //! - **the stance word** (hud_posebitmap.cpp's PoseBitmap): Init's "STAND" at (545, 380), the HUD's
-//!   colour -- and nothing after. CHUD::Tick's `m_poseBitmap.Tick(dT)` is bound through hud_main.cpp's
-//!   view of the class, which declares no Tick: C2D's empty inline one, so no call is made (r0001's
-//!   CHUD::Tick, OVL1 0x1F7FF0: 66 jals, none to PoseBitmap::Tick at 0x221C40 or C2D::Tick at
-//!   0x1FE330). The word never follows the stance and never fades (hd1: "STAND" at alpha 80 through
-//!   the crouch and prone blocks); `m_stancechanged` is never taken. [`Pose::tick`] is the unit's
-//!   Tick as written, for whatever calls it -- nothing in r0001.
+//!   colour; its Tick sets the owner's stance word when the stance changed (the flag taken) and fades
+//!   it out at 64 a second. Lanes hud/hud2 had it never ticked -- that was the port: CHUD::Tick calls
+//!   it through its table in r0001 (slot 12 of the vtable 0x4056F0: PoseBitmap::Tick 0x221C40), and
+//!   clang devirtualised the member call to C2D's empty Tick since hud_main.cpp's view declared none
+//!   (decomp 017fac6c2, lane hud5). hd1-hd5 were recorded with the fault: STAND through every stance.
 //!
 //! Refused (no leaf made, the reason kept): a launcher's grenade mode (the counts of the item its
 //! ammunition is), a fire mode past 3 (its own graphic), a zoomed kit (the scope's class: the body's
@@ -664,6 +663,18 @@ impl Hud {
         }
     }
 
+    /// (lane hud5) CHUD::Tick's four queue Ticks (`theMission.m_messages`, `m_messages3`, `m_messages2`;
+    /// m_messages4, the chat line, is not modelled): virtual calls in r0001 (C2DMessage_Q::Tick, the
+    /// vtable 0x4063B0's slot 12) -- the queues type, fade, scroll and drop. The port's records before
+    /// decomp 017fac6c2 (hd1-hd5) never ticked them (its devirtualised call): held there by not calling this.
+    pub fn tick_queues(&mut self, dt: f32, font: &Font) {
+        for i in [0, 1, 2] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.tick(dt, font);
+            }
+        }
+    }
+
     /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
     pub fn restart_fade(&mut self) {
         self.fade_in = 0.0;
@@ -718,8 +729,10 @@ impl Hud {
         if !self.menu_up {
             self.on(true, size);
         }
-        // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
-        let _ = (o.desired_state, &o.stance_changed, translate);
+        // m_poseBitmap.Tick (lane hud5: a virtual call in r0001 -- PoseBitmap::Tick, the vtable 0x4056F0's
+        // slot 12; the port's earlier records devirtualised it to C2D's empty Tick): the flag taken
+        self.pose.tick(*o.stance_changed, o.desired_state, dt, translate);
+        *o.stance_changed = false;
         match o.kit {
             Ok(k) => {
                 if let Err(e) = self.ammo.update(&k, size) {

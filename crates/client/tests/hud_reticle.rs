@@ -34,7 +34,14 @@ fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>, Bitmaps
             "K" => {
                 let t: Vec<&str> = it.collect();
                 let f: u32 = t[0].parse().unwrap();
-                k.insert(f, KitRet { pos: [hexf(t[2]), hexf(t[3])], offset: [hexf(t[4]), hexf(t[5])], retsize: hexf(t[6]) });
+                k.insert(
+                    f,
+                    KitRet {
+                        pos: [hexf(t[2]), hexf(t[3])],
+                        offset: [hexf(t[4]), hexf(t[5])],
+                        retsize: hexf(t[6]),
+                    },
+                );
             }
             "o" => {
                 let t: Vec<&str> = it.collect();
@@ -49,7 +56,15 @@ fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>, Bitmaps
             kind => {
                 if let Some(leaf @ Leaf::Poly { .. }) = ui::hud::parse(kind, &mut it, l)
                     && let Leaf::Poly { texture: Some(t), .. } = &leaf
-                    && ["ret_sidearm_02.tif", "ret_rifle_02.tif", "ret_shotgun_02.tif", "ret_rocket_02.tif", "ret_binocs2.tif", "ret_laser_designator.tif"].contains(&t.as_str())
+                    && [
+                        "ret_sidearm_02.tif",
+                        "ret_rifle_02.tif",
+                        "ret_shotgun_02.tif",
+                        "ret_rocket_02.tif",
+                        "ret_binocs2.tif",
+                        "ret_laser_designator.tif",
+                    ]
+                    .contains(&t.as_str())
                     && let Some(c) = cur
                 {
                     frames.get_mut(&c).unwrap().push(leaf);
@@ -63,8 +78,20 @@ fn parse(log: &str) -> (BTreeMap<u32, KitRet>, BTreeMap<u32, Vec<Leaf>>, Bitmaps
 fn same(a: &Leaf, b: &Leaf) -> bool {
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     match (a, b) {
-        (Leaf::Poly { on, uv, vertex, texture, .. }, Leaf::Poly { on: o2, uv: u2, vertex: v2, texture: t2, .. }) => {
-            (on, bits(uv.as_flattened()), bits(vertex.as_flattened()), texture) == (o2, bits(u2.as_flattened()), bits(v2.as_flattened()), t2)
+        (
+            Leaf::Poly {
+                on, uv, vertex, texture, ..
+            },
+            Leaf::Poly {
+                on: o2,
+                uv: u2,
+                vertex: v2,
+                texture: t2,
+                ..
+            },
+        ) => {
+            (on, bits(uv.as_flattened()), bits(vertex.as_flattened()), texture)
+                == (o2, bits(u2.as_flattened()), bits(v2.as_flattened()), t2)
         }
         _ => false,
     }
@@ -73,9 +100,30 @@ fn same(a: &Leaf, b: &Leaf) -> bool {
 fn bm_same(a: &Leaf, b: &Leaf) -> bool {
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     match (a, b) {
-        (Leaf::Bitmap { on, x, y, w, h, prim, uv, texture, .. }, Leaf::Bitmap { on: o2, x: x2, y: y2, w: w2, h: h2, prim: p2, uv: u2, texture: t2, .. }) => {
-            (on, x, y, w, h, prim, bits(uv.as_flattened()), texture) == (o2, x2, y2, w2, h2, p2, bits(u2.as_flattened()), t2)
-        }
+        (
+            Leaf::Bitmap {
+                on,
+                x,
+                y,
+                w,
+                h,
+                prim,
+                uv,
+                texture,
+                ..
+            },
+            Leaf::Bitmap {
+                on: o2,
+                x: x2,
+                y: y2,
+                w: w2,
+                h: h2,
+                prim: p2,
+                uv: u2,
+                texture: t2,
+                ..
+            },
+        ) => (on, x, y, w, h, prim, bits(uv.as_flattened()), texture) == (o2, x2, y2, w2, h2, p2, bits(u2.as_flattened()), t2),
         _ => false,
     }
 }
@@ -84,7 +132,12 @@ fn run(log: &str, halve: bool) -> (usize, usize, usize, usize, Vec<String>) {
     let disc = oracle::disc().unwrap();
     let rec = sim::record::parse(log);
     let (ks, frames, bms) = parse(log);
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
@@ -103,8 +156,15 @@ fn run(log: &str, halve: bool) -> (usize, usize, usize, usize, Vec<String>) {
         let Some(kl) = f.kit.iter().rev().flatten().next() else { continue };
         let Some(k) = ks.get(&f.frame_number) else { continue };
         let it = usize::try_from(kl.selected).ok().and_then(|i| kl.items.get(i));
-        let id = it.and_then(|it| u8::try_from(it.id).ok()).filter(|&id| id != 0 && id != 254 && id != 255);
-        let zoomed = f.phases.iter().flatten().filter_map(|p| p.gate.as_ref()).any(|g| g.zoom > 1.0 || g.scope || g.binocs);
+        let id = it
+            .and_then(|it| u8::try_from(it.id).ok())
+            .filter(|&id| id != 0 && id != 254 && id != 255);
+        let zoomed = f
+            .phases
+            .iter()
+            .flatten()
+            .filter_map(|p| p.gate.as_ref())
+            .any(|g| g.zoom > 1.0 || g.scope || g.binocs);
         ret.hud_tick(k, reticule_of(id), halve && !zoomed, &size);
         let Some(r) = frames.get(&(f.frame_number + 1)) else { continue };
         if zoomed || f.pad.as_ref().and_then(|p| p.menustate) != Some(0) || ret.refused.is_some() {
@@ -132,7 +192,12 @@ fn run(log: &str, halve: bool) -> (usize, usize, usize, usize, Vec<String>) {
         if ours.len() != theirs.len() {
             differ += 1;
             if first.len() < 3 {
-                first.push(format!("frame {}: {} leaves ours, {} the record's", f.frame_number, ours.len(), theirs.len()));
+                first.push(format!(
+                    "frame {}: {} leaves ours, {} the record's",
+                    f.frame_number,
+                    ours.len(),
+                    theirs.len()
+                ));
             }
             continue;
         }
@@ -158,13 +223,19 @@ fn hud_reticle() {
         return;
     }
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_reticle: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
+        assert_eq!(
+            std::env::var("SIM_ALLOW_SKIP").as_deref(),
+            Ok("1"),
+            "hud_reticle: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
+        );
         println!("SKIP: no {dir}/run.log");
         return;
     };
     let log = String::from_utf8_lossy(&log);
     let (n, leaves, differ, skipped, first) = run(&log, true);
-    println!("{dir}: {n} frames ({skipped} skipped: zoomed, a menu, refused), {leaves} corner leaves compared, {differ} differ; {first:#?}");
+    println!(
+        "{dir}: {n} frames ({skipped} skipped: zoomed, a menu, refused), {leaves} corner leaves compared, {differ} differ; {first:#?}"
+    );
     let (_, nl, nd, _, _) = run(&log, false);
     println!("negative control (the spread not halved in third person): {nl} compared, {nd} differ");
     assert!(n > 0 && leaves > 0);

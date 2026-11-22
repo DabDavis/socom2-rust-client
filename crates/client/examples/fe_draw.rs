@@ -12,8 +12,8 @@
 //! the streams' differences), FE_ONLY=F (that field alone), FE_DUMP=DIR (each path's lines).
 //! Game-derived output: keep OUT_DIR outside every repository (~/.cache/socom-fe/rust).
 use client::front::Front;
-use client::pipeline::Pipeline;
 use client::gsdiff::stream_diff;
+use client::pipeline::Pipeline;
 use gs::Gs;
 use gs::record::{Field, Priv, Recording, State, replay};
 
@@ -56,7 +56,9 @@ fn main() {
             return fe.z.refused.is_none();
         }
         let at = (f.field as i64 + shift) as u32;
-        let screen = String::from_utf8_lossy(fe.screens.last().map_or(&b"?"[..], |s| &s.1)).trim_end_matches(".rdr").to_string();
+        let screen = String::from_utf8_lossy(fe.screens.last().map_or(&b"?"[..], |s| &s.1))
+            .trim_end_matches(".rdr")
+            .to_string();
         if !fields.contains(&at) || only.is_some_and(|o| o != at) {
             // the whole frame (the relocator's, the scratchpad's, zVid's and VU1's state carried),
             // the GS not rasterising
@@ -69,7 +71,10 @@ fn main() {
     if let Some(r) = &fe.z.refused {
         println!("the scripts' run stopped: {r}");
     }
-    println!("fields: {} drawn, {} with GS memory equal, {} with the display within 8 everywhere", totals.0, totals.1, totals.2);
+    println!(
+        "fields: {} drawn, {} with GS memory equal, {} with the display within 8 everywhere",
+        totals.0, totals.1, totals.2
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -124,7 +129,10 @@ fn draw_field(
     let from_record = std::env::var("FE_PARITY").is_ok_and(|v| v == "record");
     if let Some(fbp) = restore_fbp(&field) {
         if pipe.zvid.display_buf != fbp {
-            println!("field {at}: parity: this side displays {} before the swap, the port {fbp}", pipe.zvid.display_buf);
+            println!(
+                "field {at}: parity: this side displays {} before the swap, the port {fbp}",
+                pipe.zvid.display_buf
+            );
             if from_record {
                 std::mem::swap(&mut pipe.zvid.render_buf, &mut pipe.zvid.display_buf);
             }
@@ -200,7 +208,12 @@ fn draw_field(
 /// valves the record held before it, the card's unwritten slot and the start-up valves the front
 /// end does not make (NETCNF_REQUIRED, NumMultiMissions; lodLevel and mc_changed_slot each frame)
 /// taken from the record. `each` after every frame; false stops.
-fn from_record(fe: &mut ui::fe::Frontend, frames: &[ui::fe::record::Frame], screen: Option<&str>, mut each: impl FnMut(&mut ui::fe::Frontend, &ui::fe::record::Frame) -> bool) {
+fn from_record(
+    fe: &mut ui::fe::Frontend,
+    frames: &[ui::fe::record::Frame],
+    screen: Option<&str>,
+    mut each: impl FnMut(&mut ui::fe::Frontend, &ui::fe::record::Frame) -> bool,
+) {
     let k = match screen {
         Some(s) => frames.iter().position(|f| f.screens.iter().any(|x| x == s)),
         None => frames.iter().position(|f| !f.screens.is_empty()),
@@ -256,5 +269,8 @@ fn restore_fbp(field: &Field) -> Option<u32> {
         gs::record::Event::Data { path: 2, words } => Some(words),
         _ => None,
     })?;
-    w.chunks(4).skip(1).find(|q| q.len() == 4 && q[2] & 0xFF == 0x4C).map(|q| q[0] & 0x1FF)
+    w.chunks(4)
+        .skip(1)
+        .find(|q| q.len() == 4 && q[2] & 0xFF == 0x4C)
+        .map(|q| q[0] & 0x1FF)
 }
