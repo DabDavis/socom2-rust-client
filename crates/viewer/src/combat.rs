@@ -192,6 +192,7 @@ impl Combat {
         world: &gamez::world::World,
         assets: &gamez::world::Assets,
         mz: &mut client::mzanim::Mission,
+        acc: Option<sim::accuracy::AccIn>,
     ) {
         // (the noises last 0.1 s, CAiEvent's duration: the frame's own, read by the hearing after this call)
         self.noises.clear();
@@ -236,9 +237,20 @@ impl Combat {
         if len <= 0.0 {
             return self.refuse("the aim point at the fire position");
         }
-        // CZKit's direction: the aim point less the fire position, normalised (PerturbAimVector's two draws by the
-        // body's accuracy -- SetCurAccuracy's factors from the camera and the reticle -- not written: unperturbed)
-        let dir = [d[0] / len, d[1] / len, d[2] / len];
+        // (lane combat4) the body's accuracy: SetCurAccuracy on the camera and the HUD's spread (sim::accuracy, held by
+        // accuracy_record); without its inputs the round goes unperturbed (counted, the STAND-IN)
+        let acc = match acc.map(|i| sim::accuracy::set_cur_accuracy(&i)) {
+            Some(Ok(o)) => Some(o.acc),
+            Some(Err(e)) => {
+                self.refuse(e);
+                None
+            }
+            None => {
+                self.refuse("SetCurAccuracy's inputs (the world camera, the HUD's spread): the round unperturbed");
+                None
+            }
+        };
+        let quat = p.player.quat;
         let rk = sim::round::RoundK {
             muzzle: k.muzzle,
             max_range: k.max_range,
@@ -252,7 +264,18 @@ impl Combat {
             if k.sound_radius > 1.0 {
                 self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: 2 });
             }
-            self.unperturbed += 1;
+            // CZKit's direction: the aim point less the fire position, normalised, turned into the body's frame,
+            // PerturbAimVector's two draws (the mission's stream), turned back -- one per projectile
+            let dir = match acc {
+                Some(a) => match sim::accuracy::fire_dir(&mut p.vu0, &quat, aim.point, from, &a, &mut || mz.draw()) {
+                    Ok(d) => d,
+                    Err(e) => return self.refuse(e),
+                },
+                None => {
+                    self.unperturbed += 1;
+                    [d[0] / len, d[1] / len, d[2] / len]
+                }
+            };
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
                 Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
                 Err(e) => self.refuse(e),
@@ -469,7 +492,7 @@ impl Combat {
 
     pub fn status(&self) -> String {
         format!(
-            " -- combat: {} rounds, {} hits, kills {:?}; STAND-IN: the aim unperturbed ({} rounds: PerturbAimVector's draws)",
+            " -- combat: {} rounds, {} hits, kills {:?}; the aim unperturbed for {} rounds (SetCurAccuracy's inputs missing)",
             self.rounds, self.hits, self.kills, self.unperturbed
         )
     }

@@ -495,8 +495,42 @@ impl Scene {
             let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
             self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me));
         }
+        // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
+        // [1] the same where zVid's aspect is 1), GetZ's two depths, the HUD's spread as last ticked
+        let acc = (|| {
+            let (c, _, _) = p.cam.as_ref()?;
+            if c.zoom.vid_aspect != 1.0 {
+                return None;
+            }
+            let scr_z = self.mz.as_ref()?.campar.as_ref()?.cam.scrz;
+            let k = self.hud.kit_ret()?;
+            // (a scope's or binoculars' class -- 4 and up -- takes the sniper's drift: not modelled, refused)
+            let zc = i8::try_from(p.player.zoom.state).ok().filter(|z| *z < 4)?;
+            let m = p.player.node_matrix();
+            let get_z = |q: [f32; 3]| {
+                let cm = &c.matrix;
+                let d = [(cm[12] - q[0]) * cm[8], (cm[13] - q[1]) * cm[9], (cm[14] - q[2]) * cm[10]];
+                let mut a = 1.0f32 * d[0];
+                a += 1.0 * d[1];
+                a += 1.0 * d[2];
+                a
+            };
+            let fp = p.player.aim.firepos;
+            Some(sim::accuracy::AccIn {
+                scr_z,
+                aspect: c.zoom.aspect,
+                zoom_class: zc,
+                za: get_z(p.player.aim.point),
+                zb: get_z([fp[0] + m[12], fp[1] + m[13], fp[2] + m[14]]),
+                ret: k.offset,
+                size: k.retsize,
+                sniper: [0.0, 0.0],
+                eb8: false,
+                screen: (640, 448),
+            })
+        })();
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
-            cb.frame(p, w, &self.engine.assets, mz);
+            cb.frame(p, w, &self.engine.assets, mz, acc);
         }
         // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
         if let Some(mut cb) = self.combat.take() {
