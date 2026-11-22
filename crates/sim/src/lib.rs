@@ -28,6 +28,7 @@ pub mod alert;
 pub mod blend;
 pub mod body;
 pub mod camera;
+pub mod camera_rec;
 pub mod collide;
 pub mod ctrl;
 pub mod follow;

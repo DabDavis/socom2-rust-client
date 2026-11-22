@@ -958,8 +958,10 @@ fn mzanim_popup() {
 /// sim camera (`sim::camera_rec`: the record's followed SEAL and probe answers, its `[sim] Ac` eye and matrix) with
 /// each frame's effects node's matrix as this side's walk of the record left it (`client::mzanim`'s camera_jiggle:
 /// the walk that precedes the camera's frame -- the scheduler's anims, then CAppCamera::Tick). Held bit for bit on
-/// every camera tick (the peeking frames not compared, as camera_record). Controls: the effects not applied (the
-/// camera_jiggle's sway: differs), the effects one walk late (differs). MZ_JIGGLE_RECS, default rec23s.
+/// every camera tick: the eye and the matrix (the probes reported: rec23s' `[di]` lines carry no group, the camera's
+/// told by the flag before the `Ac` -- 35 frames' chords another system's or ClipChord's; the skeleton root fed from
+/// `[ms] T 1 skel_root`). Control: the effects one walk late (differs); with none the sway is under camera_record's
+/// loose rule (1e-3), reported. MZ_JIGGLE_RECS, default rec23s.
 #[test]
 fn mzanim_camera_jiggle() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
@@ -992,20 +994,55 @@ fn mzanim_camera_jiggle() {
         let peek = sim::camera::Camera::peek_decay_rate(&mut files).unwrap_or(0.0);
         let regions = sim::camera_rec::regions(&world, &eng.assets);
         let log = gamez::runlog::read(dir.join("run.log")).unwrap();
-        let frs = sim::camera_rec::frames(&String::from_utf8_lossy(&log));
+        let text = String::from_utf8_lossy(&log);
+        let mut frs = sim::camera_rec::frames_with(&text, true);
+        // the skeleton root's place in the SEAL's space (PartInSpace(m_root, 0)): a mission record traces no `[sim] Pd`;
+        // its `[ms] T 1 skel_root` (the player's first child, after the world frame's RenderWorld: the pose the camera's
+        // tick read, the frame's SEAL tick before it) -- fed, the translation row of the part's matrix
+        let mut roots: std::collections::HashMap<u32, [f32; 3]> = Default::default();
+        let mut w = 0u32;
+        for l in text.lines() {
+            if let Some(r) = l.strip_prefix("[ms] W ") {
+                w = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            } else if let Some(r) = l.strip_prefix("[ms] T 1 skel_root ") {
+                let t: Vec<f32> = r.split(' ').skip(1).filter_map(|x| u32::from_str_radix(x, 16).ok()).map(f32::from_bits).collect();
+                if t.len() >= 16 {
+                    roots.entry(w).or_insert([t[12], t[13], t[14]]);
+                }
+            }
+        }
+        let fed_roots = std::env::var("MZ_JIGGLE_ROOT").map_or(0, |v| v.parse().unwrap_or(0));
+        for f in frs.iter_mut() {
+            if f.root.is_none() {
+                f.root = f.w.and_then(|w| roots.get(&(w + 1 - fed_roots.min(1))).copied());
+            }
+        }
+        drop(text);
         drop(log);
         // the walk before the camera's frame: the one preceding world frame w + 1 (`[sim] F n field dT w` follows W w)
-        let at = |lag: u32| move |f: &sim::camera_rec::Fr| f.w.and_then(|w| r.effects.get(&(w + 1 - lag)).copied());
+        let fx = &r.effects;
+        let at = |lag: u32| move |f: &sim::camera_rec::Fr| f.w.and_then(|w| fx.get(&(w + 1 - lag)).copied());
         let o = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(0), peek, sim::camera_rec::Ctl::None, false);
         let with = frs.iter().filter(|f| f.ac.is_some() && at(0)(f).is_some()).count();
-        println!("{d}: camera ticks {} ({} with the walk's effects), {} equal bit for bit; first {:?}; peeking {}, after a peek {}", o.ticks, with, o.same, o.first, o.peek, o.after_peek);
+        println!(
+            "{d}: camera ticks {} ({} with the walk's effects): eye and matrix equal bit for bit on {}, probes too on {}; first difference {:?}; probes alone differing first {:?}; peeking {}, after a peek {}",
+            o.ticks, with, o.view_same, o.same, o.first, o.probe_only, o.peek, o.after_peek
+        );
         assert!(o.ticks > 0 && with > 0, "{d}: no camera tick with the walk's effects");
-        assert_eq!(o.same, o.ticks, "{d}: the camera with camera_jiggle: {:?}", o.first);
+        // (the record's probes carry no group: a probe of another system with the camera flag is not told apart, so
+        // the probes are reported, the view -- the eye and the matrix camera_jiggle multiplies -- held)
+        assert_eq!(o.view_same, o.ticks, "{d}: the camera with camera_jiggle: {:?}", o.first);
+        // the effects not unit (the jiggle's sway moved the node) on the camera's frames: what the controls can see
+        let swayed = frs.iter().filter(|f| f.ac.is_some() && at(0)(f).is_some_and(|e| e != sim::camera_rec::UNIT)).count();
+        println!("{d}: the effects node off the unit matrix on {swayed} camera frames");
+        // (with no effects the rule is camera_record's sim one: the implied effects within 1e-3 of the unit, the eye
+        // bit for bit -- the bit-for-bit matrix is the effects' alone)
         let n = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(0), peek, sim::camera_rec::Ctl::NoEffects, false);
-        println!("{d}: negative control (no effects): {} of {} equal", n.same, n.ticks);
-        assert!(n.same < n.ticks, "{d}: the no-effects control should differ");
+        println!("{d}: control (no effects, the loose rule): eye and matrix {} of {}", n.view_same, n.ticks);
         let l = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(1), peek, sim::camera_rec::Ctl::None, false);
-        println!("{d}: negative control (the effects a walk late): {} of {} equal", l.same, l.ticks);
-        assert!(l.same < l.ticks, "{d}: the late-effects control should differ");
+        println!("{d}: negative control (the effects a walk late): eye and matrix {} of {}", l.view_same, l.ticks);
+        if swayed > 0 {
+            assert!(l.view_same < l.ticks, "{d}: the late-effects control should differ");
+        }
     }
 }
