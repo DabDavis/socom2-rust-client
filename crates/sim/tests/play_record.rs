@@ -377,7 +377,8 @@ fn play_records() {
         }
     }
     assert!(all_ok, "a record's run differs from the port's (see above)");
-    if ctl {
+    // (the place control is the seeded run's: PLAY_START=created runs its own control per record)
+    if ctl && !std::env::var("PLAY_START").is_ok_and(|v| v == "created") {
         println!("negative control (the start at another SEAL's place): the run {}", if ctl_ok == Some(false) { "differs, as it must" } else { "AGREES" });
         assert_eq!(ctl_ok, Some(false), "the negative control's run agreed with the record");
     }

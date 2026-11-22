@@ -502,8 +502,8 @@ impl Kit {
     /// most 10), the current magazine 0 and the fire mode 0 (SetItemByIndex), item 0 selected;
     /// then CZKit::FirstFrame's modes -- CycleFireMode on the selected item, item 0 to mode 2 when it
     /// has it (and item 1 likewise: `m_fd3` clear, the hand's mode none); the saved fire modes
-    /// (`data_0045A0C1`) are a profile's, none on a new game. Not set here: the weapon-up
-    /// (`wep`: none until the kit's first weapon-up -- its linear weight the constructor's 0).
+    /// (`data_0045A0C1`) are a profile's, none on a new game. The weapon-up (`wep`) the
+    /// constructors' (below).
     pub fn created(items: &[(KitWeapon, i32, i32)], buttons: [u8; 4]) -> R<Kit> {
         let line = crate::record::KitLine {
             num_items: items.len() as i32,
@@ -521,6 +521,10 @@ impl Kit {
         };
         let ws: Vec<KitWeapon> = items.iter().map(|x| x.0).collect();
         let mut k = Kit::from_line(&line, &|id| ws.iter().find(|w| w.id == id).copied(), buttons);
+        // the weapon-up as the constructors leave it: CZSealBody's m_weapon_state 2 (put away) and
+        // WepWaitOn's times (up 0.1, held 100000, down 0.5, their sum 100000.6), m_wep_seq at rest
+        // (CSequence's zeros); CSealCtrl's m_wep_state CAiTimer(0.0f) with m_min 5, m_range 0
+        k.wep = Some(WeaponUp { state: 2, seq: [0.0; 4], times: [0.1, 100000.0, 0.5, 100000.6], timer: [5.0, 0.0, 0.0] });
         k.cycle_fire_mode(0)?;
         for i in 0..2 {
             if let Some(Some(w)) = k.weapons.get(i)
