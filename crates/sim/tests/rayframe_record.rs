@@ -12,7 +12,8 @@
 //!   OnSetTargetVisible(seen, the ray: never fresh);
 //!
 //! and each slot compared after every OnSetTargetVisible (`Wx`: flags, m_unk20) and at every T line (vis, aware,
-//! flags). FED (each held by its own record test): the ray's age and ends (the pool: dipool_record, eyes_record);
+//! flags -- less bit 0, CTarget::GetRange's cache of the square root: set by GetRange's callers, cleared by the
+//! target list's update, read by nothing else, the range the same either way). FED (each held by its own record test): the ray's age and ends (the pool: dipool_record, eyes_record);
 //! the target's speed, light and stance and the fog's visibility (the V line's factors 1, 3, 4 and `fv`:
 //! sight_record); OnSetTargetVisible's AI-side inputs (the W line: the AI's alertness, its own target, the clock,
 //! the target's rush and weapon -- seen_record) and the aim bit where func_0060A6A0 runs. Negative control: the
@@ -35,7 +36,19 @@ struct Tally {
     v_b: [usize; 2],
     v_r: [usize; 2],
     refused: usize,
+    heard: usize,
+    reseeded: usize,
     miss: Vec<String>,
+}
+
+/// HandleEvent's marks (seal_aievent.cpp: a heard enemy's 0x100 and its 0x400) -- the hearing's reactions, not the
+/// ray's (lane sense5: HandleEvent not written): taken where the record's flags gain them outside the frame's calls.
+fn heard(t: &mut Tally, sl: &mut rayframe::Slot, rec: u32) {
+    let gained = rec & !sl.flags & 0x500;
+    if gained != 0 && (sl.flags ^ rec) & !1 & !gained == 0 {
+        sl.flags |= gained;
+        t.heard += 1;
+    }
 }
 
 fn note(t: &mut Tally, s: String) {
@@ -76,6 +89,7 @@ fn rayframe_records() {
         let log = String::from_utf8_lossy(&log);
         let mut t = Tally::default();
         let mut slots: HashMap<(u32, u32), rayframe::Slot> = HashMap::new();
+        let mut last_seen: HashMap<(u32, u32), usize> = HashMap::new();
         // the last V line's pair (the W after it is SensorTick's: a ray's call), its answer
         let mut last_v: Option<((u32, u32), Option<rayframe::Answer>)> = None;
         let mut open_w: HashMap<u32, (airand::ReactIn, seen::SeenIn, bool)> = HashMap::new();
@@ -98,6 +112,23 @@ fn rayframe_records() {
                     let Some(s) = sense::senses(line).into_iter().next() else { continue };
                     for tg in &s.targets {
                         let key = (id, tg.id);
+                        // a pair missing from the AI's last frames (its SensorPreTick not run: asleep) either kept its
+                        // CTarget or comes back a new one (out of the list and AddTarget'd again: the constructor's
+                        // zeros, m_unk20 0) -- the second seeded again where the record's slot is not ours
+                        if last_seen.insert(key, frame).is_some_and(|f| f + 1 < frame)
+                            && let Some(sl) = slots.get(&key)
+                            && (sl.vis.to_bits() != tg.visibility.to_bits() || sl.flags & !1 != tg.flags & !1)
+                        {
+                            // a new CTarget (all zero) loses m_unk20; one kept (its slot moved on while the AI printed
+                            // no T line) keeps it
+                            let kept = sl.unk20;
+                            slots.remove(&key);
+                            if tg.flags & !1 != 0 || tg.visibility != 0.0 {
+                                slots.insert(key, rayframe::Slot { ray: 0, vis: tg.visibility, aware: tg.aware, flags: tg.flags, unk20: kept });
+                            }
+                            t.reseeded += 1;
+                            continue;
+                        }
                         let Some(sl) = slots.get_mut(&key) else {
                             slots.insert(key, rayframe::Slot { ray: 0, vis: tg.visibility, aware: tg.aware, flags: tg.flags, unk20: 0.0 });
                             first.get_or_insert(frame);
@@ -127,7 +158,8 @@ fn rayframe_records() {
                             }
                         }
                         t.t_pairs[1] += 1;
-                        if sl.vis.to_bits() == tg.visibility.to_bits() && sl.aware.to_bits() == tg.aware.to_bits() && sl.flags == tg.flags {
+                        heard(&mut t, sl, tg.flags);
+                        if sl.vis.to_bits() == tg.visibility.to_bits() && sl.aware.to_bits() == tg.aware.to_bits() && sl.flags & !1 == tg.flags & !1 {
                             t.t_pairs[0] += 1;
                         } else {
                             note(&mut t, format!("f{frame} T {id}->{}: vis {} aware {} fl {:x}; ours {} {} {:x}", tg.id, tg.visibility, tg.aware, tg.flags, sl.vis, sl.aware, sl.flags));
@@ -243,6 +275,7 @@ fn rayframe_records() {
                     ) else {
                         continue;
                     };
+                    heard(&mut t, sl, r.flags);
                     s.fresh = !by_ray;
                     s.unk20 = sl.unk20;
                     let ri = airand::ReactIn { flags: sl.flags, ..r };
@@ -251,7 +284,7 @@ fn rayframe_records() {
                     }
                     let o = seen::on_visible(&ri, &s, || false);
                     t.wx[1] += 1;
-                    if o.flags == fl && o.unk20.to_bits() == u20.to_bits() {
+                    if o.flags & !1 == fl & !1 && o.unk20.to_bits() == u20.to_bits() {
                         t.wx[0] += 1;
                     } else {
                         note(&mut t, format!("f{frame} Wx {id}->{}: fl {fl:x} u20 {u20}; ours {:x} {} (in {:x}, the line's {:x}, by ray {by_ray})", r.ent, o.flags, o.unk20, sl.flags, r.flags));
@@ -264,7 +297,7 @@ fn rayframe_records() {
         println!("{dir}: first slot at frame {first:?}, {} slots", slots.len());
         println!("  T lines' slots (vis, aware, flags carried) {}/{}", t.t_pairs[0], t.t_pairs[1]);
         println!("  the perception vs the ray flag {}/{}", t.ray_flag[0], t.ray_flag[1]);
-        println!("  SensorTick's answer: line left {}/{}, r {}/{}; OnSetTargetVisible (Wx) {}/{}; refused {}", t.v_b[0], t.v_b[1], t.v_r[0], t.v_r[1], t.wx[0], t.wx[1], t.refused);
+        println!("  SensorTick's answer: line left {}/{}, r {}/{}; OnSetTargetVisible (Wx) {}/{}; refused {}; HandleEvent's marks fed {}; pairs back after a gap {}", t.v_b[0], t.v_b[1], t.v_r[0], t.v_r[1], t.wx[0], t.wx[1], t.refused, t.heard, t.reseeded);
         for m in &t.miss {
             println!("    {m}");
         }
