@@ -2358,7 +2358,7 @@ fn main() {
                 && k + t >= n
             {
                 pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
-                pad.raw[0] = 40;
+                pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
             }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
