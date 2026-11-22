@@ -2675,6 +2675,15 @@ fn main() {
                 let m = p.player.node_matrix();
                 let (fx, fz) = (-m[8], -m[10]);
                 let from = [m[12], m[13], m[14]];
+                // (lane aibody5) `AB_PAD_LIST=1`: every living enemy's census place, name, distance and sleep, once
+                if std::env::var("AB_PAD_LIST").is_ok() && shoot_frames == 0 {
+                    for (i, c) in cb.alive().filter(|(i, _)| f.seals[*i].team & 2 == 0) {
+                        if let Some(n) = w.tree.children.get(c).map(|n| n.matrix()) {
+                            let asleep = f.ctls.get(i).and_then(|k| k.as_ref()).map(|k| (k.asleep, k.snoozing));
+                            eprintln!("[ab5] enemy census {i} {}: at ({:.0}, {:.0}, {:.0}), {:.0} away, asleep/dozing {asleep:?}", String::from_utf8_lossy(&f.seals[i].name), n[12], n[13], n[14], ((n[12] - from[0]).powi(2) + (n[14] - from[2]).powi(2)).sqrt());
+                        }
+                    }
+                }
                 let near = cb
                     .alive()
                     .filter(|(i, _)| f.seals[*i].team & 2 == 0)

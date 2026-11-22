@@ -711,6 +711,13 @@ impl Scene {
                 for (k, v) in &h.lost {
                     eprintln!("[ab5]   census {k} hearing refused: {v}");
                 }
+                if let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) {
+                    for (j, k) in f.ctls.iter().enumerate() {
+                        if let Some(r) = k.as_ref().filter(|k| !k.asleep).and_then(|k| k.refused.as_ref()) {
+                            eprintln!("[ab5]   census {j} controller refused (no EventTick here): {r}");
+                        }
+                    }
+                }
             }
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {
