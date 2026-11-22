@@ -85,6 +85,10 @@ pub struct Combat {
     /// (lane combat4) the player killed: OnDeath's valve shut (`Mission::kill`), the rest refused (the death
     /// camera, sim::camera's; CZSealBody::OnDeath's local-player arm; the mission failed is the scripts' on the valve).
     pub player_dead: bool,
+    /// (lane combat5) the player's death to fall (UpdateHealth's death location), and its death camera
+    pub player_death: Option<usize>,
+    pub killer: Option<u32>,
+    pub death_cam: Option<sim::deathcam::DeathCam>,
 }
 
 impl Combat {
@@ -163,6 +167,9 @@ impl Combat {
             player: player_idx,
             player_flinches: vec![],
             player_dead: false,
+            player_death: None,
+            killer: None,
+            death_cam: None,
             fallen: 0,
             noises: vec![],
             death_anims: animsets.and_then(|a| {
@@ -453,7 +460,17 @@ impl Combat {
                             eprintln!("[combat] the player killed by {:?}", o.killed_by);
                             self.player_dead = true;
                             mz.kill(i);
-                            self.refuse("the player's death: the death anim and fall, the death camera (CDeathCam, sim::camera) and CZSealBody::OnDeath's local-player arm: not written");
+                            // (lane combat5) the fall and the death camera's state machine (held by fall_record and
+                            // deathcam_record on cb-die-1); the death camera's view and OnDeath's local-player arm refused
+                            match o.update.and_then(|u| u.anim) {
+                                Some(damage::Anim::Death(w)) => self.player_death = Some(w),
+                                a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
+                            }
+                            let mut dc = sim::deathcam::DeathCam::default();
+                            dc.start();
+                            self.death_cam = Some(dc);
+                            self.killer = o.killed_by;
+                            self.refuse("the player's death: the death camera's view (the tether on the killer, GetDeadCamPoints), the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
                             continue;
                         }
                         if alive && !v.health.alive {
