@@ -149,7 +149,6 @@ fn hud_record() {
     let (mut frames, mut compared, mut differ) = (0usize, 0usize, 0usize);
     let mut neg = (0usize, 0usize);
     let mut skipped = 0usize;
-    let mut fading = 0usize;
     let mut first_diff: Vec<String> = vec![];
     for f in &rec.frames[start..] {
         let Some(m) = f.machine.iter().rev().flatten().next() else { continue };
@@ -162,7 +161,10 @@ fn hud_record() {
             kn.selected = (kn.selected + 1).rem_euclid(kn.num_items);
         }
         hud_neg.tick(Owner { desired_state: m.desired_state, stance_changed: &mut changed, kit: KitView::of_line(&kn, &wl, false) }, f.dt, &size, &translate);
-        let Some(r) = hd.get(&f.frame_number) else { continue };
+        // the HUD's frame: `[hd] F` prints zVid.frameNumber at CPipe::KickOverlay, after RenderWorld,
+        // one past the `[sim] F` number of the tick it shows (the HUD's Tick runs after the
+        // scheduler's: a shot's count and the fade-in's clock agree only so)
+        let Some(r) = hd.get(&(f.frame_number + 1)) else { continue };
         // compared only in play (the menu state none after the frame): the HUD's Off() callers --
         // the mission cameras, the pause menus -- are not modelled, CHUD::Tick's On() runs only there
         if f.pad.as_ref().and_then(|p| p.menustate) != Some(0) {
@@ -194,13 +196,6 @@ fn hud_record() {
             }
             println!("objects (learned at frame {}): {v:x?}", f.frame_number);
             objs = Some(v);
-        }
-        // the elements' fade-in: its clock restarts at the map's close (SwitchToCompassMap, the
-        // mission's opening -- not modelled); frames where either side is still fading are counted apart
-        let rec_fading = r.iter().any(|(_, l)| matches!(l, Leaf::Str { text, color, .. } if text.contains(&b'/') && color[3] != 80.0));
-        if rec_fading || hud.fade_in >= 0.0 {
-            fading += 1;
-            continue;
         }
         frames += 1;
         for l in &ours {
@@ -246,7 +241,7 @@ fn hud_record() {
                 }
             }
             // negative control: the same leaf against the record's NEXT recorded frame's
-            if let Some((_, rn)) = hd.range(f.frame_number + 1..).next()
+            if let Some((_, rn)) = hd.range(f.frame_number + 2..).next()
                 && let Some((_, nl)) = rn.iter().filter(|(x, _)| x == o).nth(nth)
             {
                 neg.1 += 1;
@@ -260,7 +255,7 @@ fn hud_record() {
         println!("{d}");
     }
     println!(
-        "{frames} HUD frames ({skipped} not in play or before the objects were learned, {fading} fading in: not compared), {compared} leaves compared, {differ} differ; refused: {:?}; control (the next recorded frame's leaf): {} of {} differ",
+        "{frames} HUD frames ({skipped} not in play or before the objects were learned), {compared} leaves compared, {differ} differ; refused: {:?}; control (the next recorded frame's leaf): {} of {} differ",
         hud.refused, neg.0, neg.1
     );
     assert!(frames > 0 && compared > 0);

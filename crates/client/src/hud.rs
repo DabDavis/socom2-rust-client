@@ -479,8 +479,9 @@ pub struct Hud {
     pub face: String,
     pub ammo: Ammo,
     pub pose: Pose,
-    /// `g_fElemsFadeInTime` (CHUD::Init: 0; -1 once done). SwitchToCompassMap restarts it (the map's
-    /// close: `restart_fade`), which this side does not model -- the mission's opening ends in it.
+    /// `g_fElemsFadeInTime` (CHUD::Init: 0; -1 once done; hd1's fade-in agrees from the mission's first
+    /// ticked frame). SwitchToCompassMap restarts it (the full-screen map's close: `restart_fade`, the
+    /// caller's -- the map is not modelled).
     pub fade_in: f32,
     pub refused: Option<&'static str>,
 }
