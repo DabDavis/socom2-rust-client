@@ -140,7 +140,7 @@ impl Pool {
     }
 
     /// `SensorPreTick`'s Request1 (when AttackTick answers true under `attack_budget`): a request taken, set up
-    /// done for the entity (func_005CC100: state 2, m_ent, m_2c 0, the limit and m_30 0) and listed; m_34 stepped.
+    /// done for the entity (func_005CC100: state 2, m_ent, m_2c 0, the limit and m_30 0) and listed first; m_34 stepped.
     pub fn request_done(&mut self, ent: u32) {
         let k = self.get();
         let d = &mut self.reqs[k];
@@ -149,13 +149,26 @@ impl Pool {
         d.node = 0;
         d.limited = false;
         d.target = 0;
-        self.used.push(k);
+        // func_005CC0D0 (unwritten out-of-line, named push_back in the decomp's note) puts it at the list's FRONT:
+        // sn3-meet6A's `[sn] P b` lines have every attack request first, ahead of the older rays
+        self.used.insert(0, k);
         self.attacks += 1;
     }
 
     /// AttackTick's budget flag: `m_8 - m_34 > 0`.
     pub fn attack_budget(&self) -> bool {
         self.attack_max - self.attacks > 0
+    }
+
+    /// `dir::Drop` on a target's slot (SensorPreTick's unperceived enemy, the target list's removal in
+    /// seal_sensors.cpp: `if (d) d->Drop(); slot = 0`): marked for the post-tick, its DiIntersect let go.
+    pub fn drop(&mut self, slot: &mut usize) {
+        if *slot != 0 {
+            let d = &mut self.reqs[*slot - 1];
+            d.state = 1;
+            d.index = -1;
+        }
+        *slot = 0;
     }
 
     /// `CDiPool::Release` (CleanupDiPool): an entity's live requests dropped.

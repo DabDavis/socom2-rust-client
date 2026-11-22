@@ -6,7 +6,7 @@
 //! Fed from the record: the requests SensorPreTick makes between a frame's `A` and the next `b` (a request whose
 //! ordinal the list has not held -- its eye, neck point, viewer and target the line's; one listed whose tail or tip
 //! moved: a re-aim; a state-2 one: the attack's Request1), the takes SensorTick makes between `a` and `B` (a
-//! registered request now dropped) and CleanupDiPool's drops. Computed: which request a new one is (the free
+//! registered request now dropped) and SensorPreTick's drops (an unperceived target's ray: dir::Drop). Computed: which request a new one is (the free
 //! list's front or a new one: the ordinal), the list's order, PreTick (the first six live in list order
 //! registered, each DiIntersect's index, the ages), PostTick (the done and dropped put back, in order; the
 //! registered let go or counted down) -- every field of every request after each, bit for bit -- and the age and
@@ -166,32 +166,54 @@ fn replay(log: &str, lifo: bool, count: i32) -> Tally {
                 t.frames += 1;
                 // SensorPreTick's requests since the last post-tick (and any drop)
                 let mut seen = std::collections::HashSet::new();
-                for it in &p.items {
+                // the new rays in list order first, then the attack's done requests (SensorPreTick's per AI: the
+                // records' attacks take the free list's request after the frame's rays -- the AI order not traced)
+                // the new requests: the rays appended in list order, the attack's done requests put first -- all taken
+                // off the free list's front (then made) in SensorPreTick's order, which interleaves the AIs (not
+                // traced): the order is the free list's, checked -- the rays' requests in list order must be that
+                // sequence less the attacks'
+                let listed: std::collections::HashSet<usize> = pool.used.iter().map(|&q| q + 1).collect();
+                let rays: Vec<&Item> = p.items.iter().filter(|i| !listed.contains(&i.k) && i.st != 2).collect();
+                let atks: Vec<&Item> = p.items.iter().filter(|i| !listed.contains(&i.k) && i.st == 2).collect();
+                let nn = rays.len() + atks.len();
+                let mut order: Vec<usize> = if lifo { pool.free.iter().rev().map(|&q| q + 1).collect() } else { pool.free.iter().map(|&q| q + 1).collect() };
+                order.extend(((pool.reqs.len() + 1)..).take(nn));
+                order.truncate(nn);
+                let ak: std::collections::HashSet<usize> = atks.iter().map(|i| i.k).collect();
+                let rest: Vec<usize> = order.iter().copied().filter(|k| !ak.contains(k)).collect();
+                if rest != rays.iter().map(|i| i.k).collect::<Vec<_>>() || !atks.iter().all(|a| order.contains(&a.k)) {
+                    t.n += 1;
+                    if t.miss.len() < 8 {
+                        t.miss.push(format!("frame {frame}: the new requests {:?} / attacks {:?}, the free list's next {order:?}", rays.iter().map(|i| i.k).collect::<Vec<_>>(), ak));
+                    }
+                }
+                if lifo {
+                    pool.free = pool.free.iter().rev().copied().collect();
+                }
+                let (mut ri, mut ai) = (0, 0);
+                for &k in &order {
+                    if ak.contains(&k) {
+                        let a = atks.iter().find(|i| i.k == k).unwrap();
+                        pool.request_done(a.ent);
+                        t.attacks += 1;
+                        ai += 1;
+                    } else if let Some(it) = rays.get(ri) {
+                        let mut slot = 0;
+                        pool.request(&mut slot, it.tail.map(f32::from_bits), it.tip.map(f32::from_bits), it.ent, it.target, it.target);
+                        slots.insert(it.k, slot);
+                        t.made += 1;
+                        ri += 1;
+                    }
+                }
+                if lifo {
+                    pool.free = pool.free.iter().rev().copied().collect();
+                }
+                let _ = ai;
+                for it in p.items.iter().filter(|i| listed.contains(&i.k)) {
                     seen.insert(it.k);
-                    let listed = pool.used.iter().any(|&q| q + 1 == it.k);
                     let tail = it.tail.map(f32::from_bits);
                     let tip = it.tip.map(f32::from_bits);
-                    if !listed {
-                        let want = if lifo { pool.free.back().map(|&q| q + 1) } else { pool.free.front().map(|&q| q + 1) }.unwrap_or(pool.reqs.len() + 1);
-                        if lifo {
-                            if let Some(q) = pool.free.pop_back() {
-                                pool.free.push_front(q);
-                            }
-                        }
-                        if it.st == 2 {
-                            pool.request_done(it.ent);
-                            t.attacks += 1;
-                        } else {
-                            let mut slot = 0;
-                            pool.request(&mut slot, tail, tip, it.ent, it.target, it.target);
-                            slots.insert(it.k, slot);
-                            t.made += 1;
-                        }
-                        t.n += (want != it.k) as usize;
-                        if want != it.k && t.miss.len() < 8 {
-                            t.miss.push(format!("frame {frame}: a new request is {} in the record, {want} here", it.k));
-                        }
-                    } else {
+                    {
                         let q = it.k - 1;
                         let d = &pool.reqs[q];
                         if (d.state == 3 || d.state == 4) && (d.tail.map(f32::to_bits) != it.tail || d.tip.map(f32::to_bits) != it.tip) {
@@ -200,7 +222,9 @@ fn replay(log: &str, lifo: bool, count: i32) -> Tally {
                             t.reaims += 1;
                         }
                         if it.st == 1 && pool.reqs[q].state != 1 {
-                            pool.release(it.ent);
+                            // an unperceived target's ray dropped (dir::Drop on its slot)
+                            let mut slot = it.k;
+                            pool.drop(&mut slot);
                             t.drops += 1;
                         }
                     }
@@ -215,6 +239,19 @@ fn replay(log: &str, lifo: bool, count: i32) -> Tally {
                 // SensorTick's takes (and drops) since the pre-tick
                 for it in &p.items {
                     let q = it.k - 1;
+                    // a taken request (state 1, its index kept) dropped again after its take (dir::Drop: index -1)
+                    if pool.reqs.get(q).is_some_and(|d| d.state == 1 && d.index >= 0) && it.st == 1 && it.index == -1 {
+                        let mut slot = it.k;
+                        pool.drop(&mut slot);
+                        t.drops += 1;
+                    }
+                    let held = pool.reqs.get(q).is_some_and(|d| d.state == 4 && d.index >= 0);
+                    if (pool.reqs.get(q).map(|d| d.state) == Some(3) || (held && it.index == -1)) && it.st == 1 {
+                        // a pending or registered ray dropped during the frame's ticks (dir::Drop: index -1 -- a take keeps it)
+                        let mut slot = it.k;
+                        pool.drop(&mut slot);
+                        t.drops += 1;
+                    }
                     if pool.reqs.get(q).map(|d| d.state) == Some(4) && it.st == 1 {
                         let mut slot = it.k;
                         let _ = pool.take(&mut slot);
