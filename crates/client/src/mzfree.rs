@@ -590,7 +590,7 @@ impl Free {
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, dt, rand) {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), dt, rand) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -751,7 +751,7 @@ fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
 /// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
 /// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
 /// order of the AI's draws against the walk's and the particles' within a frame is not measured.
-fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, group: Option<bool>, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, group: Option<bool>, stack_m10: Option<u32>, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
     let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
@@ -814,7 +814,19 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
         Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?)))
     };
     let who = |id: u32| known.iter().find(|k| k.0 == id).map(|k| (k.1, k.2, k.3.map_or(u32::MAX, |c| c.word())));
-    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &k.tick, k: &k.alert };
+    // the target: STAND-IN, said -- CAiTarget as the creation left it (no entity: func_0060A850 false); the
+    // perception that sets it (SensorTick's sightings, EventTick) is not run record-free for the followers
+    let al = sim::followai::AlertIn {
+        clock: f.clock,
+        group,
+        me,
+        at_cell: &at_cell,
+        who: &who,
+        tick: &k.tick,
+        k: &k.alert,
+        stack_m10,
+        target_seen: Some(false),
+    };
     let fo = f.followers.get_mut(&i).unwrap();
     let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
     match r {
@@ -832,6 +844,10 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
 /// running anim's SEAL arguments its `Arg::Int(1, i)` (the activation's select), the stream the walk's.
 struct TaskHost<'a> {
+    /// lane ai11: the mission's AI maps (ai::PAINT writes them), and whether a follower's plan is mid-search (the
+    /// planner's queue front ai::ResetPathPlan would restart)
+    maps: Option<&'a mut sim::aimap::AiMaps>,
+    planning: bool,
     seals: &'a [FreeSeal],
     ctls: &'a mut Vec<Option<sim::aitask::Ctl>>,
     z: &'a Zanim,
@@ -840,6 +856,35 @@ struct TaskHost<'a> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    /// Lane ai11: CTPaint::Tick on the mission's AI maps (`sim::aimap::AiMaps::paint`): the region cornered at the
+    /// cell tiled (modes 1, 2) or its type set (3); a tile then calls ai::ResetPathPlan, which restarts the planner
+    /// queue's front plan when it is mid-search -- refused then (no follower plan spans frames here).
+    fn paint(&mut self, loc: u32, value: u16, flags: u32, mode: u8) -> Result<(), String> {
+        let maps = self.maps.as_deref_mut().ok_or("ai::PAINT: no AI maps")?;
+        let l = sim::aimap::Loc::from_word(loc);
+        let tiles = matches!(mode, 1 | 2) && maps.region_at(l).is_some();
+        if tiles && self.planning {
+            return Err("ai::PAINT: ai::ResetPathPlan with a plan mid-search (the queue's restart not written)".into());
+        }
+        if std::env::var_os("AI11_PAINT").is_some()
+            && let Some(r) = maps.region_at(l).cloned()
+        {
+            let mut h = std::collections::BTreeMap::<u32, usize>::new();
+            for y in r.loc.y..r.loc.y + r.dy {
+                for x in r.loc.x..r.loc.x + r.dx {
+                    if let Some(c) = maps.first.cell(sim::aimap::Loc { map: 0, x, y }) {
+                        *h.entry(c >> 19 & 3).or_default() += 1;
+                    }
+                }
+            }
+            eprintln!("[ai11] PAINT before: boundary histogram {h:?}");
+        }
+        let r = maps.paint(l, value, flags, mode).map_err(|e| e.to_string())?;
+        if std::env::var_os("AI11_PAINT").is_some() {
+            eprintln!("[ai11] PAINT {l:?} value {value} flags {flags:#x} mode {mode}: region {:?} changed {r}", maps.region_at(l).map(|r| (&r.name, r.dx, r.dy, r.kind)));
+        }
+        Ok(())
+    }
     fn arg_seal(&mut self, index: i32) -> Option<usize> {
         let args = self.z.anims[self.a].args.as_ref()?;
         let mut sel = args.iter().filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
@@ -944,7 +989,8 @@ impl MHost<'_> {
         let seq = &z.anims[a].seq;
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
-        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let planning = f.follow.followers.values().any(|x| x.path.is_planning());
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -959,7 +1005,8 @@ impl MHost<'_> {
     /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
     fn ai_group_unrun(&mut self, z: &Zanim) {
         let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
-        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let planning = f.follow.followers.values().any(|x| x.path.is_planning());
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         sim::aitask::group_unrun(&mut h);
     }
 

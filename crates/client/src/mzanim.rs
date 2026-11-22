@@ -1795,7 +1795,7 @@ pub struct MHost<'a> {
     /// Lane M11: ai::INREGION computed -- the AI maps, the walk's censuses with each entity's
     /// m_mapLoc as computed here (by id), the command's id in the record (`[fe] C`'s names), the
     /// counts.
-    pub aimaps: Option<&'a sim::aimap::AiMaps>,
+    pub aimaps: Option<&'a mut sim::aimap::AiMaps>,
     /// Lane M14: the mission's materials (OBJECT_MOTION's ground: a liquid stops it).
     pub materials: Option<&'a sim::material::Materials>,
     /// Lane M15: the world's collision (OBJECT_MOTION's walls), and the walk's `[rand]` / `[di] I`
@@ -2246,7 +2246,7 @@ impl Host for MHost<'_> {
             Some(Place::World(p)) if p.len() == 1 => {}
             _ => return Err("a node not the game's nor a world child".into()),
         }
-        let (Some(maps), Some(mats)) = (self.aimaps, self.materials) else { return Err("no AI maps or materials".into()) };
+        let (Some(maps), Some(mats)) = (self.aimaps.as_deref(), self.materials) else { return Err("no AI maps or materials".into()) };
         // MZ_NC=noground: the ground's test answers none (a negative control: the node falls on)
         if std::env::var("MZ_NC").is_ok_and(|v| v == "noground") {
             return Ok(None);
@@ -3085,7 +3085,7 @@ impl MHost<'_> {
     /// live entity (a negative control: the enemies stand in the SEALs' regions).
     fn inregion_tick(&mut self, z: &Zanim, a: usize, rec: &[u8], ci: usize) -> Result<bool, String> {
         let w = |k: usize| u32::from_le_bytes(rec[k..k + 4].try_into().unwrap());
-        let maps = self.aimaps.ok_or("no AI maps")?;
+        let maps = self.aimaps.as_deref().ok_or("no AI maps")?;
         let loc = sim::aimap::Loc::from_word(w(8));
         let Some(region) = maps.region_at(loc) else {
             return Ok(false);
@@ -3865,7 +3865,7 @@ impl Mission {
             ps: &mut self.ps,
             sources: &mut self.sources,
             new_sources: vec![],
-            aimaps: self.aimaps.as_ref(),
+            aimaps: self.aimaps.as_mut(),
             materials: self.materials.as_ref(),
             walls: self.walls.as_deref_mut(),
             rand_used: BTreeMap::new(),

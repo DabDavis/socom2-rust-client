@@ -309,6 +309,48 @@ impl Map {
         self.regions.iter().find(|r| r.loc == l)
     }
 
+    /// Lane ai11: `CAiMap::Tile(region, value, flags, 0)` (ai_mapwalk.cpp, SOCOM 1's): `ForEachCell` over the
+    /// region's rows clamped to the map's (`_saturate` of y and y + dy to the run count) and each row's run (x from
+    /// max(run start, region x) to min(run end, region x + dx), u16 as the game's), the first of the flags 4 (the
+    /// soil: set where it differs and either flag 1 or the old soil the default, 1, or flag 2 and the old soil steep,
+    /// 11), 8 (the boundary's two bits, 19-20), 16 (the shadow's, 22-23, from the value's low two), 32 (the occupied
+    /// bit, 5); whether any cell changed.
+    pub fn tile(&mut self, r: &Region, value: u32, flags: u32) -> bool {
+        let n = self.runs.len() as i32;
+        let (y0, y1) = ((r.loc.y as i32).clamp(0, n), (r.loc.y as i32 + r.dy as i32).clamp(0, n));
+        let mut changed = false;
+        for y in y0..y1 {
+            let (s, e, i) = self.runs[y as usize];
+            let x0 = (s as i32).max(r.loc.x as u16 as i32);
+            let x1 = (e as i32).min((r.loc.x + r.dx) as u16 as i32);
+            for x in x0..x1 {
+                let Some(c) = self.cells.get_mut((i + (x - s as i32)) as usize) else { continue };
+                let (mask, shift, v) = if flags & 4 != 0 {
+                    let (old, soil) = (*c & 0x1f, value & 0xff);
+                    if old == soil || !(flags & 1 != 0 || old == SOIL_DEFAULT || (flags & 2 != 0 && old == SOIL_STEEP)) {
+                        continue;
+                    }
+                    (0x1f, 0, soil)
+                } else if flags & 8 != 0 {
+                    (3, 19, value & 0xff)
+                } else if flags & 0x10 != 0 {
+                    (3, 22, value)
+                } else if flags & 0x20 != 0 {
+                    (1, 5, (value != 0) as u32)
+                } else {
+                    return changed;
+                };
+                // the compare is the whole value against the field (shadow: `shadow != GetShadow()`, then `& 3`)
+                if v == (*c >> shift) & mask && flags & 4 == 0 {
+                    continue;
+                }
+                *c = (*c & !(mask << shift)) | ((v & mask) << shift);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// `GetCell(loc, 0)`: the run's cell, none off the map.
     pub fn cell(&self, l: Loc) -> Option<u32> {
         if l.y >= self.ny {
@@ -609,6 +651,9 @@ fn close_enough(a: f32, b: f32, eps: f32) -> bool {
     d >= -eps && d <= eps
 }
 const SOIL_NOALT: u32 = 10;
+/// CAiMap::SOIL_DEFAULT, SOIL_STEEP (_tile_soil's tests)
+const SOIL_DEFAULT: u32 = 1;
+const SOIL_STEEP: u32 = 11;
 
 impl AiMaps {
     /// `ReadMapSet`: the version, AIMAPS_PARAMS (0x24 bytes), each map, the set's graph and its
@@ -733,6 +778,38 @@ impl AiMaps {
             return (Some(l), l, moved);
         }
         (Some(l), valid, moved)
+    }
+
+    /// Lane ai11: CTPaint::Tick's map part (seal_tasks.cpp, OVL2 0x5D5700): the region cornered at `loc`
+    /// (CAiMaps::GetRegion), modes 1 and 2 `CAiMaps::Tile(region, value, flags)` (none: nothing) -- whether any cell
+    /// changed; the caller then owes ai::ResetPathPlan (the queue's front plan restarted) --, mode 3
+    /// `SetRegionType(region, (u8)value)` (a missing region is read through null: refused; the type's region lists,
+    /// CAiMaps::m_regions, are not kept here: refused when the type changes). Any other mode does nothing.
+    pub fn paint(&mut self, loc: Loc, value: u16, flags: u32, mode: u8) -> Result<bool, &'static str> {
+        let map = if loc.map == 0 {
+            Some(&mut self.first)
+        } else {
+            self.rest.get_mut(loc.map as usize - 1)
+        };
+        let Some(map) = map else {
+            return match mode {
+                3 => Err("ai::PAINT: SetRegionType on no region (a null read)"),
+                _ => Ok(false),
+            };
+        };
+        let r = map.region_at(loc).cloned();
+        match mode {
+            1 | 2 => Ok(r.is_some_and(|r| map.tile(&r, value as u32, flags))),
+            3 => {
+                let r = r.ok_or("ai::PAINT: SetRegionType on no region (a null read)")?;
+                if r.kind == (value & 0xff) as u32 {
+                    Ok(false)
+                } else {
+                    Err("ai::PAINT: SetRegionType changing a region's type (CAiMaps::m_regions' lists not kept)")
+                }
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `CAiMaps::GetRegion(name, loc)`: the first map's region of the name (case-blind).

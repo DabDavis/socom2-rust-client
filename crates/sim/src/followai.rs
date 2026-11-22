@@ -67,6 +67,11 @@ pub struct AlertIn<'a> {
     pub who: &'a dyn Fn(u32) -> Option<([f32; 3], [f32; 3], u32)>,
     pub tick: &'a crate::tick::TickConsts,
     pub k: &'a crate::alert::Consts,
+    /// lane ai11: the state stack's m_10 (the kinds on it, a bit each: func_00562C80's kind-27 test)
+    pub stack_m10: Option<u32>,
+    /// lane ai11: whether the AI's target (CAiTarget, m_67c) is valid and seen (func_0060A850 && flags 0x200) --
+    /// func_00562C80's exposure test; None not computed (refused where read)
+    pub target_seen: Option<bool>,
 }
 
 impl Follower {
@@ -458,6 +463,27 @@ fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &Ale
     Ok((o.r, o.collide))
 }
 
+/// Lane ai11: func_00562C80(ai, STANCE_PRONE) for a follower (seal_ai.cpp, OVL2 0x562C80): lying down is allowed
+/// unless the target is held and seen (and not under bit 16 without 17) and stands steeply above or below or within
+/// 250 (`exposed`), the cell at m_mapLocValid bars it (CellBarsProne: an action, or inside for a Navy SEAL, or soil
+/// 7, 6, 11 or 2), or the SEAL is hurt (only a non-Navy SEAL: never a follower) -- all overruled by a kind-27 state on
+/// the stack (m_10 bit 27) or a restrained SEAL outside the follow (a follower is in it). The target's test is read
+/// only when the target is seen: refused then (its vector and the AI bits 16/17 are the perception's).
+pub fn prone_room(maps: &AiMaps, here: Loc, al: &AlertIn) -> Result<bool, String> {
+    let m10 = al.stack_m10.ok_or("func_00562C80: the state stack's m_10 not computed")?;
+    if m10 & (1 << 27) != 0 {
+        return Ok(true);
+    }
+    if al.target_seen.ok_or("func_00562C80: the AI's target (func_0060A850) not computed")? {
+        return Err("func_00562C80: a seen target's exposure test (its m_vec, m_distSq and AI bits 16/17) not written".into());
+    }
+    let barred = match maps.map(here.map).and_then(|m| m.cell(here)) {
+        None => false,
+        Some(c) => c & 0x80 != 0 || c & 0x0100_0000 != 0 || matches!(c & 0x1f, 7 | 6 | 11 | 2),
+    };
+    Ok(!barred)
+}
+
 /// `AI11_ALERT=1`: the alert's raises and tick changes printed.
 fn trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -818,11 +844,16 @@ pub fn frame(
     if f.stance != f.asked && f.asked != -1 {
         f.m280 -= dt;
         if f.m280 < 0.0 {
-            if f.asked == 2 {
-                return Err("DoSetStance(prone): func_00562C80's room test not written".into());
+            // DoSetStance(m_stance_asked) (OVL2 0x562B70): prone only where func_00562C80 allows it, else a crouch;
+            // the stance kept, the asked one dropped (STANCE_NONE), m_280 0, the body's desired state set
+            let mut s = f.asked;
+            if s == 2 && !prone_room(maps, here, al)? {
+                s = 1;
             }
             f.m280 = 0.0;
-            stance = Some(f.asked);
+            f.stance = s;
+            f.asked = -1;
+            stance = Some(s);
         }
     }
     Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge })
