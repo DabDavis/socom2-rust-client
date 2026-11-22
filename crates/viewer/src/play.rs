@@ -229,6 +229,9 @@ impl Play {
             // perception's (CSealCtrl::SensorTick: the rays, the visibility -- the AI's, not computed
             // here). STAND-IN, said on the screen: 0 -- the weapon lowers 5 s after the trigger even
             // with an enemy in view (the game keeps it up); the shot itself does not read it
+            // (lane pplayer10) lane sense's `sim::tlist::target_sum` counts the list's targets flagged
+            // seen (0x200): those flags are the perception's visibility, record-only (refused live), so
+            // the count is not computable here yet -- the stand-in stays until they are
             inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
             // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
             if self.ticks == 1 && !self.player.look.lean {
