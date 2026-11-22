@@ -331,6 +331,9 @@ pub struct GateConsts {
     pub burst_chance: f32,
     pub grenade_wait: f32,
     pub callout_chance: f32,
+    /// lane ai19: ChooseWeapon's accuracy floor (`data_00650270`: AttackTick chooses when the item in hand is empty
+    /// or its GetWeaponAccuracy at the target's range is under it)
+    pub choose_below: f32,
 }
 
 impl GateConsts {
@@ -342,6 +345,7 @@ impl GateConsts {
             burst_chance: 0.5,
             grenade_wait: one(0x0064_FF80)?,
             callout_chance: one(0x0065_0278)?,
+            choose_below: one(0x0065_0270)?,
         })
     }
 }

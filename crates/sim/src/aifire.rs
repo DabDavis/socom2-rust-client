@@ -445,8 +445,8 @@ pub struct TailOut {
 /// CSealCtrlAi::AttackTick's firing tail (seal_ai.cpp, OVL2 0x563E10, after the aim cone): a held aim
 /// (0x4000000) past 3 s dropped and the trigger words rolled (`roll`); not held, func_0055F3B0's setup with flag 6
 /// (LeadTargetG: every AI shot led), `m_744` run down by dT and -- only when it was past `m_748` before -- the
-/// parameters worked out ([`work_out`]); held, `m_744` run down and func_0055EAA0 (the held aim: refused, not
-/// written). Then FireWhenReady (`ready`, called only when the aim is ok: it is handed the parameters to fill its
+/// parameters worked out ([`work_out`]); held, `m_744` run down and func_0055EAA0 (the throw asked, 0x40000: refused,
+/// ComputeThrowFireParams not written; without 0x40000 it answers false). Then FireWhenReady (`ready`, called only when the aim is ok: it is handed the parameters to fill its
 /// answers in) sets the trigger, else the trigger let go and the aim dropped; `m_744 <= 0` reported for the caller's
 /// func_00565D30 and rolls. `tr` is airand's [`crate::airand::Trigger`].
 pub fn attack_tail(
@@ -469,7 +469,12 @@ pub fn attack_tail(
         o.ok = expired && work_out(p, i.from, i.from_vel, i.muzzle, i.spread.as_ref())?;
     } else {
         tr.m744 -= i.dt;
-        return Err("func_0055EAA0 (the held aim's tick, flag 0x4000000): not written");
+        // func_0055EAA0(ai, fp, false) (seal_ai.cpp, OVL2 0x55EAA0): a shot asked for (0x4000000) answers only with
+        // 0x40000 (the throw) too -- its ComputeThrowFireParams and FireWhenReady(fp, 0) not written; without it false
+        if p.flags & 0x40000 != 0 {
+            return Err("func_0055EAA0's throw (flags 0x4000000 + 0x40000: ComputeThrowFireParams): not written");
+        }
+        o.ok = false;
     }
     if o.ok {
         let f = ready(p)?;

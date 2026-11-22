@@ -241,6 +241,8 @@ pub struct KitWeapon {
     pub recoil_pct: f32,
     /// Lane S20: `GetMaxRange()` (Maximum_Range by the world's scale): the reticle's ray's reach.
     pub max_range: f32,
+    /// (lane ai19) `m_ai_params`: the optimal range's two ends and `hard_min` ([`KitWeapon::ai_accuracy`]).
+    pub ai_range: (f32, f32, bool),
     /// (lane pplayer8) `m_zoommode`: the weapon's zoom levels (`NumZoomModes` of them; the first
     /// [`MAX_ZOOM`] kept -- the zoom states reach WEAPONDEF8, eight) and how many.
     pub zoom_modes: [f32; MAX_ZOOM],
@@ -251,6 +253,26 @@ pub struct KitWeapon {
 pub const MAX_ZOOM: usize = 8;
 
 impl KitWeapon {
+    /// (lane ai19) CAiWepHint::GetWeaponAccuracy(w, d, doubled) (OVL2 0x5C9340) over CZWeapon::AI_PARAMS::GetAccuracy
+    /// (zwep_weapon.cpp): none at or under 0; under the optimal range's start 0 when hard, else the share of it; 1 within
+    /// it; past it 1 for as far again as its end, then 0 -- doubled when asked, held to [0, 1].
+    pub fn ai_accuracy(&self, d: f32, doubled: bool) -> f32 {
+        let (min, max, hard) = self.ai_range;
+        let mut r = 1.0f32;
+        if d <= 0.0 {
+            r = 0.0;
+        } else if d < min {
+            r = if hard { 0.0 } else { d / min };
+        } else if d <= max {
+            r = 1.0;
+        } else if !(d - max < max) {
+            r = 0.0;
+        }
+        if doubled {
+            r *= 2.0;
+        }
+        r.clamp(0.0, 1.0)
+    }
     /// (lane pplayer8) `m_zoommode` from a weapon list's levels (more than [`MAX_ZOOM`] refused).
     pub fn zoom_from(levels: &[f32]) -> Result<([f32; MAX_ZOOM], u8), &'static str> {
         if levels.len() > MAX_ZOOM {
@@ -593,7 +615,7 @@ impl Kit {
     pub fn cur_item_has_ammo(&self) -> bool {
         self.item_has_ammo(self.selected.max(0) as usize)
     }
-    fn cur_mag_has_ammo(&self, infinite: bool) -> bool {
+    pub fn cur_mag_has_ammo(&self, infinite: bool) -> bool {
         if infinite {
             return true;
         }

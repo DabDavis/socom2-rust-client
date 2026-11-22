@@ -84,6 +84,16 @@ pub(crate) struct Live {
     pub attack_nobody: usize,
     /// (lane ai18) the let-go's effects on the body not applied here (sticky, said by the bench)
     pub attack_unapplied: std::collections::BTreeSet<String>,
+    /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go)
+    pub attack_counts_gate: [usize; 1],
+}
+
+/// The game's stream as a [`sim::airand::Rand`].
+struct G<'a>(&'a mut dyn FnMut() -> i32);
+impl sim::airand::Rand for G<'_> {
+    fn rand(&mut self) -> i32 {
+        (self.0)()
+    }
 }
 
 /// (lane ai18) An AI's AttackTick words: SEAL_AI_PARAMS' CAiTrigger (`m_734`..`m_748`, rolled at its making:
@@ -107,6 +117,13 @@ pub(crate) struct AttackIn<'a> {
     pub kit: Option<&'a mut sim::kit::Kit>,
     /// the game's stream (newlib's rand: RollTime's draws)
     pub rand: &'a mut dyn FnMut() -> i32,
+    /// (lane ai19) the gate's tunings (OVL2: [`sim::airand::GateConsts`]); None: not read
+    pub k: Option<sim::airand::GateConsts>,
+    /// (lane ai19) the AI's controller (its stack's words, the script state's, m_aware, the sleep bits)
+    pub ctl: Option<&'a sim::aitask::Ctl>,
+    /// (lane ai19) the AI maps: `AiMaps.GetRegionTypeContainer(6, m_mapLocValid)` over the cell they give the AI's place
+    /// in the list this frame (off the maps m_mapLocValid is the last cell it held: not carried, refused)
+    pub maps: Option<&'a sim::aimap::AiMaps>,
 }
 
 /// (lane aibody4) The AI's own target: CAiTarget's words ([`sim::target::Target`]) and its aim bits (func_0060A6A0's
@@ -595,7 +612,7 @@ impl Live {
     /// GOAL_SHOOT cleared: listed in `attack_unapplied`). Past the head -- the gate (ChooseWeapon, RELOAD/NOAMMO,
     /// CanAttackTarget, the TARGET/PURSUE push, func_005658D0, the no-shoot test, the cone) then the tail -- refused by
     /// name: that AI's AttackTick stops (sticky). Returns whether it fired (SensorPreTick's Request1): never here.
-    pub(crate) fn attack_tick(&mut self, census: usize, i: AttackIn) -> Result<bool, String> {
+    pub(crate) fn attack_tick(&mut self, census: usize, mut i: AttackIn) -> Result<bool, String> {
         if let Some(e) = self.attack_refused.get(&census) {
             return Err(e.clone());
         }
@@ -606,14 +623,14 @@ impl Live {
         }
         let r = (|| -> Result<bool, String> {
             let a = *self.attack.get(&census).ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;
-            let kit = i.kit.ok_or("the AI's body (its kit)")?;
+            let kit = i.kit.take().ok_or("the AI's body (its kit)")?;
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
             self.attack.get_mut(&census).unwrap().spray = sp.timer;
             if sp.fired {
                 self.attack_counts[0] += 1;
                 return Err("func_005659E0's spray (its effects: AUTOFIRE, the wide count, WillFireWeapon) not wired".into());
             }
-            let states = i.states.ok_or("the AI's state stack")?;
+            let states = i.states.take().ok_or("the AI's state stack")?;
             let may = sim::aifire::may_attack(&states)?;
             let tg = self.own_tg(census);
             let hi = sim::aifire::HeadIn {
@@ -646,7 +663,7 @@ impl Live {
                 }
                 sim::aifire::Head::Gate => {
                     self.attack_counts[3] += 1;
-                    Err("AttackTick's gate (the target held: ChooseWeapon/RELOAD, CanAttackTarget, the TARGET/PURSUE push and those states' Ticks, func_005658D0, the no-shoot test, SetGoalDir's cone) not written".into())
+                    self.attack_gate(census, &mut i, kit, &states, tg, may)
                 }
             }
         })();
@@ -654,6 +671,87 @@ impl Live {
             self.attack_refused.insert(census, e.clone());
         }
         r
+    }
+
+    /// (lane ai19) AttackTick past the head (seal_ai.cpp, OVL2 0x563E10), live: not in a turret (func_0060F9A0: no AI
+    /// rides one here -- the vehicles' riders are not made); SetWeaponState(1) on the body (listed, not applied);
+    /// ChooseWeapon's test -- the item empty, or `KitWeapon::ai_accuracy` at the target's range (CTarget::GetRange: the
+    /// own target's vector's length -- m_distSq is vec.vec, examples/rangecheck 8/8 on ai17's records) under
+    /// `data_00650270` -- refused by name (ChooseWeapon is not written); the magazine empty: the RELOAD / NOAMMO push
+    /// refused (CAiSReload not live). Then the decision `sim::airand::gate` holds (469/469 + 244/244 Fire ticks of
+    /// ai17-die-1 / ai17-shoot-1: the pushes as the record's Q lines, the 0.25 chance, func_005658D0, the aim's dot):
+    /// CanAttackTarget under the hold-fire (m_aibit16/17: only the player's orders to his team write them,
+    /// seal_command.cpp -- an enemy's are the constructor's 0; a Navy SEAL's refused), the push (TARGET or PURSUE:
+    /// `sim::stack::can_push` over the live stack; one it allows is refused -- those states' Begin/Tick are not live;
+    /// one refused goes on, as the record's SCRIPT tops do), the chance drawn on the game's stream, func_005658D0 (false:
+    /// the trigger let go, the tick done -- the commonest path), the no-shoot test (the player's m_noshoot: the
+    /// constructor's clear, no mission command here sets it), the callout block (decided where it cannot run; where it
+    /// could, refused: m_770 has SensorPreTick's callout for a writer, not live) and SetGoalDir(4)'s cone (refused: the
+    /// controller's goals are not carried live, and a goal of a higher kind refuses the direction).
+    fn attack_gate(&mut self, census: usize, i: &mut AttackIn, kit: &mut sim::kit::Kit, states: &[(i32, Option<u32>)], tg: sim::target::Tg, may: bool) -> Result<bool, String> {
+        let k = i.k.ok_or("the gate's tunings (OVL2) not read")?;
+        let ctl = i.ctl.ok_or("the AI's controller")?;
+        self.attack_unapplied.insert("AttackTick's SetWeaponState(1) on the AI body".into());
+        let range = (tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2]).sqrt();
+        let w = kit.cur().ok_or("the item in hand")?;
+        if !w.known {
+            return Err(format!("item {} not in the weapon list (its m_ai_params)", w.id));
+        }
+        if !kit.cur_item_has_ammo() || w.ai_accuracy(range, false) < k.choose_below {
+            return Err(format!("ChooseWeapon (the item empty, or its accuracy at {range} under the floor): not written"));
+        }
+        // CurMagHasAmmo (an AI's infinite ammunition: none -- the cheat is the player's)
+        if !kit.cur_mag_has_ammo(false) {
+            return Err("the magazine empty: the RELOAD / NOAMMO push (CAiSReload, CAiSNoAmmo) not live".into());
+        }
+        if i.navy {
+            return Err("a Navy SEAL's hold-fire (m_aibit16/17: the player's orders) not carried".into());
+        }
+        let st = ctl.stack.as_ref().ok_or("the AI's state stack")?;
+        let top = st.top();
+        let script = ctl.script.as_ref().map(|s| (s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32));
+        let p = sim::ai::Group { state: top, bits: 0, aware: [ctl.aware.decay.value, 0.0], ..Default::default() };
+        let ai = sim::airand::AttackIn { dt: i.dt, b: true, ss: 2, navy: false, clock: i.clock, tg, ..Default::default() };
+        let kinds: Vec<i32> = states.iter().map(|s| s.0).collect();
+        let gi = sim::airand::GateIn { p: &p, stack: &kinds, script, region6: {
+            let maps = i.maps.ok_or("the AI maps")?;
+            let pos = self.ins.get(census).ok_or("the AI not in the list")?.pos;
+            let l = maps.location(pos).ok_or("the AI's map cell (m_mapLocValid) off the maps: its last not carried")?;
+            maps.maps().any(|m| m.regions.iter().any(|r| r.kind == 6 && r.contains(l)))
+        } };
+        // the gate's decision up to the dot (the dot itself refused below)
+        let g = sim::airand::gate(&k, &ai, &gi, Default::default())?;
+        if g.push != sim::airand::Push::None {
+            let target = match g.push {
+                sim::airand::Push::Target => true,
+                _ => sim::airand::chance(k.target_chance, &mut G(&mut *i.rand)),
+            };
+            let kind = if target { 26 } else { 12 };
+            let held = ctl.script.as_ref().is_some_and(|s| s.f.w.hold) && kinds.contains(&1);
+            let pi = sim::stack::PushIn {
+                bits: (ctl.asleep as u32) << 8 | (ctl.snoozing as u32) << 9,
+                alive: true,
+                m14: (may as u32) << 1 | (held as u32) << 2,
+                stun: false,
+                script: ctl.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
+                own_rec: None,
+            };
+            if sim::stack::can_push(kind, 0, st, &pi, || sim::stack::own_can_push(top, kind, pi.script))? {
+                return Err(format!("the {} push allowed: that state's Begin/Tick not live", if target { "TARGET" } else { "PURSUE" }));
+            }
+        }
+        if !g.fire {
+            kit.set_trigger(false);
+            self.attack_counts_gate[0] += 1;
+            return Ok(false);
+        }
+        // the no-shoot test: the player's m_noshoot clear
+        let a5c8 = ctl.aware.m_5c8;
+        if !(a5c8 < 3.0) {
+            return Err("the grenade callout's block may run (m_5c8 at 3 or more): m_770's other writer, SensorPreTick's callout, not live".into());
+        }
+        let _ = census;
+        Err("SetGoalDir(4)'s cone: the controller's goal kind not carried live (a goal of a higher kind refuses the direction)".into())
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).

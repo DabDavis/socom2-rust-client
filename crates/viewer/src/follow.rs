@@ -194,6 +194,8 @@ impl Scene {
                 rnd.borrow_mut().as_mut().is_some_and(|r| sim::airand::chance(p, &mut R(r)))
             };
             live.voices.clear();
+            // (lane ai19) AttackTick's gate tunings
+            let gate_k = sim::airand::GateConsts::new(&self.ovl.zsealetc);
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
             for &j in &awake {
                 let s = &f.seals[j];
@@ -213,7 +215,7 @@ impl Scene {
                     let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
                     let had = live.attack_refused.contains_key(&j);
-                    let r = live.attack_tick(j, crate::tlist::AttackIn { navy, dt, clock, states, kit, rand: &mut draw });
+                    let r = live.attack_tick(j, crate::tlist::AttackIn { navy, dt, clock, states, kit, rand: &mut draw, k: gate_k, ctl: Some(k), maps: self.mz.as_ref().and_then(|m| m.aimaps.as_ref()) });
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
                     }
@@ -799,8 +801,8 @@ impl Scene {
                     }
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {}; stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}); stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_refused, l.attack_unapplied
                 );
             }
         }
