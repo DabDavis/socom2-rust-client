@@ -123,6 +123,8 @@ pub enum Effect {
     Param { which: u16, value: u32 },
     /// ai::SETANIMSET: func_005605A0(ai, 1) (`set` None), or func_0058C4B0 with the set's name
     AnimSet { set: Option<Vec<u8>>, keep: bool },
+    /// ai::SETANIMSET's func_005605A0: the weapon kind drawn (2 or 3)
+    WeaponKind(u8),
     /// ai::STANCE's Begin (SetStance, SetDesiredStance) and End (back unless timeless or prone)
     Stance { stance: i32, peek: i32 },
     StanceEnd,
@@ -346,6 +348,10 @@ pub trait Host {
     }
     /// the SEAL alive (m_isAlive), when computed
     fn alive(&mut self, _s: usize) -> Option<bool> {
+        None
+    }
+    /// CSealCtrlAi::InGroup (the AI in a unit's group), when computed
+    fn in_group(&mut self, _s: usize) -> Option<bool> {
         None
     }
     /// LOOKAT's point (kind 1) or entity (kind 2) look: SetLookPosW's answer, when computed
@@ -987,9 +993,16 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             let Some(d) = dest_seal(block, 0x10, seal, h) else { return Ok(true) };
             let flags = rd32(block, 8);
             if flags & 2 != 0 {
-                if let Some(ai) = h.ctl(d) {
-                    ai.effects.push(Effect::AnimSet { set: None, keep: false });
-                    ai.refuse("ai::SETANIMSET: func_005605A0(ai, 1) (the weapon kind: not run here)".into());
+                if h.ctl(d).is_some() {
+                    // func_005605A0(ai, 1): none in a group; else kind 2 or 3 at even chances (one draw), then the
+                    // kind's weapon anim taken unless held (the body's) and the speed asked again
+                    let grouped = h.in_group(d).ok_or("ai::SETANIMSET: func_005605A0's InGroup not computed")?;
+                    if !grouped {
+                        let kind = if h.rand() as f32 * 4.656_613e-10f32 <= 0.5 { 2 } else { 3 };
+                        let ai = h.ctl(d).unwrap();
+                        ai.effects.push(Effect::WeaponKind(kind));
+                        ai.refuse("ai::SETANIMSET: func_005605A0's weapon anim (func_0058C5D0) and speed (not run here)".into());
+                    }
                 }
             } else if let Some(n) = h.anim_name(rd16(block, 0xC)) {
                 if let Some(ai) = h.ctl(d) {

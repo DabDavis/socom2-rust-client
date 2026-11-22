@@ -164,6 +164,12 @@ impl Host for RecHost {
         self.fed += 1;
         Some(b.alive == 1)
     }
+    fn in_group(&mut self, s: usize) -> Option<bool> {
+        // not in the record: fed from whether the record's tick drew (said)
+        let _ = s;
+        self.fed += 1;
+        Some(!self.draws.iter().any(|d| d.0 == "CTSetAnimSet::Tick"))
+    }
     fn paint(&mut self, _loc: u32, _value: u16, _flags: u32, _mode: u8) -> Result<(), String> {
         Ok(())
     }
