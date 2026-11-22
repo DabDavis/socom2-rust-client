@@ -273,3 +273,33 @@ impl Consts {
         })
     }
 }
+
+/// Lane ai27: `MAP_DIRCOUNT::GetBestDir(false, heading)` (OVL2 0x5350C0) -- the counts as they are; with a heading
+/// (normalised: `CPnt3D::Normalize(&h)`) its closest direction first, then -1, +1, -2, +2 from it, a later one taken
+/// only with more; without, the eight from N. A zero heading refuses (Normalize writes nothing: the stack's words).
+pub fn best_of(dc: &DirCount, heading: Option<[f32; 3]>) -> Result<u32, &'static str> {
+    let c = dc.count;
+    let mut dirs = [0u32, 1, 2, 3, 4, 5, 6, 7];
+    let mut n = 8;
+    let mut best = 0u32;
+    if let Some(v) = heading {
+        let l = crate::follow::length(v);
+        if l == 0.0 {
+            return Err("GetBestDir: a zero heading (Normalize writes nothing: the stack's words)");
+        }
+        let r = 1.0 / l;
+        best = closest_dir([v[0] * r, v[1] * r, v[2] * r]);
+        dirs[0] = best;
+        dirs[1] = (best + 7) % 8;
+        dirs[2] = (best + 9) % 8;
+        dirs[3] = (best + 6) % 8;
+        dirs[4] = (best + 10) % 8;
+        n = 5;
+    }
+    for &d in &dirs[..n] {
+        if c[d as usize] > c[best as usize] {
+            best = d;
+        }
+    }
+    Ok(best)
+}

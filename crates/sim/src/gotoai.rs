@@ -156,6 +156,8 @@ pub struct In<'a> {
     /// known. With none, func_0056A760 answers CEntity::invalidId at once (the line walk's soil-3 cells meet nothing);
     /// with some it walks the SEAL's target list (not computed: refused there)
     pub vehicles: Option<usize>,
+    /// lane ai27: the game's rand() for func_005698A0's side step pick (Strafes: m_aibit3 -- the rush's), None: refused
+    pub rand: Option<&'a dyn Fn() -> i32>,
 }
 
 /// What a frame left beyond the body's [`Out`].
@@ -280,7 +282,7 @@ pub fn mode3(
         leg.stance = f.stance;
         leg.body_state = body.state;
         leg.mode = 3;
-        leg.bits = if f.bit2.ok_or("PathFollowTick: m_aibit2 not known")? { 4 } else { 0 };
+        leg.bits = (if f.bit2.ok_or("PathFollowTick: m_aibit2 not known")? { 4 } else { 0 }) | (if f.bit3 { 8 } else { 0 });
         leg.alert = i.aware;
         leg.look_mode = if i.look9 { 9 } else { 0 };
         let map0 = maps.map(here.map).ok_or("the SEAL's map")?;
@@ -312,7 +314,18 @@ pub fn mode3(
             neg_last_refused: false,
             live: Some(&live),
         };
-        let pft = crate::ai::path_follow_tick(c.ai, &t, dt);
+        let snap = live.borrow().a.clone();
+        let mut pft = crate::ai::path_follow_tick(c.ai, &t, dt);
+        // (lane ai27) func_005698A0's pick drawn when the walk asks it (the walk read nothing else of the stream: run
+        // again from the same words with the pick)
+        if let (Err(e), Some(r)) = (&pft, i.rand)
+            && *e == crate::ai::STRAFE_PICK
+        {
+            live.borrow_mut().a = snap;
+            let mut t2 = t;
+            t2.leg.strafe_pick = Some(strafe_pick(c.ai, t2.leg.strafe, &mut || r()));
+            pft = crate::ai::path_follow_tick(c.ai, &t2, dt);
+        }
         f.alert = live.borrow().a;
         match pft.map_err(|e| format!("PathFollowTick: {e} (at {here:?}, pos {:?})", body.pos))? {
             crate::ai::TickOut::Leg { out, popped, leg } => {
@@ -444,4 +457,23 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     };
     let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
     Ok((out, mode1))
+}
+
+/// Lane ai27: func_005698A0's pick past its two tests (seal_ai.cpp): none set -- data_00650198 either way by
+/// Chance(0.5) (-1 on the chance); else Chance(0.5) none, or the other side by RandRange(lo, hi) = Rfloat(lo, hi - lo)
+/// (its range `(hi - lo) - lo`, as the source has it).
+pub fn strafe_pick(c: &crate::ai::Consts, strafe: f32, rand: &mut dyn FnMut() -> i32) -> f32 {
+    let mut chance = |p: f32| 4.656_613e-10_f32 * rand() as f32 <= p;
+    if strafe == 0.0 {
+        c.strafe_hi * if chance(0.5) { -1.0 } else { 1.0 }
+    } else {
+        let side = if strafe >= 0.0 { 1.0f32 } else { -1.0 };
+        if chance(0.5) {
+            0.0
+        } else {
+            let range = (c.strafe_hi - c.strafe_lo) - c.strafe_lo;
+            let r = 4.656_613e-10_f32 * rand() as f32;
+            -side * (c.strafe_lo + range * r)
+        }
+    }
 }

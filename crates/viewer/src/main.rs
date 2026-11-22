@@ -842,6 +842,8 @@ impl Scene {
                 && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
             {
                 f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
+                // (lane ai27) what the rush reads of its target: the node's row 0, GetStance(false), m_inside
+                f.follow.player_more = Some(([r[0], r[1], r[2]], p.player.body.stack.state as i32, p.player.inside));
             }
             // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
             if let Some(r) = row2 {

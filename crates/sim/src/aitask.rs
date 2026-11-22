@@ -420,6 +420,10 @@ pub struct Ctl {
     pub splan: Option<crate::splan::Plan>,
     /// lane ai24: the pursuit's words (CAiSPursue), while it is on the stack
     pub spursue: Option<crate::pursue::Live>,
+    /// lane ai27: the rush's words (CAiSRush, 29) while it is on the stack, and func_005F6350(2)'s saves while a state
+    /// covers it
+    pub srush: Option<crate::rush::Rush>,
+    pub rush_covered: Option<Covered>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
     /// from the target's push on (the script's frames do not read it)
     pub stack_timer: f32,
@@ -532,6 +536,8 @@ impl Default for Ctl {
             starget: None,
             splan: None,
             spursue: None,
+            srush: None,
+            rush_covered: None,
             stack_timer: 0.0,
             take_plan: None,
             suspended: None,
@@ -695,6 +701,12 @@ impl Ctl {
     /// off, its own words (the follow's tick's)); no script response (the follow's GetScriptResponse is the base's 0);
     /// func_005F7470's words. Returns whether it was pushed; `None` refused (the reason kept).
     pub fn push_state(&mut self, c: &Consts, state: i32, flags: u32, alive: Option<bool>) -> Option<bool> {
+        self.push_state_on(c, state, flags, alive, None)
+    }
+
+    /// Lane ai27: [`Ctl::push_state`] with func_0054F6E0's answer for SIGNAL_0's SetAiMode(1) (a state that keeps mode
+    /// 1: the rush).
+    pub fn push_state_on(&mut self, c: &Consts, state: i32, flags: u32, alive: Option<bool>, on_top: Option<bool>) -> Option<bool> {
         use crate::stack;
         if self.refused.is_some() {
             return None;
@@ -743,7 +755,7 @@ impl Ctl {
                 return Some(false);
             }
         }
-        self.stack_push(c, state, None)
+        self.stack_push(c, state, on_top)
     }
 
     /// Lane ai22: CSealCtrlAi::AttackTick's `PushAiState(AI_STATE_TARGET, 0)` once CanPushAiState allowed it (the
@@ -818,12 +830,19 @@ impl Ctl {
                 }
                 self.effects.push(Effect::RouteClear(false));
             }
+            Some(stack::RUSH) => {
+                // (lane ai27) func_005F6350(2)'s saves (the stance and bit 2 the caller's), the own part; CAiSRush::
+                // OnSignal(2) does nothing
+                self.rush_covered = Some(Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed });
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
+            }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Push: SIGNAL_2 to state {t} (its OnSignal not written)"));
                 return None;
             }
         }
-        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE {
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
@@ -844,6 +863,8 @@ impl Ctl {
             self.set_ai_mode(c, 4, on_top);
         } else if state == stack::PURSUE {
             // (lane ai24) CAiSPursue::OnSignal(0): nothing
+        } else if state == stack::RUSH {
+            // (lane ai27) CAiSRush::OnSignal(0): its SetStance(STAND) and draws are the caller's (`rush::Rush::begin`)
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);
@@ -1266,7 +1287,8 @@ impl Ctl {
     /// `top`: func_0054F6E0 for the SetAiMode calls. Err once refused (the refusal kept).
     pub fn pop_target(&mut self, c: &Consts, top: Option<bool>) -> Result<Option<(i32, bool)>, String> {
         // (lane ai24) the pursuit's pop is the same: CAiSPursue::OnSignal(1) does nothing
-        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE))) {
+        // (lane ai27) the rush's too: its OnSignal(1) (the count, func_005628F0) is the caller's, before
+        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH))) {
             self.refuse("CAiStateStack::Pop: the target / pursuit state not on top".into());
             return Err(self.refused.clone().unwrap_or_default());
         }
@@ -1318,6 +1340,36 @@ impl Ctl {
                         self.effects.push(Effect::AnimResume(a));
                     }
                     self.effects.push(Effect::RouteClear(false));
+                    if let Some(st) = self.stack.as_mut() {
+                        st.update(false);
+                    }
+                    Ok((stance, bit2))
+                })();
+                match r {
+                    Ok(x) => match &self.refused {
+                        Some(e) => Err(e.clone()),
+                        None => Ok(Some(x)),
+                    },
+                    Err(e) => {
+                        self.refuse(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+            Some(crate::stack::RUSH) => {
+                // (lane ai27) func_005F6350(3) from SIGNAL_2's saves, the own part, CAiSRush::OnSignal(3): SetActive(false)
+                let r = (|| -> Result<(i32, bool), String> {
+                    let cov = self.rush_covered.take().ok_or("func_005F6350(3): the rush's saves not kept")?;
+                    let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                        return Err("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    };
+                    self.set_ai_mode(c, cov.mode, top);
+                    if !self.speed_factor(c, cov.speed) {
+                        return Err("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    }
+                    self.effects.push(Effect::StackSignal(3));
+                    self.own_signal_goal(3);
+                    self.srush.as_mut().ok_or("CAiSRush::OnSignal(3): the rush's words not kept")?.on_uncover();
                     if let Some(st) = self.stack.as_mut() {
                         st.update(false);
                     }
@@ -1551,6 +1603,39 @@ pub struct Ent {
     pub bit13: bool,
 }
 
+/// Lane ai27: ai::STATE's RUSH pushed on SEAL `d` -- CAiSRush::OnSignal(0) (SetStance(STAND) through the host, m_time,
+/// the flags, the timer's two draws: [`crate::rush::Rush::begin`]), the stack's clock zeroed (SIGNAL_0's own part),
+/// then CTState's words: the timer (0x1C), the range (0x20), the flags (0x14) | 0x20, and SetTarget -- the entity the
+/// task names (0x2C) when a SEAL, else the own target's SEAL when valid, else the player when an enemy of `d`.
+fn rush_push(c: &Consts, h: &mut dyn Host, d: usize, block: &[u8]) -> Result<(), String> {
+    let _ = c;
+    match h.ai_stance(d, 0) {
+        Some(r) => {
+            r?;
+        }
+        None => return Err("CAiSRush::OnSignal(0): SetStance(STAND) not this host's".into()),
+    }
+    let mut r = crate::rush::Rush::begin(&mut || h.rand());
+    need(block, 0x2C, "STATE (the rush's words)")?;
+    r.task(rdf(block, 0x1C), rdf(block, 0x20), rd32(block, 0x14));
+    let name: Vec<u8> = block.get(0x2C..).unwrap_or(&[]).iter().take_while(|&&b| b != 0).copied().collect();
+    let named = if name.is_empty() { None } else { h.entity_by_name(&name).and_then(|e| e.seal) };
+    let target = match named {
+        Some(t) => Some(t),
+        None => match h.own_target_seal(d) {
+            Some(Ok(Some(t))) => Some(t),
+            Some(Ok(None)) => h.player_seal().filter(|&p| h.seal_team(p) & h.seal_team(d) == 0),
+            Some(Err(e)) => return Err(format!("the rush's SetTarget: {e}")),
+            None => return Err("the rush's SetTarget: func_0060A850(m_67c) not this host's".into()),
+        },
+    };
+    r.set_target(target.map(|t| t as u32));
+    let ai = h.ctl(d).ok_or("the rush pushed on a SEAL with no AI")?;
+    ai.stack_timer = 0.0;
+    ai.srush = Some(r);
+    Ok(())
+}
+
 /// What the task commands ask of the game around them.
 pub trait Host {
     /// TASK_SEAL's find: the `index`'th SEAL argument (type ai::SELECT) of the running anim, its SEAL.
@@ -1598,6 +1683,15 @@ pub trait Host {
     /// lane aibody6: CSealCtrlAi::SetStance(stance) (OVL2 0x5631A0: m_stance_asked, m_280 0, DoSetStance 0x562B70) on the
     /// host's controller words -- `Ok(state)` the body's m_desiredState DoSetStance asks (`None`: unchanged); `None`: not
     /// this host's (refused)
+    /// lane ai27: the rush's SetTarget past a task naming no SEAL -- func_0060A850(m_67c) and its entity's SEAL (`Ok(Some)`
+    /// a valid own target's, `Ok(None)` none valid); `None`: not this host's (refused)
+    fn own_target_seal(&mut self, _s: usize) -> Option<Result<Option<usize>, String>> {
+        None
+    }
+    /// lane ai27: ftsGetPlayer() (its SEAL index), `None` none
+    fn player_seal(&self) -> Option<usize> {
+        None
+    }
     fn ai_stance(&mut self, _s: usize, _stance: i32) -> Option<Result<Option<i32>, String>> {
         None
     }
@@ -2494,8 +2588,10 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             match kind {
                 0 => {
                     let bits = h.stance_bits(d);
+                    // (lane ai27) func_0054F6E0 for SIGNAL_0's SetAiMode(1): asked only where the state keeps mode 1
+                    let top = if state as i32 == crate::stack::RUSH { h.on_top(d) } else { None };
                     let ai = h.ctl(d).unwrap();
-                    let pushed = ai.push_state(c, state as i32, 8, alive) == Some(true);
+                    let pushed = ai.push_state_on(c, state as i32, 8, alive, top) == Some(true);
                     if pushed
                         && let Some(k) = ai.script.as_mut()
                         && let Some(cv) = k.covered.as_mut()
@@ -2514,6 +2610,14 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                                 ai.effects.push(Effect::FollowMaster { master: m, cells });
                             }
                             None => ai.refuse("ai::STATE: a follow pushed without a SEAL named (its master none: not written)".into()),
+                        }
+                    }
+                    if pushed && state as i32 == crate::stack::RUSH {
+                        // (lane ai27) CAiSRush::OnSignal(0): SetStance(STAND), then its draws; CTState's words and SetTarget
+                        if let Err(e) = rush_push(c, h, d, block) {
+                            if let Some(ai) = h.ctl(d) {
+                                ai.refuse(e);
+                            }
                         }
                     }
                 }

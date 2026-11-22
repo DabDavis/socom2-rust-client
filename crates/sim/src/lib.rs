@@ -68,6 +68,7 @@ pub mod rayframe;
 pub mod record;
 pub mod replay;
 pub mod round;
+pub mod rush;
 pub mod scan;
 pub mod shoot;
 pub mod shotat;

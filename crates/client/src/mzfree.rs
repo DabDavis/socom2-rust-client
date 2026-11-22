@@ -404,6 +404,9 @@ pub struct Free {
     pub snooze_passes: [usize; 2],
     pub snooze_calls: Vec<(usize, bool)>,
     pub ai_enabled: bool,
+    /// lane ai27: each AI's TargetView as this frame's ai_tick was handed it (the walk's ai::STATE reads the own target
+    /// after the AIs' frames: the rush's SetTarget)
+    pub views: Vec<Result<TargetView, String>>,
     /// Lane pworld12: the turrets and vehicles the load made (`sim::hookups::load`); `None`: not given -- the team
     /// valves stay unknown
     pub hookups: Option<Vec<Hookup>>,
@@ -439,6 +442,8 @@ pub struct TargetView {
     pub full_auto: Option<bool>,
     /// lane ai25: the own target's m_last_pos (CAiTarget at 0x58); None: no target held
     pub last_pos: Option<[f32; 3]>,
+    /// lane ai27: the own target's entity as a SEAL (its index here); None: no entity
+    pub seal: Option<usize>,
 }
 
 struct TargetHost<'a> {
@@ -662,6 +667,161 @@ impl sim::pursue::Host for PursueHost<'_> {
     }
 }
 
+/// Lane ai27: what the rush's Tick reads of and does to its AI -- the controller, the mover's path words, the SEALs (the
+/// player's place, row 0, stance and m_inside as its tick left them), the plan pushed on its own stack.
+struct RushHost<'a> {
+    k: &'a mut sim::aitask::Ctl,
+    c: &'a sim::aitask::Consts,
+    v: TargetView,
+    maps: &'a sim::aimap::AiMaps,
+    follow: &'a mut FollowFree,
+    seals: &'a [FreeSeal],
+    i: usize,
+    top: Option<bool>,
+    rand: &'a mut dyn FnMut() -> i32,
+    /// the plan pushed (the caller puts it on the rush's own stack) and whether PURSUE was pushed
+    pushed: Option<sim::splan::Plan>,
+    pursue: bool,
+}
+
+impl RushHost<'_> {
+    fn fo(&mut self) -> Result<&mut sim::followai::Follower, String> {
+        if !self.follow.followers.contains_key(&self.i) {
+            let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the rush: the SEAL's body not ticked")?;
+            self.follow.followers.insert(self.i, sim::gotoai::mover(self.maps.location(pos)));
+        }
+        Ok(self.follow.followers.get_mut(&self.i).unwrap())
+    }
+    fn world_drop(&mut self) -> Result<(), String> {
+        let occ = self.follow.occupied.clone();
+        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+        let w = sim::aipath::World { maps: self.maps, occupied: &occupied };
+        let maps = self.maps;
+        let _ = maps;
+        let fo = self.fo()?;
+        sim::gotoai::drop_route(&w, fo)?;
+        Ok(())
+    }
+}
+
+impl sim::rush::Host for RushHost<'_> {
+    fn seal(&self, id: u32) -> Result<Option<sim::rush::TargetSeal>, String> {
+        let Some(s) = self.seals.get(id as usize) else { return Ok(None) };
+        if !s.player {
+            return Err("the rush's target an AI SEAL: its stance, m_inside and node row 0 not carried".into());
+        }
+        let (pos, _, _) = self.follow.master.ok_or("the rush: the player's m_posW not yet kept")?;
+        let loc = self.follow.valid.ok_or("the rush: the player's m_mapLocValid (the creation's invalid cell)")?;
+        let (row0, stance, inside) = self.follow.player_more.ok_or("the rush: the player's row 0 / stance not yet kept")?;
+        let inside = inside.ok_or("the rush: the player's m_inside (not kept until its ground's flag-26 stand)")?;
+        Ok(Some(sim::rush::TargetSeal { alive: s.alive, team: s.team, loc, pos, prone: stance == 2, inside, heading: row0 }))
+    }
+    fn own_target(&self) -> Result<Option<u32>, String> {
+        Ok(self.v.seal.map(|s| s as u32))
+    }
+    fn target_gone(&self) -> Result<bool, String> {
+        Ok(if self.v.valid { if self.v.held { false } else { self.v.since > sim::starget::SIGHT_LOST } } else { true })
+    }
+    fn target_held(&self) -> Result<bool, String> {
+        Ok(self.v.held)
+    }
+    fn set_own_target(&mut self, _id: u32) -> Result<(), String> {
+        Err("func_005668F0 (the rush's target made the own target: the lists' CAiTarget written) not carried".into())
+    }
+    fn me(&self) -> Result<(u32, sim::aimap::Loc, [f32; 3]), String> {
+        let team = self.seals.get(self.i).map(|s| s.team).ok_or("the rush: the SEAL")?;
+        let fo = self.follow.followers.get(&self.i).ok_or("the rush: the controller's path words not made")?;
+        let here = fo.here.ok_or("the rush: the SEAL's m_mapLocValid never found")?;
+        let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the rush: the SEAL's body not ticked")?;
+        Ok((team, here, pos))
+    }
+    fn stack_timer(&self) -> f32 {
+        self.k.stack_timer
+    }
+    fn shout(&mut self) -> Result<(), String> {
+        // PlayAiSound(71, 0.25, AIE_NONE): data_0066AE80[71] is InitAi's memset 0 (no writer), so the rate never stops
+        // it; Chance(0.25) draws; PlayAt queues the sound (not modelled); no event
+        let _ = (self.rand)();
+        Ok(())
+    }
+    fn push_plan(&mut self, goals: &[sim::aimap::Loc]) -> Result<bool, String> {
+        // m_stack.Push(ai, AI_STATE_PLAN, 0) on the rush's empty own stack: CAiSPlan's begin (func_00573110's mask: the
+        // SEAL's word 0xC8 not carried -- read only by a plan across maps, which the register refuses)
+        let mut plan = sim::splan::Plan::begin(None)?;
+        plan.m11c = sim::rush::PLAN_LIMIT;
+        for &g in goals {
+            plan.add_goal(self.maps, g);
+        }
+        self.pushed = Some(plan);
+        Ok(true)
+    }
+    fn bits(&mut self) -> Result<(), String> {
+        let fo = self.fo()?;
+        fo.bit3 = true;
+        fo.bit2 = Some(true);
+        Ok(())
+    }
+    fn route_failed(&mut self) -> Result<bool, String> {
+        let fo = self.fo()?;
+        Ok(sim::gotoai::path_free(&fo.path) && fo.path.status != 0)
+    }
+    fn path_free(&mut self) -> Result<bool, String> {
+        Ok(sim::gotoai::path_free(&self.fo()?.path))
+    }
+    fn can_travel_line(&self, a: sim::aimap::Loc, b: sim::aimap::Loc) -> Result<bool, String> {
+        if a.map != b.map {
+            return Err("CAiMaps::CanTravelLine across two maps not written".into());
+        }
+        let m = self.maps.map(a.map).ok_or("CanTravelLine on no map")?;
+        Ok(m.can_travel_line(a, b, self.maps.action_offset))
+    }
+    fn route_end(&mut self) -> Result<(), String> {
+        self.world_drop()
+    }
+    fn append(&mut self, loc: sim::aimap::Loc) -> Result<(), String> {
+        let fo = self.fo()?;
+        fo.path.append_loc(loc, Some(loc.map));
+        Ok(())
+    }
+    fn push_pursue(&mut self) -> Result<bool, String> {
+        // PushAiState(PURSUE, 2): CanPushAiState -- awake (the frame's), alive, flag 2 passes the mask, not the top's
+        // kind; m_14 bit 2 (a held script under) keeps PURSUE out; the rush's own answer the base's true
+        let st = self.k.stack.clone().ok_or("the rush's PURSUE push: the stack")?;
+        let held = self.k.script.as_ref().is_some_and(|s| s.f.w.hold) && st.kinds.contains(&sim::stack::SCRIPT);
+        let pi = sim::stack::PushIn {
+            bits: (self.k.asleep as u32) << 8 | (self.k.snoozing as u32) << 9,
+            alive: true,
+            m14: (held as u32) << 2,
+            stun: false,
+            script: None,
+            own_rec: None,
+        };
+        if !sim::stack::can_push(sim::stack::PURSUE, 2, &st, &pi, || sim::stack::own_can_push(st.top(), sim::stack::PURSUE, None))? {
+            return Ok(false);
+        }
+        let bits = self.follow.followers.get(&self.i).map(|f| (f.stance, f.bit2));
+        let r = self.k.push_pursue(self.c, self.top, false, false).ok_or_else(|| self.k.refused.clone().unwrap_or_default())?;
+        if r {
+            if let Some(cv) = self.k.rush_covered.as_mut() {
+                cv.stance = bits.map(|b| b.0);
+                cv.bit2 = bits.and_then(|b| b.1);
+            }
+            // the pursuit's SetFlags(2, 4), SetActive(true)
+            let p = self.k.spursue.as_mut().ok_or("the pursuit's words")?;
+            p.m.flags = (p.m.flags | 0x8000_0000) & !4 | 2;
+            p.m.active = true;
+            self.pursue = true;
+        }
+        Ok(r)
+    }
+    fn maps(&self) -> &sim::aimap::AiMaps {
+        self.maps
+    }
+    fn rand(&mut self) -> i32 {
+        (self.rand)()
+    }
+}
+
 /// Lane ai23: the target state's own stack's frame with the plan on it (CAiStateStack::Tick): the planner's task for
 /// the plan's path (between this AI's frames: its answer there the next frame, as the records'), the plan's Tick, and
 /// on its end the pop (SIGNAL_1: SetDebug(false), OnSignal(1)) with the target's step the plan asked. What the target's
@@ -707,6 +867,10 @@ fn plan_frame(
 
 #[derive(Clone, Debug, Default)]
 pub struct FollowFree {
+    /// lane ai27: the rush's globals (data_0066B048 / B050 / 00651018 / 0066BBB0)
+    pub rush_g: Option<sim::rush::Globals>,
+    /// lane ai27: the player's node row 0, GetStance(false) and m_inside (None: not kept yet) as its last tick left them
+    pub player_more: Option<([f32; 3], i32, Option<bool>)>,
     pub consts: Option<sim::followtick::Consts>,
     /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
     pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
@@ -931,6 +1095,14 @@ impl Free {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
+                // (lane ai27) a rush covered: its saves the same
+                if p
+                    && let Some(cv) = k.rush_covered.as_mut()
+                    && cv.stance.is_none()
+                {
+                    cv.stance = bits.map(|b| b.0);
+                    cv.bit2 = bits.and_then(|b| b.1);
+                }
                 Ok(p)
             }
             None => Err(k.refused.clone().unwrap_or_default()),
@@ -958,6 +1130,14 @@ impl Free {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
+                // (lane ai27) a rush covered: its saves the same
+                if p
+                    && let Some(cv) = k.rush_covered.as_mut()
+                    && cv.stance.is_none()
+                {
+                    cv.stance = bits.map(|b| b.0);
+                    cv.bit2 = bits.and_then(|b| b.1);
+                }
                 Ok(p)
             }
             None => Err(k.refused.clone().unwrap_or_default()),
@@ -974,6 +1154,8 @@ impl Free {
         rand: &mut dyn FnMut() -> i32,
     ) {
         let Some(c) = self.ai_consts else { return };
+        // (lane ai27) the views kept for the walk's ai::STATE (the rush's SetTarget)
+        self.views = (0..self.ctls.len()).map(|i| target(i)).collect();
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
         self.follow.clock += dt;
         // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
@@ -1085,7 +1267,7 @@ impl Free {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                                 k.refused.get_or_insert(e);
                             }
                         } else {
@@ -1211,7 +1393,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                             k.refused.get_or_insert(e);
                         }
                     } else if k.refused.is_none() && navy {
@@ -1268,7 +1450,96 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
+                            k.refused.get_or_insert(e);
+                        }
+                    }
+                }
+                // lane ai27: the rush an ai::STATE pushed (CAiStateStack::Tick: its own stack first -- the plan's frame when
+                // one is on it --, then its Tick with the stack empty, the base's Virtual14 (running) while a plan runs;
+                // done, the pop: its own stack PopAll'd, OnSignal(1) -- the count, func_005628F0 --, SIGNAL_3 under it)
+                Some(sim::stack::RUSH) => {
+                    let r = (|| -> Result<(), String> {
+                        let mut st = k.srush.ok_or("the rush's words (pushed before this side kept them)")?;
+                        let v = target(i)?;
+                        let maps = maps.ok_or("the rush: no AI maps")?;
+                        let mut g = self.follow.rush_g.ok_or("the rush's globals (OVL2) not read")?;
+                        let trace = std::env::var("AI23_TRACE").is_ok();
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, Some(maps), i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let before = st.phase;
+                        let top = on_top_of(&self.follow, i);
+                        let (res, pushed, pursue) = if !st.active {
+                            (sim::rush::AI_DONE, None, false)
+                        } else if sub == sim::starget::Sub::Running {
+                            (sim::rush::AI_RUNNING, None, false)
+                        } else {
+                            let mut h = RushHost { k: &mut *k, c: &c, v, maps, follow: &mut self.follow, seals: &self.seals, i, top, rand: &mut *rand, pushed: None, pursue: false };
+                            let res = st.tick(&mut g, &mut h)?;
+                            (res, h.pushed.take(), h.pursue)
+                        };
+                        self.follow.rush_g = Some(g);
+                        if trace {
+                            eprintln!(
+                                "[ai27] seal {i} t {:.3}: rush step {before} -> {} (flags {:x}, active {}), sub {sub:?}, res {res}, plan pushed {}, pursue {pursue}, count {}, mode {}, path {:?}",
+                                self.follow.clock,
+                                st.phase,
+                                st.flags,
+                                st.active,
+                                pushed.is_some(),
+                                g.count,
+                                k.mode,
+                                self.follow.followers.get(&i).map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
+                            );
+                        }
+                        if let Some(p) = pushed {
+                            k.splan = Some(p);
+                        }
+                        if res != sim::rush::AI_RUNNING {
+                            // SIGNAL_1: its own stack PopAll'd (a plan still on it left), OnSignal(1)
+                            if let Some(mut p) = k.splan.take() {
+                                let occ = self.follow.occupied.clone();
+                                let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+                                p.leave(&sim::aipath::World { maps, occupied: &occupied })?;
+                            }
+                            if st.on_leave()
+                                && let Some(g) = self.follow.rush_g.as_mut()
+                            {
+                                g.count -= 1;
+                            }
+                            {
+                                let occ = self.follow.occupied.clone();
+                                let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+                                let w = sim::aipath::World { maps, occupied: &occupied };
+                                if let Some(fo) = self.follow.followers.get_mut(&i) {
+                                    sim::gotoai::drop_route(&w, fo)?;
+                                }
+                            }
+                            k.srush = None;
+                            let top = on_top_of(&self.follow, i);
+                            if let Some((stance, bit2)) = k.pop_target(&c, top)? {
+                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                if fo.asked != stance {
+                                    let r = 4.656_613e-10f32 * rand() as f32;
+                                    fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                                    fo.asked = stance;
+                                }
+                                fo.bit2 = Some(bit2);
+                            }
+                        } else {
+                            st.phase_time += dt;
+                            // a PURSUE pushed over it: the rush's words kept under it
+                            k.srush = Some(st);
+                            k.stack_timer += dt;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSRush: {e}"));
+                    }
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RUSH)) {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -1734,6 +2005,7 @@ fn goto_frame(
     aware: Option<f32>,
     vehicles: Option<usize>,
     dt: f32,
+    rand: &mut dyn FnMut() -> i32,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the AI's frame: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -1789,7 +2061,9 @@ fn goto_frame(
         })
     };
     let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles };
+    let rc = std::cell::RefCell::new(rand);
+    let draw = || (rc.borrow_mut())();
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw) };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
@@ -1845,6 +2119,8 @@ struct TaskHost<'a> {
     rand: &'a mut crate::particles::Rand,
     /// lane aigoto: the AI controllers' paths and bodies (ai::GOTO's route on an enemy's own path)
     follow: &'a mut FollowFree,
+    /// lane ai27: the AIs' own targets as the frame's AI ticks were handed them
+    views: &'a [Result<TargetView, String>],
 }
 
 /// Lane aigoto: TASK_CELL (seal_tasks.cpp's TaskCell): the map the top 6 bits, x the next 13, y the low 13.
@@ -1869,6 +2145,16 @@ impl TaskHost<'_> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    fn own_target_seal(&mut self, s: usize) -> Option<Result<Option<usize>, String>> {
+        Some(match self.views.get(s) {
+            Some(Ok(v)) => Ok(if v.valid { v.seal } else { None }),
+            Some(Err(e)) => Err(format!("the own target: {e}")),
+            None => Err("the own target: no view handed for this AI this frame".into()),
+        })
+    }
+    fn player_seal(&self) -> Option<usize> {
+        self.seals.iter().position(|x| x.player)
+    }
     /// Lane aigoto2: m_stance and m_aibit2 on the controller's words (the creation's when no frame made them yet:
     /// `sim::gotoai::mover`)
     fn stance_bits(&mut self, s: usize) -> Option<(i32, Option<bool>)> {
@@ -2228,7 +2514,7 @@ impl MHost<'_> {
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -2248,7 +2534,7 @@ impl MHost<'_> {
     fn ai_group_unrun(&mut self, z: &Zanim) {
         let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
         sim::aitask::group_unrun(&mut h);
     }
 
