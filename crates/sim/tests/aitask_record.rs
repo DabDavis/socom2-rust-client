@@ -235,7 +235,7 @@ struct Opts {
 
 fn run(lines: &[&str], o: &Opts) -> Out {
     let mut out = Out::default();
-    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None };
+    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None };
     let mut ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut anim_seal: BTreeMap<String, String> = BTreeMap::new();
     let mut stacks: BTreeMap<usize, sim::stack::Stack> = BTreeMap::new();

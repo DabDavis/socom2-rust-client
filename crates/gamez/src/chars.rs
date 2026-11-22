@@ -109,6 +109,110 @@ pub struct CharType {
     pub weapons: Vec<Weapon>,
     /// The base's place in the list (`m_parentID`), -1 none.
     pub parent: i32,
+    /// `m_aiParams` (AI_PARAMS::Parse over the base's copy, or the defaults).
+    pub ai_params: AiParams,
+}
+
+/// AI_PARAMS (zchar.h): the defaults its constructor stores, `mask` the fields a file set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AiParams {
+    pub mask: u32,
+    pub accuracy: f32,
+    pub courage: f32,
+    pub surrender: f32,
+    pub stealth: f32,
+    pub training: f32,
+    pub visual_sens: f32,
+    pub visual_range: f32,
+    pub visual_fov: f32,
+    /// negative (Parse stores `-fabsf`): DecayTick's rate
+    pub aware_decay: f32,
+    pub thip_range: f32,
+    pub respawn: u32,
+    pub target_delay: f32,
+    pub target_discipline: f32,
+}
+
+impl Default for AiParams {
+    fn default() -> AiParams {
+        AiParams {
+            mask: 0,
+            accuracy: 0.8,
+            courage: 0.6,
+            surrender: 0.2,
+            stealth: 0.5,
+            training: 0.5,
+            visual_sens: 1.0,
+            visual_range: 400.0,
+            visual_fov: 60.0,
+            aware_decay: -0.075,
+            thip_range: 25.0,
+            respawn: 0,
+            target_delay: 0.75,
+            target_discipline: 0.5,
+        }
+    }
+}
+
+impl AiParams {
+    /// AI_PARAMS::Parse (OVL2 0x534040) over an `ai_params` block (None: nothing read). Each field found
+    /// sets its mask bit; `sensors { visual_range visual_fov visual_sens aware_decay thip_range }` nested,
+    /// aware_decay stored `-fabsf` when the mask has it (also when an earlier parse set it).
+    pub fn parse(&mut self, rdr: Option<&Value>) {
+        let Some(r) = rdr else { return };
+        let f = |r: &Value, tag: &[u8], v: &mut f32, bit: u32, mask: &mut u32| {
+            let mut o = [*v];
+            if rdr::find_real(r, tag, &mut o) {
+                *v = o[0];
+                *mask |= bit;
+            }
+        };
+        let mut m = self.mask;
+        f(r, b"accuracy", &mut self.accuracy, 1, &mut m);
+        f(r, b"courage", &mut self.courage, 2, &mut m);
+        f(r, b"surrender", &mut self.surrender, 4, &mut m);
+        f(r, b"stealth", &mut self.stealth, 8, &mut m);
+        f(r, b"training", &mut self.training, 0x100, &mut m);
+        f(r, b"target_delay", &mut self.target_delay, 0x800, &mut m);
+        f(r, b"target_discipline", &mut self.target_discipline, 0x1000, &mut m);
+        if let Some(s) = rdr::findtag(r, b"sensors").and_then(|t| t.value()) {
+            f(s, b"visual_range", &mut self.visual_range, 0x20, &mut m);
+            f(s, b"visual_fov", &mut self.visual_fov, 0x40, &mut m);
+            f(s, b"visual_sens", &mut self.visual_sens, 0x10, &mut m);
+            f(s, b"aware_decay", &mut self.aware_decay, 0x80, &mut m);
+            f(s, b"thip_range", &mut self.thip_range, 0x200, &mut m);
+            if m & 0x80 != 0 {
+                self.aware_decay = -self.aware_decay.abs();
+            }
+        }
+        let mut o = [self.respawn];
+        if rdr::find_uint(r, b"respawn", &mut o) {
+            self.respawn = o[0];
+            m |= 0x400;
+        }
+        self.mask = m;
+    }
+
+    /// AI_PARAMS::Merge(a, b): each field a's when a set it or b did not, else b's; the masks joined.
+    pub fn merge(a: &AiParams, b: &AiParams) -> AiParams {
+        let p = |bit: u32, x: f32, y: f32| if a.mask & bit != 0 || b.mask & bit == 0 { x } else { y };
+        AiParams {
+            accuracy: p(1, a.accuracy, b.accuracy),
+            courage: p(2, a.courage, b.courage),
+            surrender: p(4, a.surrender, b.surrender),
+            stealth: p(8, a.stealth, b.stealth),
+            visual_range: p(0x20, a.visual_range, b.visual_range),
+            visual_fov: p(0x40, a.visual_fov, b.visual_fov),
+            visual_sens: p(0x10, a.visual_sens, b.visual_sens),
+            aware_decay: p(0x80, a.aware_decay, b.aware_decay),
+            training: p(0x100, a.training, b.training),
+            thip_range: p(0x200, a.thip_range, b.thip_range),
+            respawn: if a.mask & 0x400 != 0 { a.respawn } else if b.mask & 0x400 != 0 { b.respawn } else { a.respawn },
+            target_delay: p(0x800, a.target_delay, b.target_delay),
+            target_discipline: p(0x1000, a.target_discipline, b.target_discipline),
+            mask: a.mask | b.mask,
+        }
+    }
 }
 
 impl CharType {
@@ -124,6 +228,7 @@ impl CharType {
             gear: vec![],
             weapons: vec![],
             parent: -1,
+            ai_params: AiParams::default(),
         };
         if let Some((i, b)) = base {
             t.parent = i as i32;
@@ -134,6 +239,7 @@ impl CharType {
             t.gear = b.gear.clone();
             t.weapons = b.weapons.clone();
             t.lods = b.lods.clone();
+            t.ai_params = b.ai_params;
         }
         t
     }
@@ -330,6 +436,7 @@ impl Characters {
         if let Some(x) = texture {
             t.texture_asset = Some(x.to_vec());
         }
+        t.ai_params.parse(rdr::findtag(rdr, b"ai_params").and_then(|f| f.value()));
     }
 }
 
