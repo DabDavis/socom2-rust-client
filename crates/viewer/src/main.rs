@@ -90,6 +90,10 @@ struct Scene {
     hud: hud::Hud,
     /// (lane hud) `--play`'s computed HUD leaves for the next frame (`hud::Hud::play_leaves`).
     hud_leaves: Option<Vec<mission::HudLeaf>>,
+    /// (lane pworld10) the pop-ups opened so far (the log's)
+    popups_seen: usize,
+    /// (lane pworld10) the mission read a weapon_overrides primary or secondary (HandleNewZoom's `scoped`)
+    weapon_overrides: bool,
     /// The mission's AI maps (`sim::aimap`: the shade's GetInterpolatedShadow), read at the load.
     aimaps: Option<sim::aimap::AiMaps>,
     /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
@@ -166,6 +170,8 @@ impl Scene {
             rec_frame: None,
             hud: hud::Hud::default(),
             hud_leaves: None,
+            popups_seen: 0,
+            weapon_overrides: false,
             aimaps: None,
             seal_prev: Default::default(),
             ripples: None,
@@ -433,7 +439,12 @@ impl Scene {
             }
             _ => None,
         };
-        let p = play::Play::created(setup, c, child, vu0, cam)?;
+        let mut p = play::Play::created(setup, c, child, vu0, cam)?;
+        // (lane pworld10) hud.rdr's message pop-ups (hudInit)
+        match client::popup::Popups::load(&mut self.files) {
+            Ok(x) => p.popups = Some(x),
+            Err(e) => eprintln!("[play] the pop-ups: {e} (HUD_TRIGGER_POPUP refused)"),
+        }
         eprintln!("[play] the player created at the mission's start {pos:?} (no record): its first tick the run's");
         Ok(p)
     }
@@ -472,7 +483,8 @@ impl Scene {
         }
         // lane pworld3: the mission's walk with no record (the scheduler's anims before the camera), from the last
         // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
-        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
+        // (lane pworld10) CHUD::PauseGame (the pause menu or a pop-up: menu state 3): the scheduler -- the walk -- stops
+        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !p.paused() {
             let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
             // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
             // until it has stood on a polygon flagged 26: the command refuses)
@@ -480,6 +492,9 @@ impl Scene {
                 f.player_inside = p.player.inside;
                 // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
                 // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
+                // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
+                let night = self.world.as_ref().is_some_and(|w| w.night_mission);
+                f.lensfx.weapon = client::mzfree::WeaponLens::from_kit(&p.player.body.kit, night, self.weapon_overrides);
                 if let Some(c) = p.cam.as_mut() {
                     f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
                     f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
@@ -500,7 +515,31 @@ impl Scene {
                 f.zoom_state = Some(p.player.zoom.state as i32);
                 f.cross_rising = cross;
             }
+            // (lane pworld10) the pop-ups lent to the walk (HUD_TRIGGER_POPUP: hudOpenPopup's state, the player's)
+            if let Some(m) = self.mz.as_mut() {
+                m.popups = p.popups.take();
+                if let Some(x) = m.popups.as_mut() {
+                    let g = x.gate.get_or_insert(client::popup::Gate { menu: 0, owner_alive: true, help: None, abort: None });
+                    g.menu = p.player.gate.menustate;
+                    g.owner_alive = p.player.body.alive;
+                }
+            }
             self.world_tick(dt, last);
+            if let Some(m) = self.mz.as_mut() {
+                p.popups = m.popups.take();
+                // (a film's menu state is written back below; without a film the pop-up's)
+                if m.film.is_none()
+                    && let Some(g) = p.popups.as_ref().and_then(|x| x.gate)
+                {
+                    p.player.gate.menustate = g.menu;
+                }
+                if let Some(x) = p.popups.as_ref().and_then(|x| x.shown()) {
+                    if p.popups.as_ref().is_some_and(|y| y.opened.len() > self.popups_seen) {
+                        self.popups_seen = p.popups.as_ref().unwrap().opened.len();
+                        eprintln!("[play] tick {}: the pop-up {:?} opened (menu state {:?}: the world paused)", p.ticks, String::from_utf8_lossy(&x.text_id), p.popups.as_ref().and_then(|y| y.gate).map(|g| g.menu));
+                    }
+                }
+            }
             // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
             // the camera's hold, the pad's flush
             if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
@@ -837,6 +876,9 @@ impl Scene {
         let mut aim = [0f32];
         if let Some(m) = read(b"mission.rdr") {
             gamez::rdr::find_real(&m, b"init_aim_pitch", &mut aim);
+            // (lane pworld10) CMission::Read's weapon_overrides (theMission+0x194 / +0x19C: a primary / secondary read)
+            let w = gamez::rdr::findtag(&m, b"weapon_overrides").and_then(|f| f.value());
+            self.weapon_overrides = w.is_some_and(|w| gamez::rdr::find_int(w, b"primary", &mut [0]) || gamez::rdr::find_int(w, b"secondary", &mut [0]));
         }
         let maps = self.aimaps.as_ref().ok_or("no AI maps")?;
         let entries = sim::mstart::read_vehicles(&v);

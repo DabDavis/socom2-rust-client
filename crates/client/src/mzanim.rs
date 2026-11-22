@@ -1808,6 +1808,9 @@ pub struct MHost<'a> {
     /// Lane pworld7: TRUE_COLOR_SCALE's lens colours and MESSAGE's queue (`None`: the commands fed or refused).
     pub lens: Option<&'a mut crate::mzfree::Lens>,
     pub film: Option<&'a mut crate::mzfree::Film>,
+    /// Lane pworld10: the message pop-ups (HUD_TRIGGER_POPUP computed; `None`: fed/refused) and the command's id.
+    pub popups: Option<&'a mut crate::popup::Popups>,
+    pub popup_id: Option<u16>,
     pub rand_used: BTreeMap<usize, usize>,
     /// Lane M16: the stream's state after the run's seed (`Mission::seed`).
     pub seed: Option<u64>,
@@ -2788,6 +2791,34 @@ impl Host for MHost<'_> {
             }
             return Some(true);
         }
+        if Some(ty) == self.popup_id && self.popups.is_some() && !self.feeds(z, ty) {
+            // lane pworld10: HUD_TRIGGER_POPUP (func_002AE340, client::popup): the anim's name at the record's byte 4
+            let a = z.cur_anim?;
+            let name = z.anims[a].seq.get(pc + 4).and_then(|&i| z.name(a, i as usize)).map(<[u8]>::to_vec);
+            let film_menu = self.film.as_ref().map(|f| f.menu);
+            let p = self.popups.as_deref_mut().unwrap();
+            let Some(mut g) = p.gate else {
+                z.refused.get_or_insert("HUD_TRIGGER_POPUP: hudOpenPopup's state (client::popup::Gate) not given".into());
+                return Some(false);
+            };
+            // (a film's menu state, set by this walk, is the player's)
+            if let Some(m) = film_menu {
+                g.menu = m;
+            }
+            if let Some(v) = z.valve_by_name(b"mission_abort") {
+                g.abort = Some(z.valves[v].value);
+            }
+            if let Some(v) = z.valve_by_name(b"HelpWindowsEnabled") {
+                g.help = Some(z.valves[v].value as i32);
+            }
+            let alive = Some(g.owner_alive);
+            let r = p.anim_cmd(name.as_deref(), alive, &mut g);
+            p.gate = Some(g);
+            if let Some(f) = self.film.as_deref_mut() {
+                f.menu = g.menu;
+            }
+            return Some(r);
+        }
         if Some(ty) == self.mission_cam && !self.feeds(z, ty) {
             // HUDTriggerMissionCamTick: done when no mission camera plays (IsPlaying: m_animhandle
             // set; CZHudMissionCams::HudTick clears it once the camera's anim no longer runs --
@@ -3275,6 +3306,9 @@ pub struct Mission {
     /// Lane pworld8: the camera's switches (both walks) and the mission's films (the free walk), `mzfree::Film`; `None`:
     /// fed/refused.
     pub film: Option<crate::mzfree::Film>,
+    /// Lane pworld10: the message pop-ups (`client::popup`): HUD_TRIGGER_POPUP computed in both walks; `None`,
+    /// fed/refused (`Popups::gate` the caller's).
+    pub popups: Option<crate::popup::Popups>,
     pub player_inside: bool,
     pub player_alt: Option<([f32; 3], bool)>,
     pub istats: IStats,
@@ -3454,6 +3488,7 @@ impl Mission {
             mpeg: None,
             lens: None,
             film: None,
+            popups: None,
             player_inside: false,
             player_alt: None,
             istats: IStats::default(),
@@ -3538,6 +3573,8 @@ impl Mission {
             mpeg: None,
             lens: None,
             film: None,
+            popups: None,
+            popup_id: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3551,6 +3588,14 @@ impl Mission {
     /// record shows them), every task ticked at the walk's dT, the lines compared. `Err` at the
     /// first divergence.
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
+        // lane pworld10: a walk in the record means the game was not paused -- a pop-up up was closed by the HUD's tick
+        // before it (hudTickScorePopup on the record's pad: the close fed by the walk's presence)
+        if rec.walked && let Some(p) = self.popups.as_mut() {
+            p.fed_close();
+            if let (Some(f), Some(g)) = (self.film.as_mut(), p.gate) {
+                f.menu = g.menu;
+            }
+        }
         for a in &rec.aa {
             if a.copy != 0 {
                 self.aa_pool.insert(a.copy, a.clone());
@@ -3847,6 +3892,8 @@ impl Mission {
             mpeg: self.mpeg.as_mut(),
             lens: self.lens.as_mut(),
             film: self.film.as_mut(),
+            popup_id: if self.popups.is_some() { id_of("HUD_TRIGGER_POPUP") } else { None },
+            popups: self.popups.as_mut(),
         };
         // lane pworld8: HudTick's skip (the last frame's: func_002707C0 on the camera's anim -- its cleanup sequence
         // runs, the anims it called with stop-on-exit stopped: otc_init's DYNAMICS_ACQUIRE_CAMERA)
