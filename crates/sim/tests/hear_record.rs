@@ -66,15 +66,16 @@ fn hear_record() {
         let mut stale = 0;
         let (mut masks, mut mask_ok, mut feet, mut feet_ok, mut neg_parity, mut neg_comrade) = (0, 0, 0, 0, 0, 0);
         let mut miss: Vec<String> = vec![];
-        let mut close = |o: Option<Open>, miss: &mut Vec<String>, calls: &mut i32, call_ok: &mut i32| {
+        let close = |o: Option<Open>, marked: &HashSet<(u32, u32)>, miss: &mut Vec<String>, calls: &mut i32, call_ok: &mut i32| {
             if let Some(o) = o {
                 // the walk ended: every expected call made unless one answered true
-                if !o.taken && o.got < o.exp.len() {
+                let left = o.exp[o.got.min(o.exp.len())..].iter().filter(|e| !(e.ty != aievent::AIE_ENTITY && marked.contains(&(o.ai, e.id)))).count();
+                if !o.taken && left > 0 {
                     *calls += 1;
                     if miss.len() < 8 {
                         miss.push(format!("ai {}: {} calls expected, {} made", o.ai, o.exp.len(), o.got));
                     }
-                } else if !o.taken && o.persist_left.as_ref().is_some_and(|p| !p.is_empty()) {
+                } else if !o.taken && o.persist_left.as_ref().is_some_and(|p| p.iter().any(|e| !(e.ty != aievent::AIE_ENTITY && marked.contains(&(o.ai, e.id))))) {
                     *calls += 1;
                     if miss.len() < 8 {
                         miss.push(format!("ai {}: the persistent walk's calls not made", o.ai));
@@ -92,7 +93,7 @@ fn hear_record() {
             }
             match t[1] {
                 "E" if t.len() > 7 => {
-                    if let (Ok(id), Ok(team)) = (t[2].parse(), t[7].parse()) {
+                    if let (Ok(id), Ok(team)) = (t[2].parse(), u32::from_str_radix(t[7], 16)) {
                         teams.insert(id, team);
                     }
                 }
@@ -115,7 +116,7 @@ fn hear_record() {
                     }
                 }
                 "e" => {
-                    close(open.take(), &mut miss, &mut calls, &mut call_ok);
+                    close(open.take(), &marked, &mut miss, &mut calls, &mut call_ok);
                     ticks += 1;
                     let w = |i: usize| t[i].parse::<u32>().unwrap();
                     let (ai, frame, index, team, mask) = (w(2), w(3), w(4), w(5), w(6));
@@ -140,7 +141,6 @@ fn hear_record() {
                         aievent::answered(l, pos, mask, ai, scale)
                             .into_iter()
                             .map(|(i, _)| l[i].clone())
-                            .filter(|e| e.ty == aievent::AIE_ENTITY || !marked.contains(&(ai, e.id)))
                             .collect()
                     };
                     let a = if mask != 0 { pick(&inuse) } else { vec![] };
@@ -163,11 +163,20 @@ fn hear_record() {
                     let r = t[8] == "1";
                     let Some(o) = open.as_mut() else { panic!("{dir}: an H line outside EventTick") };
                     assert_eq!(o.ai, ai, "{dir}: H for another AI");
+                    // an event this AI's HandleEvent met before may have been marked (MarkEvent: not on every path) --
+                    // passed over by the walk: skip such expected ones up to the call
+                    let skip = |o: &mut Open| {
+                        while o.exp.get(o.got).is_some_and(|e| e.id != id && e.ty != aievent::AIE_ENTITY && marked.contains(&(ai, e.id))) {
+                            o.got += 1;
+                        }
+                    };
+                    skip(o);
                     if o.got >= o.exp.len() && !o.taken {
                         // the in-use walk done: the persistent walk's
                         if let Some(p) = o.persist_left.take() {
                             o.exp.extend(p);
                         }
+                        skip(o);
                     }
                     let want = o.exp.get(o.got).cloned();
                     o.got += 1;
@@ -187,6 +196,8 @@ fn hear_record() {
                                 comrade += 1;
                                 if !r {
                                     comrade_ok += 1;
+                                } else if miss.len() < 12 {
+                                    miss.push(format!("ai {ai} (team {mt:#x}): a comrade's ({owner}, team {ot:#x}) footstep answered true"));
                                 }
                             }
                             // control: an enemy's footstep -- does the comrade rule's answer (false) hold there too?
@@ -202,7 +213,7 @@ fn hear_record() {
                 _ => {}
             }
         }
-        close(open.take(), &mut miss, &mut calls, &mut call_ok);
+        close(open.take(), &marked, &mut miss, &mut calls, &mut call_ok);
         println!(
             "{dir}: {ticks} EventTicks ({skipped} on the alternate frame, {walks} walked): masks {mask_ok}/{masks} ({stale} not the bits' now: set at the last SetSleeping); HandleEvent calls and walk ends {call_ok}/{calls}; comrades' footsteps answered false {comrade_ok}/{comrade}; footsteps within the bound {feet_ok}/{feet}; controls: the parity ignored would expect calls on {neg_parity} skipped ticks, an enemy's footstep answered true {neg_comrade}"
         );
