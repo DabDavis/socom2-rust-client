@@ -178,6 +178,12 @@ pub struct Camera {
     /// far (thezoom.cpp: `cam->SetMidClip(BaseMidClip + factor)`, the bases kept): 0 as CameraZoom::Reset
     /// leaves it (the bases forgotten, the planes the world's); `None` unknown (a factor not given).
     pub see_farther: Option<f32>,
+    /// (lane pplayer10) What SeeFarther last noted (data_00408CD8/CE0: noted only while no lens hold),
+    /// the factor ReleaseLensFx puts back; the lens effects' hold (data_00408CF0: the pause menu's 2, a
+    /// mission film's 1); the pause menu's kept zoom (`s_pauseCamZoom`, 1 none).
+    pub see_note: Option<f32>,
+    pub lens_hold: u8,
+    pub pause_zoom: f32,
 }
 
 /// (lane pplayer10) The factors SeeFarther pushes the world camera's sight out by: night vision's
@@ -360,6 +366,9 @@ impl Camera {
             presets: None,
             see_factors: None,
             see_farther: Some(0.0),
+            see_note: Some(0.0),
+            lens_hold: 0,
+            pause_zoom: 1.0,
         }
     }
 
@@ -807,6 +816,37 @@ impl Camera {
         Ok(p.clamp(-1.57, 1.57))
     }
 
+    /// (lane pplayer10) The pause menu's open (OpenPauseMenu, offline, the player's): the camera's zoom kept
+    /// and set to 1 (`s_pauseCamZoom`, when none is kept) and HoldLensFx(2): the hold taken, SeeFarther(false)
+    /// (the sight the world's). The zoom is `m_camera->m_zoom`, this side's aspect over the video's: refused
+    /// unless the video's aspect is 1 (the two then the same float).
+    pub fn pause_hold(&mut self) -> Result<(), &'static str> {
+        if self.zoom.vid_aspect != 1.0 {
+            return Err("the pause's kept zoom (the camera's m_zoom) with a video aspect not 1");
+        }
+        if self.pause_zoom == 1.0 {
+            self.pause_zoom = self.zoom.aspect;
+            self.zoom.aspect = self.zoom.vid_aspect;
+        }
+        self.lens_hold |= 2;
+        self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pplayer10) ClosePauseMenu's camera: the kept zoom set back, ReleaseLensFx(2) -- with no hold
+    /// left, SeeFarther as last noted.
+    pub fn pause_release(&mut self) -> Result<(), &'static str> {
+        if self.pause_zoom != 1.0 {
+            self.zoom.aspect = self.pause_zoom * self.zoom.vid_aspect;
+            self.pause_zoom = 1.0;
+        }
+        self.lens_hold ^= 2;
+        if self.lens_hold == 0 {
+            self.see_farther = self.see_note;
+        }
+        Ok(())
+    }
+
     /// CameraZoom::Tick after the camera's (st_core.cpp: the task scheduler, then the zoom): HandleNewZoom
     /// on the SEAL's zoom state (`z`: its echo read and cleared; the controller's own zoom level,
     /// `m_update_zoom`, is never set for the player here), then the goal's handler or the step toward
@@ -842,6 +882,9 @@ impl Camera {
                 5..=12 => f.map(|f| f.weapzoom),
                 _ => Some(0.0),
             };
+            if self.lens_hold == 0 {
+                self.see_note = self.see_farther;
+            }
         }
         if up {
             // HandleZoomIn(range, 0)

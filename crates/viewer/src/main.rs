@@ -2164,7 +2164,7 @@ fn main() {
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
             if full {
-                let c = k % 1500;
+                let c = k % 1600;
                 let tap = |at: u32| c >= at && c < at + 3;
                 match c {
                     0..=179 => pad.raw[1] = 0,
@@ -2219,6 +2219,17 @@ fn main() {
                 if tap(1420) {
                     pad.down[12] = true;
                 }
+                // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
+                // the look's inversion, X twice (inverted and back), START closes it
+                if tap(1500) || tap(1580) {
+                    pad.down[0] = true;
+                }
+                if tap(1520) || tap(1535) || tap(1550) {
+                    pad.down[5] = true;
+                }
+                if tap(1560) || tap(1570) {
+                    pad.down[9] = true;
+                }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
                 sim_s += t0.elapsed().as_secs_f64();
@@ -2229,7 +2240,7 @@ fn main() {
                     t.n += 1;
                 }
                 if k % 60 == 0 {
-                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.refused);
+                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} menu {} pitch {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.player.gate.menustate, p.opts.pitch_factor, p.refused);
                 }
                 if p.refused.is_some() {
                     eprintln!("[play] refused at frame {k}: {:?}", p.refused);

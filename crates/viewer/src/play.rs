@@ -28,6 +28,11 @@ mod btn {
     pub const L2: usize = 13;
 }
 
+/// (lane pplayer10) The options as the image holds them (`sim::play::IMAGE_OPTIONS`' pitch factor;
+/// `_AutoAim` on, the game's default -- every record's Ac line's `aa 1`; help and rumble the image's
+/// defaults, read by nothing here).
+const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
+
 pub struct Play {
     pub setup: Setup,
     pub player: Player,
@@ -53,6 +58,10 @@ pub struct Play {
     /// The casts made (SetAimPointW calls by CheckDIShoot) and the last reticle point.
     pub casts: u64,
     pub reticle: Option<[f32; 3]>,
+    /// (lane pplayer10) The pause menu (`sim::pause`: CZPauseTest -- START opens it, the world stops)
+    /// and the options its lines toggle (from the image's: the DEPLOY path stores none).
+    pub pause: sim::pause::Pause,
+    pub opts: sim::pause::Options,
 }
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
@@ -160,7 +169,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -171,7 +180,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -202,7 +211,19 @@ impl Play {
                 })
                 .collect();
             self.prev = pad.down;
-            let mut inp = Input::live(pad.raw, state, if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
+            let mut state = state;
+            // (lane pplayer10) CHUD::PauseGame: with the pause menu up the scheduler does not run -- no
+            // entity, no camera -- while CInput's pad and CameraZoom::Tick do; then the HUD's pause tick
+            if self.pause.open {
+                self.player.pad.tick(pad.raw, 1.0 / 60.0);
+                if let Some(c) = self.cam.as_mut() {
+                    c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, 1.0 / 60.0);
+                }
+                Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
+                continue;
+            }
+            let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
+            inp.options = Some((self.opts.pitch_factor, sim::play::IMAGE_OPTIONS.1));
             // (lane pplayer5) the fire inputs computed by the player (m_258's bit 0, the scope, the
             // aim's validity, func_005DEE90) but m_targetSum: the player's targets seen are the
             // perception's (CSealCtrl::SensorTick: the rays, the visibility -- the AI's, not computed
@@ -222,7 +243,10 @@ impl Play {
                 }
             }
             // the game camera after every entity's tick (CAppCamera::Tick), then its CheckDIShoot
-            let Some(m) = Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) else { continue };
+            let m = Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0);
+            // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
+            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
+            let Some(m) = m else { continue };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
                 continue;
@@ -239,7 +263,7 @@ impl Play {
                 // (0x200) -- the same STAND-IN as m_targetSum: none seen (the AI's sense not computed),
                 // so it answers none (no record's target list ever holds a seen target either)
                 let assist = sim::shoot::assist(&sim::shoot::AssistCam { w2screen: [0.0; 16], mat: m, fog_near: 0.0, fog_far: 0.0 }, &[], 0, false, None, None).map(|t| Some(t.1));
-                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: true, reticule: 0, assist: Some(assist.flatten()) };
+                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: Some(assist.flatten()) };
                 self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)
             })();
             match cast {
@@ -252,6 +276,19 @@ impl Play {
                     self.cast_refused = Some(e);
                 }
             }
+        }
+    }
+
+    /// (lane pplayer10) The pause menu's HUD tick on the frame's pad state (the controller's input on:
+    /// no mission film or other switch this side runs turns it off); a line it cannot do refuses the play.
+    fn pause_tick(pause: &mut sim::pause::Pause, opts: &mut sim::pause::Options, menu: &mut i32, cam: Option<&mut sim::camera::Camera>, refused: &mut Option<&'static str>, ticks: u64, state: &mut [u8]) {
+        let before = (pause.open, pause.sel, *opts);
+        if let Err(e) = pause.hud_tick(state, true, menu, cam, opts, 1.0 / 60.0) {
+            eprintln!("[play] tick {ticks}: the pause menu refused: {e}");
+            *refused = Some(e);
+        }
+        if before != (pause.open, pause.sel, *opts) {
+            eprintln!("[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})", if pause.open { "open" } else { "closed" }, pause.sel, opts);
         }
     }
 
