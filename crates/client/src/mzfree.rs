@@ -515,6 +515,8 @@ pub struct FollowFree {
     pub ai_body: BTreeMap<usize, (i32, i32, Option<f32>)>,
     /// lane aigoto2: data_0066AFE8 (the world's vehicles: the hookups not turrets), as the GOTO frame reads it
     pub vehicles: Option<usize>,
+    /// lane aibody9: each AI body's node matrix (the caller's, with `bodies`): CAiSSuspended::OnSignal(0)'s BuildMTW
+    pub mtw: BTreeMap<usize, [f32; 16]>,
 }
 
 /// Lane aigoto2: an AI master's words the follow reads -- UpdateFollowParams' (`params`), m_snakePath and its switch
@@ -718,7 +720,7 @@ impl Free {
             self.snooze_time += dt;
             if !(self.snooze_time <= 1.0) {
                 self.snooze_time = 0.0;
-                self.snooze_check(&c);
+                self.snooze_check(&c, rand);
             }
         }
         apply_deploys(&mut self.ctls, &mut self.follow, &self.seals, maps);
@@ -775,6 +777,14 @@ impl Free {
             // lane aibody5: an asleep or dozing AI's PreTick hears (EventTick) and returns false, so CZSealBody::PreTick
             // leaves m_doPostTick false and PostTick returns before ctrl->Tick (seal.cpp): its alertness's timer and decay
             // stand still until it wakes -- not ticked here either (was refused when not at rest)
+            // lane aibody9: PreTick's first test -- AiStateIs(AI_STATE_SUSPENDED): StateTick (the suspended state's Tick)
+            // before the doze's early return
+            if k.stack.as_ref().is_some_and(|s| s.is(sim::stack::SUSPENDED)) {
+                k.suspended_tick(dt);
+                if !(k.asleep || k.snoozing) {
+                    k.refused.get_or_insert("CSealCtrlAi::PreTick: a suspended AI awake (its slices' widening and early return) not written".into());
+                }
+            }
             if k.asleep || k.snoozing {
                 continue;
             }
@@ -923,7 +933,7 @@ impl Free {
     /// first ~3 s in, then each second) every controller that could be a candidate is refused with the reason, and the others go on; the target list is taken as every AI
     /// SEAL (a superset: an AI not on it is no candidate). The leader is squad 3's first SEAL (InitalizeSealUnit's
     /// bit 3, the entity order: `sim::aitask::sp_unit_of`). A pass whose answer is computed lands with lane sense3.
-    fn snooze_check(&mut self, c: &sim::aitask::Consts) {
+    fn snooze_check(&mut self, c: &sim::aitask::Consts, rand: &mut dyn FnMut() -> i32) {
         let Some((player, _, _)) = self.follow.master else { return };
         // (lane aibody7) the pass computed with the player's view (`snooze_in`): every SetSnoozing it makes applied
         let r: Result<Vec<(usize, bool)>, String> = (|| {
@@ -1018,15 +1028,22 @@ impl Free {
                     if k.snoozing == on || k.asleep || nosnooze {
                         continue;
                     }
+                    let _ = alive;
+                    // (lane aibody9) SetSnoozing (seal_ai.cpp 0x56D6A0): on, PushAiState(AI_STATE_SUSPENDED, 1) and the
+                    // state's SetFlags(3, 0) and m_active (`Ctl::push_suspended`); off, PopAiState(AI_STATE_SUSPENDED)
+                    // (`Ctl::pop_suspended`). The entity's player checks and altitude bits (m_check_player_collision,
+                    // m_get_new_altitude) are rewritten by every awake PreTick (0 there) and read by no free-loop code;
+                    // ai::snooze_count is read by nothing here. The host's parts after, in order (`suspend_effects`).
+                    let top = on_top_of(&self.follow, i);
                     if on {
-                        // PushAiState(SNOOZE, 1) (its flags 3 and m_active after), the entity's player checks and altitude
-                        // off, snooze_count up
-                        let _ = k.push_state(c, 18, 1, alive);
-                        k.refused.get_or_insert("SetSnoozing(true): the SNOOZE state's set-up (SetFlags(3, 0), m_active) and the entity's player checks / altitude off not written".into());
+                        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+                        let mtw = self.follow.mtw.get(&i).copied();
+                        let _ = k.push_suspended(c, top, bits, mtw);
                     } else {
-                        k.refused.get_or_insert("SetSnoozing(false): PopAiState(SNOOZE) not written".into());
+                        let _ = k.pop_suspended(c, top);
                     }
                     k.snoozing = on;
+                    suspend_effects(k, &mut self.follow, i, rand);
                 }
             }
             Err(e) => self.snooze_refuse(player, &format!("CSealCtrlAi::PreTick's snooze pass not computed: {e}")),
@@ -1704,6 +1721,64 @@ impl sim::aitask::Host for TaskHost<'_> {
 }
 
 /// Lane aigoto: func_0054F6E0(seal, true, true, true) from the body the viewer ticks (TaskHost's, the target push's).
+/// Lane aibody9: the host's parts of the suspended state's push and pop, taken off the controller's effects in order:
+/// CAiSFollow::OnSignal(2) (the path's m_20 bit 0 off, SetDoAiMapCollide(true), SetAiBit2(false) of SIGNAL_2's part) and
+/// (3) (m_20 bit 0 on, UpdatePhase(0), SetDoAiMapCollide(false)); StopThrottles(false) (the frame's last out dropped: the
+/// body's throttles zero); func_005F6350(3)'s SetStanceDelayed(stance, -1) -- a draw from the stream when it asks -- and
+/// SetAiBit2. TeleportTo stays for the body's caller ([`sim::aitask::Effect::Teleport`]).
+fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, rand: &mut dyn FnMut() -> i32) {
+    use sim::aitask::Effect;
+    let mut err = None;
+    k.effects.retain(|e| match e {
+        Effect::FollowSignal(sig) => {
+            match follow.followers.get_mut(&i) {
+                Some(f) if *sig == 2 => {
+                    f.path.set_flags20(0, 1);
+                    f.collide = true;
+                    f.bit2 = Some(false);
+                }
+                Some(f) => {
+                    f.path.set_flags20(1, 0);
+                    f.st.step = 0;
+                    f.collide = false;
+                }
+                None => {
+                    err.get_or_insert(format!("CAiSFollow::OnSignal({sig}): the follow's words not kept"));
+                }
+            }
+            false
+        }
+        Effect::StopThrottles => {
+            follow.outs.remove(&i);
+            if let Some(f) = follow.followers.get_mut(&i) {
+                f.thr = [0.0; 4];
+                f.thg = [0.0; 3];
+            }
+            false
+        }
+        Effect::StanceRestore(stance, bit2) => {
+            match follow.followers.get_mut(&i) {
+                Some(f) => {
+                    if f.asked != *stance {
+                        let r = 4.656_613e-10f32 * rand() as f32;
+                        f.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                        f.asked = *stance;
+                    }
+                    f.bit2 = Some(*bit2);
+                }
+                None => {
+                    err.get_or_insert("func_005F6350(3): SetStanceDelayed on the host's stance words (not kept)".to_string());
+                }
+            }
+            false
+        }
+        _ => true,
+    });
+    if let Some(e) = err {
+        k.refused.get_or_insert(e);
+    }
+}
+
 fn on_top_of(follow: &FollowFree, s: usize) -> Option<bool> {
     let b = follow.bodies.get(&s)?;
     let ladder = follow.ai9.as_ref()?.ladder_anims;
