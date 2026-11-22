@@ -47,6 +47,10 @@ impl Scene {
             .collect();
         let n = free.len();
         m.start_free(free, maps, rand);
+        // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
+        if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
+            f.set_ai(c);
+        }
         self.mz = Some(m);
         eprintln!("[pw] the mission's ZAnim started with no record: {n} SEALs in its census");
         true

@@ -31,6 +31,11 @@ pub const ANIMATE: u16 = 0x214;
 pub const SELECT: u16 = 0x217;
 pub const SETMODE: u16 = 0x218;
 pub const SIGNAL: u16 = 0x21A;
+pub const PAINT: u16 = 0x211;
+pub const SETANIMSET: u16 = 0x219;
+pub const SOUND: u16 = 0x21B;
+pub const STANCE: u16 = 0x21C;
+pub const STATE: u16 = 0x21D;
 
 /// A command's name by id (`None`: not the ai set's).
 pub fn name(ty: u16) -> Option<&'static str> {
@@ -39,7 +44,7 @@ pub fn name(ty: u16) -> Option<&'static str> {
 
 /// The commands this module runs (Begin/Tick/End as the decomp's).
 pub fn runs(ty: u16) -> bool {
-    matches!(ty, COMM | DEBUG | HOLD | INSTATE | SETMODE | SIGNAL)
+    matches!(ty, COMM | DEBUG | HOLD | INSTATE | SETMODE | SIGNAL | GOTO | ANIMATE | PARAM | LOOKAT | SETANIMSET | SOUND | STATE | PAINT | STANCE)
 }
 
 /// The constant the commands read from OVL2.
@@ -47,12 +52,47 @@ pub fn runs(ty: u16) -> bool {
 pub struct Consts {
     /// data_00650098: the mode 1 glance's start (SetAiMode(1)'s m_3fc)
     pub glance: f32,
+    /// AnimTypes' CQB, PistolCQB, CQBVictimFallBackwards, CQBVictimFallForwards (OVL1 0x3DEE20.., registered at
+    /// run time: the kit's type table) -- `None`: ANIMATE's played anim's kind is not known (its controller refused)
+    pub cqb: Option<[i32; 4]>,
+    /// negative controls (each one breaks a rule the record holds; none by default)
+    pub neg: Neg,
+}
+
+/// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Neg {
+    /// SETMODE's mode 0 never puts the AI to sleep
+    pub setmode_no_sleep: bool,
+    /// DEBUG, COMM and SIGNAL leave dT as it came
+    pub dt_kept: bool,
+    /// a TASK_ENT found by name keeps its type 1 (not rewritten to look up by id)
+    pub ent_no_write: bool,
+    /// HOLD's timer not run down
+    pub hold_no_rundown: bool,
+    /// INSTATE's whole-stack flag ignored (the top tested)
+    pub instate_top_only: bool,
+    /// ANIMATE's blocking ignored (the second wait at once)
+    pub animate_no_block: bool,
+    /// GOTO's route test ignored (done at once)
+    pub goto_path_ignored: bool,
+    /// LOOKAT's look mode ignored (the look always taken)
+    pub lookat_mode_ignored: bool,
+    /// STANCE's timer not run down
+    pub stance_no_rundown: bool,
 }
 
 impl Consts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
         let b = zsealetc.at(0x0065_0098, 4)?;
-        Some(Consts { glance: f32::from_le_bytes(b.try_into().ok()?) })
+        Some(Consts { glance: f32::from_le_bytes(b.try_into().ok()?), cqb: None, neg: Neg::default() })
+    }
+
+    /// The CQB anim types from the kit's type table (`sim::kit::item_variants`).
+    pub fn with_types(mut self, types: &std::collections::HashMap<String, i32>) -> Consts {
+        let t = |n: &str| types.get(n).copied();
+        self.cqb = (|| Some([t("CQB")?, t("PistolCQB")?, t("CQBVictimFallBackwards")?, t("CQBVictimFallForwards")?]))();
+        self
     }
 }
 
@@ -66,6 +106,31 @@ pub enum Effect {
     AnimSignal { anim: String, signal: i32 },
     /// CSealUnit::GetUnitByTeam(team)->IssueCommand(seal, cmd) (ai::COMM)
     Command { team: u32, cmd: u16 },
+    /// ai::GOTO's move (func_005DB8F0): SetRoute through the cells (or func_00562A10's teleport to the last), the
+    /// speed (func_00570F90), mode 3, the stance by the alert, the look cleared
+    Route { cells: Vec<u32>, teleport: bool, speed: f32 },
+    /// ai::GOTO's End: func_005628F0 (the route given up)
+    RouteEnd,
+    /// ai::ANIMATE's anim (func_00588BC0, or the CQB victim's fall), on the SEAL's body
+    PlayAnim { anim: i32, cqb: Option<bool> },
+    /// ai::ANIMATE's End: m_desiredState = 0
+    DesiredStateClear,
+    /// ai::LOOKAT: SetLookPosW / SetLookDirW(AIL_EVENT, ..) taken, with the task's rate, flags and timer
+    Look { kind: u8, dir: u8, rate: f32, flags: u16, timer: f32 },
+    /// ai::LOOKAT's End: ClearLook(3)
+    LookClear,
+    /// ai::PARAM's set (TEST_SET): the parameter and its value's word
+    Param { which: u16, value: u32 },
+    /// ai::SETANIMSET: func_005605A0(ai, 1) (`set` None), or func_0058C4B0 with the set's name
+    AnimSet { set: Option<Vec<u8>>, keep: bool },
+    /// ai::STANCE's Begin (SetStance, SetDesiredStance) and End (back unless timeless or prone)
+    Stance { stance: i32, peek: i32 },
+    StanceEnd,
+    /// ai::STATE: the AI's stack pushed or popped (CTState's kinds)
+    State { kind: u16, state: u16 },
+    /// ai::SOUND: a sound of the task's (its name) played at the SEAL (`plays`: None where the alertness test is
+    /// not known)
+    Sound { name: Vec<u8>, plays: Option<bool> },
 }
 
 /// The AI controller's words the task commands read and write (CSealCtrlAi's).
@@ -89,6 +154,10 @@ pub struct Ctl {
     pub stack: Option<crate::stack::Stack>,
     /// SetSleeping's entity bits: the node active, in the target lists, the player checks, the altitude
     pub entity_on: bool,
+    /// m_look_mode (`None`: not known -- LOOKAT's look refuses the walk)
+    pub look_mode: Option<u8>,
+    /// the parameters ai::PARAM set (AI_PARAM -> the value's word)
+    pub params: std::collections::BTreeMap<u16, u32>,
     /// the effects queued for the AI's own tick
     pub effects: Vec<Effect>,
     /// the first thing asked of this controller that this side does not compute: from then on its words
@@ -110,6 +179,8 @@ impl Default for Ctl {
             throttles_rest: None,
             stack: None,
             entity_on: true,
+            look_mode: None,
+            params: Default::default(),
             effects: Vec::new(),
             refused: None,
         }
@@ -249,7 +320,46 @@ pub trait Host {
     }
     /// the game's rand()
     fn rand(&mut self) -> i32;
+    /// func_005629B0: the AI's path free (in none of the planning states 1-3 nor a held 4), when computed
+    fn path_free(&mut self, _s: usize) -> Option<bool> {
+        None
+    }
+    /// func_00555890: the AI's byte at 0x5BC (GOTO's re-route in mode 2), when computed
+    fn ai_5bc(&mut self, _s: usize) -> Option<i8> {
+        None
+    }
+    /// whether the AI's state is the script's (AI_STATE_SCRIPT on top), when computed
+    fn in_script(&mut self, s: usize) -> Option<bool> {
+        self.ctl(s).and_then(|c| c.stack.as_ref().map(|st| st.is(AI_STATE_SCRIPT)))
+    }
+    /// the SEAL's top blend's m_animType (-1: no blend), when computed
+    fn top_anim(&mut self, _s: usize) -> Option<i32> {
+        None
+    }
+    /// the SEAL's m_health, when computed
+    fn health(&mut self, _s: usize) -> Option<f32> {
+        None
+    }
+    /// the SEAL's GetAiAware, when computed
+    fn aware(&mut self, _s: usize) -> Option<i32> {
+        None
+    }
+    /// the SEAL alive (m_isAlive), when computed
+    fn alive(&mut self, _s: usize) -> Option<bool> {
+        None
+    }
+    /// LOOKAT's point (kind 1) or entity (kind 2) look: SetLookPosW's answer, when computed
+    fn look_at(&mut self, _s: usize, _kind: u8, _pos: [f32; 3], _ent: Option<Ent>) -> Option<bool> {
+        None
+    }
+    /// ai::PAINT on the AI maps (CAiMaps::Tile / SetRegionType): `Err` where the maps are not this side's
+    fn paint(&mut self, _loc: u32, _value: u16, _flags: u32, _mode: u8) -> Result<(), String> {
+        Err("ai::PAINT: the AI maps are not kept here".into())
+    }
 }
+
+/// AI_STATE_SCRIPT (seal_aistate's kind)
+pub const AI_STATE_SCRIPT: i32 = 1;
 
 fn rd32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
@@ -268,11 +378,18 @@ fn need(b: &[u8], n: usize, what: &str) -> Result<(), String> {
     if b.len() < n { Err(format!("ai::{what}: the block is {} bytes, the command reads {n}", b.len())) } else { Ok(()) }
 }
 
+thread_local! {
+    static ENT_NO_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// TASK_ENT::Get at `o` in the block (writing its type and id back as the game does).
 fn ent_get(b: &mut [u8], o: usize, h: &mut dyn Host) -> Option<Ent> {
     match rd16(b, o) {
         1 => {
             let n = h.anim_name(rd16(b, o + 2)).and_then(|n| h.entity_by_name(&n));
+            if ENT_NO_WRITE.with(|x| x.get()) {
+                return n;
+            }
             wr32(b, o + 4, n.map_or(u32::MAX, |e| e.id));
             let by_id = !n.is_some_and(|e| e.bit13);
             b[o..o + 2].copy_from_slice(&(if by_id { 2u16 } else { 1 }).to_le_bytes());
@@ -295,6 +412,9 @@ fn has_ai(h: &mut dyn Host, s: Option<usize>) -> bool {
 
 /// A command's Begin (`CZAnimMain::CmdTick` on its first frame). `block`: the command's bytes.
 pub fn begin(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+    if matches!(ty, GOTO | ANIMATE | LOOKAT | STANCE | SOUND) {
+        return begin2(ty, block, c, h);
+    }
     if ty == HOLD {
         // CTHold::Begin (OVL2 0x5D90E0): the wait drawn (Rfloat's operator float), the AI held in mode 2
         need(block, 0x14, "HOLD")?;
@@ -320,6 +440,9 @@ pub fn begin(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<
 
 /// A command's End (CmdTick, once done).
 pub fn end(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+    if matches!(ty, GOTO | ANIMATE | LOOKAT | STANCE | SOUND) {
+        return end2(ty, block, c, h);
+    }
     if ty == HOLD {
         // CTHold::End: RestoreAiMode unless the timer is -1
         need(block, 0x14, "HOLD")?;
@@ -337,7 +460,20 @@ pub fn end(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<()
 /// A command's Tick: done, `dt` the time left.
 pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) -> Result<bool, String> {
     need(block, 8, name(ty).unwrap_or("?"))?;
+    ENT_NO_WRITE.with(|x| x.set(c.neg.ent_no_write));
+    let dt_in = *dt;
+    let r = tick1(ty, block, dt, c, h);
+    if c.neg.dt_kept && matches!(ty, DEBUG | COMM | SIGNAL) {
+        *dt = dt_in;
+    }
+    r
+}
+
+fn tick1(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) -> Result<bool, String> {
     let seal = h.arg_seal(rd32(block, 4) as i32);
+    if matches!(ty, GOTO | ANIMATE | PARAM | LOOKAT | SETANIMSET | SOUND | STATE | PAINT | STANCE) {
+        return tick2(ty, block, dt, c, h);
+    }
     match ty {
         SETMODE => {
             // CTSetMode::Tick (OVL2 0x5D2480): the mode set, or for none the AI put to sleep
@@ -351,7 +487,8 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
             let top = h.on_top(s);
             if let Some(ai) = h.ctl(s) {
                 if mode == 0 {
-                    if (!ai.has_respawned && flags & 0x20000 == 0) || flags & 0x10000 != 0 {
+                    if c.neg.setmode_no_sleep {
+                    } else if (!ai.has_respawned && flags & 0x20000 == 0) || flags & 0x10000 != 0 {
                         ai.set_sleeping(c, true, top);
                     }
                 } else {
@@ -428,7 +565,7 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
             }
             let t = rdf(block, 0x10);
             let done = t <= 0.0;
-            if !done {
+            if !done && !c.neg.hold_no_rundown {
                 wr32(block, 0x10, (t - *dt).to_bits());
             }
             *dt = 0.0;
@@ -450,7 +587,7 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
                     let Some(st) = &ai.stack else {
                         return Err(format!("ai::INSTATE {state}: the SEAL's state stack is not computed"));
                     };
-                    Ok(if whole { st.m10 & 1u32.wrapping_shl(state as u32) != 0 } else { st.is(state) })
+                    Ok(if whole && !c.neg.instate_top_only { st.m10 & 1u32.wrapping_shl(state as u32) != 0 } else { st.is(state) })
                 }
                 None if remote => Err("ai::INSTATE: a remote SEAL's network state".into()),
                 None => Ok(false),
@@ -458,4 +595,497 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
         }
         _ => Err(format!("ai::{}: not run here", name(ty).unwrap_or("?"))),
     }
+}
+
+fn rd8(b: &[u8], o: usize) -> u8 {
+    b[o]
+}
+fn wrf(b: &mut [u8], o: usize, v: f32) {
+    wr32(b, o, v.to_bits());
+}
+
+/// Rfloat's `operator float` (RollTime): `r[0]`, plus `r[1]` times a draw's fraction when `r[1]` is not zero.
+fn rfloat(b: &[u8], o: usize, h: &mut dyn Host) -> f32 {
+    let r = [rdf(b, o), rdf(b, o + 4)];
+    if r[1] == 0.0 { r[0] } else { r[0] + r[1] * (4.656_613e-10f32 * h.rand() as f32) }
+}
+
+/// The handlers' "dest": the task's SEAL, or with a TASK_ENT named (`o`) that entity's SEAL -- found three times
+/// over, as the decomp's (the find by name the first time, by id after).
+fn dest_seal(block: &mut [u8], o: usize, seal: Option<usize>, h: &mut dyn Host) -> Option<usize> {
+    if rd16(block, o) != 0 {
+        let d = ent_seal(block, o, h);
+        let _ = ent_seal(block, o, h);
+        let _ = ent_seal(block, o, h);
+        d
+    } else {
+        seal
+    }
+}
+
+/// TaskRand: `rand() % (n + 1)`, none drawn for 0.
+fn task_rand(n: u32, h: &mut dyn Host) -> u32 {
+    if n == 0 { 0 } else { (h.rand() % (n as i32 + 1)) as u32 }
+}
+
+/// ai::GOTO's block: 0x8 the speed, 0xC the bits (0 the task's done-on-route, 1, 2-9 the cells' count, 14 waypts,
+/// 15 regions), 0xE bit 0 the teleport, 0x10 the cells.
+fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Result<(), String> {
+    // func_005DB8F0 (OVL2 0x5DB8F0)
+    let w = rd16(block, 0xC) | 2;
+    block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
+    let n = ((w >> 2) & 0xFF) as usize;
+    let (waypts, region, teleport) = (w & 0x4000 != 0, w & 0x8000 != 0, rd8(block, 0xE) & 1 != 0);
+    need(block, 0x10 + 4 * n.max(1), "GOTO")?;
+    let cell = |i: usize| rd32(block, 0x10 + 4 * i);
+    if region {
+        // GetRegion and GetRandomLoc: the AI maps' regions and their draws -- not this side's
+        return Err("ai::GOTO to a region's random cell: CAiMaps::GetRandomLoc (its draws) not computed".into());
+    }
+    let cells: Vec<u32> = if !waypts || n == 1 {
+        let i = if n > 1 { task_rand(n as u32 - 1, h) as usize } else { 0 };
+        vec![cell(i)]
+    } else if teleport {
+        vec![cell(n - 1)]
+    } else {
+        (0..n).map(cell).collect()
+    };
+    let top = h.on_top(s);
+    let ai = h.ctl(s).unwrap();
+    ai.effects.push(Effect::Route { cells, teleport, speed: rdf(block, 8) });
+    ai.refuse("ai::GOTO: SetRoute / the teleport, the speed, the stance and the look (the AI's path: not run here)".into());
+    ai.set_ai_mode(c, 3, top);
+    // the script state's func_005F3FC0 on a route taken: the AI's own (refused with the route above)
+    Ok(())
+}
+
+fn begin2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+    need(block, 8, name(ty).unwrap_or("?"))?;
+    let seal = h.arg_seal(rd32(block, 4) as i32);
+    match ty {
+        GOTO => {
+            // CTGoto::Begin (OVL2 0x5DB730): bit 1 cleared, then the move set up
+            need(block, 0x10, "GOTO")?;
+            let Some(s) = seal.filter(|&s| h.ctl(s).is_some()) else { return Ok(()) };
+            let w = rd16(block, 0xC) & !2;
+            block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
+            goto_setup(block, c, s, h)
+        }
+        ANIMATE => {
+            // CTPlay::Begin (OVL2 0x5D3740): the two waits drawn, skip_end set, the state 0, the anim -1
+            need(block, 0x30, "ANIMATE")?;
+            if dest_seal(block, 0x24, seal, h).is_none() {
+                return Ok(());
+            }
+            let a = rfloat(block, 8, h);
+            wrf(block, 0x18, a);
+            let b = rfloat(block, 0x10, h);
+            wrf(block, 0x1C, b);
+            block[0x23] |= 1;
+            block[0x22] = 0;
+            wr32(block, 0x2C, u32::MAX);
+            Ok(())
+        }
+        LOOKAT => {
+            // CTLookAt::Begin (OVL2 0x5D7380): the timer drawn, the look's taken bit cleared
+            need(block, 0x30, "LOOKAT")?;
+            if seal.is_none() {
+                return Ok(());
+            }
+            let t = rfloat(block, 8, h);
+            wrf(block, 0x10, t);
+            block[0x18] &= !0x40;
+            Ok(())
+        }
+        STANCE => {
+            // CTStance::Begin (OVL2 0x5D09F0)
+            need(block, 0x18, "STANCE")?;
+            if let Some(s) = seal
+                && let Some(ai) = h.ctl(s)
+            {
+                ai.effects.push(Effect::Stance { stance: rd32(block, 0xC) as i32, peek: rd32(block, 8) as i32 });
+                ai.refuse("ai::STANCE: SetStance / SetDesiredStance (the AI's stance: not run here)".into());
+                let t = rdf(block, 0x10);
+                wrf(block, 0x14, t);
+            }
+            Ok(())
+        }
+        SOUND => {
+            // CTSound::Begin: started, bit 7 cleared, no instance
+            need(block, 0x10, "SOUND")?;
+            let w = (rd32(block, 8) | 0x100) & !0x80;
+            wr32(block, 8, w);
+            wr32(block, 0xC, 0);
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn end2(ty: u16, block: &mut [u8], _c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+    let seal = h.arg_seal(rd32(block, 4) as i32);
+    match ty {
+        GOTO => {
+            // CTGoto::End (OVL2 0x5DB350): bit 1 set; with bit 0 the route given up
+            let Some(s) = seal.filter(|&s| h.ctl(s).is_some()) else { return Ok(()) };
+            let w = rd16(block, 0xC) | 2;
+            block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
+            if w & 1 != 0 {
+                let ai = h.ctl(s).unwrap();
+                ai.effects.push(Effect::RouteEnd);
+                ai.refuse("ai::GOTO's End: func_005628F0 (the route given up: not run here)".into());
+            }
+        }
+        ANIMATE => {
+            // CTPlay::End (OVL2 0x5D2AA0): the desired state cleared unless skip_end
+            if let Some(d) = dest_seal(block, 0x24, seal, h)
+                && block[0x23] & 1 == 0
+                && let Some(ai) = h.ctl(d)
+            {
+                ai.effects.push(Effect::DesiredStateClear);
+            }
+        }
+        LOOKAT => {
+            // CTLookAt::End (OVL2 0x5D7290): a timed look cleared
+            if let Some(s) = seal
+                && block[0x18] & 0x10 != 0
+                && let Some(ai) = h.ctl(s)
+            {
+                ai.effects.push(Effect::LookClear);
+                ai.refuse("ai::LOOKAT's End: ClearLook(3) (the look: not run here)".into());
+            }
+        }
+        STANCE => {
+            // CTStance::End (OVL2 0x5D08A0)
+            if let Some(s) = seal
+                && rdf(block, 0x10) != 0.0
+                && rd32(block, 8) != 2
+                && let Some(ai) = h.ctl(s)
+            {
+                ai.effects.push(Effect::StanceEnd);
+            }
+        }
+        SOUND => {
+            // CTSound::End: the instance let finish
+            wr32(block, 0xC, 0);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) -> Result<bool, String> {
+    let seal = h.arg_seal(rd32(block, 4) as i32);
+    match ty {
+        GOTO => {
+            // CTGoto::Tick (OVL2 0x5DB510)
+            need(block, 0x10, "GOTO")?;
+            let Some(s) = seal.filter(|&s| h.ctl(s).is_some()) else {
+                *dt = 0.0;
+                return Ok(true);
+            };
+            let mut done = rd8(block, 0xE) & 1 != 0;
+            if !done {
+                let top = h.on_top(s);
+                h.ctl(s).unwrap().set_ai_mode(c, 3, top);
+                let script = h.in_script(s).ok_or("ai::GOTO: the AI's state (the script's?) not computed")?;
+                if script {
+                    let b = h.ai_5bc(s).ok_or("ai::GOTO: func_00555890 (the AI's byte 0x5BC) not computed")?;
+                    if b == 2 {
+                        goto_setup(block, c, s, h)?;
+                    }
+                }
+                let r = h.path_free(s).ok_or("ai::GOTO: func_005629B0 (the AI's path free) not computed")?;
+                done = if rd16(block, 0xC) & 1 != 0 && !c.neg.goto_path_ignored { r } else { true };
+            }
+            *dt = 0.0;
+            Ok(done)
+        }
+        ANIMATE => {
+            // CTPlay::Tick (OVL2 0x5D2F30)
+            need(block, 0x30, "ANIMATE")?;
+            let Some(d) = dest_seal(block, 0x24, seal, h) else {
+                *dt = 0.0;
+                return Ok(true);
+            };
+            let mut done = false;
+            match block[0x22] {
+                0 => {
+                    let t = rdf(block, 0x18) - *dt;
+                    wrf(block, 0x18, t);
+                    if t <= 0.0 {
+                        block[0x22] = 1;
+                    }
+                }
+                1 => {
+                    let n = block[0x20] as u32;
+                    need(block, 0x30 + 4 * n.max(1) as usize, "ANIMATE")?;
+                    let i = if n.wrapping_sub(1) == 0 { 0 } else { (h.rand() % n as i32) as usize };
+                    let anim = rd32(block, 0x30 + 4 * i) as i32;
+                    if anim != -1 {
+                        wr32(block, 0x2C, anim as u32);
+                        let cqb = c.cqb.map(|q| q.contains(&anim));
+                        if let Some(ai) = h.ctl(d) {
+                            ai.effects.push(Effect::PlayAnim { anim, cqb });
+                            match cqb {
+                                None => ai.refuse("ai::ANIMATE: the CQB anim types not given (the anim's kind unknown)".into()),
+                                Some(true) => ai.refuse("ai::ANIMATE: a CQB anim (bit 6, the victim's death: not run here)".into()),
+                                Some(false) => {}
+                            }
+                        }
+                    }
+                    block[0x22] = if block[0x23] & 2 != 0 && !c.neg.animate_no_block { 4 } else { 3 };
+                }
+                3 => {
+                    let t = rdf(block, 0x1C) - *dt;
+                    wrf(block, 0x1C, t);
+                    done = t <= 0.0;
+                }
+                4 => {
+                    let top = h.top_anim(d).ok_or("ai::ANIMATE: the SEAL's top blend not computed")?;
+                    // `top ? m_2c == top->m_animType : false`
+                    if !(top != -1 && rd32(block, 0x2C) as i32 == top) {
+                        block[0x22] = 3;
+                    }
+                }
+                _ => done = true,
+            }
+            *dt = 0.0;
+            Ok(done)
+        }
+        LOOKAT => {
+            // CTLookAt::Tick (OVL2 0x5D73D0)
+            need(block, 0x30, "LOOKAT")?;
+            let Some(s) = seal else {
+                *dt = 0.0;
+                return Ok(true);
+            };
+            let (kind, looking) = (block[0x18] & 0xF, block[0x18] >> 4);
+            let w = rd32(block, 0x18);
+            let (flags, dir) = (((w >> 8) & 0xFFFF) as u16, (w >> 24) as u8);
+            let ent_o = 0x28;
+            if looking & 4 != 0 {
+                if kind == 2 {
+                    let e = ent_get(block, ent_o, h);
+                    if e.is_some() {
+                        return Err("ai::LOOKAT: an entity's look kept up (SetLookPosW on its target point) not computed".into());
+                    }
+                }
+            } else {
+                let mode = h.ctl(s).map(|a| a.look_mode).ok_or("ai::LOOKAT on a SEAL with no AI: its look mode not kept")?;
+                let mode = mode.ok_or("ai::LOOKAT: the SEAL's look mode not computed")?;
+                if mode < 4 || c.neg.lookat_mode_ignored {
+                    let ok = match kind {
+                        // SetLookDirW(AIL_EVENT, dir): AIL_EVENT >= the mode, a unit direction
+                        3 => mode <= 3 || c.neg.lookat_mode_ignored,
+                        1 | 2 => {
+                            let pos = [rdf(block, 0x1C), rdf(block, 0x20), rdf(block, 0x24)];
+                            let e = if kind == 2 { ent_get(block, ent_o, h) } else { None };
+                            h.look_at(s, kind, pos, e).ok_or("ai::LOOKAT: a point's or an entity's look (SetLookPosW) not computed")?
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        let timer = if looking & 1 == 0 { 3.0 } else { rdf(block, 0x10) };
+                        let rate = rdf(block, 0x14);
+                        block[0x18] |= 0x40;
+                        let ai = h.ctl(s).unwrap();
+                        ai.look_mode = Some(3);
+                        ai.effects.push(Effect::Look { kind, dir, rate, flags, timer });
+                    }
+                }
+            }
+            let r = if block[0x18] & 0x10 != 0 {
+                // TaskCountdown: an infinite timer never runs out
+                let t = rdf(block, 0x10);
+                if t != -1.0 {
+                    let t = t - *dt;
+                    wrf(block, 0x10, t);
+                    t != -1.0 && t <= 0.0
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            *dt = 0.0;
+            Ok(r)
+        }
+        PARAM => {
+            // CTParam::Tick (OVL2 0x5D4510) and its test func_005D4770
+            need(block, 0x18, "PARAM")?;
+            let mut s = seal;
+            if rd16(block, 0x10) != 0 {
+                s = ent_seal(block, 0x10, h);
+            }
+            let has_ai = s.is_some_and(|s| h.ctl(s).is_some());
+            let (which, op) = (rd16(block, 8), rd16(block, 0xA));
+            let v = rd32(block, 0xC);
+            let test = |a: f64, b: f64| match op {
+                1 => a != b,
+                2 => a == b,
+                3 => a > b,
+                4 => a < b,
+                5 => a >= b,
+                6 => a <= b,
+                _ => false,
+            };
+            *dt = 0.0;
+            if op == 11 {
+                if has_ai {
+                    let s = s.unwrap();
+                    match which {
+                        // SLEEP: SetSleeping
+                        5 => {
+                            let top = h.on_top(s);
+                            h.ctl(s).unwrap().set_sleeping(c, v != 0, top);
+                        }
+                        8..=10 | 21 => {}
+                        1..=19 if which != 2 => {
+                            let ai = h.ctl(s).unwrap();
+                            ai.params.insert(which, v);
+                            ai.effects.push(Effect::Param { which, value: v });
+                            if matches!(which, 1 | 3 | 6 | 7 | 12 | 16 | 19) {
+                                ai.refuse(format!("ai::PARAM {which} set: its setter's own words (not run here)"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // PARAM_HEALTH set on the SEAL (func_005A5790): the body's
+                if which == 2 && s.is_some() {
+                    return Err("ai::PARAM: the SEAL's health set (func_005A5790) not computed".into());
+                }
+                return Ok(true);
+            }
+            let f = f32::from_bits(v) as f64;
+            let i = v as i32 as f64;
+            if has_ai && which != 2 && !matches!(which, 9 | 10 | 20 | 22) {
+                let ai = h.ctl(s.unwrap()).unwrap();
+                // a parameter this side set is tested on its value; else not computed
+                let Some(&a) = ai.params.get(&which) else {
+                    return Err(format!("ai::PARAM {which} tested: the AI's parameter not computed"));
+                };
+                return Ok(match which {
+                    1 | 3 | 4 | 8 | 12 | 16 => test(f32::from_bits(a) as f64, f),
+                    _ => test(a as i32 as f64, i),
+                });
+            }
+            let Some(s) = s else { return Ok(true) };
+            match which {
+                2 => {
+                    let hp = h.health(s).ok_or("ai::PARAM: the SEAL's health not computed")?;
+                    Ok(test(hp as f64, f))
+                }
+                _ => Err(format!("ai::PARAM {which} tested on the SEAL: not computed")),
+            }
+        }
+        SETANIMSET => {
+            // CTSetAnimSet::Tick (OVL2 0x5D2370): done at once
+            need(block, 0x18, "SETANIMSET")?;
+            *dt = 0.0;
+            let Some(d) = dest_seal(block, 0x10, seal, h) else { return Ok(true) };
+            let flags = rd32(block, 8);
+            if flags & 2 != 0 {
+                if let Some(ai) = h.ctl(d) {
+                    ai.effects.push(Effect::AnimSet { set: None, keep: false });
+                    ai.refuse("ai::SETANIMSET: func_005605A0(ai, 1) (the weapon kind: not run here)".into());
+                }
+            } else if let Some(n) = h.anim_name(rd16(block, 0xC)) {
+                if let Some(ai) = h.ctl(d) {
+                    ai.effects.push(Effect::AnimSet { set: Some(n), keep: flags & 4 != 0 });
+                } else {
+                    return Err("ai::SETANIMSET on a SEAL with no AI: its anim set not kept".into());
+                }
+            }
+            Ok(true)
+        }
+        STATE => {
+            // CTState::Tick: the stack pushed or popped -- done at once
+            need(block, 0x14, "STATE")?;
+            *dt = 0.0;
+            let mut d = seal;
+            if rd16(block, 0xC) != 0 {
+                d = ent_seal(block, 0xC, h);
+                let _ = ent_seal(block, 0xC, h);
+                let _ = ent_seal(block, 0xC, h);
+            }
+            if let Some(d) = d
+                && let Some(ai) = h.ctl(d)
+            {
+                ai.effects.push(Effect::State { kind: rd16(block, 0xA), state: rd16(block, 8) });
+                ai.refuse("ai::STATE: the AI's state stack pushed or popped (not run here)".into());
+            }
+            Ok(true)
+        }
+        PAINT => {
+            // CTPaint::Tick (OVL2 0x5D5700): done at once
+            need(block, 0x14, "PAINT")?;
+            h.paint(rd32(block, 8), rd16(block, 0x10), rd32(block, 0xC), block[0x12])?;
+            *dt = 0.0;
+            Ok(true)
+        }
+        STANCE => {
+            // CTStance::Tick (OVL2 0x5D0730)
+            need(block, 0x18, "STANCE")?;
+            if !has_ai(h, seal) {
+                *dt = 0.0;
+                return Ok(true);
+            }
+            let t = if c.neg.stance_no_rundown { rdf(block, 0x14) } else { rdf(block, 0x14) - *dt };
+            wrf(block, 0x14, t);
+            *dt = 0.0;
+            Ok(t <= 0.0)
+        }
+        SOUND => sound_tick(block, dt, seal, h),
+        _ => unreachable!(),
+    }
+}
+
+/// CTSound::Tick: the sound picked (a draw over the "name" items), played at the SEAL -- or the named entity's --
+/// once; a blocking one waits for its instance.
+fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn Host) -> Result<bool, String> {
+    need(block, 0x10, "SOUND")?;
+    let w = rd32(block, 8);
+    let (blocking, aware_max, started) = (w & 1 != 0, (w >> 3) & 0xF, w & 0x100 != 0);
+    let (count, items, event) = ((w >> 9) & 0xFF, (w >> 17) & 0xFF, w >> 25);
+    let mut done = true;
+    if started {
+        let names: Vec<&[u8]> = block[0x10..].split(|&b| b == 0).collect();
+        let n = items.wrapping_sub(1);
+        let pick = if n == 0 { 1 } else { (h.rand() % (n as i32 + 1)) as u32 + 1 };
+        // GetName(pick): 0 past the last
+        let Some(name) = (pick <= count).then(|| names.get(pick as usize)).flatten().map(|n| n.to_vec()) else {
+            *dt = 0.0;
+            return Ok(true);
+        };
+        let ent = names.first().map(|n| n.to_vec()).unwrap_or_default();
+        let mut who = seal;
+        if !ent.is_empty() {
+            who = h.entity_by_name(&ent).and_then(|e| e.seal);
+        }
+        if let Some(s) = who {
+            let alive = h.alive(s).ok_or("ai::SOUND: the SEAL alive not computed")?;
+            if alive {
+                let plays = if h.ctl(s).is_some() { h.aware(s).map(|a| a <= aware_max as i32) } else { Some(true) };
+                if blocking {
+                    return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
+                }
+                if let Some(ai) = h.ctl(s) {
+                    ai.effects.push(Effect::Sound { name, plays });
+                    if event != 0 && plays != Some(false) {
+                        ai.refuse("ai::SOUND's event: func_0055FEE0 (the voice event: not run here)".into());
+                    }
+                }
+            }
+        } else if ent.is_empty() && w & 4 != 0 && blocking {
+            return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
+        }
+        wr32(block, 8, rd32(block, 8) & !0x100);
+        if blocking {
+            done = false;
+        }
+    }
+    *dt = 0.0;
+    Ok(done)
 }

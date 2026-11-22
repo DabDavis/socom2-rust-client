@@ -55,11 +55,79 @@ pub struct Free {
     /// the walks run, and the anims that started running at each (the mission's events)
     pub walks: u32,
     pub events: Vec<(u32, String)>,
+    /// lane ai4: the AI's task commands (`sim::aitask`) -- each SEAL's controller (None: the player's) and the
+    /// constants they read (None until `set_ai`: the commands stay refused)
+    pub ctls: Vec<Option<sim::aitask::Ctl>>,
+    pub ai_consts: Option<sim::aitask::Consts>,
+}
+
+impl Free {
+    /// The AI task commands run from here on (lane ai4): every non-player SEAL a controller as CSealCtrlAi's
+    /// constructor leaves it (its state stack not computed: INSTATE refuses, SetAiMode refuses the controller).
+    pub fn set_ai(&mut self, c: sim::aitask::Consts) {
+        self.ctls = self.seals.iter().map(|s| (!s.player).then(sim::aitask::Ctl::default)).collect();
+        self.ai_consts = Some(c);
+    }
+}
+
+/// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
+/// running anim's SEAL arguments its `Arg::Int(1, i)` (the activation's select), the stream the walk's.
+struct TaskHost<'a> {
+    seals: &'a [FreeSeal],
+    ctls: &'a mut Vec<Option<sim::aitask::Ctl>>,
+    z: &'a Zanim,
+    a: usize,
+    rand: &'a mut crate::particles::Rand,
+}
+
+impl sim::aitask::Host for TaskHost<'_> {
+    fn arg_seal(&mut self, index: i32) -> Option<usize> {
+        let args = self.z.anims[self.a].args.as_ref()?;
+        let mut sel = args.iter().filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
+        sel.nth(usize::try_from(index).ok()?)
+    }
+    fn anim_name(&self, i: u16) -> Option<Vec<u8>> {
+        self.z.name(self.a, i as usize).map(<[u8]>::to_vec)
+    }
+    fn anim(&self) -> String {
+        self.z.name(self.a, self.z.anims[self.a].name_index as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()
+    }
+    fn entity_by_name(&self, name: &[u8]) -> Option<sim::aitask::Ent> {
+        // the census's SEALs (no other entity is made yet); m_bit13 not computed -- by name and by id find the
+        // same SEAL here (the list does not change)
+        let i = self.seals.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
+        Some(sim::aitask::Ent { id: i as u32, seal: Some(i), bit13: false })
+    }
+    fn entity_by_id(&self, id: u32) -> Option<sim::aitask::Ent> {
+        ((id as usize) < self.seals.len()).then_some(sim::aitask::Ent { id, seal: Some(id as usize), bit13: false })
+    }
+    fn seal_count(&self) -> usize {
+        self.seals.len()
+    }
+    fn seal_team(&self, s: usize) -> u32 {
+        self.seals[s].team
+    }
+    fn ctl(&mut self, s: usize) -> Option<&mut sim::aitask::Ctl> {
+        self.ctls.get_mut(s)?.as_mut()
+    }
+    fn rand(&mut self) -> i32 {
+        self.rand.next()
+    }
 }
 
 impl MHost<'_> {
     /// A command's begin with no record: an AI command's refused (its Begin is `sim::ai`'s), any other taken.
-    pub(crate) fn free_begin(&mut self, z: &mut Zanim, ty: u16, _pc: usize) -> bool {
+    pub(crate) fn free_begin(&mut self, z: &mut Zanim, ty: u16, pc: usize) -> bool {
+        if sim::aitask::runs(ty) {
+            match self.ai_task(z, ty, pc, None, 0) {
+                Some(Ok(_)) => return true,
+                Some(Err(e)) => {
+                    z.refused.get_or_insert(e);
+                    return true;
+                }
+                None => {}
+            }
+        }
         if let Some(n) = ai_cmd(ty) {
             z.refused.get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
         }
@@ -72,11 +140,54 @@ impl MHost<'_> {
     }
 
     /// A command a record fed, with no record: refused (the anim holds there).
-    pub(crate) fn free_cmd(&mut self, z: &mut Zanim, ty: u16, _pc: Option<usize>, _dt: Option<&mut f32>) -> bool {
+    pub(crate) fn free_cmd(&mut self, z: &mut Zanim, ty: u16, pc: Option<usize>, dt: Option<&mut f32>) -> bool {
+        if sim::aitask::runs(ty)
+            && let (Some(pc), Some(dt)) = (pc, dt)
+        {
+            match self.ai_task(z, ty, pc, Some(dt), 1) {
+                Some(Ok(done)) => return done,
+                Some(Err(e)) => {
+                    z.refused.get_or_insert(e);
+                    return false;
+                }
+                None => {}
+            }
+        }
         let name = ai_cmd(ty).map(|n| format!("ai::{n}")).or_else(|| ui::zanim::cmd_name(ty).map(str::to_string)).unwrap_or(format!("{ty:#x}"));
         let why = if ai_cmd(ty).is_some() { "the AI's command (sim::ai does not run it record-free)" } else { "a record fed it: not computed here" };
         z.refused.get_or_insert(format!("{name}: {why}"));
         false
+    }
+}
+
+impl MHost<'_> {
+    /// Lane ai4: an AI task command's Begin (`step` 0), Tick (1) or End (2) on its own block (`pc` the command's
+    /// offset in the running anim's data), through `sim::aitask` -- `None` where the AI's commands are not set up
+    /// (`Free::set_ai`).
+    fn ai_task(&mut self, z: &mut Zanim, ty: u16, pc: usize, dt: Option<&mut f32>, step: u8) -> Option<Result<bool, String>> {
+        let a = z.cur_anim?;
+        let f = self.free.as_deref_mut()?;
+        let c = f.ai_consts?;
+        let seq = &z.anims[a].seq;
+        let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
+        let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
+        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let r = match (step, dt) {
+            (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
+            (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
+            _ => sim::aitask::end(ty, &mut block, &c, &mut h).map(|_| true),
+        };
+        z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
+        Some(r.map_err(|e| format!("{e}")))
+    }
+
+    /// Lane ai4: a command's End with no record (CmdTick's `cmd->end`): the AI's tasks' through `sim::aitask`.
+    pub(crate) fn free_end(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
+        if sim::aitask::runs(ty)
+            && let Some(Err(e)) = self.ai_task(z, ty, pc, None, 2)
+        {
+            z.refused.get_or_insert(e);
+        }
     }
 }
 
