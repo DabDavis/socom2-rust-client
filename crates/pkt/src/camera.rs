@@ -270,6 +270,38 @@ impl Camera {
         self.set_half_vertical_fov_radians(self.p[p::VFOV], true);
     }
 
+    /// `SetNearClip` (inline: the guard band's w first, then the plane).
+    pub fn set_near_clip(&mut self, f: f32) {
+        self.guard_min[3] = f;
+        self.p[p::NEAR] = f;
+    }
+    /// `SetFarClip` (inline: the guard band's w first, then the plane).
+    pub fn set_far_clip(&mut self, f: f32) {
+        self.guard_max[3] = f;
+        self.p[p::FAR] = f;
+    }
+    /// `SetMidClip` (zcam_main.cpp): the mid plane, the far plane pushed out to it.
+    pub fn set_mid_clip(&mut self, f: f32) {
+        self.p[p::MID] = f;
+        if f > self.p[p::FAR] {
+            self.set_far_clip(f);
+        }
+    }
+    /// `SetFogEnabled` (the flags word's bit 29).
+    pub fn set_fog_enabled(&mut self, on: bool) {
+        set_flag(&mut self.p, FOG_ENABLED, on);
+    }
+    /// `SetFogBottom`: the bound, then `UpdateFogAlt`.
+    pub fn set_fog_bottom(&mut self, f: f32) {
+        self.p[p::FOG_BOTTOM] = f;
+        self.update_fog_alt();
+    }
+    /// `SetFogTop`: the bound, then `UpdateFogAlt`.
+    pub fn set_fog_top(&mut self, f: f32) {
+        self.p[p::FOG_TOP] = f;
+        self.update_fog_alt();
+    }
+
     fn update_fog_alt(&mut self) {
         self.fog_alt[1][1] = 1.0 / (self.p[p::FOG_TOP] - self.p[p::FOG_BOTTOM]);
         self.fog_alt[0][1] = self.p[p::FOG_BOTTOM];

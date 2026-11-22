@@ -56,6 +56,13 @@ struct Run {
     ai: Option<client::aidraws::AiDraws>,
     i: client::mzanim::IStats,
     fx: Option<[f32; 16]>,
+    /// Lane pworld6: the world camera's tag_CAMERA_PARAMS after each walk against the walk's `[ms] W` (frames equal,
+    /// differing, the words that differed by index with their first frame), CAMERA_PARAMS' begins and ticks.
+    cp: (usize, usize, std::collections::BTreeMap<usize, (u32, u32, u32)>, usize, usize),
+    /// Lane pworld6: the far plane at each particle source's making against the frame's `[ms] W` (equal, differing).
+    cp_far: (usize, usize),
+    /// Lane pworld6: PlayMPEG's calls (waiting, done) and the films pushed.
+    mpeg: Option<client::mzfree::Mpeg>,
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -102,6 +109,12 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         // lane M17: the mission's cameras (HUD_TRIGGER_MISSION_CAM computed)
         m.missioncams = client::mzanim::mission_cams(&mut files, "m51").ok()?;
     }
+    // lane pworld6: CAMERA_PARAMS computed on the world's camera (CSaveLoad::Load's parameters)
+    if let Some(Ok(p)) = &world.camera {
+        m.campar = Some(client::camparams::CamPar::new(p));
+    }
+    // lane pworld6: PlayMPEG computed (the player alive: the record's run, an input)
+    m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
         m.set_materials(mats);
@@ -146,6 +159,9 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         ai: None,
         i: Default::default(),
         fx: None,
+        cp: Default::default(),
+        cp_far: (0, 0),
+        mpeg: None,
     };
     for (k, f) in rec.iter().enumerate() {
         let mut f = f.clone();
@@ -158,6 +174,23 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         }
         r.agreed += 1;
         r.lines += f.lines.len();
+        if let (Some(c), Some(w)) = (&m.campar, &f.cam_params) {
+            // RenderWorld's CCamera::Update between the walk and the line: the fog's A and B from its range; the
+            // quaternion (words 0-3) not this command's (not compared)
+            let mut q = c.cam.p;
+            use pkt::camera::p;
+            q[p::FOG_B] = -255.0 / (q[p::FOG_FAR] - q[p::FOG_NEAR]);
+            q[p::FOG_A] = 255.0 - q[p::FOG_NEAR] * q[p::FOG_B];
+            let bad: Vec<usize> = (4..36).filter(|&i| q[i].to_bits() != w[i]).collect();
+            if bad.is_empty() {
+                r.cp.0 += 1;
+            } else {
+                r.cp.1 += 1;
+            }
+            for i in bad {
+                r.cp.2.entry(i).or_insert((f.frame, q[i].to_bits(), w[i]));
+            }
+        }
         if (!f.zinst.is_empty() || !m.nodes.added.is_empty()) && m.hold_until.is_none_or(|h| f.frame < h) {
             let (e, b) = client::mzanim::compare_instances_in(&world.tree, &m.nodes.detached, &f);
             r.inst_eq += e;
@@ -186,6 +219,12 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     r.ai = m.ai.take();
     r.i = m.istats.clone();
     r.fx = m.camera_effects();
+    if let Some(c) = &m.campar {
+        r.cp.3 = c.begins;
+        r.cp.4 = c.ticks;
+        r.cp_far = c.far_at_make;
+    }
+    r.mpeg = m.mpeg.take();
     Some(r)
 }
 
@@ -592,6 +631,59 @@ fn mzanim_ai() {
                 nz.zp.1, nz.zr.1, na.nd_diff, na.nd_first_diff, na.recon.values_bad, na.recon.anchors.1, n.p.elems.1
             );
             assert!((nz.zp.1 + nz.zr.1 + n.p.elems.1) as u64 + na.recon.values_bad > 0 && na.nd_diff > 0 || na.recon.values_bad > 0, "{d}: the {nc} control should differ");
+        }
+    }
+}
+
+/// Lane pworld6: CAMERA_PARAMS (CCamera::CmdBeginParams / CmdTickParams, `client::camparams`) computed on the world's
+/// camera from CSaveLoad::Load's parameters: after every walk the camera's tag_CAMERA_PARAMS (words 4-35: the fog
+/// colour, the FOVs, the three planes, the fog's ranges, colours and flags; fog A/B from RenderWorld's Update) equal to
+/// the walk's `[ms] W` -- init_lens_fx, the lens effects' to_first/to_third_person, the cutscene's m51bs and otc_init
+/// with their saves and restores. MZ_CP_RECS (colon-separated), default ~/.cache/socom-mstart/rec23s (mzanim_shells').
+/// PlayMPEG (the mission's UI command 0x101: objectives' films, `client::mzfree::Mpeg`) computed too: each call's
+/// answer the record's walk. Negative controls: the tracks not applied (cpskip), RESTORE_PARAMS not run (cpnorestore),
+/// PlayMPEG done at once (mpegdone: the walk diverges); the keys' interpolation
+/// not made (cpnolerp: the last key at once) is reported, not asserted -- rec23s' commands all run at time 0. Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
+#[test]
+fn mzanim_camparams() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_CP_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
+    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_camparams: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_camparams: none of its records exist ({recs}); SIM_ALLOW_SKIP=1 to skip");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        println!(
+            "{d}: {} of {} walks agree; CAMERA_PARAMS {} begins, {} ticks; the camera's parameters {} walks equal, {} differ; first differing words {:x?}; the far plane at a source's making equal to the frame's {}, differing {}; particle buffer {} frames / {} differ, {} elements differ; {:?}",
+            r.agreed, r.walks, r.cp.3, r.cp.4, r.cp.0, r.cp.1, r.cp.2, r.cp_far.0, r.cp_far.1, r.p.frames.0, r.p.frames.1, r.p.elems.1, r.err
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert!(r.cp.3 > 0 && r.cp.4 > 0, "{d}: CAMERA_PARAMS ran");
+        assert!(r.cp.0 > 0 && r.cp.1 == 0, "{d}: the camera's parameters: {:x?}", r.cp.2);
+        let mp = r.mpeg.clone().unwrap_or_default();
+        println!("{d}: PlayMPEG {} waiting, {} done; films {:?}", mp.calls.0, mp.calls.1, mp.films);
+        assert!(mp.calls.0 > 0 && mp.calls.1 == mp.calls.0, "{d}: PlayMPEG's calls");
+        if std::env::var_os("MZ_CP_NO_NC").is_some() {
+            continue;
+        }
+        for nc in ["cpskip", "cpnorestore", "mpegdone", "cpnolerp"] {
+            unsafe { std::env::set_var("MZ_NC", nc) };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control {nc}: {} of {} walks; parameters {} equal, {} differ", n.agreed, n.walks, n.cp.0, n.cp.1);
+            if nc != "cpnolerp" {
+                assert!(n.cp.1 > 0 || n.agreed < n.walks, "{d}: the {nc} control should differ");
+            }
         }
     }
 }

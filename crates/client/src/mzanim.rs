@@ -220,6 +220,8 @@ pub struct RecFrame {
     /// (tag_CAMERA_PARAMS' word 12) at the frame's RenderWorld.
     pub cam: Option<[f32; 16]>,
     pub cam_far: Option<f32>,
+    /// Lane pworld6: the world camera's tag_CAMERA_PARAMS (36 words) on the same line.
+    pub cam_params: Option<[u32; 36]>,
     /// `[ms] N`: each SEAL's root (its name and matrix) at the frame.
     pub seals: Vec<(String, [f32; 16])>,
     /// `[ms] Pe`: the particle buffer Particle::Render filled (draw type, tint, texture name, the
@@ -769,6 +771,7 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if w.len() >= 1 + 16 + 36 {
                 cur.cam = Some(std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0))));
                 cur.cam_far = hexw(w[17 + 12]).map(f32::from_bits);
+                cur.cam_params = (0..36).map(|k| hexw(w[17 + k])).collect::<Option<Vec<u32>>>().and_then(|v| v.try_into().ok());
             }
             has_t |= !cur.tasks.is_empty();
             cur.walked = if has_t { !cur.tasks.is_empty() } else { cur.wt.is_some() };
@@ -1654,6 +1657,10 @@ pub struct MHost<'a> {
     /// Lane M15: the world's collision (OBJECT_MOTION's walls), and the walk's `[rand]` / `[di] I`
     /// lines taken so far by the walk's line they precede.
     pub walls: Option<&'a mut WallsFn>,
+    /// Lane pworld6: the world camera's parameters CAMERA_PARAMS runs on (`None`: the command fed).
+    pub campar: Option<&'a mut crate::camparams::CamPar>,
+    /// Lane pworld6: PlayMPEG's toggle (`None`: the UI command fed or refused).
+    pub mpeg: Option<&'a mut crate::mzfree::Mpeg>,
     pub rand_used: BTreeMap<usize, usize>,
     /// Lane M16: the stream's state after the run's seed (`Mission::seed`).
     pub seed: Option<u64>,
@@ -1943,6 +1950,11 @@ impl Host for MHost<'_> {
         None
     }
     fn ui_command(&mut self, z: &mut Zanim, _verb: Option<&[u8]>, _arg: Option<&[u8]>) -> Option<bool> {
+        // lane pworld6: PlayMPEG computed (`mzfree::Mpeg`) in both walks when given (MZ_NC=mpegdone: done at once -- a
+        // negative control)
+        if _verb == Some(b"PlayMPEG".as_slice()) && let Some(m) = self.mpeg.as_mut() {
+            return Some(m.play(_arg) || crate::particles::nc("mpegdone"));
+        }
         // the mission's UI commands (PlayMPEG ...): the record's result
         let (name, seq, pc) = z.cur_cmd()?;
         self.fed(z, &name, seq, pc, exec::ty::UI_COMMAND, None, None)
@@ -2476,6 +2488,18 @@ impl Host for MHost<'_> {
         self.cues.push((if flags & 0x400 != 0 { 1 } else { 3 }, name));
     }
     fn begin_hook(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
+        if self.campar.as_ref().is_some_and(|c| c.id == ty) && !self.feeds(z, ty) {
+            // lane pworld6: CAMERA_PARAMS' begin (CCamera::CmdBeginParams) on the world camera
+            let Some(a) = z.cur_anim else { return };
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            let c = self.campar.as_mut().unwrap();
+            c.begins += 1;
+            if let Err(e) = crate::camparams::begin(&mut c.cam, &mut c.saved, &rec) {
+                z.refused.get_or_insert(e);
+            }
+            return;
+        }
         if Some(ty) == self.mission_cam && !self.feeds(z, ty) {
             // HUDTriggerMissionCamBegin: CZHudMissionCams::PlayCamera(the command's name) --
             // GetMissionCamByIdentifier (the cameras' list in order, the identifier compared with
@@ -2537,6 +2561,15 @@ impl Host for MHost<'_> {
             let s = match self.sources.get(&(a, name)) {
                 Some(&s) => s,
                 None => {
+                    // lane pworld6: the world camera's far plane as the walk has it at the making (CAMERA_PARAMS
+                    // computed); on a record, counted against the frame's `[ms] W`
+                    if let Some(c) = self.campar.as_mut() {
+                        let far = c.cam.p[pkt::camera::p::FAR];
+                        if let Some(rf) = self.rec.cam_far {
+                            if rf.to_bits() == far.to_bits() { c.far_at_make.0 += 1 } else { c.far_at_make.1 += 1 }
+                        }
+                        self.ps.far = Some(far);
+                    }
                     let s = self.ps.create();
                     self.sources.insert((a, name), s);
                     self.new_sources.push(s);
@@ -2664,6 +2697,22 @@ impl Host for MHost<'_> {
             // path (timeless: the dT untouched); what they do to theWaterRippleManager is client::tick::Ripples'
             self.stats.ripple_cmds += 1;
             return Some(true);
+        }
+        if self.campar.as_ref().is_some_and(|c| c.id == ty) && !self.feeds(z, ty) {
+            // lane pworld6: CAMERA_PARAMS (CCamera::CmdTickParams) on the world camera
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            let timer = z.cmd_timer();
+            let c = self.campar.as_mut().unwrap();
+            c.ticks += 1;
+            return match crate::camparams::tick(&mut c.cam, &c.saved, &rec, timer, dt) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    Some(false)
+                }
+            };
         }
         self.fed(z, &name, seq, rel, ty, Some(pc), Some(dt))
     }
@@ -2990,6 +3039,11 @@ pub struct Mission {
     /// LoadWorld) for PLAYER_INDOORS -- without it the command is fed -- and the player body's
     /// `m_inside` (CZSealBody's constructor: 0), with the counts (`IStats`).
     pub altitude: Option<Box<AltFn>>,
+    /// Lane pworld6: the world camera's parameters (`camparams::CamPar::new` from the world's): CAMERA_PARAMS computed
+    /// on them in both walks; `None`, the command fed (a record) or refused (none).
+    pub campar: Option<crate::camparams::CamPar>,
+    /// Lane pworld6: PlayMPEG's toggle (`mzfree::Mpeg`): the mission's films computed in both walks; `None`, fed/refused.
+    pub mpeg: Option<crate::mzfree::Mpeg>,
     pub player_inside: bool,
     pub player_alt: Option<([f32; 3], bool)>,
     pub istats: IStats,
@@ -3165,6 +3219,8 @@ impl Mission {
             free: None,
             rand_callers: true,
             altitude: None,
+            campar: None,
+            mpeg: None,
             player_inside: false,
             player_alt: None,
             istats: IStats::default(),
@@ -3244,6 +3300,8 @@ impl Mission {
             task_prio: None,
             after_jb: 0,
             free: None,
+            campar: None,
+            mpeg: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3524,6 +3582,8 @@ impl Mission {
             task_prio: None,
             after_jb: 0,
             free: self.free.as_mut(),
+            campar: self.campar.as_mut(),
+            mpeg: self.mpeg.as_mut(),
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
