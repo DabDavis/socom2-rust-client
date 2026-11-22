@@ -241,6 +241,30 @@ pub struct KitWeapon {
     pub recoil_pct: f32,
     /// Lane S20: `GetMaxRange()` (Maximum_Range by the world's scale): the reticle's ray's reach.
     pub max_range: f32,
+    /// (lane pplayer8) `m_zoommode`: the weapon's zoom levels (`NumZoomModes` of them; the first
+    /// [`MAX_ZOOM`] kept -- the zoom states reach WEAPONDEF8, eight) and how many.
+    pub zoom_modes: [f32; MAX_ZOOM],
+    pub num_zoom: u8,
+}
+
+/// The zoom levels a [`KitWeapon`] keeps.
+pub const MAX_ZOOM: usize = 8;
+
+impl KitWeapon {
+    /// (lane pplayer8) `m_zoommode` from a weapon list's levels (more than [`MAX_ZOOM`] refused).
+    pub fn zoom_from(levels: &[f32]) -> Result<([f32; MAX_ZOOM], u8), &'static str> {
+        if levels.len() > MAX_ZOOM {
+            return Err("a weapon with more than eight zoom modes");
+        }
+        let mut z = [0f32; MAX_ZOOM];
+        z[..levels.len()].copy_from_slice(levels);
+        Ok((z, levels.len() as u8))
+    }
+
+    /// `CZFTSWeapon::GetZoomRange(i)`: the level, 500 past them.
+    pub fn zoom_range(&self, i: u32) -> f32 {
+        if self.num_zoom > 0 && (i as usize) < self.num_zoom as usize { self.zoom_modes[i as usize] } else { 500.0 }
+    }
 }
 
 /// What the kit's shot reads that this side does not hold (lane S14), from the record: the weapon
@@ -621,7 +645,7 @@ impl Kit {
     /// A launcher's fire mode on the selected item (`m_firemode > AUTOFIRE`: CurWeaponIsM203Mode,
     /// CurWeaponIsLauncherMode and CurWeaponIsGrenadeLauncherMode ask the weapon's kind past it --
     /// not written: refused).
-    fn launcher_mode(&self) -> R<bool> {
+    pub(crate) fn launcher_mode(&self) -> R<bool> {
         match self.fire_modes.get(self.selected.max(0) as usize) {
             Some(&m) if m > 3 => Err("a launcher's fire mode (CurWeaponIsM203Mode / LauncherMode): not written"),
             _ => Ok(false),
@@ -848,6 +872,35 @@ impl Body {
     /// `func_005B4340(seal, 4)`: the change of an item (`act_ok`).
     fn can_act_4(&self, cx: &Ctx) -> R<bool> {
         self.act_ok(cx, 4)
+    }
+
+    /// (lane pplayer8) `CZSealBody::CanZoom()` (seal_env.cpp, OVL2 0x5A8DA0; offline): alive; standing,
+    /// crouched, prone, peeking or in the air; the top blend not in state 8; not throwing (the start
+    /// included), changing weapons (the kit asked), stabbing, restraining or in a CQB attack; no overlay;
+    /// not mounted (func_0054F6E0: no turret or vehicle here -- the player is never mounted in `--play`);
+    /// not in the defuse-bomb anim set (`animset` bit 4); no carried body homing (func_00579EA0: a body
+    /// carried is refused, its blends are not this side's).
+    pub(crate) fn can_zoom(&self, cx: &Ctx) -> R<bool> {
+        if !self.alive || !matches!(self.stack.state, 0 | 1 | 2 | 3 | 6) {
+            return Ok(false);
+        }
+        let top = self.top()?;
+        if top.state == 8 || self.is_throwing(cx, false)? || self.is_changing_weapons(cx, true)? {
+            return Ok(false);
+        }
+        let t = top.anim_type as i32;
+        for n in ["PistolStab", "Stab", "ApplyRestraints", "PistolApplyRestraints", "CQB", "PistolCQB"] {
+            if t == Self::ty(cx, n)? {
+                return Ok(false);
+            }
+        }
+        if self.overlay || self.animset & 4 != 0 {
+            return Ok(false);
+        }
+        if self.fall.carry {
+            return Err("CanZoom with a body carried (func_00579EA0: the carried body's top blend homing): not written");
+        }
+        Ok(true)
     }
 
     /// `CZSealBody::CanChangeItem()` (the network's test aside: a mission).

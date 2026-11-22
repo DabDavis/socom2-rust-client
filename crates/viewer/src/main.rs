@@ -756,6 +756,9 @@ impl Scene {
             alive: true,
             inwater: false,
             mounted_or_ladder: false,
+            m_1344: [0.0, 1.0, 0.0],
+            aim_point: [0.0; 3],
+            fp_no_pullback: None,
         };
         let mut col = sim::collide::Collide::new(world, &self.engine.assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: col_vu0 };
@@ -2081,8 +2084,83 @@ fn main() {
         let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
         let mut last = None;
         let sync_all = args.iter().any(|a| a == "--sync-all");
+        // (lane pplayer8) `--full-pad`: a two-second cycle of everything -- walk, turn, crouch (the stance
+        // button lightly), prone (hard), up, a jump, fire, first person and the zoom stepped in and out
+        // (slots 4/5), a hot swap and back -- repeated to n
+        let full = args.iter().any(|a| a == "--full-pad");
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+            if full {
+                let c = k % 1500;
+                let tap = |at: u32| c >= at && c < at + 3;
+                match c {
+                    0..=179 => pad.raw[1] = 0,
+                    180..=299 => {
+                        pad.raw[1] = 0;
+                        pad.raw[0] = 40;
+                    }
+                    _ => {}
+                }
+                // crouch (light), prone (hard), up (hard twice)
+                if tap(320) {
+                    pad.down[6] = true;
+                }
+                if tap(420) {
+                    pad.down[6] = true;
+                    pad.pressure = 1.0;
+                }
+                if (520..600).contains(&c) {
+                    pad.raw[1] = 60;
+                }
+                if tap(620) || tap(720) {
+                    pad.down[6] = true;
+                    pad.pressure = 1.0;
+                }
+                // a jump (X) while walking
+                if (800..880).contains(&c) {
+                    pad.raw[1] = 0;
+                }
+                if tap(830) {
+                    pad.down[9] = true;
+                }
+                // fire (R1) held, then first person, the zoom in twice, out three times
+                if (900..920).contains(&c) {
+                    pad.down[10] = true;
+                }
+                if tap(960) || tap(1040) || tap(1100) {
+                    pad.down[4] = true;
+                }
+                if (980..1020).contains(&c) {
+                    pad.raw[2] = 170;
+                }
+                if tap(1160) || tap(1220) || tap(1280) {
+                    pad.down[5] = true;
+                }
+                // the hot swap to the pistol (L2) and back (L1)
+                if tap(1340) {
+                    pad.down[13] = true;
+                }
+                if tap(1420) {
+                    pad.down[12] = true;
+                }
+                let t0 = std::time::Instant::now();
+                let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
+                sim_s += t0.elapsed().as_secs_f64();
+                if k + 1 == n {
+                    last = Some(s.frame_m(&m, &mut t));
+                } else {
+                    s.frame_only_m(&m, &mut t);
+                    t.n += 1;
+                }
+                if k % 60 == 0 {
+                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.refused);
+                }
+                if p.refused.is_some() {
+                    eprintln!("[play] refused at frame {k}: {:?}", p.refused);
+                    break;
+                }
+                continue;
+            }
             let ph = k * 4 / n.max(1);
             pad.raw[1] = 0;
             if ph == 1 {
@@ -2259,6 +2337,8 @@ fn kit_weapons(ovl: &overlay::Overlays, wl: &ui::equip::Weapons) -> Vec<sim::kit
                 known: true,
                 recoil_pct: w.recoil_pct,
                 max_range: w.max_range * scale,
+                zoom_modes: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.0).unwrap_or_default(),
+                num_zoom: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.1).unwrap_or(0),
             })
             .collect()
 }

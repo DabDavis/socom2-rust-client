@@ -534,6 +534,9 @@ pub struct World {
     /// `m_shadow_vector`: `ShadowVector` (12 bytes, else zero) normalised by `CPnt3D::Normalize`
     /// (`CSaveLoad::Load`; the constructor's (1, -1, 1) is overwritten).
     pub shadow_vector: [f32; 3],
+    /// `m_night_mission` (lane pplayer8): `NightMission` (an int, else 0) != 0 (`CSaveLoad::Load`) --
+    /// the zoom's night vision (`IncrZoomState` / `DecrZoomState`) and the starlight scope.
+    pub night_mission: bool,
     /// `m_shadow_weight`: `ShadowWeight`, else 0.25.
     pub shadow_weight: f32,
     /// `m_default_soiltype_name`: `DefaultMaterial` (CZAR::Fetch's string: the key's bytes to the
@@ -818,6 +821,8 @@ impl Engine {
                 global_light[i] = f32::from_le_bytes(*c);
             }
         }
+        // (lane pplayer8) NightMission: an int, 0 unless read
+        let night_mission = matches!(z.root.find(b"NightMission").map(|k| z.fetch_size(k, 4)), Some(Fetched::Read(b)) if b.len() >= 4 && i32::from_le_bytes([b[0], b[1], b[2], b[3]]) != 0);
         // ShadowVector (12 bytes over zero, then CPnt3D::Normalize) and ShadowWeight (0.25)
         let mut shadow_vector = [0f32; 3];
         if let Some(k) = z.root.find(b"ShadowVector")
@@ -1206,6 +1211,7 @@ impl Engine {
             shadows: 0,
             render_maps: vec![],
             shadow_vector,
+            night_mission,
             shadow_weight,
             default_material,
         }))

@@ -227,6 +227,9 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
             alive: true,
             inwater: false,
             mounted_or_ladder: false,
+            m_1344: [0.0, 1.0, 0.0],
+            aim_point: [0.0; 3],
+            fp_no_pullback: None,
         };
         let mut w = Fed { lines: f.cam.iter().collect(), alt: f.alt.as_ref(), regions, first: None, asked: 0 };
         let mut tr = sim::camera::Trace::default();
