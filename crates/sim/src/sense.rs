@@ -198,3 +198,15 @@ pub fn senses(log: &str) -> Vec<Sense> {
     }
     v
 }
+
+/// Lane sense3: `CSealCtrlAi::UpdateViewCone` (OVL2 0x5C9400): the point GetHeadParams' (the head's place in the
+/// world: [`crate::dipool::part_w`] of "head"), the direction halfway between the head's look in the world (the node's
+/// rotation of `m_look.m_curr_dir`: [`crate::throw::rotate`]) and the body's back (the node matrix's third row
+/// negated) -- not normalised --, the height the view range (`m_visrange.Get()`), the radius the field of view's
+/// tangent times it, the point radius 25. `dot` and `vec` are Contains' scratch (left as they were: 0 here).
+pub fn view_cone_ai(head: [f32; 3], look_w: [f32; 3], m: &[f32; 16], visrange: f32, fovtan: f32) -> Cone {
+    let back = [-m[8], -m[9], -m[10]];
+    let d = [(look_w[0] + back[0]) * 0.5, (look_w[1] + back[1]) * 0.5, (look_w[2] + back[2]) * 0.5];
+    let height = 1.0 * visrange;
+    Cone { dot: 0.0, vec: [0.0; 3], height, radius: fovtan * visrange, point_radius: 25.0, inv_height: 1.0 / height, pos: head, dir: d }
+}
