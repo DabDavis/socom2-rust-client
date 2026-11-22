@@ -48,3 +48,14 @@ pub fn motion_with(files: &mut gamez::files::Files, rec: &sim::record::Record, w
     motion
 }
 
+
+/// Lane combat5: a `[rand]` caller (the port's return address) by its function's symbol, from the record's
+/// `callers.txt` (`<hex address> <symbol>` per line, addr2line on the build that made the record) -- a record made
+/// by a later build has its callers elsewhere; without the file, the address the older records' build had.
+#[allow(dead_code)]
+pub fn caller(dir: &str, symbol: &str, default: &str) -> String {
+    std::fs::read_to_string(format!("{dir}/callers.txt"))
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.split_once(' ').filter(|(_, s)| *s == symbol).map(|(a, _)| a.to_string())))
+        .unwrap_or_else(|| default.to_string())
+}
