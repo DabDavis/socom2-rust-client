@@ -224,10 +224,9 @@ fn hud_messages() {
         return;
     };
     let log = String::from_utf8_lossy(&log);
-    // (the MESSAGE command's text is GetString(10089) / GetString(10041) in the record: no table under
-    // RUN/LOCALE/STATES holds those ids or that text -- Alb, Alg, Braz, HudC, Russ, UIMn, UIMPX, UIX
-    // searched -- so the text is taken from the record's adds here, and `--play` refuses an id no
-    // loaded table has)
+    // (the MESSAGE command's text is GetString(10089) / GetString(10041): the mission's own table,
+    // m51LOC.rdr in run/locale/states/m51loc.zar of M51.ZDB -- `hud_strings` holds it to the record's
+    // adds; the replay here takes the adds' text as recorded)
     let r = run(&log, false, disc);
     println!("{dir}: {} frames, {} leaves compared, {} differ, {} lines drawn; {:#?}", r.frames, r.leaves, r.differ, r.lines_seen, r.first);
     let n = run(&log, true, oracle::disc().unwrap());
@@ -235,4 +234,51 @@ fn hud_messages() {
     assert!(r.frames > 0 && r.lines_seen > 0, "no message lines in the record");
     assert_eq!(r.differ, 0);
     assert!(n.differ > 0, "the control should differ");
+}
+
+/// (lane hud3) The MESSAGE lines' text: GetString over the tables the mission has loaded (HudC, the
+/// database's own -- `m51`, read out of the mission package -- and mission.rdr's ExtraStringTables) gives
+/// each `[hd] M` add's text on m_messages; control: without the database's table the ids are unlocalised.
+#[test]
+fn hud_strings() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd3"));
+    let Some(disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
+        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_strings: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
+        println!("SKIP: no {dir}/run.log");
+        return;
+    };
+    let log = String::from_utf8_lossy(&log);
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game)).expect("the package");
+    let mut tables = ui::loc::Tables::default();
+    tables.load(&mut files, "HudC", 0);
+    let control = tables.string(10089).to_vec();
+    tables.load(&mut files, "m51", 0);
+    let z = files.open("run/sp/m51/readerm.zar").and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).expect("readerm.zar");
+    let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create).expect("mission.rdr");
+    let extra: Vec<String> = gamez::rdr::findtag(&m, b"ExtraStringTables")
+        .and_then(|f| f.value())
+        .map(|l| l.items().iter().filter_map(|i| i.string()).map(|b| String::from_utf8_lossy(b).into_owned()).collect())
+        .unwrap_or_default();
+    for n in &extra {
+        tables.load(&mut files, n, 0);
+    }
+    // the record's adds on m_messages (offset 1c0 in theMission), their text after the fields
+    let adds: Vec<String> = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("[hd] M "))
+        .filter(|r| r.split_ascii_whitespace().nth(1) == Some("1c0"))
+        .filter_map(|r| r.split_once(" \"").map(|(_, t)| t.trim_end_matches('"').to_string()))
+        .collect();
+    let ours = [tables.string(10089), tables.string(10041)].map(|b| String::from_utf8_lossy(b).into_owned());
+    println!("{dir}: extra tables {extra:?}; GetString 10089 {:?}, 10041 {:?}; the record's adds {adds:?}; control (HudC alone) {:?}", ours[0], ours[1], String::from_utf8_lossy(&control));
+    assert!(!adds.is_empty(), "no MESSAGE adds in the record");
+    assert_eq!(adds, ours.to_vec());
+    assert_eq!(control, b"(UNLOCALIZED)");
 }

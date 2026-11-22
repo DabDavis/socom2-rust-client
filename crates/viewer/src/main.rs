@@ -752,6 +752,7 @@ impl Scene {
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
     fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>, Vec<(u32, bool)>, u64), String> {
+        self.hud.db = Some(db.to_string());
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
