@@ -484,6 +484,10 @@ pub struct Hud {
     /// caller's -- the map is not modelled).
     pub fade_in: f32,
     pub refused: Option<&'static str>,
+    /// Lane hud2: theMission's message queues in CHUD::Init's Add2D order -- m_messages (messages.rdr),
+    /// m_messages3 (small_messages.rdr), m_messages2 (subtitles.rdr); empty until `init_queues`. Never
+    /// ticked (CHUD::Tick's calls bind to C2D's empty Tick: `client::hudmsg`).
+    pub queues: Vec<crate::hudmsg::Queue>,
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -500,7 +504,30 @@ impl Hud {
         let mut ammo = Ammo::init(font, size);
         // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
         ammo.on(size);
-        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None }
+        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![] }
+    }
+
+    /// CHUD::Init's three queue Inits over CMission::Init's rdrs (messages.rdr, small_messages.rdr,
+    /// subtitles.rdr, in that order); `tex` whether a texture handle by that name exists.
+    pub fn init_queues(&mut self, font: &Font, rdrs: [Option<&gamez::rdr::Value>; 3], tex: &dyn Fn(&[u8]) -> bool) {
+        self.queues = rdrs
+            .iter()
+            .map(|r| {
+                let mut q = crate::hudmsg::Queue::default();
+                q.init(font, *r, tex);
+                q
+            })
+            .collect();
+    }
+
+    /// A MESSAGE command's line (zAnimMessageTick: theMission.m_messages, MSGTYPE_PLAYER, its centring,
+    /// time 0, its scale), the text as GetString or the anim's name gave it.
+    pub fn add_message(&mut self, text: &[u8], centered: bool, scale: f32, font: &Font, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
+        if let Some(q) = self.queues.first_mut()
+            && let Err(e) = q.add(text, 0, centered, 0, scale, font, translate)
+        {
+            self.refused.get_or_insert(e);
+        }
     }
 
     /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
@@ -546,6 +573,9 @@ impl Hud {
     /// the stance word.
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut out = vec![Leaf::Phase(12), Leaf::Phase(13)];
+        for q in &self.queues {
+            q.draw(&self.face, &mut out);
+        }
         self.ammo.leaves(&self.face, &mut out);
         out.push(Leaf::Phase(14));
         self.pose.leaves(&self.face, &mut out);
