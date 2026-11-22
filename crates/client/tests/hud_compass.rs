@@ -207,7 +207,8 @@ fn hud_compass() {
 /// teammates' (ABLE / BRAVO: the SEALs' own `m_posW`) and the objectives' (TickObjectives': not computed) --
 /// name, enabled, type, position bits, AI map cell --
 /// and in theCompass's order: the mission's, the SEALs', the extraction's. Control: the nav points in the
-/// table's order (unsorted) -- the order differs.
+/// table's order (unsorted) -- the order differs. (And the owner's cell word: GetLocation of the position a
+/// line before.)
 #[test]
 fn hud_anchors() {
     let Some(log) = rec() else { return };
@@ -224,11 +225,20 @@ fn hud_anchors() {
     let head = client::hudcompass::mission_anchors(&maps);
     let tail = client::hudcompass::extraction_anchors(&maps);
     let key = |a: &Anchor| (a.enabled, a.ty, a.pos.map(f32::to_bits), a.maploc);
-    let (mut lines, mut differ, mut first, mut objectives) = (0, 0, None, 0);
+    let (mut lines, mut differ, mut first, mut objectives, mut loc_differ) = (0, 0, None, 0, 0);
+    let (mut prev, mut valid_differ) = (None, 0);
     for l in log.lines() {
         let Some(r) = l.strip_prefix("[hd] C ") else { continue };
         let t: Vec<&str> = r.split_ascii_whitespace().collect();
-        let (.., anchors) = parse_c(&t);
+        let (_, _, pos, maploc, anchors) = parse_c(&t);
+        // the owner's cell word (CEntity 0xe8) against CAiMaps::GetLocation(the node's position)
+        if maps.location(pos).map(|l| l.word()) != Some(maploc) {
+            loc_differ += 1;
+        }
+        if prev.and_then(|p| maps.location(p)).map(|l| l.word()) != Some(maploc) {
+            valid_differ += 1;
+        }
+        prev = Some(pos);
         let names = c_names(&t);
         lines += 1;
         let theirs: Vec<(Vec<u8>, Anchor)> = names.into_iter().zip(anchors).filter_map(|(n, a)| Some((n.into_bytes(), a?))).collect();
@@ -251,8 +261,12 @@ fn hud_anchors() {
         }
     }
     eprintln!("anchors: {lines} [hd] C lines, {differ} differ ({} nav, {} extraction; {objectives} objective and hostile anchors not computed); first {first:?}", head.len() - 1, tail.len());
+    eprintln!("the owner's cell: GetLocation(its position) differs on {loc_differ} lines; the line before's position's on {valid_differ}");
     assert!(lines > 0);
     assert_eq!(differ, 0);
+    // the cell is the one GetLocation gives the position a tick before (UpdateAiMapLoc in PostTick, the node
+    // moved after it): all but the first line (no line before); the same tick's, the control, differs
+    assert!(valid_differ <= 1 && loc_differ > 1);
     // control: the nav points in the maps' own name order
     let mut unsorted: Vec<Vec<u8>> = vec![];
     for m in maps.maps() {
