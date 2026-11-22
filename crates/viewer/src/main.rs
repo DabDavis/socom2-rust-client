@@ -443,10 +443,16 @@ impl Scene {
         let w = self.world.as_ref().unwrap();
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
+        // (lane pworld8) the last tick's cross for the films' HudTick (CHUD::Tick after that frame: here before the walk)
+        let cross = p.cross_rising;
         p.step(pad, dt, w, &self.engine.assets, effects);
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets);
+            let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);
+            // (lane hud3) the HUD off while a mission camera plays (CZHudMissionCams' m_animhandle) or
+            // the pause menu is open
+            let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs, menu_up);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
@@ -475,7 +481,34 @@ impl Scene {
             {
                 f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
             }
+            // (lane pworld8) the films' inputs: the player's menu state, input switch, life, zoom state, the cross
+            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+                f.menu = p.player.gate.menustate;
+                f.input_enabled = p.player.gate.input_enabled;
+                f.owner_alive = Some(p.player.body.alive);
+                f.zoom_state = Some(p.player.zoom.state as i32);
+                f.cross_rising = cross;
+            }
             self.world_tick(dt, last);
+            // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
+            // the camera's hold, the pad's flush
+            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+                p.player.gate.menustate = f.menu;
+                p.ctrl_switch = f.ctrl_switch;
+                p.cam_controlled = f.dynamics;
+                for h in std::mem::take(&mut f.cam_hold) {
+                    if let Some(c) = p.cam.as_mut() {
+                        let r = if h { c.0.film_hold() } else { c.0.film_release() };
+                        if let Err(e) = r {
+                            eprintln!("[play] the film's camera: {e}");
+                            p.refused.get_or_insert(e);
+                        }
+                    }
+                }
+                if std::mem::take(&mut f.pad_flush) {
+                    p.pad_flush(pad.raw);
+                }
+            }
             // lane ai8: the player's PostTick (UpdateAiMapLoc: its cell, the snake path its followers lay their goals
             // beside) after the AIs' Ticks
             if let Some(m) = self.mz.as_mut()
@@ -486,6 +519,20 @@ impl Scene {
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());
+        // (lane pworld8) while a film holds the camera (the dynamics released) the view is the world camera node as
+        // the walk's anim placed it (m51bs's OBJECT_MOTION_FROM_TO on `camera`), and the next walk reads it so
+        if std::env::var_os("PW_FILM_DBG").is_some()
+            && let Some(m) = self.mz.as_ref()
+        {
+            eprintln!("[pw] film: dynamics {:?}, the walk's camera {:?}", m.film.as_ref().map(|f| f.dynamics), m.walk_camera().map(|c| [c[12], c[13], c[14]]));
+            for a in m.z.task_anims("m51bs") {
+                eprintln!("[pw] film: m51bs copy {a}: seq 0 running {} pc {:?}, seq 1 running {} pc {:?}", m.z.seq_running(a, 0), m.z.seq_pc(a, 0), m.z.seq_running(a, 1), m.z.seq_pc(a, 1));
+            }
+        }
+        let cam = match self.mz.as_ref().filter(|m| m.film.as_ref().is_some_and(|f| !f.dynamics)).and_then(|m| m.walk_camera()) {
+            Some(c) => c,
+            None => cam,
+        };
         // (the camera the next walk reads: this frame's)
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
@@ -765,6 +812,7 @@ impl Scene {
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
     fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>, Vec<(u32, bool)>, u64), String> {
+        self.hud.db = Some(db.to_string());
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
@@ -2312,7 +2360,7 @@ fn main() {
                 );
             }
             if k % 60 == 0 || k % 60 == 30 {
-                eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
+                eprintln!("[play] frame {k}: pos {:?} state {} item {} menu {} controllers {} camera held {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.gate.menustate, p.ctrl_switch, p.cam_controlled, p.refused);
             }
         }
         s.pipe.settle();

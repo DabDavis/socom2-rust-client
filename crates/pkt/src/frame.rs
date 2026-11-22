@@ -1906,6 +1906,53 @@ impl LightGrid {
     }
 }
 
+impl LightGrid {
+    /// (lane sense2) `CWorld::GetLightIntensity(p, radius, flags)` (node_world.cpp): the ambient
+    /// (unless flag 2), the three global colours times 0.999999 (unless 1) -- `global`: m_gLight's 28
+    /// words, directions, colours, ambient -- and the point's grid cell's active lights the radius
+    /// reaches (unless 4): full within a light's minimum range, falling to its maximum; as a
+    /// luminance (0.4901, 0.4657, 0.0441). Err: a reached light without a `diffuse` key (CLight::Read's
+    /// stack leftovers).
+    pub fn intensity(&self, global: &[f32; 28], p: [f32; 3], radius: f32, flags: u32) -> Result<f32, &'static str> {
+        let mut c = [0f32; 3];
+        if flags & 2 == 0 {
+            for i in 0..3 {
+                c[i] += global[24 + i];
+            }
+        }
+        if flags & 1 == 0 {
+            let k = 0.999999f32;
+            for j in 0..3 {
+                for i in 0..3 {
+                    c[i] += global[12 + 4 * j + i] * k;
+                }
+            }
+        }
+        if flags & 4 == 0 && self.cx > 0 && self.cy > 0 {
+            let ix = grid_cell_index(p[0], self.inv, self.cx);
+            let iz = grid_cell_index(p[2], self.inv, self.cy);
+            let r2 = radius * radius;
+            for &k in self.cells.get((ix + iz * self.cx) as usize).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let l = &self.lights[k];
+                if !l.active {
+                    continue;
+                }
+                let d = [l.pos[0] - p[0], l.pos[1] - p[1], l.pos[2] - p[2]];
+                let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                if dist < r2 + l.max_sq && dist < l.max_sq {
+                    let min_sq = l.min * l.min;
+                    let k = if dist <= min_sq { 1.0 } else { 1.0 / (l.max_sq - min_sq) * (l.max_sq - dist) };
+                    let df = l.diffuse.ok_or("a light without its diffuse key")?;
+                    for i in 0..3 {
+                        c[i] += df[i] * k;
+                    }
+                }
+            }
+        }
+        Ok(0.4901 * c[0] + 0.4657 * c[1] + 0.0441 * c[2])
+    }
+}
+
 /// `SpanMeets(v, r, lo, hi)`.
 fn span_meets(v: f32, r: f32, lo: f32, hi: f32) -> bool {
     !(v + r < lo) && v - r <= hi

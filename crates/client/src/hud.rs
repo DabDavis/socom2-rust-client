@@ -352,6 +352,15 @@ impl Ammo {
         self.mags.on = self.mags_shown;
     }
 
+    /// (lane hud3) `Off`: the poly, the head and the four bitmaps off (the strings' own flags kept).
+    pub fn off(&mut self) {
+        self.poly_on = false;
+        self.head_on = false;
+        for b in &mut self.bitmaps {
+            b.on = false;
+        }
+    }
+
     /// `SetTrans`.
     pub fn set_trans(&mut self, trans: f32) {
         self.tris[0].set_trans(76.8 * trans);
@@ -484,6 +493,13 @@ pub struct Hud {
     /// caller's -- the map is not modelled).
     pub fade_in: f32,
     pub refused: Option<&'static str>,
+    /// Lane hud2: theMission's message queues in CHUD::Init's Add2D order -- m_messages (messages.rdr),
+    /// m_messages3 (small_messages.rdr), m_messages2 (subtitles.rdr); empty until `init_queues`. Never
+    /// ticked (CHUD::Tick's calls bind to C2D's empty Tick: `client::hudmsg`).
+    pub queues: Vec<crate::hudmsg::Queue>,
+    /// (lane hud3) a menu state other than none (a mission camera playing, the pause menu open):
+    /// CHUD::Tick's `On()` arm does not run -- the caller's, with [`Hud::off`] / [`Hud::on`] at its edges.
+    pub menu_up: bool,
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -500,7 +516,30 @@ impl Hud {
         let mut ammo = Ammo::init(font, size);
         // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
         ammo.on(size);
-        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None }
+        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![], menu_up: false }
+    }
+
+    /// CHUD::Init's three queue Inits over CMission::Init's rdrs (messages.rdr, small_messages.rdr,
+    /// subtitles.rdr, in that order); `tex` whether a texture handle by that name exists.
+    pub fn init_queues(&mut self, font: &Font, rdrs: [Option<&gamez::rdr::Value>; 3], tex: &dyn Fn(&[u8]) -> bool) {
+        self.queues = rdrs
+            .iter()
+            .map(|r| {
+                let mut q = crate::hudmsg::Queue::default();
+                q.init(font, *r, tex);
+                q
+            })
+            .collect();
+    }
+
+    /// A MESSAGE command's line (zAnimMessageTick: theMission.m_messages, MSGTYPE_PLAYER, its centring,
+    /// time 0, its scale), the text as GetString or the anim's name gave it.
+    pub fn add_message(&mut self, text: &[u8], centered: bool, scale: f32, font: &Font, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
+        if let Some(q) = self.queues.first_mut()
+            && let Err(e) = q.add(text, 0, centered, 0, scale, font, translate)
+        {
+            self.refused.get_or_insert(e);
+        }
     }
 
     /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
@@ -508,12 +547,52 @@ impl Hud {
         self.fade_in = 0.0;
     }
 
+    /// (lane hud3) `CHUD::On` (single player, the owner the player) on the modelled parts: the stance
+    /// word, the counts (CAmmoDisplay::On: nothing for a dead player), m_messages, and m_messages3 only
+    /// for a living player (m_messages4 is not modelled; m_messages2, the subtitles, is no part of it).
+    pub fn on(&mut self, alive: bool, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        if alive {
+            self.ammo.on(size);
+        }
+        self.pose.on = true;
+        if alive && let Some(q) = self.queues.get_mut(1) {
+            q.on = true;
+        }
+        if let Some(q) = self.queues.get_mut(0) {
+            q.on = true;
+        }
+    }
+
+    /// (lane hud3) `CHUD::Off` on the modelled parts: the stance word, the counts, m_messages and
+    /// m_messages3 off -- the mission cameras' PlayCamera and the pause menu call it (record hd4's
+    /// `[hd] N` callers); CHUD::Tick's own `On()` arm brings them back once the menu state is none.
+    pub fn off(&mut self) {
+        self.pose.on = false;
+        self.ammo.off();
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
+    /// (lane hud3) CHUD::Tick's `data_00408F08 && !owner->m_socom2_e1_4` arm (the owner alive last
+    /// Tick, not now): m_messages and m_messages3 off (off the network).
+    pub fn owner_died(&mut self) {
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
-        // On(): the stance on, the counts On
-        self.pose.on = true;
-        self.ammo.on(size);
+        // On() (menu state none): the stance on, the counts On, m_messages and m_messages3 on
+        if !self.menu_up {
+            self.on(true, size);
+        }
         // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
         let _ = (o.desired_state, &o.stance_changed, translate);
         match o.kit {
@@ -546,6 +625,9 @@ impl Hud {
     /// the stance word.
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut out = vec![Leaf::Phase(12), Leaf::Phase(13)];
+        for q in &self.queues {
+            q.draw(&self.face, &mut out);
+        }
         self.ammo.leaves(&self.face, &mut out);
         out.push(Leaf::Phase(14));
         self.pose.leaves(&self.face, &mut out);

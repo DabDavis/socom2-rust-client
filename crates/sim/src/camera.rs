@@ -184,6 +184,8 @@ pub struct Camera {
     pub see_note: Option<f32>,
     pub lens_hold: u8,
     pub pause_zoom: f32,
+    /// (lane pworld8) a mission film's kept zoom (hud_missioncams.cpp's `cur_camzoom`, 1 none).
+    pub film_zoom: f32,
 }
 
 /// (lane pplayer10) The factors SeeFarther pushes the world camera's sight out by: night vision's
@@ -369,6 +371,7 @@ impl Camera {
             see_note: Some(0.0),
             lens_hold: 0,
             pause_zoom: 1.0,
+            film_zoom: 1.0,
         }
     }
 
@@ -830,6 +833,35 @@ impl Camera {
         }
         self.lens_hold |= 2;
         self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pworld8) CZHudMissionCams::PlayCamera's camera: the zoom kept and set to 1 (`cur_camzoom`, when none is
+    /// kept), HoldLensFx(1): the hold taken, SeeFarther(false). Refused unless the video's aspect is 1 (as the pause's).
+    pub fn film_hold(&mut self) -> Result<(), &'static str> {
+        if self.zoom.vid_aspect != 1.0 {
+            return Err("the film's kept zoom (the camera's m_zoom) with a video aspect not 1");
+        }
+        if self.film_zoom == 1.0 {
+            self.film_zoom = self.zoom.aspect;
+            self.zoom.aspect = self.zoom.vid_aspect;
+        }
+        self.lens_hold |= 1;
+        self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pworld8) CleanupCamera's camera: the kept zoom set back, ReleaseLensFx(1) -- with no hold left,
+    /// SeeFarther as last noted (its RestoreLensFx and lens anims: the walk's, refused there).
+    pub fn film_release(&mut self) -> Result<(), &'static str> {
+        if self.film_zoom != 1.0 {
+            self.zoom.aspect = self.film_zoom * self.zoom.vid_aspect;
+            self.film_zoom = 1.0;
+        }
+        self.lens_hold ^= 1;
+        if self.lens_hold == 0 {
+            self.see_farther = self.see_note;
+        }
         Ok(())
     }
 
