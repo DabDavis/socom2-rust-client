@@ -491,7 +491,9 @@ impl Scene {
                     Some((ch.cast.chars.types.get(pl.seal.ty)?.health, pl.child))
                 })
                 .collect();
-            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref()));
+            // (lane combat4) the player's body: the play's world child, the health its custom type's (UiCharType1)
+            let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
+            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me));
         }
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz);
@@ -511,6 +513,34 @@ impl Scene {
                 }
             }
             self.combat = Some(cb);
+        }
+        // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
+        // picks on the mission's stream, as the AI bodies'); its death refused past the valve
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            for w in std::mem::take(&mut cb.player_flinches) {
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<Option<i32>, String> = (|| {
+                    let st = b.damage_stance(&cx)?;
+                    let anim = da.pick_damage(w, st, &mut || mz.draw());
+                    if anim == -1 {
+                        return Ok(None);
+                    }
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().flinch(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let pushed = b.flinch(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    Ok(pushed?.then_some(anim))
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+                }
+            }
         }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame
