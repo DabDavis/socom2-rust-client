@@ -862,8 +862,24 @@ impl Free {
                 };
                 targets.push(t);
             }
-            let mut pass = sim::snooze::Pass { frame: 0, limit: si.limits.0, unsnoozable_limit: si.limits.1, player, leader, cone: si.cone, targets, contains: vec![] };
-            Ok(sim::snooze::pass(&mut pass).into_iter().map(|(id, on)| (id as usize, on)).collect())
+            // the player's visibility enters only as `> 0` for an awake AI in its cone; its take is open (lane aibody7's
+            // player_take record test), so the pass is taken only where it answers the same with every such visibility
+            // 0 and positive -- decided whatever the visibility
+            let run = |v: Option<f32>| {
+                let mut t = targets.clone();
+                if let Some(v) = v {
+                    for x in t.iter_mut() {
+                        x.visibility = v;
+                    }
+                }
+                let mut pass = sim::snooze::Pass { frame: 0, limit: si.limits.0, unsnoozable_limit: si.limits.1, player, leader, cone: si.cone, targets: t, contains: vec![] };
+                sim::snooze::pass(&mut pass)
+            };
+            let calls = run(None);
+            if run(Some(0.0)) != calls || run(Some(1.0)) != calls {
+                return Err("the player's visibility of an AI in its view cone decides the pass (the player's take is open)".into());
+            }
+            Ok(calls.into_iter().map(|(id, on)| (id as usize, on)).collect())
         })();
         self.snooze_passes[0] += 1;
         match r {

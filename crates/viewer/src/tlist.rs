@@ -108,6 +108,9 @@ pub(crate) struct PlayerSight {
     pub counts: [usize; 5],
     /// first sightings (frame, target)
     pub sightings: Vec<(u32, usize)>,
+    /// the first ENEMY take (frame, target): from then m_targetSum and the squads' Notify(0) are refused -- the player's
+    /// take is OPEN (tests/player_sight_record.rs: the records' visibility parts from ours by an exact x2 at first)
+    pub enemy_take: Option<(u32, usize)>,
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -353,6 +356,9 @@ impl crate::Scene {
         let live = self.tlive.as_ref().ok_or("the target lists not set up")?;
         if let Some(r) = &live.player.lost {
             return Err(format!("the player's sightings: {r}"));
+        }
+        if let Some((f, j)) = live.player.enemy_take {
+            return Err(format!("the player's ray at an enemy (census {j}, frame {f}) answered: its take (func_0060AA20 with the player's m_aiParams) is open"));
         }
         Ok(live.player.sum_read.unwrap_or(0))
     }
@@ -1205,6 +1211,9 @@ impl Live {
             match sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j)) {
                 Ok(Some(Some(a))) => {
                     self.player.counts[2] += 1;
+                    if !friendly {
+                        self.player.enemy_take.get_or_insert((frame, j));
+                    }
                     let was = sl.flags & 0x200 != 0;
                     sl.flags = sim::seen::on_visible_base(sl.flags, false, a.seen);
                     if a.seen {
