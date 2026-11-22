@@ -79,7 +79,48 @@ pub struct Followed {
     pub inwater: bool,
     /// The player's func_0054F6E0(true, true, true) (mounted) or CanClimbLadder.
     pub mounted_or_ladder: bool,
+    /// (lane pplayer8, first person) `m_1344` (the ground's normal the prone first-person point scales
+    /// by), `m_aim_point` (the world point the transitions take the aim's pitch from) and
+    /// GetFirstPersonCamPos's `func_005A78D0 || func_005A77E0(1, 1, 1)` (the point not pulled back: the
+    /// anims 42/33/44 and OVL1's three on top, hanging, the top blend's state 33, the anims 36/35) --
+    /// `None` refuses first person.
+    pub m_1344: P,
+    pub aim_point: P,
+    pub fp_no_pullback: Option<bool>,
 }
+
+/// (lane pplayer8) CameraZoom's statics (thezoom.cpp: SOCOM 1's) and the world camera's
+/// `m_screenAspect[0]` SetZoom writes (`zoom * zVid.aspect[0]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CamZoom {
+    pub current: f32,
+    pub goal: f32,
+    pub increment: f32,
+    pub iszoom: bool,
+    pub goal_hit: bool,
+    pub oldview: u8,
+    /// `m_zooming` of the zoomed SEAL (set on a player's zoom, cleared at the goal).
+    pub zooming: bool,
+    /// `zVid.aspect[0]` and the camera's `m_screenAspect[0]`.
+    pub vid_aspect: f32,
+    pub aspect: f32,
+}
+
+impl CamZoom {
+    /// CameraZoom::Reset (CHUD's constructor and HUD reset): no step, not zooming, at 1, the old view
+    /// first person; SetZoom(1).
+    pub fn reset(vid_aspect: f32) -> CamZoom {
+        CamZoom { current: 1.0, goal: 1.0, increment: 0.0, iszoom: false, goal_hit: false, oldview: VIEW_FIRST, zooming: false, vid_aspect, aspect: vid_aspect }
+    }
+}
+
+/// CAMVIEW: the third person and first person views (the side and peek views are skipped by the
+/// two-button cycle; not modelled).
+pub const VIEW_THIRD: u8 = 0;
+pub const VIEW_FIRST: u8 = 2;
+/// PLAYER_CAM_STATE: the tether and first person.
+pub const MODE_TETHER: u8 = 2;
+pub const MODE_FP: u8 = 3;
 
 /// The camera's state across frames.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +157,16 @@ pub struct Camera {
     /// port's host it was 1.875 on every one of s35-cam-2's 445 ClipChord frames (measured from the `I`
     /// lines' tails; not the last tick's z); the decomp's Z_PORT fix clears the local (0, the default).
     pub offset_z_garbage: f32,
+    /// (lane pplayer8) `m_camera_mode`, `m_camera_last_mode`, `m_ctrl_view`, `m_save_view` (all as
+    /// CameraZoom::Reset leaves them: the tether, the third view) and the zoom.
+    pub mode: u8,
+    pub last_mode: u8,
+    pub ctrl_view: u8,
+    pub save_view: u8,
+    pub zoom: CamZoom,
+    /// ResetView's SetMatrix this tick (the view's preset from theCharacterDynamics, not read here):
+    /// the matrix the prone first-person point reads is unknown until a camera matrix is set again.
+    pub preset_matrix_unknown: bool,
 }
 
 /// One tick's working, for the record tests: the chords asked (ClipChord's, then ClipCameraChord's
@@ -126,6 +177,9 @@ pub struct Trace {
     pub chord: Option<(P, P)>,
     pub feelers: Option<(P, [P; 4], u32)>,
     pub region_probe: Option<P>,
+    /// (lane pplayer8) a transition's new aim pitch (the controller's `m_130`, the head turned to it:
+    /// the caller writes it back into the player).
+    pub aim_pitch: Option<f32>,
     pub aim: P,
     pub eye: P,
 }
@@ -179,6 +233,22 @@ pub fn mul_matrix(m1: &M44, m2: &M44) -> M44 {
     }
     o
 }
+/// Vu0MatrixInverseWithUniformScale: a rotation scaled uniformly and a translation, inverted (the
+/// transpose over the scale squared, the translation carried back).
+fn inverse_uniform(m: &M44) -> M44 {
+    let s2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+    let mut r = UNIT;
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i * 4 + j] = m[j * 4 + i] / s2;
+        }
+    }
+    for j in 0..3 {
+        r[12 + j] = -(m[12] * r[j] + m[13] * r[4 + j] + m[14] * r[8 + j]);
+    }
+    r
+}
+
 const UNIT: M44 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 /// `sceVu0RotMatrixY(m0, m1, ry)` (the port's `rot`: m1's rows through the rotation).
 fn rot_y(m1: &M44, ry: f32) -> M44 {
@@ -228,6 +298,12 @@ impl Camera {
             peek_decay,
             kind_rule,
             offset_z_garbage: 0.0,
+            mode: MODE_TETHER,
+            last_mode: MODE_TETHER,
+            ctrl_view: VIEW_THIRD,
+            save_view: VIEW_THIRD,
+            zoom: CamZoom::reset(1.0),
+            preset_matrix_unknown: false,
         }
     }
 
@@ -513,6 +589,200 @@ impl Camera {
         p
     }
 
+    /// (lane pplayer8) FTSTick's view change (no pad cycle here: SELECT+DOWN's side/peek views not
+    /// modelled): the view changed, ResetView (its preset matrix, not read: `preset_matrix_unknown`),
+    /// the view kept, first person or the tether set and the short tether's rate put back to 0.03.
+    pub fn fts_tick(&mut self) {
+        if self.ctrl_view != self.save_view {
+            self.preset_matrix_unknown = true;
+            self.save_view = self.ctrl_view;
+            self.mode = if self.ctrl_view == VIEW_FIRST { MODE_FP } else { MODE_TETHER };
+            self.short_rate = 0.03;
+        }
+    }
+
+    /// GetFirstPersonCamPos (the camera on the SEAL it follows): the skeleton root's place, then --
+    /// not prone -- lifted 4.4 and pulled 2.5 back unless `fp_no_pullback`; prone, lifted by the
+    /// camera matrix's [2][1] and scaled by `m_1344`; moved aside by the peek.
+    fn first_person_pos(&self, f: &Followed) -> Result<P, &'static str> {
+        let mut cp = f.root;
+        if f.state != 2 {
+            cp[1] += 4.4;
+            cp[2] = if f.fp_no_pullback.ok_or("first person's point: func_005A78D0 / func_005A77E0 not given")? { 0.0 } else { -2.5 };
+        } else {
+            if self.preset_matrix_unknown {
+                return Err("prone first person on ResetView's frame (the view preset's matrix, theCharacterDynamics+0x1B8): not read");
+            }
+            let mut lift = 6.0 * self.matrix[9];
+            if lift < 0.0 {
+                lift = 0.0;
+            }
+            lift += 1.8;
+            cp[2] = -7.0;
+            let mut sy = f.m_1344[1];
+            if sy < 0.5 {
+                sy = 0.5;
+            }
+            lift *= 2.0 / sy;
+            cp[2] *= 0.7 * sy;
+            cp[1] += lift;
+        }
+        if self.peek_cur < 0.0 {
+            cp[0] += 3.3 * self.peek_cur;
+        } else if self.peek_cur > 0.0 {
+            cp[0] += 4.35 * self.peek_cur;
+        }
+        Ok(cp)
+    }
+
+    /// APFirstPersonCam: the point and the forward look carried into the SEAL's space, eased, looked
+    /// along (UpdateRegions by the caller).
+    fn first_person(&mut self, vu0: &mut Vu0, f: &Followed, dt: f32) -> Result<M44, &'static str> {
+        let head = self.first_person_pos(f)?;
+        let pos = transform(&f.node, head);
+        let mut aim = Self::fwdlook(vu0, f, [0.0, 0.0, -1.0])?;
+        aim = add(head, aim);
+        aim = transform(&f.node, aim);
+        let mut pos = pos;
+        if self.ease_on {
+            if self.ease_46 {
+                self.ease_t += dt;
+                if !(self.ease_t < 1.0) {
+                    self.ease_on = false;
+                }
+            } else {
+                self.ease_t = 6.0 * dt;
+            }
+            if self.ease_t > 1.0 {
+                self.ease_t = 1.0;
+            }
+            let t = self.ease_t;
+            aim = add(self.ease_aim, scale(sub(aim, self.ease_aim), t));
+            self.ease_aim = aim;
+            pos = add(self.ease_pos, scale(sub(pos, self.ease_pos), t));
+            self.ease_pos = pos;
+        } else {
+            self.ease_aim = aim;
+            self.ease_pos = pos;
+        }
+        Ok(self.look_at(pos, aim))
+    }
+
+    /// The pitch from `from` to the aim point carried into the SEAL's space
+    /// (Vu0MatrixInverseWithUniformScale of its matrix) and to its forward look's `lz` from `from`,
+    /// each wrapped into [0, 2pi]: their difference.
+    fn pitch_change(vu0: &mut Vu0, f: &Followed, from: P, lz: P) -> Result<f32, &'static str> {
+        let mut a0 = Self::fwdlook(vu0, f, lz)?;
+        a0 = add(from, a0);
+        let mut p0 = (a0[1] - from[1]).atan2(a0[2] - from[2]);
+        let a1 = transform(&inverse_uniform(&f.node), f.aim_point);
+        let mut p1 = (a1[1] - from[1]).atan2(a1[2] - from[2]);
+        const TAU: f32 = 6.2831855;
+        while p0 < 0.0 {
+            p0 += TAU;
+        }
+        while p1 < 0.0 {
+            p1 += TAU;
+        }
+        while p0 > TAU {
+            p0 -= TAU;
+        }
+        while p1 > TAU {
+            p1 -= TAU;
+        }
+        Ok(p0 - p1)
+    }
+
+    /// ThirdToFirstPersonTransition: the aim pitch moved by the difference (unclamped).
+    fn third_to_first(&mut self, vu0: &mut Vu0, f: &Followed) -> Result<f32, &'static str> {
+        let cp = self.first_person_pos(f)?;
+        Ok(f.aim_pitch + Self::pitch_change(vu0, f, cp, [0.0, 0.0, -1.0])?)
+    }
+
+    /// FirstToThirdPersonTransition: GetThirdPersonCamPos's offset (its ClipChord asked again: the
+    /// Z_PORT CamOffset.z 0), the aim pitch moved by the difference, held within 1.57.
+    fn first_to_third(&mut self, vu0: &mut Vu0, f: &Followed, w: &mut dyn CamWorld, tr: &mut Trace) -> Result<f32, &'static str> {
+        let (_, off, _) = self.third_person(vu0, f, w, tr)?;
+        let p = f.aim_pitch + Self::pitch_change(vu0, f, off, [0.0, 0.0, -1000.0])?;
+        Ok(p.clamp(-1.57, 1.57))
+    }
+
+    /// CameraZoom::Tick after the camera's (st_core.cpp: the task scheduler, then the zoom): HandleNewZoom
+    /// on the SEAL's zoom state (`z`: its echo read and cleared; the controller's own zoom level,
+    /// `m_update_zoom`, is never set for the player here), then the goal's handler or the step toward
+    /// the goal and SetZoom. Not modelled, said: the HUD's ZoomIn/ZoomOut, the lens effects, the
+    /// reticule's SetCurReticule, SeeFarther (the far clip and fog pushed out by night vision, the
+    /// binoculars and the scopes: the renderer's), a turret's scope.
+    pub fn zoom_tick(&mut self, z: &mut crate::zoom::Zoom, alive: bool, dt: f32) {
+        let (mut up, mut down) = (false, false);
+        if z.echo {
+            z.echo = false;
+            up = z.prev < z.state;
+            down = z.state < z.prev;
+        }
+        let zm = &mut self.zoom;
+        if !alive {
+            zm.goal = 1.0;
+            zm.goal_hit = true;
+            zm.increment = 1e8;
+            return;
+        }
+        let range = z.range;
+        if up {
+            // HandleZoomIn(range, 0)
+            if zm.goal == 1.0 && range == 1.0 {
+                if !zm.iszoom && zm.current == 1.0 {
+                    zm.oldview = self.ctrl_view;
+                    self.ctrl_view = VIEW_THIRD;
+                }
+            } else if range != 0.0 {
+                zm.goal = range;
+                zm.goal_hit = true;
+                zm.increment = 3.0 * range;
+                if !zm.iszoom && zm.current == 1.0 {
+                    zm.iszoom = true;
+                    zm.oldview = self.ctrl_view;
+                    self.ctrl_view = VIEW_FIRST;
+                }
+            }
+        } else if down && zm.goal != 1.0 {
+            let mut rate = 3.0 * zm.goal;
+            if zm.increment > rate {
+                rate = zm.increment;
+            }
+            zm.increment = rate;
+            zm.goal = if range == 0.0 { 1.0 } else { range };
+            zm.goal_hit = true;
+        }
+        if zm.goal == zm.current && zm.goal_hit {
+            // OnGoal
+            if zm.iszoom && zm.goal == 1.0 {
+                self.ctrl_view = VIEW_THIRD;
+                zm.iszoom = false;
+            }
+            zm.goal_hit = false;
+            zm.zooming = false;
+            return;
+        }
+        let cur = zm.aspect;
+        let step = dt * zm.increment;
+        zm.current = cur;
+        if zm.goal >= cur {
+            zm.current += step;
+            if zm.current > zm.goal {
+                zm.current = zm.goal;
+                zm.increment = 0.0;
+            }
+        } else {
+            zm.current -= step;
+            if zm.current < zm.goal {
+                zm.current = zm.goal;
+                zm.increment = 0.0;
+            }
+        }
+        zm.aspect = zm.current * zm.vid_aspect;
+    }
+
     /// `CAppCamera::Tick` in tether mode while the dynamics hold the camera: the peek eased (`t0_dt`:
     /// `*T0_COUNT * zSys.timerScale`, the hardware timer's seconds the game reads), APTeatherCam, the
     /// effects node's local matrix on top, SetMatrix. Returns the matrix (and sets it).
@@ -530,6 +800,41 @@ impl Camera {
             0.0
         };
         self.peek_cur = goal + (self.peek_cur - goal) * (-self.peek_decay * t0_dt).exp();
+        // (lane pplayer8) FTSTick's view change happened above (`fts_tick`, before the peek in the game:
+        // independent of it); the mode's camera and its transition
+        if self.mode == MODE_FP {
+            let mut f = f.clone();
+            if self.last_mode == MODE_TETHER {
+                let p = self.third_to_first(vu0, &f)?;
+                f.aim_pitch = p;
+                tr.aim_pitch = Some(p);
+            }
+            let mut m = self.first_person(vu0, &f, dt)?;
+            tr.region_probe = Some(self.update_regions(w));
+            self.last_mode = self.mode;
+            if let Some(e) = effects {
+                m = mul_matrix(&m, e);
+            }
+            self.matrix = m;
+            self.preset_matrix_unknown = false;
+            return Ok(m);
+        }
+        if self.mode != MODE_TETHER {
+            return Err("a camera mode but the tether and first person (mode 1, the look-at, 5, 6): not written");
+        }
+        let f_owned;
+        let f = if self.last_mode != MODE_TETHER {
+            let p = self.first_to_third(vu0, f, w, tr)?;
+            tr.aim_pitch = Some(p);
+            let mut g = f.clone();
+            g.aim_pitch = p;
+            f_owned = g;
+            &f_owned
+        } else {
+            f
+        };
+        self.last_mode = self.mode;
+        self.preset_matrix_unknown = false;
         // APTeatherCam
         let (mut pos, off, tether) = self.third_person(vu0, f, w, tr)?;
         // GetTetherCamPoints (no death camera): the SEAL's state 8 turns the view

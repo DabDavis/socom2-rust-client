@@ -64,3 +64,4 @@ pub mod tick;
 pub mod vis;
 pub mod world;
 pub mod wsel;
+pub mod zoom;

@@ -222,7 +222,7 @@ impl Play {
                 }
             }
             // the game camera after every entity's tick (CAppCamera::Tick), then its CheckDIShoot
-            let Some(m) = Self::camera_tick(&mut self.cam, &self.player, world, assets, effects.as_ref(), 1.0 / 60.0) else { continue };
+            let Some(m) = Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) else { continue };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
                 continue;
@@ -297,6 +297,11 @@ impl Play {
     /// `Scene::camera_tick`): the followed SEAL from the player's state -- its node, `m_posW`, the
     /// skeleton root's place (PartInSpace of the root: its own pose, it has no parent), the
     /// controller's aim pitch, the states; no peek. `None` when not set up or refused.
+    /// (lane pplayer8) The game camera's mode and zoom (`None` when not run).
+    pub fn cam_mode(&self) -> Option<(u8, f32)> {
+        self.cam.as_ref().map(|c| (c.0.mode, c.0.zoom.current))
+    }
+
     pub fn game_camera(&self) -> Option<[f32; 16]> {
         self.last_cam
     }
@@ -304,7 +309,8 @@ impl Play {
     #[allow(clippy::type_complexity)]
     fn camera_tick(
         slot: &mut Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
-        pl: &Player,
+        pl: &mut Player,
+        cx: &sim::machine::Ctx,
         world: &gamez::world::World,
         assets: &gamez::world::Assets,
         effects: Option<&[f32; 16]>,
@@ -324,12 +330,25 @@ impl Play {
             alive: pl.body.alive,
             inwater: pl.body.inwater,
             mounted_or_ladder: false,
+            m_1344: pl.m_1344,
+            aim_point: pl.aim.point,
+            fp_no_pullback: pl.fp_no_pullback(cx),
         };
+        // (lane pplayer8) FTSTick's view change (the zoom's last tick set the view), the camera, then
+        // CameraZoom::Tick on the player's zoom state; a transition's aim pitch written back (the
+        // controller's m_130, RotateHead)
+        cam.fts_tick();
         let mut col = sim::collide::Collide::new(world, assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };
         let mut tr = sim::camera::Trace::default();
         match cam.tick(a, &f, &mut w, effects, dt, dt, &mut tr) {
-            Ok(m) => Some(m),
+            Ok(m) => {
+                if let Some(p) = tr.aim_pitch {
+                    pl.ctrl.aim_pitch = p;
+                }
+                cam.zoom_tick(&mut pl.zoom, pl.body.alive, dt);
+                Some(m)
+            }
             Err(e) => {
                 eprintln!("[play] the camera: {e}");
                 *slot = None;

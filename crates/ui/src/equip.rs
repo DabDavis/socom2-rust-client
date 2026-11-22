@@ -55,6 +55,9 @@ pub struct Weapon {
     /// leave them (HasFireMode: true past mode 4).
     pub max_fire_mode: i32,
     pub has_fire_modes: [bool; 5],
+    /// (lane pplayer8) `m_zoommode` (zwep_reader.cpp: `NumZoomModes`, 0 absent; each `ZoomMode<z>`,
+    /// -1 absent): the weapon's zoom levels, the scope's states WEAPONDEF1.. (GetZoomRange).
+    pub zoom_modes: Vec<f32>,
 }
 
 /// `CZWeapon::m_listWeapons`, in the file's order.
@@ -155,6 +158,13 @@ impl Weapons {
                     max_range: real(b"Maximum_Range", 0.0),
                     max_fire_mode: max_mode[0],
                     has_fire_modes: modes,
+                    zoom_modes: {
+                        let mut n = [0i32];
+                        if !rdr::find_int(e, b"NumZoomModes", &mut n) {
+                            n[0] = 0;
+                        }
+                        (0..n[0].max(0)).map(|z| real(format!("ZoomMode{z}").as_bytes(), -1.0)).collect()
+                    },
                 });
             }
         }

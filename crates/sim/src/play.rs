@@ -80,6 +80,10 @@ pub struct Statics<'a> {
     /// (lane pplayer3) theCharacterDynamics' aim limits (`crate::aim::Limits`): WeaponsTick's
     /// UpdateAimDir and the camera's SetAimPointW. `None`: the aim not run (held from the seed).
     pub aim_lim: Option<crate::aim::Limits>,
+    /// (lane pplayer8) the zoom's inputs: the mission's view preferences (mission.rdr's
+    /// weapon_overrides) and the world's `NightMission` (`crate::zoom`).
+    pub zoom_prefs: crate::zoom::Prefs,
+    pub night: bool,
 }
 
 /// Lane pplayer2: what the kit's controller and its shot read -- a record's `W` lines' `tr`/`ws`
@@ -392,6 +396,9 @@ pub struct Player {
     /// (lane pplayer7) CZKit::FirstFrame still to run (the first PreTick's kit PreTick, a created
     /// player): ChangeItemModel(now)'s func_0057D5E0 hand -- 1 the rifle's, 2 the pistol's.
     pub first_frame: Option<i32>,
+    /// (lane pplayer8) The body's zoom state (`crate::zoom`): stepped by the zoom buttons (pad slots
+    /// 4 and 5) from a mission start; a seeded player's is the default (third person).
+    pub zoom: crate::zoom::Zoom,
 }
 
 fn add(a: P, b: P) -> P {
@@ -567,6 +574,21 @@ impl Env for PlayEnv<'_, '_> {
 }
 
 impl Player {
+    /// (lane pplayer8) GetFirstPersonCamPos's test, `func_005A78D0 || func_005A77E0(seal, 1, 1, 1)`
+    /// (seal_env.cpp): one of the anims 42, ClimbMedium (0x3DEC90), 33, ClimbOver (0x3DECA0), StepUp
+    /// (0x3DEC80), 44 current; or hanging, the top blend in state 33, the anims 36 or 35 current.
+    pub fn fp_no_pullback(&self, cx: &Ctx) -> Option<bool> {
+        let b = &self.body;
+        let ty = |n: &str| cx.types.get(n).copied();
+        for t in [Some(42), ty("ClimbMedium"), Some(33), ty("ClimbOver"), ty("StepUp"), Some(44)] {
+            if b.is_current(cx, t?) {
+                return Some(true);
+            }
+        }
+        let top = b.stack.top()?;
+        Some(b.stack.state == 4 || top.state == 33 || b.is_current(cx, 36) || b.is_current(cx, 35))
+    }
+
     /// The player as the record's frame `prev` leaves it (its end: the `e` line, `ke`, the last
     /// `d` pose, the last `q` pose's flags), the pad and the controller run from the record's start
     /// to that frame on its own bytes. `None` when the frame lacks a group the seed needs.
@@ -745,6 +767,7 @@ impl Player {
             ctl_no_ground_keep: false,
             cam_z: None,
             first_frame: None,
+            zoom: Default::default(),
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -918,6 +941,7 @@ impl Player {
             ctl_no_ground_keep: false,
             cam_z: None,
             first_frame: c.first_frame,
+            zoom: Default::default(),
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
             // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
@@ -1038,11 +1062,10 @@ impl Player {
         if let Some(m) = inp.menu {
             self.gate.menustate = m;
         }
-        // (lane pplayer6) CSealCtrl's zoom buttons (seal_control.cpp: CanZoom, then m_state[5] pressed
-        // DecrZoomState, m_state[4] IncrZoomState, the menu down): the zoom state, the kit's zoom, the
-        // scope and the binoculars would leave the constructed gate -- not written
-        if self.gate_computed && self.gate.menustate == 0 && (inp.state.get(4) == Some(&1) || inp.state.get(5) == Some(&1)) {
-            return Err("the zoom buttons (CanZoom, IncrZoomState / DecrZoomState: the zoom state, the kit's zoom, the scope, the binoculars): not written");
+        // (lane pplayer8) the zoom buttons are stepped after the hot swaps (below)
+        let zoom_pressed = self.gate.menustate == 0 && (inp.state.get(4) == Some(&1) || inp.state.get(5) == Some(&1));
+        if zoom_pressed && !self.gate_computed {
+            return Err("the zoom buttons on a seeded player (its zoom state not traced in the seed): not written");
         }
         let g = self.gate.clone();
         let gate = crate::ctrl::Gate {
@@ -1140,6 +1163,39 @@ impl Player {
             let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
             if g.menustate != 1 {
                 s.hot_swap(cx, &inp.state, zoomed)?;
+            }
+            // (lane pplayer8) CSealCtrl's zoom buttons (seal_control.cpp, after the hot swaps): CanZoom, then
+            // m_state[5] pressed DecrZoomState, else m_state[4] IncrZoomState, the menu down. The carried
+            // body's opacity (m_carry) is not modelled (no carry here: CanZoom refuses one). The kit's gate
+            // (GetCurZoom, IsUsingBinocs, IsUsingScope) is read from the new state on the next PreTick.
+            if zoom_pressed && s.can_zoom(cx)? {
+                let sel = s.kit.selected.max(0) as usize;
+                let item = s.kit.items.get(sel).map(|x| x.0).ok_or("the zoom with no current item")?;
+                let weapon = s.kit.weapons.get(sel).copied().flatten();
+                if item < 0 {
+                    return Err("the zoom with no current item");
+                }
+                let zi = crate::zoom::In {
+                    item: item as u8,
+                    weapon: weapon.as_ref(),
+                    eb8: g.eb8,
+                    launcher_mode: s.kit.launcher_mode()?,
+                    night: st.night,
+                    prefs: st.zoom_prefs,
+                    is_player: true,
+                };
+                if inp.state.get(5) == Some(&1) {
+                    self.zoom.decr(&zi);
+                } else {
+                    self.zoom.incr(&zi);
+                }
+                // (InitializeSniperKick, counted in `sniper_kicks`: m_firerifle_kick_movedist 0 and the baseline
+                // the aim pitch -- SniperTick's kick runs only once a scoped shot sets the distance, and that
+                // shot is refused (`kit`: a zoomed shot's kick); its AdrenalineIncr feeds the adrenaline the
+                // heartbeat and the rumble read, neither this side's)
+                self.gate.zoom = self.zoom.cur_zoom(weapon.as_ref());
+                self.gate.binocs = self.zoom.binocs();
+                self.gate.scope = self.zoom.scope();
             }
             s.kit.binocs = g.binocs;
             s.kit.zoom = g.zoom;
@@ -1930,6 +1986,9 @@ pub struct Setup {
     /// kit held) and the layout's swap, fire and reload buttons (the record's `K` line).
     pub kit_weapons: Vec<crate::kit::KitWeapon>,
     pub kit_buttons: Option<[u8; 4]>,
+    /// (lane pplayer8) [`Statics::zoom_prefs`], [`Statics::night`].
+    pub zoom_prefs: crate::zoom::Prefs,
+    pub night: bool,
 }
 
 impl Setup {
@@ -2030,6 +2089,16 @@ impl Setup {
             kit_weapons: vec![],
             kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
             aim_lim,
+            zoom_prefs: {
+                let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+                files
+                    .open(&format!("{dir}/{db}/readerm.zar"))
+                    .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+                    .and_then(|z| z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create))
+                    .map(|m| crate::zoom::Prefs::read(&m))
+                    .unwrap_or_default()
+            },
+            night: world.night_mission,
         })
     }
 
@@ -2093,6 +2162,8 @@ impl Setup {
             kit_weapons: &self.kit_weapons,
             kit_buttons: self.kit_buttons,
             aim_lim: Some(self.aim_lim),
+            zoom_prefs: self.zoom_prefs,
+            night: self.night,
         }
     }
 }
