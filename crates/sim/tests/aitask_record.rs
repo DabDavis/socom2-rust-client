@@ -235,7 +235,7 @@ struct Opts {
 
 fn run(lines: &[&str], o: &Opts) -> Out {
     let mut out = Out::default();
-    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None };
+    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, difficulty_table: None, difficulty: 1 };
     let mut ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut anim_seal: BTreeMap<String, String> = BTreeMap::new();
     let mut stacks: BTreeMap<usize, sim::stack::Stack> = BTreeMap::new();
@@ -513,6 +513,7 @@ fn aitask_record() {
         ("LOOKAT's look mode ignored", Opts { neg: Neg { lookat_mode_ignored: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
         ("every AI in a group (InGroup true)", Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: true }),
         ("STANCE's timer not run down", Opts { neg: Neg { stance_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("COMM 27/28's unit command left out", Opts { neg: Neg { comm_unit_skipped: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
     ];
     let mut neg_held = vec![];
     for (n, opts) in &negs {

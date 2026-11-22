@@ -624,6 +624,9 @@ impl sim::aitask::Host for TaskHost<'_> {
     fn ctl(&mut self, s: usize) -> Option<&mut sim::aitask::Ctl> {
         self.ctls.get_mut(s)?.as_mut()
     }
+    fn anim_index(&self) -> Option<usize> {
+        Some(self.a)
+    }
     fn rand(&mut self) -> i32 {
         self.rand.next()
     }

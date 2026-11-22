@@ -138,17 +138,21 @@ impl Aware {
         }
     }
 
-    /// SetAiAware(AI_AWARE, pos, time) (OVL2 0x561110) for the calls with no point and a time not -1 (the
-    /// timer's own: `(pending, 0, 0.0)`): a positive time (not a Navy SEAL) waits; otherwise the value
-    /// raised to the band's top less a thousandth and nothing waits. The point's event and the -1 time
-    /// (the difficulty's delay) are refused.
-    pub fn set_band(&mut self, who: Who, aware: u8, time: f32, navyseal: bool) -> Result<(), &'static str> {
+    /// SetAiAware(AI_AWARE, pos, time) (OVL2 0x561110) for the calls with no point (the timer's own:
+    /// `(pending, 0, 0.0)`): a positive time (not a Navy SEAL) waits; otherwise the value raised to the band's top
+    /// less a thousandth and nothing waits. Lane aistate2: a -1 time for GENERAL or above returns at once when that
+    /// band is already pending, else takes `delay` -- data_0064FE60[data_0066AFD8][5], the difficulty's
+    /// (`Consts::aware_delay`; `None`: not read -- refused). The point's event (SetAiEvent) is the caller's.
+    pub fn set_band(&mut self, who: Who, aware: u8, mut time: f32, navyseal: bool, delay: Option<f32>) -> Result<(), &'static str> {
         if who.asleep15 {
             return Ok(());
         }
         let aware = if who.alive { aware } else { UNAWARE };
         if time == -1.0 && aware >= GENERAL {
-            return Err("SetAiAware: the -1 time (data_0064FE60's difficulty delay) not written");
+            if self.pending == aware {
+                return Ok(());
+            }
+            time = delay.ok_or("SetAiAware: the -1 time's delay (data_0064FE60) not read")?;
         }
         let level = TOPS[aware as usize] - 0.001;
         if time > 0.0 && !navyseal {
@@ -170,7 +174,7 @@ impl Aware {
             self.timer -= dt;
             if self.timer <= 0.0 {
                 // time 0: never the refused arm
-                let _ = self.set_band(who, self.pending, 0.0, navyseal);
+                let _ = self.set_band(who, self.pending, 0.0, navyseal, None);
             }
         }
         self.decay.tick(rate, dt);
@@ -199,7 +203,7 @@ mod tests {
     fn timer_fires_band() {
         let who = Who { asleep15: false, alive: true };
         let mut a = Aware::default();
-        a.set_band(who, SPECIFIC, 0.5, false).unwrap();
+        a.set_band(who, SPECIFIC, 0.5, false, None).unwrap();
         assert_eq!(a.decay.value, 0.0);
         a.tick(who, -0.25, 0.3, false);
         assert_eq!(a.decay.value, 0.0);
@@ -208,5 +212,28 @@ mod tests {
         assert_eq!(a.decay.goal, FLOORS[2]);
         assert!(a.decay.value < 0.999 && a.decay.value > 0.9);
         assert_eq!(a.pending, UNAWARE);
+    }
+
+    #[test]
+    fn minus_one_takes_the_difficulty_delay() {
+        let who = Who { asleep15: false, alive: true };
+        let mut a = Aware::default();
+        // no table: refused
+        assert!(a.set_band(who, SPECIFIC, -1.0, false, None).is_err());
+        a.set_band(who, SPECIFIC, -1.0, false, Some(0.75)).unwrap();
+        assert_eq!((a.timer, a.pending), (0.75, SPECIFIC));
+        // the same band pending: returns at once (the timer kept)
+        a.timer = 0.5;
+        a.set_band(who, SPECIFIC, -1.0, false, Some(0.75)).unwrap();
+        assert_eq!(a.timer, 0.5);
+        // below GENERAL the -1 is a time not above 0: raised at once
+        let mut b = Aware::default();
+        b.set_band(who, 1, -1.0, false, None).unwrap();
+        assert_eq!(b.timer, 0.0);
+        // a Navy SEAL never waits
+        let mut n = Aware::default();
+        n.set_band(who, SPECIFIC, -1.0, true, Some(0.75)).unwrap();
+        assert_eq!(n.timer, 0.0);
+        assert_eq!(n.decay.value, TOPS[SPECIFIC as usize] - 0.001);
     }
 }

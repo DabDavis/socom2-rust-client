@@ -74,6 +74,12 @@ pub struct Consts {
     /// lane aistate: data_0064FE48 (the fixed courage, 42: SetRange6F4 / func_00570D60 leave a courage of it alone) and
     /// data_00650030 (m_courage's DecayTick rate)
     pub courage: Option<(f32, f32)>,
+    /// lane aistate2: data_0064FE60, the difficulty table (`float [8][8]`, by data_0066AFD8: column 0 the follow's,
+    /// 1, 3 target_delay's scale, 4 visual_sens's, 5 SetAiAware's -1 delay, 7 the view range's)
+    pub difficulty_table: Option<[[f32; 8]; 8]>,
+    /// lane aistate2: data_0066AFD8 -- InitAi's (seal_ai.cpp): the `ai_difficulty` valve's value saturated to 0..7, or
+    /// 1 with no such valve ([`Consts::with_difficulty`])
+    pub difficulty: i32,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -97,6 +103,8 @@ pub struct Neg {
     pub lookat_mode_ignored: bool,
     /// STANCE's timer not run down
     pub stance_no_rundown: bool,
+    /// COMM 27/28: the unit's IssueCommand left out (the controllers woken or put to sleep once)
+    pub comm_unit_skipped: bool,
 }
 
 impl Consts {
@@ -111,7 +119,27 @@ impl Consts {
                 let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
                 Some((f(0x0064_FE48)?, f(0x0065_0030)?))
             })(),
+            difficulty_table: (|| {
+                let b = zsealetc.at(0x0064_FE60, 256)?;
+                let mut t = [[0f32; 8]; 8];
+                for (i, w) in b.chunks_exact(4).enumerate() {
+                    t[i / 8][i % 8] = f32::from_le_bytes(w.try_into().ok()?);
+                }
+                Some(t)
+            })(),
+            difficulty: 1,
         })
+    }
+
+    /// InitAi's data_0066AFD8 from the `ai_difficulty` valve (`None`: no such valve -- 1); `_saturate(.., 0, 7)`.
+    pub fn with_difficulty(mut self, valve: Option<i32>) -> Consts {
+        self.difficulty = valve.map_or(1, |v| v.clamp(0, 7));
+        self
+    }
+
+    /// data_0064FE60[data_0066AFD8][5]: SetAiAware's delay for a -1 time.
+    pub fn aware_delay(&self) -> Option<f32> {
+        self.difficulty_table.map(|t| t[self.difficulty as usize][5])
     }
 
     /// The CQB anim types from the kit's type table (`sim::kit::item_variants`).
@@ -269,6 +297,10 @@ pub struct Ctl {
     pub ai_params: Option<gamez::chars::AiParams>,
     /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
     pub courage: Option<crate::aware::Decay>,
+    /// lane aistate2: the body's anim set moved off the one it was made with (m_530, func_0058C600's bind) -- an
+    /// ai::SETANIMSET's func_0058C4B0 ran on it (it may rewrite m_530 too, seal_tasks.cpp's keep): the script's pop
+    /// then rebinds a set this side does not know, and refuses
+    pub animset_moved: bool,
 }
 
 impl Default for Ctl {
@@ -294,6 +326,7 @@ impl Default for Ctl {
             aware: Default::default(),
             ai_params: None,
             courage: None,
+            animset_moved: false,
         }
     }
 }
@@ -369,8 +402,9 @@ impl Ctl {
 
     /// Lane ai7: CAiSScript::Tick (OVL2 0x5F37C0) on the script on top of the stack: [`crate::script::tick`] on its
     /// words (held to socom-port lane S19's SS lines by `tests/script_record.rs`) and the anim's sequence calls it
-    /// makes ([`Effect::Seq`]). Its result: `Some(false)` done (SetActive(false): no anim, or it stopped -- the
-    /// stack's pop is StateTick's, refused here), `Some(true)` running; `None` refused.
+    /// makes ([`Effect::Seq`]). Its result: `Some(false)` done (SetActive(false): no anim, or it stopped) -- Result()
+    /// is then AI_DONE and CAiStateStack::Tick pops the script at once ([`Ctl::pop_script`]); `Some(true)` running;
+    /// `None` refused.
     pub fn script_tick(&mut self, c: &Consts, i: &ScriptIn) -> Option<bool> {
         if self.refused.is_some() {
             return None;
@@ -390,7 +424,7 @@ impl Ctl {
         let Some(anim) = k.anim else {
             k.active = false;
             self.script = Some(k);
-            self.refuse("CAiSScript::Tick: done (no anim) -- StateTick's pop of the script not written".into());
+            self.pop_script();
             return Some(false);
         };
         let Some(running) = i.running else {
@@ -400,7 +434,7 @@ impl Ctl {
         if !running {
             k.active = false;
             self.script = Some(k);
-            self.refuse("CAiSScript::Tick: its anim stopped -- StateTick's pop of the script not written".into());
+            self.pop_script();
             return Some(false);
         }
         if k.f.named {
@@ -458,6 +492,87 @@ impl Ctl {
         }
         self.script = Some(k);
         Some(true)
+    }
+
+    /// Lane aistate2: CAiStateStack::Pop (OVL2 0x5F7C40) of the script, the stack's only state, as CAiStateStack::Tick
+    /// (0x5F8030) makes it when the script's Tick answers AI_DONE (Result(): m_done = AI_DONE; Tick then returns
+    /// AI_FINISHED, so StateTick's AI_RUNNING part -- the response seeing-off, m_14's 0x10 range test -- is skipped and
+    /// only its kind-3 removal is asked: none on an empty stack). CAiState::Signal(SIGNAL_1) (0x5F6FA0):
+    /// func_005F6350(1) -- SetDebug(false); the script's own stack PopAll'd (empty: the script pushes none); func_005F6190
+    /// -- m_54 is Reset's -1 (only func_005F6100's keep sets it, the response states'): nothing; the own-stack part
+    /// ([`Effect::StackSignal`]`(1)`: m_signalled, SetTrigger(false) twice, SetDesiredStance(2, 0, true), then
+    /// ClearGoal(GOAL_NONE) and SetAiBit2(false)); CAiSScript::OnSignal(1): func_002707C0(m_58, false) when m_58 is set and
+    /// (!m_keep_anim -- OnSignal(4)'s false -- or dead) -- CZAnim::Stop, which returns at once unless the anim Running:
+    /// the Tick answered done only with no anim or one not running, so nothing; BindAnimSet(m_530, false) unless
+    /// AiBit6 (m_aibit6: the constructor's false, set only for an ACTIVATE's push -- restored after -- and a CQB anim,
+    /// which refuses the controller) -- a no-op while the body's set is still m_530 (`set == m_animset && !force`), so
+    /// refused once an ai::SETANIMSET moved it ([`Ctl::animset_moved`]). Then data_0044D630/628 (1, AI_DONE: read
+    /// only by a SIGNAL_3 under it -- none, the stack now empty), the state deleted, func_005F7470(this, ai, 1): the
+    /// empty stack's words (m_c -1, m_10 0, m_14 2). Held by `tests/script_pop.rs` on the records' script pops.
+    pub fn pop_script(&mut self) {
+        if !self.stack.as_ref().is_some_and(|s| s.kinds.len() == 1 && s.kinds[0] == crate::stack::SCRIPT) {
+            return self.refuse("CAiStateStack::Pop: the script not the stack's only state (the state under it not kept)".into());
+        }
+        self.debug = false;
+        self.effects.push(Effect::StackSignal(1));
+        if self.animset_moved {
+            return self.refuse(
+                "CAiSScript::OnSignal(1): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set (not run here)".into(),
+            );
+        }
+        if let Some(st) = self.stack.as_mut() {
+            st.kinds.clear();
+            st.update(false);
+        }
+        self.script = None;
+    }
+
+    /// Lane aistate2: CSealCtrlAi::AnimSignal(anim, sig) (OVL2 0x562030; ai::SIGNAL's CTSignal::Tick). Signals 1, 2, 3
+    /// and 6 go to every state's Virtual0C, the bottom first (the stack's reverse iterator); 4 pushes SUSPENDED (18)
+    /// and 5 pops it; then func_005F7470 (the words: unchanged by 1-3 and 6). Written for the stacks the free mission
+    /// has -- one state: the script's Virtual0C (0x5F3FF0: on its own anim, 1 ends it -- m_58 = 0, so its next Tick
+    /// answers done and pops it --, 2 holds and 3 lets go, m_5f 255 either way; `sim::script::apply`'s AnimEvent, held
+    /// by `tests/script_record.rs`'s SV lines), or a state without one of its own (CAiState::Virtual0C 0x5F6050:
+    /// only a script found on the stack, on that anim, told 2, makes it inactive -- with the state alone, nothing;
+    /// CAiSAction has its own: refused). An empty stack takes nothing. 4 and 5 (SUSPENDED's push: Signal(2) to the
+    /// state under it, CanPushAiState; its pop: Signal(3)) are refused.
+    pub fn anim_signal(&mut self, anim: Option<usize>, sig: i32) {
+        if self.refused.is_some() {
+            return;
+        }
+        let Some(st) = self.stack.as_ref() else {
+            return self.refuse(format!("CSealCtrlAi::AnimSignal({sig}): the state stack not computed"));
+        };
+        match sig {
+            1 | 2 | 3 | 6 => {}
+            4 | 5 => return self.refuse(format!("CSealCtrlAi::AnimSignal({sig}): SUSPENDED's push / pop (not run here)")),
+            _ => return,
+        }
+        if st.kinds.len() > 1 {
+            return self.refuse(format!("CSealCtrlAi::AnimSignal({sig}): a stack of {} states (only one kept)", st.kinds.len()));
+        }
+        match st.kinds.first().copied() {
+            None => {}
+            Some(crate::stack::SCRIPT) => {
+                let Some(k) = self.script.as_mut() else {
+                    return self.refuse(format!("CAiSScript::Virtual0C({sig}): the script's words not kept"));
+                };
+                let own = match (k.anim, anim) {
+                    (None, _) => false,
+                    (Some(a), Some(b)) => a == b,
+                    (Some(_), None) => return self.refuse(format!("CAiSScript::Virtual0C({sig}): the signalling anim not known")),
+                };
+                if own && sig == 1 {
+                    k.anim = None;
+                }
+                crate::script::apply(&mut k.f, &crate::script::Op::AnimEvent { sig, own });
+            }
+            Some(crate::stack::ACTION) => return self.refuse(format!("CAiSAction::Virtual0C({sig}): not written")),
+            Some(_) => {}
+        }
+        if let Some(st) = self.stack.as_mut() {
+            st.update(false);
+        }
     }
 
     /// `AiStateIs(kind)`, or `None` with the stack not known.
@@ -610,6 +725,11 @@ pub trait Host {
     }
     /// the game's rand()
     fn rand(&mut self) -> i32;
+    /// lane aistate2: the running anim as the host indexes it (the script's m_58 is compared with it); `None`: not
+    /// known
+    fn anim_index(&self) -> Option<usize> {
+        None
+    }
     /// func_005629B0: the AI's path free (in none of the planning states 1-3 nor a held 4), when computed
     fn path_free(&mut self, _s: usize) -> Option<bool> {
         None
@@ -764,6 +884,60 @@ pub fn tick(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Hos
     r
 }
 
+/// Lane aistate2: the single-player squad a SEAL is put in -- CSealUnit::InitalizeSealUnit (OVL2 0x5EC9F0) with no
+/// squad given, over CreateSinglePlayerUnits' squads (1, 2, 3, 28, 17, 18, 4, 29, 5-15: each made, so every lookup
+/// finds one): team bit 3 squad 3, bit 2 squad 2, bit 28, bit 17, bit 18, else the first of bits 5-15, else 4.
+pub fn sp_unit_of(team: u32) -> u32 {
+    if team & 8 != 0 {
+        3
+    } else if team & 4 != 0 {
+        2
+    } else if team & 0x1000_0000 != 0 {
+        28
+    } else if team & 0x2_0000 != 0 {
+        17
+    } else if team & 0x4_0000 != 0 {
+        18
+    } else {
+        (5..16).find(|&i| team & (1 << i) != 0).unwrap_or(4)
+    }
+}
+
+/// Lane aistate2: CSealUnit::GetUnitByTeam(n)->IssueCommand(seal, 27 or 28, 0, false) (OVL2 0x5E8E10) offline, as
+/// CTComm::Tick (0x5DE2F0) calls it after its own SetSleeping loop. Offline (func_005750A0 false) RadioCommand takes
+/// nothing; HandleSupport takes everything of squad 29 (its cases 21/22 only: 27/28 do nothing); func_005EB190's hand
+/// signal has no case for 27/28 (HANDSIGNAL_NULL); 27/28 are neither move nor front orders (m_commands kept); the
+/// parent's CommandNotifyFromChild has only case 4; m_a4 is kept. Then the default case: each SEAL of the squad but
+/// the task's gets CZSealBody::IssueCommand -> its controller's OnCommand (an AI's, seal_command.cpp 0x58FBE0: 27/28
+/// SetSleeping(cmd == 28) -- a second time, after CTComm's own loop) and m_order_flag (the body's, not kept); then
+/// each squad under it (squad 1's 2 and 3) the same. Membership is [`sp_unit_of`] over the SEALs' teams (no SEAL
+/// leaves a squad in the free mission: no death, no rescue). Refused: squads 17 and 18 (the reticule's SEAL, the
+/// team's walk), squad 1 with order 8's relay (not these), a member with no AI (the player's OnCommand).
+fn unit_command(n: u32, cmd: u16, seal: Option<usize>, c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+    if n == 29 {
+        return Ok(());
+    }
+    if n == 17 || n == 18 {
+        return Err(format!("CSealUnit::IssueCommand({cmd}) on squad {n}: the reticule's SEAL / the team's walk (not run here)"));
+    }
+    for s in 0..h.seal_count() {
+        if Some(s) == seal || sp_unit_of(h.seal_team(s)) != n {
+            continue;
+        }
+        let top = h.on_top(s);
+        match h.ctl(s) {
+            Some(ai) => ai.set_sleeping(c, cmd == 28, top),
+            None => return Err(format!("CSealUnit::IssueCommand({cmd}): squad {n}'s SEAL {s} has no AI (its controller's OnCommand not run here)")),
+        }
+    }
+    if n == 1 {
+        for sub in [2, 3] {
+            unit_command(sub, cmd, seal, c, h)?;
+        }
+    }
+    Ok(())
+}
+
 fn tick1(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) -> Result<bool, String> {
     let seal = h.arg_seal(rd32(block, 4) as i32);
     if matches!(ty, GOTO | ANIMATE | PARAM | LOOKAT | SETANIMSET | SOUND | STATE | PAINT | STANCE) {
@@ -819,13 +993,18 @@ fn tick1(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                         }
                     }
                 }
-                // the unit's IssueCommand: the team's AI controllers take it (not run here)
-                for s in 0..h.seal_count() {
-                    if (1u32.wrapping_shl(team)) & h.seal_team(s) != 0
-                        && let Some(ai) = h.ctl(s)
-                    {
-                        ai.effects.push(Effect::Command { team, cmd });
-                        ai.refuse(format!("CSealUnit::IssueCommand({cmd}) (the unit's command: not run here)"));
+                // the unit's IssueCommand (CSealUnit::GetUnitByTeam(team)->IssueCommand(seal, cmd, 0, false)): lane
+                // aistate2 -- 27 and 28 (the wake and the sleep) through `unit_command`; any other refused
+                if (cmd == 27 || cmd == 28) && !c.neg.comm_unit_skipped {
+                    unit_command(team, cmd, seal, c, h)?;
+                } else if cmd != 27 && cmd != 28 {
+                    for s in 0..h.seal_count() {
+                        if (1u32.wrapping_shl(team)) & h.seal_team(s) != 0
+                            && let Some(ai) = h.ctl(s)
+                        {
+                            ai.effects.push(Effect::Command { team, cmd });
+                            ai.refuse(format!("CSealUnit::IssueCommand({cmd}) (the unit's command: not run here)"));
+                        }
                     }
                 }
             }
@@ -844,9 +1023,11 @@ fn tick1(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             }
             if has_ai(h, dest) {
                 let anim = h.anim();
+                let idx = h.anim_index();
                 let ai = h.ctl(dest.unwrap()).unwrap();
-                ai.effects.push(Effect::AnimSignal { anim, signal: rd32(block, 8) as i32 });
-                ai.refuse("CSealCtrlAi::AnimSignal (into the states: not run here)".into());
+                let signal = rd32(block, 8) as i32;
+                ai.effects.push(Effect::AnimSignal { anim, signal });
+                ai.anim_signal(idx, signal);
             }
             *dt = 0.0;
             Ok(true)
@@ -1308,6 +1489,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             } else if let Some(n) = h.anim_name(rd16(block, 0xC)) {
                 if let Some(ai) = h.ctl(d) {
                     ai.effects.push(Effect::AnimSet { set: Some(n), keep: flags & 4 != 0 });
+                    ai.animset_moved = true;
                 } else {
                     return Err("ai::SETANIMSET on a SEAL with no AI: its anim set not kept".into());
                 }
@@ -1409,7 +1591,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)) }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1 }
     }
 
     #[test]
@@ -1463,6 +1645,42 @@ mod ai6_tests {
         i.aware = None;
         assert_eq!(k.script_tick(&c, &i), None);
         assert!(k.refused.as_deref().is_some_and(|r| r.contains("GetAiAware")));
+    }
+
+    #[test]
+    fn script_signals_and_pop() {
+        let c = consts();
+        let yes = |_: &str| true;
+        let i = ScriptIn { running: Some(true), aware: Some((0, 0.0)), exists: &yes, dt: 0.1 };
+        // 2 on its own anim holds, 3 lets go (m_5f 255); another anim's touches nothing
+        let mut k = Ctl::default();
+        k.push_script(Some(3));
+        k.script.as_mut().unwrap().f.w.m5f = 1;
+        k.anim_signal(Some(4), 2);
+        assert!(!k.script.as_ref().unwrap().f.w.hold);
+        k.anim_signal(Some(3), 2);
+        assert!(k.script.as_ref().unwrap().f.w.hold && k.script.as_ref().unwrap().f.w.m5f == 255);
+        k.anim_signal(Some(3), 3);
+        assert!(!k.script.as_ref().unwrap().f.w.hold);
+        // 1 ends it: m_58 cleared, the next Tick done and the script popped (the empty stack's words)
+        k.anim_signal(Some(3), 1);
+        assert_eq!(k.script.as_ref().unwrap().anim, None);
+        assert_eq!(k.script_tick(&c, &i), Some(false));
+        assert!(k.refused.is_none() && k.script.is_none());
+        assert_eq!(k.stack, Some(crate::stack::Stack::default()));
+        assert_eq!(k.effects.last(), Some(&Effect::StackSignal(1)));
+        // an empty stack takes signals; SUSPENDED's push refuses
+        k.anim_signal(Some(3), 1);
+        assert!(k.refused.is_none());
+        k.anim_signal(Some(3), 4);
+        assert!(k.refused.is_some());
+        // a stopped anim pops too; a moved anim set refuses the rebind
+        let mut k = Ctl::default();
+        k.push_script(Some(3));
+        k.animset_moved = true;
+        let stopped = ScriptIn { running: Some(false), ..i };
+        assert_eq!(k.script_tick(&c, &stopped), Some(false));
+        assert!(k.refused.as_deref().is_some_and(|r| r.contains("BindAnimSet")));
     }
 
     #[test]
