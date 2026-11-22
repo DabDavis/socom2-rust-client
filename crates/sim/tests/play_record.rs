@@ -38,6 +38,10 @@ thread_local! {
     static CREATED: std::cell::RefCell<Option<sim::play::Created>> = const { std::cell::RefCell::new(None) };
     /// (lane pplayer9) The game camera's setup for a run from the creation: the peek's decay, the views'
     /// presets and two VU0s (the camera's, the world's) -- `sim::camera` run after the player's tick.
+    /// (lane pplayer10) SeeFarther's factors (M51's mission.rdr and OVL1's static).
+    static SEE: std::cell::Cell<Option<sim::camera::SeeFactors>> = const { std::cell::Cell::new(None) };
+    /// (lane pplayer10) The world camera's mid plane as LoadWorld leaves it (`play::world_mid_plane`).
+    static MID: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     static CAMSET: std::cell::RefCell<Option<(f32, Option<[([f32; 3], [f32; 3]); 5]>, sim::body::Vu0, sim::body::Vu0)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -317,12 +321,25 @@ fn play_records() {
             let presets = if std::env::var("PLAY_PRESETS").is_ok_and(|v| v == "0") { None } else { sim::camera::Camera::view_presets(&mut files) };
             let v = || sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
             CAMSET.with(|x| *x.borrow_mut() = Some((peek, presets, v(), v())));
+            SEE.with(|x| x.set(sim::camera::SeeFactors::load(&mut files, &ovl, "m51")));
+            MID.with(|x| x.set(sim::play::world_mid_plane(&world)));
         }
         let mats = &setup.mats;
         let mut col = sim::collide::Collide::new(&world, &eng.assets);
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+        // (lane pplayer10) PLAY_CAST=1 with PLAY_START=created: the reticle cast here from the record's
+        // camera (its Ac line, the scope's mid plane included) in place of the Ap lines' feed
+        let cast_created = CREATED.with(|c| c.borrow().is_some()) && std::env::var("PLAY_CAST").is_ok_and(|v| v == "1");
+        if cast_created {
+            CAST.with(|c| c.set(1));
+        }
         all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+        if cast_created {
+            let (cn, cs) = CAST_N.with(|c| c.get());
+            println!("the reticle cast here (created) on {dir}: {cs} of {cn} frames' SetAimPointW calls equal");
+            CAST.with(|c| c.set(0));
+        }
         // (lane pplayer7) from the creation: the negative control -- CZKit::FirstFrame's take-over not
         // run (the first PreTick's three weighted picks become two): the run must differ; the other
         // controls are the seeded run's (PLAY_START unset)
@@ -531,12 +548,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let mut cam = camset.as_ref().map(|(peek, presets, _, _)| {
         let mut c = sim::camera::Camera::new(*peek, sim::camera::KindRule::Port).with_presets(*presets);
         c.attach_to(&p.node_matrix());
+        // PLAY_SEE=0: the scope's factor not given (the control: the plane unknown from the zoom)
+        c.see_factors = SEE.with(|x| x.get()).filter(|_| !std::env::var("PLAY_SEE").is_ok_and(|v| v == "0"));
         c
     });
     let mut cam_refused: Option<(usize, &'static str)> = None;
     let mut cam_after: Option<sim::camera::Camera> = None;
     let mut cam_prev_mat: Option<[f32; 16]> = None;
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -914,7 +933,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 is_player: true,
                 alive: p.body.alive,
                 inwater: p.body.inwater,
-                mounted_or_ladder: false,
+                // (lane pplayer10) func_0054F6E0 || CanClimbLadder (no ladder met on M51's records)
+                mounted_or_ladder: match p.mounted_or_ladder(st.cx) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        cam_refused = Some((n, e));
+                        false
+                    }
+                },
                 m_1344: p.m_1344,
                 aim_point: if std::env::var("PLAY_CAM_AIMNOW").is_ok_and(|v| v == "1") { p.aim.point } else { aim_before },
                 fp_no_pullback: p.fp_no_pullback(st.cx),
@@ -951,6 +977,13 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                         Ok(m) => {
                             if let Some(pitch) = tr.aim_pitch {
                                 p.ctrl.aim_pitch = pitch;
+                            }
+                            // (lane pplayer10) the plane CheckDIShoot was handed (the Ac line's mid):
+                            // the world's mid plane and what SeeFarther last added (the zoom's tick
+                            // after the camera's: the last frame's)
+                            if let Some((_, _, mid, ..)) = ac {
+                                let mine = c.see_farther.zip(MID.with(|x| x.get())).map(|(a, b)| b + a);
+                                cmp[39].check(n, mine.map(f32::to_bits) == Some(mid.to_bits()), || format!("{mine:?} the port's {mid}"));
                             }
                             c.zoom_tick(&mut p.zoom, p.body.alive, f.dt);
                             if let Some((_, mat, ..)) = ac {

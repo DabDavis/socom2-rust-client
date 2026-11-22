@@ -179,7 +179,7 @@ impl Play {
     /// node, the mission ZAnim's), then the camera's CheckDIShoot -- the reticle cast from the
     /// camera's eye and matrix (lane pplayer4). The cast's inputs not computed here, said: the far
     /// plane is the world's CAMERA_PARAMS (`sim::play::world_mid_plane`: the mission ZAnim's
-    /// CAMERA_PARAMS clip commands not applied; SeeFarther's zoom refused), `_AutoAim` on (the
+    /// CAMERA_PARAMS clip commands not applied) and SeeFarther's factor (lane pplayer10), `_AutoAim` on (the
     /// pause menu's option, the game's default: the assist (`sim::shoot::assist`) over the player's
     /// targets -- a STAND-IN, none seen: the AI's sense not computed), offline.
     pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
@@ -229,10 +229,10 @@ impl Play {
             }
             let Some(lim) = st.aim_lim else { continue };
             let cast = (|| -> Result<sim::shoot::Out, &'static str> {
-                if self.player.body.kit.zoomed_gate {
-                    return Err("SeeFarther (the zoom's far and mid planes): not written");
-                }
-                let mid = sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
+                // (lane pplayer10) the plane SeeFarther left: the world's and the zoom's factor (CameraZoom's
+                // last tick: the scope's, the binoculars', night vision's -- p9-zoom-2's Ac lines' 850 / 1150)
+                let see = self.cam.as_ref().and_then(|c| c.0.see_farther).ok_or("SeeFarther's factor for this zoom state not known")?;
+                let mid = see + sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
                 let from = self.cam.as_ref().map(|c| c.0.w_pos).ok_or("no game camera")?;
                 // (lane pplayer5) _AutoAim on, the game's default (every record's Ac line: `aa 1`); the
                 // assist (func_005AB1C0, `sim::shoot::assist`) reads the player's targets flagged seen
@@ -318,6 +318,16 @@ impl Play {
     ) -> Option<[f32; 16]> {
         let (cam, a, b) = slot.as_mut()?;
         let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
+        // (lane pplayer10) func_0054F6E0 || CanClimbLadder: M51 has a ladder (ladderupdown's two
+        // polygons, tests/ladder_disc.rs) -- refused once the player's probes meet it
+        let mounted_or_ladder = match pl.mounted_or_ladder(cx) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[play] the camera: {e}");
+                *slot = None;
+                return None;
+            }
+        };
         let f = sim::camera::Followed {
             node: pl.node_matrix(),
             pos_w: pl.pos,
@@ -331,7 +341,7 @@ impl Play {
             is_player: true,
             alive: pl.body.alive,
             inwater: pl.body.inwater,
-            mounted_or_ladder: false,
+            mounted_or_ladder,
             m_1344: pl.m_1344,
             aim_point: pl.aim.point,
             fp_no_pullback: pl.fp_no_pullback(cx),

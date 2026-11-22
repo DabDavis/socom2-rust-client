@@ -342,7 +342,12 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
+            (Some(a), Some(b)) => {
+                let mut c = sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files));
+                // (lane pplayer10) SeeFarther's factors (the scope's sight; `None`: the cast refused under it)
+                c.see_factors = sim::camera::SeeFactors::load(&mut self.files, &self.ovl, &db);
+                Some((c, a, b))
+            }
             _ => None,
         };
         let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
@@ -420,7 +425,12 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
+            (Some(a), Some(b)) => {
+                let mut c = sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files));
+                // (lane pplayer10) SeeFarther's factors (the scope's sight; `None`: the cast refused under it)
+                c.see_factors = sim::camera::SeeFactors::load(&mut self.files, &self.ovl, &db);
+                Some((c, a, b))
+            }
             _ => None,
         };
         let p = play::Play::created(setup, c, child, vu0, cam)?;
