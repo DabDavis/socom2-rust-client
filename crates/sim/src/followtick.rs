@@ -200,6 +200,9 @@ pub fn side_cell(maps: &AiMaps, snake: &Snake, index: u32, n: i32, dir: [f32; 3]
 /// `CAiSFollow::Tick` from CheckMaster (the master given: alive) to the snake-path bit. `snake` is the master's
 /// (GetLength(true) while starting rewrites its m_length, as the game's). `Err` where a step is not written.
 pub fn front(c: &Consts, maps: &AiMaps, s: &mut State, snake: &mut Snake, i: &In) -> Result<Front, &'static str> {
+    // the Tick's own first writes (before CheckMaster): m_7d = m_7c = 0
+    s.m7d = false;
+    s.m7c = false;
     if i.point_mode {
         return Ok(Front::PointMode);
     }
@@ -353,6 +356,9 @@ pub struct StepConsts {
     pub speed_k: f32,
     pub thr_lo: f32,
     pub thr_hi: f32,
+    /// lane ai10: data_00650D28 (the hide cell's reach, 3), data_00650D30 (the hide look's period, 3.0)
+    pub hide_reach: i32,
+    pub hide_period: f32,
 }
 
 impl StepConsts {
@@ -370,6 +376,8 @@ impl StepConsts {
             speed_k: f(0x0065_0D00)?,
             thr_lo: f(0x0065_0D08)?,
             thr_hi: f(0x0065_0D10)?,
+            hide_reach: i(0x0065_0D28)?,
+            hide_period: f(0x0065_0D30)?,
         })
     }
 }
@@ -396,6 +404,20 @@ pub trait PathOps {
     fn can_travel_line(&self, from: Loc, to: Loc) -> Result<bool, &'static str>;
     /// CAiMaps::ExtendPath(path, at, goal)
     fn extend(&mut self, from: Loc, to: Loc) -> Result<bool, &'static str>;
+    /// Lane ai10: `CAiSFollow::SetHideLook(ai)` (OVL2 0x5FDAD0): with m_6c bit 1 set already, true; else the look
+    /// set where the mode allows (m_6c bit 1 then set by the caller on true). `fdir` the follow's m_b0.
+    fn set_hide_look(&mut self, m6c: u32, fdir: [f32; 3]) -> Result<bool, &'static str>;
+    /// Lane ai10: step 4's hide cell with the player as the master (func_00559580(&at, -m_b0, 0xd0003, &to,
+    /// data_00650D18, &found) and its kind test), m_aware_counter 0 asked; `at` itself when none moves.
+    fn hide_cell(&mut self, at: Loc, mloc: Loc, fdir: [f32; 3]) -> Result<Loc, &'static str>;
+    /// SetAiBit2(true), SetGoalPos(GOAL 3, the cell, 5.0)
+    fn set_hide_goal(&mut self, to: Loc) -> Result<(), &'static str>;
+    /// Moving(ai): m_goal_type 3 with a goal point or direction valid
+    fn moving(&self) -> bool;
+    /// StampHas(m_stamp, ~0): the alert stamp's bits
+    fn stamped(&self) -> Result<bool, &'static str>;
+    /// ClearGoal(GOAL 3)
+    fn clear_goal3(&mut self);
 }
 
 /// Lane ai9: what the steps read besides the follow's words.
@@ -415,6 +437,10 @@ pub struct StepIn {
     pub master_ctl_speed: Option<f32>,
     pub master_is_player: bool,
     pub dt: f32,
+    /// lane ai10: the follow's m_b0 (the master's formation direction), the state stack's m_timer (SIGNAL_0's
+    /// 0, the Tick's dT added after each running Tick)
+    pub fdir: [f32; 3],
+    pub timer: f32,
 }
 
 /// What the steps leave for the controller: the speed factor asked (func_00570F90's `t`), and the
@@ -424,6 +450,8 @@ pub struct StepOut {
     pub speed: Option<f32>,
     /// m_aibit2 written (SetAiBit2) where GetAiAware() >= 2: the caller's alertness decides (the value asked)
     pub bit2: bool,
+    /// lane ai10: step 4's own SetAiBit2(true) (not under the alertness's gate)
+    pub bit2_direct: bool,
 }
 
 fn cell_dist(a: Loc, b: Loc) -> i32 {
@@ -431,14 +459,20 @@ fn cell_dist(a: Loc, b: Loc) -> i32 {
 }
 
 /// Lane ai9: `CAiSFollow::Tick` from HideCheck to its return (seal_aifollow.cpp), after [`front`]'s goal
-/// (`Front::Goal`). HideCheck and the step machine 0/2/3 are written; StanceCheck is the caller's
-/// ([`stance_check`]); the hide steps 4 (with the player: func_00559580's hide cell and SetHideLook) and 5,
-/// and the waits 7/8 (the state stack's m_timer) refuse by name.
+/// (`Front::Goal`): HideCheck ([`hide_check`]) then the step machine ([`steps_after`]); StanceCheck is the
+/// caller's ([`stance_check`], between the two). Lane ai10: steps 4 (the player master: the hide cell, the
+/// hide look, the goal), 5 (the walk there) and 7/8 (the look's period on the stack's m_timer, m_80's wait).
 pub fn steps(c: &StepConsts, s: &mut State, i: &StepIn, path: &mut dyn PathOps) -> Result<StepOut, &'static str> {
-    let mut out = StepOut::default();
-    let mut step = s.step;
-    // HideCheck(ai, close, Hiding(step), &step)
-    let hiding = matches!(step, 4..=7);
+    let hide = hide_check(s, i, path)?;
+    steps_after(c, s, i, hide, path)
+}
+
+/// Lane ai10: `CAiSFollow::HideCheck(ai, close, Hiding(step), &step)` (OVL2 0x5FC7D0): m_79 follows the hiding
+/// (steps 4-7); a hiding follower not close whose master is more than m_c4 cells off m_c8 goes back to step 0;
+/// still hiding, SetHideLook (m_6c bit 1 set when it answers true). Answers the hide (StanceCheck's third
+/// argument, SetAiBit2's).
+pub fn hide_check(s: &mut State, i: &StepIn, path: &mut dyn PathOps) -> Result<bool, &'static str> {
+    let hiding = matches!(s.step, 4..=7);
     if s.m79 && !hiding {
         s.m79 = false;
     }
@@ -447,12 +481,27 @@ pub fn steps(c: &StepConsts, s: &mut State, i: &StepIn, path: &mut dyn PathOps) 
     }
     let mut hide = hiding;
     if hiding && !i.close && cell_dist(Loc::from_word(i.mloc.word()), Loc::from_word(s.c8)) > s.c4 {
-        step = 0;
+        s.step = 0;
         hide = false;
     }
     if hide {
-        return Err("HideCheck's SetHideLook (GetMyLookDir, func_00559580)");
+        set_hide_look(s, i, path)?;
     }
+    Ok(hide)
+}
+
+fn set_hide_look(s: &mut State, i: &StepIn, path: &mut dyn PathOps) -> Result<bool, &'static str> {
+    let done = path.set_hide_look(s.m6c, i.fdir)?;
+    if done {
+        s.m6c |= 2;
+    }
+    Ok(done)
+}
+
+/// The steps after HideCheck and StanceCheck (`hide` HideCheck's answer).
+pub fn steps_after(c: &StepConsts, s: &mut State, i: &StepIn, hide: bool, path: &mut dyn PathOps) -> Result<StepOut, &'static str> {
+    let mut out = StepOut::default();
+    let mut step = s.step;
     out.bit2 = i.close || hide;
     match step {
         0 => {
@@ -526,13 +575,52 @@ pub fn steps(c: &StepConsts, s: &mut State, i: &StepIn, path: &mut dyn PathOps) 
             }
         }
         4 => {
-            if i.master_is_player {
-                return Err("CAiSFollow::Tick step 4 with the player (func_00559580's hide cell, SetHideLook)");
+            s.c8 = i.mloc.word();
+            s.c4 = 1;
+            step = 7;
+            if !i.master_is_player {
+                return Err("CAiSFollow::Tick step 4 (an AI master: nothing but the wait; its snake not carried)");
             }
-            return Err("CAiSFollow::Tick step 4 (an AI master)");
+            path.set_template(false)?;
+            let to = path.hide_cell(i.at, i.mloc, i.fdir)?;
+            set_hide_look(s, i, path)?;
+            s.m7c = true;
+            if to.x != i.at.x || to.y != i.at.y {
+                path.set_hide_goal(to)?;
+                out.bit2 = true;
+                out.bit2_direct = true;
+                step = 5;
+                s.c4 = c.hide_reach;
+            }
         }
-        5 => return Err("CAiSFollow::Tick step 5 (the hide cell's walk)"),
-        7 | 8 => return Err("CAiSFollow::Tick steps 7/8 (the state stack's m_timer)"),
+        5 => {
+            if path.moving() {
+                if path.stamped()? {
+                    path.clear_goal3();
+                    s.m7c = false;
+                } else {
+                    s.m7c = true;
+                }
+            } else {
+                s.m6c &= !2;
+                s.m80 = 0.0;
+                step = 7;
+            }
+        }
+        7 | 8 => {
+            s.m7c = true;
+            if !(i.timer < s.m84) {
+                s.m6c &= !2;
+                s.m84 = c.hide_period + i.timer;
+            }
+            if !(s.m80 <= 0.0) {
+                s.m80 -= i.dt;
+                if s.m80 <= 0.0 {
+                    s.m80 = 0.0;
+                    step = 0;
+                }
+            }
+        }
         _ => return Err("CAiSFollow::Tick: an unknown step"),
     }
     s.step = step;

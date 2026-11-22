@@ -413,6 +413,8 @@ pub struct Ai9Consts {
     pub ai: sim::ai::Consts,
     pub follow: sim::follow::Consts,
     pub ladder_anims: [i32; 3],
+    /// lane ai10: the hide's words (func_00559580's order, the counts' slack, step 4's reach and period)
+    pub hide: sim::hide::Consts,
 }
 
 impl Free {
@@ -710,6 +712,20 @@ fn follow_tick(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap:
     }
 }
 
+/// Lane ai10: the follower's squad as CSealUnit::GetMyLookDir reads it -- CreateSinglePlayerUnits' squads by the
+/// team (`sim::aitask::sp_unit_of`), each SEAL joined in the entity list's order (InitalizeSealUnit: the first
+/// joined its front), m_follow_source the player (alpha's FT_COMMAND 6 passed to its sub-units 2 and 3; held by
+/// tests/follow_hide.rs: 23/23 looks), m_a4 clear (no command sets the squad's look in the free mission). Other
+/// squads: none (SetHideLook refuses).
+fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
+    let n = sim::aitask::sp_unit_of(seals[i].team);
+    if n != 2 && n != 3 {
+        return None;
+    }
+    let members: Vec<usize> = (0..seals.len()).filter(|&j| sim::aitask::sp_unit_of(seals[j].team) == n).collect();
+    Some(sim::hide::UnitLook { set: None, source_player: true, unit_num: n, front: members.first() == Some(&i), size: members.len() })
+}
+
 /// Lane ai9: the follower `i`'s whole frame (`sim::followai::frame`) on its body as the caller ticked it: the
 /// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
 /// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
@@ -723,7 +739,9 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
     if !f.followers.contains_key(&i) {
         let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
         let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
-        f.followers.insert(i, sim::followai::Follower::new(off));
+        let mut fo = sim::followai::Follower::new(off);
+        fo.unit = unit_look(seals, i);
+        f.followers.insert(i, fo);
     }
     if f.params.update(mvel, row2, dt) {
         f.snake.set_update(&mut f.snake_on, true, 75);
@@ -738,7 +756,7 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
         weapon_state: mweapon,
         max_fwd,
     };
-    let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims };
+    let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims, hide: &k.hide };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?;

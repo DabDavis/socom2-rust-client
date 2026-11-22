@@ -22,6 +22,7 @@ impl Scene {
                 ai: sim::ai::Consts::new(&self.ovl.zsealetc)?,
                 follow: sim::follow::Consts::new(&self.ovl.zsealetc)?,
                 ladder_anims: sim::ai::Brain::ladder_anims(&self.ovl.ftscore)?,
+                hide: sim::hide::Consts::new(&self.ovl.zsealetc)?,
             })
         })();
         let Some(k) = k else {

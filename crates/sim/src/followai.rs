@@ -36,6 +36,18 @@ pub struct Follower {
     pub look_unknown: bool,
     /// m_mapLocValid (the last cell found)
     pub here: Option<Loc>,
+    /// lane ai10: the controller's goal (SetGoalPos(GOAL 3, the hide cell, 5.0) the only writer here: the goal
+    /// point and its tolerance while valid); none at the creation
+    pub goal: Option<([f32; 3], f32)>,
+    /// lane ai10: the squad as GetMyLookDir reads it (the caller's: CreateSinglePlayerUnits')
+    pub unit: Option<crate::hide::UnitLook>,
+    /// lane ai10: the hide look SetHideLook set last (SetLookDirW(AIL_NORMAL, the map direction)) -- kept, not
+    /// applied: the look's scan and turn are not driven here (the look mode taken 0)
+    pub look: Option<u32>,
+    /// lane ai10: the state stack's m_timer (0 at the push, the Tick's dT added after each running Tick)
+    pub timer: f32,
+    /// lane ai10: SetDoAiMapCollide(hide) -- func_005FAE70's last answer
+    pub collide: bool,
 }
 
 impl Follower {
@@ -55,6 +67,11 @@ impl Follower {
             bit2: Some(false),
             here: None,
             look_unknown: false,
+            goal: None,
+            unit: None,
+            look: None,
+            timer: 0.0,
+            collide: false,
         }
     }
 }
@@ -89,6 +106,7 @@ pub struct Consts<'a> {
     pub ai: &'a crate::ai::Consts,
     pub follow: &'a crate::follow::Consts,
     pub ladder_anims: [i32; 3],
+    pub hide: &'a crate::hide::Consts,
 }
 
 /// What the frame leaves for the body: the throttles and the stance asked of it (DoSetStance's state).
@@ -105,6 +123,11 @@ struct Ops<'a, 'w> {
     c: &'a aipath::Consts,
     snake: &'a crate::snake::Snake,
     here: Loc,
+    hide: &'a crate::hide::Consts,
+    goal: &'a mut Option<([f32; 3], f32)>,
+    unit: Option<crate::hide::UnitLook>,
+    look: &'a mut Option<u32>,
+    team: u32,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -176,12 +199,128 @@ impl followtick::PathOps for Ops<'_, '_> {
         let m = self.w.maps.map(from.map).ok_or("CanTravelLine on no map")?;
         Ok(m.can_travel_line(from, to, self.w.maps.action_offset))
     }
+    /// SetHideLook for a Navy SEAL following the player: LookAllowed(AIL_NORMAL) with the look mode 0 (the
+    /// creation's, nothing here sets another), so the squad's look (GetMyLookDir of m_b0) through
+    /// func_00559580(m_mapLocValid, it, 0x40000, 0, 10, 0) -- SetLookDirW(AIL_NORMAL, dir) answers true for a map
+    /// direction; ModifyLookFlags(5, 0) not carried (the look not driven). An escortee's (m_e8) refused.
+    fn set_hide_look(&mut self, m6c: u32, fdir: [f32; 3]) -> Result<bool, &'static str> {
+        if m6c & 2 != 0 {
+            return Ok(true);
+        }
+        if self.team & 0x20000 != 0 {
+            return Err("SetHideLook: an escortee's look (m_e8) not carried");
+        }
+        let unit = self.unit.ok_or("SetHideLook: the follower's squad (GetMyLookDir) not given")?;
+        let d = crate::hide::my_look_dir(&unit, fdir);
+        match crate::hide::best_dir(self.w.maps, self.here, Some(d), 0x40000, 10, self.hide.order, self.hide.slack)? {
+            Some((dir, _, _)) => {
+                *self.look = Some(dir);
+                Ok(true)
+            }
+            None => Err("SetHideLook: func_00559580 on no map (the direction 0 answered)"),
+        }
+    }
+    /// m_aware_counter taken 0 (CEntity::CountAwareness: no live enemy holds it aware -- every step-4 frame of
+    /// the eight meets is that answer's, tests/follow_hide.rs; lane sense3's sightings will move it)
+    fn hide_cell(&mut self, at: Loc, mloc: Loc, fdir: [f32; 3]) -> Result<Loc, &'static str> {
+        let mut to = at;
+        if at.map == mloc.map {
+            let back = [-fdir[0], -fdir[1], -fdir[2]];
+            if let Some((_, out, found)) = crate::hide::best_dir(self.w.maps, at, Some(back), 0xd0003, self.hide.search, self.hide.order, self.hide.slack)? {
+                to = out;
+                let kind = self.w.maps.map(to.map).and_then(|m| m.cell(to)).is_some_and(followtick::kind_ok);
+                if !kind && (!(found < self.hide.few as i32) || cell_dist(at, mloc) > cell_dist(to, mloc)) {
+                    to = at;
+                }
+            }
+        }
+        Ok(to)
+    }
+    /// SetGoalPos(GOAL 3, cell, 5.0): the cell's centre (none: nothing set); no goal of a higher kind here
+    fn set_hide_goal(&mut self, to: Loc) -> Result<(), &'static str> {
+        if let Some(p) = self.w.maps.cell_center(to) {
+            *self.goal = Some((p, 5.0));
+        }
+        Ok(())
+    }
+    fn moving(&self) -> bool {
+        self.goal.is_some()
+    }
+    /// the alert stamp: lane ai9's stand-in (level 0, no bits) -- said in the README
+    fn stamped(&self) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+    fn clear_goal3(&mut self) {
+        *self.goal = None;
+    }
     fn extend(&mut self, from: Loc, to: Loc) -> Result<bool, &'static str> {
         if self.path.template.is_some() {
             self.path.set_template(Some(aipath::Template::from_snake(self.snake)));
         }
         aipath::extend_path(self.c, self.w, self.path, from, to)
     }
+}
+
+/// SetHideLook as func_005FAE70 and HideCheck call it (see `Ops::set_hide_look`): the look set, true; m_6c's bit
+/// the caller's.
+fn hide_look(c: &Consts, maps: &AiMaps, f: &mut Follower, here: Loc, team: u32, fdir: [f32; 3]) -> Result<bool, String> {
+    if f.st.m6c & 2 != 0 {
+        return Ok(true);
+    }
+    if team & 0x20000 != 0 {
+        return Err("SetHideLook: an escortee's look (m_e8) not carried".into());
+    }
+    let unit = f.unit.ok_or("SetHideLook: the follower's squad (GetMyLookDir) not given")?;
+    let d = crate::hide::my_look_dir(&unit, fdir);
+    match crate::hide::best_dir(maps, here, Some(d), 0x40000, 10, c.hide.order, c.hide.slack)? {
+        Some((dir, _, _)) => {
+            f.look = Some(dir);
+            Ok(true)
+        }
+        None => Err("SetHideLook: func_00559580 on no map (the direction 0 answered)".into()),
+    }
+}
+
+/// func_0056A130(ai, to, &w, 7.5) as CSealCtrlAi::CreepTick walks it toward the hide cell: clear (true) or blocked
+/// / an entity met (false). `crate::ai::seal_line_walk` over the follower's place and cell.
+#[allow(clippy::too_many_arguments)]
+fn hide_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f32; 2], here: Loc, occupied: &dyn Fn(Loc) -> bool, to: Loc, dt: f32) -> Result<bool, String> {
+    let mut leg = f.leg.clone();
+    leg.pos = body.pos;
+    leg.face = face;
+    leg.speed = f.speed;
+    leg.thr = [f.thr[0], f.thr[1]];
+    leg.stance = f.stance;
+    leg.body_state = body.state;
+    let map0 = maps.map(here.map).ok_or("the follower's map")?;
+    let nx = map0.nx as usize;
+    let occ = |i: usize| -> bool { occupied(Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 }) };
+    let t = crate::ai::TickIn {
+        leg,
+        path_len: 0,
+        tail: vec![],
+        here,
+        map_loc: Some(here),
+        restrained: Some(false),
+        alert_rec: None,
+        ai_state: 9,
+        body_state: body.state,
+        top_state: body.top_state,
+        top_anim: body.top_anim,
+        ladder_anims: c.ladder_anims,
+        maps,
+        occupied: &occ,
+        vehicles: None,
+        ai_present: true,
+        alert: None,
+        dt,
+        neg_last_refused: false,
+    };
+    Ok(crate::ai::seal_line_walk(&t, to, 7.5).map_err(|e| format!("the hide creep's line walk: {e}"))?.is_none())
+}
+
+fn cell_dist(a: Loc, b: Loc) -> i32 {
+    (a.x as i32 - b.x as i32).abs() + (a.y as i32 - b.y as i32).abs()
 }
 
 /// One frame of the follower `f` after its master (the player). `occupied`: the map's occupied cells (each
@@ -214,29 +353,86 @@ pub fn frame(
     // CSealCtrlAi::PreTick's follow dispatch (func_005FAE70) on the last Tick's flags
     let face = [-body.row2[0], -body.row2[2]];
     let mut goal = [0.0f32; 3];
+    let point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
+        maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
+    } else {
+        None
+    };
+    let see = followtick::SeeIn {
+        team,
+        master_weapon_state: m.weapon_state,
+        master_pos: m.pos,
+        master_row2: m.row2,
+        // func_005561C0 (OVL2 0x5561C0, disassembled: the map's layer-0 cell by its rows' runs, byte 3 bit 0 --
+        // the cell word's bit 24); a cell off the runs reads the word before the layer (refused)
+        master_inside: match maps.map(m.loc.map) {
+            None => Some(false),
+            Some(mp) => Some(mp.cell(m.loc).ok_or("MasterSees: the master's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0),
+        },
+        pos: body.pos,
+        body_state: body.state,
+        point,
+    };
+    let mut hide = false;
+    // the creep's frame (CSealCtrlAi::CreepTick(dT, walk), lane ai10): the goal the hide cell's
+    let creep_in = |f: &Follower, gp: [f32; 3], tol: f32, walk: bool| crate::ai::CreepIn {
+        pos_valid: true,
+        dir_valid: false,
+        goal_pos: gp,
+        goal_dir: [0.0; 3],
+        tolerance: tol,
+        speed: f.speed,
+        pos: body.pos,
+        face,
+        thr: [f.thr[0], f.thr[1]],
+        walk,
+        mode: 6,
+        // read only by the direction's turn (no goal direction here)
+        alert: 0.0,
+        look_mode: 0,
+        navy_seal: true,
+    };
     if f.st.m7c {
-        return Err("func_005FAE70's creep (m_7c: the hide steps') not written".into());
+        // func_005FAE70's creep: CreepTick(dT, m_goal_pos_valid && MasterSees(f, ai, false))
+        match f.goal {
+            None => {
+                // CSealCtrlAi::CreepTick with no goal: StopThrottles(false)
+                f.thr = [0.0; 4];
+            }
+            Some((gp, tol)) => {
+                let mut walk = followtick::master_sees(&mut f.st, &see, false).map_err(|e| e.to_string())?;
+                let mut valid = true;
+                if walk {
+                    // the line to the goal's cell walked (func_0056A130, a reach of 7.5); off the map or a walk
+                    // refused -- blocked, or an entity met (mode 6, not 7) -- drops the walk and the goal point
+                    let ok = match maps.location(gp) {
+                        None => false,
+                        Some(to) => {
+                            hide_walk(c, maps, f, body, face, here, occupied, to, dt)?
+                        }
+                    };
+                    if !ok {
+                        walk = false;
+                        valid = false;
+                    }
+                }
+                if valid {
+                    // the base CreepTick: the goal timer the creation's (never set here: infinite)
+                    let o = crate::ai::creep(c.ai, &creep_in(f, gp, tol, walk), dt);
+                    if let Some(g) = o.goal {
+                        goal = g;
+                    }
+                    if !o.pos_valid {
+                        f.goal = None;
+                    }
+                } else {
+                    // the goal gone before the base ran: its goals as they were; ClearGoal
+                    goal = f.thg;
+                    f.goal = None;
+                }
+            }
+        }
     } else if f.st.m7d {
-        let point = if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
-            maps.cell_center(f.path.points[f.path.points.len() - 1].loc)
-        } else {
-            None
-        };
-        let see = followtick::SeeIn {
-            team,
-            master_weapon_state: m.weapon_state,
-            master_pos: m.pos,
-            master_row2: m.row2,
-            // func_005561C0 (OVL2 0x5561C0, disassembled: the map's layer-0 cell by its rows' runs, byte 3 bit 0 --
-            // the cell word's bit 24); a cell off the runs reads the word before the layer (refused)
-            master_inside: match maps.map(m.loc.map) {
-                None => Some(false),
-                Some(mp) => Some(mp.cell(m.loc).ok_or("MasterSees: the master's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0),
-            },
-            pos: body.pos,
-            body_state: body.state,
-            point,
-        };
         if followtick::master_sees(&mut f.st, &see, true).map_err(|e| e.to_string())? {
             // PathFollowTick (the path's points last first: the next point the vector's end)
             if f.path.is_planning() {
@@ -315,20 +511,31 @@ pub fn frame(
             f.st.m6c &= !2;
         } else {
             // the master does not see it: SetHideLook (true: CreepTick(dT, false), the AI-map collision on; false:
-            // StopThrottles(false)) -- with no goal point both stop the throttles (`crate::follow::creep_stops`). The
-            // look itself (func_00559580's direction, GetMyLookDir) and the flag it sets (m_6c bit 1) are not
-            // computed: `look_unknown` (read by nothing written here: HideCheck's hide arm refuses); the body's
-            // AI-map collision is not modelled by the player's body either way
-            if f.st.m6c & 2 == 0 {
-                f.look_unknown = true;
+            // StopThrottles(false))
+            let done = hide_look(c, maps, f, here, team, m.fdir)?;
+            if done {
+                f.st.m6c |= 2;
+                hide = true;
+                match f.goal {
+                    None => f.thr = [0.0; 4],
+                    Some((gp, tol)) => {
+                        let o = crate::ai::creep(c.ai, &creep_in(f, gp, tol, false), dt);
+                        if let Some(g) = o.goal {
+                            goal = g;
+                        }
+                    }
+                }
+            } else {
+                f.thr = [0.0; 4];
             }
-            f.thr = [0.0; 4];
         }
     } else {
         // CreepTick(dT, false) with no goal: StopThrottles (crate::follow::creep_stops)
         f.thr = [0.0; 4];
     }
     f.thg = goal;
+    // SetDoAiMapCollide(hide): the body's AI-map collision (not modelled by the body: said)
+    f.collide = hide;
     // the ramp (CSealCtrlAi's throttles toward the goals)
     let a = crate::ai::ApproachIn { mode: 6, state: 9, look_mode: 0, thr: f.thr, goal, thr3: f.thr[3] };
     f.thr = crate::ai::approach(c.ai, &a, dt);
@@ -378,11 +585,6 @@ pub fn frame(
             } else {
                 f.path.flags &= !8;
             }
-            // StanceCheck(ai, close || near, hide): hide false on the steps written (HideCheck refuses a hide)
-            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, false, rand) {
-                f.asked = s;
-                f.m280 = d;
-            }
             let si = followtick::StepIn {
                 close,
                 near,
@@ -397,19 +599,40 @@ pub fn frame(
                 master_ctl_speed: Some(1.0),
                 master_is_player: true,
                 dt,
+                fdir: m.fdir,
+                timer: f.timer,
             };
-            let mut ops = Ops { path: &mut f.path, w: &w, c: c.plan, snake, here };
-            let o = followtick::steps(c.steps, &mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+            let mut ops = Ops {
+                path: &mut f.path,
+                w: &w,
+                c: c.plan,
+                snake,
+                here,
+                hide: c.hide,
+                goal: &mut f.goal,
+                unit: f.unit,
+                look: &mut f.look,
+                team,
+            };
+            // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
+            let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, hide, rand) {
+                f.asked = s;
+                f.m280 = d;
+            }
+            let o = followtick::steps_after(c.steps, &mut f.st, &si, hide, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
             // SetAiBit2(close || hide) under GetAiAware() >= 2. STAND-IN, said: the alertness is taken in band 2 --
             // the follower's m_aware as every follower's first p line of the eight meets has it (0.599, its goal 0.4)
             // decays toward 0.4 and stays in band 2 (0.4 <= v < 0.6) unless SetAiAware's callers move it: the sense,
             // DoReaction, the shots (lane sense's, not run record-free)
-            f.bit2 = Some(o.bit2);
+            f.bit2 = Some(o.bit2 || o.bit2_direct);
             if let Some(t) = o.speed {
                 f.speed = crate::follow::speed_factor(c.follow, t, false);
             }
         }
     }
+    // CAiStateStack::Tick: the follow ran (AI_RUNNING): the stack's clock
+    f.timer += dt;
     // PostTick: m_stance from the body's state, the asked stance once m_280 runs out (DoSetStance)
     f.stance = match body.state {
         0..=2 => body.state,
