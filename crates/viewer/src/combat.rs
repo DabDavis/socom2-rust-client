@@ -523,6 +523,15 @@ impl Combat {
         )
     }
 
+    /// (lane ai20) An item's muzzle velocity as the rounds take it (ZWEAPON's, through the same reader as
+    /// [`Combat::queue_round`]); None: no entry.
+    pub fn muzzle(&self, item: u8) -> Option<f32> {
+        match self.weapons.get(&item) {
+            Some(k) => k.map(|k| k.muzzle),
+            None => WeaponK::read(self.wr.as_ref()?, item, self.scale).map(|k| k.muzzle),
+        }
+    }
+
     /// The living AI SEALs' places (the pad's aim), by free-walk index.
     /// (lane ai16) each living AI's decision to fire at the player, `sim::aifire` (AttackTick's firing path: the spray,
     /// func_0055F3B0/func_0055F0A0, FireWhenReady, CZKit's AI fire frame with ModifyAimDir -- held by aifire_record)

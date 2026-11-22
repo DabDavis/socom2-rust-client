@@ -304,6 +304,14 @@ pub struct Ctl {
     /// ai::SETANIMSET's func_0058C4B0 ran on it (it may rewrite m_530 too, seal_tasks.cpp's keep): the script's pop
     /// then rebinds a set this side does not know, and refuses
     pub animset_moved: bool,
+    /// Lane ai20: the goal (m_goal_type, the point and the direction: CSealCtrl's constructor zeroes them, InitParams
+    /// seal_control.cpp 95-99) as the live writers leave it: the own-stack signals 0-3's ClearGoal(GOAL_NONE)
+    /// ([`Ctl::own_signal_goal`]), AttackTick's let-go ClearGoal(GOAL_SHOOT) and its aim's SetGoalDir(4). The writers
+    /// not run live -- ScanTick's SetGoalDir(1), the move's SetGoalPos/Dir(3) and its direct drops of the valid flags,
+    /// the creep's ClearGoal(1), func_0056BEF0's ClearGoal(3) -- set kinds of 4 or under, so the one read made live,
+    /// the cone's `kind > 4` ([`crate::goal::High`]), is the game's while no writer of kind 5 or 6 can have run
+    /// ([`Ctl::goal_above4`]); the other words are not the game's and nothing live reads them.
+    pub goal: crate::goal::Goal,
 }
 
 impl Default for Ctl {
@@ -331,11 +339,35 @@ impl Default for Ctl {
             courage: None,
             animset_moved: false,
             view: None,
+            goal: Default::default(),
         }
     }
 }
 
 impl Ctl {
+    /// Lane ai20: CAiState::Signal's own-stack part for `sig`, its goal: ClearGoal(GOAL_NONE) for SIGNAL_0-3 (the
+    /// second switch's cases; 4, 5 and 6 drop nothing). Every own-stack signal goes through here with
+    /// [`Effect::StackSignal`].
+    pub fn own_signal_goal(&mut self, sig: i32) {
+        if (0..=3).contains(&sig) {
+            crate::goal::clear_goal(&mut self.goal, 0);
+        }
+    }
+
+    /// Lane ai20: whether the goal's kind is above GOAL_SHOOT (4) -- what AttackTick's SetGoalDir(4) tests. Kinds 5
+    /// and 6 are written only by AI_STATE_AVOID's CAiSAvoid (Begin/Tick, GOAL_AVOID), AI_STATE_PATHRECOVER's Tick
+    /// (GOAL_RECOVER) and func_00569550 (the vehicle dodge: a HOLD pushed, then GOAL_AVOID) -- with none of those
+    /// states (3, 16, 2) on the live stack the carried kind answers (a pop's own-stack SIGNAL_1 clears whatever goal
+    /// is set, so a state gone leaves none behind); otherwise refused by name (those states are not live: their
+    /// pushes refuse the controller today).
+    pub fn goal_above4(&self) -> Result<bool, String> {
+        let st = self.stack.as_ref().ok_or("the AI's state stack not computed (a goal of kind 5/6 not excluded)")?;
+        if let Some(k) = st.kinds.iter().find(|&&k| k == 2 || k == 3 || k == 16) {
+            return Err(format!("state {k} on the stack: its GOAL_AVOID / GOAL_RECOVER (kind 5/6) not carried"));
+        }
+        Ok(self.goal.kind > 4)
+    }
+
     /// Lane aistate: CSealCtrlAi::Tick's alertness part (after PreTick's StateTick read the band): m_awareTimer's
     /// SetAiAware(m_awarePending, 0, 0) when it runs out, DecayTick(&m_aware, m_aiParams.aware_decay, dT),
     /// Saturate01, and at the Tick's end `m_5c8 += dT`. `who`: SetAiAware's guards (asleep with bit 15, alive).
@@ -528,6 +560,7 @@ impl Ctl {
         }
         self.debug = false;
         self.effects.push(Effect::StackSignal(1));
+        self.own_signal_goal(1);
         if self.animset_moved {
             return self.refuse(
                 "CAiSScript::OnSignal(1): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set (not run here)".into(),
@@ -683,6 +716,7 @@ impl Ctl {
             None => return self.refuse(format!("CAiState::Signal({sig}): the state stack is not computed")),
         };
         self.effects.push(Effect::StackSignal(sig));
+        self.own_signal_goal(sig);
         match (top, sig) {
             (crate::stack::FOLLOW, 5 | 6) => {}
             (crate::stack::SUSPENDED, 5) => {}
