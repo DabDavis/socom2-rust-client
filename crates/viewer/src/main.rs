@@ -135,6 +135,8 @@ struct Scene {
     collide: follow::CollideState,
     /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
     tlive: Option<tlist::Live>,
+    /// (lane ai18) each placed AI's SEAL_AI_PARAMS trigger by name (`sim::mstart::made` over its making's draws)
+    ai_trig: std::collections::HashMap<Vec<u8>, Result<sim::airand::Trigger, String>>,
     /// lane sense5: the AI event pool and the AIs' hearing
     hear: hear::Hearing,
     /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
@@ -221,6 +223,7 @@ impl Scene {
             ab: Default::default(),
             collide: Default::default(),
             tlive: None,
+            ai_trig: Default::default(),
             hear: Default::default(),
             sn4_far: None,
             sky_check: (0, 0),
@@ -1249,9 +1252,18 @@ impl Scene {
         let mut seals = vec![];
         let mut teams = vec![];
         let mut player = None;
+        let lk = sim::goal::LookConsts::new(&self.ovl.zsealetc);
         for o in &out {
             if let sim::mstart::Outcome::Placed(p) = o {
                 teams.push((p.teams, p.player));
+                // (lane ai18) SEAL_AI_PARAMS' CAiTrigger, rolled at the making (mstart_made's draws)
+                if !p.player {
+                    let t = match lk.as_ref() {
+                        Some(k) => sim::mstart::made(p, k, None).map_err(str::to_string).and_then(|m| m.trigger.ok_or_else(|| "no trigger".to_string())),
+                        None => Err("the look's constants (zsealetc)".to_string()),
+                    };
+                    self.ai_trig.insert(p.name.clone(), t);
+                }
             }
             match o {
                 sim::mstart::Outcome::Placed(p) if p.player && player.is_none() => {
@@ -1276,6 +1288,44 @@ impl Scene {
         }
         // lane pworld2: each SEAL's height after its first tick (sim::world::first_tick_y: the ground probe off the
         // root part's node as made -- the model's skel_root -- and its answer; all 37 of rec25a's bit for bit)
+        // (lane ai18) DEBUG harness switch, not game logic: `AB_PLACE=NAME:DIST` puts the player's start DIST units in
+        // front of the census SEAL NAME (along its facing, -row 2), turned to face it -- the moved-start path (the place
+        // differs from the template's: Player::start moves it rigidly) with the first tick's height as for any SEAL
+        let mut player = player;
+        if let Ok(v) = std::env::var("AB_PLACE")
+            && let Some((name, dist)) = v.split_once(':')
+            && let Ok(dist) = dist.parse::<f32>()
+            && let Some((pos, quat, k)) = player
+        {
+            let target = out.iter().find_map(|o| match o {
+                sim::mstart::Outcome::Placed(t) if t.name == name.as_bytes() => Some((t.pos, t.quat)),
+                _ => None,
+            });
+            match target {
+                Some((tp, tq)) => {
+                    let m = sim::throw::node_matrix(&tq, tp);
+                    let p = [tp[0] - m[8] * dist, tp[1], tp[2] - m[10] * dist];
+                    let (dx, dz) = (tp[0] - p[0], tp[2] - p[2]);
+                    let base = dx.atan2(dz);
+                    let q = [0.0, std::f32::consts::PI]
+                        .iter()
+                        .flat_map(|o| [base + o, -base + o])
+                        .map(|t| [0.0, (t * 0.5).sin(), 0.0, (t * 0.5).cos()])
+                        .max_by(|a, b| {
+                            let f = |q: &[f32; 4]| {
+                                let n = sim::throw::node_matrix(q, p);
+                                -n[8] * dx - n[10] * dz
+                            };
+                            f(a).total_cmp(&f(b))
+                        })
+                        .unwrap();
+                    eprintln!("[ai18] DEBUG AB_PLACE (a harness switch, not the game's start): the player at {p:?} facing {name} ({dist} units), was {pos:?} {quat:?}");
+                    seals[k].matrix = sim::throw::node_matrix(&q, p);
+                    player = Some((p, q, k));
+                }
+                None => eprintln!("[ai18] DEBUG AB_PLACE: no SEAL {name} placed"),
+            }
+        }
         let pinned = self.first_tick_heights(db, &mut seals);
         // (lane pplayer2) the player's place as TeleportTo left it (Player::start's test against its template) and
         // its first tick's height when computed (None: refused or not found -- the template's offset kept)
@@ -2647,6 +2697,8 @@ fn main() {
         // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
         let skip_cam = args.iter().any(|a| a == "--skip-cam");
         let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
+        let seek = pos("--seek-pad").and_then(|i| args.get(i + 1)).cloned();
+        let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
         let mut shoot_frames = 0u32;
         let mut cam_frames = 0u32;
         let (mut cycle, mut pop_frames) = (0u32, 0u32);
@@ -2664,6 +2716,29 @@ fn main() {
             pop_frames = if popup_up { pop_frames + 1 } else { 0 };
             if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
                 pad.down[9] = true;
+            }
+            // (lane ai18) `--seek-pad NAME`: the player walks toward the census SEAL of that name (turning as the shoot
+            // pad does) until within AI18_SEEK_NEAR (250) units, and stands -- into an enemy's view; no fire
+            if let Some(name) = seek.as_deref()
+                && !popup_up
+                && let (Some(f), Some(w)) = (s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
+                && let Some(t) = f.seals.iter().find(|x| x.name == name.as_bytes())
+            {
+                let _ = w;
+                let n = { let mut n = [0f32; 16]; n[12] = t.pos[0]; n[14] = t.pos[2]; n };
+                let m = p.player.node_matrix();
+                let (fx, fz) = (-m[8], -m[10]);
+                let (tx, tz) = (n[12] - m[12], n[14] - m[14]);
+                let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+                let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
+                let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
+                pad.raw[2] = (128.0 - dev) as u8;
+                if (tx * tx + tz * tz).sqrt() > seek_near && err.abs() < 20.0 {
+                    pad.raw[1] = 0;
+                }
+                if k % 300 == 0 {
+                    eprintln!("[ai18] seek frame {k}: {name} at {:.0} units, bearing off {err:.1} deg", (tx * tx + tz * tz).sqrt());
+                }
             }
             // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
             // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
@@ -2798,7 +2873,7 @@ fn main() {
                 }
                 continue;
             }
-            if !shoot_pad {
+            if !shoot_pad && seek.is_none() {
             let ph = k * 4 / n.max(1);
             pad.raw[1] = 0;
             if ph == 1 {

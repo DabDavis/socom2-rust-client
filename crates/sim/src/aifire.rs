@@ -484,6 +484,93 @@ pub fn attack_tail(
     Ok(o)
 }
 
+/// A state's `CanAttack` (ai_states.h's virtual +0x24, seal_aistate.cpp's overrides): false for DEPLOY, SURRENDER,
+/// CQBATTACK, PATHRECOVER, RESCUED, SUSPENDED, RELOAD, NOAMMO, HOSTAGE and STUNRESPONSE; ACTION's `m_84 == 0`, PURSUE's
+/// `!(m_flags & 1)`, EVENT's `!(m_flags & 0xc)`; every other kind (CAiState's, SCRIPT's, FLEE's) true. `flags` the
+/// state's m_flags where known; ACTION's m_84 is not carried: refused.
+pub fn can_attack(kind: i32, flags: Option<u32>) -> R<bool> {
+    Ok(match kind {
+        4 | 6 | 14 | 16 | 17 | 18 | 20 | 21 | 23 | 28 => false,
+        11 => return Err("CAiSAction::CanAttack (its m_84: the action's object, not carried)"),
+        12 => flags.ok_or("CAiSPursue::CanAttack (its m_flags)")? & 1 == 0,
+        25 => flags.ok_or("CAiSEvent::CanAttack (its m_flags)")? & 0xc == 0,
+        _ => true,
+    })
+}
+
+/// func_005F7470's bit 1 of `m_14` ("may attack", OVL2 0x5F7470): set, then cleared by any state on the stack (bottom
+/// up) whose `CanAttack` answers false. `states` the stack's (kind, m_flags), the top first. The word is brought up to
+/// date only when the stack is marked (bit 0: a push, a pop, a signal) -- the caller's.
+pub fn may_attack(states: &[(i32, Option<u32>)]) -> R<bool> {
+    let mut m = true;
+    for &(k, f) in states.iter().rev() {
+        if !can_attack(k, f)? {
+            m = false;
+        }
+    }
+    Ok(m)
+}
+
+/// func_00565B80 (OVL2 0x565B80): an attack let go -- out of a turret the body's weapon put in `state` and the aim
+/// point dropped (func_0060FA90(0): the caller's, [`LetGo`]), the two trigger times rolled (`roll`: m_748 the first's,
+/// m_744 that plus the second's -- [`crate::airand::Trigger::roll`], the game's stream), GOAL_SHOOT cleared,
+/// SetTrigger(false).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LetGo {
+    pub weapon_state: u32,
+}
+
+/// What AttackTick's head reads, each its callee's answer: the stack's "may attack" bit (`m_14 & 2`), the kit's item
+/// in hand (`GetCurItem`'s id), the entity's team bit 0x40000 (a no-pistol team: item 11 refused), the weapon state's
+/// three tests (`m_4c & 0x20`, the unit's `m_a4`, `m_aibit11`: any gives state 1, else 2), the own target
+/// (func_0060A850: valid; TargetHeld: `m_6a8 & 0x200`; GetTimeSinceLastSighting) and `b` (the DI pool's budget left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeadIn {
+    pub may_attack: bool,
+    pub item: Option<u8>,
+    pub team_40000: bool,
+    pub ws_one: bool,
+    pub target: Option<(bool, f32)>,
+    pub b: bool,
+}
+
+/// Where AttackTick's head left the tick (after the spray, which the caller runs first: [`spray`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Head {
+    /// func_00565B80 with the state, returned false
+    LetGo(LetGo),
+    /// no item in hand, or item 11 on a 0x40000 team: returned false, nothing changed
+    Out,
+    /// the target held and the budget given: the body's weapon state set to 1, on to the weapon's choice
+    Gate,
+}
+
+/// CSealCtrlAi::AttackTick's head (seal_ai.cpp, OVL2 0x563E10) after the spray: the stack's bit 2 clear -- let go in the
+/// body's own weapon state (`body_ws`); no item -- out; a target not found (none, or not held and unseen past 3 s) --
+/// let go in state 1 or 2 ([`HeadIn::ws_one`]); else the weapon state set to 1, and a target not held or no budget --
+/// let go in state 1; else on ([`Head::Gate`]).
+pub fn attack_head(i: &HeadIn, body_ws: u32) -> Head {
+    if !i.may_attack {
+        return Head::LetGo(LetGo { weapon_state: body_ws });
+    }
+    let Some(item) = i.item else { return Head::Out };
+    if i.team_40000 && item == 11 {
+        return Head::Out;
+    }
+    let ws = if i.ws_one { 1 } else { 2 };
+    let found = match i.target {
+        Some((held, since)) => held || !(since > 3.0),
+        None => false,
+    };
+    if !found {
+        return Head::LetGo(LetGo { weapon_state: ws });
+    }
+    if !i.target.is_some_and(|t| t.0) || !i.b {
+        return Head::LetGo(LetGo { weapon_state: 1 });
+    }
+    Head::Gate
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

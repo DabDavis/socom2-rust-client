@@ -155,7 +155,7 @@ impl Scene {
             // after the pass), SensorChance's draws from the game's rand (a copy, put back), the player's 0x400 reads
             let mut aws: std::collections::HashMap<usize, sim::aware::Aware> =
                 awake.iter().filter_map(|&j| Some((j, f.ctls.get(j)?.as_ref()?.aware))).collect();
-            let mut rnd = self.mz.as_ref().map(|m| m.ps.rand);
+            let rnd = std::cell::RefCell::new(self.mz.as_ref().map(|m| m.ps.rand));
             let delay = f.ai_consts.as_ref().and_then(|c| c.aware_delay());
             let master = f.follow.master_body;
             let player_at = f.seals.iter().position(|s| s.player);
@@ -180,7 +180,7 @@ impl Scene {
                         self.0.next()
                     }
                 }
-                rnd.as_mut().is_some_and(|r| sim::airand::chance(p, &mut R(r)))
+                rnd.borrow_mut().as_mut().is_some_and(|r| sim::airand::chance(p, &mut R(r)))
             };
             live.voices.clear();
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
@@ -189,6 +189,23 @@ impl Scene {
                 let k = f.ctls[j].as_ref().unwrap();
                 if live.sight_lost.contains_key(&j) {
                     continue;
+                }
+                // (lane ai18) AttackTick, SensorPreTick's first call: its trigger words seeded from the making
+                if !live.attack.contains_key(&j)
+                    && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
+                {
+                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default() });
+                }
+                {
+                    let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&k| (k, None)).collect());
+                    let kit = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play.player.body.kit);
+                    let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
+                    let navy = client::mzfree::loaded_team(s) & 2 != 0;
+                    let had = live.attack_refused.contains_key(&j);
+                    let r = live.attack_tick(j, crate::tlist::AttackIn { navy, dt, clock, states, kit, rand: &mut draw });
+                    if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
+                        eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
+                    }
                 }
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
@@ -312,7 +329,7 @@ impl Scene {
                 }
                 live.voices.push(c);
             }
-            aws_out = Some((aws, rnd));
+            aws_out = Some((aws, rnd.into_inner()));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
         self.hear.sense_drew = 0;
@@ -718,6 +735,10 @@ impl Scene {
                         }
                     }
                 }
+                eprintln!(
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {}; stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_refused, l.attack_unapplied
+                );
             }
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {

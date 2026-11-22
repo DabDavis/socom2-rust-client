@@ -590,7 +590,7 @@ impl Kit {
 
     /// `CurItemHasAmmo()` (ItemHasAmmo under the item's fire mode: a launcher's mode refused by the
     /// callers) and `CurMagHasAmmo()` (infinite ammunition: always).
-    fn cur_item_has_ammo(&self) -> bool {
+    pub fn cur_item_has_ammo(&self) -> bool {
         self.item_has_ammo(self.selected.max(0) as usize)
     }
     fn cur_mag_has_ammo(&self, infinite: bool) -> bool {

@@ -74,6 +74,39 @@ pub(crate) struct Live {
     pub rays: [usize; 5],
     /// (lane aibody3) first sightings (frame, AI, target) for the bench
     pub sightings: Vec<(u32, usize, usize)>,
+    /// (lane ai18) each AI's AttackTick words (SensorPreTick's first call): its trigger times, spray timer, fire parameters
+    pub attack: std::collections::BTreeMap<usize, Attack>,
+    /// (lane ai18) the AIs whose AttackTick stopped being computed (sticky): the game's stream then lacks its draws
+    pub attack_refused: std::collections::BTreeMap<usize, String>,
+    /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
+    pub attack_counts: [usize; 4],
+    /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
+    pub attack_nobody: usize,
+    /// (lane ai18) the let-go's effects on the body not applied here (sticky, said by the bench)
+    pub attack_unapplied: std::collections::BTreeSet<String>,
+}
+
+/// (lane ai18) An AI's AttackTick words: SEAL_AI_PARAMS' CAiTrigger (`m_734`..`m_748`, rolled at its making:
+/// `sim::mstart::Made::trigger`), `m_spraytimer` (the constructor's 0) and `m_fire`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Attack {
+    pub tr: sim::airand::Trigger,
+    pub spray: f32,
+    pub fire: sim::aifire::FireParams,
+}
+
+/// (lane ai18) What AttackTick reads of the AI that the target lists do not hold.
+pub(crate) struct AttackIn<'a> {
+    pub navy: bool,
+    pub dt: f32,
+    /// theMission.m_time (GetTimeSinceLastSighting's clock)
+    pub clock: f32,
+    /// the stack's states top first (kind, m_flags where carried); None: no stack
+    pub states: Option<Vec<(i32, Option<u32>)>>,
+    /// its body's kit (the follower's): None -- no body
+    pub kit: Option<&'a mut sim::kit::Kit>,
+    /// the game's stream (newlib's rand: RollTime's draws)
+    pub rand: &'a mut dyn FnMut() -> i32,
 }
 
 /// (lane aibody4) The AI's own target: CAiTarget's words ([`sim::target::Target`]) and its aim bits (func_0060A6A0's
@@ -555,6 +588,74 @@ impl Live {
 }
 
 impl Live {
+    /// (lane ai18) CSealCtrlAi::AttackTick at SensorPreTick's start for the AI at `census` (seal_ai.cpp, OVL2 0x563E10):
+    /// the spray (func_005659E0), the head (`sim::aifire::attack_head`, held by attackhead_record: the stack's bit 2,
+    /// the item, the own target found and held, the DI pool's budget); a let-go (func_00565B80) rolls the trigger times
+    /// on the game's stream and lets the body's kit's trigger go (its weapon state, the aim point dropped and
+    /// GOAL_SHOOT cleared: listed in `attack_unapplied`). Past the head -- the gate (ChooseWeapon, RELOAD/NOAMMO,
+    /// CanAttackTarget, the TARGET/PURSUE push, func_005658D0, the no-shoot test, the cone) then the tail -- refused by
+    /// name: that AI's AttackTick stops (sticky). Returns whether it fired (SensorPreTick's Request1): never here.
+    pub(crate) fn attack_tick(&mut self, census: usize, i: AttackIn) -> Result<bool, String> {
+        if let Some(e) = self.attack_refused.get(&census) {
+            return Err(e.clone());
+        }
+        if i.kit.is_none() {
+            // (no body yet -- the followers are made after the first frames: not sticky, its draws missing)
+            self.attack_nobody += 1;
+            return Err("the AI's body (its kit) not made yet".into());
+        }
+        let r = (|| -> Result<bool, String> {
+            let a = *self.attack.get(&census).ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;
+            let kit = i.kit.ok_or("the AI's body (its kit)")?;
+            let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
+            self.attack.get_mut(&census).unwrap().spray = sp.timer;
+            if sp.fired {
+                self.attack_counts[0] += 1;
+                return Err("func_005659E0's spray (its effects: AUTOFIRE, the wide count, WillFireWeapon) not wired".into());
+            }
+            let states = i.states.ok_or("the AI's state stack")?;
+            let may = sim::aifire::may_attack(&states)?;
+            let tg = self.own_tg(census);
+            let hi = sim::aifire::HeadIn {
+                may_attack: may,
+                item: kit.cur().map(|w| w.id),
+                team_40000: false,
+                ws_one: false,
+                target: tg.valid.then(|| (tg.held(), sim::target::time_since_last_sighting(i.clock, tg.time_lost_sight))),
+                b: self.pool.attack_budget(),
+            };
+            match sim::aifire::attack_head(&hi, 0) {
+                sim::aifire::Head::LetGo(_) => {
+                    let mut t = self.attack[&census].tr;
+                    struct G<'a>(&'a mut dyn FnMut() -> i32);
+                    impl sim::airand::Rand for G<'_> {
+                        fn rand(&mut self) -> i32 {
+                            (self.0)()
+                        }
+                    }
+                    t.roll(&mut G(i.rand));
+                    self.attack.get_mut(&census).unwrap().tr = t;
+                    kit.set_trigger(false);
+                    self.attack_unapplied.insert("func_00565B80's SetWeaponState and func_0060FA90(0) on the AI body, ClearGoal(GOAL_SHOOT)".into());
+                    self.attack_counts[1] += 1;
+                    Ok(false)
+                }
+                sim::aifire::Head::Out => {
+                    self.attack_counts[2] += 1;
+                    Ok(false)
+                }
+                sim::aifire::Head::Gate => {
+                    self.attack_counts[3] += 1;
+                    Err("AttackTick's gate (the target held: ChooseWeapon/RELOAD, CanAttackTarget, the TARGET/PURSUE push and those states' Ticks, func_005658D0, the no-shoot test, SetGoalDir's cone) not written".into())
+                }
+            }
+        })();
+        if let Err(e) = &r {
+            self.attack_refused.insert(census, e.clone());
+        }
+        r
+    }
+
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
     pub(crate) fn valid(&self, ent: u32) -> bool {
         ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
