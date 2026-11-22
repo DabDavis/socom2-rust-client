@@ -587,4 +587,16 @@ impl DeathAnims {
         }
         Ok(anim)
     }
+
+    /// Lane combat3: FindRandomDamageAnim's pick (OVL2, seal_env.cpp) offline, the stance given (the caller's
+    /// [`crate::machine::Body::damage_stance`]): none (`-1`) for an empty list, the one, else `rand() % n` (the online
+    /// re-pick away from 0x3DEDF0/F8/E00 is the network's: not here).
+    pub fn pick_damage(&self, loc: usize, state: usize, rand: &mut dyn FnMut() -> i32) -> i32 {
+        let l = &self.damage[loc][state];
+        match l.len() {
+            0 => -1,
+            1 => l[0],
+            n => l[(rand() % n as i32) as usize],
+        }
+    }
 }

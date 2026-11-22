@@ -1130,6 +1130,35 @@ pub fn next_frame(cx: &crate::machine::Ctx, prev: &Frame, dt: f32, pos: [f32; 3]
     Ok(f)
 }
 
+/// Lane combat3: a dead body's tick (the frames after `machine::Body::die`; held by `tests/fall_record.rs` on
+/// cb-shoot-3 and cb-shoot-1): `m_2e0 = dt`, the throttles none (a dead SEAL's controller drives none: every dead
+/// frame's record agrees), Tick's anim step (`tick_anim`: the death blend run to its end, then held there dead --
+/// SealAnim's state 8, after which Tick returns before the step), Tick_0's eased throttles kept and its step, the
+/// blend-in's run-down (the interpolations before it handed back: the q and r lines'). Not here: the AI's weapon anim kind (its awareness band's func_005604D0, the AI's input --
+/// `take_weapon_kind`), WeaponHitAnim's twitch (a new `die`), PostTick's stance asked on a body off its ground.
+pub fn dead_step(b: &mut crate::machine::Body, cx: &crate::machine::Ctx, dt: f32) -> R<(f32, f32)> {
+    b.m_2e0 = dt;
+    (b.m_244, b.m_240, b.m_23c) = (0.0, 0.0, 0.0);
+    b.tick_anim(cx, &mut StillEnv)?;
+    (b.prevx, b.prevz) = (b.m_244, b.m_240);
+    b.tick0(cx, &mut StillEnv)?;
+    let pre = (b.stack.interp1, b.stack.interp2);
+    b.interp_rundown();
+    Ok(pre)
+}
+
+/// Lane combat3: the frame after `prev` for a dead SEAL ([`dead_step`] on `prev`'s end; `die` already applied to it),
+/// in place, the look and flags as [`next_frame`]'s.
+pub fn dead_frame(cx: &crate::machine::Ctx, prev: &Frame, dt: f32, lod: Lod) -> R<Frame> {
+    let mut b = prev.machine[3].clone().ok_or("the last frame's end not computed")?;
+    let ka = b.clone();
+    let pre = dead_step(&mut b, cx, dt)?;
+    let ph = prev.phases[0].as_ref().ok_or("no place")?;
+    let mut f = frame_of(cx, [ka, b.clone(), b.clone(), b], pre, dt, ph.pos, ph.quat, &AiFirst::default(), lod)?;
+    f.n = prev.n + 1;
+    Ok(f)
+}
+
 /// Lane pworld5: the frame after `prev` for a SEAL whose AI's PreTick answers false (CSealCtrlAi::PreTick, OVL2
 /// 0x56DE10: asleep or dozing -- bits 8/9, SETMODE 0's -- it only hears): CZSealBody::PreTick keeps `m_2e0 = dT`
 /// and returns before the stance (`m_doPostTick` false); Tick returns at its `m_doPostTick` test (`m_f40` 0) and

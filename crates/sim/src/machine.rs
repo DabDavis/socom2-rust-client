@@ -486,6 +486,8 @@ pub struct Draws {
     /// Lane pplayer: past the queue, the draws from this stream (the game's `rand()`: newlib's LCG,
     /// `crate::ai::Lcg`) -- a live run's PickVariant, nothing to check against.
     pub live: Option<crate::ai::Lcg>,
+    /// (lane combat3) draws taken (queue and stream).
+    pub taken: usize,
 }
 
 impl Draws {
@@ -510,6 +512,7 @@ impl Draws {
         }
     }
     fn take(&mut self, kind: i32) -> R<i32> {
+        self.taken += 1;
         if self.queue.is_empty()
             && let Some(l) = self.live.as_mut()
         {
@@ -1224,6 +1227,89 @@ impl Body {
             self.top_mut()?.callback = Some(blend::Callback { func: 5, tfrac: t });
         }
         Ok(())
+    }
+
+    /// Lane combat3: FindRandomDamageAnim's stance (seal_env.cpp): GetStance(false) -- stand, crouch, prone kept,
+    /// any other refused (idle/carry stand, dead and the rest func_0057DBB0's: not written); a stance change's blend
+    /// (17, 19, 25) refused (its fraction picks: not met); `m_desiredState` set to it (the SEAL not idle or carrying).
+    /// Stunned refused.
+    pub fn damage_stance(&mut self, cx: &Ctx) -> R<usize> {
+        let st = self.get_stance(cx, false)?;
+        if !(0..3).contains(&st) {
+            return Err("FindRandomDamageAnim's stance other than stand, crouch, prone: not written");
+        }
+        if [17, 19, 25].iter().any(|&t| self.is_current(cx, t)) {
+            return Err("FindRandomDamageAnim during a stance change's blend: not written");
+        }
+        if self.stunned {
+            return Err("FindRandomDamageAnim stunned: not written");
+        }
+        if !(7..=10).contains(&self.stack.state) {
+            self.desired_state = st;
+        }
+        Ok(st as usize)
+    }
+
+    /// Lane combat3: WeaponHitAnim (OVL2 0x5A2690) on a living SEAL with a damage anim (`ty` != -1, not a death):
+    /// nothing in the fall's anims (0x3DEED0/D8), the carry's, the hang's or a weapon change's, nor on a ladder, a
+    /// carry state or a special set; under a looping top only from the base stances (1, 18, 26); else func_005A2390 --
+    /// ClearToBase, the anim pushed in the body's state, the blend's bits 4 and 2. A carry, a dead top on a living SEAL
+    /// and `m_eb8` (a held entity, not traced) refused. True when pushed.
+    pub fn flinch(&mut self, cx: &Ctx, ty: i32) -> R<bool> {
+        if !self.alive || ty == -1 {
+            return Err("WeaponHitAnim's flinch asked of a dead SEAL or with no anim");
+        }
+        let tt = |n: &str| match cx.t(n) {
+            -2 => Err("an anim type static WeaponHitAnim tests not among InitializeAnimNames'"),
+            t => Ok(t),
+        };
+        if self.fall.carry {
+            return Err("WeaponHitAnim with a carry (the homing let go): not written");
+        }
+        if self.is_current(cx, tt("EED0")?) || self.is_current(cx, tt("EED8")?) {
+            return Ok(false);
+        }
+        let st = self.stack.state;
+        for n in ["EE08", "EE20", "EE48", "EE40", "EE18", "EE30", "EE38"] {
+            if self.is_current(cx, tt(n)?) {
+                return Ok(false);
+            }
+        }
+        if st == 9 || st == 10 {
+            return Ok(false);
+        }
+        if self.top()?.state == 8 {
+            return Err("a living SEAL's dead top blend hit (the twitch window): not written");
+        }
+        if self.is_changing_weapons(cx, true)? {
+            return Ok(false);
+        }
+        for n in ["EDF0", "EDF8", "EE00"] {
+            if self.is_current(cx, tt(n)?) {
+                return Ok(false);
+            }
+        }
+        if st == 5 || st == 9 || self.animset & (4 | 16) != 0 {
+            // (0x44D400 is not among the k line's sets: 4 is 0x44D3F8 -- refused below if met)
+            if self.animset & 4 != 0 {
+                return Err("WeaponHitAnim under the 0x44D3F8 set (the test is 0x44D400's): not written");
+            }
+            return Ok(false);
+        }
+        if self.top()?.flags & blend::flag::LOOPED != 0 && !(self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26)) {
+            return Ok(false);
+        }
+        // func_005A2390
+        if self.stack.state == 8 {
+            return Ok(false);
+        }
+        self.clear_to_base(cx, false)?;
+        if !self.push(cx, ty, self.stack.state, false)? {
+            // (a refused push hands the old top back: its bits set all the same)
+            return Err("func_005A2390's push refused (the old top's bits set): not written");
+        }
+        self.top_mut()?.flags |= 4 | 2;
+        Ok(true)
     }
 
     /// `ClearStack(count, prone)`: popped down to `count`, twelve at most; the top's control

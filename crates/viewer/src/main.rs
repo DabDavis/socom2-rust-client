@@ -496,6 +496,26 @@ impl Scene {
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz);
         }
+        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
+        // stream); the body ticks on dead from the next frame
+        if let Some(cb) = self.combat.as_mut() {
+            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
+            cb.fallen = cb.deaths.len();
+            for (i, anim) in new {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let r = anim.and_then(|a| {
+                    let mut mz = self.mz.take().unwrap();
+                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
+                    self.mz = Some(mz);
+                    r
+                });
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(()) => eprintln!("[combat] {n}: falls"),
+                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
+                }
+            }
+        }
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
             let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);

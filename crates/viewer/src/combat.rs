@@ -66,6 +66,8 @@ pub struct Combat {
     pub unperturbed: u32,
     /// The deaths so far.
     pub deaths: Vec<Death>,
+    /// (lane combat3) the deaths whose body has been given its fall (`Scene::ai_body_die`).
+    pub fallen: usize,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
     /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
@@ -142,6 +144,7 @@ impl Combat {
             pending: vec![],
             unperturbed: 0,
             deaths: vec![],
+            fallen: 0,
             noises: vec![],
             death_anims: animsets.and_then(|a| {
                 let r = gamez::chars::read_rdr(files, b"damanim.rdr")?;
@@ -415,7 +418,7 @@ impl Combat {
                                 (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
                             };
                             eprintln!(
-                                "[combat] {name}: death anim {anim:?}, killed by {:?} -- the body's fall not played (func_005A2490's push and the dead body's tick: not held), it holds its pose",
+                                "[combat] {name}: death anim {anim:?}, killed by {:?}",
                                 o.killed_by
                             );
                             self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });

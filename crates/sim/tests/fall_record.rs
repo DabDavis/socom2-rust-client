@@ -77,7 +77,7 @@ fn fall_record() {
     let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
     let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
     let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
-    let mut twitches = 0;
+    let (mut twitches, mut kinds) = (0, 0);
     let (mut posed_n, mut posed_same, mut pose_ok, mut pose_neg) = (0, 0, true, 0);
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
     let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
@@ -191,28 +191,16 @@ fn fall_record() {
                     }
                 }
                 b = ka.clone();
-                b.m_2e0 = dt(f);
-                // the throttles Tick_0 keeps (prevx/prevz = m_244/m_240): the controller's -- a dead SEAL's AI drives none;
-                // the record's kb shows what Tick_0 kept
-                if let Some(k) = &f.machine[1] {
-                    (b.m_244, b.m_240) = (k.prevx, k.prevz);
-                }
                 // the AI's weapon anim kind (its Tick's: the awareness band's func_005604D0 -- the AI's input, the
                 // record's kb), taken as aipose's next_frame does
                 if let Some(w) = f.machine[1].as_ref().map(|k| k.weapon_id).filter(|&w| w != b.weapon_id) {
                     sim::aipose::take_weapon_kind(&mut b, &cx, w).unwrap();
+                    kinds += 1;
                 }
-                let step = |b: &mut sim::machine::Body| -> Result<(), &'static str> {
-                    b.tick_anim(&cx, &mut sim::aipose::StillEnv)?;
-                    // Tick_0: the eased throttles kept, then the step
-                    (b.prevx, b.prevz) = (b.m_244, b.m_240);
-                    b.tick0(&cx, &mut sim::aipose::StillEnv)
-                };
-                if let Err(e) = step(&mut b) {
+                if let Err(e) = sim::aipose::dead_step(&mut b, &cx, dt(f)) {
                     println!("  SEAL {id} frame {}: refused {e}", f.n);
                     break;
                 }
-                b.interp_rundown();
                 if let (Some(c), Some(d)) = (&f.machine[2], &f.machine[3])
                     && c.desired_state != d.desired_state
                 {
@@ -260,7 +248,7 @@ fn fall_record() {
             }
         }
     }
-    println!("{deaths} deaths, {pushed} pushes bit for bit, {twitches} twitches, {held} of {frames} dead frames; controls {neg:?}");
+    println!("{deaths} deaths, {pushed} pushes bit for bit, {twitches} twitches, {kinds} weapon kinds taken (the AI's), {held} of {frames} dead frames; controls {neg:?}");
     assert!(deaths > 0);
     assert_eq!(pushed, deaths);
     assert_eq!(held, frames);
