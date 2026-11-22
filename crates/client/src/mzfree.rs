@@ -28,6 +28,37 @@ pub const AI_CMDS: [&str; 34] = [
     "STOPALL", "TEAM", "TURRET", "VALVE", "WAIT",
 ];
 
+/// Lane pworld5: the core set's ids past the core's own table (`ui::zanim::cmd_name`) -- the systems' AddCmd calls in
+/// the game's start-up order (seal_create.cpp's RESET_BODY_PARTS 0x3b, BODY_FALL_ON_MATERIAL_SOUND; zcam_main.cpp's
+/// six from DYNAMICS_RELEASE_CAMERA 0x40; camera.cpp's CAMERA_3RD_PERSON, CAMERA_SHAKE; fts_player.cpp's three from
+/// PLAYER_INDOORS 0x48; node_world.cpp's WIND 0x4b; fts_mission.cpp's HUD set from HUD_ON 0x4c). A name is listed only
+/// where the decomp's order puts it AND, where rec24a ran the id, its `[fe] C` lines name it so (10 of them:
+/// `tests/mzfree_ids.rs`); 0x3e/0x3f and the HUD set past 0x53 are not placed (unlisted: their commands refused).
+pub const REGISTERED: [(u16, &str); 22] = [
+    (0x3b, "RESET_BODY_PARTS"),
+    (0x3c, "BODY_FALL_ON_MATERIAL_SOUND"),
+    (0x40, "DYNAMICS_RELEASE_CAMERA"),
+    (0x41, "DYNAMICS_ACQUIRE_CAMERA"),
+    (0x42, "CAMERA_INDOORS"),
+    (0x43, "SET_CAMERA_REGION_TEST"),
+    (0x44, "GET_CAMERA_REGION_TEST"),
+    (0x45, "CAMERA_PARAMS"),
+    (0x46, "CAMERA_3RD_PERSON"),
+    (0x47, "CAMERA_SHAKE"),
+    (0x48, "PLAYER_INDOORS"),
+    (0x49, "PLAYER_CONTROLS"),
+    (0x4a, "IS_PLAYER_NODE"),
+    (0x4b, "WIND"),
+    (0x4c, "HUD_ON"),
+    (0x4d, "HUD_OFF"),
+    (0x4e, "HUD_LETTERBOX_ON"),
+    (0x4f, "HUD_LETTERBOX_OFF"),
+    (0x50, "HUD_TRIGGER_MISSION_CAM"),
+    (0x51, "HUD_START_DEFUSE_TIMER"),
+    (0x52, "HUD_STOP_DEFUSE_TIMER"),
+    (0x53, "HUD_TRIGGER_POPUP"),
+];
+
 /// An AI command's name by id (`None`: not the ai set's).
 pub fn ai_cmd(ty: u16) -> Option<&'static str> {
     (ty >> 8 == 2 && ty & 0xFF != 0).then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied()).flatten()
@@ -55,6 +86,9 @@ pub struct Free {
     /// the walks run, and the anims that started running at each (the mission's events)
     pub walks: u32,
     pub events: Vec<(u32, String)>,
+    /// Lane pworld5: the player body's `m_inside` as its tick left it (PLAYER_INDOORS' answer), the caller's each frame
+    /// (`None`: the player not ticked -- the command refused).
+    pub player_inside: Option<bool>,
 }
 
 impl MHost<'_> {
@@ -73,7 +107,15 @@ impl MHost<'_> {
 
     /// A command a record fed, with no record: refused (the anim holds there).
     pub(crate) fn free_cmd(&mut self, z: &mut Zanim, ty: u16, _pc: Option<usize>, _dt: Option<&mut f32>) -> bool {
-        let name = ai_cmd(ty).map(|n| format!("ai::{n}")).or_else(|| ui::zanim::cmd_name(ty).map(str::to_string)).unwrap_or(format!("{ty:#x}"));
+        let name = ai_cmd(ty)
+            .map(|n| format!("ai::{n}"))
+            .or_else(|| ui::zanim::cmd_name(ty).map(str::to_string))
+            .or_else(|| REGISTERED.iter().find(|x| x.0 == ty).map(|x| x.1.to_string()))
+            .unwrap_or(format!("{ty:#x}"));
+        let name = match (std::env::var_os("PW_REFUSED_ANIM"), z.cur_cmd()) {
+            (Some(_), Some((a, _, _))) => format!("{name} ({})", a.split('#').next().unwrap_or(&a)),
+            _ => name,
+        };
         let why = if ai_cmd(ty).is_some() { "the AI's command (sim::ai does not run it record-free)" } else { "a record fed it: not computed here" };
         z.refused.get_or_insert(format!("{name}: {why}"));
         false
@@ -88,6 +130,9 @@ impl crate::mzanim::Mission {
     pub fn start_free(&mut self, seals: Vec<FreeSeal>, maps: sim::aimap::AiMaps, rand: u64) {
         for (k, n) in AI_CMDS.iter().enumerate() {
             self.cmd_names.entry(0x201 + k as u16).or_insert_with(|| n.to_string());
+        }
+        for (t, n) in REGISTERED {
+            self.cmd_names.entry(t).or_insert_with(|| n.to_string());
         }
         self.aimaps.get_or_insert(maps);
         self.ps.rand.state = rand;

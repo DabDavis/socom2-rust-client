@@ -39,6 +39,7 @@
 //! vertex colour, Gouraud, fog and blend as the GS has them); `--no-texmgr` runs without the
 //! manager (a draw samples GS memory as it stands where Read's TEX0 points: mostly nothing).
 
+mod aibody;
 mod chars;
 mod fe;
 mod hud;
@@ -96,6 +97,8 @@ struct Scene {
     /// The mission's ZAnim (lane M9: client::mzanim), the record's walks, the next to run, and
     /// the post effect's colour its tick left for the frame (mode, rgba, the register's halves).
     mz: Option<client::mzanim::Mission>,
+    /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
+    ai_bodies: Option<aibody::Bodies>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -161,6 +164,7 @@ impl Scene {
             ripples: None,
             rec_has_wt: false,
             mz: None,
+            ai_bodies: None,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -1791,6 +1795,8 @@ fn main() {
                 match s.computed_start(&db, seed) {
                     Ok((seals, aim, _, teams, rand)) => {
                         s.mission_start(None, &seals, &[], &crew);
+                        // lane pworld5: each AI SEAL's first frame computed from its creation and posed
+                        s.ai_bodies_start(1.0 / 60.0);
                         // lane pworld3: the mission's ZAnim with no record (PW_WORLD=0: not run)
                         if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
                             s.world_start(&db, &seals, &teams, rand);

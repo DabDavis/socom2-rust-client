@@ -1,0 +1,184 @@
+//! Lane pworld5: the `--mission` AI SEALs' bodies with no record -- each AI SEAL's first frame computed from its
+//! creation (`sim::aipose::first_frame`: BindAnimSet's stand, the anim step, the kit's first frame, the pose to
+//! OrientParts and the tilt; held bit for bit on pw2a by `tests/aipose_stacks.rs`) and posed onto its node tree;
+//! then each frame the body ticked on as far as computed (`sim::aipose::next_frame` / `asleep_frame`), refused per
+//! SEAL where not.
+//!
+//! The AI's inputs are not computed here (lane ai's), said where used: the weapon anim kind func_005605A0 draws
+//! (none taken: the navy SEALs' kind 1 not taken, their stand the kind 0's), ScanTick's head look (none: the
+//! terrorists' heads not turned), and after the first frame the AI's PreTick answer (awake or asleep: SETMODE's
+//! bits) and whether the AI turns or moves the body; UpdateLODFlags' flags (the camera SEAL's: the node's
+//! Rendered(2), the distance, the AI's sleep bits) are the world's. With none of them given, a SEAL's body holds its
+//! first frame and its refusal is said once.
+
+use crate::Scene;
+
+pub(crate) struct Body {
+    child: usize,
+    name: String,
+    prev: sim::record::Frame,
+    parts: sim::pose::Parts,
+    refused: Option<String>,
+}
+
+pub(crate) struct Bodies {
+    sets: gamez::animset::AnimSets,
+    types: std::collections::HashMap<String, i32>,
+    tables: sim::pose::LookTables,
+    vu0: sim::body::Vu0,
+    consts: (f32, f32, [f32; 4], [f32; 2], f32),
+    pub(crate) seals: Vec<Body>,
+    frames: usize,
+}
+
+/// What the AI hands a SEAL's body on a frame after the first (the AI's, lane ai's): its PreTick's answer, the
+/// flags UpdateLODFlags set, the inputs of [`sim::aipose::AiFirst`]. `None`: not computed (the body refused).
+#[allow(dead_code)]
+pub(crate) struct AiFrame {
+    pub awake: bool,
+    pub lod: sim::aipose::Lod,
+    pub ai: sim::aipose::AiFirst,
+}
+
+fn ctx<'a>(b: &'a Bodies, motion: &'a gamez::motion::Motion, set: usize) -> sim::machine::Ctx<'a> {
+    let (slack, slack_t, ease, water, step_height) = b.consts;
+    sim::machine::Ctx {
+        motion,
+        sets: &b.sets,
+        set,
+        moves: b.sets.move_blends(set, motion, b.types["CrouchStrafeLeft"]),
+        types: b.types.clone(),
+        slack,
+        slack_t,
+        ease,
+        water,
+        step_height,
+        picks: Default::default(),
+        draws: Default::default(),
+    }
+}
+
+impl Scene {
+    /// Each AI SEAL made at the mission's start (`mission_start` with no record) given its computed first frame.
+    pub(crate) fn ai_bodies_start(&mut self, dt: f32) {
+        let r: Result<(), String> = (|| {
+            let builtin = client::seals::anim_type_names(&self.ovl).ok_or("the anim type names")?;
+            let ch = self.chars.as_ref().ok_or("no characters")?;
+            let motion = ch.cast.motion.as_ref().ok_or("no motion")?;
+            let mut sets = gamez::animset::AnimSets::load(&mut self.files, &builtin, motion).ok_or("animset.rdr")?;
+            let types = sim::kit::item_variants(&mut sets, &self.ovl.zsealetc)?;
+            let mut vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("VU0")?;
+            let tables = sim::pose::LookTables::from_overlay(&self.ovl.zsealetc, &mut vu0).ok_or("the look tables")?;
+            let rd = |a: u32| self.ovl.ftscore.at(a, 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
+            let (ease, water) = sim::machine::dynamics(&mut self.files).ok_or("dynamics.rdr")?;
+            let dy = sim::step::dynamics(&mut self.files).ok_or("dynamics.rdr")?;
+            let consts = (rd(0x3F3428), rd(0x3F3420), ease, water, dy.step_height);
+            self.ai_bodies = Some(Bodies { sets, types, tables, vu0, consts, seals: vec![], frames: 1 });
+            Ok(())
+        })();
+        if let Err(e) = r {
+            eprintln!("[pw] the AI SEALs' first frame not computed: {e}");
+            return;
+        }
+        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
+        let motion = ch.cast.motion.clone().unwrap();
+        let gear = sim::pose::gear_of(&ch.cast.chars);
+        let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
+        let (mut posed, mut refused) = (0, 0);
+        for k in 0..ch.seals.len() {
+            let (child, ty, ctl) = {
+                let p = &ch.seals[k].0;
+                (p.child, p.seal.ty, p.seal.control)
+            };
+            if ctl != gamez::chars::Control::Ai {
+                continue;
+            }
+            let name = world.tree.children.get(child).map(|n| String::from_utf8_lossy(&n.name).into_owned()).unwrap_or_default();
+            let node = world.tree.children[child].matrix();
+            let r: Result<(sim::record::Frame, sim::pose::Parts, usize), String> = (|| {
+                // the SEAL as made and bound at the unit matrix (the parts' frame), as the creation leaves it
+                let made = ch.cast.make(&mut self.engine.assets, world, ty, name.as_bytes(), gamez::chars::Control::Ai, &unit).ok_or("not made")?;
+                let mut bound = made.clone();
+                bound.orient_bind(&motion, false).ok_or("the bind")?;
+                let kit: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
+                let mut start = sim::aipose::created_parts(&made, &bound, false);
+                sim::aipose::kit_first_frame(&mut start, &made.items, &kit, gear)?;
+                let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+                let cx = ctx(b, &motion, set);
+                let quat = sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0;
+                let pos = [node[12], node[13], node[14]];
+                let fr = sim::aipose::first_frame(&cx, dt, pos, quat, &sim::aipose::AiFirst::default())?;
+                let inp = sim::aipose::Inputs { motion: &motion, tables: &b.tables, prone: sim::aipose::prone_script(&b.sets, &motion) };
+                let rep = sim::aipose::run_first_free(&fr, &b.types, &inp, &mut b.vu0, &start);
+                let pd = rep.parts_d.get(&fr.n).cloned().ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
+                let p = &mut ch.seals[k].0;
+                let n = sim::aipose::pose_seal(&mut p.seal, &pd);
+                Ok((fr, pd, n))
+            })();
+            match r {
+                Ok((prev, parts, n)) => {
+                    let p = &ch.seals[k].0;
+                    let mut nd = p.seal.node.clone();
+                    nd.set_matrix(&node);
+                    world.tree.children[child] = nd;
+                    for (i, m) in p.seal.palette().into_iter().enumerate() {
+                        self.pipe.chars.palettes.insert((child, i as u32), m);
+                    }
+                    posed += 1;
+                    eprintln!("[pw] {name}: its first frame computed and posed ({n} part nodes)");
+                    b.seals.push(Body { child, name, prev, parts, refused: None });
+                }
+                Err(e) => {
+                    refused += 1;
+                    eprintln!("[pw] {name}: its first frame refused: {e} (the creation pose kept)");
+                }
+            }
+        }
+        eprintln!(
+            "[pw] the AI SEALs' first frame: {posed} posed, {refused} refused -- the AI's draws not taken (the navy SEALs' weapon kind 1 and its weighted script, the terrorists' head look: lane ai's): their stand the kind 0's, heads ahead"
+        );
+    }
+
+    /// A frame of the AI SEALs' bodies at `dt`: each ticked on from its last frame when the AI's frame is known
+    /// (`ai`: by the SEAL's name; `None` -- the AI not run -- refuses the SEAL, its body holding where it is).
+    pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Option<AiFrame>) {
+        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
+        b.frames += 1;
+        let motion = ch.cast.motion.clone().unwrap();
+        let mut seals = std::mem::take(&mut b.seals);
+        for s in seals.iter_mut().filter(|s| s.refused.is_none()) {
+            let r: Result<bool, String> = (|| {
+                let f = ai(&s.name).ok_or("the AI's frame (its PreTick's answer, the LOD flags, its turn) not computed: the body held at its last frame")?;
+                if !f.awake {
+                    s.prev = sim::aipose::asleep_frame(&s.prev, dt)?;
+                    return Ok(false);
+                }
+                let k = ch.seals.iter().position(|(p, _, _)| p.child == s.child).ok_or("its SEAL gone")?;
+                let ty = ch.seals[k].0.seal.ty;
+                let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+                let cx = ctx(b, &motion, set);
+                let ph = s.prev.phases[0].as_ref().ok_or("no place")?;
+                let nf = sim::aipose::next_frame(&cx, &s.prev, dt, ph.pos, ph.quat, &f.ai, f.lod)?;
+                let inp = sim::aipose::Inputs { motion: &motion, tables: &b.tables, prone: sim::aipose::prone_script(&b.sets, &motion) };
+                let rep = sim::aipose::run_next_free(&s.prev, std::slice::from_ref(&nf), &b.types, &inp, &mut b.vu0, &s.parts);
+                let pd = rep.parts_d.get(&nf.n).cloned().ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
+                sim::aipose::pose_seal(&mut ch.seals[k].0.seal, &pd);
+                let node = world.tree.children[s.child].matrix();
+                let mut nd = ch.seals[k].0.seal.node.clone();
+                nd.set_matrix(&node);
+                world.tree.children[s.child] = nd;
+                for (i, m) in ch.seals[k].0.seal.palette().into_iter().enumerate() {
+                    self.pipe.chars.palettes.insert((s.child, i as u32), m);
+                }
+                s.parts = pd;
+                s.prev = nf;
+                Ok(true)
+            })();
+            if let Err(e) = r {
+                eprintln!("[pw] {} frame {}: the body refused: {e}", s.name, b.frames);
+                s.refused = Some(e);
+            }
+        }
+        b.seals = seals;
+    }
+}
