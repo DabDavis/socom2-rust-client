@@ -17,6 +17,7 @@ pub mod draw;
 pub mod equip;
 pub mod exec;
 pub mod fe;
+pub mod hud;
 pub mod font;
 pub mod loc;
 pub mod menu;
