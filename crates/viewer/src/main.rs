@@ -2376,7 +2376,7 @@ fn main() {
             }
             // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
             // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
-            // stick walks on while it is farther than 150 units and in front, R1 tapped while within 1.5 degrees
+            // stick walks on while it is farther than 150 units and in front, R1 held in bursts while within 3 degrees
             if shoot_pad
                 && !popup_up
                 && let (Some(cb), Some(f), Some(w)) = (s.combat.as_ref(), s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
@@ -2393,13 +2393,20 @@ fn main() {
                 if let Some((tx, tz)) = near {
                     let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
                     let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
-                    pad.raw[2] = (128.0 - (err * 6.0).clamp(-118.0, 118.0)) as u8;
+                    // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
+                    let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
+                    pad.raw[2] = (128.0 - dev) as u8;
                     if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 {
                         pad.raw[1] = 0;
                     }
                     shoot_frames += 1;
-                    if err.abs() < 1.5 && shoot_frames % 12 < 3 {
+                    // R1 held 8 frames of 20 (the weapon raised by the first press, the round once the aim is within
+                    // func_005DEE90's 0.9)
+                    if err.abs() < 3.0 && shoot_frames % 20 < 8 {
                         pad.down[10] = true;
+                    }
+                    if shoot_frames % 120 == 0 {
+                        eprintln!("[combat] pad: the nearest enemy at {:.0} units, {err:.1} degrees off", (tx * tx + tz * tz).sqrt());
                     }
                 }
             }
