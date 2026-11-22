@@ -75,7 +75,7 @@ impl Scene {
                 });
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
                 let ai_params = rates.get(s.name.as_bytes()).copied();
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params }
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true }
             })
             .collect();
         let n = free.len();
