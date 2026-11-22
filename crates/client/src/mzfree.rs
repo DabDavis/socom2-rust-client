@@ -333,6 +333,10 @@ pub struct Free {
     pub player_inside: Option<bool>,
     /// Lane ai8: the follow (CAiSFollow::Tick up to its steps) of the AIs following the player
     pub follow: FollowFree,
+    /// lane aistate2: ai::snooze_time (data_0066AFF0: InitAi's -2.0) and aiEnabled as the caller gives it each frame (the
+    /// film's SetAiEnabled: `Film::ai_enabled`)
+    pub snooze_time: f32,
+    pub ai_enabled: bool,
 }
 
 /// Lane ai8: what the follow reads of its master, the player (`Free::player_moved`), and each follower's state.
@@ -355,6 +359,8 @@ impl Free {
     /// The AI task commands run from here on (lane ai4): every non-player SEAL a controller as CSealCtrlAi's
     /// constructor leaves it (its state stack not computed: INSTATE refuses, SetAiMode refuses the controller).
     pub fn set_ai(&mut self, c: sim::aitask::Consts) {
+        // lane aistate2: InitAi's data_0066AFF0 = -2.0 (ai::snooze_time: the first snooze pass ~3 s in)
+        self.snooze_time = -2.0;
         // lane ai6: the creation's PopAll (an empty stack, `sim::aitask::Ctl::created_stack`'s words); a Navy SEAL's
         // FOLLOW (CSealUnit::Tick's m_a1 chain: IssueCommand(4) -- the chain's trigger not run here, its push held on
         // every Navy AI SEAL of five m51 records, tests/ai_created) pushed here, before the first walk; anyone else's
@@ -458,6 +464,14 @@ impl Free {
     /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
     pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         let Some(c) = self.ai_consts else { return };
+        // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
+        if self.ai_enabled {
+            self.snooze_time += dt;
+            if !(self.snooze_time <= 1.0) {
+                self.snooze_time = 0.0;
+                self.snooze_check();
+            }
+        }
         for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             let Some(k) = self.ctls[i].as_mut() else { continue };
@@ -514,6 +528,53 @@ impl Free {
             }
         }
         self.apply_seq(z);
+    }
+
+    /// Lane aistate2: the snoozer's pass (CSealCtrlAi::PreTick(float, void *), seal_sensors.cpp: the "ai_pre_tick" task,
+    /// before the AIs' Ticks, once snooze_time passes snooze_rate offline; `sim::snooze::pass`, held by lane sense's
+    /// snooze_record) as far as it is decided without what is not computed here. The pass reads the player's target list,
+    /// its visibility of each AI and its view cone (lane sense3's sightings: not on master), and theMission's
+    /// m_ai_active_limit / m_ai_unsnoozable_limit (not read here) -- but only for a candidate: an awake AI (bits 8 and 9
+    /// clear) outside both bands (XZ within 400 and -100..300 in height of the player and of squad 3's leader) or a
+    /// dozing one beyond 200 of both. With none the pass answers nothing (`awake` and `snoozing` empty: no
+    /// SetSnoozing), whatever those inputs. So at each pass (snooze_time from InitAi's -2 past snooze_rate 1.0: the
+    /// first ~3 s in, then each second) every controller that could be a candidate is refused with the reason, and the others go on; the target list is taken as every AI
+    /// SEAL (a superset: an AI not on it is no candidate). The leader is squad 3's first SEAL (InitalizeSealUnit's
+    /// bit 3, the entity order: `sim::aitask::sp_unit_of`). A pass whose answer is computed lands with lane sense3.
+    fn snooze_check(&mut self) {
+        let Some((player, _, _)) = self.follow.master else { return };
+        // (the player's place is its tick's; an AI stands where it was made: none moves yet)
+        let leader = self.seals.iter().find(|s| sim::aitask::sp_unit_of(s.team) == 3).map(|s| if s.player { player } else { s.pos });
+        let band = |c: [f32; 3], p: [f32; 3]| {
+            let (dx, dy, dz) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+            !(dy < sim::snooze::MIN_DY) && !(dy > sim::snooze::MAX_DY) && dx * dx + dz * dz < sim::snooze::SLEEP_RADIUS_SQ
+        };
+        let near = |c: [f32; 3], p: [f32; 3]| {
+            let (dx, dz) = (p[0] - c[0], p[2] - c[2]);
+            dx * dx + dz * dz <= sim::snooze::WAKEUP_RADIUS_SQ
+        };
+        for i in 0..self.ctls.len() {
+            let Some(pos) = self.seals.get(i).map(|s| s.pos) else { continue };
+            let Some(k) = self.ctls[i].as_mut() else { continue };
+            if k.refused.is_some() {
+                continue;
+            }
+            let candidate = if !k.asleep && !k.snoozing {
+                !(band(player, pos) || leader.is_some_and(|l| band(l, pos)))
+            } else if k.snoozing {
+                !(near(player, pos) || leader.is_some_and(|l| near(l, pos)))
+            } else {
+                false
+            };
+            if candidate {
+                k.refused.get_or_insert(
+                    "CSealCtrlAi::PreTick's snooze pass: a candidate (outside the player's and the leader's bands) -- the \
+                     player's visibility of it and view cone (lane sense3's sightings) and the mission's AI limits not \
+                     computed"
+                        .into(),
+                );
+            }
+        }
     }
 
     /// Lane ai4: a SEAL's AI awake as the task commands left it (SETMODE's / COMM's / PARAM's SetSleeping: 0x264's
@@ -732,6 +793,7 @@ impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
     pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         if let Some(f) = self.free.as_mut() {
+            f.ai_enabled = self.film.as_ref().is_none_or(|m| m.ai_enabled);
             f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense);
         }
     }
