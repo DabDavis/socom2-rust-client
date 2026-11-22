@@ -655,6 +655,12 @@ impl Ctl {
     /// off, its own words (the follow's tick's)); no script response (the follow's GetScriptResponse is the base's 0);
     /// func_005F7470's words. Returns whether it was pushed; `None` refused (the reason kept).
     pub fn push_state(&mut self, c: &Consts, state: i32, flags: u32, alive: Option<bool>) -> Option<bool> {
+        self.push_state_on(c, state, flags, alive, None)
+    }
+
+    /// Lane ai27: [`Ctl::push_state`] with func_0054F6E0's answer for SIGNAL_0's SetAiMode(1) (a state that keeps mode
+    /// 1: the rush).
+    pub fn push_state_on(&mut self, c: &Consts, state: i32, flags: u32, alive: Option<bool>, on_top: Option<bool>) -> Option<bool> {
         use crate::stack;
         if self.refused.is_some() {
             return None;
@@ -703,7 +709,7 @@ impl Ctl {
                 return Some(false);
             }
         }
-        self.stack_push(c, state, None)
+        self.stack_push(c, state, on_top)
     }
 
     /// Lane ai22: CSealCtrlAi::AttackTick's `PushAiState(AI_STATE_TARGET, 0)` once CanPushAiState allowed it (the
@@ -2285,8 +2291,10 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
             match kind {
                 0 => {
                     let bits = h.stance_bits(d);
+                    // (lane ai27) func_0054F6E0 for SIGNAL_0's SetAiMode(1): asked only where the state keeps mode 1
+                    let top = if state as i32 == crate::stack::RUSH { h.on_top(d) } else { None };
                     let ai = h.ctl(d).unwrap();
-                    let pushed = ai.push_state(c, state as i32, 8, alive) == Some(true);
+                    let pushed = ai.push_state_on(c, state as i32, 8, alive, top) == Some(true);
                     if pushed
                         && let Some(k) = ai.script.as_mut()
                         && let Some(cv) = k.covered.as_mut()

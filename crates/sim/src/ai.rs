@@ -443,6 +443,9 @@ pub struct LegOut {
 /// point, a recursion), the facing past the leg's end where only the AI map can say (GetLocationDelta /
 /// CanTravelLine), the side step (func_005698A0: rand). The gates before -- planning, the actions,
 /// the ladder, the line walk's block and the alert -- are the caller's to have passed.
+/// lane ai27: the walk's refusal for a side step pick not given (the caller may draw it and walk again)
+pub const STRAFE_PICK: &str = "the side step's pick (func_005698A0: rand)";
+
 pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'static str> {
     let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 };
     let (fx, fz) = normalize_xz(i.face[0], i.face[1]);
@@ -533,7 +536,7 @@ pub fn path_follow_leg(c: &Consts, i: &LegIn, dt: f32) -> Result<LegOut, &'stati
         // record's value, held to the forms the function can make), the time restarted
         if !(i.leg_len - leg_done <= c.strafe_end) {
             if !(strafe_time <= c.strafe_wait) {
-                let pick = i.strafe_pick.ok_or("the side step's pick (func_005698A0: rand)")?;
+                let pick = i.strafe_pick.ok_or(STRAFE_PICK)?;
                 let side = if strafe_val >= 0.0 { 1.0f32 } else { -1.0 };
                 let ok = if strafe_val == 0.0 {
                     pick == c.strafe_hi || pick == -c.strafe_hi

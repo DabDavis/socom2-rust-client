@@ -1257,7 +1257,7 @@ impl Free {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                                 k.refused.get_or_insert(e);
                             }
                         } else {
@@ -1383,7 +1383,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                             k.refused.get_or_insert(e);
                         }
                     } else if k.refused.is_none() && navy {
@@ -1440,7 +1440,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -1529,7 +1529,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RUSH)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -1988,6 +1988,7 @@ fn goto_frame(
     aware: Option<f32>,
     vehicles: Option<usize>,
     dt: f32,
+    rand: &mut dyn FnMut() -> i32,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the AI's frame: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -2043,7 +2044,9 @@ fn goto_frame(
         })
     };
     let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles };
+    let rc = std::cell::RefCell::new(rand);
+    let draw = || (rc.borrow_mut())();
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw) };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
