@@ -468,7 +468,21 @@ impl Scene {
             if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
                 f.player_inside = p.player.inside;
             }
+            // lane ai8: what the followers' Ticks read of the player this frame
+            let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+            if let (Some(m), Some(r)) = (self.mz.as_mut(), row2)
+                && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+            {
+                f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
+            }
             self.world_tick(dt, last);
+            // lane ai8: the player's PostTick (UpdateAiMapLoc: its cell, the snake path its followers lay their goals
+            // beside) after the AIs' Ticks
+            if let Some(m) = self.mz.as_mut()
+                && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+            {
+                f.player_moved(maps, p.player.pos);
+            }
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());

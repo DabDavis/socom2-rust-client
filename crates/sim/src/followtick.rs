@@ -249,3 +249,69 @@ pub fn front(c: &Consts, maps: &AiMaps, s: &mut State, snake: &mut Snake, i: &In
     }
     Ok(Front::Goal { close, near, in_path })
 }
+
+/// `func_005EB910(formation, slot, cells)` (seal_unit.cpp): a formation slot's cell offset -- formation 2 a single
+/// file straight back from the first cell (s_fileStart 1), any other the staggered column. `None` past the 8 slots.
+pub fn formation_cells(formation: i32, slot: usize) -> Option<[i32; 2]> {
+    const STAGGER: [[i32; 2]; 8] = [[2, 2], [3, -2], [4, -3], [5, -2], [6, 3], [7, 5], [8, -4], [9, -5]];
+    if slot >= 8 {
+        return None;
+    }
+    Some(if formation == 2 { [1 + slot as i32, 0] } else { STAGGER[slot] })
+}
+
+/// A master's follow parameters (CZSealBody 0x4dc-0x51c) as `UpdateFollowParams` keeps them: the formation's
+/// direction, the saved one, its clock.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Params {
+    pub formation_dir: [f32; 3],
+    pub saved_dir: [f32; 3],
+    pub saved_valid: bool,
+    pub clock: i32,
+    /// m_follow_params_are_current (InvalidateFollowParams clears it each frame)
+    pub current: bool,
+}
+
+impl Params {
+    /// `CZSealBody::UpdateFollowParams(dT)` (OVL2 0x5FC970) once a frame: the SEAL's flat heading (the node
+    /// matrix's row 2 negated, y zeroed, normalised) -- or its flat velocity once that has pointed within the dot
+    /// threshold (0.82) of the heading, above the speed threshold (800 squared), for 2000 ms -- or the saved one.
+    /// The thresholds are the function's static initialisers (seal_aifollow.cpp). True when it ran (the caller
+    /// then makes SetSnakePathUpdate(true, 75) on the master's snake).
+    pub fn update(&mut self, vel_w: [f32; 3], row2: [f32; 3], dt: f32) -> bool {
+        if self.current {
+            return false;
+        }
+        let vel = [vel_w[0], 0.0, vel_w[2]];
+        let (dir, _) = normalize([-row2[0], 0.0, -row2[2]]);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut keep = true;
+        if dot(vel, vel) > 800.0 {
+            let (v, _) = normalize(vel);
+            if dot(dir, v) > 0.82 {
+                self.clock += (1000.0 * dt) as i32;
+                if self.clock > 2000 {
+                    let (v2, _) = normalize(v);
+                    keep = false;
+                    self.formation_dir = v2;
+                    self.saved_dir = v2;
+                }
+            } else {
+                self.clock = 0;
+            }
+        } else {
+            self.clock = 0;
+        }
+        if keep {
+            if self.saved_valid {
+                self.formation_dir = self.saved_dir;
+            } else {
+                self.formation_dir = dir;
+                self.saved_dir = dir;
+            }
+        }
+        self.saved_valid = true;
+        self.current = true;
+        true
+    }
+}

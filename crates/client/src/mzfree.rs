@@ -130,6 +130,24 @@ pub struct Free {
     /// Lane pworld5: the player body's `m_inside` as its tick left it (PLAYER_INDOORS' answer), the caller's each frame
     /// (`None`: the player not ticked -- the command refused).
     pub player_inside: Option<bool>,
+    /// Lane ai8: the follow (CAiSFollow::Tick up to its steps) of the AIs following the player
+    pub follow: FollowFree,
+}
+
+/// Lane ai8: what the follow reads of its master, the player (`Free::player_moved`), and each follower's state.
+#[derive(Clone, Debug, Default)]
+pub struct FollowFree {
+    pub consts: Option<sim::followtick::Consts>,
+    /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
+    pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    /// the player's m_mapLocValid (None: the creation's invalid cell)
+    pub valid: Option<sim::aimap::Loc>,
+    pub snake: sim::snake::Snake,
+    pub snake_on: bool,
+    pub params: sim::followtick::Params,
+    /// each follower's state (by its place in `Free::seals`), and the Tick's last answer
+    pub states: BTreeMap<usize, sim::followtick::State>,
+    pub fronts: BTreeMap<usize, sim::followtick::Front>,
 }
 
 impl Free {
@@ -152,6 +170,40 @@ impl Free {
             })
             .collect();
         self.ai_consts = Some(c);
+        // lane ai8: the player's snake path on, 75 long, as every record's first F line has it (state 4, its one point
+        // the player's cell: the creation's UpdateAiMapLoc added it, so it was on before -- who turned it on is not
+        // found; the followers' UpdateFollowParams would turn it on at their first Tick anyway)
+        self.follow.snake.set_update(&mut self.follow.snake_on, true, 75);
+    }
+
+    /// Lane ai8: the player's m_posW, m_velW and node matrix row 2 after its Tick (the player ticks first: its followers'
+    /// Ticks read them this frame).
+    /// The first call stands for the creation's UpdateAiMapLoc (the records' `[ai] o 2 ffffffff <cell>` before their
+    /// first frame: the player's cell first in its snake).
+    pub fn player_place(&mut self, maps: &sim::aimap::AiMaps, pos: [f32; 3], vel: [f32; 3], row2: [f32; 3]) {
+        if self.follow.valid.is_none() {
+            self.player_moved(maps, pos);
+        }
+        self.follow.master = Some((pos, vel, row2));
+    }
+
+    /// Lane ai8: the player's place after its tick (`CZSealBody::UpdateAiMapLoc`, the PostTick's: the cell kept when it
+    /// can be walked and moved -- the snake path's AddSnakePoint(loc, 5, 0): the player's jump is refused, so no fall's
+    /// flag 8), after its followers' Ticks; InvalidateFollowParams' per-frame clear (the player's parameters brought up
+    /// to date again at the next frame's first follower Tick).
+    pub fn player_moved(&mut self, maps: &sim::aimap::AiMaps, pos: [f32; 3]) {
+        let f = &mut self.follow;
+        f.params.current = false;
+        let Some(l) = maps.location(pos) else { return };
+        let walk = maps.map(l.map).and_then(|m| m.cell(l)).is_some_and(sim::aimap::Map::traversable);
+        if !walk || f.valid.is_some_and(|v| v.x == l.x && v.y == l.y) {
+            return;
+        }
+        f.valid = Some(l);
+        if f.snake.add_point(maps, l, 5, 0).is_err() {
+            f.snake = Default::default();
+            f.snake_on = false;
+        }
     }
 
     /// Lane ai6: an anim of the game's start activations ran: `<name>_start` is OnMissionStart's ActivateEx(1, true) --
@@ -191,7 +243,7 @@ impl Free {
     /// Lane ai7: each awake AI's state frame as far as computed (CSealCtrlAi::Tick's StateTick: the script on top --
     /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once. `aware`: the AI's
     /// GetAiAware and m_5c8 where computed (lane sense's; `None` refuses the script's band).
-    pub fn ai_tick(&mut self, z: &mut Zanim, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
         let Some(c) = self.ai_consts else { return };
         for i in 0..self.ctls.len() {
             let Some(k) = self.ctls[i].as_mut() else { continue };
@@ -209,6 +261,11 @@ impl Free {
                     let running = a.map(|a| zz.anim_running(a));
                     let inp = sim::aitask::ScriptIn { running, aware: aware(i), exists: &exists, dt };
                     k.script_tick(&c, &inp);
+                }
+                Some(sim::stack::FOLLOW) => {
+                    if let Err(e) = follow_tick(&mut self.follow, &self.seals, maps, i, dt) {
+                        k.refused.get_or_insert(e);
+                    }
                 }
                 Some(t) => {
                     k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
@@ -236,6 +293,58 @@ impl Free {
     pub fn ai_refused(&self, name: &[u8]) -> Option<String> {
         let i = self.seals.iter().position(|s| s.name == name)?;
         self.ctls.get(i)?.as_ref()?.refused.clone()
+    }
+}
+
+/// Lane ai8: CAiSFollow::Tick for the follower `i` (`seals[i]`), its master the player, up to the steps
+/// (`sim::followtick::front`). The follower stands where it was made (no AI moves it yet): its place is its census
+/// place, its m_mapLocValid that place's cell. Its slot in the staggered column (SetFormation(1, n): CSealUnit's
+/// walk over its SEALs) is its place among the Navy AI SEALs -- the records' 3, 4, 5 took slots 0, 1, 2. The start
+/// (m_76) creeps with no goal: StopThrottles -- the body stands; its GetDuckStance / SetStanceDelayed are not
+/// written (the stance asked kept). Past the start the steps (HideCheck, StanceCheck, the route's A* planner)
+/// refuse.
+fn follow_tick(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, dt: f32) -> Result<(), String> {
+    let maps = maps.ok_or("the follow: no AI maps")?;
+    let c = match &f.consts {
+        Some(c) => c.clone(),
+        None => return Err("the follow's tunings (OVL2) not read".into()),
+    };
+    let (mpos, mvel, row2) = f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?;
+    if !f.states.contains_key(&i) {
+        let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
+        let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
+        // OnSignal(SIGNAL_0): m_68 = data_00650C28 (15.0)
+        f.states.insert(i, sim::followtick::State::pushed(off, 15.0));
+    }
+    // the master's UpdateFollowParams (twice in the Tick: the second returns at once), the snake turned on
+    if f.params.update(mvel, row2, dt) {
+        f.snake.set_update(&mut f.snake_on, true, 75);
+    }
+    let me = &seals[i];
+    let sloc = maps.location(me.pos).map(|l| l.word()).ok_or("the follower off the AI maps")?;
+    let inp = sim::followtick::In {
+        mpos,
+        mvel,
+        fdir: f.params.formation_dir,
+        mloc: f.valid.map(|l| l.word()).ok_or("the player's cell not known")?,
+        spos: me.pos,
+        sloc,
+        // m_aware_counter: no enemy holds a teammate aware until the perception says so (sense2's): every follower
+        // of the records' meets held with it 0
+        free_navy_seal: me.team & 2 != 0,
+        team: me.team,
+        point_mode: false,
+    };
+    let st = f.states.get_mut(&i).unwrap();
+    let r = sim::followtick::front(&c, maps, st, &mut f.snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+    f.fronts.insert(i, r.clone());
+    match r {
+        sim::followtick::Front::Start => Ok(()),
+        sim::followtick::Front::PointMode => Err("CAiSFollow::Tick: the point-out's look not written".into()),
+        sim::followtick::Front::Goal { close, .. } => Err(format!(
+            "CAiSFollow::Tick: the steps past the goal (HideCheck, StanceCheck, {}) not written",
+            if close { "step 4's hide" } else { "SetRoute's A* planner" }
+        )),
     }
 }
 
@@ -384,7 +493,7 @@ impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
     pub fn ai_tick(&mut self, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
         if let Some(f) = self.free.as_mut() {
-            f.ai_tick(&mut self.z, dt, aware);
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, aware);
         }
     }
 

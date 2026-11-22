@@ -63,6 +63,8 @@ impl Scene {
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
             f.set_ai(c);
+            // lane ai8: the follow's tunings
+            f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }
         self.mz = Some(m);
         eprintln!("[pw] the mission's ZAnim started with no record: {n} SEALs in its census");
@@ -195,5 +197,19 @@ impl Scene {
             *ai.entry(k).or_default() += 1;
         }
         eprintln!("[pw] the AI controllers: {ai:?}");
+        // lane ai8: the follow's state per follower (CAiSFollow::Tick up to its steps) and the player's snake path
+        for (i, fr) in &f.follow.fronts {
+            let st = &f.follow.states[i];
+            eprintln!(
+                "[pw] follow {}: {fr:?} m_76 {} goal {:?} m_114 {} off {:?}",
+                String::from_utf8_lossy(&f.seals[*i].name),
+                st.m76,
+                st.goal,
+                st.dist_goal,
+                st.off
+            );
+        }
+        let sn = &f.follow.snake;
+        eprintln!("[pw] the player's snake path: {} points, m_length {}, the player's cell {:?}", sn.points.len(), sn.length, f.follow.valid);
     }
 }
