@@ -1349,7 +1349,11 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                 }
             } else {
                 let mode = h.ctl(s).map(|a| a.look_mode).ok_or("ai::LOOKAT on a SEAL with no AI: its look mode not kept")?;
-                let mode = mode.ok_or("ai::LOOKAT: the SEAL's look mode not computed")?;
+                // (lane ai12) an awake AI's look mode as PreTick leaves it: its target look is known (the creation's target
+                // is never valid record-free: lost, ClearLook(7)), but SensorPreTick's two writers are not -- func_00558640's
+                // glance (SetLookDirW(9) / ClearLook(9) on the round robin ai_slice1, whose window every AI's frame moves:
+                // the records' `l D 9` lines) and EventTick's SetLookPosW(5) on a heard event (the event pool, sense3)
+                let mode = mode.ok_or("ai::LOOKAT: the SEAL's look mode not computed (PreTick's SensorPreTick: func_00558640's glance on ai_slice1 and EventTick's look -- record-only)")?;
                 if mode < 4 || c.neg.lookat_mode_ignored {
                     let ok = match kind {
                         // SetLookDirW(AIL_EVENT, dir): AIL_EVENT >= the mode, a unit direction

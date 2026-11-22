@@ -828,7 +828,17 @@ fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap
         }
         Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?)))
     };
-    let who = |id: u32| known.iter().find(|k| k.0 == id).map(|k| (k.1, k.2, k.3.map_or(u32::MAX, |c| c.word())));
+    // lane ai12: the player's controller is the player's (IsPlayer), a follower's an AI's; its m_throttle[0] the
+    // follower's as its own frame last left it (the player's is not read: func_00557190 reads it of an AI only)
+    let thrs: Vec<(usize, f32)> = f.followers.iter().map(|(j, x)| (*j, x.thr[0])).collect();
+    let thr0 = |j: usize| thrs.iter().find(|t| t.0 == j).map_or(0.0, |t| t.1);
+    let who = |id: u32| {
+        known.iter().find(|k| k.0 == id).map(|k| {
+            let j = k.0 as usize - 1;
+            let player = seals[j].player;
+            sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
+        })
+    };
     // the target: STAND-IN, said -- CAiTarget as the creation left it (no entity: func_0060A850 false); the
     // perception that sets it (SensorTick's sightings, EventTick) is not run record-free for the followers
     let al = sim::followai::AlertIn {
