@@ -311,3 +311,43 @@ pub fn init_view(
     p.target_delay = saturate(p.target_delay, c.delay_lo, c.delay_hi);
     (p, View { fov, fovtan, fovcos, visrange })
 }
+
+/// Lane aibody7: CSealCtrl::UpdateViewCone's three tuning statics (OVL2 data 0x650A78, 0x650A80, 0x650A88:
+/// range_scale 1, point_radius 25, zoom_scale 1 -- 8-byte spaced).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerConeK {
+    pub range_scale: f32,
+    pub point_radius: f32,
+    pub zoom_scale: f32,
+}
+
+impl PlayerConeK {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<PlayerConeK> {
+        let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+        Some(PlayerConeK { range_scale: f(0x0065_0A78)?, point_radius: f(0x0065_0A80)?, zoom_scale: f(0x0065_0A88)? })
+    }
+}
+
+/// Lane aibody7: `CSealCtrl::UpdateViewCone` (OVL2 0x5C9520) while appCamera shows this SEAL: the point the camera
+/// matrix's row 3, the direction TransformVectors(m, (0, 0, -1)) -- row 2 negated --, the height the view range times
+/// m_zoom_range, the radius the range at the field of view's tangent over range_scale, divided by zoom x zoom_scale
+/// when the zoom is past 1. `m` the camera's matrix (zdb::CCamera's, row by row: [`crate::camera::Camera::matrix`]
+/// as its last SetMatrix left it). `dot` / `vec` (Contains' scratch) are the caller's to keep.
+pub fn view_cone_player(k: &PlayerConeK, m: &[f32; 16], visrange: f32, fovtan: f32, zoom: f32) -> Cone {
+    let height = visrange * zoom;
+    let mut radius = visrange * fovtan / k.range_scale;
+    if zoom > 1.0 {
+        radius /= zoom * k.zoom_scale;
+    }
+    let dir = [-m[8], -m[9], -m[10]];
+    Cone { dot: 0.0, vec: [0.0; 3], height, radius, point_radius: k.point_radius, inv_height: 1.0 / height, pos: [m[12], m[13], m[14]], dir }
+}
+
+/// Lane aibody7: _GetTargetPerception for the PLAYER (IsPlayer true, IsAi false): no team test (a friend gets a ray
+/// too), the rest as [`perceives`] -- the range under the camera's plane, the cone, a fast target ahead; the Navy
+/// near-behind arm needs GetSealCtrlAi (the player has none). `dozing` an AI SEAL dozing or asleep.
+pub fn perceives_player(s: &Sense, t: &Target, dozing: bool) -> Result<bool, &'static str> {
+    let s2 = Sense { team: 0, navy: false, ..s.clone() };
+    let t2 = Target { team: 0, ..t.clone() };
+    perceives(&s2, &t2, dozing)
+}
