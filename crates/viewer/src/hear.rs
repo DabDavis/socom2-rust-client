@@ -205,6 +205,8 @@ impl crate::Scene {
             }
             for (j, s) in live.ins.iter().enumerate() {
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
+                // (lane aibody6) the footstep's exact range (`aievent::foot_range`) is not held to the records (tests/
+                // foot_record.rs: the moves' starts part): the bound stays
                 if let Some(e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
                     h.pool.persist.push(e);
                 }

@@ -34,6 +34,9 @@ pub struct Material {
     pub elasticity: f32,
     pub underwater: bool,
     pub impact_radius_mod: f32,
+    /// (lane aibody6) `m_stealth_factor` (0x34: STEALTH_FACTOR; the constructor's 0.5, the defaults' too) --
+    /// func_00550A80's footstep soil weight.
+    pub stealth_factor: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -53,6 +56,7 @@ impl Materials {
                 opacity: 1.0,
                 elasticity: 0.3,
                 impact_radius_mod: 1.0,
+                stealth_factor: 0.5,
                 ..Default::default()
             },
             Material {
@@ -61,6 +65,7 @@ impl Materials {
                 particle: true,
                 penetration: 1.0,
                 impact_radius_mod: 1.0,
+                stealth_factor: 0.5,
                 ..Default::default()
             },
         ];
@@ -72,9 +77,13 @@ impl Materials {
                 name: name.to_vec(),
                 opacity: 1.0,
                 impact_radius_mod: 1.0,
+                stealth_factor: 0.5,
                 ..Default::default()
             };
             let mut v = [0f32];
+            if rdr::find_real(item, b"STEALTH_FACTOR", &mut v) {
+                m.stealth_factor = v[0];
+            }
             if rdr::find_real(item, b"OPACITY", &mut v) {
                 m.opacity = v[0];
             }

@@ -77,18 +77,61 @@ pub fn event_mask(team: u32, awake: bool, online: bool) -> u32 {
 pub struct Consts {
     pub foot_lo: f32,
     pub foot_hi: f32,
+    /// (lane aibody6) data_0064FCB0 (the speed's scale) and data_0064FCB8 (the soil's weight) -- `None` not read
+    pub foot_speed: Option<f32>,
+    pub foot_soil: Option<f32>,
 }
 
 impl Consts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
         let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)? })
+        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)?, foot_speed: w(0x0064_FCB0), foot_soil: w(0x0064_FCB8) })
     }
 
     /// The most a living, not-asleep SEAL's footstep range can be (func_00550A80: lo standing, else saturated).
     pub fn foot_max(&self) -> f32 {
         self.foot_lo.max(self.foot_hi)
     }
+}
+
+/// (lane aibody6) A living SEAL's footstep range as func_00550A80 makes it (seal.cpp, PrePostTick's; the player's, or
+/// an awake AI's): data_0064FCA0 when its controller's throttles 0 and 1 are both zero; else lo..hi by its speed
+/// (`f = |sqrt(velW . velW) * data_0064FCB0|`), times the soil's weight by the ground polygon's material's
+/// STEALTH_FACTOR (`soil`: `None` no polygon -- m_last_altitude's), 0.01 when m_invisible, times theMission's
+/// ai_params.stealth_noise, saturated to lo..hi. Unsquared.
+pub fn foot_range(k: &Consts, thr: [f32; 2], vel_w: [f32; 3], soil: Option<f32>, invisible: bool, stealth_noise: f32) -> Result<f32, String> {
+    let mut range = k.foot_lo;
+    if !(thr[0].abs() + thr[1].abs() <= 0.0) {
+        let (b0, b8) = (k.foot_speed.ok_or("func_00550A80: data_0064FCB0 not read")?, k.foot_soil.ok_or("func_00550A80: data_0064FCB8 not read")?);
+        let sp = (vel_w[0] * vel_w[0] + vel_w[1] * vel_w[1] + vel_w[2] * vel_w[2]).sqrt();
+        let f = (sp * b0).abs();
+        range = k.foot_lo * (1.0 - f) + k.foot_hi * f;
+        if let Some(s) = soil {
+            range *= (2.0 - b8) + (-2.0 * (1.0 - b8) * s);
+        }
+        if invisible {
+            range = 0.01;
+        }
+        range *= stealth_noise;
+        // _saturate(&range, lo, hi)
+        if range < k.foot_lo {
+            range = k.foot_lo;
+        }
+        if range > k.foot_hi {
+            range = k.foot_hi;
+        }
+    }
+    Ok(range)
+}
+
+/// theMission's `ai_params.stealth_noise` (CMission::AI_PARAMS +0x2C: theMission+0x170, Reset's 1.0, mission.rdr's
+/// `ai_params { stealth_noise }` over it) -- func_00550A80's footstep factor.
+pub fn stealth_noise(mission: &gamez::rdr::Value) -> f32 {
+    let mut x = [1.0f32];
+    if let Some(ai) = gamez::rdr::findtag(mission, b"ai_params").and_then(|f| f.value()) {
+        gamez::rdr::find_real(ai, b"stealth_noise", &mut x);
+    }
+    x[0]
 }
 
 /// How well an event's squared range is known.
@@ -339,7 +382,7 @@ mod tests {
         // its own shot is not heard
         assert_eq!(event_walks(&p, [5.0, 0.0, 0.0], 1, MASK_ALL, 1.0, true, &|_| false), Heard::None);
         // a comrade's footstep at any range: false, nothing done; an enemy's within the bound: not known
-        let k = Consts { foot_lo: 30.0, foot_hi: 60.0 };
+        let k = Consts { foot_lo: 30.0, foot_hi: 60.0, foot_speed: None, foot_soil: None };
         let mut q = Pool::default();
         q.create(own_event(&k, 3, [10.0, 0.0, 0.0], true, false, false).unwrap());
         assert_eq!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, true, &|o| o == 3), Heard::None);
