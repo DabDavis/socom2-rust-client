@@ -68,6 +68,10 @@ struct Run {
     /// Lane pworld7: the particles' texture list (`ps.dyn_tex`) against each frame's `[ms] P`: equal, ours a strict
     /// prefix of the record's (the weapons' effects' textures, not modelled), otherwise differing (the first such frame).
     ptex: (usize, usize, usize, Option<(u32, Vec<String>, Vec<String>)>),
+    /// Lane pworld8: `CCamera::m_dynamics_controlled` after each walk against whether the frame ticked the app camera
+    /// (`[sim] Ac`): equal, differing, the first differing frame, walks with no `[sim] F`; the switches at the end.
+    film: (usize, usize, Option<u32>, usize),
+    film_state: Option<client::mzfree::Film>,
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -124,6 +128,10 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     if !std::env::var("MZ_NC").is_ok_and(|v| v == "nolens") {
         m.lens = Some(client::mzfree::Lens::default());
     }
+    // lane pworld8: the camera's switch commands computed (MZ_NC=nofilm: fed, the control's other arm)
+    if !std::env::var("MZ_NC").is_ok_and(|v| v == "nofilm") {
+        m.film = Some(client::mzfree::Film::default());
+    }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
         m.set_materials(mats);
@@ -173,6 +181,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         mpeg: None,
         lens: None,
         ptex: (0, 0, 0, None),
+        film: (0, 0, None, 0),
+        film_state: None,
     };
     // lane pworld7: each frame's `[ms] P` list (one a RenderWorld, in the frames' order)
     let plists: Vec<Vec<String>> = gamez::runlog::read(&log)
@@ -196,6 +206,20 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         }
         r.agreed += 1;
         r.lines += f.lines.len();
+        // (a frame with no walk -- the scheduler stopped: a pop-up's or the pause's -- ticks no camera either)
+        match (&m.film, f.cam_ticked.filter(|_| f.walked)) {
+            (Some(fl), Some(t)) if fl.dynamics == t => r.film.0 += 1,
+            (Some(_), Some(_)) => {
+                r.film.1 += 1;
+                r.film.2.get_or_insert(f.frame);
+                if std::env::var_os("MZ_FILM_DBG").is_some() {
+                    println!("[film] frame {} walk {k}: dynamics {} cam_ticked {:?}", f.frame, m.film.as_ref().unwrap().dynamics, f.cam_ticked);
+                }
+            }
+            (Some(_), None) => r.film.3 += 1,
+            // (walks with no [sim] F, and frames with no walk)
+            _ => {}
+        }
         if plists_ok {
             let ours: Vec<String> = m.ps.dyn_tex.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
             let theirs = &plists[k];
@@ -260,6 +284,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     }
     r.mpeg = m.mpeg.take();
     r.lens = m.lens.take();
+    r.film_state = m.film.clone();
     Some(r)
 }
 
@@ -725,5 +750,49 @@ fn mzanim_camparams() {
                 assert!(n.cp.1 > 0 || n.agreed < n.walks, "{d}: the {nc} control should differ");
             }
         }
+    }
+}
+
+/// Lane pworld8: DYNAMICS_RELEASE_CAMERA / DYNAMICS_ACQUIRE_CAMERA and SET/GET_CAMERA_REGION_TEST computed
+/// (`client::mzfree::Film`): after every walk `CCamera::m_dynamics_controlled` equal to whether the record's frame
+/// ticked the app camera (its `[sim] Ac` line: CAppCamera::Tick runs only under func_00299C00) -- the mission's films
+/// (m51bs, M51's tutorial cameras: otc_init's release, its cleanup's acquire when the HUD's skip stops the camera's
+/// anim). MZ_FILM_RECS (colon-separated), default rec23s (rec22v traces no `[sim]` lines: nothing to hold). Negative control: MZ_NC=filmnoswitch (the switch
+/// never changed: the released frames differ). Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
+#[test]
+fn mzanim_film() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_FILM_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_film: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_film: none of its records exist ({recs}); SIM_ALLOW_SKIP=1 to skip");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        let fl = r.film_state.clone().unwrap_or_default();
+        println!(
+            "{d}: {} of {} walks agree; the camera's switch after the walk equal to the frame's camera tick on {} walks, differing {} (first {:?}), {} with no walk or no [sim] F; commands run {:?} (release, acquire, set region, get region), the region test {}; {:?}",
+            r.agreed, r.walks, r.film.0, r.film.1, r.film.2, r.film.3, fl.ticks, fl.region_test, r.err
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert!(fl.ticks[0] > 0 && fl.ticks[1] > 0, "{d}: the switch commands ran");
+        assert!(r.film.0 > 0 && r.film.1 == 0, "{d}: the camera's switch against its ticks: first differing {:?}", r.film.2);
+        if std::env::var_os("MZ_FILM_NO_NC").is_some() {
+            continue;
+        }
+        unsafe { std::env::set_var("MZ_NC", "filmnoswitch") };
+        let n = run(dir, false, false).unwrap();
+        unsafe { std::env::remove_var("MZ_NC") };
+        println!("{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})", n.film.0, n.film.1, n.film.2);
+        assert!(n.film.1 > 0, "{d}: the filmnoswitch control should differ");
     }
 }

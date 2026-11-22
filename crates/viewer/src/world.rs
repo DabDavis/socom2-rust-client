@@ -46,6 +46,9 @@ impl Scene {
         m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
         // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
         m.lens = Some(client::mzfree::Lens::default());
+        // lane pworld8: the camera's switches and the mission's films (PlayCamera, HudTick) computed; the world's night
+        // flag the films' lens swap reads
+        m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -180,6 +183,15 @@ impl Scene {
         }
         if let Some(l) = &m.lens {
             eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
+        }
+        if let Some(fl) = &m.film {
+            eprintln!(
+                "[pw] films: played {:?}, {} skips, {} clean-ups, {} refused by the game's rule; the camera's dynamics {} (switch commands {:?}), the region test {}, the controllers {}, the AI {}, the menu state {}",
+                fl.played, fl.skips, fl.cleanups, fl.refused_by_game, if fl.dynamics { "held" } else { "RELEASED" }, fl.ticks, fl.region_test, fl.ctrl_switch, fl.ai_enabled, fl.menu
+            );
+        }
+        if let Some(l) = &m.lens {
+            eprintln!("[pw] SCALE_COLOR: {} commands; the light tints {:?} (target {:?}, time {})", l.scale_ticks, l.tint[0], l.tint_target[0], l.tint_time);
         }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
         // lane ai6: each AI SEAL's controller at the end -- asleep, awake (its tick not run record-free), or refused
