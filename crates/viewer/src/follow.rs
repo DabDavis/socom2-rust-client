@@ -97,6 +97,8 @@ impl Scene {
         self.followers = fl;
         // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
         let mut aws_out = None;
+        // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
+        let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -196,6 +198,11 @@ impl Scene {
             live.voices.clear();
             // (lane ai19) AttackTick's gate tunings
             let gate_k = sim::airand::GateConsts::new(&self.ovl.zsealetc);
+            // (lane ai20) the tail's spots (GetTargetPosW: spinehi through the node) on a VU0 of their own (the cone
+            // test's holds the sensing pass's), the items' muzzle velocities
+            let mut spot_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            let combat = self.combat.as_ref();
+            let muzzle = |item: u8| combat.and_then(|c| c.muzzle(item));
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
             for &j in &awake {
                 let s = &f.seals[j];
@@ -215,11 +222,47 @@ impl Scene {
                     let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
                     let had = live.attack_refused.contains_key(&j);
-                    let r = live.attack_tick(j, crate::tlist::AttackIn { navy, dt, clock, states, kit, rand: &mut draw, k: gate_k, ctl: Some(k), maps: self.mz.as_ref().and_then(|m| m.aimaps.as_ref()) });
+                    let mut goal = k.goal;
+                    let face = tbody(j).map(|(_, r)| [-r[0], -r[2]]);
+                    let mut spot = |c: usize| -> Result<([f32; 3], [f32; 3], u32), String> {
+                        let vu0 = spot_vu0.as_mut().ok_or("the VU0 microcode")?;
+                        let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("the body not posed")?;
+                        let (p, _) = b.part_w(vu0, "spinehi")?;
+                        Ok((p, b.vel_w, b.stance))
+                    };
+                    let row0 = f.ai_consts.as_ref().and_then(|c| c.difficulty_table.map(|t| t[c.difficulty as usize][0]));
+                    let acc = match (k.params.get(&4).map(|&v| f32::from_bits(v)).or(k.ai_params.map(|p| p.accuracy)), combat.map(|c| c.hit.contains(&j))) {
+                        (None, _) => Err("m_aiParams.accuracy not read (InitAiBrain's merge)".to_string()),
+                        (_, None) => Err("m_dicipline: the rounds' hits not known (no combat)".to_string()),
+                        (_, Some(true)) => Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string()),
+                        (Some(a), Some(false)) => Ok((a, 1.0)),
+                    };
+                    let r = live.attack_tick(
+                        j,
+                        crate::tlist::AttackIn {
+                            navy,
+                            dt,
+                            clock,
+                            states,
+                            kit,
+                            rand: &mut draw,
+                            k: gate_k,
+                            ctl: Some(k),
+                            maps: self.mz.as_ref().and_then(|m| m.aimaps.as_ref()),
+                            goal: Some(&mut goal),
+                            face,
+                            spot: Some(&mut spot),
+                            muzzle: Some(&muzzle),
+                            row0,
+                            acc,
+                        },
+                    );
+                    goals_out.push((j, goal));
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
                     }
                 }
+                let k = f.ctls[j].as_ref().unwrap();
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
                 let aw = aws.get_mut(&j).unwrap();
@@ -356,6 +399,11 @@ impl Scene {
                 for (j, a) in aws {
                     if let Some(Some(k)) = f.ctls.get_mut(j) {
                         k.aware = a;
+                    }
+                }
+                for (j, g) in goals_out {
+                    if let Some(Some(k)) = f.ctls.get_mut(j) {
+                        k.goal = g;
                     }
                 }
             }
@@ -801,8 +849,8 @@ impl Scene {
                     }
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}); stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}; cone tested {}, failed {}, tail run {}); stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_refused, l.attack_unapplied
                 );
             }
         }

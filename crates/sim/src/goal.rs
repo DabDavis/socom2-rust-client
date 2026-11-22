@@ -119,6 +119,82 @@ pub fn clear_goal(g: &mut Goal, kind: i32) {
     }
 }
 
+/// Lane ai20: the goal's kind as far as "above GOAL_SHOOT (4)" -- the only thing AttackTick's `SetGoalDir(4, ..)`
+/// (the aim's cone) reads of the words it is handed (a kind above refuses the direction: the dot 1). Exact from the
+/// kind-5/6 calls and ClearGoal(GOAL_NONE) alone: with the kind above 4 every call of a lower kind is refused
+/// (SetGoalPos/SetGoalDir test `m_goal_type > type`) and a ClearGoal of another kind matches nothing; with it 4 or
+/// under, a call of kind 4 or under leaves it 4 or under. Held by `tests/goalkind_record.rs` (every outermost call's
+/// before, the ai17 records).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum High {
+    /// the kind 4 or under (which one is not carried)
+    #[default]
+    AtMost4,
+    /// GOAL_AVOID (5) or GOAL_RECOVER (6), with whether a point / a direction is held (the kind falls to 0 once
+    /// neither is)
+    Above { kind: i32, pos: bool, dir: bool },
+}
+
+impl High {
+    /// From a kind read whole. Above 4 the pos/dir validity are unknown from the kind alone: taken both held, the
+    /// conservative reading for [`High::above4`] (a lone clear of one of them then keeps it above 4).
+    pub fn from_kind(kind: i32) -> High {
+        if kind > 4 { High::Above { kind, pos: true, dir: true } } else { High::AtMost4 }
+    }
+    pub fn above4(&self) -> bool {
+        matches!(self, High::Above { .. })
+    }
+    /// One call of the goal's (its kind and whether it sets or clears), as [`set_goal_pos`] / [`set_goal_dir`] /
+    /// [`clear_goal`] do it to the kind.
+    pub fn call(&mut self, op: &GoalOp) {
+        let (kind, set_pos, set_dir) = match op {
+            GoalOp::Pos { kind, pos, .. } => (*kind, Some(pos.is_some()), None),
+            GoalOp::Dir { kind, dir, .. } => (*kind, None, Some(dir.is_some())),
+            GoalOp::Clear { kind } => {
+                if let High::Above { kind: k, .. } = *self
+                    && (*kind == 0 || *kind == k)
+                {
+                    *self = High::AtMost4;
+                }
+                return;
+            }
+        };
+        match *self {
+            High::Above { kind: k, pos, dir } => {
+                if kind < k {
+                    return;
+                }
+                let (mut p, mut d) = (pos, dir);
+                if let Some(s) = set_pos {
+                    p = s;
+                    if s && kind != k {
+                        d = false;
+                    }
+                }
+                if let Some(s) = set_dir {
+                    d = s;
+                    if s && kind != k {
+                        p = false;
+                    }
+                }
+                let set = set_pos == Some(true) || set_dir == Some(true);
+                *self = if set {
+                    High::Above { kind, pos: p, dir: d }
+                } else if p || d {
+                    High::Above { kind: k, pos: p, dir: d }
+                } else {
+                    High::AtMost4
+                };
+            }
+            High::AtMost4 => {
+                if kind > 4 && (set_pos == Some(true) || set_dir == Some(true)) {
+                    *self = High::Above { kind, pos: set_pos == Some(true), dir: set_dir == Some(true) };
+                }
+            }
+        }
+    }
+}
+
 /// CSealCtrl's look and scan words (seal_look.cpp's CSealLook view, 0x18-0x63), as the `lk` group's 19 words.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
@@ -986,4 +1062,39 @@ pub fn callouts(log: &str, neg_stance_ignored: bool) -> CalloutReport {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lane ai20: [`High`] against the whole calls on every short sequence of goal calls over kinds 0-6 (set,
+    /// clear, the point and the direction): "above 4" answered as the full words' kind, every step.
+    #[test]
+    fn high_tracks_the_kind_above_4() {
+        let ops: Vec<GoalOp> = (0..7)
+            .flat_map(|k| {
+                [
+                    GoalOp::Pos { kind: k, pos: Some([1.0, 0.0, 0.0]), tolerance: 3.0, r: true },
+                    GoalOp::Pos { kind: k, pos: None, tolerance: 3.0, r: true },
+                    GoalOp::Dir { kind: k, dir: Some([0.0, 0.0, 1.0]), flat: false, fwd: [0.0, 1.0], dot: 0.0 },
+                    GoalOp::Dir { kind: k, dir: None, flat: false, fwd: [0.0, 1.0], dot: 0.0 },
+                    GoalOp::Clear { kind: k },
+                ]
+            })
+            .collect();
+        let n = ops.len();
+        for a in 0..n {
+            for b in 0..n {
+                for c in 0..n {
+                    let (mut g, mut h) = (Goal::default(), High::default());
+                    for op in [&ops[a], &ops[b], &ops[c]] {
+                        g = replay_goal(op, &g).0;
+                        h.call(op);
+                        assert_eq!(h.above4(), g.kind > 4, "{:?} {:?} {:?}: {g:?} {h:?}", ops[a], ops[b], ops[c]);
+                    }
+                }
+            }
+        }
+    }
 }
