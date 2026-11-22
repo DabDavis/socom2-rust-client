@@ -342,7 +342,12 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
+            (Some(a), Some(b)) => {
+                let mut c = sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files));
+                // (lane pplayer10) SeeFarther's factors (the scope's sight; `None`: the cast refused under it)
+                c.see_factors = sim::camera::SeeFactors::load(&mut self.files, &self.ovl, &db);
+                Some((c, a, b))
+            }
             _ => None,
         };
         let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
@@ -420,7 +425,12 @@ impl Scene {
         let child = ch.spawn_at(&mut self.engine.assets, w, &mut self.pipe, ty, "player", gamez::chars::Control::Player, &gamez::chars::IDENTITY)?;
         let peek = sim::camera::Camera::peek_decay_rate(&mut self.files).unwrap_or(0.0);
         let cam = match (sim::body::Vu0::new(&self.ovl.ftscore), sim::body::Vu0::new(&self.ovl.ftscore)) {
-            (Some(a), Some(b)) => Some((sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files)), a, b)),
+            (Some(a), Some(b)) => {
+                let mut c = sim::camera::Camera::new(peek, sim::camera::KindRule::Ps2).with_presets(sim::camera::Camera::view_presets(&mut self.files));
+                // (lane pplayer10) SeeFarther's factors (the scope's sight; `None`: the cast refused under it)
+                c.see_factors = sim::camera::SeeFactors::load(&mut self.files, &self.ovl, &db);
+                Some((c, a, b))
+            }
             _ => None,
         };
         let p = play::Play::created(setup, c, child, vu0, cam)?;
@@ -436,7 +446,8 @@ impl Scene {
         p.step(pad, dt, w, &self.engine.assets, effects);
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets);
+            let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
@@ -2154,7 +2165,7 @@ fn main() {
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
             if full {
-                let c = k % 1500;
+                let c = k % 1600;
                 let tap = |at: u32| c >= at && c < at + 3;
                 match c {
                     0..=179 => pad.raw[1] = 0,
@@ -2209,6 +2220,17 @@ fn main() {
                 if tap(1420) {
                     pad.down[12] = true;
                 }
+                // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
+                // the look's inversion, X twice (inverted and back), START closes it
+                if tap(1500) || tap(1580) {
+                    pad.down[0] = true;
+                }
+                if tap(1520) || tap(1535) || tap(1550) {
+                    pad.down[5] = true;
+                }
+                if tap(1560) || tap(1570) {
+                    pad.down[9] = true;
+                }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
                 sim_s += t0.elapsed().as_secs_f64();
@@ -2219,7 +2241,7 @@ fn main() {
                     t.n += 1;
                 }
                 if k % 60 == 0 {
-                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.refused);
+                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} menu {} pitch {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.player.gate.menustate, p.opts.pitch_factor, p.refused);
                 }
                 if p.refused.is_some() {
                     eprintln!("[play] refused at frame {k}: {:?}", p.refused);

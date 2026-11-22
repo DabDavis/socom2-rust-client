@@ -407,6 +407,9 @@ pub struct Player {
     /// (lane pplayer8) The body's zoom state (`crate::zoom`): stepped by the zoom buttons (pad slots
     /// 4 and 5) from a mission start; a seeded player's is the default (third person).
     pub zoom: crate::zoom::Zoom,
+    /// (lane pplayer10) A probe of the player's ticks hit a ladder's polygon (`Collide::ladder_hits`
+    /// grew inside [`Player::tick`]): the held wall hit `m_1090` may then be a ladder's.
+    pub ladder_met: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -582,6 +585,31 @@ impl Env for PlayEnv<'_, '_> {
 }
 
 impl Player {
+    /// (lane pplayer10) GetThirdPersonCamPos's `func_0054F6E0(player, true, true, true) ||
+    /// player->CanClimbLadder()` (camera.cpp): on a ladder -- the state or the top blend's state
+    /// stateClimbLadder (5), the anim 46 or one of the three ladder anims (seal.cpp's data_003DEF40/50/60,
+    /// looked up by name: "Ladder -> slide", "Ladderslide", "Ladderslide land") current -- or able to climb
+    /// one: CanTraverse(2) on the held wall hit `m_1090`, which this side does not keep; with no probe
+    /// of the player's ever on a ladder's polygon ([`Player::ladder_met`]) it is no ladder's and the
+    /// answer false. Refused once one was met (the climb's tests -- HasClimbs, LadderNodeFree, the
+    /// facing and the edge -- not written) or a ladder anim's name is not the set's.
+    pub fn mounted_or_ladder(&self, cx: &Ctx) -> Result<bool, &'static str> {
+        let b = &self.body;
+        let mut on = b.stack.state == 5 || b.stack.top().is_some_and(|t| t.state == 5) || b.is_current(cx, 46);
+        // (`kit::var_types`' keys: InitializeAnimNames' statics by address)
+        for n in ["EF40", "EF50", "EF60"] {
+            let t = cx.types.get(n).copied().filter(|&t| t >= 0).ok_or("a ladder anim's type (func_0054F6E0's data_003DEF40/50/60) not known")?;
+            on |= b.is_current(cx, t);
+        }
+        if on {
+            return Ok(true);
+        }
+        if self.ladder_met {
+            return Err("CanClimbLadder: a ladder's polygon met (m_1090 and the climb's tests not written)");
+        }
+        Ok(false)
+    }
+
     /// (lane pplayer8) GetFirstPersonCamPos's test, `func_005A78D0 || func_005A77E0(seal, 1, 1, 1)`
     /// (seal_env.cpp): one of the anims 42, ClimbMedium (0x3DEC90), 33, ClimbOver (0x3DECA0), StepUp
     /// (0x3DEC80), 44 current; or hanging, the top blend in state 33, the anims 36 or 35 current.
@@ -782,6 +810,7 @@ impl Player {
             cam_z: None,
             first_frame: None,
             zoom: Default::default(),
+            ladder_met: false,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -956,6 +985,7 @@ impl Player {
             cam_z: None,
             first_frame: c.first_frame,
             zoom: Default::default(),
+            ladder_met: false,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
             // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
@@ -999,7 +1029,10 @@ impl Player {
 
     /// One frame of the player (see the module's doc).
     pub fn tick(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
-        let mut out = self.tick_body(st, col, vu0, inp)?;
+        let ladders = col.ladder_hits;
+        let out = self.tick_body(st, col, vu0, inp);
+        self.ladder_met |= col.ladder_hits != ladders;
+        let mut out = out?;
         // (lane pplayer4) the reticle cast here: CheckDIShoot from the camera's eye and matrix
         if let (true, Some(lim), None, Some(cam)) = (self.aim_on, st.aim_lim, &inp.aim_points, &inp.shoot) {
             out.shoot = Some(self.check_di_shoot(st, col, vu0, &lim, cam)?);

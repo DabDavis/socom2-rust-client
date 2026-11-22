@@ -237,6 +237,10 @@ pub struct Collide<'w> {
     /// Lane S30: the characters the rays and altitudes walk (`set_chars`), in their cells' list order.
     pub chars: Vec<CharAtom>,
     char_seen: HashSet<usize>,
+    /// (lane pplayer10) Hits on a ladder's polygon (application flags' low three bits 2: CanTraverse(2))
+    /// over every query this collision answered -- the held wall hit `m_1090` CanClimbLadder reads is
+    /// one of the SEAL's hits, so with none here it is no ladder's.
+    pub ladder_hits: usize,
 }
 
 impl<'w> Collide<'w> {
@@ -266,6 +270,7 @@ impl<'w> Collide<'w> {
             in_world: false,
             chars: vec![],
             char_seen: HashSet::new(),
+            ladder_hits: 0,
         }
     }
 
@@ -756,6 +761,11 @@ impl<'w> Collide<'w> {
 
     /// `CGrid::GetIntersect`: the ray's hits, in the walk's order.
     pub fn intersect(&mut self, vu0: &mut Vu0, s: &mut Set, ignore: *const Node) {
+        self.intersect_inner(vu0, s, ignore);
+        self.ladder_hits += s.hits.iter().filter(|h| h.appflags() == 2).count();
+    }
+
+    fn intersect_inner(&mut self, vu0: &mut Vu0, s: &mut Set, ignore: *const Node) {
         s.hits.clear();
         self.set_boundary(&[s.tail, s.tip], true);
         self.walk_single(vu0.vu(), s, ignore);
@@ -763,6 +773,11 @@ impl<'w> Collide<'w> {
 
     /// `CGrid::GetAltitude`: the vertical through the tail, 50000 up and down.
     pub fn altitude(&mut self, vu0: &mut Vu0, s: &mut Set, ignore: *const Node) {
+        self.altitude_inner(vu0, s, ignore);
+        self.ladder_hits += s.hits.iter().filter(|h| h.appflags() == 2).count();
+    }
+
+    fn altitude_inner(&mut self, vu0: &mut Vu0, s: &mut Set, ignore: *const Node) {
         s.hits.clear();
         s.tail = [s.tail[0], 50000.0, s.tail[2]];
         s.tip = [s.tail[0], -50000.0, s.tail[2]];
@@ -859,6 +874,11 @@ impl<'w> Collide<'w> {
     /// (`BatchMarked` is the cell's marks and-ed with a nonzero constant: every set is searched in
     /// every marked cell), each node once a walk.
     pub fn batch(&mut self, vu0: &mut Vu0, sets: &mut [Set], ignore: &[*const Node]) {
+        self.batch_inner(vu0, sets, ignore);
+        self.ladder_hits += sets.iter().flat_map(|s| s.hits.iter()).filter(|h| h.appflags() == 2).count();
+    }
+
+    fn batch_inner(&mut self, vu0: &mut Vu0, sets: &mut [Set], ignore: &[*const Node]) {
         let n = sets.len();
         if n == 0 {
             return;

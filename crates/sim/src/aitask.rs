@@ -69,6 +69,8 @@ pub struct Consts {
     pub cqb: Option<[i32; 4]>,
     /// negative controls (each one breaks a rule the record holds; none by default)
     pub neg: Neg,
+    /// lane ai7: data_00650B80, the waits before a higher alertness shows in a script (by band: CAiSScript::Tick)
+    pub script_waits: Option<[f32; 5]>,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -97,7 +99,12 @@ pub struct Neg {
 impl Consts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
         let b = zsealetc.at(0x0065_0098, 4)?;
-        Some(Consts { glance: f32::from_le_bytes(b.try_into().ok()?), cqb: None, neg: Neg::default() })
+        Some(Consts {
+            glance: f32::from_le_bytes(b.try_into().ok()?),
+            cqb: None,
+            neg: Neg::default(),
+            script_waits: crate::script::waits(zsealetc),
+        })
     }
 
     /// The CQB anim types from the kit's type table (`sim::kit::item_variants`).
@@ -151,6 +158,64 @@ pub enum Effect {
     /// ai::SOUND: a sound of the task's (its name) played at the SEAL (`plays`: None where the alertness test is
     /// not known)
     Sound { name: Vec<u8>, plays: Option<bool> },
+    /// Lane ai7: a sequence call the script state makes on its anim (m_58, the host's anim index) by name --
+    /// CZAnim::PauseSequence / ResumeSequence / StopSequence / ActivateSequence (CZAnimMain's by name: the first
+    /// sequence of the name, Pause only a running one, Activate only one not running, Stop clears the pause and
+    /// stops a running one). The host makes it at once (the state's call returns before anything else reads it).
+    Seq { anim: usize, op: SeqOp, name: String },
+    /// Lane ai7: func_00555820(ai, keep): the AI's route path cleared, a route in state 1/2 to 2 (keep) or none.
+    /// A route set on this side has already refused the controller (GOTO's `Route`), so here it clears nothing.
+    RouteClear(bool),
+}
+
+/// Lane ai7: the sequence calls of [`Effect::Seq`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqOp {
+    Pause,
+    Resume,
+    Stop,
+    Activate,
+}
+
+/// `sealai::get_aiseq` (OVL2 0x575210): the sequence an alertness band starts.
+pub fn aiseq(i: i32) -> &'static str {
+    match i {
+        0 => "on_aware0",
+        1 => "on_aware1",
+        2 => "on_aware2",
+        3 => "on_aware3",
+        4 => "on_aware4",
+        _ => "on_awareX",
+    }
+}
+
+/// Lane ai7: the script state's words (CAiSScript, ai/seal_aistate.cpp) -- the one ActivateEx(1, push) put on the
+/// stack at the mission's start.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Script {
+    /// the words `sim::script` holds to the records (hold, held once, m_mode, m_seq, m_5f, m_60, a response name,
+    /// m_flags)
+    pub f: crate::script::Full,
+    /// m_58: the anim it plays (`<name>_start`, the host's anim index); `None`: 0
+    pub anim: Option<usize>,
+    /// m_active (SetActive)
+    pub active: bool,
+    /// m_bit3 (func_005F3FC0's; the Tick clears it on a band's new sequence)
+    pub bit3: bool,
+    /// m_animset != 0: the SEAL's set kept on a rise from 0 to 1 (the body's, not this side's: refused)
+    pub animset: bool,
+}
+
+/// Lane ai7: what the script's frame reads outside its words (the host's answers; `None` where not computed).
+pub struct ScriptIn<'a> {
+    /// CZAnim::Running of m_58 (the state running, or a particle source still going)
+    pub running: Option<bool>,
+    /// GetAiAware and m_5c8 (the time since the band changed): the AI's alertness
+    pub aware: Option<(i32, f32)>,
+    /// CZAnim::SequenceExists / SequenceRunning on m_58 by name
+    pub exists: &'a dyn Fn(&str) -> bool,
+    /// CAiState::m_dT (the state's frame time)
+    pub dt: f32,
 }
 
 /// The AI controller's words the task commands read and write (CSealCtrlAi's).
@@ -188,6 +253,8 @@ pub struct Ctl {
     /// the first thing asked of this controller that this side does not compute: from then on its words
     /// are not the game's
     pub refused: Option<String>,
+    /// lane ai7: the script state's words, while the stack holds the one [`Ctl::push_script`] put there
+    pub script: Option<Script>,
 }
 
 impl Default for Ctl {
@@ -209,6 +276,7 @@ impl Default for Ctl {
             params: Default::default(),
             effects: Vec::new(),
             refused: None,
+            script: None,
         }
     }
 }
@@ -232,6 +300,113 @@ impl Ctl {
         };
         st.update(false);
         st
+    }
+
+    /// Lane ai7: OnMissionStart's ActivateEx(1, true) on the creation's empty stack: PushAiState(AI_STATE_SCRIPT, 1)
+    /// -- [`Ctl::created_stack`]`(false)` -- and the script's words as the push and ActivateEx leave them:
+    /// CAiState::Signal(0)'s Reset and OnSignal(4) (the response name, the hold, m_mode / m_seq / m_5f 255, held
+    /// once, m_60 0, m_58 0, the kept set 0, bit 3 off), SetActive(true); its own OnSignal(0) (the same words); then
+    /// ActivateEx's m_58 = the anim, m_active. Signal(0)'s own-stack part (SetAiMode(1), the speed, ClearGoal) is
+    /// the creation's (held by `tests/ai_created.rs`).
+    pub fn push_script(&mut self, anim: Option<usize>) {
+        self.stack = Some(Ctl::created_stack(false));
+        let mut f = crate::script::Full::default();
+        crate::script::apply(&mut f, &crate::script::Op::Signal { sig: 4, anim: false });
+        crate::script::apply(&mut f, &crate::script::Op::Signal { sig: 0, anim: false });
+        self.script = Some(Script { f, anim, active: true, bit3: false, animset: false });
+    }
+
+    /// Lane ai7: CAiSScript::Tick (OVL2 0x5F37C0) on the script on top of the stack: [`crate::script::tick`] on its
+    /// words (held to socom-port lane S19's SS lines by `tests/script_record.rs`) and the anim's sequence calls it
+    /// makes ([`Effect::Seq`]). Its result: `Some(false)` done (SetActive(false): no anim, or it stopped -- the
+    /// stack's pop is StateTick's, refused here), `Some(true)` running; `None` refused.
+    pub fn script_tick(&mut self, c: &Consts, i: &ScriptIn) -> Option<bool> {
+        if self.refused.is_some() {
+            return None;
+        }
+        if !self.stack.as_ref().is_some_and(|s| s.kinds.first() == Some(&crate::stack::SCRIPT)) {
+            self.refuse("CAiSScript::Tick: the script is not the stack's top (its state's words not kept)".into());
+            return None;
+        }
+        let Some(mut k) = self.script.clone() else {
+            self.refuse("CAiSScript::Tick: the script's words not kept".into());
+            return None;
+        };
+        let Some(waits) = c.script_waits else {
+            self.refuse("CAiSScript::Tick: data_00650B80 (the bands' waits) not read".into());
+            return None;
+        };
+        let Some(anim) = k.anim else {
+            k.active = false;
+            self.script = Some(k);
+            self.refuse("CAiSScript::Tick: done (no anim) -- StateTick's pop of the script not written".into());
+            return Some(false);
+        };
+        let Some(running) = i.running else {
+            self.refuse("CAiSScript::Tick: CZAnim::Running of the script's anim not known".into());
+            return None;
+        };
+        if !running {
+            k.active = false;
+            self.script = Some(k);
+            self.refuse("CAiSScript::Tick: its anim stopped -- StateTick's pop of the script not written".into());
+            return Some(false);
+        }
+        if k.f.named {
+            self.refuse("CAiSScript::Tick: a response sequence (its name not kept)".into());
+            return None;
+        }
+        // past ResponseDone (no response): held once, or the band
+        let (aware, t5c8) = if k.f.w.held_once {
+            (0, 0.0)
+        } else {
+            match i.aware {
+                Some(a) => a,
+                None => {
+                    self.refuse(
+                        "CAiSScript::Tick: GetAiAware / m_5c8 -- the AI's alertness (CSealCtrlAi::Tick's decay over the \
+                         sense's SetAiAware: lane sense) not computed"
+                            .into(),
+                    );
+                    return None;
+                }
+            }
+        };
+        let before = k.f.w;
+        let exists = (i.exists)(aiseq(aware));
+        let inp = crate::script::In {
+            anim: true,
+            running: 1,
+            has_resp: false,
+            resp_running: 0,
+            dt: i.dt,
+            aware,
+            t5c8,
+            exists: exists as i32,
+        };
+        let b = crate::script::tick(&mut k.f.w, &inp, &waits, Default::default());
+        if b == crate::script::Branch::Changed {
+            let (mode, cur, next) = (before.mode, aiseq(before.mode), aiseq(aware));
+            if mode == 0 && aware == 1 {
+                // m_animset = seal->m_animset: the body's set (kept for the fall back)
+                self.refuse("CAiSScript::Tick: a rise 0 -> 1 keeps the SEAL's anim set (the body's)".into());
+                k.animset = true;
+                self.effects.push(Effect::Seq { anim, op: SeqOp::Pause, name: cur.into() });
+            } else if aware == 0 && mode == 1 {
+                self.effects.push(Effect::Seq { anim, op: SeqOp::Resume, name: next.into() });
+                if k.animset {
+                    self.refuse("CAiSScript::Tick: the kept anim set bound back (BindAnimSet)".into());
+                    k.animset = false;
+                }
+            } else {
+                self.effects.push(Effect::Seq { anim, op: SeqOp::Stop, name: cur.into() });
+                self.effects.push(Effect::Seq { anim, op: SeqOp::Activate, name: next.into() });
+                k.bit3 = false;
+                self.effects.push(Effect::RouteClear(false));
+            }
+        }
+        self.script = Some(k);
+        Some(true)
     }
 
     /// `AiStateIs(kind)`, or `None` with the stack not known.
@@ -333,10 +508,17 @@ impl Ctl {
             (crate::stack::FOLLOW, 5 | 6) => {}
             (crate::stack::SUSPENDED, 5) => {}
             (crate::stack::SUSPENDED, 6) => self.effects.push(Effect::NodeActive(false)),
-            (crate::stack::SCRIPT, _) => self.refuse(format!(
-                "CAiSScript::OnSignal({sig}): {} of the script's sequence (m_58, m_mode: the state's words not kept)",
-                if sig == 5 { "PauseSequence" } else { "ResumeSequence" }
-            )),
+            // CAiSScript::OnSignal 5 / 6 (0x5F3BA0): Pause / ResumeSequence(get_aiseq(m_mode)) on m_58 (lane ai7)
+            (crate::stack::SCRIPT, 5 | 6) => match &self.script {
+                Some(k) => {
+                    if let Some(anim) = k.anim {
+                        let op = if sig == 5 { SeqOp::Pause } else { SeqOp::Resume };
+                        let name = aiseq(k.f.w.mode).to_string();
+                        self.effects.push(Effect::Seq { anim, op, name });
+                    }
+                }
+                None => self.refuse(format!("CAiSScript::OnSignal({sig}): the script's words (m_58, m_mode) not kept")),
+            },
             _ => self.refuse(format!("CAiState::Signal({sig}): state {top}'s OnSignal not written")),
         }
     }
@@ -1164,7 +1346,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default() }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]) }
     }
 
     #[test]
@@ -1180,9 +1362,43 @@ mod ai6_tests {
         s.set_sleeping(&c, false, Some(false));
         assert!(s.refused.is_none(), "{:?}", s.refused);
         assert_eq!(s.effects, vec![Effect::StackSignal(6), Effect::NodeActive(false)]);
-        // a script on top: its sequence's pause not run here
+        // a script on top without its words: refused
         let mut k = Ctl { stack: Some(Ctl::created_stack(false)), ..Default::default() };
         k.set_sleeping(&c, true, Some(false));
-        assert!(k.refused.as_deref().is_some_and(|r| r.contains("PauseSequence")));
+        assert!(k.refused.as_deref().is_some_and(|r| r.contains("OnSignal(5)")));
+        // lane ai7: the script pushed by ActivateEx: its band's sequence (m_mode 255: on_awareX) paused and resumed
+        let mut k = Ctl::default();
+        k.push_script(Some(7));
+        k.set_sleeping(&c, true, Some(false));
+        k.set_sleeping(&c, false, Some(false));
+        assert!(k.refused.is_none(), "{:?}", k.refused);
+        let seq = |op| Effect::Seq { anim: 7, op, name: "on_awareX".into() };
+        assert_eq!(k.effects, vec![Effect::StackSignal(5), seq(SeqOp::Pause), Effect::StackSignal(6), seq(SeqOp::Resume)]);
+    }
+
+    #[test]
+    fn script_tick() {
+        let c = consts();
+        let mut k = Ctl::default();
+        k.push_script(Some(3));
+        let yes = |_: &str| true;
+        let mut i = ScriptIn { running: Some(true), aware: None, exists: &yes, dt: 0.5 };
+        // held once: cleared, the band not read
+        assert_eq!(k.script_tick(&c, &i), Some(true));
+        assert!(k.refused.is_none() && !k.script.as_ref().unwrap().f.w.held_once);
+        // the band 0 after 0.1 s: m_mode 255 -> 0, on_awareX stopped, on_aware0 activated, the route cleared
+        i.aware = Some((0, 0.1));
+        assert_eq!(k.script_tick(&c, &i), Some(true));
+        let w = k.script.as_ref().unwrap().f.w;
+        assert_eq!((w.mode, w.seq, w.m60), (0, 0, 0.0));
+        let seq = |op, n: &str| Effect::Seq { anim: 3, op, name: n.into() };
+        assert_eq!(k.effects, vec![seq(SeqOp::Stop, "on_awareX"), seq(SeqOp::Activate, "on_aware0"), Effect::RouteClear(false)]);
+        // the same band: m_60 runs on
+        assert_eq!(k.script_tick(&c, &i), Some(true));
+        assert_eq!(k.script.as_ref().unwrap().f.w.m60, 0.5);
+        // the band unknown: refused
+        i.aware = None;
+        assert_eq!(k.script_tick(&c, &i), None);
+        assert!(k.refused.as_deref().is_some_and(|r| r.contains("GetAiAware")));
     }
 }

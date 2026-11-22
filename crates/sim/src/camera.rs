@@ -171,6 +171,61 @@ pub struct Camera {
     /// camera.cpp's data_0044C408 = +0x1B8, the vector's items: `(m_tie, m_aim)` by `CAMVIEW`), read by
     /// [`Camera::view_presets`]; `None` keeps ResetView's matrix unknown (`preset_matrix_unknown`).
     pub presets: Option<[(P, P); 5]>,
+    /// (lane pplayer10) SeeFarther's factors ([`SeeFactors`]: night vision's, the binoculars', the
+    /// weapon zoom's); `None` leaves a zoom into those states' sight unknown.
+    pub see_factors: Option<SeeFactors>,
+    /// (lane pplayer10) What SeeFarther last added to the world camera's mid and far planes and its fog
+    /// far (thezoom.cpp: `cam->SetMidClip(BaseMidClip + factor)`, the bases kept): 0 as CameraZoom::Reset
+    /// leaves it (the bases forgotten, the planes the world's); `None` unknown (a factor not given).
+    pub see_farther: Option<f32>,
+    /// (lane pplayer10) What SeeFarther last noted (data_00408CD8/CE0: noted only while no lens hold),
+    /// the factor ReleaseLensFx puts back; the lens effects' hold (data_00408CF0: the pause menu's 2, a
+    /// mission film's 1); the pause menu's kept zoom (`s_pauseCamZoom`, 1 none).
+    pub see_note: Option<f32>,
+    pub lens_hold: u8,
+    pub pause_zoom: f32,
+}
+
+/// (lane pplayer10) The factors SeeFarther pushes the world camera's sight out by: night vision's
+/// (`data_003DC368`, OVL1's static), the binoculars' and the weapons' zooms (`theMission`'s
+/// `m_seefarther_binocs` / `m_seefarther_weapzoom`: the constructor's 200 / 300, mission.rdr's
+/// SEEFARTHER_BINOCS / SEEFARTHER_WEAPZOOM over them -- CMission::Read).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeeFactors {
+    pub nvg: f32,
+    pub binocs: f32,
+    pub weapzoom: f32,
+}
+
+impl SeeFactors {
+    /// From the mission's rdr (`None`: no mission.rdr -- the constructor's) and the image's static.
+    pub fn read(mission: Option<&gamez::rdr::Value>, nvg: f32) -> SeeFactors {
+        let mut f = SeeFactors { nvg, binocs: 200.0, weapzoom: 300.0 };
+        if let Some(m) = mission {
+            let mut v = [0f32];
+            if gamez::rdr::find_real(m, b"SEEFARTHER_BINOCS", &mut v) {
+                f.binocs = v[0];
+            }
+            let mut v = [0f32];
+            if gamez::rdr::find_real(m, b"SEEFARTHER_WEAPZOOM", &mut v) {
+                f.weapzoom = v[0];
+            }
+        }
+        f
+    }
+
+    /// The factors for mission `db`: its mission.rdr (readerm.zar's, as `play::Setup::load` reads the
+    /// weapon overrides; none read: the constructor's) and OVL1's night vision factor (`None`: the
+    /// image does not hold it).
+    pub fn load(files: &mut gamez::files::Files, ovl: &overlay::Overlays, db: &str) -> Option<SeeFactors> {
+        let nvg = f32::from_le_bytes(ovl.ftscore.at(0x3DC368, 4)?.try_into().ok()?);
+        let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+        let m = files
+            .open(&format!("{dir}/{db}/readerm.zar"))
+            .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+            .and_then(|z| z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create));
+        Some(SeeFactors::read(m.as_ref(), nvg))
+    }
 }
 
 /// One tick's working, for the record tests: the chords asked (ClipChord's, then ClipCameraChord's
@@ -309,6 +364,11 @@ impl Camera {
             zoom: CamZoom::reset(1.0),
             preset_matrix_unknown: false,
             presets: None,
+            see_factors: None,
+            see_farther: Some(0.0),
+            see_note: Some(0.0),
+            lens_hold: 0,
+            pause_zoom: 1.0,
         }
     }
 
@@ -756,6 +816,37 @@ impl Camera {
         Ok(p.clamp(-1.57, 1.57))
     }
 
+    /// (lane pplayer10) The pause menu's open (OpenPauseMenu, offline, the player's): the camera's zoom kept
+    /// and set to 1 (`s_pauseCamZoom`, when none is kept) and HoldLensFx(2): the hold taken, SeeFarther(false)
+    /// (the sight the world's). The zoom is `m_camera->m_zoom`, this side's aspect over the video's: refused
+    /// unless the video's aspect is 1 (the two then the same float).
+    pub fn pause_hold(&mut self) -> Result<(), &'static str> {
+        if self.zoom.vid_aspect != 1.0 {
+            return Err("the pause's kept zoom (the camera's m_zoom) with a video aspect not 1");
+        }
+        if self.pause_zoom == 1.0 {
+            self.pause_zoom = self.zoom.aspect;
+            self.zoom.aspect = self.zoom.vid_aspect;
+        }
+        self.lens_hold |= 2;
+        self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pplayer10) ClosePauseMenu's camera: the kept zoom set back, ReleaseLensFx(2) -- with no hold
+    /// left, SeeFarther as last noted.
+    pub fn pause_release(&mut self) -> Result<(), &'static str> {
+        if self.pause_zoom != 1.0 {
+            self.zoom.aspect = self.pause_zoom * self.zoom.vid_aspect;
+            self.pause_zoom = 1.0;
+        }
+        self.lens_hold ^= 2;
+        if self.lens_hold == 0 {
+            self.see_farther = self.see_note;
+        }
+        Ok(())
+    }
+
     /// CameraZoom::Tick after the camera's (st_core.cpp: the task scheduler, then the zoom): HandleNewZoom
     /// on the SEAL's zoom state (`z`: its echo read and cleared; the controller's own zoom level,
     /// `m_update_zoom`, is never set for the player here), then the goal's handler or the step toward
@@ -777,6 +868,24 @@ impl Camera {
             return;
         }
         let range = z.range;
+        // HandleNewZoom's lens block on a change (also when no lens effect plays nor is held: the
+        // lens effects' anims are not modelled, and re-run on the same state it adds the same --
+        // SeeFarther(false) puts the kept bases back before the state's SeeFarther(true) takes them):
+        // the sight pushed out by the state's factor -- night vision (3), the binoculars (4), a
+        // weapon's zoom (5-12) -- else the bases (0). The thermal view's and the other lens effects,
+        // the kit's NVG/binoculars switches and reticule: not modelled (the HUD's and the renderer's)
+        if up || down {
+            let f = self.see_factors;
+            self.see_farther = match z.state {
+                3 => f.map(|f| f.nvg),
+                4 => f.map(|f| f.binocs),
+                5..=12 => f.map(|f| f.weapzoom),
+                _ => Some(0.0),
+            };
+            if self.lens_hold == 0 {
+                self.see_note = self.see_farther;
+            }
+        }
         if up {
             // HandleZoomIn(range, 0)
             if zm.goal == 1.0 && range == 1.0 {

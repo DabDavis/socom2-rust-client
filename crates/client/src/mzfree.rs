@@ -156,14 +156,71 @@ impl Free {
 
     /// Lane ai6: an anim of the game's start activations ran: `<name>_start` is OnMissionStart's ActivateEx(1, true) --
     /// it activated, so PushAiState(AI_STATE_SCRIPT, 1) on the SEAL's (empty, the creation's) stack.
-    pub fn started(&mut self, anim: &str) {
+    /// Lane ai7: the script's words with it (`Ctl::push_script`: m_58 the anim `a`, SetupAnimations' `<name>_start`).
+    pub fn started(&mut self, anim: &str, a: usize) {
         let Some(name) = anim.strip_suffix("_start") else { return };
         let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else { return };
         if let Some(Some(c)) = self.ctls.get_mut(i)
             && c.stack.as_ref().is_some_and(|st| st.kinds.is_empty())
         {
-            c.stack = Some(sim::aitask::Ctl::created_stack(false));
+            c.push_script(Some(a));
         }
+    }
+
+    /// Lane ai7: the sequence calls the AI's states made ([`sim::aitask::Effect::Seq`]) made on the walk's anims, and
+    /// taken off the effects.
+    pub fn apply_seq(&mut self, z: &mut Zanim) {
+        use sim::aitask::{Effect, SeqOp};
+        for c in self.ctls.iter_mut().flatten() {
+            c.effects.retain(|e| {
+                let Effect::Seq { anim, op, name } = e else { return true };
+                if *anim < z.anims.len() {
+                    let n = name.as_bytes();
+                    match op {
+                        SeqOp::Pause => z.pause_named(*anim, n),
+                        SeqOp::Resume => z.resume_named(*anim, n),
+                        SeqOp::Stop => z.stop_named(*anim, n),
+                        SeqOp::Activate => z.activate_named(*anim, n),
+                    }
+                }
+                false
+            });
+        }
+    }
+
+    /// Lane ai7: each awake AI's state frame as far as computed (CSealCtrlAi::Tick's StateTick: the script on top --
+    /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once. `aware`: the AI's
+    /// GetAiAware and m_5c8 where computed (lane sense's; `None` refuses the script's band).
+    pub fn ai_tick(&mut self, z: &mut Zanim, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+        let Some(c) = self.ai_consts else { return };
+        for i in 0..self.ctls.len() {
+            let Some(k) = self.ctls[i].as_mut() else { continue };
+            if k.refused.is_some() || k.asleep || k.snoozing {
+                continue;
+            }
+            let top = k.stack.as_ref().and_then(|s| s.kinds.first().copied());
+            match top {
+                Some(sim::stack::SCRIPT) => {
+                    let a = k.script.as_ref().and_then(|s| s.anim);
+                    let zz: &Zanim = z;
+                    let exists = |n: &str| a.is_some_and(|a| zz.seq_exists(a, n.as_bytes()));
+                    // CZAnim::Running: the state, or a particle source (none of the walk's free path goes on past its
+                    // anim: `sources_live` is false here)
+                    let running = a.map(|a| zz.anim_running(a));
+                    let inp = sim::aitask::ScriptIn { running, aware: aware(i), exists: &exists, dt };
+                    k.script_tick(&c, &inp);
+                }
+                Some(t) => {
+                    k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
+                }
+                // StateTick over an empty stack returns at once (the script is pushed by the walk's `<name>_start`)
+                None if k.stack.is_some() => {}
+                None => {
+                    k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
+                }
+            }
+        }
+        self.apply_seq(z);
     }
 
     /// Lane ai4: a SEAL's AI awake as the task commands left it (SETMODE's / COMM's / PARAM's SetSleeping: 0x264's
@@ -301,6 +358,8 @@ impl MHost<'_> {
             _ => sim::aitask::end(ty, &mut block, &c, &mut h).map(|_| true),
         };
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
+        // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
+        f.apply_seq(z);
         Some(r.map_err(|e| format!("{e}")))
     }
 
@@ -322,6 +381,13 @@ impl MHost<'_> {
 }
 
 impl crate::mzanim::Mission {
+    /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
+    pub fn ai_tick(&mut self, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+        if let Some(f) = self.free.as_mut() {
+            f.ai_tick(&mut self.z, dt, aware);
+        }
+    }
+
     /// The walk with no record from here on: the SEALs (in the mission's start's order, the first the player) and the
     /// AI maps; the stream's state (`rand`: newlib's LCG state after the mission's start's draws); the game's
     /// activations at the mission's start queued (OnMissionStart's). The ai set's ids named (INREGION's handler
