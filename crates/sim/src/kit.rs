@@ -604,8 +604,78 @@ impl Kit {
             .is_some_and(|(r, &m)| r.get(m.max(0) as usize).copied().unwrap_or(0) > 0)
     }
 
+    /// `CZKit::WillFireWeapon()` on the kit alone (lane ai17: the player's and an AI's kit): `wep_w` the
+    /// weapon-up sequence's Weight, `infinite` the SEAL's infinite ammunition, `can_fire(not_thrown)` the body's
+    /// CanFire(true, not_thrown), asked only where the game asks it.
+    pub fn will_fire_gate(&mut self, wep_w: f32, infinite: bool, can_fire: &mut dyn FnMut(bool) -> R<bool>) -> R<bool> {
+        let i = self.selected.max(0) as usize;
+        let Some(w) = self.weapons.get(i).copied().flatten() else {
+            return Ok(false);
+        };
+        if !w.known {
+            return Err("an item the weapon list lacks (its kind)");
+        }
+        let t = w.id_type;
+        let not_thrown = t != 121 && t != 151;
+        let trig = self.trigger;
+        if trig == 0 || trig == 3 {
+            self.burst_count = 0;
+            return Ok(false);
+        }
+        let shots = self.shot_count();
+        let mut go = true;
+        if !(trig == 1 || trig == 2) && !self.waiting_to_raise {
+            go = false;
+        }
+        let direct = direct_fire(t);
+        if go && !self.waiting_to_raise && wep_w < 1.0 && direct {
+            self.waiting_to_raise = true;
+            return Ok(false);
+        }
+        if go
+            && (!(direct && wep_w < 1.0) || t == 205)
+            && self.burst_count < shots
+            && can_fire(not_thrown)?
+            && self.m_81c <= 0.0
+            && (self.cur_mag_has_ammo(infinite) || !uses_ammo(w.id))
+        {
+            // (offline the explosives' count is not asked: a grenade's pull fires -- lane S23 -- and
+            // the explosives' and launchers' rounds are refused where they are handled)
+            if matches!(t, 151 | 171 | 185) || (t == 121 && self.throw_k.is_none()) {
+                return Err("a throwable's or an explosive's pull (the explosives' count): not written");
+            }
+            if self.launcher_mode()? && !self.cur_item_has_ammo() {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// CZKit::Tick's empty magazine with no pull (lane ai17: the player's and an AI's kit): a gun using ammunition, the
+    /// burst not spent and the trigger down or falling -- a round left in the item asks the reload (true: the caller's
+    /// `kit_reload`), else the burst counted. Offline: no refill.
+    pub fn empty_click(&mut self, infinite: bool) -> bool {
+        let i = self.selected.max(0) as usize;
+        let Some(w) = self.weapons.get(i).copied().flatten() else { return false };
+        if self.cur_mag_has_ammo(infinite) || !(uses_ammo(w.id) && direct_fire(w.id_type)) {
+            return false;
+        }
+        let shots = self.shot_count();
+        let more = self.burst_count < shots;
+        let click = more && (self.trigger == 1 || self.trigger == 2);
+        if click {
+            if more && self.cur_item_has_ammo() {
+                return true;
+            } else if more {
+                self.burst_count += 1;
+            }
+        }
+        false
+    }
+
     /// `GetShotCount()`: one without ammunition, none on safety, three in burst, all in automatic.
-    fn shot_count(&self) -> i32 {
+    pub fn shot_count(&self) -> i32 {
         if !self.cur_item_has_ammo() {
             return 1;
         }
@@ -621,7 +691,7 @@ impl Kit {
 
     /// `GetFireDelay()`: the item's FireWait (0.1 without one), 1 on safety, 0.8 of it in burst and
     /// automatic.
-    fn get_fire_delay(&self) -> f32 {
+    pub fn get_fire_delay(&self) -> f32 {
         let delay = self.cur().map_or(0.1, |w| w.fire_wait);
         match self.fire_modes[self.selected.max(0) as usize] {
             0 => 1.0,
@@ -1813,22 +1883,8 @@ impl Body {
             let b = self.kit.get_fire_delay();
             self.handle_fire(cx, b, inp, clear)?;
             self.kit.waiting_to_raise = false;
-        } else if let Some(w) = self.kit.weapons.get(i).copied().flatten()
-            && !self.kit.cur_mag_has_ammo(inp.infinite)
-        {
-            if uses_ammo(w.id) && direct_fire(w.id_type) {
-                let shots = self.kit.shot_count();
-                let more = self.kit.burst_count < shots;
-                let click = more && (self.kit.trigger == 1 || self.kit.trigger == 2);
-                // (offline: no refill)
-                if click {
-                    if more && self.kit.cur_item_has_ammo() {
-                        self.kit_reload(cx)?;
-                    } else if more {
-                        self.kit.burst_count += 1;
-                    }
-                }
-            }
+        } else if self.kit.empty_click(inp.infinite) {
+            self.kit_reload(cx)?;
         }
         self.kit.m_81c -= dt;
         if self.kit.m_81c <= 0.0 {
@@ -1911,50 +1967,13 @@ impl Body {
     /// (CanFire with the kit's tests, timed but for a thrown item) and the wait after the last pull
     /// out, a round in the magazine (or none used). The explosives' online count aside (a mission).
     fn will_fire(&mut self, cx: &Ctx, inp: &FireInputs) -> R<bool> {
-        let i = self.kit.selected.max(0) as usize;
-        let Some(w) = self.kit.weapons.get(i).copied().flatten() else {
-            return Ok(false);
-        };
-        if !w.known {
-            return Err("an item the weapon list lacks (its kind)");
-        }
-        let t = w.id_type;
-        let not_thrown = t != 121 && t != 151;
-        let trig = self.kit.trigger;
-        if trig == 0 || trig == 3 {
-            self.kit.burst_count = 0;
-            return Ok(false);
-        }
-        let shots = self.kit.shot_count();
-        let mut go = true;
-        if !(trig == 1 || trig == 2) && !self.kit.waiting_to_raise {
-            go = false;
-        }
-        let direct = direct_fire(t);
-        if go && !self.kit.waiting_to_raise && inp.wep_w < 1.0 && direct {
-            self.kit.waiting_to_raise = true;
-            return Ok(false);
-        }
-        if go
-            && (!(direct && inp.wep_w < 1.0) || t == 205)
-            && self.kit.burst_count < shots
-            && self.can_fire(cx, true, not_thrown)?
-            && self.kit.m_81c <= 0.0
-            && (self.kit.cur_mag_has_ammo(inp.infinite) || !uses_ammo(w.id))
-        {
-            // (offline the explosives' count is not asked: a grenade's pull fires -- lane S23 -- and
-            // the explosives' and launchers' rounds are refused where they are handled)
-            if matches!(t, 151 | 171 | 185) || (t == 121 && self.kit.throw_k.is_none()) {
-                return Err("a throwable's or an explosive's pull (the explosives' count): not written");
-            }
-            if self.kit.launcher_mode()? && !self.kit.cur_item_has_ammo() {
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        // (lane ai17) the kit's own test, shared with an AI's kit; CanFire asked of the body only where the game asks
+        // it (nothing of the kit changed before that point, so the body reads the kit as it stands)
+        let mut k = self.kit.clone();
+        let r = k.will_fire_gate(inp.wep_w, inp.infinite, &mut |nt| self.can_fire(cx, true, nt));
+        self.kit = k;
+        r
     }
-
     /// `CZKit::HandleFireWeapon(index, a, b)` for a gun: the burst counted and the wait after the
     /// pull set; the fire point (the record's: `m_curr_firept`), the aim (valid and within 0.9 of its
     /// goal, or prone; else the player shoots nothing), m_258's bit 0; then each projectile of the

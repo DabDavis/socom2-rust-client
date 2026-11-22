@@ -371,6 +371,119 @@ pub fn fire_when_ready(p: &mut FireParams, i: &ReadyIn, dt: f32) -> bool {
     fire
 }
 
+/// One entry of the shooter's target list as ai::CheckLineOfFire reads it: whether it is the target's own entity,
+/// whether its entity lives and shares a side with the shooter (`m_team & m_team`), its place (`m_posW`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LofEntry {
+    pub is_target: bool,
+    pub alive: bool,
+    pub friend: bool,
+    pub pos: P,
+}
+
+/// ai::CheckLineOfFire (ai/ai_target.cpp, OVL2 0x609DF0): no target (or none with an entity) is clear; else the
+/// shooter's target list walked in its order -- the target's own entry met first is clear, a live friend before it
+/// standing within `radius` of the line from the shooter to the target (each place raised by half of 18;
+/// `CPnt3D::DistToVector`'s on-the-segment answer, an endpoint's not counted) is not; a list without the target is
+/// not clear. No ray: a friend in the way, not the world.
+pub fn check_line_of_fire(target: Option<P>, shooter: P, list: &[LofEntry], radius: f32) -> bool {
+    let Some(t) = target else { return true };
+    let half = 0.5f32 * 18.0f32;
+    let from = [shooter[0], shooter[1] + half, shooter[2]];
+    let to = [t[0], t[1] + half, t[2]];
+    for e in list {
+        if e.is_target {
+            return true;
+        }
+        if e.alive && e.friend {
+            let p = [e.pos[0], e.pos[1] + half, e.pos[2]];
+            let (on, _, d) = crate::ai::dist_to_vector(p, from, to);
+            if on && d < radius {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// DropAim (seal_ai.cpp's inline): the two aim flags off (0x4200000), the time restarted.
+pub fn drop_aim(p: &mut FireParams) {
+    p.flags &= !0x4200000;
+    p.timeout = 0.0;
+}
+
+/// What AttackTick's firing tail reads (from `fp = &m_fire` on, the gate passed): the target entity's
+/// GetTargetPosW and m_velW, the item in hand and its fire mode, the SEAL's own spot and velocity, the weapon's
+/// muzzle velocity, func_0055F0A0's spread inputs, and FireWhenReady's answers ([`ReadyIn`]: the body's facing, its
+/// CanFire, the line of fire, SetAimPointW's answer, the aim's dot after SetWeaponState(1), the weapon's state).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TailIn {
+    pub dt: f32,
+    pub target_pos: P,
+    pub target_vel: P,
+    pub item: u8,
+    pub fire_mode: i32,
+    pub from: P,
+    pub from_vel: P,
+    pub muzzle: f32,
+    pub spread: Option<SpreadIn>,
+}
+
+/// What the tail did: whether func_0055F0A0 ran (the timer expired: `m_744 > m_748` before the run-down), its
+/// answer, FireWhenReady's (None when not asked), the trigger AttackTick set (`SetTrigger(f)`), whether the aim was
+/// dropped, whether the timer ran out (func_00565D30 then the two rolled: the caller's, [`crate::airand`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TailOut {
+    pub worked_out: bool,
+    pub ok: bool,
+    pub ready: Option<bool>,
+    pub trigger: bool,
+    pub dropped: bool,
+    pub timer_out: bool,
+}
+
+/// CSealCtrlAi::AttackTick's firing tail (seal_ai.cpp, OVL2 0x563E10, after the aim cone): a held aim
+/// (0x4000000) past 3 s dropped and the trigger words rolled (`roll`); not held, func_0055F3B0's setup with flag 6
+/// (LeadTargetG: every AI shot led), `m_744` run down by dT and -- only when it was past `m_748` before -- the
+/// parameters worked out ([`work_out`]); held, `m_744` run down and func_0055EAA0 (the held aim: refused, not
+/// written). Then FireWhenReady (`ready`, called only when the aim is ok: it is handed the parameters to fill its
+/// answers in) sets the trigger, else the trigger let go and the aim dropped; `m_744 <= 0` reported for the caller's
+/// func_00565D30 and rolls. `tr` is airand's [`crate::airand::Trigger`].
+pub fn attack_tail(
+    p: &mut FireParams,
+    tr: &mut crate::airand::Trigger,
+    i: &TailIn,
+    roll: &mut dyn FnMut(&mut crate::airand::Trigger),
+    ready: &mut dyn FnMut(&mut FireParams) -> R<bool>,
+) -> R<TailOut> {
+    let mut o = TailOut::default();
+    if p.flags & 0x4000000 != 0 && !(p.timeout <= 3.0) {
+        drop_aim(p);
+        roll(tr);
+    }
+    if p.flags & 0x4000000 == 0 {
+        setup(p, i.item, i.fire_mode, i.target_pos, i.target_vel, 6);
+        let expired = tr.m744 > tr.m748;
+        tr.m744 -= i.dt;
+        o.worked_out = expired;
+        o.ok = expired && work_out(p, i.from, i.from_vel, i.muzzle, i.spread.as_ref())?;
+    } else {
+        tr.m744 -= i.dt;
+        return Err("func_0055EAA0 (the held aim's tick, flag 0x4000000): not written");
+    }
+    if o.ok {
+        let f = ready(p)?;
+        o.ready = Some(f);
+        o.trigger = f;
+    } else {
+        o.trigger = false;
+        drop_aim(p);
+        o.dropped = true;
+    }
+    o.timer_out = tr.m744 <= 0.0;
+    Ok(o)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

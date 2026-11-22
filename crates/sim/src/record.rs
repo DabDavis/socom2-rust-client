@@ -757,7 +757,7 @@ pub struct KitItem {
     pub reloads: [i32; 10],
 }
 
-fn kit_line(t: &[&str]) -> Option<KitLine> {
+pub fn kit_line(t: &[&str]) -> Option<KitLine> {
     let i = |k: usize| t.get(k)?.parse::<i32>().ok();
     let mut l = KitLine {
         num_items: i(0)?,
