@@ -46,6 +46,9 @@ impl Scene {
         m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
         // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
         m.lens = Some(client::mzfree::Lens::default());
+        // lane pworld8: the camera's switches and the mission's films (PlayCamera, HudTick) computed; the world's night
+        // flag the films' lens swap reads
+        m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -63,6 +66,8 @@ impl Scene {
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
             f.set_ai(c);
+            // lane ai8: the follow's tunings
+            f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }
         self.mz = Some(m);
         eprintln!("[pw] the mission's ZAnim started with no record: {n} SEALs in its census");
@@ -181,6 +186,15 @@ impl Scene {
         if let Some(l) = &m.lens {
             eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
         }
+        if let Some(fl) = &m.film {
+            eprintln!(
+                "[pw] films: played {:?}, {} skips, {} clean-ups, {} refused by the game's rule; the camera's dynamics {} (switch commands {:?}), the region test {}, the controllers {}, the AI {}, the menu state {}",
+                fl.played, fl.skips, fl.cleanups, fl.refused_by_game, if fl.dynamics { "held" } else { "RELEASED" }, fl.ticks, fl.region_test, fl.ctrl_switch, fl.ai_enabled, fl.menu
+            );
+        }
+        if let Some(l) = &m.lens {
+            eprintln!("[pw] SCALE_COLOR: {} commands; the light tints {:?} (target {:?}, time {})", l.scale_ticks, l.tint[0], l.tint_target[0], l.tint_time);
+        }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
         // lane ai6: each AI SEAL's controller at the end -- asleep, awake (its tick not run record-free), or refused
         // (the first thing asked of it this side does not compute), counted by reason
@@ -195,5 +209,19 @@ impl Scene {
             *ai.entry(k).or_default() += 1;
         }
         eprintln!("[pw] the AI controllers: {ai:?}");
+        // lane ai8: the follow's state per follower (CAiSFollow::Tick up to its steps) and the player's snake path
+        for (i, fr) in &f.follow.fronts {
+            let st = &f.follow.states[i];
+            eprintln!(
+                "[pw] follow {}: {fr:?} m_76 {} goal {:?} m_114 {} off {:?}",
+                String::from_utf8_lossy(&f.seals[*i].name),
+                st.m76,
+                st.goal,
+                st.dist_goal,
+                st.off
+            );
+        }
+        let sn = &f.follow.snake;
+        eprintln!("[pw] the player's snake path: {} points, m_length {}, the player's cell {:?}", sn.points.len(), sn.length, f.follow.valid);
     }
 }
