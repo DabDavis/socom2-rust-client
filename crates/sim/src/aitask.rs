@@ -71,6 +71,9 @@ pub struct Consts {
     pub neg: Neg,
     /// lane ai7: data_00650B80, the waits before a higher alertness shows in a script (by band: CAiSScript::Tick)
     pub script_waits: Option<[f32; 5]>,
+    /// lane aistate: data_0064FE48 (the fixed courage, 42: SetRange6F4 / func_00570D60 leave a courage of it alone) and
+    /// data_00650030 (m_courage's DecayTick rate)
+    pub courage: Option<(f32, f32)>,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -104,6 +107,10 @@ impl Consts {
             cqb: None,
             neg: Neg::default(),
             script_waits: crate::script::waits(zsealetc),
+            courage: (|| {
+                let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                Some((f(0x0064_FE48)?, f(0x0065_0030)?))
+            })(),
         })
     }
 
@@ -255,6 +262,13 @@ pub struct Ctl {
     pub refused: Option<String>,
     /// lane ai7: the script state's words, while the stack holds the one [`Ctl::push_script`] put there
     pub script: Option<Script>,
+    /// lane aistate: m_aware (with m_awareTimer/m_awarePending, m_5c4, m_5c8) -- the constructor's zeros
+    pub aware: crate::aware::Aware,
+    /// m_aiParams (the entry's ai_params merged over the type's: InitAiBrain's Merge; `None`: not read -- the decay
+    /// refuses). The difficulty's scalings (target_delay, visual_sens) are not applied: nothing here reads them.
+    pub ai_params: Option<gamez::chars::AiParams>,
+    /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
+    pub courage: Option<crate::aware::Decay>,
 }
 
 impl Default for Ctl {
@@ -277,11 +291,48 @@ impl Default for Ctl {
             effects: Vec::new(),
             refused: None,
             script: None,
+            aware: Default::default(),
+            ai_params: None,
+            courage: None,
         }
     }
 }
 
 impl Ctl {
+    /// Lane aistate: CSealCtrlAi::Tick's alertness part (after PreTick's StateTick read the band): m_awareTimer's
+    /// SetAiAware(m_awarePending, 0, 0) when it runs out, DecayTick(&m_aware, m_aiParams.aware_decay, dT),
+    /// Saturate01, and at the Tick's end `m_5c8 += dT`. `who`: SetAiAware's guards (asleep with bit 15, alive).
+    pub fn aware_tick(&mut self, c: &Consts, who: crate::aware::Who, navyseal: bool, dt: f32) -> Result<(), String> {
+        let Some(p) = self.ai_params else {
+            return Err("CSealCtrlAi::Tick: m_aiParams not read (the entry's and type's ai_params)".into());
+        };
+        self.aware.tick(who, p.aware_decay, dt, navyseal);
+        if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
+            k.tick(rate, dt);
+        }
+        self.aware.m_5c8 += dt;
+        Ok(())
+    }
+
+    /// InitAiBrain's part here: m_aiParams as merged, and SetRange6F4(m_aiParams.courage) on the constructor's zero
+    /// courage (not the fixed 42: always taken).
+    pub fn init_params(&mut self, c: &Consts, p: gamez::chars::AiParams) {
+        self.ai_params = Some(p);
+        if let Some((fixed, _)) = c.courage {
+            let mut k = crate::aware::Decay::default();
+            if fixed != k.value {
+                k.goal = p.courage;
+                k.value = p.courage;
+            }
+            self.courage = Some(k);
+        }
+    }
+
+    /// GetAiAware and m_5c8 as the script state's Tick reads them.
+    pub fn aware_band(&self) -> (i32, f32) {
+        (self.aware.band() as i32, self.aware.m_5c8)
+    }
+
     fn refuse(&mut self, why: String) {
         self.refused.get_or_insert(why);
     }
@@ -364,8 +415,8 @@ impl Ctl {
                 Some(a) => a,
                 None => {
                     self.refuse(
-                        "CAiSScript::Tick: GetAiAware / m_5c8 -- the AI's alertness (CSealCtrlAi::Tick's decay over the \
-                         sense's SetAiAware: lane sense) not computed"
+                        "CAiSScript::Tick: GetAiAware / m_5c8 -- the AI's alertness not known (its run-down is ours, \
+                         `Ctl::aware_tick`; an input was not)"
                             .into(),
                     );
                     return None;
@@ -1185,6 +1236,18 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                             h.ctl(s).unwrap().set_sleeping(c, v != 0, top);
                         }
                         8..=10 | 21 => {}
+                        // lane aistate: PARAM_COURAGE's func_00570D60(ai, 1, f): unless the courage is the fixed one,
+                        // its goal and value both f
+                        1 if h.ctl(s).is_some_and(|a| a.courage.is_some()) && c.courage.is_some() => {
+                            let ai = h.ctl(s).unwrap();
+                            ai.params.insert(which, v);
+                            let fixed = c.courage.unwrap().0;
+                            let k = ai.courage.as_mut().unwrap();
+                            if fixed != k.value {
+                                k.goal = f32::from_bits(v);
+                                k.value = f32::from_bits(v);
+                            }
+                        }
                         1..=19 if which != 2 => {
                             let ai = h.ctl(s).unwrap();
                             ai.params.insert(which, v);
@@ -1346,7 +1409,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]) }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)) }
     }
 
     #[test]
@@ -1400,5 +1463,20 @@ mod ai6_tests {
         i.aware = None;
         assert_eq!(k.script_tick(&c, &i), None);
         assert!(k.refused.as_deref().is_some_and(|r| r.contains("GetAiAware")));
+    }
+
+    #[test]
+    fn aware_tick_and_courage() {
+        let c = consts();
+        let mut k = Ctl::default();
+        let who = crate::aware::Who { asleep15: false, alive: true };
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err());
+        let p = gamez::chars::AiParams { aware_decay: -0.25, courage: 0.3, ..Default::default() };
+        k.init_params(&c, p);
+        assert_eq!(k.courage.unwrap().value, 0.3);
+        k.aware.decay = crate::aware::Decay { value: 0.7, goal: 0.4, exponential: false };
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!(k.aware.decay.value, 0.7 + 0.025 * (0.4 - 0.7));
+        assert_eq!(k.aware_band(), (3, 0.1));
     }
 }

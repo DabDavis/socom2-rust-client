@@ -73,6 +73,9 @@ pub struct FreeSeal {
     pub pos: [f32; 3],
     /// its world child, when made
     pub child: Option<usize>,
+    /// lane aistate: m_aiParams (`sim::aware::params`: the entry's over the type's; `None`: not read -- the AI's Tick
+    /// refuses)
+    pub ai_params: Option<gamez::chars::AiParams>,
 }
 
 /// Lane pworld6: `UIPlayMPEG` (zanim_menu.cpp, OVL1 0x27AB30), the mission's UI command 0x101 (objectives' insertion and
@@ -323,6 +326,8 @@ pub struct Free {
     /// constants they read (None until `set_ai`: the commands stay refused)
     pub ctls: Vec<Option<sim::aitask::Ctl>>,
     pub ai_consts: Option<sim::aitask::Consts>,
+    /// lane aistate: the AIs whose alertness took a record-only input (the first reason): their band refuses
+    pub aware_lost: BTreeMap<usize, String>,
     /// Lane pworld5: the player body's `m_inside` as its tick left it (PLAYER_INDOORS' answer), the caller's each frame
     /// (`None`: the player not ticked -- the command refused).
     pub player_inside: Option<bool>,
@@ -359,9 +364,16 @@ impl Free {
             .seals
             .iter()
             .map(|s| {
-                (!s.player).then(|| sim::aitask::Ctl {
-                    stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
-                    ..Default::default()
+                (!s.player).then(|| {
+                    let mut k = sim::aitask::Ctl {
+                        stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
+                        ..Default::default()
+                    };
+                    // lane aistate: InitAiBrain's params and courage
+                    if let Some(p) = s.ai_params {
+                        k.init_params(&c, p);
+                    }
+                    k
                 })
             })
             .collect();
@@ -437,15 +449,32 @@ impl Free {
     }
 
     /// Lane ai7: each awake AI's state frame as far as computed (CSealCtrlAi::Tick's StateTick: the script on top --
-    /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once. `aware`: the AI's
-    /// GetAiAware and m_5c8 where computed (lane sense's; `None` refuses the script's band).
-    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+    /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once.
+    /// Lane aistate: the alertness ours -- `sense(i)` says whether this frame's SetAiAware callers for the AI `i` are
+    /// computed (Ok: none this frame) or still record-only (Err: why -- the sightings' rays, hearing); once one was
+    /// record-only the value is not the game's and the script's band refuses with that reason (`aware_lost`). StateTick
+    /// (PreTick's) reads GetAiAware and m_5c8 as the last Tick left them; then Tick's part runs (`Ctl::aware_tick`:
+    /// the timer, DecayTick at the AI params' rate, Saturate01, m_5c8 += dT). An asleep or dozing AI is not ticked
+    /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
+    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         let Some(c) = self.ai_consts else { return };
         for i in 0..self.ctls.len() {
+            let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             let Some(k) = self.ctls[i].as_mut() else { continue };
-            if k.refused.is_some() || k.asleep || k.snoozing {
+            if k.refused.is_some() {
                 continue;
             }
+            if k.asleep || k.snoozing {
+                let a = &k.aware;
+                if self.aware_lost.get(&i).is_none() && (a.decay.value != a.decay.goal || a.timer > 0.0) {
+                    k.refused.get_or_insert("CSealCtrlAi::Tick: asleep with its alertness running down (the sleeper's Tick not written)".into());
+                }
+                continue;
+            }
+            if let Err(e) = sense(i) {
+                self.aware_lost.entry(i).or_insert(e);
+            }
+            let aware = self.aware_lost.get(&i).is_none().then(|| k.aware_band());
             let top = k.stack.as_ref().and_then(|s| s.kinds.first().copied());
             match top {
                 Some(sim::stack::SCRIPT) => {
@@ -455,8 +484,13 @@ impl Free {
                     // CZAnim::Running: the state, or a particle source (none of the walk's free path goes on past its
                     // anim: `sources_live` is false here)
                     let running = a.map(|a| zz.anim_running(a));
-                    let inp = sim::aitask::ScriptIn { running, aware: aware(i), exists: &exists, dt };
+                    let inp = sim::aitask::ScriptIn { running, aware, exists: &exists, dt };
                     k.script_tick(&c, &inp);
+                    if let (Some(r), None, Some(why)) = (k.refused.as_mut(), aware, self.aware_lost.get(&i))
+                        && r.contains("m_5c8")
+                    {
+                        *r = format!("{r} -- the alertness's input: {why}");
+                    }
                 }
                 Some(sim::stack::FOLLOW) => {
                     if let Err(e) = follow_tick(&mut self.follow, &self.seals, maps, i, dt) {
@@ -471,6 +505,12 @@ impl Free {
                 None => {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
                 }
+            }
+            // Tick's alertness part (the AI alive: no death is computed in the free loop; awake, so bit 15's guard is off)
+            if k.refused.is_none()
+                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive: true }, navy, dt)
+            {
+                k.refused.get_or_insert(e);
             }
         }
         self.apply_seq(z);
@@ -687,9 +727,9 @@ impl MHost<'_> {
 
 impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
-    pub fn ai_tick(&mut self, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+    pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         if let Some(f) = self.free.as_mut() {
-            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, aware);
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense);
         }
     }
 
