@@ -81,6 +81,13 @@ pub struct Reticule {
     /// `m_bitmap`'s corner and texture (its SetPos takes ints).
     pub bitmap_xy: [i32; 2],
     pub bitmap_tex: Option<Vec<u8>>,
+    /// (lane hud4) `m_bitmap`'s on bit (ChangeReticule: on for types 0-3 and 9, off for -1 and the
+    /// grenade's 4 -- which still loads its texture).
+    pub bitmap_on: bool,
+    /// (lane hud4) SetGBarVal's form of `m_bitmap` (the grenade's: CHUD::Tick calls it every frame for a
+    /// fire class 3 item): Load(x - h/2, y - w/2, x, y + w/2) -- the texture's width and height swapped,
+    /// as written -- SetUV(0, 0, 0.5, 1), off.
+    pub bitmap_half: bool,
     pub refused: Option<&'static str>,
 }
 
@@ -94,7 +101,7 @@ impl Reticule {
             f.set_uv(0.03, 0.03, 1.0, 1.0);
             f.on = false;
         }
-        let mut r = Reticule { rettype: -1, floating, tex_size: [0.0; 2], pos: [0.0; 2], retsize: 0.0, bitmap_xy: [0; 2], bitmap_tex: None, refused: None };
+        let mut r = Reticule { rettype: -1, floating, tex_size: [0.0; 2], pos: [0.0; 2], retsize: 0.0, bitmap_xy: [0; 2], bitmap_tex: None, bitmap_on: false, bitmap_half: false, refused: None };
         r.change(0, size, false);
         r.pos = [320.0, 224.0];
         r
@@ -111,7 +118,7 @@ impl Reticule {
             for f in &mut self.floating {
                 f.on = false;
             }
-            self.bitmap_tex = None;
+            self.bitmap_on = false;
             return;
         }
         if t == 4 {
@@ -121,7 +128,13 @@ impl Reticule {
             for f in &mut self.floating {
                 f.on = false;
             }
-            self.bitmap_tex = None;
+            // m_bitmap loaded with ret_grenade_02 and left off
+            self.bitmap_tex = Some(RETICULE[4].to_vec());
+            self.bitmap_on = false;
+            self.bitmap_half = false;
+            if let Some((w, h)) = size(RETICULE[4]) {
+                self.bitmap_xy = [(self.pos[0] - 0.5 * w as f32) as i32, (self.pos[1] - 0.5 * h as f32) as i32];
+            }
             return;
         }
         if !(0..=1).contains(&t) {
@@ -144,6 +157,8 @@ impl Reticule {
         }
         // m_bitmap.Load at the centre less half the texture (HudTick's SetPos places it again)
         self.bitmap_tex = Some(RETICULE[t as usize].to_vec());
+        self.bitmap_on = true;
+        self.bitmap_half = false;
     }
 
     /// HudTick's kit part: the item's reticle changed, the centre and the bitmap placed, UpdateAccuracy.
@@ -157,7 +172,12 @@ impl Reticule {
                 return;
             }
         }
-        if self.rettype == 4 || self.rettype == -1 {
+        if self.rettype == 4 {
+            // CHUD::Tick's SetGBarVal (a fire class 3 item: every grenade's reticle is 4)
+            self.bitmap_half = true;
+            return;
+        }
+        if self.rettype == -1 {
             return;
         }
         self.retsize = k.retsize;
@@ -204,6 +224,32 @@ impl Reticule {
         for f in &self.floating {
             f.leaves(out);
         }
+    }
+
+    /// (lane hud4) `m_bitmap`'s leaf (C2DBitmap: Load at the texture's size, HudTick's SetPos at the
+    /// centre less half of it): `None` while the type has no bitmap (-1, the grenade's). Its colour is
+    /// UpdateColor's (not modelled: the constructor's grey). The grenade's place is Load's (the centre
+    /// as it stood), not HudTick's (it skips type 4): kept from the last placed.
+    pub fn bitmap_leaf(&self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) -> Option<Leaf> {
+        let t = self.bitmap_tex.as_ref()?;
+        let mut b = crate::hud::Bmp::default();
+        if self.bitmap_half {
+            let (w, h) = size(t)?;
+            let (hh, hw) = (0.5 * w as f32, 0.5 * h as f32);
+            let (x, y) = (self.pos[0], self.pos[1]);
+            b.texture = Some(t.clone());
+            b.b.x = (x - hw) as i32;
+            b.b.y = (y - hh) as i32;
+            b.b.w = (x - (x - hw)) as i32;
+            b.b.h = ((y + hh) - (y - hh)) as i32;
+            b.set_uv(0.0, 0.0, 0.5, 1.0);
+            b.on = false;
+            return Some(b.leaf());
+        }
+        b.load(self.bitmap_xy[0] as f32, self.bitmap_xy[1] as f32, Some(t), size);
+        b.set_uv(0.0, 0.0, 1.0, 1.0);
+        b.on = self.bitmap_on;
+        Some(b.leaf())
     }
 }
 

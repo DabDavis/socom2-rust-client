@@ -265,6 +265,25 @@ pub struct Frame {
     pub aim_valid: Option<bool>,
     /// (lane pplayer6) `m_interp1` at ComputeNextPosition (Tick's last: the b line's).
     pub interp1_cnp: f32,
+    /// (lane hud4) What the kit's TickReticule reads (CZKit::Tick's first call, PrePostTick's kit
+    /// Tick): `None` when the kit's Tick did not run.
+    pub ret_in: Option<RetIn>,
+    /// (lane hud4) `m_burst_count` at each CZKit::Recoil this frame (Fire's last call, one per
+    /// pull's Fire: the projectiles' loop calls Fire each time).
+    pub recoils: Vec<i32>,
+}
+
+/// (lane hud4) CZKit::TickReticule's reads off the SEAL (the mover's -- a worked turret's refused:
+/// `m_eb8` is not written here): `m_velM`, `m_velR`, `m_unk60` (TickAimPitch's pitch rate), the
+/// airborne bit and `m_1350`, GetStance(true).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RetIn {
+    pub vel_m: P,
+    pub vel_r: P,
+    pub m_60: f32,
+    pub airborne: bool,
+    pub m_1350: P,
+    pub stance: i32,
 }
 
 /// [`Player::start`]'s: the player, the template's next frame (the pad's and the draws' run on from
@@ -1866,6 +1885,16 @@ impl Player {
         out.aim_dot = aim_dot;
         out.aim_valid = self.aim_on.then_some(self.aim.point_valid);
         if s.kit.on {
+            // (lane hud4) TickReticule's reads, as CZKit::Tick starts
+            out.ret_in = Some(RetIn {
+                vel_m: s.vel_m,
+                vel_r,
+                m_60: self.ctrl.m_60,
+                airborne: s.airborne,
+                m_1350: s.fall.m_1350,
+                stance: s.get_stance(cx, true)?,
+            });
+            let shots0 = s.kit.shots;
             let ws_w = self.ws.as_ref().map_or(s.wep_w, |w| w.wep_weight);
             let inp_k = crate::kit::FireInputs {
                 node: Some(crate::throw::node_matrix(&self.quat.0, self.pos)),
@@ -1880,6 +1909,11 @@ impl Player {
             };
             let mut clear = |_: &Body, _: P, _: P| -> R<bool> { Err("the throw's segment (func_005499E0) not run here") };
             s.kit_tick(cx, dt, &inp_k, &mut clear)?;
+            // (lane hud4) a pull's Fire calls, each ending in Recoil at the pull's burst count
+            if s.kit.shots != shots0 {
+                let n = s.kit.shot.unwrap_or(0);
+                out.recoils.extend(std::iter::repeat_n(s.kit.burst_count, n.max(0) as usize));
+            }
         }
         out.d = Some(self.snap());
         let s = &mut self.body;

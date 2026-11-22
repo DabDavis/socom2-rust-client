@@ -104,6 +104,7 @@ impl Hud {
     pub fn play_leaves(
         &mut self,
         body: &mut sim::machine::Body,
+        ret: Option<client::hud::RetFrame<'_>>,
         dt: f32,
         files: &mut gamez::files::Files,
         assets: &gamez::world::Assets,
@@ -125,6 +126,8 @@ impl Hud {
                     &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
                 );
                 let mut hud = client::hud::Hud::init(&font, "font_text_01", &size, &translate);
+                // (lane hud4) BitmapReticule::Init
+                hud.init_reticle(&size);
                 // (lane hud2) the message queues over CMission::Init's rdrs
                 let arch = ui::assets::RdrArchives::front_end(files);
                 let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
@@ -188,6 +191,14 @@ impl Hud {
         }
         let kit = client::hud::KitView::of(&body.kit, wl, false);
         let before = hud.refused;
+        // (lane hud4) the reticle: the kit's TickReticule / Recoil per tick, then HudTick
+        if let Some(r) = ret {
+            let unclamped = hud.knock_unclamped;
+            hud.tick_reticle(r, wl, &size);
+            if hud.knock_unclamped && !unclamped {
+                eprintln!("[hud] said: a shot's knock left unclamped (Recoil's clamp: the camera's GetZ of the aim point and the eye, not computed)");
+            }
+        }
         hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
         if hud.refused != before
             && let Some(r) = hud.refused
