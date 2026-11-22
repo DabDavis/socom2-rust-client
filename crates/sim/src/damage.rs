@@ -159,10 +159,13 @@ pub fn average(h: &Health) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeathType {
     None = 0,
-    Bullet = 1,
-    Headshot = 2,
-    Grenade = 3,
-    Falling = 4,
+    KnifeKill = 1,
+    Cqb = 2,
+    Headshot = 3,
+    Grenade = 4,
+    Bullet = 5,
+    Ghost = 6,
+    Falling = 7,
 }
 
 /// The anim UpdateHealth plays (its draw is the caller's: FindRandomDeathAnim / FindRandomDamageAnim).
@@ -421,7 +424,7 @@ fn loc_damage(v: &mut Victim, s: &Shot, loc: usize, out: &mut Out) -> R<()> {
 
 /// What HandleImpact does with the shot's range (a bullet: not a grenade-launcher round, no arming
 /// distance): past the range spent (4); the range cut by the material's penetration, the pierce
-/// stretching it a tenth a point; past the cut range spent, else the shot goes on (3). `person`: the hit
+/// stretching it a tenth a point; past the cut range spent, else the shot goes on (HIT_GOES_ON, 2). `person`: the hit
 /// is a SEAL's (the person material) -- whether it is the one the shot last hit (`same`).
 pub fn impact_range(currange: f32, dist: f32, penetration: f32, pierce: f32) -> (u8, f32) {
     if dist > currange * currange {
@@ -436,5 +439,5 @@ pub fn impact_range(currange: f32, dist: f32, penetration: f32, pierce: f32) -> 
     if dist > cur * cur {
         return (4, cur);
     }
-    (3, cur)
+    (2, cur)
 }

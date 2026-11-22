@@ -196,7 +196,7 @@ fn run(cs: &[Case]) -> (usize, usize, usize, Option<String>) {
         }
         // UpdateHealth's call: HandleDamage's (the last U before the return), its location and kind
         if let (Some(u), Some(&(w, ty, ..))) = (o.update, c.upd.last()) {
-            ok &= w == o.where_ && ty == 1;
+            ok &= w == o.where_ && ty == 5;
             let _ = u;
         } else if o.update.is_some() != !c.upd.is_empty() {
             ok = false;
