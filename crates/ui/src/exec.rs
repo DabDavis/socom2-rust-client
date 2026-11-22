@@ -3136,6 +3136,82 @@ impl Zanim {
         self.cur_seq = cs;
     }
 
+    /// Lane ai7: the first of the anim's sequences named `name` that `pred` takes (CZAnimMain's loops by name over
+    /// SeqFirst / SeqNext), its index.
+    fn seq_named(&self, a: usize, name: &[u8], pred: impl Fn(&Self, usize) -> bool) -> Option<usize> {
+        let mut k = 0;
+        while let Some(o) = self.seq_at(a, k) {
+            if self.name(a, rd16(&self.anims[a].seq, o) as usize) == Some(name) && pred(self, k) {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Lane ai7: `CZAnim::SequenceExists(name)`.
+    pub fn seq_exists(&self, a: usize, name: &[u8]) -> bool {
+        self.seq_named(a, name, |_, _| true).is_some()
+    }
+
+    /// Lane ai7: `CZAnim::SequenceRunning(name)`: one of the name runs.
+    pub fn seq_running_named(&self, a: usize, name: &[u8]) -> bool {
+        self.seq_named(a, name, |z, k| z.seq_running(a, k)).is_some()
+    }
+
+    /// Lane ai7: `CZAnim::PauseSequence(name)`: the first of the name that runs paused.
+    pub fn pause_named(&mut self, a: usize, name: &[u8]) {
+        if let Some(k) = self.seq_named(a, name, |z, k| z.seq_running(a, k)) {
+            self.pause_seq(a, k);
+        }
+    }
+
+    /// Lane ai7: `CZAnim::ResumeSequence(name)`: the first of the name's pause cleared.
+    pub fn resume_named(&mut self, a: usize, name: &[u8]) {
+        if let Some(o) = self.seq_named(a, name, |_, _| true).and_then(|k| self.seq_at(a, k)) {
+            let b = &mut self.anims[a].seq;
+            let w = rd32(b, o + 4) & !1;
+            b[o + 4..o + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Lane ai7: `CZAnim::StopSequence(name)`: each of the name's pause cleared up to the first that runs, which
+    /// is stopped (SeqSetState(5)).
+    pub fn stop_named(&mut self, a: usize, name: &[u8]) {
+        let mut k = 0;
+        while let Some(o) = self.seq_at(a, k) {
+            if self.name(a, rd16(&self.anims[a].seq, o) as usize) == Some(name) {
+                let b = &mut self.anims[a].seq;
+                let w = rd32(b, o + 4) & !1;
+                b[o + 4..o + 8].copy_from_slice(&w.to_le_bytes());
+                if self.seq_running(a, k) {
+                    let (ca, cs) = (self.cur_anim, self.cur_seq);
+                    self.cur_anim = Some(a);
+                    self.cur_seq = Some(o);
+                    self.seq_set_state(5);
+                    self.cur_anim = ca;
+                    self.cur_seq = cs;
+                    return;
+                }
+            }
+            k += 1;
+        }
+    }
+
+    /// Lane ai7: `CZAnim::ActivateSequence(name)`: the first of the name not running started (SeqSetState(2),
+    /// m_anim_complete cleared).
+    pub fn activate_named(&mut self, a: usize, name: &[u8]) {
+        if let Some(k) = self.seq_named(a, name, |z, k| !z.seq_running(a, k)) {
+            self.start_seq(a, k);
+            self.anim_complete = false;
+        }
+    }
+
+    /// Lane ai7: the anim's own state running (CZAnim::Running's first half; the particle sources are the host's).
+    pub fn anim_running(&self, a: usize) -> bool {
+        running(self.anims[a].state)
+    }
+
     /// The anims' sequence a CALL_SEQUENCE at `pc` of sequence `seq` names (its index).
     pub fn call_seq_target(&self, a: usize, seq: usize, pc: usize) -> Option<usize> {
         let o = self.seq_at(a, seq)?;
