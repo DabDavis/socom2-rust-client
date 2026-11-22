@@ -224,11 +224,18 @@ impl Scene {
                     let had = live.attack_refused.contains_key(&j);
                     let mut goal = k.goal;
                     let face = tbody(j).map(|(_, r)| [-r[0], -r[2]]);
-                    let mut spot = |c: usize| -> Result<([f32; 3], [f32; 3]), String> {
+                    let mut spot = |c: usize| -> Result<([f32; 3], [f32; 3], u32), String> {
                         let vu0 = spot_vu0.as_mut().ok_or("the VU0 microcode")?;
                         let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("the body not posed")?;
                         let (p, _) = b.part_w(vu0, "spinehi")?;
-                        Ok((p, b.vel_w))
+                        Ok((p, b.vel_w, b.stance))
+                    };
+                    let row0 = f.ai_consts.as_ref().and_then(|c| c.difficulty_table.map(|t| t[c.difficulty as usize][0]));
+                    let acc = match (k.params.get(&4).map(|&v| f32::from_bits(v)).or(k.ai_params.map(|p| p.accuracy)), combat.map(|c| c.hit.contains(&j))) {
+                        (None, _) => Err("m_aiParams.accuracy not read (InitAiBrain's merge)".to_string()),
+                        (_, None) => Err("m_dicipline: the rounds' hits not known (no combat)".to_string()),
+                        (_, Some(true)) => Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string()),
+                        (Some(a), Some(false)) => Ok((a, 1.0)),
                     };
                     let r = live.attack_tick(
                         j,
@@ -246,6 +253,8 @@ impl Scene {
                             face,
                             spot: Some(&mut spot),
                             muzzle: Some(&muzzle),
+                            row0,
+                            acc,
                         },
                     );
                     goals_out.push((j, goal));
