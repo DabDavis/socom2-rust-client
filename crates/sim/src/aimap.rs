@@ -703,6 +703,21 @@ impl AiMaps {
         self.map(l.map)?.region_at(l)
     }
 
+    /// Lane aistate: CZSealBody::UpdateAiMapLoc's cells (seal_env.cpp 0x?, PostTick's): `GetLocation(m_posW)`; when found
+    /// m_mapLoc is it, and m_mapLocValid becomes it when its map calls it traversable and it moved off the valid cell's
+    /// x/y (or `bit14`, the fall's flag, is set). Answers (m_mapLoc, m_mapLocValid, moved) -- `None` for m_mapLoc when not
+    /// found (both kept: SetOffMap). The snake point, SetOccupied, m_624 and the off-map bits are the caller's.
+    pub fn update_loc(&self, pos: [f32; 3], loc: Loc, valid: Loc, bit14: bool) -> (Option<Loc>, Loc, bool) {
+        let Some(l) = self.location(pos) else { return (None, valid, false) };
+        let _ = loc;
+        let moved = valid.x != l.x || valid.y != l.y;
+        let walk = self.map(l.map).and_then(|m| m.cell(l)).is_some_and(Map::traversable);
+        if walk && (moved || bit14) {
+            return (Some(l), l, moved);
+        }
+        (Some(l), valid, moved)
+    }
+
     /// `CAiMaps::GetRegion(name, loc)`: the first map's region of the name (case-blind).
     pub fn region_named(&self, name: &str) -> Option<&Region> {
         self.maps().flat_map(|m| m.regions.iter()).find(|r| r.name.eq_ignore_ascii_case(name))

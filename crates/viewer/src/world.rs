@@ -49,6 +49,22 @@ impl Scene {
         // lane pworld8: the camera's switches and the mission's films (PlayCamera, HudTick) computed; the world's night
         // flag the films' lens swap reads
         m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
+        // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
+        let rates: std::collections::HashMap<Vec<u8>, gamez::chars::AiParams> = {
+            let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+            let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
+                z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
+            });
+            let c = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
+                .map(|r| gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default()));
+            match (v, c) {
+                (Some(v), Some(c)) => sim::mstart::read_vehicles(&v)
+                    .iter()
+                    .filter_map(|e| Some((e.name.clone(), sim::aware::params(e, &c)?)))
+                    .collect(),
+                _ => Default::default(),
+            }
+        };
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -58,7 +74,8 @@ impl Scene {
                     ch.seals.iter().map(|(p, _, _)| p.child).find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
                 });
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child }
+                let ai_params = rates.get(s.name.as_bytes()).copied();
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params }
             })
             .collect();
         let n = free.len();
@@ -81,7 +98,14 @@ impl Scene {
         // lane ai7: each awake AI's state frame (CSealCtrlAi::Tick's StateTick: the script's on its anim) before its
         // body; the alertness is lane sense's (not computed: a script's band refuses its controller)
         if let Some(m) = self.mz.as_mut() {
-            m.ai_tick(dt, &|_| None);
+            // lane aistate: the alertness's run-down is ours; its inputs -- the sightings (SensorTick's RequestRay from
+            // the AI's head to the target's neck, answered by the DI pool frames later: the free loop's AIs are unposed
+            // and the pool's batching unmodelled) and hearing (EventTick over the event pool, unwritten) -- are not
+            m.ai_tick(dt, &|_| {
+                Err("the sightings (SensorTick's rays: the AIs' heads unposed, the DI pool unmodelled) and hearing \
+                     (EventTick's event pool) record-only"
+                    .into())
+            });
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));
