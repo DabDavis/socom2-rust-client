@@ -2487,6 +2487,12 @@ impl Host for MHost<'_> {
         let name = z.name(a, b[pc + 6] as usize).map(|n| String::from_utf8_lossy(n).into_owned());
         self.cues.push((if flags & 0x400 != 0 { 1 } else { 3 }, name));
     }
+    fn cmd_end(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
+        // lane ai4: the AI's tasks' End with no record (mzfree.rs)
+        if self.free.is_some() {
+            self.free_end(z, ty, pc);
+        }
+    }
     fn begin_hook(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
         if self.campar.as_ref().is_some_and(|c| c.id == ty) && !self.feeds(z, ty) {
             // lane pworld6: CAMERA_PARAMS' begin (CCamera::CmdBeginParams) on the world camera
