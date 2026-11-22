@@ -167,3 +167,43 @@ pub fn on_visible_base(flags: u32, fresh: bool, visible: bool) -> u32 {
     }
     if visible { f | 0x200 } else { f & !0x200 }
 }
+
+/// Lane sense3: the AI's own target as func_0060A6A0 keeps it (ai_target.cpp, CAiTarget::SetTarget's and
+/// OnSetTargetVisible's call): its entity (`m_target.m_ent`, 0 none) and `m_aimBits` (0x30; the constructor's 0)
+/// -- bit 0 the 0x800 of the target it took when it changed to it, put back on the same target's flags at every
+/// later call. Held to the port's `[ai] Ta C` lines' `ab` (`tests/aimbit_record.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimTarget {
+    pub ent: u32,
+    pub bits: u32,
+}
+
+impl AimTarget {
+    /// func_0060A6A0(self, t): `t` the target's (entity, flags) or none. Answers whether the target changed
+    /// (SameTarget: the same pointer or the same entity; none against a held one changes) and the target's flags
+    /// after (a changed target's untouched, the same one's 0x800 the bit's).
+    pub fn set(&mut self, t: Option<(u32, u32)>) -> (bool, Option<u32>) {
+        let Some((ent, flags)) = t else {
+            self.ent = 0;
+            return (true, None);
+        };
+        let changed = ent != self.ent;
+        self.ent = ent;
+        if changed {
+            if flags & 0x800 != 0 {
+                self.bits |= 1;
+            } else {
+                self.bits &= !1;
+            }
+            (true, Some(flags))
+        } else {
+            let f = if self.bits & 1 != 0 { flags | 0x800 } else { flags & !0x800 };
+            (false, Some(f))
+        }
+    }
+
+    /// The aim bit [`SeenIn::aim_bit`] takes on the AI's own target.
+    pub fn bit(&self) -> bool {
+        self.bits & 1 != 0
+    }
+}

@@ -86,6 +86,45 @@ impl Scene {
         }
         self.collide.bodies = bodies;
         self.followers = fl;
+        // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
+        if let Some(live) = self.tlive.as_mut() {
+            let ins: Vec<crate::tlist::SealIn> = f
+                .seals
+                .iter()
+                .enumerate()
+                .map(|(j, s)| crate::tlist::SealIn {
+                    pos: v.iter().find(|x| x.id == j as u32 + 1).map_or(s.pos, |x| x.pos),
+                    // the mask after the load (InitAiBrain's JoinTeam(26) for a Navy AI SEAL: the records' E lines)
+                    team: client::mzfree::loaded_team(s),
+                    alive: v.iter().find(|x| x.id == j as u32 + 1).map_or(s.alive, |x| x.alive),
+                    player: s.player,
+                    asleep: f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep),
+                })
+                .collect();
+            let was = live.refused.is_none();
+            live.tick(&ins);
+            if was && let Some(r) = &live.refused {
+                eprintln!("[sn4] the target lists stop: {r}");
+            }
+            // each awake AI's sightings while computable (none asked: `Live::ai_sight`), the camera's reach the world's
+            // m_mid_plane plus SeeFarther's factor (the player's scope)
+            let far = self.sn4_far;
+            let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+            for (j, s) in f.seals.iter().enumerate() {
+                let Some(Some(k)) = f.ctls.get(j) else { continue };
+                if k.asleep || k.refused.is_some() || live.sight_lost.contains_key(&j) {
+                    continue;
+                }
+                let r = match far {
+                    Some(far) => live.ai_sight(j, k.view.as_ref(), client::mzfree::loaded_team(s), far, &seals),
+                    None => Err("the world camera's m_mid_plane".into()),
+                };
+                if let Err(e) = r {
+                    live.sight_lost.entry(j).or_insert_with(|| e.clone());
+                    eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
+                }
+            }
+        }
         self.collide.last = self.collide.now.take();
         self.collide.now = Some(v.clone());
         Some(v)
@@ -300,7 +339,8 @@ impl Scene {
                 self.collide.counts.calls += 1;
                 self.collide.counts.moved += o.moved as usize;
                 raises.extend(o.alerts.iter().copied());
-                let again = crate::collide::collide_one(&me, &seen, k.meet);
+                let po = self.live_order(me.id as usize - 1).ok();
+                let again = crate::collide::collide_one(&me, &seen, k.meet, po.as_deref());
                 let bits = |v: [f32; 3]| v.map(f32::to_bits);
                 if !again.as_ref().is_ok_and(|a| bits(a.f44) == bits(o.f44) && a.alerts == o.alerts && a.alt_chars == o.alt_chars) {
                     self.collide.counts.player_stale += 1;
@@ -313,14 +353,22 @@ impl Scene {
             let id = x.idx as u32 + 1;
             let mut counts = std::mem::take(&mut self.collide.counts);
             let cs = &self.collide;
+            // (lane sense4) its live target list: this frame's order, and the last frame's distances for SensorPreTick
+            let order = self.live_order(x.idx).ok();
+            let last_list = self.tlive.as_ref().and_then(|l| l.last_seals(x.idx).ok());
             let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<(), &'static str> {
                 let Some(k) = k else { return Ok(()) };
                 // SensorPreTick's mark, off on a ladder (m_bit13, data_0066B1A8 0)
-                let check = crate::collide::sensor_check(id, last.as_deref(), k.sense_sq) && !pl.on_ladder(cx)?;
+                let near = match &last_list {
+                    // a living SEAL in the list within data_00650A08 by its m_distSq
+                    Some(l) => l.iter().any(|&(j, d)| d <= k.sense_sq && seen.iter().find(|s| s.id == j as u32 + 1).is_some_and(|s| s.alive)),
+                    None => crate::collide::sensor_check(id, last.as_deref(), k.sense_sq),
+                };
+                let check = near && !pl.on_ladder(cx)?;
                 let me = pl.collide_me(cx, m, id, check, false)?;
                 let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
                 let call = me.state != 8 && check && crate::collide::moving(me.f44, k.stop_sq);
-                let o = if call { Some(crate::collide::collide_one(&me, &seen, k.meet)?) } else { None };
+                let o = if call { Some(crate::collide::collide_one(&me, &seen, k.meet, order.as_deref())?) } else { None };
                 if let Some(o) = &o {
                     counts.calls += 1;
                     counts.moved += o.moved as usize;
@@ -378,6 +426,9 @@ impl Scene {
             && x.play.player.frames % 300 == 0
         {
             eprintln!("[ai13] frame {}: CollidePlayers {:?}", x.play.player.frames, self.collide.counts);
+            if let Some(l) = self.tlive.as_ref() {
+                eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
+            }
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {
             if let Some(ch) = self.chars.as_mut()

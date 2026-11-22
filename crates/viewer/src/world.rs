@@ -96,6 +96,8 @@ impl Scene {
                     h.iter().map(|h| format!("{} {:08x}{}", String::from_utf8_lossy(&h.name), h.team, if h.turret { " turret" } else { "" })).collect::<Vec<_>>().join(", ")
                 );
                 m.set_hookups(h);
+                // lane sense4: the turrets as the target lists read them (m_list's first entities)
+                self.tlive = Some(crate::tlist::Live::new(sim::hookups::turret_ents(&w.landmarks, &w.tree, &td)));
             }
             _ => eprintln!("[pw] ai_turrets.rdr / ai_vehicles.rdr / the world not read: the team valves stay unknown"),
         }
@@ -110,6 +112,11 @@ impl Scene {
         let diff = m.z.valve_by_name(b"ai_difficulty").map(|i| m.z.valves[i].value as i16 as i32);
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
             f.set_ai(c.with_difficulty(diff));
+            // lane sense4: InitAiBrain's view (the camera's reach: LoadWorld's m_mid_plane)
+            match (sim::sense::ViewConsts::new(&self.ovl.zsealetc), self.world.as_ref()) {
+                (Some(vc), Some(w)) => f.set_view(&vc, sim::play::world_mid_plane(w)),
+                _ => eprintln!("[sn] the AI's view not set up (no view constants or world)"),
+            }
             // lane ai8: the follow's tunings
             f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }
@@ -128,10 +135,15 @@ impl Scene {
             // lane aistate: the alertness's run-down is ours; its inputs -- the sightings (SensorTick's RequestRay from
             // the AI's head to the target's neck, answered by the DI pool frames later: the free loop's AIs are unposed
             // and the pool's batching unmodelled) and hearing (EventTick over the event pool, unwritten) -- are not
-            m.ai_tick(dt, &|_| {
-                Err("the sightings (SensorTick's rays: the AIs' heads unposed, the DI pool unmodelled) and hearing \
-                     (EventTick's event pool) record-only"
-                    .into())
+            // lane sense4: the sightings computed (none asked) while no enemy came within the AI's sight range
+            // (`tlist.rs`: Live::ai_sight); hearing still record-only
+            let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
+            m.ai_tick(dt, &|i| match &lost {
+                Some((true, lost)) => match lost.get(&i) {
+                    Some(e) => Err(format!("the sightings: {e}; and hearing (EventTick's event pool) record-only")),
+                    None => Err("hearing (EventTick's event pool: CAiEvent's pool not written) record-only -- the sightings computed: none".into()),
+                },
+                _ => Err("the sightings (the target lists not live) and hearing (EventTick's event pool) record-only".into()),
             });
         }
         let frames = self.ai_frames();

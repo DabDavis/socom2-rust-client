@@ -6,7 +6,9 @@
 //! it; and each player round's ray (`[di] B 50002 40 player`, the next frame's) must lie along the perturbed vector turned
 //! by the player's quaternion (CQuat::Apply on VU0) and launched (`Round::launch`: the rifle's muzzle velocity plus
 //! the player's velW, normalised).
-//! OPEN: the two rays fired while the player's flinch moves it (velW not zero) lie off the launch either way.
+//! The carrier is m_velW as CZKit's fire frame passes it: the body's tick has written it by then, so it is the
+//! phase line after the P line's (lane combat5: cb-shoot-4's two rays fired while the flinch moves the player,
+//! frames 1601 and 1642, were OPEN with the line before's); control: the line before breaks both.
 //! Negative controls: the draws swapped, the screen's sides swapped, no turn back.
 mod common;
 
@@ -49,7 +51,8 @@ fn accuracy_record() {
     let mut quat = [0.0f32; 4];
     let mut vel = [0.0f32; 3];
     let mut rays: Vec<(u32, [f32; 3], [f32; 3])> = vec![];
-    let mut outs: Vec<(u32, [f32; 3], [f32; 4], [f32; 3])> = vec![];
+    let mut outs: Vec<(u32, [f32; 3], [f32; 4], [f32; 3], [f32; 3])> = vec![];
+    let mut pending: Option<(u32, [f32; 3], [f32; 4], [f32; 3])> = None;
     for l in r.split(b'\n') {
         let l = l.unwrap();
         if let Some(v) = l.strip_prefix(b"[rand] ") {
@@ -76,6 +79,11 @@ fn accuracy_record() {
             quat = [hexf(q[0]), hexf(q[1]), hexf(q[2]), hexf(q[3])];
             let v = after(&t, "velW");
             vel = [hexf(v[0]), hexf(v[1]), hexf(v[2])];
+            // the carrier: m_velW as CZKit's fire frame passes it (seal_kit.cpp: Fire(index, &fp, &v, &m_velW)) --
+            // the body's tick has written it by then, so it is the phase line AFTER the P line's
+            if let Some((f, w, q, before)) = pending.take() {
+                outs.push((f, w, q, vel, before));
+            }
         } else if l.starts_with("[di] B ") {
             let d = sim::collide::parse_di(&l, false).expect("a di line");
             rays.push((frame, d.set.tail, d.set.tip));
@@ -139,7 +147,8 @@ fn accuracy_record() {
             let swapped = sim::accuracy::perturb(&acc, vin, &mut || q.next().unwrap());
             p_neg += (bits(swapped) != bits(want)) as usize;
             fired.push((frame, want));
-            outs.push((frame, want, quat, vel));
+            assert!(pending.is_none());
+            pending = Some((frame, want, quat, vel));
         }
     }
     println!("SetCurAccuracy: {a_same} of {a_n} bit for bit (zoom classes {zcs:?}); control (the screen's sides swapped) {a_neg} of the {a_with} with a size");
@@ -162,7 +171,8 @@ fn accuracy_record() {
     let k = sim::damage::WeaponK::read(&wr, 62, scale).expect("item 62");
     let rk = sim::round::RoundK { muzzle: k.muzzle, max_range: k.max_range, pierce: k.pierce, arming_distance: 0.0, explosion_radius: 0.0, launcher: false };
     let (mut r_n, mut r_same, mut r_neg, mut r_moving, mut r_open) = (0, 0, 0, 0, 0);
-    for (f, out, q, vel) in &outs {
+    let mut r_before = 0;
+    for (f, out, q, vel, before) in &outs {
         let Some((_, tail, tip)) = rays.iter().find(|r| r.0 == f + 1) else { continue };
         r_n += 1;
         let w = vu0.apply(&sim::body::Quat(*q), *out).expect("Apply");
@@ -172,11 +182,14 @@ fn accuracy_record() {
         let close = |a: [f32; 3]| (0..3).all(|i| (a[i] - d[i]).abs() < 1e-5);
         let moving = vel.iter().any(|&x| x != 0.0);
         r_moving += moving as usize;
+        if moving && vel != before {
+            // control: the carrier the phase line BEFORE the P line shows (what combat4 took)
+            let b = sim::round::Round::launch(&rk, *tail, w, *before).expect("launch");
+            r_before += 1;
+            r_open += !close(sim::accuracy::normalize([b.tip[0] - tail[0], b.tip[1] - tail[1], b.tip[2] - tail[2]])) as usize;
+        }
         if close(n) {
             r_same += 1;
-        } else if moving {
-            r_open += 1;
-            println!("  ray frame {} OPEN (the player moving): ours {n:?} the record's {d:?}", f + 1);
         } else if r_n - r_same <= 5 {
             let m = [w[0] * rk.muzzle, w[1] * rk.muzzle, w[2] * rk.muzzle];
             let s = d[0] * m[0] + d[1] * m[1] + d[2] * m[2];
@@ -186,15 +199,16 @@ fn accuracy_record() {
         let ctl = sim::round::Round::launch(&rk, *tail, *out, *vel).expect("launch");
         r_neg += !close(sim::accuracy::normalize([ctl.tip[0] - tail[0], ctl.tip[1] - tail[1], ctl.tip[2] - tail[2]])) as usize;
     }
-    println!("the rays: {r_same} of {r_n} along the turned vector (1e-5; {r_moving} fired moving, {r_open} of those OPEN); control (not turned) {r_neg}");
+    println!("the rays: {r_same} of {r_n} along the turned vector (1e-5; {r_moving} fired moving); control (not turned) {r_neg}, (the carrier before the fire) {r_open} of {r_before}");
     assert!(a_n > 0 && p_n > 0);
     assert_eq!(a_same, a_n, "SetCurAccuracy");
     assert_eq!(p_same, p_n, "PerturbAimVector");
     assert_eq!(p_neg, p_n, "the draws swapped must break every vector");
     assert!(a_with > 0 && a_neg == a_with, "the swapped screen must break every factor");
-    // (OPEN: a round fired while the player's flinch moves it -- cb-shoot-4 frames 1601 and 1642 -- lies off the launch
-    // with the phase lines' velW as the carrier, and off it with none: the carrier it implies is neither)
-    assert_eq!(r_same + r_open, r_n, "the rays");
+    // (a round fired while the player's flinch moves it -- cb-shoot-4 frames 1601 and 1642: the carrier is m_velW as the
+    // body's tick left it before the kit fired, the phase line after the P line's; the one before breaks both)
+    assert_eq!(r_same, r_n, "the rays");
+    assert!(r_before > 0 && r_open == r_before, "the carrier before the fire must break every moving ray");
     assert!(r_same > 0);
     assert_eq!(r_neg, r_n, "not turned must break every ray");
 }

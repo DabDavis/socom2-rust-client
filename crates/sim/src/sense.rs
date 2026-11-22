@@ -198,3 +198,116 @@ pub fn senses(log: &str) -> Vec<Sense> {
     }
     v
 }
+
+/// Lane sense3: `CSealCtrlAi::UpdateViewCone` (OVL2 0x5C9400): the point GetHeadParams' (the head's place in the
+/// world: [`crate::dipool::part_w`] of "head"), the direction halfway between the head's look in the world (the node's
+/// rotation of `m_look.m_curr_dir`: [`crate::throw::rotate`]) and the body's back (the node matrix's third row
+/// negated) -- not normalised --, the height the view range (`m_visrange.Get()`), the radius the field of view's
+/// tangent times it, the point radius 25. `dot` and `vec` are Contains' scratch (left as they were: 0 here).
+pub fn view_cone_ai(head: [f32; 3], look_w: [f32; 3], m: &[f32; 16], visrange: f32, fovtan: f32) -> Cone {
+    let back = [-m[8], -m[9], -m[10]];
+    let d = [(look_w[0] + back[0]) * 0.5, (look_w[1] + back[1]) * 0.5, (look_w[2] + back[2]) * 0.5];
+    let height = 1.0 * visrange;
+    Cone { dot: 0.0, vec: [0.0; 3], height, radius: fovtan * visrange, point_radius: 25.0, inv_height: 1.0 / height, pos: head, dir: d }
+}
+
+/// Lane sense4: the constants InitAiBrain's view set-up reads (OVL2, r0001): data_0064FFE8 (the field of view's
+/// scale), data_00650A68/data_00650A70 (SetViewFOV's clamp), data_006506A0 (SetViewRange's floor),
+/// data_0064FFF0/data_0064FE58 (target_delay's clamp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewConsts {
+    pub fov_scale: f32,
+    pub fov_lo: f32,
+    pub fov_hi: f32,
+    pub range_floor: f32,
+    pub delay_lo: f32,
+    pub delay_hi: f32,
+}
+
+impl ViewConsts {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<ViewConsts> {
+        let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+        Some(ViewConsts {
+            fov_scale: f(0x0064_FFE8)?,
+            fov_lo: f(0x0065_0A68)?,
+            fov_hi: f(0x0065_0A70)?,
+            range_floor: f(0x0065_06A0)?,
+            delay_lo: f(0x0064_FFF0)?,
+            delay_hi: f(0x0064_FE58)?,
+        })
+    }
+}
+
+/// Lane sense4: what InitAiBrain's view set-up leaves on a controller: SetViewFOV's m_fov / m_fovtan / m_fovcos and
+/// SetViewRange's m_visrange (value = goal).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct View {
+    pub fov: f32,
+    pub fovtan: f32,
+    pub fovcos: f32,
+    pub visrange: f32,
+}
+
+/// `_saturate`.
+fn saturate(v: f32, lo: f32, hi: f32) -> f32 {
+    if v > hi {
+        hi
+    } else if v < lo {
+        lo
+    } else {
+        v
+    }
+}
+
+/// CSealCtrl::SetViewFOV (OVL2 0x5C9720): the angle clamped (func_00539B70), cos and tan of its half (the host's
+/// libm, as the port's -- CLAUDE.md: sinf/cosf agreed).
+pub fn set_view_fov(c: &ViewConsts, fov: f32) -> (f32, f32, f32) {
+    let fov = saturate(fov, c.fov_lo, c.fov_hi);
+    (fov, (0.5f32 * fov).tan(), (0.5f32 * fov).cos())
+}
+
+/// CSealCtrl::SetViewRange (OVL2 0x5924B0): `far` the camera's (0.95 x its m_mid_plane, or 1000 without a camera:
+/// the caller's); a range of 0 or less takes it, any other is held between the floor and it.
+pub fn set_view_range(c: &ViewConsts, range: f32, far: f32) -> f32 {
+    if range <= 0.0 { far } else { saturate(range, c.range_floor, far) }
+}
+
+/// The camera's reach SetViewRange caps by: `0.95f * cam->GetFar()` (m_mid_plane), 1000 with no camera.
+pub fn view_far(mid_plane: Option<f32>) -> f32 {
+    match mid_plane {
+        Some(m) => 0.95f32 * m,
+        None => 1000.0,
+    }
+}
+
+/// Lane sense4: InitAiBrain's view and params (seal_ai.cpp, after the merge with the character type's params):
+/// SetViewFOV(deg x visual_fov x data_0064FFE8), SetViewRange(visual_range x the difficulty's column 7),
+/// target_delay x column 3, visual_sens x column 4; a Navy SEAL's training 1, target_delay 0.1, target_discipline
+/// 0.85, visual_sens 1.25 + 0.1 x difficulty, stealth 2 and SetViewRange(-1) (the camera's reach); target_delay
+/// clamped. `row` = data_0064FE60[data_0066AFD8]. SetViewRange writes m_aiParams.visual_range too.
+pub fn init_view(
+    c: &ViewConsts,
+    p: &gamez::chars::AiParams,
+    navy: bool,
+    row: &[f32; 8],
+    difficulty: i32,
+    far: f32,
+) -> (gamez::chars::AiParams, View) {
+    let mut p = *p;
+    let (fov, fovtan, fovcos) = set_view_fov(c, 0.017453292f32 * p.visual_fov * c.fov_scale);
+    let mut visrange = set_view_range(c, p.visual_range * row[7], far);
+    p.visual_range = visrange;
+    p.target_delay *= row[3];
+    p.visual_sens *= row[4];
+    if navy {
+        p.training = 1.0;
+        p.target_delay = 0.1;
+        p.target_discipline = 0.85;
+        p.visual_sens = 1.25f32 + 0.1f32 * difficulty as f32;
+        p.stealth = 2.0;
+        visrange = set_view_range(c, -1.0, far);
+        p.visual_range = visrange;
+    }
+    p.target_delay = saturate(p.target_delay, c.delay_lo, c.delay_hi);
+    (p, View { fov, fovtan, fovcos, visrange })
+}

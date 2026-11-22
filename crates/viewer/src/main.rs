@@ -49,6 +49,7 @@ mod hud;
 mod mission;
 mod pad;
 mod play;
+mod tlist;
 mod world;
 
 use client::camera::Fly;
@@ -118,6 +119,10 @@ struct Scene {
     followers_tried: bool,
     /// lane ai13: CollidePlayers live (`collide.rs`)
     collide: follow::CollideState,
+    /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
+    tlive: Option<tlist::Live>,
+    /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
+    sn4_far: Option<f32>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -192,6 +197,8 @@ impl Scene {
             followers: Vec::new(),
             followers_tried: false,
             collide: Default::default(),
+            tlive: None,
+            sn4_far: None,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -480,9 +487,14 @@ impl Scene {
         p.defer_camera = self.mz.as_ref().is_some_and(|m| m.free.is_some());
         // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
         // CollidePlayers between their halves against the followers as their last tick left them
+        self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
+        // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
+        p.target_sum_live = Some(self.player_target_sum(p));
         let k = self.collide.k;
         let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
+        // (lane sense4) the player's live target list's order (Err: refused -- every order tried, as before)
+        let porder = pid.ok_or_else(|| "no player".to_string()).and_then(|id| self.live_order(id as usize - 1));
         let ticked = p.ctrl_switch;
         let mut last_check = self.collide.player_check;
         let mut pc = None;
@@ -496,7 +508,8 @@ impl Scene {
             let me = pl.collide_me(cx, m, id, check, true)?;
             let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
             let call = me.state != 8 && check && collide::moving(me.f44, k.stop_sq);
-            let o = if call { Some(collide::collide_one(&me, seen, k.meet)?) } else { None };
+            let order = porder.as_ref().ok().map(|v| v.as_slice());
+            let o = if call { Some(collide::collide_one(&me, seen, k.meet, order)?) } else { None };
             pl.collide_apply(m, o.as_ref(), &others);
             // (lane ai14) the bodies near the down probe posed into its batch
             if m.alt_chars && !m.chars_far
@@ -616,6 +629,49 @@ impl Scene {
                 match r {
                     Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
                     Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+                }
+            }
+        }
+        // (lane combat5) the player's death: FindRandomDeathAnim (its stance as GetStance gives it, the deaths' table)
+        // and func_005A2490 on its own machine, the ClearToBase picks on the mission's stream (counted by a dry run);
+        // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
+        let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<i32, String> = (|| {
+                    let st = b.clone().damage_stance(&cx)?;
+                    let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().die(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let r = b.die(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    r?;
+                    Ok(anim)
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
+                }
+            }
+            if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
+                let i = sim::deathcam::DcIn { bc: Some(2), bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+                match dc.update(&k, &i, dt) {
+                    Ok(evs) => {
+                        for e in evs {
+                            if !matches!(e, sim::deathcam::Ev::HeadTurn(_)) {
+                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[combat] the death camera refused: {e}");
+                        cb.death_cam = None;
+                    }
                 }
             }
         }
