@@ -96,6 +96,7 @@ impl Scene {
         self.collide.bodies = bodies;
         self.followers = fl;
         // lane sense4: UpdateTargetList at PreTickAll over m_list (the turrets, then the census), the places as above
+        let mut aws_out = None;
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -145,6 +146,38 @@ impl Scene {
             let awake: Vec<usize> = (0..f.seals.len())
                 .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && k.refused.is_none()))
                 .collect();
+            // (lane aibody4) OnSetTargetVisible's reactions applied: each awake AI's m_aware worked on a copy (written back
+            // after the pass), SensorChance's draws from the game's rand (a copy, put back), the player's 0x400 reads
+            let mut aws: std::collections::HashMap<usize, sim::aware::Aware> =
+                awake.iter().filter_map(|&j| Some((j, f.ctls.get(j)?.as_ref()?.aware))).collect();
+            let mut rnd = self.mz.as_ref().map(|m| m.ps.rand);
+            let delay = f.ai_consts.as_ref().and_then(|c| c.aware_delay());
+            let master = f.follow.master_body;
+            let player_at = f.seals.iter().position(|s| s.player);
+            let kit = move |t: usize| -> Result<(bool, i32), String> {
+                if Some(t) == player_at {
+                    // the player's controller is no AI (GetSealCtrlAi 0: not rushing); GetWeaponState the kit's weapon's
+                    let (_, w, _) = master.ok_or("the player's weapon state not given")?;
+                    Ok((false, w))
+                } else {
+                    Err("an AI SEAL's GetWeaponState / AiStateIs(AI_STATE_RUSH) not live".into())
+                }
+            };
+            let tbody = |c: usize| -> Option<([f32; 3], [f32; 3])> {
+                let b = bodies.iter().find(|b| b.id == c as u32 + 1)?.src.as_ref()?;
+                let m = sim::throw::node_matrix(&b.quat, b.node_pos);
+                Some((b.node_pos, [m[8], m[9], m[10]]))
+            };
+            let mut chance = |p: f32| -> bool {
+                struct R<'a>(&'a mut client::particles::Rand);
+                impl sim::airand::Rand for R<'_> {
+                    fn rand(&mut self) -> i32 {
+                        self.0.next()
+                    }
+                }
+                rnd.as_mut().is_some_and(|r| sim::airand::chance(p, &mut R(r)))
+            };
+            live.voices.clear();
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
             for &j in &awake {
                 let s = &f.seals[j];
@@ -154,13 +187,13 @@ impl Scene {
                 }
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
-                let band = k.aware.band() as i32;
-                let turrets = live.turrets.len() as u32;
-                let reacts = move |t: usize| sim::airand::ReactIn { ent: turrets + t as u32, visible: false, flags: 0, dist_sq: 0.0, aware: band, navy, clock, tg: Default::default() };
+                let aw = aws.get_mut(&j).unwrap();
+                let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance };
                 let r = match far {
                     Some(far) => {
                         let view = k.view;
-                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, dt, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far), &reacts)
+                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, dt, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far), &mut side)
                     }
                     None => Err("the world camera's m_mid_plane".into()),
                 };
@@ -210,14 +243,11 @@ impl Scene {
                 }
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
-                let band = k.aware.band() as i32;
-                let turrets = live.turrets.len() as u32;
-                let reacts = move |t: usize| sim::airand::ReactIn { ent: turrets + t as u32, visible: false, flags: 0, dist_sq: 0.0, aware: band, navy, clock, tg: Default::default() };
                 let group = k.group;
                 let params = s.ai_params;
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let world = self.world.as_ref();
-                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<(sim::sight::Inputs, bool), String> {
+                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
                     let (vision, cs) = sightk.ok_or("SensorTick's constants or the mission's vision not read")?;
                     let p = params.ok_or("the AI's m_aiParams not read")?;
                     let grouped = group.ok_or("InGroup not known (visual_sens halved in a group)")?;
@@ -236,8 +266,7 @@ impl Scene {
                     let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
                     let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos)).map_err(|e| e.to_string())?;
                     let max = if cs.min_range > p.visual_range { cs.min_range } else { p.visual_range };
-                    Ok((
-                        sim::sight::Inputs {
+                    Ok(sim::sight::Inputs {
                             left: 0.0,
                             range: d.sqrt(),
                             item190: false,
@@ -251,19 +280,47 @@ impl Scene {
                             fog: vision.fog,
                             fog_vis: 0.0,
                             flags: 0,
-                            sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
-                        },
-                        tb.invisible,
-                    ))
+                        sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
+                    })
                 };
                 let Some(mats) = self.sight_mats.as_ref() else { break };
                 let Some((_, cs)) = sightk else { break };
-                let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &reacts);
+                let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
+                let aw = aws.get_mut(&j).unwrap();
+                let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance };
+                let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
                 }
             }
             live.rays_post_tick();
+            // (lane aibody4) EnemyCallout's first call for a (team, target) told the squad (Notify(0) -> ShareTarget: the
+            // squad's AIs may take the target) -- every other awake AI of the caller's team has its own target not known
+            for (c, team, t) in std::mem::take(&mut live.told) {
+                for &m in &awake {
+                    if m != c && seals.get(m).is_some_and(|x| x.0 & team != 0) {
+                        live.sight_lost.entry(m).or_insert_with(|| {
+                            format!("its squad told of census {t} by census {c} (EnemyCallout -> CSealUnit::Notify(0) -> ShareTarget: its own target) not applied")
+                        });
+                    }
+                }
+                live.voices.push(c);
+            }
+            aws_out = Some((aws, rnd));
+        }
+        // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
+        if let (Some((aws, rnd)), Some(m)) = (aws_out, self.mz.as_mut()) {
+            if let Some(r) = rnd {
+                m.ps.rand = r;
+            }
+            if let Some(f) = m.free.as_mut() {
+                for (j, a) in aws {
+                    if let Some(Some(k)) = f.ctls.get_mut(j) {
+                        k.aware = a;
+                    }
+                }
+            }
         }
         self.collide.last = self.collide.now.take();
         self.collide.now = Some(v.clone());
@@ -627,8 +684,9 @@ impl Scene {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
                 eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
                 eprintln!(
-                    "[ab] frame {}: rays asked {}, registered {}, answered {}, seen {}, unperceived fades {}; first sightings {:?}; AIs whose reactions are not applied {:?}",
-                    x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.reacted.keys().collect::<Vec<_>>()
+                    "[ab] frame {}: rays asked {}, registered {}, answered {}, seen {}, unperceived fades {}; first sightings {:?}; SetTarget {:?}; reactions not applied {:?}; aware {:?}",
+                    x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.set_targets, l.unapplied,
+                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value))).collect::<Vec<_>>())
                 );
                 for (k, v) in &l.sight_lost {
                     eprintln!("[ab]   census {k} lost: {v}");

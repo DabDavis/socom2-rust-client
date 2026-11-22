@@ -82,6 +82,16 @@ impl crate::Scene {
             }
             // each SEAL's own event (func_00550A80), the corpse's kind kept (no HandleEvent clears it here)
             h.pool.persist.clear();
+            // (lane aibody4) an AI's EnemyCallout played its sighting sound: PlayAiSound(.., AIE_UNKNOWN) makes an AIE_VOICE
+            // event at its place (func_0055FEE0: CreateAiEvent with GetEventRange(0)) unless the sound's gap holds it -- the gap
+            // tables and the event's range not modelled: every other AI's hearing refused
+            for &c in &live.voices {
+                for (j, k) in f.ctls.iter().enumerate() {
+                    if j != c && k.is_some() && !h.lost.contains_key(&j) {
+                        h.lost.insert(j, format!("hearing: census {c}'s sighting callout (its AIE_VOICE event: func_0055FEE0) not put in the pool"));
+                    }
+                }
+            }
             for (j, s) in live.ins.iter().enumerate() {
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
                 if let Some(e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {

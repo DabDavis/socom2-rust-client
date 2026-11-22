@@ -208,3 +208,28 @@ impl AimTarget {
         self.bits & 1 != 0
     }
 }
+
+/// func_0060B7F0 (ai_target.cpp, OVL2 0x60B7F0): what a target is worth to an entity -- 0 at 1000 or more (`dist_sq`
+/// 1e6); an enemy 0.1, 0.3 more for the 0x400 mark, 0.3 more when `vec` (the CTarget's m_vec) lies along the target's
+/// node row 2 (`fwd`), halved when `vec.y` drops below -20; a friend -1 -- all scaled by `1 - 1e-6 dist_sq`.
+pub fn threat(dist_sq: f32, enemy: bool, flags: u32, vec: [f32; 3], fwd: [f32; 3]) -> f32 {
+    let mut r = 0.0f32;
+    if dist_sq < 1_000_000.0 {
+        if enemy {
+            r = 0.1;
+            if flags & 0x400 != 0 {
+                r += 0.3;
+            }
+            if vec[0] * fwd[0] + vec[1] * fwd[1] + vec[2] * fwd[2] > 0.0 {
+                r += 0.3;
+            }
+            if vec[1] < -20.0 {
+                r *= 0.5;
+            }
+        } else {
+            r = -1.0;
+        }
+        r *= 1.0 - 0.000001f32 * dist_sq;
+    }
+    r
+}
