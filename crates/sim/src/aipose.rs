@@ -1212,3 +1212,30 @@ pub fn run_first_free(f: &Frame, types: &std::collections::HashMap<String, i32>,
     let rec = Record { frames: vec![f.clone()], types: types.clone(), ..Default::default() };
     run_first(&rec, inp, vu0, start)
 }
+
+/// Lane pworld5: a made SEAL's tree posed as `parts` leave it (each filed part's node by its index -- the part
+/// ids [`created_parts`] keeps -- turned and placed as OrientParts left it); the SEAL's own node not touched.
+/// Returns the nodes set.
+pub fn pose_seal(seal: &mut gamez::chars::Seal, parts: &Parts) -> usize {
+    let mut n = 0;
+    for (i, gp) in seal.parts.iter_mut().enumerate() {
+        let Some(gp) = gp.as_mut() else { continue };
+        let Some(path) = gp.node.clone() else { continue };
+        let Some(sp) = parts.parts.get(i).and_then(|p| p.as_ref()) else { continue };
+        let (Some(pos), Some(rot)) = (sp.node_t, sp.node_r) else { continue };
+        gp.pos = sp.pos;
+        gp.rot = sp.rot;
+        gp.known = true;
+        let mut nd = &mut seal.node;
+        for &k in &path {
+            nd = &mut nd.children[k];
+        }
+        let mut m = nd.matrix();
+        gamez::chars::quat_to_matrix(&rot, &mut m);
+        m[12..15].copy_from_slice(&pos);
+        nd.set_matrix(&m);
+        nd.unknown = false;
+        n += 1;
+    }
+    n
+}

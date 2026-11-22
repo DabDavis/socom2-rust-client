@@ -54,6 +54,9 @@ impl Scene {
 
     /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
     pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
+        // lane pworld5: the AI SEALs' bodies ticked on as far as computed (the AI's frame not computed yet: each
+        // refused once, holding its first frame)
+        self.ai_bodies_tick(dt, &|_| None);
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
