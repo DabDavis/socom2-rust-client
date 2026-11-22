@@ -68,7 +68,8 @@ impl STarget {
         STarget { phase: 0, phase_time: 0.0, time: TARGET_TIME, active: true }
     }
 
-    fn update_phase(&mut self, p: u32) {
+    /// CAiState::UpdatePhase (also the plan's step for the state it covers)
+    pub fn update_phase(&mut self, p: u32) {
         if p != self.phase {
             self.phase_time = 0.0;
             self.phase = p;

@@ -69,6 +69,13 @@ pub struct Consts {
     /// the diagonal's factor (CAiPlanner::fcost's literal 1.3f: code, not data -- a field so a test's
     /// negative control can move it)
     pub diag: f32,
+    /// (lane ai23) s_hideHeight (0x64F8C8, 8.0): CAiHidePlanner::is_goal's line, both ends raised by it
+    pub hide_height: f32,
+    /// (lane ai23) seal_aistate.cpp's: func_005F0CD0's search step (data_00650BD8), CAiSPlan's range margin
+    /// (data_00650BC8) and its tolerance with none set (data_00650BD0, an int)
+    pub cell_step: f32,
+    pub plan_margin: f32,
+    pub plan_tol: i32,
 }
 
 impl Consts {
@@ -80,6 +87,10 @@ impl Consts {
             basic_off_road: f(0x0064_F8E8)?,
             all_dirs: [0, 1, 2, 3, 4, 5, 6, 7],
             diag: 1.3,
+            hide_height: f(0x0064_F8C8)?,
+            cell_step: f(0x0065_0BD8)?,
+            plan_margin: f(0x0065_0BC8)?,
+            plan_tol: i32::from_le_bytes(zsealetc.at(0x0065_0BD0, 4)?.try_into().ok()?),
         };
         Some(c)
     }
@@ -157,8 +168,9 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Path {
     pub points: Vec<Point>,
-    /// m_custom: a planner of an AI state's own (CAiHidePlanner) -- not written: refused at the plan
-    pub custom: bool,
+    /// m_custom with its planner: an AI state's own (lane ai23: CAiHidePlanner, the only one the game makes --
+    /// SetPlanner's; DeletePlanner(true) after the leg's search drops it)
+    pub custom: Option<Hide>,
     /// m_type (PATH_TYPE), m_type_bias
     pub path_type: u32,
     pub type_bias: f32,
@@ -197,7 +209,7 @@ impl Default for Path {
     fn default() -> Path {
         Path {
             points: vec![],
-            custom: false,
+            custom: None,
             path_type: PATH_DEFAULT,
             type_bias: 1.0,
             template: None,
@@ -222,6 +234,84 @@ impl Default for Path {
             queued: false,
         }
     }
+}
+
+/// `CAiHidePlanner` (seal_aistate.cpp, table 0x6696B0: reset 0x5F8560, is_goal 0x5F8570, dist 0x5F86B0; fcost and
+/// is_traversable CAiPlanner's): made by func_005F0B30 (`hide` true) and func_005F0990 (false), distance 5, threshold
+/// 0.5. Its goal: a cell other than the search's start, at least `dist` cells (x + y) from it, from which the line to
+/// the leg's goal cell -- both ends 8 up (s_hideHeight, 0x64F8C8) -- is seen through at most (`hide`) or at least the
+/// threshold (`CAiMap::ComputeLineVisibility(a, b, 0, h, h)`: [`cell_line_visibility`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hide {
+    pub hide: bool,
+    pub dist: i32,
+    pub thresh: f32,
+    pub height: f32,
+    /// m_start (reset's)
+    pub start: Loc,
+}
+
+impl Hide {
+    /// The pushes' `new CAiHidePlanner(hide, 5, 0.5f)`; `height` s_hideHeight.
+    pub fn new(hide: bool, height: f32) -> Hide {
+        Hide { hide, dist: 5, thresh: 0.5, height, start: crate::aimap::INVALID }
+    }
+    fn is_goal(&self, map: &Map, a: Loc, b: Loc, action_offset: f32) -> Result<bool, &'static str> {
+        let hd = (a.x.abs_diff(self.start.x) + a.y.abs_diff(self.start.y)) as i32;
+        if !(self.start.x == a.x && self.start.y == a.y) && (self.dist == 0 || hd >= self.dist) {
+            let vis = cell_line_visibility(map, a, b, 0, self.height, self.height, action_offset)?;
+            return Ok(if self.hide { vis <= self.thresh } else { vis >= self.thresh });
+        }
+        Ok(false)
+    }
+}
+
+/// `CAiMap::ComputeLineVisibility(from, to, flags, hfrom, hto)` (ai_mapwalk.cpp): each end at its cell's altitude
+/// raised by its height, the cell-to-cell WalkLine at 0.2 -- with flag 1 `_VisLineCallback`, else
+/// `_VisSeeLineCallback` (an opaque cell, or a shut door / type-7 action, blocks the line whole, then the same) --
+/// what the walk lost held in [0, 1] and taken from 1; 0 when an end has no altitude or the walk stops. The doors'
+/// state is the file's (`_reset_cell`'s 0): a door opened at run time is the caller's to refuse.
+pub fn cell_line_visibility(map: &Map, from: Loc, to: Loc, flags: u32, hfrom: f32, hto: f32, action_offset: f32) -> Result<f32, &'static str> {
+    let (Some(c0), Some(c1)) = (map.cell(from), map.cell(to)) else { return Ok(0.0) };
+    let y0 = map.altitude(c0) + hfrom;
+    let y1 = map.altitude(c1) + hto;
+    let mut vis = 0.0f32;
+    let ok = map.walk_line(from, Ok(to), 0.2, action_offset, &mut |s| {
+        let cell = s.cell;
+        let sl = soil(cell);
+        if flags & 1 == 0 {
+            if matches!(sl, 0 | 8 | 10) {
+                vis = 1.0;
+            } else if cell & 0x80 != 0
+                && let Some(a) = cell_action(map, s.loc, cell)
+            {
+                let ty = if a.type_invalid { 0 } else { a.kind };
+                if (ty == 1 || ty == 7) && a.state == 0 {
+                    vis = 1.0;
+                }
+            }
+        }
+        let y = y0 * (1.0 - s.t) + y1 * s.t;
+        let alt = map.altitude(cell);
+        if alt > y && cell >> 25 & 1 == 0 && sl != 10 {
+            vis = 1.0;
+        } else if s.dist > crate::sight::COVER_RANGE && flags & 2 == 0 {
+            let (h, cover) = match sl {
+                12 => crate::sight::GRASS,
+                4 => crate::sight::BRUSH,
+                5 => crate::sight::FOREST,
+                _ => (0.0, 0.0),
+            };
+            if !(alt + h < y) {
+                vis += cover;
+            }
+        }
+        vis < 1.0
+    });
+    if !ok {
+        return Ok(0.0);
+    }
+    Ok(1.0 - vis.clamp(0.0, 1.0))
 }
 
 /// The world the planner reads: the maps and the occupied cells.
@@ -727,6 +817,35 @@ impl Path {
         Ok(())
     }
 
+    /// `CopyPlan(path)` (ai_path.cpp, lane ai23): into a path neither queued nor planning (states 1-3) from one with
+    /// points -- the flags, the app flags, the leg counters, the cells and maps, the stats, the state and status, the
+    /// length, the tolerance and limits, the snake length and the points; the id moved on. Not copied: the planner,
+    /// the type and bias, the template, the priority, the mask, the queue. Whether copied (no print: flag 0x40's
+    /// PrintPath is a debug dump).
+    pub fn copy_plan(&mut self, p: &Path) -> bool {
+        if self.state == INQUEUE || (1..=3).contains(&self.state) || p.points.is_empty() {
+            return false;
+        }
+        self.flags = p.flags;
+        self.app_flags = p.app_flags;
+        self.legcount = p.legcount;
+        self.planleg = p.planleg;
+        self.curleg = p.curleg;
+        self.waypts = p.waypts.clone();
+        self.maps = p.maps.clone();
+        self.stats = p.stats.clone();
+        self.state = p.state;
+        self.status = p.status;
+        self.length = p.length;
+        self.tolerance = p.tolerance;
+        self.search_limit = p.search_limit;
+        self.unk90 = p.unk90;
+        self.snake_len = p.snake_len;
+        self.points = p.points.clone();
+        self.path_id = self.path_id.wrapping_add(1);
+        true
+    }
+
     /// `AppendPathLoc(loc, map)`: a cell put at the head of an idle path.
     pub fn append_loc(&mut self, loc: Loc, map: Option<u32>) -> bool {
         let mut ok = false;
@@ -858,6 +977,8 @@ struct Star<'a> {
     goal: Loc,
     path_type: u32,
     type_bias: f32,
+    /// the path's own planner (CAiHidePlanner): fcost and is_traversable the base's, its own dist / is_goal / reset
+    hide: Option<Hide>,
     marks: HashMap<usize, Mark>,
 }
 
@@ -867,6 +988,17 @@ impl Star<'_> {
     }
     fn mark_mut(&mut self, i: usize) -> &mut Mark {
         self.marks.entry(i).or_insert(UNMARKED)
+    }
+    /// the planner's dist to the goal: the hide planner's 0 (every step alike), else CAiPlanner::dist
+    fn h(&self, a: Loc) -> i32 {
+        if self.hide.is_some() { 0 } else { Self::dist(a, self.goal) }
+    }
+    /// the planner's is_goal: the hide planner's line test, else CAiPlanner's (x and y the goal's)
+    fn is_goal(&self, a: Loc) -> Result<bool, &'static str> {
+        match &self.hide {
+            None => Ok(same(a, self.goal)),
+            Some(h) => h.is_goal(self.map, a, self.goal, self.w.maps.action_offset),
+        }
     }
     fn dist(a: Loc, b: Loc) -> i32 {
         (a.x.abs_diff(b.x) as i32 + (a.y as i32 - b.y as i32).abs()) * 10
@@ -895,6 +1027,9 @@ impl Star<'_> {
         let a = self.map.cell(from).ok_or("fcost from no cell")?;
         let b = self.map.cell(to).ok_or("fcost to no cell")?;
         let mut cost = self.base_fcost(from, dir, to)?;
+        if self.hide.is_some() {
+            return Ok(cost);
+        }
         match self.path_type {
             PATH_BASIC => {
                 let (sa, sb) = (soil(a), soil(b));
@@ -931,7 +1066,7 @@ impl Star<'_> {
     }
     /// the planner's is_traversable (CRestrainedPlanner's door test refused: the doors' states are not known).
     fn traversable(&self, path: &mut Path, to: Loc, cell: u32) -> Result<bool, &'static str> {
-        if self.path_type == PATH_RESTRAINED {
+        if self.path_type == PATH_RESTRAINED && self.hide.is_none() {
             if path.search_limit > 5000 {
                 path.search_limit = 5000;
             }
@@ -954,7 +1089,11 @@ impl Star<'_> {
         path.stats.ticks += 1;
         let mut cur = Node { loc: self.start, g: 0, h: 0 };
         if path.state == INQUEUE {
-            cur.h = Self::dist(self.start, self.goal) as i16;
+            // the planner's reset (the hide planner keeps the start), then its dist
+            if let Some(h) = self.hide.as_mut() {
+                h.start = self.start;
+            }
+            cur.h = self.h(self.start) as i16;
             open.push(cur);
             let si = self.map.cell_index(self.start).ok_or("the search's start off the map")?;
             let f = cur.g as i32 + cur.h as i32;
@@ -979,7 +1118,7 @@ impl Star<'_> {
             }
             closed += 1;
             path.stats.nodes_removed += 1;
-            found = same(cur.loc, self.goal);
+            found = self.is_goal(cur.loc)?;
             if found {
                 break;
             }
@@ -1030,7 +1169,7 @@ impl Star<'_> {
                 let n = Node {
                     loc: to,
                     g: (cur.g as i32 + (10.0f32 * c) as i32) as i16,
-                    h: Self::dist(to, self.goal) as i16,
+                    h: self.h(to) as i16,
                 };
                 let ni = self.map.cell_index(to).ok_or("a neighbour off the map")?;
                 let m = self.mark(ni);
@@ -1154,9 +1293,6 @@ pub fn tick_planner(c: &Consts, w: &World, path: &mut Path) -> Result<(), &'stat
     loop {
         match path.state {
             INQUEUE => {
-                if path.custom {
-                    return Err("CreatePlanner with a planner of the path's own (CAiHidePlanner)");
-                }
                 let map = path.leg_map(w.maps, -1).ok_or("CreatePlanner: the planned leg has no map")?;
                 let (mut start, mut goal) = (crate::aimap::INVALID, crate::aimap::INVALID);
                 path.leg_points(&mut start, &mut goal, -1);
@@ -1168,9 +1304,12 @@ pub fn tick_planner(c: &Consts, w: &World, path: &mut Path) -> Result<(), &'stat
                     goal,
                     path_type: path.path_type,
                     type_bias: path.type_bias,
+                    hide: path.custom,
                     marks: HashMap::new(),
                 };
                 star.find_path(path)?;
+                // DeletePlanner(true): a planner of the path's own deleted, m_custom cleared
+                path.custom = None;
                 if path.state != PLANNING {
                     let st = path.state;
                     if !path.plan_legcomplete(w, st)? {
