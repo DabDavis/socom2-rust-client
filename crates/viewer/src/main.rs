@@ -105,6 +105,11 @@ struct Scene {
     /// (lane aibody3) the sensor rays' frame: the frame's dT, mission.rdr's vision and SensorTick's constants, the
     /// map's materials (func_0060B120's opacities), the world's light grid (EntityLight)
     sn4_dt: f32,
+    /// (lane aibody7) the player's view as its PreTick reads it: the camera's matrix (its last SetMatrix: the previous
+    /// frame's; None without the game camera), m_zoom_range, IsUsingItem(190) (the binoculars or a scope)
+    pview: Option<(Option<[f32; 16]>, f32, bool)>,
+    /// (lane aibody7) theMission's m_ai_active_limit / m_ai_unsnoozable_limit (mission.rdr)
+    snooze_limits: Option<(i32, i32)>,
     sight_k: Option<(sim::sight::Vision, sim::vis::Consts)>,
     sight_mats: Option<sim::material::Materials>,
     light_grid: Option<pkt::frame::LightGrid>,
@@ -207,6 +212,8 @@ impl Scene {
             weapon_overrides: false,
             aimaps: None,
             sn4_dt: 0.0,
+            pview: None,
+            snooze_limits: None,
             sight_k: None,
             sight_mats: None,
             light_grid: None,
@@ -328,6 +335,13 @@ impl Scene {
             let z = gamez::zar::Zar::open(&f, 0, 1)?;
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::handle::ambient_noise(&m))
+        })();
+        // (lane aibody7) theMission's AI limits (the snoozer's)
+        self.snooze_limits = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::snooze::limits(&m))
         })();
         if let Some(w) = self.world.as_ref() {
             self.sight_mats = sim::material::Materials::load(&mut self.files, &db, w.default_material.as_deref());
@@ -536,6 +550,7 @@ impl Scene {
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         self.sn4_dt = dt;
+        self.pview = Some((p.cam.as_ref().map(|c| c.0.matrix), p.player.zoom.range, p.player.zoom.scope() || p.player.zoom.binocs()));
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {

@@ -38,8 +38,6 @@ pub(crate) struct Live {
     pub branches: [usize; 3],
     /// every list as the LAST frame's update left it (SensorPreTick runs in ai_pre_tick, before PreTickAll)
     last: Option<std::collections::HashMap<u32, Vec<sim::tlist::Tgt>>>,
-    /// the player's m_targetSum's refusal once an enemy came within its sight range (sticky: its flags are the ray's)
-    pub sum_lost: Option<String>,
     /// lane sense4: by census place, the AIs whose sightings stopped being computable (sticky; see [`Live::ai_sight`])
     pub sight_lost: std::collections::BTreeMap<usize, String>,
     /// lane sense5: the census SEALs as this frame's update read them (the hearing's places)
@@ -89,6 +87,27 @@ pub(crate) struct Live {
     pub attack_counts_gate: [usize; 4],
     /// (lane ai21) the tail run, FireWhenReady answered true, WillFireWeapon true (AttackTick fired)
     pub attack_counts_tail: [usize; 3],
+    /// (lane aibody7) the player's own sightings
+    pub player: PlayerSight,
+}
+
+/// (lane aibody7) The player's sightings (CSealCtrl's base SensorPreTick / SensorTick over its own list).
+#[derive(Default)]
+pub(crate) struct PlayerSight {
+    /// the view cone its last PreTick set (CSealCtrl::UpdateViewCone)
+    pub cone: Option<sim::sense::Cone>,
+    /// why they stopped being computed (sticky)
+    pub lost: Option<String>,
+    /// m_targetSum as the last SensorTick left it, and as the frame's PreTick read it (the one before)
+    pub sum: Option<u32>,
+    pub sum_read: Option<u32>,
+    /// the snoozer's view (ai_pre_tick runs before the player's PreTick): the cone and each list target's
+    /// (census, m_visibility) as the last frame left them
+    pub snap: Option<(sim::sense::Cone, Vec<(usize, f32)>)>,
+    /// cone tests, rays asked, answered, seen; Notify(0)s (the Navy squad told)
+    pub counts: [usize; 5],
+    /// first sightings (frame, target)
+    pub sightings: Vec<(u32, usize)>,
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -327,79 +346,21 @@ impl Live {
 }
 
 impl crate::Scene {
-    /// Lane sense4: the player's m_targetSum this frame ([`Live::player_sum`]): its view range CSealCtrl's
-    /// constructor's SetViewRange(1000) under the world camera's reach, the camera's m_mid_plane now the world's plus
-    /// SeeFarther's (the scope's) factor.
-    pub(crate) fn player_target_sum(&mut self, p: &crate::play::Play) -> Result<u32, String> {
-        let f = self.mz.as_ref().and_then(|m| m.free.as_ref()).ok_or("no free walk")?;
-        let me = f.seals.iter().position(|s| s.player).ok_or("no player in the census")?;
-        let team = client::mzfree::loaded_team(&f.seals[me]);
-        let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
-        let w = self.world.as_ref().ok_or("no world")?;
-        let wmid = sim::play::world_mid_plane(w).ok_or("the world's camera key shorter than its read")?;
-        let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc).ok_or("the view constants")?;
-        let visrange = sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(wmid)));
-        let see = p.cam.as_ref().and_then(|c| c.0.see_farther).ok_or("SeeFarther's factor for this zoom state not known")?;
-        let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
-        live.player_sum(me, team, visrange, see + wmid, &seals)
+    /// The player's m_targetSum as this frame's PreTick reads it (lane aibody7): the last frame's SensorTick's count of
+    /// its list's enemies flagged seen (`Live::player_sense_tick`), the constructor's 0 before the first; Err once the
+    /// player's sightings stopped being computed.
+    pub(crate) fn player_target_sum(&mut self, _p: &crate::play::Play) -> Result<u32, String> {
+        let live = self.tlive.as_ref().ok_or("the target lists not set up")?;
+        if let Some(r) = &live.player.lost {
+            return Err(format!("the player's sightings: {r}"));
+        }
+        Ok(live.player.sum_read.unwrap_or(0))
     }
 
     /// Lane sense4: the census SEAL's live target list as `collide::collide_one`'s order (its Seen ids: census + 1).
     pub(crate) fn live_order(&self, census: usize) -> Result<Vec<u32>, String> {
         let l = self.tlive.as_ref().ok_or("the target lists not set up")?;
         Ok(l.seal_order(census)?.into_iter().map(|j| j as u32 + 1).collect())
-    }
-}
-
-impl Live {
-    /// Lane sense4: the player's m_targetSum (CSealCtrl::SensorTick's count of its list's targets flagged seen,
-    /// `sim::tlist::target_sum_t`) while it is computable: a target's 0x200 is written only by the player's own
-    /// SensorTick from a ray's answer, and _GetTargetPerception asks a ray only for a target within
-    /// min(m_visrange², the camera's m_mid_plane²) by the list's m_distSq (the LAST frame's: SensorPreTick runs in
-    /// ai_pre_tick). So while no perceivable enemy (a living SEAL sharing no team, awake -- an asleep one is in no
-    /// list; a turret by TurretSensed) has come that near, no enemy's flag was ever set and the count is the
-    /// computed 0. From the first that has, refused for good (the ray's answer and the flags after it are not live).
-    /// `visrange` the player's (CSealCtrl's constructor: SetViewRange(1000)); `far` the camera's m_mid_plane now.
-    pub(crate) fn player_sum(&mut self, census: usize, team: u32, visrange: f32, far: f32, seals: &[(u32, bool)]) -> Result<u32, String> {
-        if let Some(r) = &self.sum_lost {
-            return Err(r.clone());
-        }
-        let last = self.last_seals(census).or_else(|e| if self.seeded && self.last.is_none() { Ok(vec![]) } else { Err(e) })?;
-        let mut range = visrange * visrange;
-        let f = far * far;
-        if f < range {
-            range = f;
-        }
-        for (j, d) in last {
-            let Some(&(t, alive)) = seals.get(j) else { continue };
-            if alive && t & team == 0 && d <= range {
-                let r = format!("an enemy (census {j}) within the player's sight range: its ray's answer (the flags) not computed live");
-                self.sum_lost = Some(r.clone());
-                return Err(r);
-            }
-        }
-        // the turrets: perceivable only if TurretSensed (none on m51); a sensed one in range refuses likewise
-        if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
-            for tg in l {
-                if let Some(tu) = self.turrets.get(tg.id as usize)
-                    && tu.sensed
-                    && tu.team & team == 0
-                    && tg.dist_sq <= range
-                {
-                    let r = format!("a sensed turret ({}) within the player's sight range", String::from_utf8_lossy(&tu.name));
-                    self.sum_lost = Some(r.clone());
-                    return Err(r);
-                }
-            }
-        }
-        // no enemy's 0x200 ever set: the count (sim::tlist::target_sum_t) over the current list is 0
-        sim::tlist::target_sum_t(self.lists.list(self.seal_id(census)), team, false, |id| {
-            match self.census_of(id) {
-                Some(j) => seals.get(j).map(|&(t, a)| (sim::tlist::ENT_TYPE_SEAL, a, t, None)),
-                None => self.turrets.get(id as usize).map(|t| (3, true, t.team, Some(t.sensed))),
-            }
-        })
-        .map_err(|e| e.to_string())
     }
 }
 
@@ -1119,5 +1080,156 @@ impl Live {
         own.n40 = Some(t.n40);
         own.noise = t.noise;
         Ok(out)
+    }
+}
+
+impl Live {
+    /// (lane aibody7) CSealCtrl::PreTick's UpdateViewCone + the base SensorPreTick for the player at census `me`, over its
+    /// list as THIS frame's UpdateTargetList left it (PreTickAll runs before the entities' PreTicks), nearest first: the
+    /// walk ends at the first target past m_visrange; a SEAL `perceive` answers (`sim::sense::perceives_player`: no team
+    /// test) asks its ray, one it does not fades, its ray dropped, OnSetTargetVisible(false, fresh) -- the base's (flags
+    /// only). A turret within range: one TurretSensed refuses; another is not perceivable (its fade unread by anything).
+    /// First the snoozer's view is kept (the cone and visibilities the last frame left).
+    pub(crate) fn player_pre_tick(
+        &mut self,
+        me: usize,
+        cone: Result<sim::sense::Cone, String>,
+        visrange: f32,
+        dt: f32,
+        perceive: &mut dyn FnMut(usize, f32) -> Result<Option<([f32; 3], [f32; 3])>, String>,
+    ) -> Result<(), String> {
+        if let Some(r) = &self.player.lost {
+            self.player.snap = None;
+            return Err(r.clone());
+        }
+        self.player.sum_read = self.player.sum;
+        let list: Vec<sim::tlist::Tgt> = self.lists.list(self.seal_id(me)).to_vec();
+        self.player.snap = self.player.cone.map(|c| {
+            (c, list.iter().filter_map(|t| self.census_of(t.id)).map(|j| (j, self.slots.get(&(me, j)).map_or(0.0, |s| s.vis))).collect())
+        });
+        let r: Result<(), String> = (|| {
+            if let Some(r) = &self.refused {
+                return Err(format!("the target lists: {r}"));
+            }
+            let cone = cone?;
+            self.player.cone = Some(cone);
+            let range = visrange * visrange;
+            let tid0 = self.turrets.len() as u32;
+            for tg in &list {
+                if !(tg.dist_sq <= range) {
+                    break;
+                }
+                let Some(j) = self.census_of(tg.id) else {
+                    if self.turrets.get(tg.id as usize).is_some_and(|t| t.sensed) {
+                        return Err("a sensed turret within the player's view range".into());
+                    }
+                    continue;
+                };
+                if !self.ins.get(j).is_some_and(|s| s.alive) {
+                    continue;
+                }
+                self.player.counts[0] += 1;
+                let p = perceive(j, tg.dist_sq).map_err(|e| format!("census {j} within its view range, the perception refused: {e}"))?;
+                let sl = self.slots.entry((me, j)).or_default();
+                if p.is_some() {
+                    self.player.counts[1] += 1;
+                }
+                sim::rayframe::pre_tick(&mut self.pool, sl, p, self.turrets.len() as u32 + me as u32, tid0 + j as u32, dt);
+                if p.is_none() {
+                    sl.flags = sim::seen::on_visible_base(sl.flags, true, false);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = &r {
+            self.player_lose(me, e.clone());
+        }
+        r
+    }
+
+    fn player_lose(&mut self, me: usize, e: String) {
+        self.player.lost.get_or_insert(e);
+        self.player.cone = None;
+        self.player.sum = None;
+        let mine: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == me).copied().collect();
+        for k in mine {
+            if let Some(mut sl) = self.slots.remove(&k) {
+                self.pool.drop(&mut sl.ray);
+            }
+        }
+    }
+
+    /// (lane aibody7) The base CSealCtrl::SensorTick for the player (its PostTick's): m_targetSum the enemies flagged
+    /// 0x200 (counted before the take), each registered ray taken (`inputs` with the player's m_aiParams: AI_PARAMS()'s
+    /// visual_sens 1, visual_range SetViewRange's; the binoculars' or a scope's range x 0.1), OnSetTargetVisible(seen,
+    /// the ray: never fresh) -- a seen enemy tells the player's squads (CSealUnit::Notify(0) -> DistributeNotify ->
+    /// ShareTarget: every Navy AI's targets -- not applied: `told`); the offline anchors (a hostage's or escortee's,
+    /// a turret's) are the HUD's. SetTarget is the base's empty one; m_targetThreat is read by no player code.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn player_sense_tick(
+        &mut self,
+        me: usize,
+        frame: u32,
+        mats: &sim::material::Materials,
+        w: &[[f32; 7]; 4],
+        c: &sim::vis::Consts,
+        inputs: &mut dyn FnMut(usize, f32, [f32; 3], [f32; 3]) -> Result<sim::sight::Inputs, String>,
+        invisible: &dyn Fn(usize) -> bool,
+    ) -> Result<Vec<usize>, String> {
+        if let Some(r) = &self.player.lost {
+            return Err(r.clone());
+        }
+        let team = self.ins.get(me).map(|s| s.team).ok_or("the player not in the census")?;
+        let list: Vec<sim::tlist::Tgt> = self.lists.list(self.seal_id(me)).to_vec();
+        let mut sum = 0u32;
+        let mut told = vec![];
+        let mut res = Ok(());
+        for tg in &list {
+            let Some(j) = self.census_of(tg.id) else { continue };
+            let Some(s) = self.ins.get(j) else { continue };
+            if !s.alive {
+                continue;
+            }
+            let friendly = s.team & team != 0;
+            let k = (me, j);
+            if !friendly && self.slots.get(&k).is_some_and(|sl| sl.flags & 0x200 != 0) {
+                sum += 1;
+            }
+            if self.slots.get(&k).is_none_or(|sl| sl.ray == 0) {
+                continue;
+            }
+            let d = tg.dist_sq;
+            let hits = &self.hits;
+            let sl = self.slots.get_mut(&k).unwrap();
+            let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
+            match sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j)) {
+                Ok(Some(Some(a))) => {
+                    self.player.counts[2] += 1;
+                    let was = sl.flags & 0x200 != 0;
+                    sl.flags = sim::seen::on_visible_base(sl.flags, false, a.seen);
+                    if a.seen {
+                        self.player.counts[3] += 1;
+                        if !was {
+                            self.player.sightings.push((frame, j));
+                        }
+                        if !friendly {
+                            self.player.counts[4] += 1;
+                            told.push(j);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    res = Err(format!("the ray's answer for census {j}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Err(e) = res {
+            self.player_lose(me, e.clone());
+            return Err(e);
+        }
+        self.player.sum = Some(sum);
+        Ok(told)
     }
 }

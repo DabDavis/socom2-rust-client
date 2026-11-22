@@ -50,7 +50,7 @@ impl Scene {
         // flag the films' lens swap reads
         m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
         // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
-        let rates: std::collections::HashMap<Vec<u8>, gamez::chars::AiParams> = {
+        let rates: std::collections::HashMap<Vec<u8>, (gamez::chars::AiParams, bool)> = {
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
             let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
                 z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
@@ -60,7 +60,7 @@ impl Scene {
             match (v, c) {
                 (Some(v), Some(c)) => sim::mstart::read_vehicles(&v)
                     .iter()
-                    .filter_map(|e| Some((e.name.clone(), sim::aware::params(e, &c)?)))
+                    .filter_map(|e| Some((e.name.clone(), (sim::aware::params(e, &c)?, e.nosnooze))))
                     .collect(),
                 _ => Default::default(),
             }
@@ -74,8 +74,9 @@ impl Scene {
                     ch.seals.iter().map(|(p, _, _)| p.child).find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
                 });
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
-                let ai_params = rates.get(s.name.as_bytes()).copied();
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true }
+                let ai_params = rates.get(s.name.as_bytes()).map(|x| x.0);
+                let nosnooze = rates.get(s.name.as_bytes()).map(|x| x.1);
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true, nosnooze }
             })
             .collect();
         let n = free.len();
@@ -151,6 +152,19 @@ impl Scene {
         }
         if self.mz.is_some() {
             self.hear_frame(dt);
+        }
+        // (lane aibody7) the snoozer's inputs: the player's view as its last frame left it, the census places, the limits
+        let si = (|| -> Result<client::mzfree::SnoozeIn, String> {
+            let l = self.tlive.as_ref().ok_or("the target lists not set up")?;
+            if let Some(r) = &l.player.lost {
+                return Err(format!("the player's sightings: {r}"));
+            }
+            let (cone, targets) = l.player.snap.clone().ok_or("the player's view cone not yet set (its first PreTick)")?;
+            let limits = self.snooze_limits.ok_or("theMission's AI limits (mission.rdr) not read")?;
+            Ok(client::mzfree::SnoozeIn { cone, targets, places: l.ins.iter().map(|x| x.pos).collect(), limits })
+        })();
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+            f.snooze_in = Some(si);
         }
         if let Some(m) = self.mz.as_mut() {
             // (lane aibody3) the sightings are computed through the ray's frame; (lane aibody4) OnSetTargetVisible's reactions

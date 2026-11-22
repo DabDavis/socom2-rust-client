@@ -281,6 +281,49 @@ impl Scene {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
                 }
             }
+            // (lane aibody7) the player's PreTick: UpdateViewCone from the camera (its last SetMatrix, the frame before; the
+            // height the view range x m_zoom_range) and the base SensorPreTick over its list as this frame's update left it
+            let me_at = f.seals.iter().position(|s| s.player);
+            let pview = self.pview;
+            let pk = sim::sense::PlayerConeK::new(&self.ovl.zsealetc);
+            let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc);
+            let wmid = self.world.as_ref().and_then(sim::play::world_mid_plane);
+            let pvis = vc.zip(wmid).map(|(vc, m)| {
+                (sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))), sim::sense::set_view_fov(&vc, 1.3962634).1)
+            });
+            if let (Some(me), true) = (me_at, live.seeded) {
+                let cone = (|| -> Result<sim::sense::Cone, String> {
+                    let (m, zoom, _) = pview.ok_or("the player's view not given")?;
+                    let m = m.ok_or("the game camera (appCamera->m_bc the player) not run")?;
+                    let k = pk.ok_or("UpdateViewCone's statics (OVL2 0x650A78) not read")?;
+                    let (vr, ft) = pvis.ok_or("the player's view range (SetViewRange: the world camera's plane)")?;
+                    Ok(sim::sense::view_cone_player(&k, &m, vr, ft, zoom))
+                })();
+                let vr = pvis.map_or(0.0, |x| x.0);
+                let pc = cone.as_ref().ok().copied();
+                let mut perceive = |j: usize, dsq: f32| -> Result<Option<([f32; 3], [f32; 3])>, String> {
+                    let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
+                    let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                    let c = pc.ok_or("no cone")?;
+                    let tb = body(j).ok_or("the target's body not posed (its neck)")?;
+                    let (neck, _) = tb.part_w(vu0, "neck")?;
+                    let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
+                    let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
+                    let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
+                    let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
+                    if !sim::sense::perceives_player(&s, &t, dozing).map_err(|e| e.to_string())? {
+                        return Ok(None);
+                    }
+                    // RequestRay's eye: the player's GetHeadPosW
+                    let pb = body(me).ok_or("the player's body not posed (its head)")?;
+                    let (head, _) = pb.part_w(vu0, "head")?;
+                    Ok(Some((head, neck)))
+                };
+                let was = live.player.lost.is_none();
+                if let (Err(e), true) = (live.player_pre_tick(me, cone, vr, dt, &mut perceive), was) {
+                    eprintln!("[ab7] the player's sightings stop being computed (frame {}): {e}", live.frames);
+                }
+            }
             // (lane aibody3) target_pretick: the pool's registered rays answered by the world's delayed batch (type 2,
             // every region, character hits off, the viewer's node ignored: no SEAL body is in the world's walk)
             if let (Some(w), Some(_)) = (self.world.as_ref(), live.seeded.then_some(())) {
@@ -372,6 +415,48 @@ impl Scene {
                 let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
+                }
+            }
+            // (lane aibody7) the player's PostTick: the base SensorTick with its own m_aiParams (AI_PARAMS()'s visual_sens 1,
+            // visual_range SetViewRange's), no group; a seen enemy tells the Navy squads (Notify(0) -> ShareTarget)
+            if let (Some(me), Some(mats), Some((vision, cs))) = (me_at, self.sight_mats.as_ref(), sightk)
+                && live.player.lost.is_none()
+            {
+                let item190 = pview.is_some_and(|v| v.2);
+                let vr = pvis.map(|x| x.0);
+                let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                let world = self.world.as_ref();
+                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
+                    let vr = vr.ok_or("the player's view range")?;
+                    let tb = body(t).ok_or("the target's body not posed")?;
+                    let maps = maps.ok_or("no AI maps")?;
+                    let lights = lights.ok_or("the world's light grid")?;
+                    let world = world.ok_or("no world")?;
+                    let v = tb.vel_w;
+                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    if vision.fog != 0.0 {
+                        return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
+                    }
+                    let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
+                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos)).map_err(|e| e.to_string())?;
+                    let max = if cs.min_range > vr { cs.min_range } else { vr };
+                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: 1.0 })
+                };
+                let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
+                match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
+                    Ok(told) => {
+                        let team = seals.get(me).map_or(0, |x| x.0);
+                        for t in told {
+                            for &m in &awake {
+                                if m != me && seals.get(m).is_some_and(|x| x.0 & team != 0) {
+                                    live.sight_lost.entry(m).or_insert_with(|| {
+                                        format!("the player's sighting of census {t} told its squads (CSealUnit::Notify(0) -> DistributeNotify -> ShareTarget) not applied")
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("[ab7] the player's sightings stop being computed (frame {}): {e}", live.frames),
                 }
             }
             live.rays_post_tick();
@@ -914,6 +999,17 @@ impl Scene {
                     x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.set_targets, l.unapplied,
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value))).collect::<Vec<_>>())
                 );
+                // (lane aibody7) the player's own sightings
+                let ps = &l.player;
+                eprintln!(
+                    "[ab7] frame {}: the player's sightings: cone tests {}, rays asked {}, answered {}, seen {}, Notify(0) {}; m_targetSum {:?}; first sightings {:?}; visibility {:?}{}",
+                    x.play.player.frames, ps.counts[0], ps.counts[1], ps.counts[2], ps.counts[3], ps.counts[4], ps.sum, ps.sightings,
+                    ps.snap.as_ref().map(|s| s.1.iter().filter(|x| x.1 != 0.0).collect::<Vec<_>>()),
+                    ps.lost.as_ref().map_or(String::new(), |r| format!("; STOPPED: {r}"))
+                );
+                if let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) {
+                    eprintln!("[ab7] frame {}: snooze passes {} (computed {}), SetSnoozing {:?}", x.play.player.frames, f.snooze_passes[0], f.snooze_passes[1], f.snooze_calls);
+                }
                 for (k, v) in &l.sight_lost {
                     eprintln!("[ab]   census {k} lost: {v}");
                 }

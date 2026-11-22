@@ -78,6 +78,22 @@ pub struct FreeSeal {
     pub ai_params: Option<gamez::chars::AiParams>,
     /// lane combat: `m_isAlive` (made alive; `kill_seal` the death's world side)
     pub alive: bool,
+    /// lane aibody7: m_nosnooze (its vehicles.rdr entry's `nosnooze`; `None`: not read)
+    pub nosnooze: Option<bool>,
+}
+
+/// Lane aibody7: what the snoozer's pass reads that the walk does not hold -- the player's (CSealCtrl's) view cone as
+/// its last PreTick set it and its list in order: each target's census place, m_posW and the player's m_visibility of it
+/// as the last SensorTick left it; theMission's m_ai_active_limit / m_ai_unsnoozable_limit (mission.rdr's ai_params
+/// active_limit / nosnooze_limit over 9 / 5).
+#[derive(Clone, Debug)]
+pub struct SnoozeIn {
+    pub cone: sim::sense::Cone,
+    /// the player's list's SEALs in order: (census, the player's m_visibility of it)
+    pub targets: Vec<(usize, f32)>,
+    /// every census SEAL's m_posW (the frame's PreTickAll places)
+    pub places: Vec<[f32; 3]>,
+    pub limits: (i32, i32),
 }
 
 /// Lane pworld6: `UIPlayMPEG` (zanim_menu.cpp, OVL1 0x27AB30), the mission's UI command 0x101 (objectives' insertion and
@@ -382,6 +398,11 @@ pub struct Free {
     /// lane aistate2: ai::snooze_time (data_0066AFF0: InitAi's -2.0) and aiEnabled as the caller gives it each frame (the
     /// film's SetAiEnabled: `Film::ai_enabled`)
     pub snooze_time: f32,
+    /// lane aibody7: the snoozer's inputs this frame (`None`: not given -- the pass refuses its candidates)
+    pub snooze_in: Option<Result<SnoozeIn, String>>,
+    /// lane aibody7: the passes run, decided, and the SetSnoozing calls made (id = census, on)
+    pub snooze_passes: [usize; 2],
+    pub snooze_calls: Vec<(usize, bool)>,
     pub ai_enabled: bool,
     /// Lane pworld12: the turrets and vehicles the load made (`sim::hookups::load`); `None`: not given -- the team
     /// valves stay unknown
@@ -615,7 +636,7 @@ impl Free {
             self.snooze_time += dt;
             if !(self.snooze_time <= 1.0) {
                 self.snooze_time = 0.0;
-                self.snooze_check();
+                self.snooze_check(&c);
             }
         }
         apply_deploys(&mut self.ctls, &mut self.follow, &self.seals, maps);
@@ -789,8 +810,90 @@ impl Free {
     /// first ~3 s in, then each second) every controller that could be a candidate is refused with the reason, and the others go on; the target list is taken as every AI
     /// SEAL (a superset: an AI not on it is no candidate). The leader is squad 3's first SEAL (InitalizeSealUnit's
     /// bit 3, the entity order: `sim::aitask::sp_unit_of`). A pass whose answer is computed lands with lane sense3.
-    fn snooze_check(&mut self) {
+    fn snooze_check(&mut self, c: &sim::aitask::Consts) {
         let Some((player, _, _)) = self.follow.master else { return };
+        // (lane aibody7) the pass computed with the player's view (`snooze_in`): every SetSnoozing it makes applied
+        let r: Result<Vec<(usize, bool)>, String> = (|| {
+            let si = self.snooze_in.clone().ok_or("the player's view (its cone and sightings) not given")??;
+            let me = self.seals.iter().position(|x| x.player).ok_or("no player")?;
+            let place = |i: usize| si.places.get(i).copied().ok_or_else(|| format!("census {i}'s place"));
+            // InitalizeSealUnit's squad 3: its first SEAL (the entity order) is the leader
+            let leader = match self.seals.iter().position(|x| sim::aitask::sp_unit_of(x.team) == 3) {
+                Some(l) => Some(if l == me { player } else { place(l)? }),
+                None => None,
+            };
+            let mut targets = vec![];
+            for &(i, vis) in &si.targets {
+                let sl = self.seals.get(i).ok_or("a target not in the census")?;
+                let k = self.ctls.get(i).and_then(|k| k.as_ref());
+                let ai = !sl.player;
+                let t = match (ai, k) {
+                    (false, _) => sim::snooze::SnTgt { id: i as u32, ty: 2, ai: false, alive: sl.alive, ..Default::default() },
+                    (true, None) => return Err(format!("{}: an AI SEAL with no controller here", String::from_utf8_lossy(&sl.name))),
+                    (true, Some(k)) => {
+                        if k.refused.is_some() && !k.asleep {
+                            return Err(format!("{}: its controller refused (its bits, mode, group not the game's)", String::from_utf8_lossy(&sl.name)));
+                        }
+                        let awake = !k.asleep && !k.snoozing;
+                        sim::snooze::SnTgt {
+                            id: i as u32,
+                            ty: 2,
+                            ai: true,
+                            alive: sl.alive,
+                            sleeping: k.asleep,
+                            snoozing: k.snoozing,
+                            nosnooze: match sl.nosnooze {
+                                Some(b) => b,
+                                None if awake => return Err(format!("{}: m_nosnooze not read", String::from_utf8_lossy(&sl.name))),
+                                None => false,
+                            },
+                            mode: k.mode,
+                            group: match k.group {
+                                Some(g) => g,
+                                None if awake => return Err(format!("{}: InGroup not known", String::from_utf8_lossy(&sl.name))),
+                                None => false,
+                            },
+                            visibility: vis,
+                            pos: place(i)?,
+                        }
+                    }
+                };
+                targets.push(t);
+            }
+            let mut pass = sim::snooze::Pass { frame: 0, limit: si.limits.0, unsnoozable_limit: si.limits.1, player, leader, cone: si.cone, targets, contains: vec![] };
+            Ok(sim::snooze::pass(&mut pass).into_iter().map(|(id, on)| (id as usize, on)).collect())
+        })();
+        self.snooze_passes[0] += 1;
+        match r {
+            Ok(calls) => {
+                self.snooze_passes[1] += 1;
+                for (i, on) in calls {
+                    self.snooze_calls.push((i, on));
+                    let alive = self.seals.get(i).map(|x| x.alive);
+                    let nosnooze = self.seals.get(i).and_then(|x| x.nosnooze).unwrap_or(false);
+                    let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else { continue };
+                    // CSealCtrlAi::SetSnoozing (seal_ai.cpp 0x56CFE0): refused when already so, asleep or m_nosnooze
+                    if k.snoozing == on || k.asleep || nosnooze {
+                        continue;
+                    }
+                    if on {
+                        // PushAiState(SNOOZE, 1) (its flags 3 and m_active after), the entity's player checks and altitude
+                        // off, snooze_count up
+                        let _ = k.push_state(c, 18, 1, alive);
+                        k.refused.get_or_insert("SetSnoozing(true): the SNOOZE state's set-up (SetFlags(3, 0), m_active) and the entity's player checks / altitude off not written".into());
+                    } else {
+                        k.refused.get_or_insert("SetSnoozing(false): PopAiState(SNOOZE) not written".into());
+                    }
+                    k.snoozing = on;
+                }
+            }
+            Err(e) => self.snooze_refuse(player, &format!("CSealCtrlAi::PreTick's snooze pass not computed: {e}")),
+        }
+    }
+
+    /// Lane aistate2's refusal: every controller that could be the pass's candidate (an awake AI outside the player's and
+    /// the leader's bands, a dozing one beyond 200 of both) refused with `why`; the others go on (no candidate, no call).
+    fn snooze_refuse(&mut self, player: [f32; 3], why: &str) {
         // (the player's place is its tick's; an AI stands where it was made: none moves yet)
         let leader = self.seals.iter().find(|s| sim::aitask::sp_unit_of(s.team) == 3).map(|s| if s.player { player } else { s.pos });
         let band = |c: [f32; 3], p: [f32; 3]| {
@@ -815,12 +918,7 @@ impl Free {
                 false
             };
             if candidate {
-                k.refused.get_or_insert(
-                    "CSealCtrlAi::PreTick's snooze pass: a candidate (outside the player's and the leader's bands) -- the \
-                     player's visibility of it and view cone (lane sense3's sightings) and the mission's AI limits not \
-                     computed"
-                        .into(),
-                );
+                k.refused.get_or_insert(format!("{why} (a candidate: outside the player's and the leader's bands)"));
             }
         }
     }

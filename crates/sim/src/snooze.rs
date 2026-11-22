@@ -268,3 +268,14 @@ pub fn parse(log: &str) -> Vec<(Pass, Vec<(u32, bool, bool, bool)>)> {
     }
     v
 }
+
+/// Lane aibody7: theMission's m_ai_active_limit / m_ai_unsnoozable_limit (0x178 / 0x17C: CMission::AI_PARAMS's
+/// active_limit and nosnooze_limit, fts_mission.cpp) -- Reset's 9 and 5, mission.rdr's `ai_params` over them.
+pub fn limits(mission: &gamez::rdr::Value) -> (i32, i32) {
+    let (mut a, mut n) = ([9i32], [5i32]);
+    if let Some(ai) = gamez::rdr::findtag(mission, b"ai_params").and_then(|f| f.value()) {
+        gamez::rdr::find_int(ai, b"active_limit", &mut a);
+        gamez::rdr::find_int(ai, b"nosnooze_limit", &mut n);
+    }
+    (a[0], n[0])
+}
