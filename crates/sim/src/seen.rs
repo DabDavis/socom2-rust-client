@@ -63,8 +63,9 @@ pub struct SeenOut {
     /// its 0x800 then the aim bit's -- None when the aim bit was not given (`aim_refused`)
     pub own_update: bool,
     pub aim_refused: bool,
-    /// SetAiAware(level, 0, time): (3 SPECIFIC, -1 at once near and unaware / 0) or (1 DIRECTION, -1)
-    pub aware: Option<(u32, f32)>,
+    /// SetAiAware(level, 0, time): (4 SPECIFIC, -1 at once near and unaware / 0) or (3 DIRECTION, -1) -- AI_AWARE's
+    /// numbers (zseal.h: AIA_DIRECTION 3, AIA_SPECIFIC 4; lane sense2 had written 3 and 1)
+    pub aware: Option<(u8, f32)>,
     /// SetAiEvent(2, Rfloat(1, 3), &target's place): one draw
     pub lost_event: bool,
 }
@@ -124,7 +125,7 @@ pub fn on_visible(r: &ReactIn, s: &SeenIn, chance: impl FnOnce() -> bool) -> See
             *f |= 0x800;
         }
         *f |= 0x200;
-        o.aware = Some((3, aware));
+        o.aware = Some((crate::aware::SPECIFIC, aware));
         o.own_update = valid && s.current;
         aim(&mut o, s);
     } else {
@@ -133,7 +134,7 @@ pub fn on_visible(r: &ReactIn, s: &SeenIn, chance: impl FnOnce() -> bool) -> See
                 o.lost_event = true;
                 o.own_visible = Some(false);
             }
-            o.aware = Some((1, -1.0));
+            o.aware = Some((crate::aware::DIRECTION, -1.0));
         }
         if !(r.clock - o.unk20 <= 5.0) {
             *f &= !0x800;
