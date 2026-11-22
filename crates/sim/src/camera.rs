@@ -164,9 +164,13 @@ pub struct Camera {
     pub ctrl_view: u8,
     pub save_view: u8,
     pub zoom: CamZoom,
-    /// ResetView's SetMatrix this tick (the view's preset from theCharacterDynamics, not read here):
-    /// the matrix the prone first-person point reads is unknown until a camera matrix is set again.
+    /// ResetView's SetMatrix this tick with no `presets` given: the matrix the prone first-person
+    /// point reads is unknown until a camera matrix is set again.
     pub preset_matrix_unknown: bool,
+    /// (lane pplayer9) The views' presets ResetView takes up (`theCharacterDynamics.m_cam_params`,
+    /// camera.cpp's data_0044C408 = +0x1B8, the vector's items: `(m_tie, m_aim)` by `CAMVIEW`), read by
+    /// [`Camera::view_presets`]; `None` keeps ResetView's matrix unknown (`preset_matrix_unknown`).
+    pub presets: Option<[(P, P); 5]>,
 }
 
 /// One tick's working, for the record tests: the chords asked (ClipChord's, then ClipCameraChord's
@@ -304,7 +308,41 @@ impl Camera {
             save_view: VIEW_THIRD,
             zoom: CamZoom::reset(1.0),
             preset_matrix_unknown: false,
+            presets: None,
         }
+    }
+
+    /// The camera with the views' presets given (`view_presets`).
+    pub fn with_presets(mut self, presets: Option<[(P, P); 5]>) -> Camera {
+        self.presets = presets;
+        self
+    }
+
+    /// (lane pplayer9) AttachTo's view and matrix: the third view (both kept), the third preset's tie and
+    /// aim carried by the SEAL's matrix, LookAt, SetMatrix. `false` (nothing done) without the presets.
+    pub fn attach_to(&mut self, node: &M44) -> bool {
+        let Some((tie, aim)) = self.presets.map(|p| p[VIEW_THIRD as usize]) else { return false };
+        self.ctrl_view = VIEW_THIRD;
+        self.save_view = VIEW_THIRD;
+        self.matrix = self.look_at(transform(node, tie), transform(node, aim));
+        true
+    }
+
+    /// (lane pplayer9) CharacterDynamics::Load's five cameras (seal_dyn.cpp, pushed in this order:
+    /// back, side, first, peek left, peek right -- `CAMVIEW`'s): `cam_<v>_side`, `_height`, `_dist`
+    /// (each 0 when absent) the offset, `cam_<v>_aim` the aim point ((0, 20, 0) when absent). No scale.
+    pub fn view_presets(files: &mut gamez::files::Files) -> Option<[(P, P); 5]> {
+        let r = gamez::chars::read_rdr(files, b"dynamics.rdr")?;
+        let one = |v: &str| {
+            let real = |t: &str| {
+                let mut x = [0f32];
+                if gamez::rdr::find_real(&r, format!("cam_{v}_{t}").as_bytes(), &mut x) { x[0] } else { 0.0 }
+            };
+            let off = [real("side"), real("height"), real("dist")];
+            let aim = gamez::rdr::find_pnt3d(&r, format!("cam_{v}_aim").as_bytes()).unwrap_or([0.0, 20.0, 0.0]);
+            (off, aim)
+        };
+        Some(["back", "side", "first", "peekl", "peekr"].map(one))
     }
 
     /// dynamics.rdr's `cam_peek_decay_rate`.
@@ -590,11 +628,22 @@ impl Camera {
     }
 
     /// (lane pplayer8) FTSTick's view change (no pad cycle here: SELECT+DOWN's side/peek views not
-    /// modelled): the view changed, ResetView (its preset matrix, not read: `preset_matrix_unknown`),
-    /// the view kept, first person or the tether set and the short tether's rate put back to 0.03.
-    pub fn fts_tick(&mut self) {
+    /// modelled): the view changed, ResetView, the view kept, first person or the tether set and the
+    /// short tether's rate put back to 0.03. ResetView (lane pplayer9): the view's preset's tie and aim
+    /// carried by the followed SEAL's matrix `node` (`m_entity->GetMatrix()`), LookAt, SetMatrix -- the
+    /// camera's matrix until the tick sets it (prone first person reads its [2][1]); m_camGoalPos,
+    /// m_cameraAim, m_goal_t_len and m_cameraTie are read only by APLookAt (not written). Without
+    /// `presets` the matrix is marked unknown.
+    pub fn fts_tick(&mut self, node: &M44) {
         if self.ctrl_view != self.save_view {
-            self.preset_matrix_unknown = true;
+            match self.presets.as_ref().and_then(|p| p.get(self.ctrl_view as usize)).copied() {
+                Some((tie, aim)) => {
+                    let m = self.look_at(transform(node, tie), transform(node, aim));
+                    self.matrix = m;
+                    self.preset_matrix_unknown = false;
+                }
+                None => self.preset_matrix_unknown = true,
+            }
             self.save_view = self.ctrl_view;
             self.mode = if self.ctrl_view == VIEW_FIRST { MODE_FP } else { MODE_TETHER };
             self.short_rate = 0.03;
@@ -761,7 +810,10 @@ impl Camera {
                 zm.iszoom = false;
             }
             zm.goal_hit = false;
+            // `m_seal->m_zooming = 0`: the SEAL's m_iszooming (the same bit, zseal.h's 0x... bit 5:
+            // camera.h's m_zooming) -- CanFire reads it (lane pplayer9: p9-zoom-2 390-399)
             zm.zooming = false;
+            z.iszooming = false;
             return;
         }
         let cur = zm.aspect;

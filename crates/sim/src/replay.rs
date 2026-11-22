@@ -95,6 +95,7 @@ pub fn run(rec: &Record, layouts: &[Layout], aim: &AimLimits) -> Result<Report, 
                         aim_pitch: am[0],
                         m_138: am[2],
                         look_latch: g.look_latch as u8,
+                        ..Default::default()
                     });
                 }
                 Some(c) if r.refused.is_none() => {
@@ -110,6 +111,11 @@ pub fn run(rec: &Record, layouts: &[Layout], aim: &AimLimits) -> Result<Report, 
                             gamez::chars::quat_to_matrix(&a.quat, &mut m);
                             Some(([-m[8], -m[9], -m[10]], a.pq.as_ref()?.m_1344))
                         }),
+                        pitch_factor: f.options.map(|o| o.0),
+                        eb8: g.eb8,
+                        zoomval: g.zoomval,
+                        bob: f.phases[0].as_ref().and_then(|a| a.zs.map(|z| (f.options.map(|o| o.1 && !g.eb8), z.state, a.st))),
+                        netlife_up: None,
                     };
                     match c.throttles_pre_tick(layout, s, s, &p.state, &gate, aim, f.dt) {
                         Err(why) => r.refused = Some((f.n, why)),

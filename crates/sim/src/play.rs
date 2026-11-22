@@ -128,9 +128,17 @@ pub struct Look {
     pub look_done: bool,
 }
 
+/// (lane pplayer9) `hackPitchFactor` and `CSealCtrl::m_bobbing1stperson_enabled` as the image's data
+/// holds them (1.0, 1: OVL1 0x3DF198, 0x3DF190): what a run that never stores the options screen
+/// (UIStoreOptions) plays with -- the DEPLOY path does not.
+pub const IMAGE_OPTIONS: (f32, bool) = (1.0, true);
+
 /// One frame's input: the pad as CPad::Tick reads it.
 #[derive(Clone, Debug)]
 pub struct Input {
+    /// (lane pplayer9) The options the controller reads (`hackPitchFactor`, the first-person
+    /// bobbing; a record's `O` line): `None` refuses a pitch stick and a first-person bob.
+    pub options: Option<(f32, bool)>,
     /// The sticks' bytes (right x, right y, left x, left y as the pad sends them).
     pub raw: [u8; 4],
     /// Each button's KEY_STATE (0 up, 1 pressed, 2 down, 3 released), by the pad's index.
@@ -206,7 +214,7 @@ pub struct ShootCam {
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS) }
     }
 }
 
@@ -654,6 +662,7 @@ impl Player {
                             aim_pitch: am[0],
                             m_138: am[2],
                             look_latch: g.look_latch as u8,
+                            ..Default::default()
                         })
                     }
                     Some(c) => {
@@ -664,6 +673,11 @@ impl Player {
                             scope: g.scope,
                             prone,
                             tilt: None,
+                            pitch_factor: f.options.map(|o| o.0),
+                            eb8: g.eb8,
+                            zoomval: g.zoomval,
+                            bob: a.zs.map(|z| (f.options.map(|o| o.1 && !g.eb8), z.state, a.st)),
+                            netlife_up: None,
                         };
                         c.throttles_pre_tick(&st.layout, s, s, &p.state, &gate, &st.aim, f.dt).ok()?;
                     }
@@ -900,7 +914,7 @@ impl Player {
                 p.types = [crate::pad::StickType::new_game(0), crate::pad::StickType::new_game(1)];
                 p
             },
-            ctrl: crate::ctrl::Ctrl { throttle: [0.0; 4], aim_pitch: c.aim_pitch.unwrap_or(st.aim.init), m_138: 0.0, look_latch: 0 },
+            ctrl: crate::ctrl::Ctrl { throttle: [0.0; 4], aim_pitch: c.aim_pitch.unwrap_or(st.aim.init), m_138: 0.0, look_latch: 0, ..Default::default() },
             pos: c.place,
             quat: Quat(c.quat),
             vel_w: [0.0; 3],
@@ -1079,6 +1093,13 @@ impl Player {
                 gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
                 ([-m[8], -m[9], -m[10]], if self.ctl_no_tilt { [0.0, 1.0, 0.0] } else { self.m_1344 })
             }),
+            pitch_factor: inp.options.map(|o| o.0),
+            eb8: g.eb8,
+            zoomval: g.zoomval,
+            // the bob reads the zoom state as the last tick left it (sim::zoom steps it after)
+            bob: Some((inp.options.map(|o| o.1 && !g.eb8), self.zoom.state as i32, self.body.stack.state)),
+            // m_netlife: the constructor's NETLIFE_UP until a death (offline nothing else writes it)
+            netlife_up: self.body.alive.then_some(true),
         };
         // (lane pplayer6) CSealCtrl::PreTick returns at once while the game is paused (data_0043668C's
         // 1 or 2) or the controllers are off (data_003DF1B0) -- the body's m_doPostTick false
@@ -1090,6 +1111,7 @@ impl Player {
         let thr = self.ctrl.throttle;
         out.thr = thr;
         let s = &mut self.body;
+        s.iszooming = self.zoom.iszooming;
         s.m_2e0 = dt;
         // the stance button (the controller's PreTick)
         let sb = crate::stance::Body {
@@ -1189,6 +1211,7 @@ impl Player {
                 } else {
                     self.zoom.incr(&zi);
                 }
+                s.iszooming = self.zoom.iszooming;
                 // (InitializeSniperKick, counted in `sniper_kicks`: m_firerifle_kick_movedist 0 and the baseline
                 // the aim pitch -- SniperTick's kick runs only once a scoped shot sets the distance, and that
                 // shot is refused (`kit`: a zoomed shot's kick); its AdrenalineIncr feeds the adrenaline the

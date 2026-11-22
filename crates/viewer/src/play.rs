@@ -325,7 +325,9 @@ impl Play {
             aim_pitch: pl.ctrl.aim_pitch,
             state: pl.body.stack.state,
             top_state: pl.body.stack.top().map_or(0, |t| t.state as i32),
-            desired_peek: 2,
+            // (lane pplayer9) m_desiredPeek is m_desiredStance's byte (0x375): the peek the stance
+            // button's side asks (-1 left, 1 right, 2 none) -- was a stand-in 2
+            desired_peek: pl.body.desired_stance,
             is_player: true,
             alive: pl.body.alive,
             inwater: pl.body.inwater,
@@ -337,7 +339,7 @@ impl Play {
         // (lane pplayer8) FTSTick's view change (the zoom's last tick set the view), the camera, then
         // CameraZoom::Tick on the player's zoom state; a transition's aim pitch written back (the
         // controller's m_130, RotateHead)
-        cam.fts_tick();
+        cam.fts_tick(&f.node);
         let mut col = sim::collide::Collide::new(world, assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };
         let mut tr = sim::camera::Trace::default();
