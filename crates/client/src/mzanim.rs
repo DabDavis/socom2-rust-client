@@ -2922,7 +2922,12 @@ impl Host for MHost<'_> {
                 self.lens.as_mut().unwrap().true_color_scale(&rec, timer, dt)
             } else {
                 let names: Vec<Option<Vec<u8>>> = (0..=u16::from_le_bytes([rec[4], rec[5]]) as usize).map(|i| z.name(a, i).map(|n| n.to_vec())).collect();
-                self.lens.as_mut().unwrap().message(&rec, |i| names.get(i).cloned().flatten())
+                let r = self.lens.as_mut().unwrap().message(&rec, |i| names.get(i).cloned().flatten());
+                if r.is_ok() {
+                    // lane pworld11: which anim queued the line, and where
+                    eprintln!("[pw] MESSAGE {:?} from {} pc {pc:#x}", self.lens.as_ref().unwrap().messages.last().map(|m| &m.text), String::from_utf8_lossy(z.anim_name(a).unwrap_or(b"?")));
+                }
+                r
             };
             return match r {
                 Ok(d) => Some(d),

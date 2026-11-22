@@ -341,6 +341,8 @@ pub struct Zanim {
     /// Lane M16: GetAvailable's passes over an anim not running whose particle source still goes
     /// (CZAnim::Running's second half deciding).
     pub busy_by_sources: usize,
+    /// Lane pworld11: valves whose value is not known here (their index, why): a VALVE test reading one refuses.
+    pub unknown_valves: Vec<(usize, String)>,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -3063,6 +3065,11 @@ impl Zanim {
             None
         };
         let Some(v) = v else { return false };
+        if let Some((_, why)) = self.unknown_valves.iter().find(|u| u.0 == v) {
+            let why = why.clone();
+            self.refuse(why);
+            return false;
+        }
         let x = self.valves[v].value;
         let mut c = value;
         if fl & 0x10 != 0 {
