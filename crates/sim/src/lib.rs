@@ -42,6 +42,7 @@ pub mod ctrl;
 pub mod follow;
 pub mod followtick;
 pub mod followai;
+pub mod gotoai;
 pub mod goal;
 pub mod handle;
 pub mod hide;

@@ -196,6 +196,9 @@ pub enum Effect {
     Route { cells: Vec<u32>, teleport: bool, speed: f32 },
     /// ai::GOTO's End: func_005628F0 (the route given up)
     RouteEnd,
+    /// lane aigoto: SetAiMode(3)'s func_0056C080(this, &m_path, &CAiMapLoc::invalid) -- the leg deployed on the host's
+    /// path (`sim::gotoai::deploy`); the host makes it before the controller's next frame (nothing between reads it)
+    Deploy,
     /// ai::ANIMATE's anim (func_00588BC0, or the CQB victim's fall), on the SEAL's body
     PlayAnim { anim: i32, cqb: Option<bool> },
     /// ai::ANIMATE's End: m_desiredState = 0
@@ -349,6 +352,9 @@ pub struct Ctl {
     pub weapon: i32,
     /// lane aistate3: the alert valve's band (m_valve[2], the last AlertBand Tick set; 0 as made)
     pub alert_band: u8,
+    /// lane aigoto: m_weapon_kind (0x76C: the kind func_005604D0 kept before a band's weapon; the constructor never
+    /// writes it -- `None` until a func_005604D0 takes a weapon)
+    pub weapon_kind_kept: Option<u8>,
     /// lane aistate3: m_follow_master as an ai::STATE push set it (`None`: none set by a command -- a Navy SEAL's creation
     /// FOLLOW follows the player)
     pub follow_master: Option<usize>,
@@ -390,6 +396,7 @@ impl Default for Ctl {
             speed: 1.0,
             weapon: 0,
             alert_band: 0,
+            weapon_kind_kept: None,
             follow_master: None,
             view: None,
             goal: Default::default(),
@@ -432,15 +439,33 @@ impl Ctl {
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
         }
-        // lane aistate3: AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0) -- a change sets the
-        // valve and takes the band's weapon kind (func_005604C0 / func_005604D0(4 | 5): the body's anim kind and the
-        // speed, CSndInstance::AwarenessUpgrade): not written -- refused rather than the body's kind left behind
-        if self.aware.band() != self.alert_band {
-            return Err(format!(
-                "CSealCtrlAi::Tick: the alert band's change {} -> {} (the valve, func_005604C0/D0's weapon kind: not written)",
-                self.alert_band,
-                self.aware.band()
-            ));
+        // AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0): a change sets the valve and takes the
+        // band's weapon kind -- band 0 func_005604C0 (func_005605A0(m_weapon_kind): the kind kept), band 1
+        // func_005604D0(4) (suspicious), bands 2-4 func_005604D0(5) (ready); CSndInstance::AwarenessUpgrade on a rise is
+        // the sound's (not played here) -- lane aigoto, after aistate3's refusal
+        let band = self.aware.band();
+        if band != self.alert_band {
+            self.alert_band = band;
+            let grouped = self.group.ok_or("CSealCtrlAi::Tick's band weapon: InGroup not known")?;
+            if band == 0 {
+                let k = self.weapon_kind_kept.ok_or("func_005604C0: m_weapon_kind never written (the allocator's)")?;
+                if k == 1 && !grouped {
+                    return Err("func_005604C0: func_005605A0(kind 1)'s 2-or-3 draw (its place in the stream not computed here)".into());
+                }
+                self.weapon_kind(c, k, grouped)?;
+            } else {
+                let a = if band == 1 { 4 } else { 5 };
+                // func_00560540: the kind of the body's weapon (the first of data_0066AD00 it is; 2 and 3 read as 1; else 0)
+                let kinds = c.kinds.ok_or("func_00560540: data_0066AD00 not read")?;
+                let kind = match kinds.iter().position(|&w| w == self.weapon) {
+                    Some(2 | 3) => 1,
+                    Some(i) => i as u8,
+                    None => 0,
+                };
+                if self.weapon_kind(c, a, grouped)? {
+                    self.weapon_kind_kept = Some(kind);
+                }
+            }
         }
         self.aware.m_5c8 += dt;
         Ok(())
@@ -878,7 +903,8 @@ impl Ctl {
         }
         match mode {
             6 | 2 => self.throttles_rest = Some(true),
-            3 => return self.refuse("SetAiMode(3): func_0056C080, the path's deploy".into()),
+            // func_0056C080(&CAiMapLoc::invalid): the host's path's leg (lane aigoto: `Effect::Deploy`)
+            3 => self.effects.push(Effect::Deploy),
             1 => {
                 self.throttles_rest = Some(false);
                 self.m_3fc = Some(c.glance);
@@ -997,6 +1023,20 @@ pub trait Host {
     /// lane aistate2: the running anim as the host indexes it (the script's m_58 is compared with it); `None`: not
     /// known
     fn anim_index(&self) -> Option<usize> {
+        None
+    }
+    /// lane aigoto: CSealCtrlAi::SetRoute on the AI's own path (one cell or the list, packed as the task's words) --
+    /// `ok`, its SetAiMode(3) the caller's; `None`: the path is not this host's (refused)
+    fn goto_route(&mut self, _s: usize, _cells: &[u32]) -> Option<Result<bool, String>> {
+        None
+    }
+    /// lane aigoto: func_005DB8F0's stance -- SetStanceDelayed(STAND, -1) when `stand`, else ChangeStanceDelayed(PRONE,
+    /// STAND, -1) (a draw from the stream for the delay when it asks)
+    fn goto_stance(&mut self, _s: usize, _stand: bool) -> Option<Result<(), String>> {
+        None
+    }
+    /// lane aigoto: func_005628F0 on the AI's path (the route given up)
+    fn goto_route_end(&mut self, _s: usize) -> Option<Result<(), String>> {
         None
     }
     /// func_005629B0: the AI's path free (in none of the planning states 1-3 nor a held 4), when computed
@@ -1375,7 +1415,7 @@ fn task_rand(n: u32, h: &mut dyn Host) -> u32 {
 
 /// ai::GOTO's block: 0x8 the speed, 0xC the bits (0 the task's done-on-route, 1, 2-9 the cells' count, 14 waypts,
 /// 15 regions), 0xE bit 0 the teleport, 0x10 the cells.
-fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Result<(), String> {
+fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Result<bool, String> {
     // func_005DB8F0 (OVL2 0x5DB8F0)
     let w = rd16(block, 0xC) | 2;
     block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
@@ -1395,13 +1435,61 @@ fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Resul
     } else {
         (0..n).map(cell).collect()
     };
+    // lane aigoto: SetRoute on the host's path (its SetAiMode(3) on success), func_00570F90, SetAiMode(3), the stance
+    // by the alert (SetStanceDelayed(stand) or ChangeStanceDelayed(prone, stand), -1: a draw when it asks), ClearLook(3)
+    let speed = rdf(block, 8);
+    // the teleport (func_00562A10: the SEAL put on the cell) is not written: the old refusal
+    let route = if teleport { None } else { h.goto_route(s, &cells) };
+    if std::env::var_os("AG_TRACE").is_some() {
+        eprintln!("[ag] GOTO setup seal {s}: cells {cells:x?} teleport {teleport} waypts {waypts} -> {route:?}");
+    }
+    let Some(r) = route else {
+        let ai = h.ctl(s).unwrap();
+        ai.effects.push(Effect::Route { cells, teleport, speed });
+        ai.refuse("ai::GOTO: SetRoute / the teleport, the speed, the stance and the look (the AI's path: not run here)".into());
+        let top = h.on_top(s);
+        h.ctl(s).unwrap().set_ai_mode(c, 3, top);
+        return Ok(false);
+    };
+    let ok = match r {
+        Ok(ok) => ok,
+        Err(e) => {
+            h.ctl(s).unwrap().refuse(e);
+            return Ok(false);
+        }
+    };
+    if ok {
+        let top = h.on_top(s);
+        h.ctl(s).unwrap().set_ai_mode(c, 3, top);
+    }
     let top = h.on_top(s);
+    let team = h.seal_team(s);
     let ai = h.ctl(s).unwrap();
-    ai.effects.push(Effect::Route { cells, teleport, speed: rdf(block, 8) });
-    ai.refuse("ai::GOTO: SetRoute / the teleport, the speed, the stance and the look (the AI's path: not run here)".into());
+    ai.speed_factor(c, speed);
     ai.set_ai_mode(c, 3, top);
-    // the script state's func_005F3FC0 on a route taken: the AI's own (refused with the route above)
-    Ok(())
+    // m_26c: 4 for a hostage or a friend (team bits 0x4000000 / 0x20000), else 0 for an AI not a Navy SEAL
+    let m26c4 = team & 0x0400_0000 != 0 || team & 0x0002_0000 != 0;
+    let stand = m26c4 || ai.aware_band().0 < 2;
+    if let Some(Err(e)) = h.goto_stance(s, stand) {
+        h.ctl(s).unwrap().refuse(e);
+    }
+    // ClearLook(AIL_EVENT): drops only a look of mode 3 (a look mode not known stays not known)
+    let ai = h.ctl(s).unwrap();
+    if ai.look_mode == Some(3) {
+        ai.look_mode = Some(0);
+    }
+    Ok(ok)
+}
+
+/// func_005F3FC0(script, ai, on): the script's m_bit3, then func_00555820(ai, 0) (the route state none: no route is
+/// made record-free -- func_005556A0's callers are not written -- so it clears an empty route).
+fn script_bit3(ai: &mut Ctl, on: bool) {
+    if let Some(k) = ai.script.as_mut()
+        && ai.stack.as_ref().is_some_and(|st| st.top() == AI_STATE_SCRIPT)
+    {
+        k.bit3 = on;
+        ai.effects.push(Effect::RouteClear(false));
+    }
 }
 
 fn begin2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(), String> {
@@ -1414,7 +1502,10 @@ fn begin2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(),
             let Some(s) = seal.filter(|&s| h.ctl(s).is_some()) else { return Ok(()) };
             let w = rd16(block, 0xC) & !2;
             block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
-            goto_setup(block, c, s, h)
+            if goto_setup(block, c, s, h)? {
+                script_bit3(h.ctl(s).unwrap(), true);
+            }
+            Ok(())
         }
         ANIMATE => {
             // CTPlay::Begin (OVL2 0x5D3740): the two waits drawn, skip_end set, the state 0, the anim -1
@@ -1476,9 +1567,15 @@ fn end2(ty: u16, block: &mut [u8], _c: &Consts, h: &mut dyn Host) -> Result<(), 
             let w = rd16(block, 0xC) | 2;
             block[0xC..0xE].copy_from_slice(&w.to_le_bytes());
             if w & 1 != 0 {
-                let ai = h.ctl(s).unwrap();
-                ai.effects.push(Effect::RouteEnd);
-                ai.refuse("ai::GOTO's End: func_005628F0 (the route given up: not run here)".into());
+                match h.goto_route_end(s) {
+                    Some(Ok(())) => script_bit3(h.ctl(s).unwrap(), false),
+                    Some(Err(e)) => h.ctl(s).unwrap().refuse(e),
+                    None => {
+                        let ai = h.ctl(s).unwrap();
+                        ai.effects.push(Effect::RouteEnd);
+                        ai.refuse("ai::GOTO's End: func_005628F0 (the route given up: not run here)".into());
+                    }
+                }
             }
         }
         ANIMATE => {
@@ -1538,6 +1635,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                     let b = h.ai_5bc(s).ok_or("ai::GOTO: func_00555890 (the AI's byte 0x5BC) not computed")?;
                     if b == 2 {
                         goto_setup(block, c, s, h)?;
+                        script_bit3(h.ctl(s).unwrap(), true);
                     }
                 }
                 let r = h.path_free(s).ok_or("ai::GOTO: func_005629B0 (the AI's path free) not computed")?;
@@ -2020,8 +2118,23 @@ mod ai6_tests {
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!(k.aware.decay.value, 0.7 + 0.025 * (0.4 - 0.7));
         assert_eq!(k.aware_band(), (3, 0.1));
+        // (lane aigoto) a band change: 2 -> 3 is func_005604D0(5) -- the ready kind taken, the bored kind the body held
+        // kept in m_weapon_kind; back to band 0, func_005604C0 restores it
+        let mut c = c;
+        c.kinds = Some([0, 4, 4, 5, 3, 1, 2]);
+        c.speed_lo = Some(0.0);
+        k.group = Some(false);
+        k.weapon = 4;
         k.alert_band = 2;
-        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("alert band")));
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!((k.alert_band, k.weapon, k.weapon_kind_kept), (3, 1, Some(1)));
+        k.aware.decay = crate::aware::Decay { value: 0.0, goal: 0.0, exponential: false };
+        // kind 1 kept: its 2-or-3 draw is refused here
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("draw")));
+        k.alert_band = 3;
+        k.weapon_kind_kept = Some(4);
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!((k.alert_band, k.weapon), (0, 3));
     }
 
     #[test]

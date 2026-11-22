@@ -2644,6 +2644,12 @@ impl Host for MHost<'_> {
         }
     }
     fn begin_hook(&mut self, z: &mut Zanim, ty: u16, pc: usize) {
+        // lane aigoto: the ai set's Begins with no record (ui::exec hands every non-core command's Begin here, not to
+        // other_begin): CTGoto::Begin, CTPlay::Begin, ... were skipped in the free loop -- their Ticks ran without them
+        if self.free.is_some() && sim::aitask::runs(ty) {
+            self.free_begin(z, ty, pc);
+            return;
+        }
         if self.campar.as_ref().is_some_and(|c| c.id == ty) && !self.feeds(z, ty) {
             // lane pworld6: CAMERA_PARAMS' begin (CCamera::CmdBeginParams) on the world camera
             let Some(a) = z.cur_anim else { return };
