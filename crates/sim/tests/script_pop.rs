@@ -97,3 +97,24 @@ fn script_pop() {
     assert!(failed.is_empty(), "{failed:#?}");
     assert!(neg_same < pops, "the negative control agrees");
 }
+
+/// Lane aistate2: data_0064FE60 (the difficulty table) read off OVL2: every word a finite float, and the -1 time's delay
+/// by difficulty printed (no record traces SetAiAware's timer: the table is read, not held to a run).
+#[test]
+fn difficulty_table() {
+    let Some(mut disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
+    let c = sim::aitask::Consts::new(&ovl.zsealetc).expect("the AI constants");
+    let t = c.difficulty_table.expect("data_0064FE60");
+    for (i, row) in t.iter().enumerate() {
+        println!("difficulty {i}: {row:?}");
+        assert!(row.iter().all(|x| x.is_finite()));
+    }
+    let d = c.clone().with_difficulty(None);
+    println!("the default (no ai_difficulty valve: 1): SetAiAware(-1)'s delay {:?}", d.aware_delay());
+    assert_eq!(d.aware_delay(), Some(t[1][5]));
+    assert_eq!(c.with_difficulty(Some(9)).difficulty, 7);
+}
