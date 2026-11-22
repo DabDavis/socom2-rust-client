@@ -63,6 +63,9 @@ pub struct Play {
     pub pause: sim::pause::Pause,
     /// (lane hud4) Each tick's reticle reads since the HUD last took them (`Frame::ret_in`, `recoils`, dT).
     pub hud_ticks: Vec<(Option<sim::play::RetIn>, Vec<i32>, f32)>,
+    /// (lane hud6) each of those ticks' Recoil clamp scales (`client::hudret::knock_lim`: the world camera as the
+    /// tick found it, the aim point, the fire position; `None` without a camera or off NTSC)
+    pub hud_lims: Vec<Option<(f32, f32)>>,
     /// (lane pworld8) The mission's films (`client::mzfree::Film`, the walk's): `CCamera::m_dynamics_controlled` (the
     /// app camera ticks only while set), `CSealCtrl::SetEnabled`'s switch (the controller's PreTick/Tick/PostTick
     /// return at once while off: `Input::ticks` / `Input::switch`), this tick's cross KEY_RISING (HudTick's skip).
@@ -185,7 +188,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -196,7 +199,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -263,6 +266,12 @@ impl Play {
             match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
                 Ok(o) => {
                     self.ticks += 1;
+                    // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
+                    let lim = self.cam.as_ref().and_then(|(c, _, _)| {
+                        let m = self.player.node_matrix();
+                        client::hudret::knock_lim(&c.matrix, c.zoom.aspect, c.zoom.vid_aspect, self.player.aim.point, self.player.aim.firepos, [m[12], m[13], m[14]])
+                    });
+                    self.hud_lims.push(lim);
                     self.hud_ticks.push((o.ret_in, o.recoils, 1.0 / 60.0));
                 }
                 Err(e) => {

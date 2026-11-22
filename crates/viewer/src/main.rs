@@ -467,7 +467,8 @@ impl Scene {
             let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
             let ticks = std::mem::take(&mut p.hud_ticks);
             let kit = p.player.body.kit.clone();
-            let ret = client::hud::RetFrame { ticks: &ticks, kit: &kit, zoom_state: p.player.zoom.state };
+            let lims = std::mem::take(&mut p.hud_lims);
+            let ret = client::hud::RetFrame { ticks: &ticks, kit: &kit, zoom_state: p.player.zoom.state, lims: &lims };
             // (lane hud6) the compass's and the team panel's reads: the player's node, the AI maps, the teammates'
             // SEALs as the world holds them
             let w = self.world.as_ref().unwrap();

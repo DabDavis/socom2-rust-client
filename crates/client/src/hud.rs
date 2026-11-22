@@ -526,6 +526,9 @@ pub struct RetFrame<'a> {
     pub ticks: &'a [(Option<sim::play::RetIn>, Vec<i32>, f32)],
     pub kit: &'a sim::kit::Kit,
     pub zoom_state: i8,
+    /// (lane hud6) each tick's Recoil clamp scales (`hudret::knock_lim`; `ticks`' order; missing or `None`:
+    /// unclamped, said)
+    pub lims: &'a [Option<(f32, f32)>],
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -628,7 +631,8 @@ impl Hud {
         }
         let item = usize::try_from(f.kit.selected).ok().and_then(|i| f.kit.weapons.get(i).copied().flatten()).map(|w| w.id);
         let w = item.and_then(|id| weapons.get(id));
-        for (ri, recoils, dt) in f.ticks {
+        for (k, (ri, recoils, dt)) in f.ticks.iter().enumerate() {
+            let lim = f.lims.get(k).copied().flatten();
             let Some(ri) = ri else { continue };
             if !(0..=2).contains(&ri.stance) {
                 self.refused.get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
@@ -640,7 +644,7 @@ impl Hud {
             self.spread.tick(mods, &m, *dt);
             if let Some(w) = w {
                 for &b in recoils {
-                    if !self.spread.recoil(w, &w.target_mods[st], b, false, None) {
+                    if !self.spread.recoil(w, &w.target_mods[st], b, false, lim) {
                         self.knock_unclamped = true;
                     }
                 }

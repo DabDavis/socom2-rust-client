@@ -227,7 +227,7 @@ impl Hud {
             let unclamped = hud.knock_unclamped;
             hud.tick_reticle(r, wl, &size);
             if hud.knock_unclamped && !unclamped {
-                eprintln!("[hud] said: a shot's knock left unclamped (Recoil's clamp: the camera's GetZ of the aim point and the eye, not computed)");
+                eprintln!("[hud] said: a shot's knock left unclamped (Recoil's clamp: no camera that tick, or a video mode not NTSC)");
             }
         }
         // (lane hud6) CTeamNames::Tick: each row's SEAL, m_health (1.0 as made: nothing in --play damages a

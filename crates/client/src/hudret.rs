@@ -395,3 +395,28 @@ impl Spread {
         ok
     }
 }
+
+/// (lane hud6) CZKit::Recoil's clamp scales: `m_screenAspect[0]` (x) and `m_screenAspect[1]` scaled by the
+/// depths (CCamera::GetZ: `(cam pos - p) . cam dir`, summed x, y, z) of the aim point `m_1458` and the fire
+/// position `m_curr_firepos + m_posW` -- `scl * (z - z_fire) / z`, unscaled where they agree. `cam` the world
+/// camera's matrix (row 2 its direction, row 3 its place), `zoom_aspect` its `m_screenAspect[0]`
+/// (CAppCamera::SetZoom: zoom x zVid.aspect[0]); `[1]` is zoom x zVid.aspect[1], the same only where the
+/// video mode's two aspects are 1 (NTSC) -- `None` otherwise (refused). A turret's point (`m_eb8`) is the
+/// caller's to refuse.
+pub fn knock_lim(cam: &[f32; 16], zoom_aspect: f32, vid_aspect: f32, point: [f32; 3], firepos: [f32; 3], pos: [f32; 3]) -> Option<(f32, f32)> {
+    if vid_aspect != 1.0 {
+        return None;
+    }
+    let get_z = |p: [f32; 3]| {
+        let d = [(cam[12] - p[0]) * cam[8], (cam[13] - p[1]) * cam[9], (cam[14] - p[2]) * cam[10]];
+        let mut acc = 1.0f32 * d[0];
+        acc += 1.0 * d[1];
+        acc += 1.0 * d[2];
+        acc
+    };
+    let b = [firepos[0] + pos[0], firepos[1] + pos[1], firepos[2] + pos[2]];
+    let (aspx, scl) = (zoom_aspect, zoom_aspect);
+    let z = get_z(point);
+    let d = z - get_z(b);
+    Some((if d == 0.0 { scl } else { scl * d / z }, aspx))
+}
