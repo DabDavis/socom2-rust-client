@@ -34,6 +34,9 @@ struct Tally {
     occ_timing_matters: usize,
     overlay_kept: usize,
     snake_parted: usize,
+    snake_emptied: usize,
+    /// the plans by path type
+    types: BTreeMap<u32, usize>,
     path_lens: BTreeMap<usize, usize>,
 }
 
@@ -77,6 +80,8 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
     let mut here: BTreeMap<u32, u32> = BTreeMap::new();
     // masters whose tracked snake parted from the lines (an AI master's InvalidateFollowParams: not traced)
     let mut dead: HashSet<u32> = HashSet::new();
+    // each SEAL's IsNavySeal (the p line's bits & 2) and m_restrained (`rs`)
+    let mut kind: BTreeMap<u32, (bool, Option<bool>)> = BTreeMap::new();
     let mut pending: BTreeMap<u32, Pending> = BTreeMap::new();
     // the follower's path after its plan, awaiting the F 2 x line
     let mut planned: BTreeMap<u32, (Path, u32, String)> = BTreeMap::new();
@@ -170,6 +175,16 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
                 if aipath::tick_planner(c, &wa, &mut alt).is_ok() && alt.points != p.path.points {
                     t.occ_timing_matters += 1;
                 }
+                if std::env::var("PLAN_DUMP").is_ok_and(|v| v == format!("{id}:{frame}")) {
+                    println!("dump: flags {:x} template {:?}", p.path.flags, p.path.template.as_ref().map(|t| t.points.iter().map(|q| (q.loc.x, q.loc.y, q.width)).collect::<Vec<_>>()));
+                    println!("dump: occupied {:?}", o.iter().map(|w| { let l = Loc::from_word(*w); (l.map, l.x, l.y) }).collect::<Vec<_>>());
+                    if let Some(m) = maps.map(0) {
+                        for yy in 284..289u32 {
+                            println!("dump: y {yy}: {:?}", (140..150u32).map(|xx| m.cell(Loc { map: 0, x: xx, y: yy }).map(|c| (c & 0x1f, (c >> 7) & 3, (c >> 9) & 0x3ff))).collect::<Vec<_>>());
+                        }
+                    }
+                    println!("dump: ours {:?}", p.path.points.iter().map(|q| (q.loc.x, q.loc.y, q.width, q.flags)).collect::<Vec<_>>());
+                }
                 *t.path_lens.entry(p.path.points.len()).or_default() += 1;
                 let path = &p.path;
                 let at = format!("{} -> frame {frame}", p.at);
@@ -180,6 +195,7 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
                 planned.insert(id, (p.path, p.master, at));
             }
             here.insert(id, g.here);
+            kind.insert(id, (g.bits & 2 != 0, g.restrained));
             continue;
         }
         if tk[1] != "F" {
@@ -201,6 +217,20 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
             snakes.insert(f.master, s);
         }
         // the tracked snake held to the line's (points, m_length); a template from one that parted is refused
+        // an AI master's snake emptied (InvalidateFollowParams' SetSnakeLength(0) while it has no followers:
+        // m_followers not traced) -- taken up again from the line's empty one
+        if let Some(sn) = f.snake
+            && sn.1 == 0
+            && sn.2 == 0.0
+            && f.master != 2
+            && snakes.get(&f.master).is_some_and(|s| !s.points.is_empty())
+        {
+            let mut s = snake::Snake::default();
+            let mut on = false;
+            s.set_update(&mut on, true, sn.3);
+            snakes.insert(f.master, s);
+            t.snake_emptied += 1;
+        }
         if let (Some(sn), Some(s)) = (f.snake, snakes.get(&f.master)) {
             let ok = (s.points.len() as u32, s.length.to_bits(), s.snake_len) == (sn.1, sn.2.to_bits(), sn.3);
             if !ok {
@@ -299,8 +329,24 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
                     }
                 }
             }
-            path.set_path_type(aipath::PATH_DEFAULT);
-            path.type_bias = 1.0;
+            // GetDefaultRouteType: a Navy SEAL outside state 8 the default (the follow is state 9); an enemy,
+            // offline (data_0045A0C1 0), the restrained planner when m_restrained, else the basic one
+            let ty = match kind.get(&id) {
+                Some((true, _)) => aipath::PATH_DEFAULT,
+                Some((false, Some(true))) => aipath::PATH_RESTRAINED,
+                Some((false, Some(false))) => aipath::PATH_BASIC,
+                _ => {
+                    t.refuse("the SEAL's side or m_restrained not traced");
+                    continue;
+                }
+            };
+            *t.types.entry(ty).or_default() += 1;
+            if path.set_path_type(ty) {
+                path.type_bias = 1.0;
+            }
+            if path.path_type == aipath::PATH_STEALTH && start.x.abs_diff(goal.x) + start.y.abs_diff(goal.y) > 200 {
+                path.type_bias = 0.0;
+            }
             pending.insert(id, Pending { path, master: f.master, at, occ_frame: None, tmpl_frame: None });
         }
     }
