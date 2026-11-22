@@ -13,6 +13,8 @@ pub mod camera;
 pub mod camparams;
 pub mod front;
 pub mod hud;
+pub mod hudmsg;
+pub mod hudret;
 pub mod gsdiff;
 pub mod jukebox;
 pub mod mzanim;

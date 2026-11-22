@@ -30,6 +30,9 @@ pub struct Hud {
     /// (lane hud) `--play`'s computed HUD (`client::hud`) and the weapon list it reads; `Err` once
     /// it could not start (the reason).
     play: Option<Result<(client::hud::Hud, ui::equip::Weapons), String>>,
+    /// (lane hud2) the string tables GetString reads (HudC) and the MESSAGE lines already queued.
+    tables: ui::loc::Tables,
+    messages_seen: usize,
 }
 
 /// The counts of one frame's HUD.
@@ -101,6 +104,7 @@ impl Hud {
         dt: f32,
         files: &mut gamez::files::Files,
         assets: &gamez::world::Assets,
+        messages: &[client::mzfree::Message],
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -116,7 +120,13 @@ impl Hud {
                 let wl = ui::equip::Weapons::read(
                     &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
                 );
-                Ok((client::hud::Hud::init(&font, "font_text_01", &size, &translate), wl))
+                let mut hud = client::hud::Hud::init(&font, "font_text_01", &size, &translate);
+                // (lane hud2) the message queues over CMission::Init's rdrs
+                let arch = ui::assets::RdrArchives::front_end(files);
+                let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
+                hud.init_queues(&font, [rdrs[0].as_ref(), rdrs[1].as_ref(), rdrs[2].as_ref()], &|n| assets.find_texture(n).is_some());
+                self.tables.load(files, "HudC", 0);
+                Ok((hud, wl))
             })();
             if let Err(e) = &start {
                 eprintln!("[hud] the play's HUD not started: {e}");
@@ -124,6 +134,24 @@ impl Hud {
             self.play = Some(start);
         }
         let Some(Ok((hud, wl))) = self.play.as_mut() else { return None };
+        // (lane hud2) the MESSAGE commands' lines since the last frame, on theMission.m_messages
+        if messages.len() > self.messages_seen
+            && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
+        {
+            for m in &messages[self.messages_seen..] {
+                let text = match &m.text {
+                    // GetString over the loaded tables; an id none holds is refused (M51's objective
+                    // ids 10089/10041 are in no RUN/LOCALE table: their source is not found)
+                    client::mzfree::MessageText::Id(id) => self.tables.tables.iter().find_map(|t| t.find_id(*id as i32)).and_then(|e| e.text.clone()),
+                    client::mzfree::MessageText::Name(n) => Some(n.clone()),
+                };
+                match text {
+                    Some(t) => hud.add_message(&t, m.centered, m.scale, &font, &translate),
+                    None => eprintln!("[hud] refused: a MESSAGE's string {:?} (no loaded table has it)", m.text),
+                }
+            }
+            self.messages_seen = messages.len();
+        }
         // (the zoom class, the body's m_200: --play has no zoom control -- not zoomed)
         let kit = client::hud::KitView::of(&body.kit, wl, false);
         let before = hud.refused;
