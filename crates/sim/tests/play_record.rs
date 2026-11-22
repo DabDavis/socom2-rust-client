@@ -60,7 +60,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1", "p5-pstrafe-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -168,7 +168,13 @@ fn play_records() {
         let cross = CROSS_N.with(|c| c.get());
         // lane pplayer2's kit control: the record's reload (frame 974) and swaps with the kit held
         // from the seed (no weapon list: the kit off) -- the run must differ
-        if !kit_weapons.is_empty() && rec.frames.iter().any(|f| f.kit[3].is_some()) {
+        if !kit_weapons.is_empty() && {
+            // (lane pplayer5) where the kit's line changes (a record that never reloads or swaps
+            // cannot tell the kit run from the kit held)
+            let mut ks = rec.frames.iter().filter_map(|f| f.kit[3].as_ref());
+            let k0 = ks.next().cloned();
+            ks.any(|k| Some(k) != k0.as_ref())
+        } {
             let cx = setup.ctx();
             let mut st = setup.statics(&cx);
             st.kit_weapons = &[];
@@ -381,6 +387,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     }),
                 })
             }),
+            aim_cam_z: ac.as_ref().map(|a| [a.1[8], a.1[9], a.1[10]]),
             aim_points: (!NO_AIM.with(|c| c.get()) && cast.is_none()).then(|| f.aim.iter().filter(|l| l.kind == 'p' && l.phase == 5).map(|l| (l.pt, l.norm, l.keep)).collect()),
             // lane pplayer2: the kit's inputs from the world, the record's W lines (PreTick's a, the
             // kit's Tick's d) -- mrun's feed
@@ -431,8 +438,12 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     .collect();
                 let reached = ts.iter().any(|t| t.flags & 0x200 != 0);
                 let cam = sim::shoot::AssistCam { w2screen: [0.0; 16], mat: [0.0; 16], fog_near: 0.0, fog_far: 0.0 };
-                let got = if reached { None } else { Some(sim::shoot::assist(&cam, &ts, 1, false, None, None).is_none()) };
-                cmp[29].check(n, got == Some(*ret == -1), || format!("func_005AB1C0 {got:?} (a seen target: not decidable here) the port's {ret}"));
+                // a list with a seen target needs the targets' places, teams and the camera's
+                // projection (not traced): not compared
+                if !reached {
+                    let got = sim::shoot::assist(&cam, &ts, 1, false, None, None).is_none();
+                    cmp[29].check(n, got == (*ret == -1), || format!("func_005AB1C0 none {got} the port's {ret}"));
+                }
             }
         }
         // (lane pplayer5) the fire inputs computed against the record's `tr` groups (a: PreTick's

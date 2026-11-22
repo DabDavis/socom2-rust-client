@@ -148,6 +148,10 @@ pub struct Input {
     /// (the reticle's point, its normal, keep) -- the world's (a record's `Ap` lines after the `e`
     /// line); `None`: none made (live: the reticle not cast here).
     pub aim_points: Option<Vec<(Option<P>, Option<P>, bool)>>,
+    /// (lane pplayer5) The camera's direction (its matrix's row 2) for `aim_points`' UpdateAimDir
+    /// (the prone aim's attainability reads it with m_1344): a record's `Ac` line's; `None` refuses
+    /// a prone SEAL's still aim there.
+    pub aim_cam_z: Option<P>,
     /// (lane pplayer4) The reticle cast here: the camera's CheckDIShoot (`crate::shoot`) from the
     /// camera this frame (`ShootCam`), its SetAimPointW calls computed -- taken when `aim_points` is
     /// `None`.
@@ -186,7 +190,7 @@ pub struct ShootCam {
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, shoot: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None }
     }
 }
 
@@ -311,6 +315,9 @@ pub struct Player {
     pub inside: Option<bool>,
     /// A negative control's switch (lane pplayer5): m_1344 and m_inside not kept (the seed's held).
     pub ctl_no_ground_keep: bool,
+    /// (lane pplayer5) The world camera's direction as its last CheckDIShoot saw it (the next
+    /// PreTick's UpdateAimDir reads the camera before it ticks again); `None` before the first.
+    pub cam_z: Option<P>,
 }
 
 fn add(a: P, b: P) -> P {
@@ -660,6 +667,7 @@ impl Player {
             ctl_no_258_clear: false,
             inside: None,
             ctl_no_ground_keep: false,
+            cam_z: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -758,9 +766,10 @@ impl Player {
                 state: s.stack.state,
                 base_state: s.peek_base_state(),
                 vel_m: s.vel_m,
-                cam_z: None,
-                ground: None,
+                cam_z: inp.aim_cam_z,
+                ground: Some(self.m_1344),
             };
+            self.cam_z = inp.aim_cam_z;
             for &(pt, norm, keep) in calls {
                 self.aim.set_aim_point_w(vu0, &lim, &b, pt, norm, keep)?;
             }
@@ -783,6 +792,7 @@ impl Player {
             cam_z: Some([cam.mat[8], cam.mat[9], cam.mat[10]]),
             ground: Some(self.m_1344),
         };
+        self.cam_z = Some([cam.mat[8], cam.mat[9], cam.mat[10]]);
         let shoot = self.ps.shoot.as_mut().ok_or("CheckDIShoot without m_retblocked's first state (no record's Ac line at the seed)")?;
         let cur = s.kit.cur();
         let wep = s.kit.wep.as_mut().ok_or("CheckDIShoot without the weapon-up (m_wep_seq)")?;
@@ -963,8 +973,10 @@ impl Player {
                     state: s.stack.state,
                     base_state: s.peek_base_state(),
                     vel_m: s.vel_m,
-                    cam_z: None,
-                    ground: None,
+                    // (lane pplayer5) the world camera as it stands at PreTick: the last frame's
+                    // (the camera ticks after the entities)
+                    cam_z: self.cam_z,
+                    ground: Some(self.m_1344),
                 };
                 self.aim.update_aim_dir(vu0, &lim, &b)?;
                 self.aim.aim_weapon(vu0, &self.ps.parts, s.item as u8)?;
