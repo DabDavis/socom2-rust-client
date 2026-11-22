@@ -1418,6 +1418,9 @@ fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Resul
     let speed = rdf(block, 8);
     // the teleport (func_00562A10: the SEAL put on the cell) is not written: the old refusal
     let route = if teleport { None } else { h.goto_route(s, &cells) };
+    if std::env::var_os("AG_TRACE").is_some() {
+        eprintln!("[ag] GOTO setup seal {s}: cells {cells:x?} teleport {teleport} waypts {waypts} -> {route:?}");
+    }
     let Some(r) = route else {
         let ai = h.ctl(s).unwrap();
         ai.effects.push(Effect::Route { cells, teleport, speed });

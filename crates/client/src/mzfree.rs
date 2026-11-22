@@ -589,6 +589,10 @@ impl Free {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             let Some(k) = self.ctls[i].as_mut() else { continue };
             if k.refused.is_some() {
+                // lane aigoto: a refused enemy's frame is not run -- its last out is not this frame's
+                if !navy {
+                    self.follow.outs.remove(&i);
+                }
                 continue;
             }
             // lane aibody5: an asleep or dozing AI's PreTick hears (EventTick) and returns false, so CZSealBody::PreTick
@@ -623,7 +627,9 @@ impl Free {
                         let moved = self.follow.followers.contains_key(&i);
                         if k.mode == 3 || (k.mode == 1 && moved) {
                             let av = aware.map(|a| a.1);
-                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, dt) {
+                            // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
+                            let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
                                 k.refused.get_or_insert(e);
                             }
                         } else {
@@ -950,6 +956,7 @@ fn goto_frame(
     k: &mut sim::aitask::Ctl,
     c: &sim::aitask::Consts,
     aware: Option<f32>,
+    vehicles: Option<usize>,
     dt: f32,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the AI's frame: no AI maps")?;
@@ -1006,7 +1013,7 @@ fn goto_frame(
         })
     };
     let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false) };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false };
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
@@ -1286,6 +1293,9 @@ impl MHost<'_> {
     fn ai_task(&mut self, z: &mut Zanim, ty: u16, pc: usize, dt: Option<&mut f32>, step: u8) -> Option<Result<bool, String>> {
         let a = z.cur_anim?;
         let f = self.free.as_deref_mut()?;
+        if ty == sim::aitask::GOTO && std::env::var_os("AG_TRACE").is_some() {
+            eprintln!("[ag] ai_task GOTO step {step}: consts {}", f.ai_consts.is_some());
+        }
         let c = f.ai_consts?;
         let seq = &z.anims[a].seq;
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);

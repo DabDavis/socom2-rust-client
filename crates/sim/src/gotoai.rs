@@ -142,6 +142,10 @@ pub struct In<'a> {
     pub look9: bool,
     /// m_restrained (the line walk's recovery push)
     pub restrained: bool,
+    /// data_0066AFE8: the world's vehicles (entities of type 4) as able2's OnMissionStart counted them; `None` not
+    /// known. With none, func_0056A760 answers CEntity::invalidId at once (the line walk's soil-3 cells meet nothing);
+    /// with some it walks the SEAL's target list (not computed: refused there)
+    pub vehicles: Option<usize>,
 }
 
 /// What a frame left beyond the body's [`Out`].
@@ -272,6 +276,9 @@ pub fn mode3(
         let map0 = maps.map(here.map).ok_or("the SEAL's map")?;
         let nx = map0.nx as usize;
         let occ = |k: usize| -> bool { occupied(Loc { map: here.map, x: (k % nx) as u32, y: (k / nx) as u32 }) };
+        // func_0056A760 with no vehicle in the world: CEntity::invalidId for every soil-3 cell the walk asks (the line walk
+        // reaches 30 units: far fewer cells than these)
+        let noveh = std::cell::RefCell::new(std::collections::VecDeque::from(vec![u32::MAX; if i.vehicles == Some(0) { 256 } else { 0 }]));
         let live = std::cell::RefCell::new(crate::ai::LiveAlert { a: f.alert, mode: 3, clock: al.clock, k: al.k, me: al.me, at_cell: al.at_cell });
         let t = crate::ai::TickIn {
             leg,
@@ -288,7 +295,7 @@ pub fn mode3(
             ladder_anims: c.ladder_anims,
             maps,
             occupied: &occ,
-            vehicles: None,
+            vehicles: (i.vehicles == Some(0)).then_some(&noveh),
             ai_present: true,
             alert: None,
             dt,
