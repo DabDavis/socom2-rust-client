@@ -48,6 +48,30 @@ pub struct Follower {
     pub timer: f32,
     /// lane ai10: SetDoAiMapCollide(hide) -- func_005FAE70's last answer
     pub collide: bool,
+    /// lane ai11: the alert record (m_stamp, CAlertLevel): the creation's zeros (every follower's first `L` line
+    /// of the meets: time, amount, level, m_c, m_10 0; its mode and cell words are the allocator's, read only
+    /// after a raise writes them)
+    pub alert: crate::alert::Alert,
+}
+
+/// Lane ai11: what the alert's tick and raise read beyond the follower: the game clock (theMission's m_timer as
+/// this frame runs), the AI's InGroup (None: not computed -- refused), the follower's own id (nonzero), the SEAL
+/// a met cell holds (func_00569AA0 with ShouldAvoid's answer, [`crate::ai::LiveAlert::at_cell`]) and the cause's
+/// fields by id (`[ai] L`'s `w`: m_velW and m_mapLocValid -- a SEAL, alive: no death in the free loop).
+pub struct AlertIn<'a> {
+    pub clock: f32,
+    pub group: Option<bool>,
+    pub me: u32,
+    #[allow(clippy::type_complexity)]
+    pub at_cell: &'a dyn Fn(Loc) -> Result<Option<(u32, u32, bool)>, &'static str>,
+    pub who: &'a dyn Fn(u32) -> Option<([f32; 3], [f32; 3], u32)>,
+    pub tick: &'a crate::tick::TickConsts,
+    pub k: &'a crate::alert::Consts,
+    /// lane ai11: the state stack's m_10 (the kinds on it, a bit each: func_00562C80's kind-27 test)
+    pub stack_m10: Option<u32>,
+    /// lane ai11: whether the AI's target (CAiTarget, m_67c) is valid and seen (func_0060A850 && flags 0x200) --
+    /// func_00562C80's exposure test; None not computed (refused where read)
+    pub target_seen: Option<bool>,
 }
 
 impl Follower {
@@ -72,6 +96,7 @@ impl Follower {
             look: None,
             timer: 0.0,
             collide: false,
+            alert: crate::alert::Alert::default(),
         }
     }
 }
@@ -80,6 +105,8 @@ impl Follower {
 #[derive(Clone, Debug)]
 pub struct Body {
     pub pos: [f32; 3],
+    /// m_velW (lane ai11: ShouldAvoid's and the alert tick's is_moving)
+    pub vel: [f32; 3],
     pub row2: [f32; 3],
     /// m_state (stand 0, crouch 1, prone 2, ...), the top blend's state and anim type
     pub state: i32,
@@ -132,6 +159,7 @@ struct Ops<'a, 'w> {
     unit: Option<crate::hide::UnitLook>,
     look: &'a mut Option<u32>,
     team: u32,
+    alert_level: u8,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -250,9 +278,9 @@ impl followtick::PathOps for Ops<'_, '_> {
     fn moving(&self) -> bool {
         self.goal.is_some()
     }
-    /// the alert stamp: lane ai9's stand-in (level 0, no bits) -- said in the README
+    /// StampHas(m_stamp, ~0): CAiStamp's m_8, a byte -- the alert record's level (lane ai11: carried)
     fn stamped(&self) -> Result<bool, &'static str> {
-        Ok(false)
+        Ok(self.alert_level != 0)
     }
     fn clear_goal3(&mut self) {
         *self.goal = None;
@@ -319,8 +347,148 @@ fn hide_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f32; 2
         alert: None,
         dt,
         neg_last_refused: false,
+        live: None,
     };
     Ok(crate::ai::seal_line_walk(&t, to, 7.5).map_err(|e| format!("the hide creep's line walk: {e}"))?.is_none())
+}
+
+/// Lane ai11: ShouldAvoid(a, b, data_00651028) (ai/seal_airesponse.cpp) for a follower `a` meeting `b`: the
+/// distance argument is the constant under its static `range` (225), so the test runs; `b` the player (not AI
+/// driven): either moving (is_moving over s_avoidSpeed 50) and `a` upright; `b` a follower: false prone, true
+/// otherwise (no follower is in AI_STATE_AVOID here: its push is refused); then `a` restrainable and not restrained
+/// answers false -- m_restrainable from the team (CSealCtrlAi's set-up: bit 0x10000000; 0x20000 with 0x80000000
+/// under data_0045A0C1 clear, refused: that flag is not read here); a follower's m_restrained is false.
+pub fn should_avoid(a_vel: [f32; 3], a_stance: i32, a_team: u32, b_vel: [f32; 3], b_stance: Option<i32>) -> Result<bool, &'static str> {
+    const AVOID_SPEED: f32 = 50.0;
+    let r = match b_stance {
+        None => {
+            let moving = crate::tick::is_moving(b_vel, AVOID_SPEED) || crate::tick::is_moving(a_vel, AVOID_SPEED);
+            moving && (a_stance == 0 || a_stance == 1)
+        }
+        Some(s) => s != 2,
+    };
+    if a_team & 0x2_0000 != 0 && a_team & 0x8000_0000 != 0 {
+        return Err("ShouldAvoid: m_restrainable under data_0045A0C1 (not read)");
+    }
+    let restrainable = a_team & 0x1000_0000 != 0;
+    Ok(r && !restrainable)
+}
+
+/// Lane ai11: `func_00556370` (seal_ai.cpp, OVL2 0x556370: the alert record's tick) for the follower with no
+/// record -- [`crate::tick::alert_tick_with`] on inputs of ours: the follow state's Virtual38 (CAiState's, true),
+/// mode 6 (no ladder test), InGroup (the caller's), the clock, the throttles as the frame found them, m_mapLoc (the
+/// cell under the SEAL now), the cause's fields by its id, func_005FD620's point in FollowMode (2 none; 3 the
+/// planned path's last point; 4 the goal's cell). Its writes made here: the record, level 1's follow step (3:
+/// FollowRouteBack -- the path's back popped and the leg set from its centre to the next, func_0056C080's; 4/5:
+/// ClearGoal). Refused, by name: a push (AI_STATE_AVOID's CAiSAvoid, AI_STATE_PATHRECOVER's CAiSPathRecover --
+/// neither state is written record-free), the way past another (func_00557190: no `Y` line here). Answers
+/// (true: mode 4 in place of the dispatch, SetDoAiMapCollide(true) asked).
+fn alert_tick(c: &Consts, maps: &AiMaps, f: &mut Follower, body: &Body, al: &AlertIn, dt: f32) -> Result<(bool, bool), String> {
+    let group = al.group.ok_or("func_00556370: InGroup (the controller's group) not computed")?;
+    let map_loc = maps.location(body.pos);
+    if f.alert.level == 2 && map_loc.is_none() {
+        return Err("func_00556370: m_mapLoc off the AI maps at a level-2 record (CellSteps of the invalid cell)".into());
+    }
+    let who = if f.alert.who != 0 {
+        let (pos, vel, loc) = (al.who)(f.alert.who).ok_or("func_00556370: the cause's SEAL not known")?;
+        Some(crate::tick::Who { id: f.alert.who, kind: 2, alive: true, player: false, ai: false, pos, vel, loc })
+    } else {
+        None
+    };
+    // FollowMode and func_005FD460's point (the follow state on top: m_7c 4, m_7d 3, else 2 -- no point)
+    let fm = if f.st.m7c {
+        4
+    } else if f.st.m7d {
+        3
+    } else {
+        2
+    };
+    let fp = match fm {
+        3 if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE => {
+            let l = f.path.points[f.path.points.len() - 1].loc;
+            maps.cell_center(l).map(|p| (true, l.word(), p))
+        }
+        4 => f.goal.and_then(|(gp, _)| maps.location(gp).map(|l| (true, l.word(), gp))),
+        _ => None,
+    }
+    .unwrap_or((false, u32::MAX, [0.0; 3]));
+    let l = crate::tick::TickLine {
+        before: f.alert,
+        v38: true,
+        ladder: false,
+        group,
+        clock: al.clock,
+        thr: [f.thr[0], f.thr[1]],
+        top: crate::stack::FOLLOW,
+        stack: vec![crate::stack::FOLLOW],
+        map_loc: map_loc.map_or(u32::MAX, |l| l.word()),
+        who,
+        follow_point: fp,
+        follow_mode: fm,
+        ..Default::default()
+    };
+    let refuse_push = |kind: i32| -> Result<bool, &'static str> {
+        Err(if kind == crate::tick::AVOID {
+            "func_00556370's push of AI_STATE_AVOID (CAiSAvoid: not written record-free)"
+        } else {
+            "func_00556370's push of AI_STATE_PATHRECOVER (CAiSPathRecover: not written record-free)"
+        })
+    };
+    let o = crate::tick::alert_tick_with(al.tick, &l, dt, None, al.k, Some(&refuse_push)).map_err(|e| e.to_string())?;
+    if trace() && (o.after.level != f.alert.level || o.r || o.follow_step.is_some()) {
+        eprintln!("[ai11] {} tick: level {} -> {}, r {}, step {:?}, clock {}", al.me, f.alert.level, o.after.level, o.r, o.follow_step, al.clock);
+    }
+    f.alert = o.after;
+    match o.follow_step {
+        Some(3) => {
+            // FollowRouteBack: PopPoint (none: m_mapLocValid), func_0056C080 from it to the new back
+            let to = f.path.pop_point().ok_or("FollowRouteBack on an empty path (func_0056C080 from m_mapLocValid)")?;
+            let back = f.path.points.last().copied().ok_or("FollowRouteBack past the path's last point (func_0056C080)")?;
+            let (Some(a), Some(b)) = (maps.cell_center(to), maps.cell_center(back.loc)) else {
+                return Err("FollowRouteBack: a centre off the maps".into());
+            };
+            let (a, b) = ([a[0], 0.0, a[2]], [b[0], 0.0, b[2]]);
+            let d = [b[0] - a[0], b[2] - a[2]];
+            f.leg.leg_from = a;
+            f.leg.leg_to = b;
+            f.leg.leg_len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            f.leg.leg_done = 0.0;
+            f.leg.leg_dot = 0.0;
+            f.leg.strafe = 0.0;
+            f.leg.strafe_time = 0.0;
+        }
+        Some(_) => f.goal = None,
+        None => {}
+    }
+    let _ = c;
+    Ok((o.r, o.collide))
+}
+
+/// Lane ai11: func_00562C80(ai, STANCE_PRONE) for a follower (seal_ai.cpp, OVL2 0x562C80): lying down is allowed
+/// unless the target is held and seen (and not under bit 16 without 17) and stands steeply above or below or within
+/// 250 (`exposed`), the cell at m_mapLocValid bars it (CellBarsProne: an action, or inside for a Navy SEAL, or soil
+/// 7, 6, 11 or 2), or the SEAL is hurt (only a non-Navy SEAL: never a follower) -- all overruled by a kind-27 state on
+/// the stack (m_10 bit 27) or a restrained SEAL outside the follow (a follower is in it). The target's test is read
+/// only when the target is seen: refused then (its vector and the AI bits 16/17 are the perception's).
+pub fn prone_room(maps: &AiMaps, here: Loc, al: &AlertIn) -> Result<bool, String> {
+    let m10 = al.stack_m10.ok_or("func_00562C80: the state stack's m_10 not computed")?;
+    if m10 & (1 << 27) != 0 {
+        return Ok(true);
+    }
+    if al.target_seen.ok_or("func_00562C80: the AI's target (func_0060A850) not computed")? {
+        return Err("func_00562C80: a seen target's exposure test (its m_vec, m_distSq and AI bits 16/17) not written".into());
+    }
+    let barred = match maps.map(here.map).and_then(|m| m.cell(here)) {
+        None => false,
+        Some(c) => c & 0x80 != 0 || c & 0x0100_0000 != 0 || matches!(c & 0x1f, 7 | 6 | 11 | 2),
+    };
+    Ok(!barred)
+}
+
+/// `AI11_ALERT=1`: the alert's raises and tick changes printed.
+fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("AI11_ALERT").is_some())
 }
 
 fn cell_dist(a: Loc, b: Loc) -> i32 {
@@ -339,6 +507,7 @@ pub fn frame(
     m: &Master,
     team: u32,
     occupied: &dyn Fn(Loc) -> bool,
+    al: &AlertIn,
     rand: &mut dyn FnMut() -> i32,
     dt: f32,
 ) -> Result<Out, String> {
@@ -399,7 +568,23 @@ pub fn frame(
         look_mode: 0,
         navy_seal: true,
     };
-    if f.st.m7c {
+    // lane ai11: func_00556370, PreTick's alert tick (before StateTick and the dispatch) on the throttles as the
+    // frame found them; its true answer runs mode 4 -- CreepTick(dT, false) -- in place of func_005FAE70
+    let (alert_r, alert_collide) = alert_tick(c, maps, f, body, al, dt)?;
+    if alert_r {
+        match f.goal {
+            None => f.thr = [0.0; 4],
+            Some((gp, tol)) => {
+                let o = crate::ai::creep(c.ai, &creep_in(f, gp, tol, false), dt);
+                if let Some(g) = o.goal {
+                    goal = g;
+                }
+                if !o.pos_valid {
+                    f.goal = None;
+                }
+            }
+        }
+    } else if f.st.m7c {
         // func_005FAE70's creep: CreepTick(dT, m_goal_pos_valid && MasterSees(f, ai, false))
         match f.goal {
             None => {
@@ -463,6 +648,7 @@ pub fn frame(
                 let l = Loc { map: here.map, x: (i % nx) as u32, y: (i / nx) as u32 };
                 occupied(l)
             };
+            let live = std::cell::RefCell::new(crate::ai::LiveAlert { a: f.alert, mode: 6, clock: al.clock, k: al.k, me: al.me, at_cell: al.at_cell });
             let t = crate::ai::TickIn {
                 leg,
                 path_len: tail.len(),
@@ -483,9 +669,16 @@ pub fn frame(
                 alert: None,
                 dt,
                 neg_last_refused: false,
+                live: Some(&live),
             };
             let pts: Vec<Loc> = f.path.points.iter().rev().take(3).map(|p| p.loc).collect();
-            match crate::ai::path_follow_tick(c.ai, &t, dt).map_err(|e| format!("PathFollowTick: {e} (at {here:?}, pos {:?}, the next points {pts:?})", body.pos))? {
+            let pft = crate::ai::path_follow_tick(c.ai, &t, dt);
+            let before = f.alert;
+            f.alert = live.borrow().a;
+            if f.alert != before && trace() {
+                eprintln!("[ai11] {} raise: {before:?} -> {:?}", al.me, f.alert);
+            }
+            match pft.map_err(|e| format!("PathFollowTick: {e} (at {here:?}, pos {:?}, the next points {pts:?})", body.pos))? {
                 crate::ai::TickOut::Leg { out, popped, leg } => {
                     for _ in 0..popped {
                         f.path.pop_point();
@@ -543,8 +736,9 @@ pub fn frame(
         f.thr = [0.0; 4];
     }
     f.thg = goal;
-    // SetDoAiMapCollide(hide): the body's AI-map collision (not modelled by the body: said)
-    f.collide = hide;
+    // SetDoAiMapCollide(hide): the body's AI-map collision (not modelled by the body: said) -- the dispatch's, after
+    // the alert tick's SetDoAiMapCollide(true); with no dispatch the tick's stands
+    f.collide = if alert_r { alert_collide || f.collide } else { hide };
     // the ramp (CSealCtrlAi's throttles toward the goals)
     let a = crate::ai::ApproachIn { mode: 6, state: 9, look_mode: 0, thr: f.thr, goal, thr3: f.thr[3] };
     f.thr = crate::ai::approach(c.ai, &a, dt);
@@ -622,6 +816,7 @@ pub fn frame(
                 unit: f.unit,
                 look: &mut f.look,
                 team,
+                alert_level: f.alert.level,
             };
             // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
             let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
@@ -651,11 +846,16 @@ pub fn frame(
     if f.stance != f.asked && f.asked != -1 {
         f.m280 -= dt;
         if f.m280 < 0.0 {
-            if f.asked == 2 {
-                return Err("DoSetStance(prone): func_00562C80's room test not written".into());
+            // DoSetStance(m_stance_asked) (OVL2 0x562B70): prone only where func_00562C80 allows it, else a crouch;
+            // the stance kept, the asked one dropped (STANCE_NONE), m_280 0, the body's desired state set
+            let mut s = f.asked;
+            if s == 2 && !prone_room(maps, here, al)? {
+                s = 1;
             }
             f.m280 = 0.0;
-            stance = Some(f.asked);
+            f.stance = s;
+            f.asked = -1;
+            stance = Some(s);
         }
     }
     Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge })

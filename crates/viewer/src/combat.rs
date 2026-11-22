@@ -390,6 +390,10 @@ impl Combat {
                             v.health.health,
                             v.health.alive
                         );
+                        // lane ai11: the SEAL's m_health for the walk's AI commands (ai::PARAM's health test)
+                        if let Some(f) = mz.free.as_mut() {
+                            f.health.insert(i, v.health.health);
+                        }
                         if alive && !v.health.alive {
                             let name = mz
                                 .free

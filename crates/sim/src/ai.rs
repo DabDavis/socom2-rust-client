@@ -646,6 +646,23 @@ pub struct TickIn<'a> {
     /// lane S29's negative control: RouteLegBack's zeroed m_leg_dot and m_strafe not written (the next leg's
     /// pass test on the old leg's dot)
     pub neg_last_refused: bool,
+    /// lane ai11: the alert record carried by the caller (no record): the line walk's raise computed on it
+    /// (func_00558030 / func_00558440) and AlertHeld read from it; `alert` and `alert_rec` then unread
+    pub live: Option<&'a std::cell::RefCell<LiveAlert<'a>>>,
+}
+
+/// Lane ai11: what the line walk's raise reads with no record -- the AI's own alert record (m_stamp), its mode
+/// (m_3f4), the game clock, and func_00569AA0 (the living, awake SEAL of the AI's target list whose
+/// m_mapLocValid is the cell met): its id (any nonzero id naming it: the record holds a pointer), its loc word
+/// and ShouldAvoid(me, it, data_00651028)'s answer.
+pub struct LiveAlert<'a> {
+    pub a: crate::alert::Alert,
+    pub mode: u8,
+    pub clock: f32,
+    pub k: &'a crate::alert::Consts,
+    pub me: u32,
+    #[allow(clippy::type_complexity)]
+    pub at_cell: &'a dyn Fn(crate::aimap::Loc) -> Result<Option<(u32, u32, bool)>, &'static str>,
 }
 
 /// What `PathFollowTick` ended in.
@@ -839,7 +856,32 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
             }
             continue;
         }
-        if let Some((at, met)) = seal_line_walk(t, cur_loc, 30.0)? {
+        let walk = seal_line_walk(t, cur_loc, 30.0)?;
+        if let Some(live) = t.live {
+            // lane ai11: the raise on the carried record -- blocked: func_00558030(&w.m_metloc, true, dT); met (and
+            // data_0066B2C8 clear: OVL2 .bss, no writer in the decomp): func_00558440 on the SEAL at the cell (none:
+            // no raise), avoid asked; then AlertHeld && m_amount < 1 stops the throttles, kept
+            let mut l = live.borrow_mut();
+            let (mode, clock, dt, k, me) = (l.mode, l.clock, t.dt, l.k, l.me);
+            match walk {
+                Some((at, false)) => {
+                    l.a.cell(Some(mode), at.word(), true, dt, clock, k);
+                }
+                Some((at, true)) => {
+                    if let Some((who, who_loc, sa)) = (l.at_cell)(at)? {
+                        l.a.seal(Some(mode), me, who, who_loc, dt, true, Some(sa), clock, k)?;
+                    }
+                }
+                None => {}
+            }
+            if l.a.held(1) && l.a.amount < 1.0 {
+                return Ok(TickOut::Stop {
+                    keep: true,
+                    mode1: false,
+                    popped,
+                });
+            }
+        } else if let Some((at, met)) = walk {
             // the alert: func_00558030 (blocked, the flag set) or func_00558440 (the SEAL at the cell,
             // func_00569AA0, asked to avoid) for dT, on the record's state before the raise
             let Some((raises, k)) = t.alert else {
@@ -2461,6 +2503,7 @@ pub fn drive_with(
                 alert: br.alert.as_ref().map(|k| (&sf.raises[..], k)),
                 dt: f.dt,
                 neg_last_refused: br.neg.last_leg_refused,
+                live: None,
             };
             let pft_res = path_follow_tick(c, &ti, f.dt);
             if matches!(&pft_res, Ok(TickOut::Leg { popped, .. } | TickOut::Stop { popped, .. }) if *popped > 0) {
