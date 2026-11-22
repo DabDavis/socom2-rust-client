@@ -483,6 +483,10 @@ pub struct Draws {
 }
 
 impl Draws {
+    /// Lane ai5: every weighted pick drawn from the game's stream `g` (no record to check against).
+    pub fn from_stream(g: crate::ai::Lcg) -> Draws {
+        Draws { live: Some(g), ..Default::default() }
+    }
     /// The weighted draws of the record's PickVariant calls of a phase.
     pub fn of(vs: &[crate::record::Variant], phase: usize) -> Draws {
         Draws {

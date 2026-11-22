@@ -1,9 +1,16 @@
 //! Lane pworld4: an AI SEAL's first frame's blend stacks (`ka`..`kd`) from its creation with no record
 //! (`sim::aipose::first_stacks`: BindAnimSet's type-1 blend, the AI's weapon anim kind, the anim step) held
-//! bit for bit to the port's `[ai] <id> k<phase>` lines on pw2a. The AI's one input -- the weapon anim kind
-//! func_005605A0 draws (its `rand()`) -- is the record's `kb` weapon id, and the weighted script GetScript
-//! draws for it (PickVariant's `rand()`) the record's `kb` script. Negative controls: the kind not
-//! taken; the anim step not run.
+//! bit for bit to the port's `[ai] <id> k<phase>` lines on pw2a. The AI's input the weapon anim kind is the record's
+//! `kb` weapon id (the navy SEALs' kind 1: no draw in the first frame -- func_005605A0's draw is SETANIMSET's).
+//! Lane ai5: the first frame's two draws computed from the game's stream (newlib's LCG, its state before each draw
+//! found by replaying pw2a's `[rand]` lines from their seeds -- every printed draw a step of the stream, the quiet
+//! callers' between): the weighted script GetScript draws for the kind (PickVariant's `rand()`: the `[rand]` line
+//! between `[ai] <id> sC` and its `kb`, `sim::machine::Draws::from_stream`) and ScanTick's turn rate (the `[rand]`
+//! line inside `sc`..`sl`: `sim::scan::scan_tick` on the `sc` line's look words and inputs, its SetLookDir rate the
+//! first frame's look rate) -- the draws named by pw5a (`~/.cache/socom-ai5/pw5a`, the same run on socom-port lane
+//! ai4's build with PLAT_RAND_STATE=1: the values equal, the callers `CAnimTypeRec::PickVariant <-
+//! AnimSet::GetScript` and `CSealCtrl::ScanTick`). Negative controls: the kind not taken; the anim step not run;
+//! the pick and the rate from the stream a step on.
 mod common;
 
 #[test]
@@ -65,6 +72,43 @@ fn aipose_stacks() {
     let (ease, water) = sim::machine::dynamics(&mut files).expect("dynamics.rdr");
     let dy = sim::step::dynamics(&mut files).expect("dynamics.rdr");
     let (mut held, mut tried, mut neg, mut kinds) = (0, 0, 0, 0);
+    // lane ai5: the stream's state before each printed draw (pw2a's [rand] lines replayed from their seeds), by line
+    let lines: Vec<&str> = log.lines().collect();
+    let mut state_before: std::collections::HashMap<usize, u64> = Default::default();
+    {
+        let mut g = sim::ai::Lcg(0);
+        for (n, l) in lines.iter().enumerate() {
+            let Some(r) = l.strip_prefix("[rand] ") else { continue };
+            let t: Vec<&str> = r.split(' ').collect();
+            if t[0] == "seed" {
+                g = sim::ai::Lcg(t[1].parse::<u64>().unwrap());
+                continue;
+            }
+            let Ok(v) = t[t.len() - 1].parse::<i32>() else { continue };
+            let mut k = 0;
+            loop {
+                let before = g.0;
+                if g.rand() == v {
+                    state_before.insert(n, before);
+                    break;
+                }
+                k += 1;
+                assert!(k < 1_000_000, "pw2a's draw at line {n} is not on the stream");
+            }
+        }
+    }
+    // the draw line of SEAL `id` between the first lines starting `a` and `b` after line `from`
+    let draw_between = |from: usize, id: u32, a: &str, b: &str| -> Option<(usize, u64)> {
+        let pa = format!("[ai] {id} {a} ");
+        let pb = format!("[ai] {id} {b} ");
+        let w = format!(" w{} ", id + 1);
+        let i = (from..lines.len()).find(|&i| lines[i].starts_with(&pa))?;
+        let j = (i..lines.len()).find(|&j| lines[j].starts_with(&pb))?;
+        (i..j).find(|&n| lines[n].starts_with("[rand] ") && lines[n].contains(&w)).map(|n| (n, state_before[&n]))
+    };
+    let scan_rec = sim::scan::parse(&log);
+    let scan_k = sim::scan::Consts::new(&ovl.zsealetc).expect("ScanTick's constants");
+    let (mut picks_drawn, mut picks_neg, mut rates_drawn, mut rates_neg) = (0usize, 0usize, 0usize, 0usize);
     for id in [2u32, 3, 4, 5, 6, 7, 8, 9, 22, 23, 24] {
         let rec = sim::record::seal_pose_record(&log, id);
         let mut ids = gamez::chars::BodyIds::default();
@@ -100,17 +144,28 @@ fn aipose_stacks() {
         };
         let dt = f.phases[0].as_ref().and_then(|a| a.mv.as_ref()).map_or(f.dt, |m| m.m_2e0);
         let weapon = f.machine[1].as_ref().map(|b| b.weapon_id);
-        // the navy SEALs' kind 1 scripts are weighted: GetScript's PickVariant draw (its rand()) -- the record's
-        // pick, as the machine's tests take it
-        if let Some(kb) = &f.machine[1] {
-            for b in &kb.stack.blends {
-                if let Some(s) = b.anims[0].script {
-                    cx.picks.borrow_mut().push((b.anims[0].id, s));
+        // the navy SEALs' kind 1 scripts are weighted: GetScript's PickVariant draw (its rand()) -- lane ai5: computed
+        // from the stream's state before it (the [rand] line after the SEAL's first ScanTick, before its kb line)
+        let ka_line = lines.iter().position(|l| l.starts_with(&format!("[ai] {id} ka "))).expect("the ka line");
+        let pick = draw_between(ka_line, id, "sC", "kb");
+        let live = |skip: bool| {
+            *cx.draws.borrow_mut() = pick.map(|(_, st)| {
+                let mut g = sim::ai::Lcg(st);
+                if skip {
+                    g.rand();
                 }
-            }
-        }
+                sim::machine::Draws::from_stream(g)
+            });
+        };
         tried += 1;
+        live(false);
         let ks = sim::aipose::first_stacks(&cx, dt, weapon);
+        if pick.is_some() {
+            picks_drawn += 1;
+            // negative control: the pick from the stream a step on
+            live(true);
+            neg_pick_parts(&cx, dt, weapon, f, &mut picks_neg);
+        }
         let mut same = 0;
         match &ks {
             Ok(ks) => {
@@ -133,7 +188,9 @@ fn aipose_stacks() {
         println!("SEAL {id} ({model}, weapon kind {weapon:?}): {same} of 4 stacks bit for bit");
         held += (same == 4) as usize;
         // negative controls: the kind never taken (a SEAL whose kind changes), the anim step not run
+        live(false);
         let nk = sim::aipose::first_stacks(&cx, dt, None).ok().map(|k| k[1].diff(f.machine[1].as_ref().unwrap()).is_some()).unwrap_or(true);
+        live(false);
         let ns = sim::aipose::first_stacks(&cx, 0.0, weapon).ok().map(|k| k[1].diff(f.machine[1].as_ref().unwrap()).is_some()).unwrap_or(true);
         if weapon != Some(0) {
             neg += nk as usize;
@@ -144,7 +201,34 @@ fn aipose_stacks() {
         // Tick (b) and PrePostTick (d) against the record's lines. The AI's inputs: the kind (above) and the look
         // ScanTick set (the q line's m_look and lq group, where the AI set one)
         let q = f.pose('q').unwrap();
-        let look = (!q.looks[0].done).then(|| (q.looks[0].clone(), q.look_q.unwrap().0, q.look_q.unwrap().1));
+        let mut look = (!q.looks[0].done).then(|| (q.looks[0].clone(), q.look_q.unwrap().0, q.look_q.unwrap().1));
+        // lane ai5: ScanTick's turn rate computed -- its draw from the stream's state (the [rand] line inside the SEAL's
+        // first sc..sl), ScanTick run on the sc line's words and inputs: its SetLookDir's rate the look's (the rest of
+        // the look, the goal and LookTick's start and axis, the record's)
+        let mut scan_rate = |skip: bool| -> Option<f32> {
+            let (_, st) = draw_between(ka_line, id, "sc", "sl")?;
+            let line = scan_rec.lines.iter().find(|x| x.id == id)?;
+            let mut g = sim::ai::Lcg(st);
+            if skip {
+                g.rand();
+            }
+            let vals: Vec<i32> = (0..8).map(|_| g.rand()).collect();
+            let mut d = sim::goal::Draws { v: &vals, used: 0 };
+            let mut l = sim::goal::Look::from_words(&line.before);
+            let o = sim::scan::scan_tick(&mut l, &line.inp, &scan_k, &mut vu0, &mut d, sim::scan::Neg::default()).ok()?;
+            o.look_dir.map(|(_, r)| r)
+        };
+        if let Some(l) = look.as_mut() {
+            match scan_rate(false) {
+                Some(r) => {
+                    assert_eq!(r.to_bits(), l.0.rate.to_bits(), "SEAL {id}: ScanTick's rate ours {r}, the q line's {}", l.0.rate);
+                    rates_drawn += 1;
+                    rates_neg += scan_rate(true).is_none_or(|r2| r2.to_bits() != l.0.rate.to_bits()) as usize;
+                    l.0.rate = r;
+                }
+                None => println!("SEAL {id}: a look with no ScanTick draw of the first frame: the record's rate"),
+            }
+        }
         let quat = f.phases[0].as_ref().unwrap().quat;
         let pos = f.phases[0].as_ref().unwrap().pos;
         let mut seal = cast.make(&mut eng.assets, &world, ty, b"x", gamez::chars::Control::Ai, &unit).expect("made");
@@ -157,6 +241,7 @@ fn aipose_stacks() {
                 continue;
             }
             let ai = sim::aipose::AiFirst { weapon, look: if neg_look { None } else { look.clone() } };
+            live(false);
             let fr = match sim::aipose::first_frame(&cx, dt, pos, quat, &ai) {
                 Ok(fr) => fr,
                 Err(e) => {
@@ -305,6 +390,9 @@ fn aipose_stacks() {
         }
     }
     println!("{held} of {tried} SEALs' first-frame stacks bit for bit from the creation; negative controls parted {neg}");
+    println!("lane ai5: GetScript's weighted pick drawn from the stream for {picks_drawn} SEALs (a step on parted {picks_neg}); ScanTick's turn rate drawn for {rates_drawn} (a step on parted {rates_neg})");
+    assert!(picks_drawn > 0 && picks_neg == picks_drawn, "the pick's control");
+    assert!(rates_drawn > 0 && rates_neg == rates_drawn, "the rate's control");
     assert!(tried > 0);
     assert_eq!(held, tried, "a first frame's stack not held");
     // each negative control parts: the anim step on every SEAL, the kind on every SEAL that takes one
@@ -319,4 +407,9 @@ fn aipose_stacks() {
     assert_eq!(next_held, tried, "a frame after the first not held");
     assert!(n_asleep > 0 && neg_sleep == n_asleep, "the asleep control");
     assert!(n_lod > 0 && neg_lod == n_lod, "the LOD flags' control");
+}
+
+/// The pick's negative control: the stacks with `cx.draws` as set (the stream a step on) part from the record's `kb`.
+fn neg_pick_parts(cx: &sim::machine::Ctx, dt: f32, weapon: Option<i32>, f: &sim::record::Frame, n: &mut usize) {
+    *n += sim::aipose::first_stacks(cx, dt, weapon).ok().is_none_or(|k| k[1].diff(f.machine[1].as_ref().unwrap()).is_some()) as usize;
 }
