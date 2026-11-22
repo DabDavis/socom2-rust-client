@@ -485,6 +485,8 @@ impl Scene {
         // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
         // CollidePlayers between their halves against the followers as their last tick left them
         let seen = self.collide_seen(&mut p.player, p.child);
+        // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
+        p.target_sum_live = Some(self.player_target_sum(p));
         let k = self.collide.k;
         let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
         // (lane sense4) the player's live target list's order (Err: refused -- every order tried, as before)

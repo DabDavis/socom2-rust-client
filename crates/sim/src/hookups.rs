@@ -23,6 +23,9 @@ pub struct Def {
     pub parts: Vec<Vec<u8>>,
     /// lane sense4: the definition's `ai_params` (AI_PARAMS::Parse over CTurretDef's constructor's)
     pub ai_params: gamez::chars::AiParams,
+    /// lane sense4: CTurretDef's m_flags bits 2 (the constructor's, cleared by `MANUAL`) and 0x10 (`AUTOSCAN`)
+    pub manual: bool,
+    pub autoscan: bool,
 }
 
 /// CTurretDefVector::Init / CVehicleDefVector::Init: the `list` tag's pairs (Count / 2), each's name and TEAM.
@@ -46,7 +49,8 @@ pub fn defs(file: &Value, list: &[u8]) -> Vec<Def> {
             let mut ai_params =
                 gamez::chars::AiParams { accuracy: 0.8, visual_range: 1000.0, target_discipline: 0.996195, ..Default::default() };
             ai_params.parse(l.item(2 * i + 1).and_then(|v| rdr::findtag(v, b"ai_params").and_then(|f| f.value())));
-            Def { name, team, parts, ai_params }
+            let has = |t: &[u8]| l.item(2 * i + 1).and_then(|v| rdr::findtag(v, t)).is_some();
+            Def { name, team, parts, ai_params, manual: has(b"MANUAL"), autoscan: has(b"AUTOSCAN") }
         })
         .collect()
 }
@@ -121,6 +125,9 @@ pub struct TurretEnt {
     pub team: u32,
     pub pos: Option<[f32; 3]>,
     pub max_range_sq: f32,
+    /// SensorPerceivable's TurretSensed: m_flags bit 2 and not 0x10 (CTurret::Init copies the definition's word;
+    /// nothing at run time writes those two bits)
+    pub sensed: bool,
 }
 
 fn scan_places<'a>(node: &'a Node, defs: &[Def], chain: &mut Vec<&'a Node>, out: &mut Vec<TurretEnt>) {
@@ -142,7 +149,7 @@ fn scan_places<'a>(node: &'a Node, defs: &[Def], chain: &mut Vec<&'a Node>, out:
             [m[12], m[13], m[14]]
         });
         let r = d.ai_params.visual_range;
-        out.push(TurretEnt { name: node.name.clone(), team: d.team | 1 << 27, pos, max_range_sq: r * r });
+        out.push(TurretEnt { name: node.name.clone(), team: d.team | 1 << 27, pos, max_range_sq: r * r, sensed: !d.manual && !d.autoscan });
     } else {
         chain.push(node);
         for c in &node.children {

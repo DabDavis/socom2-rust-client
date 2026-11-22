@@ -38,6 +38,8 @@ pub(crate) struct Live {
     pub branches: [usize; 3],
     /// every list as the LAST frame's update left it (SensorPreTick runs in ai_pre_tick, before PreTickAll)
     last: Option<std::collections::HashMap<u32, Vec<sim::tlist::Tgt>>>,
+    /// the player's m_targetSum's refusal once an enemy came within its sight range (sticky: its flags are the ray's)
+    pub sum_lost: Option<String>,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -178,9 +180,78 @@ impl Live {
 }
 
 impl crate::Scene {
+    /// Lane sense4: the player's m_targetSum this frame ([`Live::player_sum`]): its view range CSealCtrl's
+    /// constructor's SetViewRange(1000) under the world camera's reach, the camera's m_mid_plane now the world's plus
+    /// SeeFarther's (the scope's) factor.
+    pub(crate) fn player_target_sum(&mut self, p: &crate::play::Play) -> Result<u32, String> {
+        let f = self.mz.as_ref().and_then(|m| m.free.as_ref()).ok_or("no free walk")?;
+        let me = f.seals.iter().position(|s| s.player).ok_or("no player in the census")?;
+        let team = client::mzfree::loaded_team(&f.seals[me]);
+        let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+        let w = self.world.as_ref().ok_or("no world")?;
+        let wmid = sim::play::world_mid_plane(w).ok_or("the world's camera key shorter than its read")?;
+        let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc).ok_or("the view constants")?;
+        let visrange = sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(wmid)));
+        let see = p.cam.as_ref().and_then(|c| c.0.see_farther).ok_or("SeeFarther's factor for this zoom state not known")?;
+        let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
+        live.player_sum(me, team, visrange, see + wmid, &seals)
+    }
+
     /// Lane sense4: the census SEAL's live target list as `collide::collide_one`'s order (its Seen ids: census + 1).
     pub(crate) fn live_order(&self, census: usize) -> Result<Vec<u32>, String> {
         let l = self.tlive.as_ref().ok_or("the target lists not set up")?;
         Ok(l.seal_order(census)?.into_iter().map(|j| j as u32 + 1).collect())
+    }
+}
+
+impl Live {
+    /// Lane sense4: the player's m_targetSum (CSealCtrl::SensorTick's count of its list's targets flagged seen,
+    /// `sim::tlist::target_sum_t`) while it is computable: a target's 0x200 is written only by the player's own
+    /// SensorTick from a ray's answer, and _GetTargetPerception asks a ray only for a target within
+    /// min(m_visrange², the camera's m_mid_plane²) by the list's m_distSq (the LAST frame's: SensorPreTick runs in
+    /// ai_pre_tick). So while no perceivable enemy (a living SEAL sharing no team, awake -- an asleep one is in no
+    /// list; a turret by TurretSensed) has come that near, no enemy's flag was ever set and the count is the
+    /// computed 0. From the first that has, refused for good (the ray's answer and the flags after it are not live).
+    /// `visrange` the player's (CSealCtrl's constructor: SetViewRange(1000)); `far` the camera's m_mid_plane now.
+    pub(crate) fn player_sum(&mut self, census: usize, team: u32, visrange: f32, far: f32, seals: &[(u32, bool)]) -> Result<u32, String> {
+        if let Some(r) = &self.sum_lost {
+            return Err(r.clone());
+        }
+        let last = self.last_seals(census).or_else(|e| if self.seeded && self.last.is_none() { Ok(vec![]) } else { Err(e) })?;
+        let mut range = visrange * visrange;
+        let f = far * far;
+        if f < range {
+            range = f;
+        }
+        for (j, d) in last {
+            let Some(&(t, alive)) = seals.get(j) else { continue };
+            if alive && t & team == 0 && d <= range {
+                let r = format!("an enemy (census {j}) within the player's sight range: its ray's answer (the flags) not computed live");
+                self.sum_lost = Some(r.clone());
+                return Err(r);
+            }
+        }
+        // the turrets: perceivable only if TurretSensed (none on m51); a sensed one in range refuses likewise
+        if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
+            for tg in l {
+                if let Some(tu) = self.turrets.get(tg.id as usize)
+                    && tu.sensed
+                    && tu.team & team == 0
+                    && tg.dist_sq <= range
+                {
+                    let r = format!("a sensed turret ({}) within the player's sight range", String::from_utf8_lossy(&tu.name));
+                    self.sum_lost = Some(r.clone());
+                    return Err(r);
+                }
+            }
+        }
+        // no enemy's 0x200 ever set: the count (sim::tlist::target_sum_t) over the current list is 0
+        sim::tlist::target_sum_t(self.lists.list(self.seal_id(census)), team, false, |id| {
+            match self.census_of(id) {
+                Some(j) => seals.get(j).map(|&(t, a)| (sim::tlist::ENT_TYPE_SEAL, a, t, None)),
+                None => self.turrets.get(id as usize).map(|t| (3, true, t.team, Some(t.sensed))),
+            }
+        })
+        .map_err(|e| e.to_string())
     }
 }

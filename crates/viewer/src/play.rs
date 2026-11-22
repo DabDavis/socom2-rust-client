@@ -34,6 +34,9 @@ mod btn {
 const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
 
 pub struct Play {
+    /// lane sense4: the player's m_targetSum as the target lists computed it this frame (`tlist.rs`; None: not asked)
+    pub target_sum_live: Option<Result<u32, String>>,
+    pub target_sum_said: bool,
     pub setup: Setup,
     pub player: Player,
     /// The SEAL's world child.
@@ -194,7 +197,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
+        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -205,7 +208,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
+        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -275,7 +278,20 @@ impl Play {
             // (lane pplayer10) lane sense's `sim::tlist::target_sum` counts the list's targets flagged
             // seen (0x200): those flags are the perception's visibility, record-only (refused live), so
             // the count is not computable here yet -- the stand-in stays until they are
-            inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
+            // (lane sense4) computed while no enemy has come within the player's sight range (tlist.rs: no enemy's
+            // 0x200 ever set -- 0); after that the STAND-IN 0 again, said once
+            let ts = match &self.target_sum_live {
+                Some(Ok(n)) => *n,
+                Some(Err(e)) => {
+                    if !self.target_sum_said {
+                        self.target_sum_said = true;
+                        eprintln!("[sn4] the player's m_targetSum: {e} -- STAND-IN 0 from here");
+                    }
+                    0
+                }
+                None => 0,
+            };
+            inp.fire = Some(sim::play::FireFeed { target_sum: Some(ts), ..Default::default() });
             if let Some(d) = self.ai_drive.take() {
                 // the fire feed's m_targetSum the player's STAND-IN (0: the perception not computed), said
                 inp.ai = Some(d);

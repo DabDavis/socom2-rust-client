@@ -592,13 +592,19 @@ pub fn lod_lines(log: &str) -> Vec<(usize, LodIn, Vec<LodSeal>, Vec<u8>, u8)> {
 /// (SensorPerceivable: a living SEAL; a living kind 4 for a player). `kind` answers a target's
 /// (type, alive, team). Err for a living turret (its flags 2 and 0x10 are the turret's: not modelled).
 pub fn target_sum(list: &[Tgt], me_team: u32, ai: bool, kind: impl Fn(u32) -> Option<(i32, bool, u32)>) -> Result<u32, String> {
+    target_sum_t(list, me_team, ai, |id| kind(id).map(|(a, b, c)| (a, b, c, None)))
+}
+
+/// Lane sense4: [`target_sum`] with a turret's TurretSensed answered (`kind`'s fourth: `sim::hookups::TurretEnt::
+/// sensed`; None refuses as before).
+pub fn target_sum_t(list: &[Tgt], me_team: u32, ai: bool, kind: impl Fn(u32) -> Option<(i32, bool, u32, Option<bool>)>) -> Result<u32, String> {
     let mut n = 0;
     for t in list {
-        let Some((ty, alive, team)) = kind(t.id) else { continue };
+        let Some((ty, alive, team, sensed)) = kind(t.id) else { continue };
         let perceivable = alive
             && match ty {
                 ENT_TYPE_SEAL => true,
-                3 => return Err(format!("target {}: a turret (TurretSensed's flags not modelled)", t.id)),
+                3 => sensed.ok_or_else(|| format!("target {}: a turret (TurretSensed's flags not modelled)", t.id))?,
                 4 => !ai,
                 _ => false,
             };
