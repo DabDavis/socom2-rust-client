@@ -503,6 +503,14 @@ impl Scene {
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());
         // (lane pworld8) while a film holds the camera (the dynamics released) the view is the world camera node as
         // the walk's anim placed it (m51bs's OBJECT_MOTION_FROM_TO on `camera`), and the next walk reads it so
+        if std::env::var_os("PW_FILM_DBG").is_some()
+            && let Some(m) = self.mz.as_ref()
+        {
+            eprintln!("[pw] film: dynamics {:?}, the walk's camera {:?}", m.film.as_ref().map(|f| f.dynamics), m.walk_camera().map(|c| [c[12], c[13], c[14]]));
+            for a in m.z.task_anims("m51bs") {
+                eprintln!("[pw] film: m51bs copy {a}: seq 0 running {} pc {:?}, seq 1 running {} pc {:?}", m.z.seq_running(a, 0), m.z.seq_pc(a, 0), m.z.seq_running(a, 1), m.z.seq_pc(a, 1));
+            }
+        }
         let cam = match self.mz.as_ref().filter(|m| m.film.as_ref().is_some_and(|f| !f.dynamics)).and_then(|m| m.walk_camera()) {
             Some(c) => c,
             None => cam,

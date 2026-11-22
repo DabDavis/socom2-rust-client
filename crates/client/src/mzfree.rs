@@ -410,7 +410,11 @@ impl crate::mzanim::Mission {
     /// The frame time is the walk's dT and the dynamic LOD the `lodLevel` valve's (the host's clock sets both in the
     /// game: said).
     pub(crate) fn particle_free(&mut self, tree: &mut gamez::node::Node, rec: &crate::mzanim::RecFrame) -> Result<(), String> {
-        let Some(cam) = rec.cam.or(self.last_cam) else { return Ok(()) };
+        // lane pworld8: while a film has the dynamics released, the world camera is the node the walk's anim placed
+        // (CAppCamera::Tick does not run): the frame's camera is the walk's, not the caller's
+        let released = self.film.as_ref().is_some_and(|f| !f.dynamics);
+        let walked = if released { self.nodes.named.get(&b"camera"[..]).copied() } else { None };
+        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else { return Ok(()) };
         self.nodes.named.insert(b"camera".to_vec(), cam);
         let campos = [cam[12], cam[13], cam[14]];
         if self.ps.wind_known {
@@ -906,6 +910,13 @@ impl MHost<'_> {
         let Some(name) = cam.1 else { return Ok(()) };
         let Some(a) = z.get_anim(&name) else { return Err(format!("PlayCamera: the camera's anim {} not loaded", String::from_utf8_lossy(&name))) };
         z.refresh_anim(self, a);
+        if std::env::var_os("PW_FILM_DBG").is_some() {
+            for i in 1..6 {
+                let n = z.get_node(self, a, i, true);
+                let names: Vec<String> = (0..8).filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned())).collect();
+                eprintln!("[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}", String::from_utf8_lossy(&name), z.node_ref_word(a, i), n, n.and_then(|n| self.nodes.places.get(n).cloned()));
+            }
+        }
         if z.activate(self, a, None).is_none() {
             return Ok(());
         }
