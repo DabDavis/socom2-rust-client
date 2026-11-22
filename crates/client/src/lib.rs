@@ -17,6 +17,7 @@ pub mod hud;
 pub mod hudcompass;
 pub mod hudmsg;
 pub mod hudret;
+pub mod hudteam;
 pub mod jukebox;
 pub mod mzanim;
 pub mod mzfree;
