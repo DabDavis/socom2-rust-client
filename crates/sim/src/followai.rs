@@ -484,7 +484,8 @@ pub fn frame(
                 dt,
                 neg_last_refused: false,
             };
-            match crate::ai::path_follow_tick(c.ai, &t, dt).map_err(|e| format!("PathFollowTick: {e}"))? {
+            let pts: Vec<Loc> = f.path.points.iter().rev().take(3).map(|p| p.loc).collect();
+            match crate::ai::path_follow_tick(c.ai, &t, dt).map_err(|e| format!("PathFollowTick: {e} (at {here:?}, pos {:?}, the next points {pts:?})", body.pos))? {
                 crate::ai::TickOut::Leg { out, popped, leg } => {
                     for _ in 0..popped {
                         f.path.pop_point();
