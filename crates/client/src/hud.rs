@@ -116,7 +116,7 @@ impl Text {
         Text { on: true, s }
     }
 
-    fn leaf(&self, face: &str) -> Leaf {
+    pub(crate) fn leaf(&self, face: &str) -> Leaf {
         let s = &self.s;
         Leaf::Str {
             reloc: false,

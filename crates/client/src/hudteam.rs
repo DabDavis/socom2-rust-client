@@ -40,7 +40,7 @@ pub struct Plain {
 }
 
 impl Plain {
-    fn new(textured: bool) -> Plain {
+    pub fn new(textured: bool) -> Plain {
         let mut b = ui::bitmap::Bitmap::default();
         if !textured {
             b.prim &= !0x10;

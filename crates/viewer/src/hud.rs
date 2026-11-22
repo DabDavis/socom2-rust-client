@@ -52,6 +52,8 @@ pub struct Live<'a> {
     pub node: [f32; 16],
     pub maps: Option<&'a sim::aimap::AiMaps>,
     pub mates: Vec<(Vec<u8>, [f32; 3])>,
+    /// (lane hud6) the message pop-ups (lane pworld10's `client::popup`): the open one drawn
+    pub popups: Option<&'a client::popup::Popups>,
 }
 
 /// The team panel's rows (CTeamNames::Init: team 2's unit -- the player, then able2 -- rows 0 and 1, team
@@ -286,7 +288,19 @@ impl Hud {
         {
             eprintln!("[hud] refused: {r}");
         }
-        Some(hud.leaves())
+        let mut leaves = hud.leaves();
+        // (lane hud6) the open pop-up's items (CHudPopups::Draw), last
+        if let Some(pp) = live.and_then(|l| l.popups)
+            && let Some(m) = pp.shown()
+            && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
+        {
+            let text = client::popup::Popups::text(&self.tables, &m.text_id);
+            let prompt = pp.common.prompt.clone().unwrap_or_default();
+            if !client::hudpopup::leaves(m, &pp.common, &text, &prompt, &font, "font_text_01", &mut leaves) && self.said.insert("popup") {
+                eprintln!("[hud] said: a pop-up's word wider than its window (SkbWrapText's false): the lines before it drawn");
+            }
+        }
+        Some(leaves)
     }
 
     fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<Font> {

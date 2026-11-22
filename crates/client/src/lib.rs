@@ -14,6 +14,7 @@ pub mod camparams;
 pub mod front;
 pub mod hud;
 pub mod hudcompass;
+pub mod hudpopup;
 pub mod hudmsg;
 pub mod hudret;
 pub mod hudteam;

@@ -488,7 +488,7 @@ impl Scene {
                 })
                 .unwrap_or_default();
             let maps = self.aimaps.as_ref().or_else(|| self.mz.as_ref().and_then(|m| m.aimaps.as_ref()));
-            let live = hud::Live { node: p.player.node_matrix(), maps, mates };
+            let live = hud::Live { node: p.player.node_matrix(), maps, mates, popups: p.popups.as_ref() };
             self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up, Some(&live));
         }
         let w = self.world.as_mut().unwrap();
@@ -2302,8 +2302,18 @@ fn main() {
         // button lightly), prone (hard), up (hard), a jump, fire, prone, first person and the zoom stepped
         // in and out (slots 4/5), up, a hot swap and back -- repeated to n
         let full = args.iter().any(|a| a == "--full-pad");
+        // (lane hud6) `--skip-cam`: cross tapped half a second into each mission camera -- the player skipping
+        // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
+        let skip_cam = args.iter().any(|a| a == "--skip-cam");
+        let mut cam_frames = 0u32;
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+            if skip_cam {
+                cam_frames = if s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) { cam_frames + 1 } else { 0 };
+                if (30..33).contains(&cam_frames) {
+                    pad.down[9] = true;
+                }
+            }
             if full {
                 let c = k % 1600;
                 let tap = |at: u32| c >= at && c < at + 3;
