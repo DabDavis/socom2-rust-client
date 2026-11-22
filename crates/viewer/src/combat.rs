@@ -17,6 +17,38 @@
 
 use sim::damage::{self, Victim, WeaponK};
 
+/// (lane combat2) a SEAL's death as --play computed it: the free-walk index, OnWeaponHit's NotifyTargetDown credit
+/// (`killed_by`: the shooter's id -- the AI lanes' hook for OnDeath's squad, cry and abort), the death anim
+/// func_005A0950 picked (FindRandomDeathAnim: the stance the body holds -- aibody's first-frame stand) or why not.
+#[derive(Clone, Debug)]
+pub struct Death {
+    pub seal: usize,
+    pub killed_by: Option<u32>,
+    pub anim: Result<i32, String>,
+}
+
+/// (lane combat2) a round fired, cast at the next frame: the round, the item and its class, the weapon's fields, the
+/// shooter's entity id and its free-walk index (its own body ignored: RegIgnoreNodeDelayed's owner).
+struct Queued {
+    round: sim::round::Round,
+    item: u8,
+    id_type: u8,
+    k: WeaponK,
+    shooter: u32,
+    owner: Option<usize>,
+}
+
+/// (lane combat2) a sound the AI hears (CAiEvent, 0.1 s): Fire's (type 7, the weapon's sound radius, at the fire
+/// position) and HandleImpact's (type 6, the impact radius by the material's modifier, at the hit) -- the hearing
+/// is lane sense3's: `Combat::noises` holds the frame's, read after `Combat::frame`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Noise {
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub range_sq: f32,
+    pub owner: u32,
+}
+
 pub struct Combat {
     /// Per free-walk SEAL (its index there): its health, `None` for the player or a SEAL with no body.
     victims: Vec<Option<(Victim, usize)>>,
@@ -29,11 +61,15 @@ pub struct Combat {
     pub rounds: u32,
     pub kills: Vec<String>,
     /// (lane combat2) the rounds fired this frame, cast at the next (their PreTick's ray), with the item and class.
-    pending: Vec<(sim::round::Round, u8, u8, WeaponK)>,
+    pending: Vec<Queued>,
     /// Rounds launched along the unperturbed aim (the STAND-IN's count).
     pub unperturbed: u32,
-    /// The deaths so far (free-walk index, OnWeaponHit's answer): the anims' and OnDeath's input.
-    pub deaths: Vec<(usize, damage::Out)>,
+    /// The deaths so far.
+    pub deaths: Vec<Death>,
+    /// The noises raised since the hearing last drained them.
+    pub noises: Vec<Noise>,
+    /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
+    death_anims: Option<damage::DeathAnims>,
     /// zwep::personMaterialId's name (OVL1 0x3FD328).
     person_name: Vec<u8>,
     pub refused: std::collections::BTreeMap<String, usize>,
@@ -46,6 +82,7 @@ impl Combat {
         health: &[Option<([[f32; 6]; 3], usize)>],
         files: &mut gamez::files::Files,
         ovl: &overlay::Overlays,
+        animsets: Option<&gamez::animset::AnimSets>,
     ) -> Combat {
         let victims: Vec<Option<(Victim, usize)>> = seals
             .iter()
@@ -105,6 +142,11 @@ impl Combat {
             pending: vec![],
             unperturbed: 0,
             deaths: vec![],
+            noises: vec![],
+            death_anims: animsets.and_then(|a| {
+                let r = gamez::chars::read_rdr(files, b"damanim.rdr")?;
+                Some(damage::DeathAnims::read(&r, &|n| a.type_named(n).unwrap_or(-1)))
+            }),
             person_name: ovl
                 .ftscore
                 .at(0x3FD328, 32)
@@ -129,6 +171,8 @@ impl Combat {
         assets: &gamez::world::Assets,
         mz: &mut client::mzanim::Mission,
     ) {
+        // (the noises last 0.1 s, CAiEvent's duration: the frame's own, read by the hearing after this call)
+        self.noises.clear();
         self.cast(p, world, assets, mz);
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
@@ -181,12 +225,52 @@ impl Combat {
             explosion_radius: k.radius,
             launcher: k.launcher(),
         };
+        // Fire's noise (direct fire: type 7 out to the sound radius, past a unit), one per projectile
         for _ in 0..n * w.projectiles.max(1) as u32 {
+            if k.sound_radius > 1.0 {
+                self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: 2 });
+            }
             self.unperturbed += 1;
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
-                Ok(r) => self.pending.push((r, w.id, w.id_type, k)),
+                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: None }),
                 Err(e) => self.refuse(e),
             }
+        }
+    }
+
+    /// (lane combat2) an AI SEAL's round through the same path (CZKit::Fire's direction already perturbed by the
+    /// caller -- CSealCtrlAi::PerturbAimVector's, the AI lanes'): `shooter` its entity id, `owner` its free-walk
+    /// index. Which AI fires and when is the AI's (its sightings, lane sense3; its shoot state, lane ai): no caller in
+    /// --play yet. The player as the target is refused at the cast (the player's body is not among the cast's
+    /// characters, its damage and death -- the death camera, the mission failed -- not wired).
+    #[allow(dead_code)]
+    pub fn queue_round(&mut self, shooter: u32, owner: usize, item: u8, id_type: u8, from: [f32; 3], dir: [f32; 3], carrier: [f32; 3]) {
+        let k = match (self.weapons.get(&item), &self.wr) {
+            (Some(k), _) => *k,
+            (None, Some(wr)) => {
+                let k = WeaponK::read(wr, item, self.scale).map(|k| k.with_class(id_type));
+                self.weapons.insert(item, k);
+                k
+            }
+            (None, None) => None,
+        };
+        let Some(k) = k.filter(|k| k.direct() == Some(true)) else {
+            return self.refuse("an AI round's weapon (no ZWEAPON entry, or not direct fire)");
+        };
+        if k.sound_radius > 1.0 {
+            self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: shooter });
+        }
+        let rk = sim::round::RoundK {
+            muzzle: k.muzzle,
+            max_range: k.max_range,
+            pierce: k.pierce,
+            arming_distance: k.arming_distance,
+            explosion_radius: k.radius,
+            launcher: k.launcher(),
+        };
+        match sim::round::Round::launch(&rk, from, dir, carrier) {
+            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
+            Err(e) => self.refuse(e),
         }
     }
 
@@ -214,7 +298,7 @@ impl Combat {
             .unzip();
         col.set_chars(nodes);
         let person = p.setup.mats.resolve(&self.person_name);
-        for (mut round, item, id_type, k) in pending {
+        for Queued { mut round, item, id_type, k, shooter, owner: own } in pending {
             self.rounds += 1;
             let mut s = sim::collide::Set {
                 word0: 0x50002,
@@ -231,6 +315,7 @@ impl Combat {
                 .iter()
                 .map(|h| col.chars.iter().position(|a| holds(&a.node, h.node_ptr)).map(|k| idx[k]))
                 .collect();
+            // (RegIgnoreNodeDelayed's owner: the shooter's own body is not hit)
             let hits: Vec<sim::round::RHit> = s
                 .hits
                 .iter()
@@ -244,7 +329,7 @@ impl Combat {
                         p.setup.mats.of_poly(h.material())
                     },
                     seal: o.map(|i| i as u32),
-                    owned: false,
+                    owned: own.is_some() && *o == own,
                 })
                 .collect();
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
@@ -252,8 +337,19 @@ impl Combat {
                 eprintln!("[combat] round {}: from {:?}: no impact", self.rounds, round.tail);
             }
             self.key += 1;
+            let mut echo = false;
             for imp in imps {
                 let h = &s.hits[imp.hit];
+                // HandleImpact's noise (type 6) before the round echoes -- the echo as it stood before this impact
+                match k.impact_radius {
+                    Some(r) => {
+                        if let Some((pos, range_sq)) = sim::round::impact_noise(&imp, &hits[imp.hit], r, &p.setup.mats, echo) {
+                            self.noises.push(Noise { kind: 6, pos, range_sq, owner: shooter });
+                        }
+                    }
+                    None => self.refuse("the impact's noise: the weapon's ImpactRadius absent (the constructor's)"),
+                }
+                echo = imp.echo;
                 let Some(i) = owners[imp.hit] else {
                     eprintln!(
                         "[combat] round {}: the world's {} at {:?} -> {}",
@@ -266,7 +362,7 @@ impl Combat {
                 };
                 let (v, _) = self.victims[i].as_mut().unwrap();
                 let shot = damage::Shot {
-                    shooter: 2,
+                    shooter,
                     item,
                     id_type,
                     first_hit: true,
@@ -300,8 +396,25 @@ impl Combat {
                                 .as_ref()
                                 .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
                             eprintln!("[combat] {name} killed");
-                            self.kills.push(name);
-                            self.deaths.push((i, o));
+                            self.kills.push(name.clone());
+                            // UpdateHealth's death anim: FindRandomDeathAnim(where) -- the stance the body holds
+                            // (aibody's stand), the teammates' table for the player's team
+                            let teammate = mz.free.as_ref().is_some_and(|f| {
+                                let pt = f.seals.iter().find(|x| x.player).map_or(0, |x| x.team);
+                                !f.seals[i].player && pt & f.seals[i].team != 0
+                            });
+                            let anim = match (&self.death_anims, o.update.and_then(|u| u.anim)) {
+                                (Some(da), Some(damage::Anim::Death(w))) => {
+                                    da.pick_death(w, 0, teammate, &mut || mz.draw()).map_err(str::to_string)
+                                }
+                                (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
+                                (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
+                            };
+                            eprintln!(
+                                "[combat] {name}: death anim {anim:?}, killed by {:?} -- the body's fall not played (func_005A2490's push and the dead body's tick: not held), it holds its pose",
+                                o.killed_by
+                            );
+                            self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
                             mz.kill(i);
                         }
                     }

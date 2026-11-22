@@ -456,6 +456,10 @@ pub struct WeaponK {
     pub muzzle: f32,
     pub arming_distance: f32,
     pub id_type: u8,
+    /// `Sound_Radius` by the scale (0 absent): Fire's type-7 noise. `ImpactRadius` by the scale -- `None` absent
+    /// (the constructor's value, not read here): HandleImpact's type-6 noise.
+    pub sound_radius: f32,
+    pub impact_radius: Option<f32>,
 }
 
 impl WeaponK {
@@ -502,6 +506,11 @@ impl WeaponK {
             muzzle: real(w, b"Muzzle_Velocity") * scale,
             arming_distance: real(w, b"ArmingDistance") * scale,
             id_type: 0,
+            sound_radius: real(w, b"Sound_Radius") * scale,
+            impact_radius: {
+                let mut v = [0f32];
+                rdr::find_real(w, b"ImpactRadius", &mut v).then(|| v[0] * scale)
+            },
         })
     }
 }
