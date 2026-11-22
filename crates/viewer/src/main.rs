@@ -445,6 +445,8 @@ impl Scene {
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
         // (lane pworld8) the last tick's cross for the films' HudTick (CHUD::Tick after that frame: here before the walk)
         let cross = p.cross_rising;
+        // (lane pworld9) the frame's last camera tick after the walk (the game's scheduler: the anims, then the camera)
+        p.defer_camera = self.mz.as_ref().is_some_and(|m| m.free.is_some());
         p.step(pad, dt, w, &self.engine.assets, effects);
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
@@ -476,6 +478,12 @@ impl Scene {
             // until it has stood on a polygon flagged 26: the command refuses)
             if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
                 f.player_inside = p.player.inside;
+                // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
+                // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
+                if let Some(c) = p.cam.as_mut() {
+                    f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
+                    f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
+                }
             }
             // lane ai8: what the followers' Ticks read of the player this frame
             let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
@@ -519,6 +527,11 @@ impl Scene {
             {
                 f.player_moved(maps, p.player.pos);
             }
+        }
+        // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
+        {
+            let w = self.world.as_ref().unwrap();
+            p.finish(w, &self.engine.assets, effects);
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());

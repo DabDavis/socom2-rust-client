@@ -112,10 +112,206 @@ impl Mpeg {
     }
 }
 
+/// Lane pworld9: CameraZoom's lens effects (thezoom.cpp) as the free walk drives them: the lens anims (`data_00408CA0`,
+/// LoadLensFx's names; the blindplayer anims `data_00408C88`), the effect before and now (`data_003DC350` /
+/// `data_003DC358`, the image's 8 and 8), the playing anim (`data_00408CC8`), what its Activate gave (`data_00408CD0`),
+/// the missing count (`data_00408CE8`), the hold (`data_00408CF0`) and LensFxOn (`data_003DC360`, the image's 1).
+/// LoadLensFx at the first free walk (CMission::Start, after the sets' Start); HandleNewZoom's SetLensFx after each walk
+/// (the zoom ticks the caller hands over: `zoom`); HoldLensFx(1) at PlayCamera; ReleaseLensFx(1) at CleanupCamera
+/// (`release`); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) (`pause`). Refused (`refused`: the lens anims' state
+/// unknown from there, and TRUE_COLOR_SCALE / SCALE_COLOR with it): a weapon's zoom state (5-12: HasThermal, the night,
+/// the scope's starlight -- the kit's). Running is the anim's own state (CZAnim::Running's particle half: the lens anims start
+/// no source on the disc's M51 -- not checked per anim).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LensFx {
+    pub on: bool,
+    pub anims: [Option<usize>; 9],
+    pub blind: [Option<usize>; 3],
+    pub prev: u8,
+    pub cur: u8,
+    pub playing: Option<usize>,
+    pub activated: Option<usize>,
+    pub missing: u32,
+    pub hold: u8,
+    pub loaded: bool,
+    /// HandleNewZoom's inputs since the last walk (changed, zoom state), in order
+    pub zoom: Vec<(bool, i8)>,
+    /// CleanupCamera's ReleaseLensFx(1) due before the next walk
+    pub release: bool,
+    /// the pause menu's HoldLensFx(2) (true) / ReleaseLensFx(2) (false) since the last walk, in order (the caller's)
+    pub pause: Vec<bool>,
+    /// SetLensFx calls made (effect, whether an anim was activated)
+    pub sets: Vec<(u8, bool)>,
+    pub refused: Option<String>,
+}
+
+impl Default for LensFx {
+    fn default() -> Self {
+        LensFx {
+            on: true,
+            anims: [None; 9],
+            blind: [None; 3],
+            prev: 8,
+            cur: 8,
+            playing: None,
+            activated: None,
+            missing: 0,
+            hold: 0,
+            loaded: false,
+            zoom: vec![],
+            release: false,
+            pause: vec![],
+            sets: vec![],
+            refused: None,
+        }
+    }
+}
+
+/// LoadLensFx's names, by LENS_FX (init, none, thermal, nvg, starlight scope, scope, binocs, first, third person).
+pub const LENS_FX_ANIMS: [&str; 9] = [
+    "init_lens_fx",
+    "to_no_lens_fx",
+    "to_thermal_lens_fx",
+    "to_nvg_lens_fx",
+    "to_starlight_scope_lens_fx",
+    "to_scope_lens_fx",
+    "to_binocs_lens_fx",
+    "to_first_person_lens_fx",
+    "to_third_person_lens_fx",
+];
+
+impl LensFx {
+    /// `CameraZoom::LoadLensFx`: the effects third person, ClearLensFx, the anims named, SetLensFx(third person).
+    /// (The lens colours it notes, data_00408D00.., are read by nothing modelled.)
+    pub fn load(&mut self, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.prev = 8;
+        self.cur = 8;
+        // ClearLensFx
+        self.anims = [None; 9];
+        self.blind = [None; 3];
+        if let Some(a) = self.playing.take() {
+            z.stop(host, a);
+        }
+        self.activated = None;
+        for (k, n) in [b"blindplayer01", b"blindplayer02", b"blindplayer03"].iter().enumerate() {
+            self.blind[k] = z.get_anim(&n[..]);
+        }
+        if self.on {
+            for (k, n) in LENS_FX_ANIMS.iter().enumerate() {
+                self.anims[k] = z.get_anim(n.as_bytes());
+            }
+        }
+        self.set(8, z, host);
+        self.loaded = true;
+    }
+
+    /// `LensFxAnim(fx)`: the effect's anim, or no lens's.
+    fn anim_of(&self, fx: u8) -> Option<usize> {
+        self.anims.get(fx as usize).copied().flatten().or(self.anims[1])
+    }
+
+    /// `CameraZoom::SetLensFx(fx)` (and SetLensFxEnum): unless held, the effect before noted, the playing anim
+    /// stopped, the effect's anim (or no lens's) activated.
+    pub fn set(&mut self, fx: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        if self.hold != 0 {
+            return;
+        }
+        self.prev = self.cur;
+        self.cur = fx;
+        if let Some(a) = self.playing {
+            z.stop(host, a);
+            self.activated = None;
+        }
+        self.playing = self.anim_of(fx);
+        match self.playing {
+            Some(a) => {
+                self.activated = z.activate(host, a, None);
+                self.missing = 0;
+            }
+            None => self.missing += 1,
+        }
+        if self.prev == 9 {
+            self.prev = self.cur;
+        }
+        self.sets.push((fx, self.activated.is_some()));
+    }
+
+    /// HandleNewZoom's lens block for one zoom tick (`changed` bZoomUp || bZoomDown, `state` the SEAL's zoom state):
+    /// on a change, the effect not yet set, or no anim activated and no hold -- the state's effect. `Err` for the
+    /// states whose effect is the kit's (a weapon's zoom).
+    pub fn zoom_tick(&mut self, changed: bool, state: i8, z: &mut Zanim, host: &mut dyn ui::exec::Host) -> Result<(), String> {
+        if !(changed || self.cur == 0 || self.activated.is_none() && self.hold == 0) {
+            return Ok(());
+        }
+        let fx = match state {
+            0 => 8,
+            1 => 7,
+            2 => 2,
+            3 => 3,
+            // binoculars: SetLensFx only with LensFxOn
+            4 if self.on => 6,
+            4 => return Ok(()),
+            5..=12 => return Err(format!("HandleNewZoom: a weapon's zoom state {state} (the lens effect by HasThermal, the night, the scope's starlight: the kit's)")),
+            // default: with LensFxOn no lens's effect (else the kit's Apply_LensEffects(false) alone)
+            _ if self.on => 1,
+            _ => return Ok(()),
+        };
+        self.set(fx, z, host);
+        Ok(())
+    }
+
+    /// `CameraZoom::HoldLensFx(hold)`'s lens anims: the hold taken -- the playing anim stopped, the effect then 9 --,
+    /// on 1 the first person's anim started unless running, the blindplayer anims paused (chains). The colours, the
+    /// tints and thePipe's two words are the caller's.
+    pub fn hold_fx(&mut self, hold: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.hold |= hold;
+        if self.hold != 0 {
+            self.activated = None;
+            if let Some(a) = self.playing.take() {
+                z.stop(host, a);
+                self.prev = self.cur;
+                self.cur = 9;
+            }
+        }
+        if hold == 1
+            && let Some(fp) = self.anims[7]
+            && !z.anim_running(fp)
+        {
+            z.activate(host, fp, None);
+        }
+        for b in self.blind.iter().flatten() {
+            z.pause_chain(*b, true);
+        }
+    }
+
+    /// `CameraZoom::ReleaseLensFx(hold)`'s lens anims: the hold xor-ed; with none left RestoreLensFx (SetLensFx of the
+    /// effect before), the blindplayer anims resumed (chains), the first person's anim stopped if running. The
+    /// colours and SeeFarther are the caller's. Whether no hold is left.
+    pub fn release_fx(&mut self, hold: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) -> bool {
+        self.hold ^= hold;
+        if self.hold != 0 {
+            return false;
+        }
+        let prev = self.prev;
+        self.set(prev, z, host);
+        for b in self.blind.iter().flatten() {
+            z.resume_chain(*b, true);
+        }
+        if let Some(fp) = self.anims[7]
+            && z.anim_running(fp)
+        {
+            z.stop(host, fp);
+        }
+        true
+    }
+}
+
 /// The walk's state with no record.
 #[derive(Clone, Debug, Default)]
 pub struct Free {
     pub seals: Vec<FreeSeal>,
+    /// Lane pworld9: CameraZoom's lens effects' anims.
+    pub lensfx: LensFx,
     /// refusals by kind (the anim holds there)
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments
@@ -905,9 +1101,9 @@ impl Lens {
 /// AI and controllers on, the menu state given back, the zoom given back and ReleaseLensFx(1) (`cam_hold`), the
 /// player's pad flushed (func_00592CA0: Flush, then the buttons 9, 8, 6, 7 KEY_UP -- `pad_flush`).
 /// Not modelled, said: the letterbox and its strings, the HUD off/on, the master volume, the film's music, the
-/// dialogue voices, the heartbeat sensor, the rumble, the recogniser, the core state's skipped swaps; the night
-/// mission's lens swap (refused where it would act: a player zoom state not unknown on a night mission is not
-/// kept here -- `lens_swap` refused).
+/// dialogue voices, the heartbeat sensor, the rumble, the recogniser, the core state's skipped swaps. The lens anims
+/// (HoldLensFx / ReleaseLensFx) are [`LensFx`]'s; the night mission's lens swap runs only without LensFxOn (refused
+/// then).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Film {
     /// the four command ids (release, acquire, set region test, get region test) by the walk's names
@@ -932,6 +1128,8 @@ pub struct Film {
     /// the world's `m_night_mission` and the HUD owner's `m_zoomstate` (-1 ZOOMSTATE_UNKNOWN), the caller's
     pub night: Option<bool>,
     pub zoom_state: Option<i32>,
+    /// `CameraZoom::LensFxOn()` (data_003DC360, the image's 1)
+    pub lens_on: bool,
     /// `m_pause_for_frame`
     pub pause_for_frame: u8,
     /// the camera's hold (true: PlayCamera's SetZoom(1) / HoldLensFx(1); false: CleanupCamera's zoom back /
@@ -962,6 +1160,7 @@ impl Default for Film {
             owner_alive: None,
             night: None,
             zoom_state: None,
+            lens_on: true,
             pause_for_frame: 0,
             cam_hold: vec![],
             pad_flush: false,
@@ -1013,16 +1212,14 @@ impl Film {
             self.refused_by_game += 1;
             return Ok(false);
         }
-        // the lens swap after the anim's activation: on a night mission with the owner's zoom state known,
-        // Apply_LensEffects(false) and CameraZoom::SetLensFx(1) (LensFxAnim(1) activated) -- and at CleanupCamera
-        // ReleaseLensFx(1)'s RestoreLensFx, the lens colours, the lens anims' restarts: not written
-        let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
-        let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
-        if night && zs != -1 {
-            return Err(format!("PlayCamera: the night mission's lens swap (zoom state {zs}: SetLensFx(1), HoldLensFx(1) on the lens anims, ReleaseLensFx(1) at the clean-up) not written"));
-        }
-        if zs > 1 {
-            return Err(format!("PlayCamera: a zoom state's lens effect up (zoom state {zs}): HoldLensFx(1)'s stop of its anim not written"));
+        // the lens swap after the anim's activation -- only without LensFxOn (lane pworld9: data_003DC360, the image's
+        // 1: never here); HoldLensFx(1)'s lens anims are `LensFx::hold_fx`
+        if !self.lens_on {
+            let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
+            let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
+            if night && zs != -1 {
+                return Err(format!("PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"));
+            }
         }
         Ok(true)
     }
@@ -1102,18 +1299,21 @@ impl MHost<'_> {
         self.hud_cam = Some(name.clone());
         self.mcam.0 += 1;
         self.film.as_deref_mut().unwrap().play(&name);
-        // CameraZoom::HoldLensFx(1) (thezoom.cpp): the hold taken (the caller's camera: `cam_hold`), SeeFarther(false),
-        // the first-person lens anim (data_00408CA0[lens_fx_first_person]: to_first_person_lens_fx, as rec23s' walk
-        // after m51bs shows) activated when not running, ResetLensColorsOnly (the lens colours white, no alpha; the
-        // light maps' tints: the renderer's, not kept)
-        if let Some(fp) = z.get_anim(b"to_first_person_lens_fx")
-            && z.task_anims("to_first_person_lens_fx").is_empty()
-        {
-            z.activate(self, fp, None);
+        // CameraZoom::HoldLensFx(1) (thezoom.cpp): the hold taken (the caller's camera: `cam_hold`, SeeFarther(false)),
+        // the playing lens anim stopped, the first-person lens anim activated when not running, the blindplayer anims
+        // paused (lane pworld9: `LensFx::hold_fx`), ResetLensColorsOnly (the lens colours white with no alpha, the light
+        // tints white at once) and thePipe's two words (0x6E0: BLUR3D's level; 0x6D0) cleared
+        if let Some(f) = self.free.as_deref_mut() {
+            let mut lf = std::mem::take(&mut f.lensfx);
+            lf.hold_fx(1, z, self);
+            self.free.as_deref_mut().unwrap().lensfx = lf;
         }
         if let Some(l) = self.lens.as_deref_mut() {
             l.color = Lens::default().color;
+            l.set_light_tints([1.0, 1.0, 1.0, 0.0], 0.0);
         }
+        self.effect.color0.m_0 = 0;
+        self.effect.out[0] = 0;
         Ok(())
     }
 }

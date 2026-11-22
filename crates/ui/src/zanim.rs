@@ -174,6 +174,22 @@ pub struct Set {
     pub name: Vec<u8>,
     pub names: Vec<Vec<u8>>,
     pub anims: Vec<Anim>,
+    /// `CZAnimSet::LoadSIScript`: the set's SoftImage scripts, in key order.
+    pub si_scripts: Vec<SiScript>,
+}
+
+/// A `_zanim_si_script` (zanim.h: `Script_Params`, 0x18 bytes, and its `Script_Data`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct SiScript {
+    /// `Script_Params` as stored (the data pointer at 0x14 is the archive's, replaced at load).
+    pub params: Vec<u8>,
+    /// `spline_interp`: the word at 0x4's bit 0 (MW and the host both allocate a bit-field from
+    /// the low bit on a little-endian target).
+    pub spline: bool,
+    /// `script_data_size` (0x10).
+    pub size: i32,
+    /// `Script_Data`: `size` bytes when positive, else none (`script_data` 0).
+    pub data: Vec<u8>,
 }
 
 impl Set {
@@ -269,6 +285,29 @@ pub fn load(files: &mut Files, path: &str) -> Option<Vec<Set>> {
             continue;
         }
         let names = name_table(&z, s);
+        // CZAnimSet::LoadSIScript (before the anims, as Load calls it)
+        let mut si_scripts = vec![];
+        if let Some(list) = s.find(b"SoftImage_Script_List") {
+            for k in list.children.iter().filter(|c| c.size != -1) {
+                let mut params = fetch(&z, k, b"Script_Params").unwrap_or_default().to_vec();
+                params.resize(0x18, 0);
+                let w = |o: usize| i32::from_le_bytes(params[o..o + 4].try_into().unwrap());
+                let size = w(0x10);
+                let data = if size > 0 {
+                    let mut d = fetch(&z, k, b"Script_Data").unwrap_or_default().to_vec();
+                    d.resize(size as usize, 0);
+                    d
+                } else {
+                    vec![]
+                };
+                si_scripts.push(SiScript {
+                    spline: w(4) & 1 != 0,
+                    size,
+                    data,
+                    params,
+                });
+            }
+        }
         let mut anims = vec![];
         if let Some(list) = s.find(b"Animation_List") {
             for a in list.children.iter().filter(|c| c.size != -1) {
@@ -315,6 +354,7 @@ pub fn load(files: &mut Files, path: &str) -> Option<Vec<Set>> {
             name: s.name.clone().unwrap_or_default(),
             names,
             anims,
+            si_scripts,
         });
     }
     Some(sets)
