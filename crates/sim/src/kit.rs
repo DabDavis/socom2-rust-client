@@ -1892,6 +1892,9 @@ impl Body {
     /// weapon sequence's weight, the fire point set, the aim's validity and its direction against
     /// its goal, m_258's bit 0, infinite ammunition (the record's).
     pub fn kit_tick(&mut self, cx: &Ctx, dt: f32, inp: &FireInputs, clear: &mut dyn FnMut(&Self, [f32; 3], [f32; 3]) -> R<bool>) -> R<()> {
+        if std::env::var_os("AI25_TRACE").is_some() && self.kit.trigger != 0 {
+            eprintln!("[ai25] kit_tick: on {} trig {} fire_delay {} raise {} wep_w {} shots {}", self.kit.on, self.kit.trigger, self.kit.fire_delay, self.kit.waiting_to_raise, inp.wep_w, self.kit.shots);
+        }
         if !self.kit.on {
             return Ok(());
         }

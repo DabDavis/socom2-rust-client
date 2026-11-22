@@ -1233,7 +1233,19 @@ impl Player {
         let s = &mut self.body;
         let w = s.wep_weight().ok_or("WillFireWeapon: the body's weapon-up not made")?;
         let mut k = s.kit.clone();
-        let r = k.will_fire_gate(w, false, &mut |nt| s.can_fire(cx, true, nt));
+        let (t0, r0) = (k.trigger, k.waiting_to_raise);
+        let mut cf = None;
+        let r = k.will_fire_gate(w, false, &mut |nt| {
+            let c = s.can_fire(cx, true, nt);
+            cf = Some(format!("{c:?}"));
+            c
+        });
+        if std::env::var_os("AI25_TRACE").is_some() {
+            eprintln!(
+                "[ai25] WillFireWeapon: trig {t0} -> {} raise {r0} -> {} weight {w} burst {} m_81c {} can_fire {cf:?} state {:?} -> {r:?}",
+                k.trigger, k.waiting_to_raise, k.burst_count, k.m_81c, s.kit.wep.as_ref().map(|w| w.state)
+            );
+        }
         s.kit = k;
         r
     }
@@ -1500,7 +1512,11 @@ impl Player {
         let feed = inp.fire.unwrap_or_default();
         out.may_fire[0] = Some(self.m258);
         let may = feed.may_fire.unwrap_or(self.m258);
-        if s.kit.on {
+        // (lane ai25) an AI-driven SEAL: CSealCtrlAi::PreTick (seal_ai.cpp) does not call CSealCtrl::PreTick -- no hot
+        // swap, zoom, reload button, SetTrigger by the Fire button nor the weapon state's button machine; the AI's
+        // trigger and weapon state are its AttackTick's (SetTrigger, SetWeaponState). Run here they let the AI's
+        // trigger go every frame (an empty pad), so the kit's Tick never fired what WillFireWeapon granted.
+        if s.kit.on && inp.ai.is_none() {
             let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
             if g.menustate != 1 {
                 s.hot_swap(cx, &inp.state, zoomed)?;
