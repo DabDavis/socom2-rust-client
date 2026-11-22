@@ -1279,6 +1279,44 @@ impl Scene {
         }
         // lane pworld2: each SEAL's height after its first tick (sim::world::first_tick_y: the ground probe off the
         // root part's node as made -- the model's skel_root -- and its answer; all 37 of rec25a's bit for bit)
+        // (lane ai18) DEBUG harness switch, not game logic: `AB_PLACE=NAME:DIST` puts the player's start DIST units in
+        // front of the census SEAL NAME (along its facing, -row 2), turned to face it -- the moved-start path (the place
+        // differs from the template's: Player::start moves it rigidly) with the first tick's height as for any SEAL
+        let mut player = player;
+        if let Ok(v) = std::env::var("AB_PLACE")
+            && let Some((name, dist)) = v.split_once(':')
+            && let Ok(dist) = dist.parse::<f32>()
+            && let Some((pos, quat, k)) = player
+        {
+            let target = out.iter().find_map(|o| match o {
+                sim::mstart::Outcome::Placed(t) if t.name == name.as_bytes() => Some((t.pos, t.quat)),
+                _ => None,
+            });
+            match target {
+                Some((tp, tq)) => {
+                    let m = sim::throw::node_matrix(&tq, tp);
+                    let p = [tp[0] - m[8] * dist, tp[1], tp[2] - m[10] * dist];
+                    let (dx, dz) = (tp[0] - p[0], tp[2] - p[2]);
+                    let base = dx.atan2(dz);
+                    let q = [0.0, std::f32::consts::PI]
+                        .iter()
+                        .flat_map(|o| [base + o, -base + o])
+                        .map(|t| [0.0, (t * 0.5).sin(), 0.0, (t * 0.5).cos()])
+                        .max_by(|a, b| {
+                            let f = |q: &[f32; 4]| {
+                                let n = sim::throw::node_matrix(q, p);
+                                -n[8] * dx - n[10] * dz
+                            };
+                            f(a).total_cmp(&f(b))
+                        })
+                        .unwrap();
+                    eprintln!("[ai18] DEBUG AB_PLACE (a harness switch, not the game's start): the player at {p:?} facing {name} ({dist} units), was {pos:?} {quat:?}");
+                    seals[k].matrix = sim::throw::node_matrix(&q, p);
+                    player = Some((p, q, k));
+                }
+                None => eprintln!("[ai18] DEBUG AB_PLACE: no SEAL {name} placed"),
+            }
+        }
         let pinned = self.first_tick_heights(db, &mut seals);
         // (lane pplayer2) the player's place as TeleportTo left it (Player::start's test against its template) and
         // its first tick's height when computed (None: refused or not found -- the template's offset kept)
