@@ -80,6 +80,24 @@ impl Scene {
             if was && let Some(r) = &live.refused {
                 eprintln!("[sn4] the target lists stop: {r}");
             }
+            // each awake AI's sightings while computable (none asked: `Live::ai_sight`), the camera's reach the world's
+            // m_mid_plane plus SeeFarther's factor (the player's scope)
+            let far = self.sn4_far;
+            let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+            for (j, s) in f.seals.iter().enumerate() {
+                let Some(Some(k)) = f.ctls.get(j) else { continue };
+                if k.asleep || k.refused.is_some() || live.sight_lost.contains_key(&j) {
+                    continue;
+                }
+                let r = match far {
+                    Some(far) => live.ai_sight(j, k.view.as_ref(), client::mzfree::loaded_team(s), far, &seals),
+                    None => Err("the world camera's m_mid_plane".into()),
+                };
+                if let Err(e) = r {
+                    live.sight_lost.entry(j).or_insert_with(|| e.clone());
+                    eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
+                }
+            }
         }
         self.collide.last = self.collide.now.take();
         self.collide.now = Some(v.clone());

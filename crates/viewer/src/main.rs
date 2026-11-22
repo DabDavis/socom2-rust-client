@@ -121,6 +121,8 @@ struct Scene {
     collide: follow::CollideState,
     /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
     tlive: Option<tlist::Live>,
+    /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
+    sn4_far: Option<f32>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -196,6 +198,7 @@ impl Scene {
             followers_tried: false,
             collide: Default::default(),
             tlive: None,
+            sn4_far: None,
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -484,6 +487,7 @@ impl Scene {
         p.defer_camera = self.mz.as_ref().is_some_and(|m| m.free.is_some());
         // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
         // CollidePlayers between their halves against the followers as their last tick left them
+        self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         let seen = self.collide_seen(&mut p.player, p.child);
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
         p.target_sum_live = Some(self.player_target_sum(p));

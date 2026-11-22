@@ -40,6 +40,8 @@ pub(crate) struct Live {
     last: Option<std::collections::HashMap<u32, Vec<sim::tlist::Tgt>>>,
     /// the player's m_targetSum's refusal once an enemy came within its sight range (sticky: its flags are the ray's)
     pub sum_lost: Option<String>,
+    /// lane sense4: by census place, the AIs whose sightings stopped being computable (sticky; see [`Live::ai_sight`])
+    pub sight_lost: std::collections::BTreeMap<usize, String>,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -253,5 +255,56 @@ impl Live {
             }
         })
         .map_err(|e| e.to_string())
+    }
+}
+
+impl Live {
+    /// Lane sense4: the AI at `census`'s sightings this frame while computable. CSealCtrlAi::SensorPreTick asks a ray
+    /// only for a target _GetTargetPerception passes, and that needs the target within min(m_visrange², the camera's
+    /// m_mid_plane²) by the list's m_distSq (the LAST frame's) -- an enemy (no team shared), alive, perceivable (a
+    /// SEAL; a turret by TurretSensed), not dozing (an asleep SEAL is in no list). While none has been, no ray was
+    /// asked, no target ever visible: OnSetTargetVisible made no sighting, no lost event, no SetAiAware -- the AI's
+    /// sightings are computed: none (Ok). From the first such target, refused for good (the ray's answer, the cone
+    /// test and the reactions after it are not live). `view` the AI's (InitAiBrain's: `Ctl::view`; m_visrange's value
+    /// as set -- the reactions that scale it are not run here, and an AI whose controller refused is not asked).
+    pub(crate) fn ai_sight(&mut self, census: usize, view: Option<&sim::sense::View>, team: u32, far: f32, seals: &[(u32, bool)]) -> Result<(), String> {
+        if let Some(r) = self.sight_lost.get(&census) {
+            return Err(r.clone());
+        }
+        let r: Result<(), String> = (|| {
+            let v = view.ok_or("its view (InitAiBrain's SetViewRange) not set up")?;
+            let last = match self.last_seals(census) {
+                Ok(l) => l,
+                Err(_) if self.seeded && self.last.is_none() => vec![],
+                Err(e) => return Err(e),
+            };
+            let mut range = v.visrange * v.visrange;
+            let f = far * far;
+            if f < range {
+                range = f;
+            }
+            for (j, d) in last {
+                let Some(&(t, alive)) = seals.get(j) else { continue };
+                if alive && t & team == 0 && d <= range {
+                    return Err(format!("an enemy (census {j}) within its sight range: the ray's answer not computed live"));
+                }
+            }
+            if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
+                for tg in l {
+                    if let Some(tu) = self.turrets.get(tg.id as usize)
+                        && tu.sensed
+                        && tu.team & team == 0
+                        && tg.dist_sq <= range
+                    {
+                        return Err("a sensed turret within its sight range".into());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = &r {
+            self.sight_lost.insert(census, e.clone());
+        }
+        r
     }
 }

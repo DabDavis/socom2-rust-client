@@ -135,10 +135,15 @@ impl Scene {
             // lane aistate: the alertness's run-down is ours; its inputs -- the sightings (SensorTick's RequestRay from
             // the AI's head to the target's neck, answered by the DI pool frames later: the free loop's AIs are unposed
             // and the pool's batching unmodelled) and hearing (EventTick over the event pool, unwritten) -- are not
-            m.ai_tick(dt, &|_| {
-                Err("the sightings (SensorTick's rays: the AIs' heads unposed, the DI pool unmodelled) and hearing \
-                     (EventTick's event pool) record-only"
-                    .into())
+            // lane sense4: the sightings computed (none asked) while no enemy came within the AI's sight range
+            // (`tlist.rs`: Live::ai_sight); hearing still record-only
+            let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
+            m.ai_tick(dt, &|i| match &lost {
+                Some((true, lost)) => match lost.get(&i) {
+                    Some(e) => Err(format!("the sightings: {e}; and hearing (EventTick's event pool) record-only")),
+                    None => Err("hearing (EventTick's event pool: CAiEvent's pool not written) record-only -- the sightings computed: none".into()),
+                },
+                _ => Err("the sightings (the target lists not live) and hearing (EventTick's event pool) record-only".into()),
             });
         }
         let frames = self.ai_frames();
