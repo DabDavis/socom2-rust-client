@@ -313,18 +313,51 @@ impl Draws<'_> {
     }
 }
 
+/// (lane ai28) Where a look call's draws come from: a record's values in order ([`Draws`]) or the game's stream live
+/// ([`LiveDraws`]).
+pub trait DrawSrc {
+    fn next(&mut self) -> Result<i32, &'static str>;
+    /// Rfloat's `operator float`: the minimum, plus a random part of the range when there is one
+    fn rfloat(&mut self, min: f32, range: f32) -> Result<f32, &'static str> {
+        if range == 0.0 {
+            return Ok(min);
+        }
+        let r = 4.656_613e-10f32 * self.next()? as f32;
+        Ok(min + range * r)
+    }
+}
+
+impl DrawSrc for Draws<'_> {
+    fn next(&mut self) -> Result<i32, &'static str> {
+        Draws::next(self)
+    }
+}
+
+/// (lane ai28) The game's rand() stream live; `used` counts the draws taken.
+pub struct LiveDraws<'a> {
+    pub rand: &'a mut dyn FnMut() -> i32,
+    pub used: usize,
+}
+
+impl DrawSrc for LiveDraws<'_> {
+    fn next(&mut self) -> Result<i32, &'static str> {
+        self.used += 1;
+        Ok((self.rand)())
+    }
+}
+
 /// `Rfloat(min, max)`: the minimum and the range `max - min`.
 fn rf(min: f32, max: f32) -> [f32; 2] {
     [min, max - min]
 }
 
 /// `CSealCtrl::SetDefaultLookParams(look, changed)`.
-pub fn set_default_look_params(l: &mut Look, k: &LookConsts, look: i32, changed: bool, d: &mut Draws) -> Result<(), &'static str> {
+pub fn set_default_look_params(l: &mut Look, k: &LookConsts, look: i32, changed: bool, d: &mut dyn DrawSrc) -> Result<(), &'static str> {
     let [a, b] = rf(1.0, 3.0);
     l.timer = d.rfloat(a, b)?;
     l.flags = 0x80;
     l.bias = [0.0; 3];
-    let scan = |l: &mut Look, d: &mut Draws, min: f32, max: f32| -> Result<(), &'static str> {
+    let scan = |l: &mut Look, d: &mut dyn DrawSrc, min: f32, max: f32| -> Result<(), &'static str> {
         l.scan_angle = l.scan_limits;
         let [m, r] = rf(min, max);
         l.scan_timer[0] = m;
@@ -430,8 +463,8 @@ pub enum LookOp {
 }
 
 /// One look call: from the words before, the words after and its answer.
-pub fn look_call(l: &mut Look, k: &LookConsts, look: i32, op: &LookOp, d: &mut Draws) -> Result<bool, &'static str> {
-    let kind_set = |l: &mut Look, d: &mut Draws, kind: u8| -> Result<(), &'static str> {
+pub fn look_call(l: &mut Look, k: &LookConsts, look: i32, op: &LookOp, d: &mut dyn DrawSrc) -> Result<bool, &'static str> {
+    let kind_set = |l: &mut Look, d: &mut dyn DrawSrc, kind: u8| -> Result<(), &'static str> {
         let changed = l.kind != kind;
         l.kind = kind;
         set_default_look_params(l, k, look, changed, d)

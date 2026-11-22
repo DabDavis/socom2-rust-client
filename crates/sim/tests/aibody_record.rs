@@ -30,6 +30,9 @@ struct Run {
     /// Frames the controller's look write was fed (an `l` line of the SEAL's since the last frame, the pose line's
     /// look not ours), and frames LookTick turned a look not done.
     looks_fed: usize,
+    /// (lane ai28) CLook::SetDir from ours (the last frame's, after its LookTick) to the record's goal and rate: (agree,
+    /// tried, first parting)
+    setdir: (usize, usize, Option<String>),
     looks_ticked: usize,
     /// Frames the controller placed the body in its PreTick (the `a` line's place, turn or altitude not the last
     /// `e` line's: CSealCtrlAi's, outside the body) -- fed from the `a` line.
@@ -95,9 +98,22 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
             && let Some((quat0, cross)) = q.look_q
         {
             let l = &q.looks[0];
-            let theirs = sim::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done };
+            let theirs = sim::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done, goal_dir: l.goal_dir, rate: l.rate };
             if p.ai_look != Some(theirs) {
                 if lframes.contains(&f.n) || lframes.contains(&(f.n - 1)) {
+                    // (lane ai28) the controller's SetDir held: ours set to the record's goal at its rate
+                    if let Some(mut mine) = p.ai_look
+                        && theirs.goal_dir != mine.goal_dir
+                    {
+                        mine.set_dir(theirs.goal_dir, theirs.rate);
+                        r.setdir.1 += 1;
+                        let b = |l: &sim::pose::LookState| (l.curr_dir.map(f32::to_bits), l.quat0.map(f32::to_bits), l.cross.map(f32::to_bits), l.delta_t.to_bits(), l.frac_t.to_bits(), l.done);
+                        if b(&mine) == b(&theirs) {
+                            r.setdir.0 += 1;
+                        } else if r.setdir.2.is_none() {
+                            r.setdir.2 = Some(format!("frame {}: ours {mine:?} theirs {theirs:?}", f.n));
+                        }
+                    }
                     inp.ai_look = Some(theirs);
                     r.looks_fed += 1;
                 } else if r.stage.is_none() {
@@ -365,12 +381,15 @@ fn aibody_record() {
                 ctl_parted += c.first_diff.is_some() as usize;
             }
             println!(
-                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}, looks fed {} ticking {}, placed by the controller {}; cones {:?}{}){}{}; control (zero throttles): {} frames{}",
+                "{dir} SEAL {id} ({mname}) from frame {}: {} frames held (moved {}, turned {}, looks fed {} (SetDir {}/{}{}) ticking {}, placed by the controller {}; cones {:?}{}){}{}; control (zero throttles): {} frames{}",
                 rec.frames[at].n,
                 r.frames - r.first_diff.is_some() as usize,
                 r.moved,
                 r.turned,
                 r.looks_fed,
+                r.setdir.0,
+                r.setdir.1,
+                r.setdir.2.as_ref().map_or(String::new(), |d| format!(" first parting {d}")),
                 r.looks_ticked,
                 r.placed,
                 r.cones,

@@ -232,6 +232,8 @@ fn stage_r(inp: &Inputs, vu0: &mut crate::body::Vu0, parts: &mut Parts, rec: &Re
             delta_t: l.delta_t,
             frac_t: l.frac_t,
             done: l.done,
+            goal_dir: l.goal_dir,
+            rate: l.rate,
         },
         can_head_look: qx.can_head_look.ok_or("CanHeadLook with no top blend")? && control() != 1,
         dt,

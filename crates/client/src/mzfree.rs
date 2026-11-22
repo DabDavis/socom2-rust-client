@@ -410,6 +410,26 @@ pub struct Free {
     /// Lane pworld12: the turrets and vehicles the load made (`sim::hookups::load`); `None`: not given -- the team
     /// valves stay unknown
     pub hookups: Option<Vec<Hookup>>,
+    /// (lane ai28) ScanTick's constants (with the look's: `scan.look`) -- `None`: the AIs' looks not carried -- and
+    /// data_00650DD0, the scan's side every centred sweep flips (one for all SEALs; OVL2 data's word at the load)
+    pub scan: Option<sim::scan::Consts>,
+    pub scan_side: f32,
+    /// (lane ai28) the looks' counts: PreTick's target look (pos, clear), the glances, ScanTick (ran, the body's
+    /// SetLookDir, SetGoalDir(1), the timer's ClearLook, sweeps)
+    pub look_counts: LookCounts,
+}
+
+/// (lane ai28) What the AIs' carried looks did.
+#[derive(Clone, Debug, Default)]
+pub struct LookCounts {
+    pub target_pos: usize,
+    pub target_clear: usize,
+    pub glances: usize,
+    pub scans: usize,
+    pub scan_look_dirs: usize,
+    pub scan_goal_dirs: usize,
+    pub scan_clears: usize,
+    pub draws: usize,
 }
 
 /// Lane pworld12: a turret or vehicle the mission's load made (CTurret::LoadTurrets / CVehicle::LoadVehicles), as
@@ -1242,8 +1262,51 @@ impl Free {
             // lane ai11: an awake AI's PreTick writes its look (SetLookPosW(7) on a target held or seen, ClearLook(7), the
             // sensing's and the states' looks) -- the follow's frame keeps its own; any other's look mode is unknown from
             // here (an asleep AI's PreTick returns before them: its EventTick's reactions are the event pool's, not run)
+            // (lane ai28) carried: PreTick's look at its own target (CAiTarget::Tick's answer as the view has it): lost
+            // unless valid and held or seen within 5 s; else SetLookPosW(7) at the entity's place while held or seen within
+            // 2 s, its last known place after; lost, ClearLook(7). Its draws on the game's stream.
             if !navy {
-                k.look_mode = None;
+                match (k.look.is_some(), self.scan.as_ref(), self.views.get(i)) {
+                    (true, Some(sk), Some(Ok(v))) => {
+                        let at = self.follow.bodies.get(&i).map(|b| b.pos);
+                        let lost = !v.valid || (!v.held && v.since > 5.0);
+                        let op = if lost {
+                            Ok(sim::goal::LookOp::Clear)
+                        } else {
+                            let p = if v.held || v.since < 2.0 { v.pos } else { v.last_pos };
+                            match (p, at) {
+                                (Some(pos), Some(at)) => Ok(sim::goal::LookOp::Pos { pos, at }),
+                                (None, _) => Err("PreTick's target look: the target's place not given".to_string()),
+                                (_, None) => Err("PreTick's target look: the SEAL's place (no body)".to_string()),
+                            }
+                        };
+                        let before = k.look.map(|l| l.mode);
+                        let r = op.and_then(|op| {
+                            let mut n = 0usize;
+                            let mut rd = || {
+                                n += 1;
+                                rand()
+                            };
+                            let r = k.look_call(&sk.look, 7, &op, &mut rd);
+                            self.look_counts.draws += n;
+                            r.map(|_| op)
+                        });
+                        match r {
+                            Ok(sim::goal::LookOp::Clear) => self.look_counts.target_clear += (before == Some(7)) as usize,
+                            Ok(_) => self.look_counts.target_pos += 1,
+                            Err(e) => {
+                                k.look = None;
+                                k.look_mode = None;
+                                k.refused.get_or_insert(format!("CSealCtrlAi::PreTick's target look: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        k.look = None;
+                        k.look_mode = None;
+                    }
+                }
             }
             if let Err(e) = sense(i) {
                 self.aware_lost.entry(i).or_insert(e);
