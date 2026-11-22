@@ -766,6 +766,20 @@ impl Player {
     /// `d` pose, the last `q` pose's flags), the pad and the controller run from the record's start
     /// to that frame on its own bytes. `None` when the frame lacks a group the seed needs.
     pub fn seed(rec: &record::Record, at: usize, st: &Statics, gear: [Option<(P, [f32; 4])>; 3]) -> Option<Player> {
+        Self::seed_with(rec, at, st, gear, false)
+    }
+
+    /// (lane aibody) [`Player::seed`] for an AI SEAL's lines (`record::seal_pose_record`): no pad and no controller
+    /// gate are printed for it -- the controller is its `a` line's throttles (CSealCtrlAi's, fed by the caller each
+    /// frame after), the gate and the cut the constructor's (`constructed_gate`, `constructed_cut`) where the line
+    /// prints none.
+    pub fn seed_ai(rec: &record::Record, at: usize, st: &Statics, gear: [Option<(P, [f32; 4])>; 3]) -> Option<Player> {
+        let mut p = Self::seed_with(rec, at, st, gear, true)?;
+        p.body.ai = crate::machine::AiCtl(true);
+        Some(p)
+    }
+
+    fn seed_with(rec: &record::Record, at: usize, st: &Statics, gear: [Option<(P, [f32; 4])>; 3], ai: bool) -> Option<Player> {
         let prev = rec.frames.get(at)?;
         let e = prev.phases[4].as_ref()?;
         let mut body = prev.machine[4].clone()?;
@@ -815,7 +829,11 @@ impl Player {
         }
         let mut ctrl: Option<crate::ctrl::Ctrl> = None;
         let mut prone = false;
-        for f in &rec.frames[..=at] {
+        if ai {
+            let a = rec.frames[at].phases[0].as_ref()?;
+            ctrl = Some(crate::ctrl::Ctrl { throttle: a.thr?, aim_pitch: a.aim.map_or(0.0, |m| m[0]), m_138: a.aim.map_or(0.0, |m| m[2]), ..Default::default() });
+        }
+        for f in rec.frames[..=at].iter().filter(|_| !ai) {
             let p = f.pad.as_ref()?;
             let s = pad.tick(p.raw, f.dt);
             if let Some(a) = &f.phases[0] {
@@ -928,10 +946,10 @@ impl Player {
                 look_dir: q.look_dir,
                 look_done: q.looks[0].done,
             },
-            gate: e.gate.clone().or(a.gate.clone())?,
+            gate: e.gate.clone().or(a.gate.clone()).or_else(|| ai.then(constructed_gate))?,
             gate_computed: false,
             ctl_pause_ctrl: false,
-            cut: e.cut.clone().or(a.cut.clone())?,
+            cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),

@@ -243,7 +243,10 @@ impl Scene {
         let pos = [node[12], node[13], node[14]];
         let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: false, first_frame };
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
-        crate::play::Play::created(setup, c, child, vu0, None)
+        let mut p = crate::play::Play::created(setup, c, child, vu0, None)?;
+        // (lane aibody) CZSealBody's IsAi tests (SmoothXZThrottles, CanInterrupt)
+        p.player.body.ai = sim::machine::AiCtl(true);
+        Ok(p)
     }
 
     /// Before the AI's frame: each follower's body as the walk's AI reads it (its place, row 2, its states), the
