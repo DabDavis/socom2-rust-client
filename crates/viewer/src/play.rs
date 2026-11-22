@@ -163,6 +163,17 @@ impl Play {
         Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None })
     }
 
+    /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
+    /// tick is the run's first ([`Play::step`] calls `first_tick_done` after it).
+    pub fn created(setup: Setup, c: sim::play::Created, child: usize, vu0: sim::body::Vu0, cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>) -> Result<Play, String> {
+        let cx = setup.ctx();
+        let st = setup.statics(&cx);
+        let player = Player::created(&st, c)?;
+        drop(st);
+        drop(cx);
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None })
+    }
+
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
     /// the player's frame, then the game camera on it (`effects`: camera_jiggle's camera_effects
     /// node, the mission ZAnim's), then the camera's CheckDIShoot -- the reticle cast from the
@@ -198,6 +209,10 @@ impl Play {
             // here). STAND-IN, said on the screen: 0 -- the weapon lowers 5 s after the trigger even
             // with an enemy in view (the game keeps it up); the shot itself does not read it
             inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
+            // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
+            if self.ticks == 1 && !self.player.look.lean {
+                self.player.first_tick_done();
+            }
             match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
                 Ok(_) => self.ticks += 1,
                 Err(e) => {

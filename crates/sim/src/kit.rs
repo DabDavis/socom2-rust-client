@@ -495,6 +495,43 @@ impl Kit {
         }
     }
 
+    /// (lane pplayer7) The kit as the player's creation and the mission's start leave it, before its
+    /// first PreTick's FirstFrame has run its fire modes: PostCreateSeal's SetItem for each of the
+    /// type's weapons in order (`items`: the weapon, its `Ammo_Capacity` and `NumMags` -- the custom
+    /// type's counts are 0, so SetItemAmmo(slot, ammo) fills `NumMags` magazines of the capacity, at
+    /// most 10), the current magazine 0 and the fire mode 0 (SetItemByIndex), item 0 selected;
+    /// then CZKit::FirstFrame's modes -- CycleFireMode on the selected item, item 0 to mode 2 when it
+    /// has it (and item 1 likewise: `m_fd3` clear, the hand's mode none); the saved fire modes
+    /// (`data_0045A0C1`) are a profile's, none on a new game. Not set here: the weapon-up
+    /// (`wep`: none until the kit's first weapon-up -- its linear weight the constructor's 0).
+    pub fn created(items: &[(KitWeapon, i32, i32)], buttons: [u8; 4]) -> R<Kit> {
+        let line = crate::record::KitLine {
+            num_items: items.len() as i32,
+            items: items
+                .iter()
+                .map(|(w, cap, mags)| {
+                    let mut reloads = [0; 10];
+                    for r in reloads.iter_mut().take((*mags).clamp(0, 10) as usize) {
+                        *r = *cap;
+                    }
+                    crate::record::KitItem { id: w.id as i32, fire_mode: 0, cur_mag: 0, reloads }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let ws: Vec<KitWeapon> = items.iter().map(|x| x.0).collect();
+        let mut k = Kit::from_line(&line, &|id| ws.iter().find(|w| w.id == id).copied(), buttons);
+        k.cycle_fire_mode(0)?;
+        for i in 0..2 {
+            if let Some(Some(w)) = k.weapons.get(i)
+                && w.has_fire_modes[2]
+            {
+                k.fire_modes[i] = 2;
+            }
+        }
+        Ok(k)
+    }
+
     /// `CSealCtrl::SetTrigger(down)`: the trigger's edge state stepped by the button.
     pub fn set_trigger(&mut self, down: bool) {
         self.trigger = match (self.trigger, down) {

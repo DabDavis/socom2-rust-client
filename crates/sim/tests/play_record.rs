@@ -91,14 +91,28 @@ fn created_player(files: &mut gamez::files::Files, ovl: &overlay::Overlays, eng:
             println!("created: part {id} {n} (parent {parent}) is {mine:?} here");
         }
     }
-    // the kit: not computed yet (PostCreateSeal's SetItem/SetItemAmmo, PostSetupItems' func_005C74E0)
-    // -- the default (not modelled) kit, as a seed from a record that traces none
-    let _ = st;
+    // the kit (lane pplayer7): `Kit::created` over the loadout's items -- the front end's DEPLOY
+    // choice, an input here: the record's first W line's ids (the s8 records trace none: no kit, as
+    // their seed has none)
     for k in 0..2 {
         let mine = format!("{:?}", sim::pad::StickType::new_game(k));
         assert_eq!(rec.stick_types[k].map(|t| format!("{t:?}")).as_deref(), Some(mine.as_str()), "stick {k}: the new game's stick type is not the record's P line");
     }
-    let kit = sim::kit::Kit::default();
+    let kit = match rec.frames.iter().find_map(|f| f.kit[0].as_ref()) {
+        Some(l) if !st.kit_weapons.is_empty() => {
+            let items: Vec<(sim::kit::KitWeapon, i32, i32)> = l
+                .items
+                .iter()
+                .map(|it| {
+                    let w = st.kit_weapons.iter().find(|x| x.id as i32 == it.id).copied().expect("the item in zweapon.rdr");
+                    let e = wl.list.iter().find(|x| x.id as i32 == it.id).expect("the item");
+                    (w, e.ammo_capacity, e.num_mags)
+                })
+                .collect();
+            sim::kit::Kit::created(&items, st.kit_buttons.expect("the layout's buttons")).expect("Kit::created")
+        }
+        _ => sim::kit::Kit::default(),
+    };
     sim::play::Created { parts, place: me.pos, quat: me.quat, aim_pitch: None, kit, aim_on: rec.frames.iter().any(|f| !f.aim.is_empty()), first_frame: made.items.first().map(|&i| if gamez::chars::fire_class(i) == 1 { 1 } else { 2 }) }
 }
 
@@ -208,6 +222,14 @@ fn play_records() {
         let st = setup.statics(&cx);
         if std::env::var("PLAY_START").is_ok_and(|v| v == "created") {
             let c = created_player(&mut files, &ovl, &mut eng, &world, &st, &rec, me, gear, &wl);
+            // (lane pplayer7) the setup with no record: its anim types and layout the record's
+            let s2 = Setup::load_created(&mut files, &ovl, &world, &eng.assets, "m51", &c.parts, &[62, 16], &model).expect("the record-free setup");
+            for (k, v) in &rec.types {
+                assert_eq!(s2.types.get(k), Some(v), "the anim type {k}: InitializeAnimNames' is not the record's T line's");
+            }
+            assert_eq!(Some(s2.layout.bytes()), rec.layout.as_ref().map(|k| k[..19].to_vec()), "controller.rdr's Default is not the record's K line");
+            assert_eq!(s2.kit_buttons, setup.kit_buttons);
+            println!("record-free setup: {} anim types the record's, the layout Default", rec.types.len());
             CREATED.with(|x| *x.borrow_mut() = Some(c));
         }
         let mats = &setup.mats;
@@ -215,6 +237,17 @@ fn play_records() {
         col.materials = Some(mats);
         let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
         all_ok &= run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+        // (lane pplayer7) from the creation: the negative control -- CZKit::FirstFrame's take-over not
+        // run (the first PreTick's three weighted picks become two): the run must differ; the other
+        // controls are the seeded run's (PLAY_START unset)
+        if CREATED.with(|c| c.borrow().is_some()) {
+            CREATED.with(|c| c.borrow_mut().as_mut().unwrap().first_frame = None);
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit.min(60), place, gear);
+            println!("created control (FirstFrame's take-over not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the created control's run agreed with the record");
+            CREATED.with(|c| *c.borrow_mut() = None);
+            continue;
+        }
         let cross = CROSS_N.with(|c| c.get());
         // lane pplayer2's kit control: the record's reload (frame 974) and swaps with the kit held
         // from the seed (no weapon list: the kit off) -- the run must differ
@@ -677,7 +710,15 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         }
         if let (true, Some(l)) = (p.aim_on, f.aim.last()) {
             // (lane pplayer3) the aim as the frame's last aim call leaves it
-            cmp[26].check(n, p.aim == l.after.aim, || format!("{:?} the port's {:?}", p.aim, l.after.aim));
+            // (lane pplayer7) from the creation, the first frame's prev copies are the heap's (the
+            // constructor writes no m_aim_point / reticle: the port's 0xAFAFAFAF fill, copied by the first
+            // PrePostTicks' KeepPrev until SetAimPointW writes them) -- not compared while they are the fill
+            let mut theirs = l.after.aim.clone();
+            if from_created && theirs.prev_reticle[0].to_bits() == 0xAFAF_AFAF {
+                theirs.prev_point = p.aim.prev_point;
+                theirs.prev_reticle = p.aim.prev_reticle;
+            }
+            cmp[26].check(n, p.aim == theirs, || format!("{:?} the port's {:?}", p.aim, l.after.aim));
         }
         // lane pplayer4: the reticle cast here against the record's SetAimPointW lines (phase 5)
         if let Some(sh) = &o.shoot {

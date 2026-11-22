@@ -830,6 +830,8 @@ impl Player {
     pub fn created(st: &Statics, c: Created) -> R<Player> {
         let mut body = crate::aipose::created_body(st.cx)?;
         body.desired_state = 1;
+        // (the constructor's m_desiredStance 2)
+        body.desired_stance = 2;
         body.kit = c.kit;
         body.fall = crate::machine::Fall {
             m_1350: [0.0; 3],
@@ -884,7 +886,21 @@ impl Player {
             gate_computed: true,
             ctl_pause_ctrl: false,
             cut: constructed_cut(),
-            ws: None,
+            // the wall step's and the foot pin's state as the constructor leaves it: no aim or fire
+            // point (UpdateAimParams' first run sets them), m_interp1 0, the weapon-up's weights 0
+            // (m_wep_seq's constructor: the linear weight's fallback where no weapon-up is traced),
+            // m_animate_footsteps true, not turning, weapon 0 -- each tick's own from here
+            ws: Some(record::Ws {
+                aimpt: false,
+                firept: false,
+                interp1: 0.0,
+                aimpos: [0.0; 3],
+                wep_weight: 0.0,
+                wep_linear_weight: 0.0,
+                animate_footsteps: true,
+                is_turning: false,
+                weapon_id: 0,
+            }),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),
             root_prev_y,
@@ -898,7 +914,10 @@ impl Player {
             ctl_no_ground_keep: false,
             cam_z: None,
             first_frame: c.first_frame,
-            aim: crate::aim::Aim::default(),
+            // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
+            // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
+            // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
+            aim: crate::aim::Aim { dir: [0.0, 0.0, -1.0], goal: [0.0, 0.0, -1.0], ..Default::default() },
         })
     }
 
@@ -1709,6 +1728,15 @@ impl Player {
             self.aim.keep_prev();
             self.aim.update_aim_params(vu0, &ps.parts, fc, self.quat.0, pt.node(n[0], 0), pt.node(n[1], 1))?;
             s.firepos = self.aim.firepos;
+            // (lane pplayer7) from a mission start the wall step's points are UpdateAimParams' own
+            // (m_curr_aimpt / m_curr_firept / m_curr_aimpos), the aim run or not
+            if self.gate_computed
+                && let Some(w) = self.ws.as_mut()
+            {
+                w.aimpt = self.aim.aimpt;
+                w.firept = self.aim.firept;
+                w.aimpos = self.aim.aimpos;
+            }
         }
         // lane pplayer2: the kit's Tick (PrePostTick's, after UpdateAimParams): the fire delay run
         // down and the reload at its end, the trigger answered
@@ -1941,7 +1969,7 @@ impl Setup {
             types.entry(k).or_insert(v);
         }
         let set = sets.find(b"Seal anim set").ok_or("the SEALs' anim set")?;
-        let csl = *rec.types.get("CrouchStrafeLeft").ok_or("the record's anim types (T line)")?;
+        let csl = *types.get("CrouchStrafeLeft").ok_or("the anim types (the record's T line, InitializeAnimNames')")?;
         let (ease, water) = crate::machine::dynamics(files).ok_or("dynamics.rdr")?;
         let rd = |a: u32| f32::from_le_bytes(ovl.ftscore.at(a, 4).expect("OVL1").try_into().unwrap());
         let dy = crate::step::dynamics(files).ok_or("dynamics.rdr")?;
@@ -1999,6 +2027,32 @@ impl Setup {
             kit_buttons: rec.layout.as_deref().and_then(crate::kit::Kit::buttons_of),
             aim_lim,
         })
+    }
+
+    /// (lane pplayer7) [`Setup::load`] with no record: the part names and ids the made SEAL's
+    /// (`parts`: `aipose::created_parts`, the run's BodyIds), the anim types InitializeAnimNames'
+    /// (`kit::item_variants`: every name the records' `T` lines print, `tests/play_record.rs` holds
+    /// them equal), the layout controller.rdr's `Default` (a new game's: the options' config valve 1
+    /// or none -- SelectConfig("Default")).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_created(
+        files: &mut gamez::files::Files,
+        ovl: &overlay::Overlays,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        db: &str,
+        parts: &crate::pose::Parts,
+        items: &[i32],
+        model: &dyn Fn(u8) -> Option<Vec<u8>>,
+    ) -> Result<Setup, String> {
+        let layouts = crate::ctrl::layouts(files).ok_or("controller.rdr")?;
+        let l = layouts.iter().find(|l| l.name.eq_ignore_ascii_case(b"Default")).ok_or("controller.rdr has no Default config")?;
+        let rec = record::Record {
+            parts: parts.parts.iter().flatten().map(|p| (p.id, if p.parent == -2 { -1 } else { p.parent }, p.name.clone())).collect(),
+            layout: Some(l.bytes()),
+            ..Default::default()
+        };
+        Setup::load(files, ovl, world, assets, db, &rec, items, model)
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
