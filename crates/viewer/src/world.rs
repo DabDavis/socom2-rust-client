@@ -158,6 +158,38 @@ impl Scene {
             // alertness only where its sightings are refused (`Live::sight_lost`)
             let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
             let hear = &self.hear;
+            // (lane ai22) what the target state reads of each AI: its own target (the lists'), StayPut (its kit's sniper
+            // rifle; not a Navy SEAL in a region of kind 6 at its cell), m_718 (the constructor's 0 until a round hits it)
+            let views: Vec<Result<client::mzfree::TargetView, String>> = match (self.tlive.as_ref(), m.free.as_ref()) {
+                (Some(l), Some(f)) => (0..f.seals.len())
+                    .map(|i| {
+                        let tg = l.own_tg(i);
+                        let navy = client::mzfree::loaded_team(&f.seals[i]) & 2 != 0;
+                        let body = self.followers.iter().find(|x| x.idx == i && x.refused.is_none()).ok_or("the AI's body (its kit)")?;
+                        let kit = &body.play.player.body.kit;
+                        let sniper = kit.cur().is_some_and(|w| sim::zoom::id_type(w.id) == 101) && kit.cur_item_has_ammo();
+                        let pos = f.follow.bodies.get(&i).map(|b| b.pos).ok_or("the AI's place (no body)")?;
+                        let region6 = if navy {
+                            false
+                        } else {
+                            let maps = m.aimaps.as_ref().ok_or("the AI maps")?;
+                            let c = maps.location(pos).ok_or("the AI's cell (m_mapLocValid) off the maps: its last not carried")?;
+                            maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(c)))
+                        };
+                        let hit = self.combat.as_ref().map(|c| c.hit.contains(&i));
+                        Ok(client::mzfree::TargetView {
+                            valid: tg.valid,
+                            held: tg.held(),
+                            // theMission's clock as the Tick reads it (ai_tick runs CMission::Tick's += dT first)
+                            since: sim::target::time_since_last_sighting(f.follow.clock + dt, tg.time_lost_sight),
+                            pos: (tg.ent != 0).then_some(tg.pos),
+                            stay_put: sniper || region6,
+                            m718: (hit == Some(false)).then_some(0.0),
+                        })
+                    })
+                    .collect(),
+                _ => vec![],
+            };
             m.ai_tick(dt, &|i| {
                 let sight = match &lost {
                     Some((true, lost)) => match lost.get(&i) {
@@ -172,7 +204,7 @@ impl Scene {
                     (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
                 }
-            });
+            }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));

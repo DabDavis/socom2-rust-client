@@ -78,6 +78,9 @@ pub(crate) struct Live {
     pub attack: std::collections::BTreeMap<usize, Attack>,
     /// (lane ai18) the AIs whose AttackTick stopped being computed (sticky): the game's stream then lacks its draws
     pub attack_refused: std::collections::BTreeMap<usize, String>,
+    /// (lane ai22) the TARGET pushes AttackTick made this frame (CanPushAiState allowed them): applied to the controllers
+    /// after the sensing pass (`Free::target_push`), before the AIs' Ticks
+    pub target_pushes: Vec<usize>,
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
     /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
@@ -87,6 +90,8 @@ pub(crate) struct Live {
     /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go); (lane ai20) the cone tested, the
     /// cone failed (the trigger let go), the tail run
     pub attack_counts_gate: [usize; 4],
+    /// (lane ai22) TARGET pushes made
+    pub attack_counts_gate_push: usize,
     /// (lane ai21) the tail run, FireWhenReady answered true, WillFireWeapon true (AttackTick fired)
     pub attack_counts_tail: [usize; 3],
 }
@@ -775,7 +780,16 @@ impl Live {
                 own_rec: None,
             };
             if sim::stack::can_push(kind, 0, st, &pi, || sim::stack::own_can_push(top, kind, pi.script))? {
-                return Err(format!("the {} push allowed: that state's Begin/Tick not live", if target { "TARGET" } else { "PURSUE" }));
+                if !target {
+                    return Err("the PURSUE push allowed: CAiSPursue's Begin/Tick not live".into());
+                }
+                // (lane ai22) PushAiState(TARGET, 0): the push's own words on the controller after this pass
+                // (`Free::target_push`); here the two signals' ClearGoal(GOAL_NONE) (SIGNAL_2 to the top, SIGNAL_0 to the
+                // target) on the goal the cone writes next
+                let g = i.goal.as_deref_mut().ok_or("the TARGET push's ClearGoal: the controller's goal not handed")?;
+                sim::goal::clear_goal(g, 0);
+                self.target_pushes.push(census);
+                self.attack_counts_gate_push += 1;
             }
         }
         if !g.fire {
