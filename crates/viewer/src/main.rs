@@ -2706,6 +2706,8 @@ fn main() {
                 let near = cb
                     .alive()
                     .filter(|(i, _)| f.seals[*i].team & 2 == 0)
+                    // (lane aibody4) `AB_PAD_TARGET=NAME`: that census SEAL only (an awake enemy: the nearest may be asleep)
+                    .filter(|(i, _)| std::env::var("AB_PAD_TARGET").map_or(true, |n| f.seals[*i].name == n.as_bytes()))
                     .filter_map(|(_, c)| w.tree.children.get(c).map(|n| n.matrix()))
                     .map(|n| (n[12] - from[0], n[14] - from[2]))
                     .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));

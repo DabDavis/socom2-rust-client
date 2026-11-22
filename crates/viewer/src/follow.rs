@@ -139,7 +139,12 @@ impl Scene {
                 let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                 let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
                 // RequestRay's eye: GetHeadPosW (the AI's head, as the cone's point: the same pose)
-                Ok(sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())?.then_some((head, neck)))
+                let r = sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())?;
+                if std::env::var("AB_RAYS").is_ok() && i >= 4 {
+                    let (inside, dot) = cone.contains(neck);
+                    eprintln!("[ab] cone {i}->{j}: d {:.0} in {inside} dot {dot:.0} h {:.0} head {head:?} dir {:?} neck {neck:?} -> {r}", dsq.sqrt(), cone.height, cone.dir);
+                }
+                Ok(r.then_some((head, neck)))
             };
             let dt = self.sn4_dt;
             let clock = f.follow.clock;
