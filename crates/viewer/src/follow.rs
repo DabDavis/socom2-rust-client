@@ -114,6 +114,9 @@ impl Scene {
                     alive: v.iter().find(|x| x.id == j as u32 + 1).map_or(s.alive, |x| x.alive),
                     player: s.player,
                     asleep: f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep),
+                    // (lane aibody9) the suspended state's bits (its Tick's SetUpdateTargetList(false), the pop's back)
+                    upd: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.update_targetlist),
+                    inc: f.ctls.get(j).and_then(|k| k.as_ref()).is_none_or(|k| k.include_in_targetlist),
                 })
                 .collect();
             let was = live.refused.is_none();
@@ -154,7 +157,9 @@ impl Scene {
             let dt = self.sn4_dt;
             let clock = f.follow.clock;
             let awake: Vec<usize> = (0..f.seals.len())
-                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && k.refused.is_none()))
+                // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
+                // computed, its controller is not refused)
+                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none()))
                 .collect();
             // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
             // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
@@ -654,6 +659,7 @@ impl Scene {
         let Some(m) = self.mz.as_mut() else { return };
         let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut()) else { return };
         f.follow.bodies.clear();
+        f.follow.mtw.clear();
         let mut occ: Vec<sim::aimap::Loc> = f.seals.iter().filter(|s| !s.player).filter_map(|s| maps.location(s.pos)).collect();
         occ.extend(maps.location(player.pos));
         for fl in self.followers.iter_mut().filter(|x| x.refused.is_none()) {
@@ -668,6 +674,8 @@ impl Scene {
             let p = &fl.play.player;
             let m = p.node_matrix();
             let top = p.body.stack.top().map_or((0, -1), |t| (t.state as i32, t.anim_type as i32));
+            // (lane aibody9) the node's world matrix: CAiSSuspended::OnSignal(0)'s BuildMTW
+            f.follow.mtw.insert(fl.idx, m);
             f.follow.bodies.insert(
                 fl.idx,
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1 },
@@ -727,6 +735,10 @@ impl Scene {
     pub(crate) fn followers_tick(&mut self) {
         let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
         let Some((outs, refused)) = outs else { return };
+        // (lane aibody9) the SEALs dozing under the suspended state, their controllers not refused
+        let suspended: Vec<bool> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| {
+            f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.snoozing && c.suspended.is_some() && c.refused.is_none())).collect()
+        });
         // lane aigoto2: a follower behind an AI master: its start (m_76), step and the master's snake (points, on)
         let fol: std::collections::BTreeMap<usize, String> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(std::collections::BTreeMap::new(), |f| {
             f.ctls
@@ -749,6 +761,7 @@ impl Scene {
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
         let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
         let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
+        let mut teleports: std::collections::BTreeSet<usize> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -776,6 +789,11 @@ impl Scene {
                         stances.entry(j).or_default().push((None, Some(2)));
                         false
                     }
+                    // (lane aibody9) CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix) on the body
+                    sim::aitask::Effect::Teleport(_) => {
+                        teleports.insert(j);
+                        false
+                    }
                     _ => true,
                 });
             }
@@ -790,6 +808,14 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
+            if teleports.remove(&x.idx) {
+                // REFUSED, said: CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0: ResetAltitude, m_last_altitude
+                // reset, the snake path cleared; CEntity::TeleportTo: the velocities zeroed, m_next_matrix, the quaternion,
+                // UpdatePosW, UpdateAiMapLoc) on the body's words is not written
+                eprintln!("[ab9] {}: woken (the suspended state's pop): TeleportTo on its body not written -- refused", x.name);
+                x.refused = Some("CZSealBody::TeleportTo (the suspended state's pop) not written on the body".into());
+                continue;
+            }
             if let Some(ws) = takes.remove(&x.idx) {
                 // (lane aibody6) a weighted GetScript's PickVariant rand()s were drawn from the game's stream at the call
                 // (the controller's `draw_takes`, its plan this body's lookups): the picks made here from those draws, every
@@ -859,6 +885,12 @@ impl Scene {
             if x.enemy {
                 // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
                 let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w));
+                // (lane aibody9) a dozing SEAL under the suspended state: no Tick (PreTick's early return), so its
+                // throttles stay where CAiSSuspended::OnSignal(0)'s StopThrottles(false) left them -- zero -- its stance
+                // unasked and its fudge velocities the last Tick's
+                let dozing = suspended.get(x.idx).copied().unwrap_or(false);
+                let held = x.play.ai_drive.map_or(([0.0; 3], [0.0; 3]), |d| (d.2, d.3));
+                let goto = if dozing { Some(([0.0; 4], None, held.0, held.1)) } else { goto };
                 let d = match drive.remove(&x.idx).or(goto) {
                     Some(d) => {
                         self.ab.driven += 1;

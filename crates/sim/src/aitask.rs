@@ -219,6 +219,21 @@ pub enum Effect {
     /// lane aibody6: with the PickVariant draws its lookups took from the game's stream at the call ([`Ctl::draw_takes`];
     /// `None` not drawn: no [`Ctl::take_plan`])
     TakeWeapon(i32, Option<Vec<i32>>),
+    /// lane aibody9: CAiSFollow::OnSignal(2 or 3) on the host's follow words -- 2: the path's m_20 bit 0 off,
+    /// SetDoAiMapCollide(true), m_master 0 (and the CAiState::Signal SIGNAL_2 part's SetAiBit2(false)); 3: the path's
+    /// m_20 bit 0 on (SetFlags(1, 0)), UpdatePhase(0), SetDoAiMapCollide(false), m_master 0. The modes are the
+    /// controller's ([`Ctl::mode`])
+    FollowSignal(i32),
+    /// lane aibody9: CSealCtrlAi::StopThrottles(false) (seal_ai.cpp OVL2 0x567840: SetThrottle 0-3 to 0 and m_throttle[0..4]
+    /// zeroed) -- CAiSSuspended::OnSignal(0)'s, on the host's throttle words
+    StopThrottles,
+    /// lane aibody9: CZSealBody::TeleportTo(&m_matrix) (seal.cpp 0x546CF0: ResetAltitude, m_last_altitude at the place
+    /// with the normal up and no polygon, the snake path cleared; CEntity::TeleportTo: the velocities zeroed, the matrix,
+    /// the quaternion from it, UpdatePosW, UpdateAiMapLoc) -- CAiSSuspended::OnSignal(1)'s, on the host's body
+    Teleport([f32; 16]),
+    /// lane aibody9: func_005F6350(3)'s SetStanceDelayed(stance, -1) (a draw for the delay when it asks) and
+    /// SetAiBit2(bit2) on the host's stance words (as [`Host::stance_restore`])
+    StanceRestore(i32, bool),
     /// lane aistate3: func_00270BE0(anim, 0) (CZAnim::Pause, no chain): the script's anim paused while a state covers it
     /// (CAiSScript::OnSignal(2)); the host makes it at once (the walk stops at it)
     AnimPause(usize),
@@ -413,6 +428,32 @@ pub struct Ctl {
     /// stream AT the call ([`Ctl::draw_takes`]), so a [`Effect::TakeWeapon`] carries its draws; `None`: no body (a take's
     /// weighted pick is then refused by the body)
     pub take_plan: Option<TakePlan>,
+    /// lane aibody9: CAiSSuspended's words while it is on the stack ([`Ctl::push_suspended`])
+    pub suspended: Option<Suspended>,
+    /// lane aibody9: the follow's func_005F6350(2) saves while a state covers it (the suspended state's push)
+    pub follow_covered: Option<Covered>,
+    /// lane aibody9: the entity's node active, m_update_targetlist and m_include_in_targetlist as the suspended state
+    /// leaves them (its Tick turns the first two off, its pop gives back what its entry kept); the constructor's true.
+    /// SetSleeping's own bits are [`Ctl::entity_on`]
+    pub node_active: bool,
+    pub update_targetlist: bool,
+    pub include_in_targetlist: bool,
+}
+
+/// Lane aibody9: CAiSSuspended (ai_states.h; OnSignal OVL2 0x5F1E40, Tick 0x5F1C70) -- what its entry (SIGNAL_0) keeps
+/// of the SEAL: the node on (m_nodeActive), its place (m_matrix: BuildMTW of the node, the host's -- `None` not given),
+/// the two target-list bits; its flags (SetSnoozing's SetFlags(3, 0)), m_bit0 (SIGNAL_0's SetBit0(true), cleared after
+/// each running stack tick) and m_active. m_animset is kept too, but only given back under flag 0x10, which the doze's
+/// flags (3) never carry: not kept here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suspended {
+    pub flags: u32,
+    pub bit0: bool,
+    pub active: bool,
+    pub node_active: bool,
+    pub matrix: Option<[f32; 16]>,
+    pub include: bool,
+    pub update: bool,
 }
 
 /// lane aibody6: func_0057D710's lookups for a weapon kind `w` on a body as it stands -- each blend's representative,
@@ -493,6 +534,11 @@ impl Default for Ctl {
             spursue: None,
             stack_timer: 0.0,
             take_plan: None,
+            suspended: None,
+            follow_covered: None,
+            node_active: true,
+            update_targetlist: true,
+            include_in_targetlist: true,
         }
     }
 }
@@ -806,6 +852,257 @@ impl Ctl {
             st.update(false);
         }
         if self.refused.is_some() { None } else { Some(true) }
+    }
+
+    /// Lane aibody9: CSealCtrlAi::SetSnoozing(true)'s push (seal_ai.cpp 0x56D6A0): PushAiState(AI_STATE_SUSPENDED, 1) --
+    /// CanPushAiState passes the suspension always -- then CAiStateStack::Push (seal_aistate.cpp): SIGNAL_2 to the state on top
+    /// (the script: as [`Ctl::stack_push`]'s, its func_005F6350(2) saves now with the host's stance words `bits`; the
+    /// follow: func_005F6350(2)'s saves ([`Ctl::follow_covered`]), SetAiBit2(false), the own part, CAiSFollow::OnSignal(2)
+    /// -- the path's m_20 bit 0 off, the collision on, SetAiMode(1) (6: the follow is still on top) and m_master 0, the
+    /// host's ([`Effect::FollowSignal`]`(2)`)); the suspended state on and SIGNAL_0 to it -- CAiState::Signal's Reset
+    /// (m_bit0 set, active), the own part (SetAiMode(1) with the top test `on_top`, func_00570F90(1.0), SetAiBit2(false),
+    /// ClearGoal), CAiSSuspended::OnSignal(0): StopThrottles(false) ([`Effect::StopThrottles`]), the node's m_active, its
+    /// world matrix (`mtw`, the host's), the target-list bits kept; no script response (the base's 0); func_005F7470's
+    /// words; then SetSnoozing's SetFlags(3, 0) and m_active. `None` refused.
+    pub fn push_suspended(&mut self, c: &Consts, on_top: Option<bool>, bits: Option<(i32, Option<bool>)>, mtw: Option<[f32; 16]>) -> Option<bool> {
+        use crate::stack;
+        if self.refused.is_some() {
+            return None;
+        }
+        let Some(st) = self.stack.clone() else {
+            self.refuse("PushAiState(18): the state stack is not computed".into());
+            return None;
+        };
+        let (stance, bit2) = match bits {
+            Some((s, b)) => (Some(s), b),
+            None => (None, None),
+        };
+        match st.kinds.first().copied() {
+            None => {}
+            Some(stack::SCRIPT) => {
+                let Some(k) = self.script.as_ref() else {
+                    self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
+                    return None;
+                };
+                if k.bit3 {
+                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
+                    return None;
+                }
+                if self.animset_moved {
+                    self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
+                    return None;
+                }
+                let anim = k.anim;
+                let cov = Covered { stance, bit2, mode: self.mode, speed: self.speed };
+                if let Some(k) = self.script.as_mut() {
+                    k.covered = Some(cov);
+                    k.mode_saved = Some(self.mode);
+                }
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
+                if let Some(a) = anim {
+                    self.effects.push(Effect::AnimPause(a));
+                }
+                self.effects.push(Effect::RouteClear(false));
+            }
+            Some(stack::FOLLOW) => {
+                self.follow_covered = Some(Covered { stance, bit2, mode: self.mode, speed: self.speed });
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
+                // CAiSFollow::OnSignal(2): SetAiMode(1) -- AiStateIs(AI_STATE_FOLLOW) still: 6
+                self.set_ai_mode(c, 1, on_top);
+                self.effects.push(Effect::FollowSignal(2));
+            }
+            Some(t) => {
+                self.refuse(format!("CAiStateStack::Push(18): SIGNAL_2 to state {t} (its OnSignal not written)"));
+                return None;
+            }
+        }
+        let mut s2 = st;
+        s2.kinds.insert(0, stack::SUSPENDED);
+        self.stack = Some(s2);
+        self.stack_timer = 0.0;
+        self.effects.push(Effect::StackSignal(0));
+        self.own_signal_goal(0);
+        self.set_ai_mode(c, 1, on_top);
+        if !self.speed_factor(c, 1.0) {
+            self.refuse("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+            return None;
+        }
+        // CAiSSuspended::OnSignal(0)
+        self.effects.push(Effect::StopThrottles);
+        self.suspended = Some(Suspended {
+            flags: 3,
+            bit0: true,
+            active: true,
+            node_active: self.node_active && self.entity_on,
+            matrix: mtw,
+            include: self.include_in_targetlist,
+            update: self.update_targetlist,
+        });
+        if let Some(st) = self.stack.as_mut() {
+            st.update(false);
+        }
+        if self.refused.is_some() { None } else { Some(true) }
+    }
+
+    /// Lane aibody9: CAiStateStack::Tick (OVL2 0x5F8030) with the suspended state on top, as CSealCtrlAi::PreTick runs
+    /// StateTick for it (seal_ai.cpp 0x56DE10: before the doze's early return): its own stack empty, so CAiSSuspended::Tick
+    /// (0x5F1C70) -- no fade (flag 8: not the doze's), and on m_bit0 (its first frame) the node off (flag 1), the target
+    /// list no longer updated (flag 2), out of the lists (flag 4: not the doze's) -- Result() running while m_active; then
+    /// func_005F7470's words, SetFlags(0, 0x80000000), the stack's clock and m_bit0 cleared.
+    pub fn suspended_tick(&mut self, dt: f32) {
+        if self.refused.is_some() {
+            return;
+        }
+        let Some(mut s) = self.suspended.clone() else {
+            return self.refuse("CAiSSuspended::Tick: its words not kept".into());
+        };
+        if !s.active {
+            return self.refuse("CAiSSuspended::Tick: inactive (the stack's pop of it) not written".into());
+        }
+        if s.flags & 8 != 0 {
+            return self.refuse("CAiSSuspended::Tick: the fade (flag 8) not written".into());
+        }
+        if s.bit0 {
+            if s.flags & 1 != 0 {
+                self.node_active = false;
+            }
+            if s.flags & 2 != 0 {
+                self.update_targetlist = false;
+            }
+            if s.flags & 4 != 0 {
+                self.include_in_targetlist = false;
+            }
+        }
+        s.bit0 = false;
+        self.suspended = Some(s);
+        self.stack_timer += dt;
+        if let Some(st) = self.stack.as_mut() {
+            st.update(false);
+        }
+    }
+
+    /// Lane aibody9: CSealCtrlAi::SetSnoozing(false)'s PopAiState(AI_STATE_SUSPENDED) (CAiStateStack::Pop(ai, 18): only
+    /// with it on top) -- CAiState::Signal(SIGNAL_1): func_005F6350(1) (SetDebug(false)), its own stack PopAll'd (empty),
+    /// func_005F6190 (m_54 -1), the own part (StackSignal(1), ClearGoal, SetAiBit2(false)); CAiSSuspended::OnSignal(1):
+    /// the node back in the world (a SEAL's node is the world's child: nothing reparents it in the free mission),
+    /// TeleportTo(&m_matrix) ([`Effect::Teleport`]), the node's m_active and the two list bits given back (no anim set:
+    /// flag 0x10 not the doze's); data_0044D630/628 (18: SIGNAL_3's kind-24 test false); SIGNAL_3 to the state under
+    /// it -- the follow: func_005F6350(3) from [`Ctl::follow_covered`] (StanceRestore, SetAiMode, func_00570F90), the own
+    /// part (StackSignal(3), ClearGoal), CAiSFollow::OnSignal(3) (SetAiMode(6), the host's path flag, step and collision:
+    /// [`Effect::FollowSignal`]`(3)`); the script: as [`pop_top`]'s; func_005F7470's words. `None` refused.
+    pub fn pop_suspended(&mut self, c: &Consts, on_top: Option<bool>) -> Option<()> {
+        use crate::stack;
+        if self.refused.is_some() {
+            return None;
+        }
+        if !self.stack.as_ref().is_some_and(|s| s.is(stack::SUSPENDED)) {
+            // PopAiState(18) with another state on top: nothing
+            return Some(());
+        }
+        let Some(s) = self.suspended.take() else {
+            self.refuse("CAiSSuspended::OnSignal(1): its words not kept".into());
+            return None;
+        };
+        self.debug = false;
+        self.effects.push(Effect::StackSignal(1));
+        self.own_signal_goal(1);
+        let Some(m) = s.matrix else {
+            self.refuse("CAiSSuspended::OnSignal(1): TeleportTo(m_matrix) -- the node's world matrix at the push not given".into());
+            return None;
+        };
+        self.effects.push(Effect::Teleport(m));
+        self.node_active = s.node_active;
+        self.update_targetlist = s.update;
+        self.include_in_targetlist = s.include;
+        if let Some(st) = self.stack.as_mut() {
+            st.kinds.remove(0);
+        }
+        match self.stack.as_ref().and_then(|s| s.kinds.first().copied()) {
+            None => {}
+            Some(stack::FOLLOW) => {
+                let Some(cov) = self.follow_covered.take() else {
+                    self.refuse("func_005F6350(3): the follow's saves not kept".into());
+                    return None;
+                };
+                let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                    self.refuse("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    return None;
+                };
+                self.effects.push(Effect::StanceRestore(stance, bit2));
+                self.set_ai_mode(c, cov.mode, on_top);
+                if !self.speed_factor(c, cov.speed) {
+                    self.refuse("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    return None;
+                }
+                self.effects.push(Effect::StackSignal(3));
+                self.own_signal_goal(3);
+                self.set_ai_mode(c, 6, on_top);
+                self.effects.push(Effect::FollowSignal(3));
+            }
+            Some(stack::SCRIPT) => {
+                let cov = {
+                    let Some(k) = self.script.as_ref() else {
+                        self.refuse("CAiStateStack::Pop: the script's words not kept".into());
+                        return None;
+                    };
+                    if k.f.flags & 4 != 0 {
+                        self.refuse("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
+                        return None;
+                    }
+                    if k.bit3 {
+                        self.refuse("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
+                        return None;
+                    }
+                    if self.animset_moved {
+                        self.refuse("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
+                        return None;
+                    }
+                    k.covered
+                };
+                let Some(cov) = cov else {
+                    self.refuse("func_005F6350(3): the covered state's saves not kept".into());
+                    return None;
+                };
+                let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                    self.refuse("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    return None;
+                };
+                self.effects.push(Effect::StanceRestore(stance, bit2));
+                self.set_ai_mode(c, cov.mode, on_top);
+                if !self.speed_factor(c, cov.speed) {
+                    self.refuse("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    return None;
+                }
+                self.effects.push(Effect::StackSignal(3));
+                self.own_signal_goal(3);
+                let k = self.script.as_mut().unwrap();
+                let Some(saved) = k.mode_saved.take() else {
+                    self.refuse("CAiSScript::OnSignal(3): m_mode_saved not kept".into());
+                    return None;
+                };
+                k.covered = None;
+                let anim = k.anim;
+                if anim.is_some() {
+                    k.f.w.held_once = true;
+                    k.f.w.m60 = 0.0;
+                }
+                self.set_ai_mode(c, saved, on_top);
+                if let Some(a) = anim {
+                    self.effects.push(Effect::AnimResume(a));
+                }
+                self.effects.push(Effect::RouteClear(false));
+            }
+            Some(t) => {
+                self.refuse(format!("CAiStateStack::Pop of the suspended state: SIGNAL_3 to state {t} (its OnSignal(3) not written)"));
+                return None;
+            }
+        }
+        if let Some(st) = self.stack.as_mut() {
+            st.update(false);
+        }
+        if self.refused.is_some() { None } else { Some(()) }
     }
 
     /// Lane aistate3: func_005605A0(ai, kind) (OVL2, seal_ai.cpp's port spelling) for a kind other than 1 (kind 1's draw

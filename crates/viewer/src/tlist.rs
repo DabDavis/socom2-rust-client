@@ -234,6 +234,10 @@ pub(crate) struct SealIn {
     pub alive: bool,
     pub player: bool,
     pub asleep: bool,
+    /// (lane aibody9) m_update_targetlist and m_include_in_targetlist as the suspended state leaves them (SetSleeping's
+    /// are `asleep`'s)
+    pub upd: bool,
+    pub inc: bool,
 }
 
 impl Live {
@@ -294,8 +298,8 @@ impl Live {
             ents.push(Ent {
                 id: self.seal_id(j),
                 ty: ENT_TYPE_SEAL,
-                upd: on,
-                inc: on,
+                upd: on && s.upd,
+                inc: on && s.inc,
                 alive: s.alive,
                 team: s.team,
                 pos: s.pos,
