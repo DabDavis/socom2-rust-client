@@ -115,6 +115,10 @@ pub struct Out {
     pub thr: [f32; 4],
     pub stance: Option<i32>,
     pub step: u32,
+    /// lane ai10: the controller's m_fudge_velM for the body's ComputeNextPosition -- m_78c (CSealCtrlAi::Tick's
+    /// decayed fudge: no SetFudgeVelW written on the follow's path, so 0) plus PathFollowTick's push onto the leg
+    /// in x
+    pub fudge_m: [f32; 3],
 }
 
 struct Ops<'a, 'w> {
@@ -374,6 +378,9 @@ pub fn frame(
         point,
     };
     let mut hide = false;
+    // m_fudge_velM on PreTick's entry: CSealCtrlAi::Tick's m_fudge_velM = m_78c (FudgeDecay of zero: nothing on
+    // the follow's path calls SetFudgeVelW)
+    let mut fudge = [0.0f32; 3];
     // the creep's frame (CSealCtrlAi::CreepTick(dT, walk), lane ai10): the goal the hide cell's
     let creep_in = |f: &Follower, gp: [f32; 3], tol: f32, walk: bool| crate::ai::CreepIn {
         pos_valid: true,
@@ -487,8 +494,9 @@ pub fn frame(
                         f.leg.leg_to = to;
                         f.leg.leg_len = len;
                     }
-                    if out.push.is_some() {
-                        return Err("PathFollowTick's push onto the leg (m_fudge_velM: the body's fudge not carried by sim::play)".into());
+                    // the push: fv = m_fudge_velM (m_78c as CSealCtrlAi::Tick left it), fv.x += push, SetFudgeVelM
+                    if let Some(p) = out.push {
+                        fudge[0] += p;
                     }
                     f.leg.leg_dot = out.leg_dot;
                     f.leg.leg_done = out.leg_done;
@@ -649,5 +657,5 @@ pub fn frame(
             stance = Some(f.asked);
         }
     }
-    Ok(Out { thr: f.thr, stance, step: f.st.step })
+    Ok(Out { thr: f.thr, stance, step: f.st.step, fudge_m: fudge })
 }

@@ -40,7 +40,7 @@ pub struct Play {
     pub child: usize,
     /// (lane ai9) An AI follower's body: its controller's throttles and asked stance for the next tick
     /// (`sim::play::Input::ai`), no pad, no fire feed, no camera.
-    pub ai_drive: Option<([f32; 4], Option<i32>)>,
+    pub ai_drive: Option<([f32; 4], Option<i32>, [f32; 3])>,
     prev: [bool; 16],
     acc: f32,
     pub ticks: u64,

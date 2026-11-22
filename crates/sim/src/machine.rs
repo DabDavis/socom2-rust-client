@@ -70,6 +70,9 @@ pub struct Body {
     // -- not on the k line: the tick's inputs and the velocity
     pub desired_stance: i32,
     pub vel_m: [f32; 3],
+    /// (lane ai10) the controller's m_fudge_velM as ComputeNextPosition reads it (an AI's: PathFollowTick's push
+    /// onto its leg; the player's never set) -- added to velM there and zeroed
+    pub fudge_m: [f32; 3],
     pub m_23c: f32,
     pub m_240: f32,
     pub m_244: f32,
@@ -2616,6 +2619,10 @@ impl Body {
             let z = if top.flags & flag::REVERSE != 0 { -8.0 / t } else { 8.0 / t };
             self.vel_m = [self.vel_m[0] + 0.0, self.vel_m[1] + 0.0, self.vel_m[2] + z];
         }
+        // the controller's fudge: m_velM.Add(&ctrl->m_fudge_velM), then zeroed (velR's fudge none here)
+        let fv = self.fudge_m;
+        self.vel_m = [self.vel_m[0] + fv[0], self.vel_m[1] + fv[1], self.vel_m[2] + fv[2]];
+        self.fudge_m = [0.0; 3];
         let mut f50 = 0.0;
         let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
         if !c.tune.use_vel_y {

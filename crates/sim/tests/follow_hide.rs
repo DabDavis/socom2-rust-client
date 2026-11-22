@@ -78,6 +78,8 @@ fn run(dir: &str, maps: &AiMaps, c: &hide::Consts, neg: u32) -> Option<Tally> {
     let mut here: BTreeMap<u32, u32> = BTreeMap::new();
     let mut last_m6c: BTreeMap<u32, u32> = BTreeMap::new();
     let mut look_mode: BTreeMap<u32, i32> = BTreeMap::new();
+    // Moving(ai) as the last g line (PreTick's return, before the Tick) left it
+    let mut moving: BTreeMap<u32, (bool, u32)> = BTreeMap::new();
     // the look lines since each SEAL's last F line
     let mut looks: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     // a goal to see on the SEAL's next g line: (frame text, the cell)
@@ -105,8 +107,12 @@ fn run(dir: &str, maps: &AiMaps, c: &hide::Consts, neg: u32) -> Option<Tally> {
                 continue;
             }
             "g" => {
+                let gg = sim::ai::group(&tk[2..]);
+                if let Some(g) = &gg {
+                    moving.insert(id, (g.goal_type == 3 && (g.pos_valid || g.dir_valid), g.stamp));
+                }
                 if let Some((at, cell)) = want_goal.remove(&id)
-                    && let Some(g) = sim::ai::group(&tk[2..])
+                    && let Some(g) = gg
                 {
                     let ctr = maps.cell_center(cell);
                     t.check("goal", g.goal_type == 3 && ctr.is_some_and(|p| p.map(f32::to_bits) == g.goal_pos.map(f32::to_bits)), || {
@@ -129,6 +135,26 @@ fn run(dir: &str, maps: &AiMaps, c: &hide::Consts, neg: u32) -> Option<Tally> {
         let Some(f) = follow::parse_f(&tk[2..]) else { continue };
         let seen_looks = looks.remove(&id).unwrap_or_default();
         let prev6c = last_m6c.insert(id, f.m6c);
+        if f.master == 2 && f.step_in == 5 && (f.step_out == 5 || f.step_out == 7) {
+            // step 5: on while Moving -- m_7c 1 with the alert stamp clear, else ClearGoal(3) and m_7c 0 -- else to 7
+            // with m_6c bit 1 and m_80 cleared (HideCheck's reset to 0 not traced: those frames left out)
+            let (mv, _) = moving.get(&id).copied().unwrap_or((false, 0));
+            let at = format!("{dir} frame {frame} seal {id} step 5->{}", f.step_out);
+            if mv && f.fl[5] == 0 {
+                // StampHas(m_stamp, ~0): CAiStamp's m_8 is not the g line's stamp word (0x40000000 there while m_7c
+                // stays 1): not traced -- counted
+                *t.refused.entry("step 5's ClearGoal(3) (the alert stamp's m_8 not traced)".into()).or_default() += 1;
+                continue;
+            }
+            if mv && f.step_out == 7 {
+                *t.refused.entry("step 5: the goal gone between PreTick's g line and the Tick".into()).or_default() += 1;
+                continue;
+            }
+            t.check("step5", (f.step_out == 5) == mv && (f.fl[5] == 1) == mv, || format!("{at}: moving {mv} m7c {}", f.fl[5]));
+            if !mv {
+                t.check("step5", f.m6c & 2 == 0 && f.m80 == 0.0, || format!("{at}: m6c {:x} m80 {}", f.m6c, f.m80));
+            }
+        }
         if f.master != 2 || f.step_in != 4 {
             continue;
         }

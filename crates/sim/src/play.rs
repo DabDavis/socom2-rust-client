@@ -183,7 +183,8 @@ pub struct Input {
     /// (lane ai9) An AI-driven SEAL (CSealCtrlAi): its controller's `m_throttle` after its PreTick's ramp and
     /// the stance its PostTick's DoSetStance asked (`m_desiredStance`), in place of the pad's ThrottlesPreTick
     /// and the stance button. The body's tick (CZSealBody) is the same class for the player and an AI.
-    pub ai: Option<([f32; 4], Option<i32>)>,
+    /// (lane ai10) and the controller's m_fudge_velM (ComputeNextPosition's: PathFollowTick's push).
+    pub ai: Option<([f32; 4], Option<i32>, [f32; 3])>,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -1164,8 +1165,9 @@ impl Player {
         if inp.ticks || self.ctl_pause_ctrl {
             self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
         }
-        if let Some((t, _)) = inp.ai {
+        if let Some((t, _, fv)) = inp.ai {
             self.ctrl.throttle = t;
+            self.body.fudge_m = fv;
         }
         let thr = self.ctrl.throttle;
         out.thr = thr;
@@ -1180,7 +1182,7 @@ impl Player {
             waterdepth: s.waterdepth,
             vel_m: s.vel_m,
         };
-        if let Some((_, st)) = inp.ai {
+        if let Some((_, st, _)) = inp.ai {
             if let Some(st) = st {
                 s.desired_state = st;
             }

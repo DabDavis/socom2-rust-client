@@ -843,7 +843,11 @@ pub fn path_follow_tick(c: &Consts, t: &TickIn, dt: f32) -> Result<TickOut, &'st
             // the alert: func_00558030 (blocked, the flag set) or func_00558440 (the SEAL at the cell,
             // func_00569AA0, asked to avoid) for dT, on the record's state before the raise
             let Some((raises, k)) = t.alert else {
-                return Err("the line walk met or blocked (the alert: not written)");
+                return Err(if met {
+                    "the line walk met a SEAL (the alert's raise and func_00556370's tick: not written)"
+                } else {
+                    "the line walk blocked (the alert's raise and func_00556370's tick: not written)"
+                });
             };
             let level = if met { 1 } else { 2 };
             let Some(x) = raises
