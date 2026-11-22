@@ -43,6 +43,7 @@ pub mod follow;
 pub mod followtick;
 pub mod followai;
 pub mod goal;
+pub mod handle;
 pub mod hide;
 pub mod hookups;
 pub mod hold;

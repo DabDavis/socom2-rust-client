@@ -1,0 +1,373 @@
+//! Lane aibody5: `CSealCtrlAi::HandleEvent` (ai/seal_aievent.cpp, OVL2 0x5F95D0) -- the judge EventTick's walks hand
+//! each event they meet, in order, until one answers true -- and the start of its voice arm (func_005F8D40).
+//!
+//! The prelude, as the game: the AI's own event (the owner's id: false), the event's seen bit for the AI (a footstep
+//! has none), the order against the AI's own event while it lasts (`ev.type - own.type < 0`: false), the owner's
+//! entity and whether it is a comrade (`!func_00572D30`: mode 4 takes anyone, else a shared team bit is a comrade),
+//! `AiMaps.GetLocation(ev.pos)` (off the maps: marked unless a footstep, false), a VISIBLE event (a corpse's) only
+//! through the AI's view cone and a Chance of the line's visibility x data_00650BF8, the event marked, the top
+//! state's Virtual34 (the base's true; CAiSAction's and CAiSBreach's refused); then by kind:
+//!
+//! - ENTITY (a footstep): a comrade's false; an enemy's true -- its reaction (within 15 in height, the target gone
+//!   past 1.5 s, the owner a SEAL: a Navy SEAL keeps it as its own event 2 s, any other pushes the EVENT state when
+//!   CanSeePoint) computed up to the push (unwritten: CAiSEvent);
+//! - VOICE: func_005F8D40 -- its CanSeePoint gate computed, the arms past it refused (the sound's kind);
+//! - EXPLOSION: CanSeePoint, then SetAiAware(DIRECTION) and the EVENT state (refused);
+//! - ALARM: SetAiAware(GENERAL), false; GENERIC / LIGHTSOFF / DOOR: a terrorist's EVENT state (refused), false;
+//! - WEPHIT: an enemy's hit seen (CanSeePoint): func_00572240 (`shotat::take`), true;
+//! - WEPFIRE: an enemy's shot: the target gone past 1 s or the band below DIRECTION -- SetAiAware(DIRECTION) and the
+//!   AI's own event a copy of the shot's for RandBetween(1, 4) s --, the shooter's CTarget flagged 0x400, true; a
+//!   comrade's: the target gone past 3 s -- SetAiAware(DIRECTION) and the own event at the comrade's target (an AI's)
+//!   or its m_1458 (the player's: refused) --, true;
+//! - CORPSE: func_00558AE0 (unwritten: the corpse's state), SetAiAware(GENERAL), own event 1-2 s, true;
+//! - HELPME (a pass-by's call): a comrade's -- not busy, the target gone past 3 s: the near-missed entity made the
+//!   target and PURSUE pushed (refused) --, true; an enemy's false;
+//! - any other kind: an enemy's, the target gone past 5 s: EVENT pushed (refused), true.
+//!
+//! Every arm's ANSWER is computed; an effect past the answer that is not written here (a state pushed, a comrade's
+//! target read, the corpse's state) is [`Out::unwritten`] -- the answer stands, the AI's words after it are not the
+//! game's. Every input the game reads from elsewhere comes through [`World`]; whatever it cannot give is a refusal
+//! (`Err`), never a guess. The random draws are the game's stream, in the game's order (Chance, then RandBetween).
+
+use crate::aievent::*;
+use crate::sight::SeePoint;
+
+/// The judging AI as HandleEvent reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ai {
+    pub id: u32,
+    pub index: u32,
+    pub team: u32,
+    /// m_26c == 4 (func_00572D30 takes anyone)
+    pub mode4: bool,
+    /// IsNavySeal (team bit 2)
+    pub navy: bool,
+    pub pos: [f32; 3],
+    /// the AI's own event after EventTick's Tick: (kind, duration)
+    pub own: (u8, f32),
+    /// the top state (`sim::stack` ids; None: an empty stack)
+    pub top: Option<i32>,
+    /// GetAiAware
+    pub band: u8,
+    /// m_aibit16, m_aibit17 (HELPME's busy test)
+    pub bit16: bool,
+    pub bit17: bool,
+}
+
+/// The event's owner as GetEntityById finds it: `None` no entity (an owner of -1).
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub team: u32,
+    /// a SEAL (m_type 2)
+    pub seal: bool,
+    pub player: bool,
+}
+
+/// What HandleEvent asks of the world. Each answer `Err` refuses the call.
+pub trait World {
+    /// `AiMaps.GetLocation(pos)` found a cell
+    fn known(&self, pos: [f32; 3]) -> bool;
+    /// `CSensorCone::Contains` on the AI's cone fields (a visible event's)
+    fn in_cone(&self, pos: [f32; 3]) -> Result<bool, String>;
+    /// `AiMaps.ComputeLineVisibility(myLoc, pos, 0, 15)` (a visible event's) times data_00650BF8
+    fn line_chance(&self, pos: [f32; 3]) -> Result<f32, String>;
+    /// `AiMaps.CanSeePoint(m_posW, pos, rangeSq x theMission+0x174)`
+    fn see_point(&self, pos: [f32; 3], range_sq: f32) -> Result<SeePoint, String>;
+    /// HandleEvent's TargetGone(limit): no valid target, or not held and not seen for `limit` s
+    fn target_gone(&self, limit: f32) -> Result<bool, String>;
+    /// the game's rand()
+    fn rand(&mut self) -> i32;
+}
+
+/// What a call did besides its answer, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fx {
+    /// the AI's seen bit set on the event (MarkEvent) / cleared (UnmarkEvent)
+    Mark,
+    Unmark,
+    /// the event queue's Create(ev.id) (a visible event)
+    Queue,
+    /// SetAiAware(band, 0 or the point, -1): the -1 time's delay is the caller's
+    Aware(u8),
+    /// SetOwnEvent: the AI's own event becomes this kind at this place for this long
+    Own { ty: u8, pos: [f32; 3], duration: f32 },
+    /// FindTarget(owner) -> m_flags |= 0x400 (no target: nothing)
+    Flag400(u32),
+    /// func_00572240(this, owner, 0): `shotat::take`
+    Take(u32),
+}
+
+/// The answer and its effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Out {
+    pub taken: bool,
+    /// the effects computed, in order, up to `unwritten`
+    pub fx: Vec<Fx>,
+    /// an effect past `fx` that is not written here (a state pushed, a comrade's target read): the answer is the
+    /// game's, but the AI's words after the call are not -- the caller refuses the controller with this
+    pub unwritten: Option<String>,
+}
+
+/// data_00650BF8 / theMission+0x174 are the caller's (in [`World`]). The two random helpers, zkit.h's Rfloat.
+fn rfloat(min: f32, range: f32, w: &mut dyn World) -> f32 {
+    if range == 0.0 {
+        min
+    } else {
+        let r = 4.656_613e-10f32 * w.rand() as f32;
+        min + range * r
+    }
+}
+
+fn rand_between(lo: f32, hi: f32, w: &mut dyn World) -> f32 {
+    rfloat(lo, hi - lo, w)
+}
+
+const STATE_ACTION: i32 = crate::stack::ACTION;
+const STATE_BREACH: i32 = crate::stack::BREACH;
+
+/// `CSealCtrlAi::HandleEvent(ev, distSq)`. `seen` the AI's bit on the event now (the caller keeps the bits).
+pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist: f32, w: &mut dyn World) -> Result<Out, String> {
+    let no = |fx: Vec<Fx>| Ok(Out { taken: false, fx, unwritten: None });
+    if ev.owner == ai.id {
+        return no(vec![]);
+    }
+    let seen = ev.ty != AIE_ENTITY && seen;
+    if seen {
+        return no(vec![]);
+    }
+    // LiveEvent: the own event unless it ran out
+    let (oty, odur) = ai.own;
+    let live = !(odur != NO_EXPIRE && odur <= 0.0);
+    let order = if live { ev.ty as i8 as i32 - oty as i8 as i32 } else { 1 };
+    if order < 0 {
+        return no(vec![]);
+    }
+    let seal = owner.filter(|o| o.seal);
+    let comrade = match owner {
+        Some(o) => !(ai.mode4 || o.team & ai.team == 0),
+        None => false,
+    };
+    let mut fx = vec![];
+    let known = w.known(ev.pos);
+    if !known {
+        if ev.ty != AIE_ENTITY {
+            fx.push(Fx::Mark);
+        }
+        return no(fx);
+    }
+    if ev.visible {
+        fx.push(Fx::Queue);
+        let mut seen_it = false;
+        if w.in_cone(ev.pos)? {
+            let c = w.line_chance(ev.pos)?;
+            if rfloat(0.0, 1.0, w) <= c {
+                seen_it = true;
+            }
+        }
+        if !seen_it {
+            return no(fx);
+        }
+    }
+    if ev.ty != AIE_ENTITY {
+        fx.push(Fx::Mark);
+    }
+    // the top state's Virtual34: the base's true
+    match ai.top {
+        Some(STATE_ACTION) | Some(STATE_BREACH) => {
+            return Err(format!("HandleEvent: the top state {}'s Virtual34 (CAiSAction / CAiSBreach) not written", ai.top.unwrap()));
+        }
+        _ => {}
+    }
+    let push = |what: &str| Some(format!("HandleEvent kind {}: {what} -- PushAiState(AI_STATE_EVENT / PURSUE) and the state's set-up not written", ev.ty));
+    let mut unwritten: Option<String> = None;
+    let mut taken = false;
+    match ev.ty {
+        AIE_ENTITY => {
+            if !comrade {
+                let near = (ai.pos[1] - ev.pos[1]).abs() < 15.0;
+                if near && w.target_gone(1.5)? && seal.is_some() {
+                    if ai.navy {
+                        fx.push(Fx::Own { ty: ev.ty, pos: ev.pos, duration: 2.0 });
+                    } else {
+                        let range = match ev.range_sq {
+                            Range::Exact(r) => r,
+                            Range::AtMost(_) => return Err("HandleEvent's footstep: CanSeePoint over its range, only bounded here".into()),
+                        };
+                        if w.see_point(ev.pos, range)?.decide(&mut || w.rand()) {
+                            unwritten = push("an enemy's footstep heard");
+                        }
+                    }
+                }
+                taken = true;
+            }
+        }
+        AIE_VOICE => {
+            // func_005F8D40: GetLocation, then CanSeePoint(m_posW, pos, m_radius) -- its arms by the sound's kind
+            return Err("HandleEvent's voice (func_005F8D40): the sound's kind and radius (CSoundEventView) not modelled".into());
+        }
+        AIE_EXPLOSION => {
+            if !comrade {
+                let range = match ev.range_sq {
+                    Range::Exact(r) => r,
+                    Range::AtMost(_) => return Err("HandleEvent's explosion: its range only bounded".into()),
+                };
+                // GetCell(myLoc): the AI's own cell (always on the maps here: it stands on them)
+                if w.see_point(ev.pos, range)?.decide(&mut || w.rand()) {
+                    fx.push(Fx::Aware(crate::aware::DIRECTION));
+                    if w.target_gone(5.0)? {
+                        unwritten = push("an explosion seen");
+                    }
+                    taken = true;
+                }
+            }
+        }
+        AIE_ALARM => fx.push(Fx::Aware(crate::aware::GENERAL)),
+        AIE_GENERIC | AIE_LIGHTSOFF | AIE_DOOR => {
+            if !ai.navy && w.target_gone(3.0)? {
+                unwritten = push("a door / generic event heard");
+            }
+        }
+        AIE_WEPHIT => {
+            if !comrade {
+                let range = match ev.range_sq {
+                    Range::Exact(r) => r,
+                    Range::AtMost(_) => return Err("HandleEvent's impact: its range only bounded".into()),
+                };
+                if w.see_point(ev.pos, range)?.decide(&mut || w.rand()) {
+                    fx.push(Fx::Take(ev.owner));
+                    taken = true;
+                }
+            }
+        }
+        AIE_WEPFIRE => {
+            if !comrade {
+                let gone = w.target_gone(1.0)?;
+                if gone || ai.band < crate::aware::DIRECTION {
+                    fx.push(Fx::Aware(crate::aware::DIRECTION));
+                    let d = rand_between(1.0, 4.0, w);
+                    fx.push(Fx::Own { ty: ev.ty, pos: ev.pos, duration: d });
+                }
+                fx.push(Fx::Flag400(ev.owner));
+                taken = true;
+            } else {
+                if w.target_gone(3.0)? {
+                    unwritten = Some(
+                        "HandleEvent's comrade's shot: SetAiAware(DIRECTION) and the own event at the comrade's AI target (its m_67c) or the \
+                         player's m_1458 -- not modelled"
+                            .into(),
+                    );
+                }
+                taken = true;
+            }
+        }
+        AIE_CORPSE => {
+            unwritten = Some("HandleEvent's corpse: func_00558AE0 (the corpse's state), SetAiAware(GENERAL), the own event 1-2 s -- not written".into());
+            taken = true;
+        }
+        AIE_HELPME => {
+            if comrade {
+                let busy = ai.bit16 && !ai.bit17;
+                if !busy && w.target_gone(3.0)? {
+                    unwritten = Some(
+                        "HandleEvent's call for help: FindTarget(the near-missed entity), IsEnemy, SetTarget and PURSUE -- not written".into(),
+                    );
+                }
+                taken = true;
+            }
+        }
+        _ => {
+            if !comrade && w.target_gone(5.0)? {
+                unwritten = push("an event of no kind of its own");
+                taken = true;
+            }
+        }
+    }
+    Ok(Out { taken, fx, unwritten })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct W {
+        gone: bool,
+        draws: Vec<i32>,
+    }
+    impl World for W {
+        fn known(&self, _: [f32; 3]) -> bool {
+            true
+        }
+        fn in_cone(&self, _: [f32; 3]) -> Result<bool, String> {
+            Err("cone".into())
+        }
+        fn line_chance(&self, _: [f32; 3]) -> Result<f32, String> {
+            Err("line".into())
+        }
+        fn see_point(&self, _: [f32; 3], _: f32) -> Result<SeePoint, String> {
+            Ok(SeePoint::Yes)
+        }
+        fn target_gone(&self, _: f32) -> Result<bool, String> {
+            Ok(self.gone)
+        }
+        fn rand(&mut self) -> i32 {
+            self.draws.remove(0)
+        }
+    }
+
+    fn ai() -> Ai {
+        Ai { id: 9, index: 3, team: 4, mode4: false, navy: false, pos: [0.0; 3], own: (0, 0.0), top: None, band: 0, bit16: false, bit17: false }
+    }
+
+    fn ev(ty: u8, owner: u32) -> Event {
+        Event { id: 1, ty, duration: 0.1, pos: [10.0, 0.0, 0.0], range_sq: Range::Exact(1e6), owner, visible: false }
+    }
+
+    #[test]
+    fn enemy_shot_raises_and_keeps_the_event() {
+        let player = Some(Owner { team: 2, seal: true, player: true });
+        let mut w = W { gone: true, draws: vec![0x4000_0000] };
+        let o = handle_event(&ai(), &ev(AIE_WEPFIRE, 2), false, player, 100.0, &mut w).unwrap();
+        assert!(o.taken);
+        assert_eq!(o.fx[0], Fx::Mark);
+        assert_eq!(o.fx[1], Fx::Aware(crate::aware::DIRECTION));
+        assert!(matches!(o.fx[2], Fx::Own { ty: AIE_WEPFIRE, duration, .. } if (duration - 2.5).abs() < 1e-3));
+        // the band already DIRECTION and a target held: the flag alone, no draw
+        let mut a = ai();
+        a.band = crate::aware::DIRECTION;
+        let mut w = W { gone: false, draws: vec![] };
+        let o = handle_event(&a, &ev(AIE_WEPFIRE, 2), false, player, 100.0, &mut w).unwrap();
+        assert_eq!(o.fx, vec![Fx::Mark, Fx::Flag400(2)]);
+        // the own event still a shot's: a hit (6 < 7) answered false, nothing done
+        a.own = (AIE_WEPFIRE, 1.0);
+        let o = handle_event(&a, &ev(AIE_WEPHIT, 2), false, player, 100.0, &mut w).unwrap();
+        assert_eq!(o, Out { taken: false, fx: vec![], unwritten: None });
+    }
+
+    #[test]
+    fn helpme_and_footsteps() {
+        let player = Some(Owner { team: 2, seal: true, player: true });
+        let mut w = W { gone: true, draws: vec![] };
+        // an enemy's call for help: false, marked
+        let o = handle_event(&ai(), &ev(AIE_HELPME, 2), false, player, 1.0, &mut w).unwrap();
+        assert_eq!(o, Out { taken: false, fx: vec![Fx::Mark], unwritten: None });
+        // a comrade's footstep: false, nothing
+        let mate = Some(Owner { team: 4, seal: true, player: false });
+        let o = handle_event(&ai(), &ev(AIE_ENTITY, 5), false, mate, 1.0, &mut w).unwrap();
+        assert_eq!(o, Out { taken: false, fx: vec![], unwritten: None });
+        // mode 4: the same teammate is no comrade
+        let mut a = ai();
+        a.mode4 = true;
+        a.pos[1] = 100.0;
+        assert!(handle_event(&a, &ev(AIE_ENTITY, 5), false, mate, 1.0, &mut w).unwrap().taken);
+    }
+}
+
+/// theMission's `ai_params.ambient_noise` (CMission::AI_PARAMS at 0x144, +0x30: theMission+0x174, Reset's 1.0,
+/// mission.rdr's `ai_params { ambient_noise }` over it) -- the CanSeePoint range's factor in HandleEvent.
+pub fn ambient_noise(mission: &gamez::rdr::Value) -> f32 {
+    let mut x = [1.0f32];
+    if let Some(ai) = gamez::rdr::findtag(mission, b"ai_params").and_then(|f| f.value()) {
+        gamez::rdr::find_real(ai, b"ambient_noise", &mut x);
+    }
+    x[0]
+}

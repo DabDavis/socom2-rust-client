@@ -49,6 +49,7 @@ pub const FOREST: (f32, f32) = (20.0, 0.85);
 /// One step of `CAiMaps::WalkLine` as its callback sees it.
 struct Step<'a> {
     map: &'a Map,
+    loc: Loc,
     cell: u32,
     dist: f32,
     t: f32,
@@ -73,7 +74,7 @@ fn walk_line(maps: &AiMaps, from: [f32; 3], to: [f32; 3], step: f32, f: &mut dyn
         let Some(map) = maps.map(l.map) else { return false };
         *cur = Some(l);
         match map.cell(l) {
-            Some(cell) => f(&Step { map, cell, dist: t * len, t }),
+            Some(cell) => f(&Step { map, loc: l, cell, dist: t * len, t }),
             None => false,
         }
     };
@@ -131,6 +132,87 @@ pub fn line_visibility(maps: &AiMaps, from: [f32; 3], to: [f32; 3], flags: u32) 
         return Ok(0.0);
     }
     Ok(1.0 - vis.clamp(0.0, 1.0))
+}
+
+/// What `CAiMaps::CanSeePoint` leaves to its Chance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeePoint {
+    /// the visibility left is 1: seen, no draw
+    Yes,
+    /// 0 or less: not seen, no draw
+    No,
+    /// in between: `Chance(vis)` -- one rand() draw, `4.656613e-10 * r <= vis`
+    Chance(f32),
+}
+
+impl SeePoint {
+    /// The answer with the draw made where the walk leaves one (`rand` the game's stream).
+    pub fn decide(self, rand: &mut dyn FnMut() -> i32) -> bool {
+        match self {
+            SeePoint::Yes => true,
+            SeePoint::No => false,
+            SeePoint::Chance(v) => 4.656_613e-10f32 * rand() as f32 <= v,
+        }
+    }
+}
+
+/// The sighting walk's file statics (ai_mapwalk.cpp, OVL2 0x64FA38-0x64FA50): another map's cell off its link,
+/// cover (water, brush, forest, grass), going in or out of doors, and doing so through an opaque cell.
+pub const SIGHT_OTHER_MAP: f32 = 0.2;
+pub const SIGHT_COVER: f32 = 0.9;
+pub const SIGHT_INSIDE: f32 = 0.75;
+pub const SIGHT_OPAQUE: f32 = 0.25;
+
+/// `CAiMaps::CanSeePoint(from, to, rangeSq)` (ai_mapwalk.cpp): `WalkLine(from, to, _SightLineCallback, 0.2)` --
+/// the first cell's location kept; a cell past the range (its distance squared over `range_sq`) leaves nothing;
+/// else another map's cell with no link x0.2, a door (action type 1) or type 7 shut (state 0) is opaque, cover
+/// x0.9, a change of indoors past the start x0.75 (and x0.25 through an opaque cell). Fully visible: seen; none:
+/// not; between: a Chance. A walk that stops (off the maps, a missing cell) keeps what it had.
+/// The doors' state is the file's (0: `_reset_cell`); a door opened at run time is the caller's to refuse.
+pub fn can_see_point(maps: &AiMaps, from: [f32; 3], to: [f32; 3], range_sq: f32) -> SeePoint {
+    let mut vis = 1.0f32;
+    let mut flag = false;
+    let mut first: Option<Loc> = None;
+    walk_line(maps, from, to, 0.2, &mut |s| {
+        if s.t == 0.0 {
+            first = Some(s.loc);
+        }
+        if s.dist * s.dist > range_sq {
+            vis = 0.0;
+        } else {
+            let soil = soil(s.cell);
+            let mut opaque = soil == 0 || soil == 8 || soil == SOIL_NOALT;
+            if first.is_some_and(|f| f.map != s.loc.map) && s.cell >> 8 & 1 == 0 {
+                vis *= SIGHT_OTHER_MAP;
+            }
+            if s.cell >> 7 & 1 != 0
+                && let Some(a) = s.map.action(s.loc)
+                && (a.kind == 1 || a.kind == 7)
+                && a.state == 0
+            {
+                opaque = true;
+            }
+            if matches!(soil, 2 | SOIL_BRUSH | SOIL_FOREST | SOIL_GRASS) {
+                vis *= SIGHT_COVER;
+            }
+            let inside = inside_bit(s.cell);
+            if s.t > 0.0 && inside != flag {
+                vis *= SIGHT_INSIDE;
+                if opaque {
+                    vis *= SIGHT_OPAQUE;
+                }
+            }
+            flag = inside;
+        }
+        vis > 0.0
+    });
+    if !(vis < 1.0) {
+        SeePoint::Yes
+    } else if !(vis <= 0.0) {
+        SeePoint::Chance(vis)
+    } else {
+        SeePoint::No
+    }
 }
 
 /// func_0060B470: the shadow and the indoor share about a cell -- the cell's and each traversable
