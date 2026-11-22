@@ -62,6 +62,7 @@ pub mod pose;
 pub mod ppt;
 pub mod proj;
 pub mod pursue;
+pub mod rayframe;
 pub mod record;
 pub mod replay;
 pub mod round;

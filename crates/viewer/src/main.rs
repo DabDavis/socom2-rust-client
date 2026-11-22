@@ -102,6 +102,12 @@ struct Scene {
     weapon_overrides: bool,
     /// The mission's AI maps (`sim::aimap`: the shade's GetInterpolatedShadow), read at the load.
     aimaps: Option<sim::aimap::AiMaps>,
+    /// (lane aibody3) the sensor rays' frame: the frame's dT, mission.rdr's vision and SensorTick's constants, the
+    /// map's materials (func_0060B120's opacities), the world's light grid (EntityLight)
+    sn4_dt: f32,
+    sight_k: Option<(sim::sight::Vision, sim::vis::Consts)>,
+    sight_mats: Option<sim::material::Materials>,
+    light_grid: Option<pkt::frame::LightGrid>,
     /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
     /// the frame's move reaches the node).
     seal_prev: std::collections::HashMap<String, [f32; 3]>,
@@ -198,6 +204,10 @@ impl Scene {
             popups_seen: 0,
             weapon_overrides: false,
             aimaps: None,
+            sn4_dt: 0.0,
+            sight_k: None,
+            sight_mats: None,
+            light_grid: None,
             seal_prev: Default::default(),
             ripples: None,
             rec_has_wt: false,
@@ -302,6 +312,17 @@ impl Scene {
         self.aimaps = sim::aimap::AiMaps::load(&mut self.files, &db, &self.ovl.zsealetc)
             .map_err(|e| eprintln!("{name}: the AI maps: {e}"))
             .ok();
+        // (lane aibody3) the sensor rays' inputs
+        self.sight_k = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some((sim::sight::Vision::read(&m), sim::vis::Consts::new(&self.ovl.zsealetc)?))
+        })();
+        if let Some(w) = self.world.as_ref() {
+            self.sight_mats = sim::material::Materials::load(&mut self.files, &db, w.default_material.as_deref());
+            self.light_grid = Some(pkt::frame::LightGrid::new(w));
+        }
         self.seal_prev.clear();
         self.gpu.lock().unwrap().reset();
         self.hook();
@@ -502,6 +523,7 @@ impl Scene {
         // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
+        self.sn4_dt = dt;
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
@@ -606,7 +628,10 @@ impl Scene {
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz, acc);
             // (lane ai16) the AIs' fire, gated on their sighting of the player (none computed yet: refused)
-            cb.ai_attack(&|_| None);
+            // (lane aibody3) wired to the AIs' computed sightings of the player (`tlist::Live::seen`: its CTarget's 0x200)
+            let me = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().position(|s| s.player));
+            let live = self.tlive.as_ref();
+            cb.ai_attack(&|i| live?.seen(i, me?));
         }
         // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
         if let Some(mut cb) = self.combat.take() {
@@ -900,6 +925,23 @@ impl Scene {
                 eprintln!("[ai12] cam: centre {c:?} eye {eye:?} followers {:?}", self.followers.iter().map(|f| f.play.player.pos).collect::<Vec<_>>());
             }
             return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
+        }
+        // (lane aibody3) AB_CAM=NAME: a camera on the census SEAL of that name (its driven body's place), from the
+        // player's side -- AB_CAM_UP above the player, looking at the SEAL's chest
+        if let Ok(name) = std::env::var("AB_CAM") {
+            let at = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| {
+                let j = f.seals.iter().position(|s| s.name.eq_ignore_ascii_case(name.as_bytes()))?;
+                Some(self.followers.iter().find(|x| x.idx == j).map_or(f.seals[j].pos, |x| x.play.player.pos))
+            });
+            if let Some(t) = at {
+                let up = std::env::var("AB_CAM_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0f32);
+                // AB_CAM_NEAR=D: from D units off the SEAL (diagonally, AB_CAM_UP above it) instead of the player's side
+                let e = match std::env::var("AB_CAM_NEAR").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    Some(d) => [t[0] + d, t[1], t[2] + d],
+                    None => p.player.pos,
+                };
+                return client::camera::Fly::looking([e[0], e[1] + up, e[2]], [t[0], t[1] + 12.0, t[2]]).matrix();
+            }
         }
         cam
     }

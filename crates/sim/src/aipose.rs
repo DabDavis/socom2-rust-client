@@ -403,11 +403,17 @@ pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind
 /// matrices, `None` where none was made; a part without a model keeps its parent, slot and live bit
 /// (each move tests `m_node`). SetPartAsGear: the gear's pose (`gear`, `pose::gear_of`), oriented onto its
 /// node when it has one, its slot emptied. The launcher's SetPartAsGear is not a filed part's (not compared).
-/// The anims' remap (func_0057D5E0) is the blend stack's, not the parts'. Refused: no kit (`items` empty --
-/// the game's FirstFrame with no item 0 or 1 changes nothing, but an empty list here means not modelled).
+/// The anims' remap (func_0057D5E0) is the blend stack's, not the parts'. An unarmed SEAL (`items` empty, the
+/// kit made -- `kit` holds the "null" model) is legitimately empty: FirstFrame tests `m_item[0]` then `m_item[1]`
+/// (null or id 254) and calls no ChangeItemModel, UpdateScopeModel and the silencer need a primary, the fire
+/// modes are the kit's own state -- the parts are left as created (the Informant). Refused: no kit made
+/// (`kit` empty: Cast::weapons not loaded, so `items` says nothing).
 pub fn kit_first_frame(parts: &mut Parts, items: &[u8], kit: &[Option<[f32; 16]>], gear: [Option<([f32; 3], [f32; 4])>; 3]) -> R<()> {
+    if kit.is_empty() {
+        return Err("the kit not made (Cast::weapons not loaded)");
+    }
     if items.is_empty() {
-        return Err("the kit's items not known (Cast::weapons not loaded)");
+        return Ok(());
     }
     let (rifle, pistol, weapon) = (pose::N - 4, pose::N - 3, pose::N - 1);
     let named = |parts: &Parts, n: &str| pose::named(parts, n).ok_or("a part the weapons hang on");
