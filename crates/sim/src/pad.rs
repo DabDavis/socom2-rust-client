@@ -22,6 +22,21 @@ pub struct StickType {
 }
 
 impl StickType {
+    /// (lane pplayer7) The stick as a new game's front end leaves it at the mission: ReadControlFile's,
+    /// then preset 0's response (CPad::SetPreset(_, 0): the constant 0.65, the dead zone 0.3, the slew
+    /// 0.75 -- the options' `stick_preset` valve 0, UISetStickPreset on the right stick, and the
+    /// tuners' UI variables taking the left stick to the same three) with the left stick's power
+    /// (`m_valueForN`) left at 1 -- the right's 3 is preset 0's and ReadControlFile's alike. Measured
+    /// against the records' `P` lines (every record made from a new game: `tests/play_record.rs`
+    /// asserts it bit for bit); a profile whose options moved the sliders differs (not modelled).
+    pub fn new_game(stick: usize) -> StickType {
+        let mut t = StickType::read_control_file(stick);
+        t.value_for_constant = 0.65;
+        t.absolute_dead_zone = 0.3;
+        t.slew_k = 0.75;
+        t
+    }
+
     /// `CStickType::ReadControlFile(stick)`: 0 the left stick, 1 the right.
     pub fn read_control_file(stick: usize) -> StickType {
         if stick == 0 {
