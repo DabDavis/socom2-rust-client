@@ -148,6 +148,12 @@ impl Free {
         let c = self.ctls.get(i)?.as_ref()?;
         c.refused.is_none().then_some(!c.asleep)
     }
+
+    /// Lane ai5: why a SEAL's AI controller is not followed (the first thing asked of it this side does not compute).
+    pub fn ai_refused(&self, name: &[u8]) -> Option<String> {
+        let i = self.seals.iter().position(|s| s.name == name)?;
+        self.ctls.get(i)?.as_ref()?.refused.clone()
+    }
 }
 
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the

@@ -32,8 +32,8 @@ pub(crate) struct Bodies {
 }
 
 /// What the AI hands a SEAL's body on a frame after the first (the AI's, lane ai's): its PreTick's answer, the
-/// flags UpdateLODFlags set, the inputs of [`sim::aipose::AiFirst`]. `None`: not computed (the body refused).
-#[allow(dead_code)]
+/// flags UpdateLODFlags set, the inputs of [`sim::aipose::AiFirst`]. `Err`: not computed, why (the body refused).
+#[derive(Clone, Debug)]
 pub(crate) struct AiFrame {
     pub awake: bool,
     pub lod: sim::aipose::Lod,
@@ -59,6 +59,30 @@ fn ctx<'a>(b: &'a Bodies, motion: &'a gamez::motion::Motion, set: usize) -> sim:
 }
 
 impl Scene {
+    /// Lane ai5: each AI SEAL's frame for [`Scene::ai_bodies_tick`] from the walk's AI (`client::mzfree::Free`): its
+    /// PreTick's answer the controller's sleep as the task commands left it (`Free::ai_awake`); a SEAL asleep needs
+    /// nothing more (CSealCtrlAi::PreTick false: the body only keeps dT). An awake SEAL is refused: UpdateLODFlags'
+    /// flags are the camera SEAL's PreTick over its target list (`m_targets`: its members, their order -- the lean's
+    /// and the footsteps' caps -- and `m_distSq`) with each node's `Rendered(2)`, none of them kept here; and the AI's
+    /// own tick (its turn, move, stance and look: CSealCtrlAi::Tick) is not run record-free.
+    pub(crate) fn ai_frames(&self) -> std::collections::HashMap<String, Result<AiFrame, String>> {
+        let mut out = std::collections::HashMap::new();
+        let Some(b) = self.ai_bodies.as_ref() else { return out };
+        let free = self.mz.as_ref().and_then(|m| m.free.as_ref());
+        for s in &b.seals {
+            let r = match free {
+                None => Err("the mission's walk not started record-free".to_string()),
+                Some(f) => match f.ai_awake(s.name.as_bytes()) {
+                    None => Err(f.ai_refused(s.name.as_bytes()).unwrap_or_else(|| "no AI controller set up".to_string())),
+                    Some(false) => Ok(AiFrame { awake: false, lod: Default::default(), ai: Default::default() }),
+                    Some(true) => Err("awake: UpdateLODFlags (the camera SEAL's target list) and CSealCtrlAi::Tick not computed record-free".to_string()),
+                },
+            };
+            out.insert(s.name.clone(), r);
+        }
+        out
+    }
+
     /// Each AI SEAL made at the mission's start (`mission_start` with no record) given its computed first frame.
     pub(crate) fn ai_bodies_start(&mut self, dt: f32) {
         let r: Result<(), String> = (|| {
@@ -141,14 +165,14 @@ impl Scene {
 
     /// A frame of the AI SEALs' bodies at `dt`: each ticked on from its last frame when the AI's frame is known
     /// (`ai`: by the SEAL's name; `None` -- the AI not run -- refuses the SEAL, its body holding where it is).
-    pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Option<AiFrame>) {
+    pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Result<AiFrame, String>) {
         let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
         b.frames += 1;
         let motion = ch.cast.motion.clone().unwrap();
         let mut seals = std::mem::take(&mut b.seals);
         for s in seals.iter_mut().filter(|s| s.refused.is_none()) {
             let r: Result<bool, String> = (|| {
-                let f = ai(&s.name).ok_or("the AI's frame (its PreTick's answer, the LOD flags, its turn) not computed: the body held at its last frame")?;
+                let f = ai(&s.name).map_err(|e| format!("the AI's frame not computed ({e}): the body held at its last frame"))?;
                 if !f.awake {
                     s.prev = sim::aipose::asleep_frame(&s.prev, dt)?;
                     return Ok(false);

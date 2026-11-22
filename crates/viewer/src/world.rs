@@ -69,9 +69,10 @@ impl Scene {
 
     /// A frame of the walk at `dt` from the camera `cam` (the last frame's); the anims' instances put on the grid.
     pub(crate) fn world_tick(&mut self, dt: f32, cam: [f32; 16]) {
-        // lane pworld5: the AI SEALs' bodies ticked on as far as computed (the AI's frame not computed yet: each
-        // refused once, holding its first frame)
-        self.ai_bodies_tick(dt, &|_| None);
+        // lane pworld5: the AI SEALs' bodies ticked on as far as computed; lane ai5: each SEAL's frame from the walk's
+        // AI (asleep: ticked on; awake or its controller refused: refused once, holding its last frame)
+        let frames = self.ai_frames();
+        self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {

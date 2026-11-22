@@ -299,6 +299,14 @@ impl Scene {
                 if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
                     self.world_start(&db, &seals, &teams, rand);
                 }
+                // lane ai5: the other SEALs made where the start put them (LoadVehicles' AI entries, their own types:
+                // no loadout) and each one's first frame computed (`ai_bodies_start`); ticked on by the walk's AI in
+                // `world_tick` (PW_AI_BODIES=0: not made)
+                if std::env::var("PW_AI_BODIES").map_or(true, |v| v != "0") {
+                    let crew = self.crew(&db, &[]);
+                    self.make_ai_seals(&seals, &crew);
+                    self.ai_bodies_start(1.0 / 60.0);
+                }
                 Some(place.ok_or("LoadVehicles placed no player")?)
             }
             None => None,
@@ -433,6 +441,37 @@ impl Scene {
     /// the record's camera (its parameters as the mission's ZAnim left them) and SEALs: each made
     /// as LoadVehicles does (the first the player's: its shadow), posed by the record's nodes.
     /// The camera matrix to draw from.
+    /// Lane ai5: `--play`'s AI SEALs -- every entry after the player's made as LoadVehicles does (`spawn_at` with an AI
+    /// control at the start's matrix, the kit's first frame), for `ai_bodies_start` to pose.
+    fn make_ai_seals(&mut self, seals: &[mission::Seal], crew: &std::collections::HashMap<Vec<u8>, usize>) {
+        let (Some(world), Some(ch)) = (self.world.as_mut(), self.chars.as_mut()) else { return };
+        let mut made = 0;
+        for r in seals.iter().skip(1) {
+            let Some(ty) = crew.get(r.name.as_bytes()).copied().or_else(|| ch.type_by_model(&r.model)).or_else(|| ch.cast.chars.find(r.model.as_bytes())) else {
+                eprintln!("[pw] {}: no type of model {}", r.name, r.model);
+                continue;
+            };
+            self.pipe.settle();
+            match ch.spawn_at(&mut self.engine.assets, world, &mut self.pipe, ty, &r.name, gamez::chars::Control::Ai, &r.matrix) {
+                Ok(child) => {
+                    let p = ch.seals.last_mut().unwrap();
+                    let gear = sim::pose::gear_of(&ch.cast.chars);
+                    if let Err(e) = p.0.seal.kit_first_frame(gear) {
+                        eprintln!("[pw] {}: the kit's first frame: {e}", r.name);
+                    }
+                    world.tree.children[child] = p.0.seal.node.clone();
+                    for (k, m) in p.0.seal.palette().into_iter().enumerate() {
+                        self.pipe.chars.palettes.insert((child, k as u32), m);
+                    }
+                    made += 1;
+                }
+                Err(e) => eprintln!("[pw] {}: not made: {e}", r.name),
+            }
+        }
+        self.pipe.settle();
+        eprintln!("[pw] --play: {made} AI SEALs made at the mission's start");
+    }
+
     fn mission_start(&mut self, params: Option<&[u8; 0x90]>, seals: &[mission::Seal], sets: &[mission::SetTest], crew: &std::collections::HashMap<Vec<u8>, usize>) {
         let world = self.world.as_mut().unwrap();
         match client::front::landmark_far_plane(world) {
