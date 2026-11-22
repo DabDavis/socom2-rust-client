@@ -217,7 +217,7 @@ impl Scene {
                 if !live.attack.contains_key(&j)
                     && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
                 {
-                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), fired: false, last_shots: 0 });
+                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0 });
                 }
                 {
                     let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&k| (k, None)).collect());
@@ -261,6 +261,12 @@ impl Scene {
                         },
                     );
                     goals_out.push((j, goal));
+                    // (lane ai22) the AI's Tick later this frame: DecayTick(&m_dicipline) (asleep, dozing or refused: no Tick)
+                    if !k.snoozing && k.refused.is_none()
+                        && let Some(gk) = gate_k.as_ref()
+                    {
+                        live.dicipline_tick(j, navy, gk, dt);
+                    }
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
                     }

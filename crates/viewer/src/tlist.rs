@@ -111,9 +111,9 @@ pub(crate) struct Attack {
     pub tr: sim::airand::Trigger,
     pub spray: f32,
     pub fire: sim::aifire::FireParams,
-    /// (lane ai21) AttackTick's WillFireWeapon answered true once: m_dicipline multiplied (data_0064FE28) -- its
-    /// decay toward 1 not carried, so GetAccuracyFactor's m_70c is refused from then on
-    pub fired: bool,
+    /// (lane ai22) m_dicipline (CAiDecay at 0x70c: the constructor's 1, goal 1, linear): AttackTick's shot multiplies it
+    /// (data_0064FE28), CSealCtrlAi::Tick's DecayTick runs it back ([`Live::dicipline_tick`]); GetAccuracyFactor's m_70c
+    pub dicipline: sim::aware::Decay,
     /// (lane ai21) the body's kit's pulls already turned into rounds
     pub last_shots: u32,
 }
@@ -840,9 +840,7 @@ impl Live {
         let muzzle = i.muzzle.and_then(|m| m(w.id)).ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
         let a = self.attack.get_mut(&census).ok_or("the tail: the AI's trigger words")?;
         let (mut fire, mut tr) = (a.fire, a.tr);
-        if a.fired {
-            return Err("the tail's spread: m_dicipline multiplied by an earlier shot (data_0064FE28; its decay toward 1 not carried)".into());
-        }
+        let m70c_now = a.dicipline.value;
         // func_0055F0A0's spread at the distance its straight shot will find (the same setup and shot on a copy: m_dist
         // is the straight shot's); AI state 4 (DEPLOY on top) takes accuracy 1; the target down (its m_state 2) halves
         // the row's figure; the factor GetAccuracyFactor's (m_d4, the stance, moving past 25, m_70c)
@@ -854,7 +852,8 @@ impl Live {
                 && sim::aifire::straight(&mut q, from, fv, muzzle).is_ok();
             if ok {
                 let deploy = i.states.as_ref().and_then(|s| s.first()).is_some_and(|s| s.0 == 4);
-                let (d4, m70c) = i.acc.clone().map_err(|e| format!("the tail's spread: GetAccuracyFactor -- {e}"))?;
+                let (d4, _) = i.acc.clone().map_err(|e| format!("the tail's spread: GetAccuracyFactor -- {e}"))?;
+                let m70c = m70c_now;
                 Some(sim::aifire::SpreadIn {
                     weapon_acc: if deploy { 1.0 } else { w.ai_accuracy(q.dist, false) },
                     row: i.row0.ok_or("the tail's spread: data_0064FE60 (the difficulty table) not read")?,
@@ -949,7 +948,8 @@ impl Live {
         let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
         if fired {
             // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0
-            self.attack.get_mut(&census).unwrap().fired = true;
+            let k = i.k.ok_or("the shot's m_dicipline: the gate's tunings (OVL2) not read")?;
+            self.attack.get_mut(&census).unwrap().dicipline.value *= k.dicipline_shot;
             self.attack_counts_tail[2] += 1;
             self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
         }
@@ -957,6 +957,14 @@ impl Live {
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
+    /// (lane ai22) CSealCtrlAi::Tick's DecayTick(&m_dicipline, navy ? data_00650040 : data_00650038, dT) for an AI whose
+    /// Tick runs this frame (awake, its controller not refused): nothing else reads it before the next AttackTick.
+    pub(crate) fn dicipline_tick(&mut self, census: usize, navy: bool, k: &sim::airand::GateConsts, dt: f32) {
+        if let Some(a) = self.attack.get_mut(&census) {
+            a.dicipline.tick(k.dicipline_rate[navy as usize], dt);
+        }
+    }
+
     pub(crate) fn valid(&self, ent: u32) -> bool {
         ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
     }

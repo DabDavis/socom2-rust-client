@@ -334,6 +334,10 @@ pub struct GateConsts {
     /// lane ai19: ChooseWeapon's accuracy floor (`data_00650270`: AttackTick chooses when the item in hand is empty
     /// or its GetWeaponAccuracy at the target's range is under it)
     pub choose_below: f32,
+    /// lane ai22: m_dicipline's words -- AttackTick's shot multiplies it by `data_0064FE28`; CSealCtrlAi::Tick's DecayTick
+    /// takes it back toward its goal 1 (linear, the constructor's CAiDecay) at `data_00650038` (`data_00650040` a Navy SEAL's)
+    pub dicipline_shot: f32,
+    pub dicipline_rate: [f32; 2],
 }
 
 impl GateConsts {
@@ -346,6 +350,8 @@ impl GateConsts {
             grenade_wait: one(0x0064_FF80)?,
             callout_chance: one(0x0065_0278)?,
             choose_below: one(0x0065_0270)?,
+            dicipline_shot: one(0x0064_FE28)?,
+            dicipline_rate: [one(0x0065_0038)?, one(0x0065_0040)?],
         })
     }
 }
