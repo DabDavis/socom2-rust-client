@@ -985,7 +985,7 @@ fn frame(
             // m_258's bit 0 the record's after PreTick)
             if let Some(w) = wa.and_then(|k| k.wep.as_ref()) {
                 let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
-                s.weapon_ctrl(f.dt, w.target_sum, w.zoomed && !g.binocs, may, gate)?;
+                s.weapon_ctrl(f.dt, Some(w.target_sum), w.zoomed && !g.binocs, may, gate)?;
             }
         }
         let saved0 = s.stack.saved;

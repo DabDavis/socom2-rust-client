@@ -1272,18 +1272,26 @@ impl Body {
     /// (rising) restarts it; up, a grenade puts away, else `ws` 2 waits the timer out (5 s) before 1,
     /// any other restarts the timer -- SetWeaponState(`ws`). `gate` the input off or a menu up
     /// (SetWeaponState(2), the trigger let go -- refused).
-    pub fn weapon_ctrl(&mut self, dt: f32, target_sum: u32, scoped: bool, may: bool, gate: bool) -> R<()> {
+    /// (lane pplayer5) `target_sum` `None`: m_targetSum not known (the player's sense not computed) --
+    /// refused where it decides the state (the trigger up, no grenade, no scope).
+    pub fn weapon_ctrl(&mut self, dt: f32, target_sum: Option<u32>, scoped: bool, may: bool, gate: bool) -> R<()> {
         if !self.kit.on || self.kit.wep.is_none() {
             return Ok(());
         }
         if gate {
             return Err("the controller's input off or a menu up (SetWeaponState(2), the trigger let go): not written");
         }
+        let grenade = self.kit.cur().is_some_and(|w| w.id_type == 0x79);
         let mut ws = 2u32;
-        if target_sum as i32 > 0 || scoped {
+        if scoped {
+            ws = 1;
+        } else if self.kit.trigger == 0 && !grenade {
+            if target_sum.ok_or("m_targetSum (the player's targets seen: CSealCtrl::SensorTick's perception, the AI's): not computed")? as i32 > 0 {
+                ws = 1;
+            }
+        } else if target_sum.is_some_and(|t| t as i32 > 0) {
             ws = 1;
         }
-        let grenade = self.kit.cur().is_some_and(|w| w.id_type == 0x79);
         let period = |w: &WeaponUp| -> R<f32> {
             // CAiTimer::Period: the minimum, plus a draw over the range when there is one
             if w.timer[1] != 0.0 {

@@ -707,6 +707,9 @@ pub struct CnpTail {
     pub f44: P,
     pub m_1350: P,
     pub next_velw_xz: Option<[f32; 2]>,
+    /// (lane pplayer5) func_00549F30 / func_00549C30 cleared m_258's bit 0 (`Set258(seal, false)`:
+    /// the fire or aim point behind a wall steeper than the slope limit -- the shot withheld).
+    pub clear_258: bool,
 }
 
 /// [`cnp_tail`] with the push `m_1350` run (seal.cpp's ComputeNextPosition, lane pplayer2): airborne,
@@ -717,6 +720,7 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
     let mut f44 = i.f44;
     let mut m_1350 = i.m_1350;
     let mut next_velw_xz = None;
+    let mut clear_258 = false;
     let held = i.ib & (ib::B8 | ib::B9 | ib::F588030) != 0;
     if i.airborne || held || i.ib & (ib::EF08 | ib::F587F10) != 0 {
         next_velw_xz = Some([m_1350[0], m_1350[2]]);
@@ -807,12 +811,12 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
         // gates: the step is left as it is (a wall step that moved it shows as a difference)
         if let (Some(h), Some(ws)) = (best, i.ws.as_ref()) {
             let p = add(&i.pos, &f44);
-            wall_step_f30(i, ws, &p, &h, &mut f44, d);
+            clear_258 |= wall_step_f30(i, ws, &p, &h, &mut f44, d);
             let p = add(&i.pos, &f44);
-            wall_step_c30(i, ws, &p, &h, &mut f44, d);
+            clear_258 |= wall_step_c30(i, ws, &p, &h, &mut f44, d);
         }
     }
-    Ok(CnpTail { f44, m_1350, next_velw_xz })
+    Ok(CnpTail { f44, m_1350, next_velw_xz, clear_258 })
 }
 
 /// GetIntersects' hits nearest the ray's tail that are no volumetric or liquid material's.
@@ -839,16 +843,18 @@ fn close_enough(a: f32, b: f32, eps: f32) -> bool {
 }
 
 /// `func_00549F30`: the line from the aim to the fire point, moved to the step, cut by the wall's plane.
-fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut P, d: &Dyn) {
+/// True when it cleared m_258's bit 0 (a wall steeper than the slope limit cutting the line before
+/// the fire point: `Set258(seal, false)`).
+fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut P, d: &Dyn) -> bool {
     if !close_enough(dot(&h.norm, &h.norm), 1.0, 0.0001) || !ws.aimpt || !ws.firept || !(ws.interp1 <= 0.0) {
-        return;
+        return false;
     }
     let push = h.norm[1] <= d.max_slope_cos;
     if i.top_flags & 0x40 == 0 && i.ib & ib::EF08 == 0 {
-        return;
+        return false;
     }
     if i.st == 5 || i.st == 4 {
-        return;
+        return false;
     }
     let aim = add(&ws.aimpos, pos);
     let fire = add(&i.firepos, pos);
@@ -857,7 +863,7 @@ fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut 
     let da = sub(&aim, &h.pos);
     let df = sub(&fire, &h.pos);
     if dot(&h.norm, &da) > 0.29999998 && dot(&h.norm, &df) > 0.29999998 {
-        return;
+        return false;
     }
     let n = h.norm;
     let dc = -(n[0] * h.pos[0] + n[1] * h.pos[1] + n[2] * h.pos[2]);
@@ -870,10 +876,10 @@ fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut 
             *f44 = [0.0; 3];
         } else {
             if i.st == 2 && ws.wep_weight < 1.0 && !push {
-                return;
+                return false;
             }
             if ws.wep_weight < 0.5 && i.ib & ib::EF08 == 0 {
-                return;
+                return false;
             }
             if push {
                 let v = scale(&dir, len * (lim - t));
@@ -881,34 +887,42 @@ fn wall_step_f30(i: &CnpIn, ws: &crate::record::Ws, pos: &P, h: &Hit, f44: &mut 
                 if dd < 0.0 {
                     *f44 = add(f44, &scale(&n, 0.85 * -dd));
                 }
+            } else if t < 1.0 {
+                return true;
             }
         }
     }
+    false
 }
 
-/// `func_00549C30`: the fire and aim points, moved to the step, pushed back out of the wall.
-fn wall_step_c30(i: &CnpIn, ws: &crate::record::Ws, off: &P, h: &Hit, f44: &mut P, d: &Dyn) {
+/// `func_00549C30`: the fire and aim points, moved to the step, pushed back out of the wall. True
+/// when it cleared m_258's bit 0 (a point behind a wall steeper than the slope limit).
+fn wall_step_c30(i: &CnpIn, ws: &crate::record::Ws, off: &P, h: &Hit, f44: &mut P, d: &Dyn) -> bool {
     if !close_enough(dot(&h.norm, &h.norm), 1.0, 0.0001) || !ws.aimpt || !ws.firept {
-        return;
+        return false;
     }
     let push = h.norm[1] <= d.max_slope_cos;
     if i.top_flags & 0x40 == 0 || i.st == 2 || i.st == 5 || i.st == 4 {
-        return;
+        return false;
     }
     let aim = add(&ws.aimpos, off);
     let fire = add(&i.firepos, off);
     if ws.wep_weight < 0.5 {
-        return;
+        return false;
     }
+    let mut cleared = false;
     for p in [fire, aim] {
         let dd = dot(&sub(&p, &h.pos), &h.norm);
         if !(dd < 0.0) {
-            return;
+            return cleared;
         }
         if push {
             *f44 = add(f44, &scale(&h.norm, 0.85 * -dd));
+        } else {
+            cleared = true;
         }
     }
+    cleared
 }
 
 /// The move chained (lane S3): on each frame the body ticked, the step `m_next_velw * dT` (the

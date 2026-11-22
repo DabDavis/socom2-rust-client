@@ -1995,6 +1995,11 @@ fn main() {
             if ph == 3 && (k % (n / 4).max(1)).wrapping_sub(40) < 3 {
                 pad.down[12] = true;
             }
+            // (lane pplayer5) the fire button (R1) held a third of a second in the first quarter (the
+            // weapon raised, then the shot once the aim is within func_005DEE90's 0.9), tapped after
+            if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
+                pad.down[10] = true;
+            }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
@@ -2015,6 +2020,15 @@ fn main() {
                 }));
                 t.n += 1;
             }
+            if std::env::var("PLAY_KIT_DBG").is_ok() {
+                let kit = &p.player.body.kit;
+                let (d, g) = (p.player.aim.dir, p.player.aim.goal);
+                eprintln!(
+                    "[play] kit {k}: fire btn {} trigger {} waiting {} delay {} shots {} aim valid {} dot {} m258 {} ws {:?}",
+                    kit.fire, kit.trigger, kit.waiting_to_fire, kit.fire_delay, kit.shots, p.player.aim.point_valid,
+                    d[0] * g[0] + d[1] * g[1] + d[2] * g[2], p.player.m258, kit.wep.as_ref().map(|w| w.state)
+                );
+            }
             if k % 60 == 0 || k % 60 == 30 {
                 eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
             }
@@ -2029,6 +2043,15 @@ fn main() {
             p.player.pos,
             p.refused
         );
+        {
+            let kit = &p.player.body.kit;
+            eprintln!(
+                "[play] the kit: {} shots fired (rounds {:?} in the current magazine), the recoil {:?}; STAND-IN: the player's targets none seen (m_targetSum 0, the assist none: the AI's sense not computed)",
+                kit.shots,
+                kit.reloads.get(kit.selected.max(0) as usize).and_then(|r| r.get(kit.cur_mag.get(kit.selected.max(0) as usize).copied().unwrap_or(0).max(0) as usize)),
+                kit.recoil
+            );
+        }
         eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
         s.world_report();
         print_times(&t, wall);
@@ -2164,6 +2187,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         /// `--mission DB --play`'s seed: the player at the mission's computed start.
         play_mission: Option<u32>,
         play: Option<play::Play>,
+        /// The window's title as last set (the play's line changes it: lane pplayer5).
+        last_title: String,
     }
 
     impl App {
@@ -2182,7 +2207,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 } else {
                     "no texture manager: GS memory as it stands"
                 },
-                ""
+                self.play.as_ref().map_or(String::new(), |p| p.status())
             )
         }
 
@@ -2317,6 +2342,11 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 let m = scene.play_frame(&mut p, &pad, dt);
                 self.play = Some(p);
                 scene.frame_only_m(&m, &mut self.times);
+                let t = self.title();
+                if t != self.last_title {
+                    self.window.as_ref().unwrap().set_title(&t);
+                    self.last_title = t;
+                }
             } else {
                 self.step(dt);
                 let cam = self.cam;
@@ -2709,6 +2739,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             play_seed,
             play_mission,
             play: None,
+            last_title: String::new(),
         };
         el.run_app(&mut app).expect("the event loop");
     }

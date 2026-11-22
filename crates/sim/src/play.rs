@@ -70,18 +70,21 @@ pub struct Statics<'a> {
     pub aim_lim: Option<crate::aim::Limits>,
 }
 
-/// Lane pplayer2: what the kit's controller and its shot read that the player does not hold -- the
-/// world's (a record's `W` lines' `tr`/`ws` groups): m_258's bit 0 (`may_fire`), m_targetSum (the
-/// targets the SEAL sees), the scope, the aim's validity and its direction against its goal,
-/// m_infiniteammo. `None` (live, the player alone): no target, nothing may fire, the aim this
-/// side's.
+/// Lane pplayer2: what the kit's controller and its shot read -- a record's `W` lines' `tr`/`ws`
+/// groups when fed. (lane pplayer5) Each `None` is computed here: m_258's bit 0 ([`Player::m258`]),
+/// the scope (`IsZoomed() && !IsUsingBinocs()` = the gate's scope), m_aim_point_valid and
+/// func_005DEE90 (`m_aim_dir . m_aim_goal`, when the aim runs) -- all but m_targetSum (the player's
+/// targets seen, CSealCtrl::SensorTick's count of the enemies flagged 0x200: the perception's rays and
+/// visibility, the AI's, not computed here): `None` refuses where the controller reads it (the trigger
+/// up, no grenade, no scope). The default: everything computed, m_targetSum refused, no infinite
+/// ammunition.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FireFeed {
     /// m_258's bit 0 at PreTick (the weapon state's) and at the kit's Tick (the shot's).
-    pub may_fire: bool,
-    pub tick_may_fire: bool,
-    pub target_sum: u32,
-    pub scoped: bool,
+    pub may_fire: Option<bool>,
+    pub tick_may_fire: Option<bool>,
+    pub target_sum: Option<u32>,
+    pub scoped: Option<bool>,
     pub aim_valid: Option<bool>,
     pub aim_dot: Option<f32>,
     pub infinite: bool,
@@ -226,6 +229,12 @@ pub struct Frame {
     pub down: Option<(P, u32)>,
     /// The record's PickVariant draws not met as the port made them (a pick differing, draws left).
     pub draws_diff: Option<String>,
+    /// (lane pplayer5) The fire inputs as this side computed them, whether fed or not: m_258's bit 0
+    /// at the controller's PreTick and at the kit's Tick, func_005DEE90 (the aim's direction against
+    /// its goal) and m_aim_point_valid at the kit's Tick (`None`: the aim not run).
+    pub may_fire: [Option<bool>; 2],
+    pub aim_dot: Option<f32>,
+    pub aim_valid: Option<bool>,
 }
 
 /// [`Player::start`]'s: the player, the template's next frame (the pad's and the draws' run on from
@@ -289,6 +298,13 @@ pub struct Player {
     /// (lane pplayer4) Negative controls' switches for PostPreTick's crosswise probes: bit 0 the
     /// roll not turned (m_260 the unit), bit 1 the strafe's side the other (velM.x negated there).
     pub ctl_ppt: u8,
+    /// (lane pplayer5) m_258's bit 0 (the shot allowed): the constructor's 1, PostPreTick sets it, the
+    /// player's PitchAnim (a wall steeper than the slope limit at the reticle) and ComputeNextPosition's
+    /// func_00549F30 / func_00549C30 (the weapon's line or points behind such a wall) clear it. The
+    /// seed's from its `W` line's `tr` group.
+    pub m258: bool,
+    /// A negative control's switch (lane pplayer5): m_258's clears not applied.
+    pub ctl_no_258_clear: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -634,6 +650,8 @@ impl Player {
             aim_on,
             ctl_no_tilt: false,
             ctl_ppt: 0,
+            m258: prev.kit[3].as_ref().and_then(|k| k.trigger.as_ref()).is_none_or(|t| t.may_fire),
+            ctl_no_258_clear: false,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -844,6 +862,8 @@ impl Player {
         }
         out.m_alt = s.fall.m_alt;
         if !inp.ticks {
+            // PostPreTick runs for every entity (CEntity::PrePostTickAll): m_258's bit 0 set
+            self.m258 = true;
             out.e = self.snap();
             return Ok(out);
         }
@@ -871,7 +891,8 @@ impl Player {
         // lane pplayer2: the controller's PreTick on the kit (mrun's order): the hot swaps inside
         // `m_menustate != 1`, the reload asked, the trigger by the Fire button, the weapon state
         let feed = inp.fire.unwrap_or_default();
-        let may = feed.may_fire;
+        out.may_fire[0] = Some(self.m258);
+        let may = feed.may_fire.unwrap_or(self.m258);
         if s.kit.on {
             let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
             if g.menustate != 1 {
@@ -887,7 +908,7 @@ impl Player {
             s.trigger_tick(&inp.state);
             if s.kit.wep.is_some() {
                 let gate = (g.menustate > 1 && g.menustate < 6) || !g.input_enabled;
-                s.weapon_ctrl(dt, feed.target_sum, feed.scoped, may, gate)?;
+                s.weapon_ctrl(dt, feed.target_sum, feed.scoped.unwrap_or(g.scope), may, gate)?;
             }
         }
         let hips = crate::pose::named(&self.ps.parts, "hips")
@@ -958,6 +979,7 @@ impl Player {
         [s.m_23c, s.m_240, s.m_244] = cuts;
         out.a = Some(self.snap());
         if !inp.switch {
+            self.m258 = true;
             out.e = self.snap();
             return Ok(out);
         }
@@ -1069,6 +1091,10 @@ impl Player {
             ai_pitch: None,
         };
         let (_, pout) = crate::pose::after_pose_pitched(&mut ps.parts, &after, Some(&mut *vu0))?;
+        // (lane pplayer5) PitchAnim's wall steeper than the slope limit at the reticle: m_258 bit 0 off
+        if pout.cleared_258 && !self.ctl_no_258_clear {
+            self.m258 = false;
+        }
         if let Some(k) = pout.recoil {
             self.look.recoil = k;
             s.kit.recoil = Some(k);
@@ -1203,6 +1229,10 @@ impl Player {
         let tail = crate::step::cnp_tail_push(&ci, &st.dy, st.mats, col, vu0)?;
         let f44 = tail.f44;
         s.fall.m_1350 = tail.m_1350;
+        // (lane pplayer5) func_00549F30 / func_00549C30's Set258(false)
+        if tail.clear_258 && !self.ctl_no_258_clear {
+            self.m258 = false;
+        }
         if let Some([x, z]) = tail.next_velw_xz {
             next_velw[0] = x;
             next_velw[2] = z;
@@ -1210,6 +1240,9 @@ impl Player {
         }
         out.f44 = f44;
         out.b = Some(self.snap());
+        // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
+        // the kit's Tick and the next PreTick read it)
+        self.m258 = true;
         let s = &mut self.body;
         let ps = &mut self.ps;
         // PostPreTick: the delayed probes off the posed parts
@@ -1405,6 +1438,15 @@ impl Player {
         }
         // lane pplayer2: the kit's Tick (PrePostTick's, after UpdateAimParams): the fire delay run
         // down and the reload at its end, the trigger answered
+        // (lane pplayer5) func_005DEE90: m_aim_dir . m_aim_goal (AimWeapon's direction, UpdateAimDir's
+        // goal) -- the aim's when it runs
+        let aim_dot = self.aim_on.then(|| {
+            let (d, g) = (self.aim.dir, self.aim.goal);
+            d[0] * g[0] + d[1] * g[1] + d[2] * g[2]
+        });
+        out.may_fire[1] = Some(self.m258);
+        out.aim_dot = aim_dot;
+        out.aim_valid = self.aim_on.then_some(self.aim.point_valid);
         if s.kit.on {
             let ws_w = self.ws.as_ref().map_or(s.wep_w, |w| w.wep_weight);
             let inp_k = crate::kit::FireInputs {
@@ -1413,8 +1455,8 @@ impl Player {
                 wep_w: s.wep_weight().unwrap_or(ws_w),
                 firept: self.aim.firept,
                 aim_valid: feed.aim_valid.unwrap_or(self.aim.point_valid),
-                aim_dot: feed.aim_dot,
-                may_fire: feed.tick_may_fire,
+                aim_dot: feed.aim_dot.or(aim_dot),
+                may_fire: feed.tick_may_fire.unwrap_or(self.m258),
                 infinite: feed.infinite,
                 eb8: g.eb8,
             };

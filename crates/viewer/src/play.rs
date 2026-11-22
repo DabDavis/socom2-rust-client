@@ -168,8 +168,9 @@ impl Play {
     /// node, the mission ZAnim's), then the camera's CheckDIShoot -- the reticle cast from the
     /// camera's eye and matrix (lane pplayer4). The cast's inputs not computed here, said: the far
     /// plane is the world's CAMERA_PARAMS (`sim::play::world_mid_plane`: the mission ZAnim's
-    /// CAMERA_PARAMS clip commands not applied; SeeFarther's zoom refused), `_AutoAim` off (the
-    /// pause menu's option: on, the assist asks the player's targets, not computed), offline.
+    /// CAMERA_PARAMS clip commands not applied; SeeFarther's zoom refused), `_AutoAim` on (the
+    /// pause menu's option, the game's default: the assist (`sim::shoot::assist`) over the player's
+    /// targets -- a STAND-IN, none seen: the AI's sense not computed), offline.
     pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
         if self.refused.is_some() {
             return;
@@ -190,7 +191,13 @@ impl Play {
                 })
                 .collect();
             self.prev = pad.down;
-            let inp = Input::live(pad.raw, state, if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
+            let mut inp = Input::live(pad.raw, state, if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
+            // (lane pplayer5) the fire inputs computed by the player (m_258's bit 0, the scope, the
+            // aim's validity, func_005DEE90) but m_targetSum: the player's targets seen are the
+            // perception's (CSealCtrl::SensorTick: the rays, the visibility -- the AI's, not computed
+            // here). STAND-IN, said on the screen: 0 -- the weapon lowers 5 s after the trigger even
+            // with an enemy in view (the game keeps it up); the shot itself does not read it
+            inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
             match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
                 Ok(_) => self.ticks += 1,
                 Err(e) => {
@@ -212,7 +219,12 @@ impl Play {
                 }
                 let mid = sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
                 let from = self.cam.as_ref().map(|c| c.0.w_pos).ok_or("no game camera")?;
-                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: false, reticule: 0, assist: None };
+                // (lane pplayer5) _AutoAim on, the game's default (every record's Ac line: `aa 1`); the
+                // assist (func_005AB1C0, `sim::shoot::assist`) reads the player's targets flagged seen
+                // (0x200) -- the same STAND-IN as m_targetSum: none seen (the AI's sense not computed),
+                // so it answers none (no record's target list ever holds a seen target either)
+                let assist = sim::shoot::assist(&sim::shoot::AssistCam { w2screen: [0.0; 16], mat: m, fog_near: 0.0, fog_far: 0.0 }, &[], 0, false, None, None).map(|t| Some(t.1));
+                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: true, reticule: 0, assist: Some(assist.flatten()) };
                 self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)
             })();
             match cast {
@@ -226,6 +238,19 @@ impl Play {
                 }
             }
         }
+    }
+
+    /// (lane pplayer5) The play's line for the window: the kit's shots and rounds, the stand-ins.
+    pub fn status(&self) -> String {
+        let kit = &self.player.body.kit;
+        let i = kit.selected.max(0) as usize;
+        let rounds = kit.reloads.get(i).and_then(|r| r.get(kit.cur_mag.get(i).copied().unwrap_or(0).max(0) as usize)).copied();
+        format!(
+            " -- play: {} shots, {} rounds; STAND-IN: the player's targets none seen (m_targetSum 0, the assist none: the AI's sense not computed){}",
+            kit.shots,
+            rounds.map_or("?".into(), |r| r.to_string()),
+            self.refused.map_or(String::new(), |r| format!("; REFUSED: {r}"))
+        )
     }
 
     /// The SEAL in the world as the player's state stands: its node's matrix, each part's node

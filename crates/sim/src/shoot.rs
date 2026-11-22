@@ -252,3 +252,115 @@ impl Shoot {
         Ok(out)
     }
 }
+
+/// (lane pplayer5) One entry of the player's target list as func_005AB1C0 reads it: the target's
+/// entity a SEAL (`is_seal`), its flags (0x200: seen), driven by the AI, alive, its team mask, its
+/// AI awake (neither m_aibit9 nor m_aibit8), GetTargetPosW.
+#[derive(Clone, Copy, Debug)]
+pub struct AssistTarget {
+    pub is_seal: bool,
+    pub flags: u32,
+    pub ai: bool,
+    pub alive: bool,
+    pub team: u32,
+    pub awake: bool,
+    pub pos: [f32; 3],
+}
+
+/// (lane pplayer5) The world camera as func_005AB1C0 reads it: the VU block's world-to-screen
+/// matrix (`mtxWorldToScreen`), the camera's matrix (GetZ: its row 2 the direction, row 3 the
+/// place), the fog's near and far.
+#[derive(Clone, Copy, Debug)]
+pub struct AssistCam {
+    pub w2screen: [f32; 16],
+    pub mat: [f32; 16],
+    pub fog_near: f32,
+    pub fog_far: f32,
+}
+
+impl AssistCam {
+    /// `CCamera::GetScreenPos` (0x290370): the point through the world-to-screen matrix (the port's
+    /// CMatrix::Transform: each lane `((r0 x + r1 y) + r2 z) + r3 w`), about the centre (2048 off),
+    /// its depth w; none at w <= 1e-5.
+    pub fn screen_pos(&self, p: [f32; 3]) -> Option<[f32; 3]> {
+        let r = &self.w2screen;
+        let v = [p[0], p[1], p[2], 1.0f32];
+        let mut o = [0f32; 4];
+        for (k, ok) in o.iter_mut().enumerate() {
+            let mut acc = r[k] * v[0];
+            acc += r[4 + k] * v[1];
+            acc += r[8 + k] * v[2];
+            *ok = acc + r[12 + k] * v[3];
+        }
+        if o[3] > 1e-5 {
+            let inv = 1.0f32 / o[3];
+            Some([o[0] * inv - 2048.0, o[1] * inv - 2048.0, o[3]])
+        } else {
+            None
+        }
+    }
+
+    /// `CCamera::GetZ`: (the camera's place - the point) . its direction, the ACC chain.
+    pub fn get_z(&self, p: [f32; 3]) -> f32 {
+        let mut d = [0f32; 3];
+        for k in 0..3 {
+            d[k] = (self.mat[12 + k] - p[k]) * self.mat[8 + k];
+        }
+        let mut acc = 1.0 * d[0];
+        acc += 1.0 * d[1];
+        acc + 1.0 * d[2]
+    }
+}
+
+/// (lane pplayer5) `func_005AB1C0(seal, out, from)` (OVL2 0x5AB1C0, seal_env.cpp; CheckDIShoot's
+/// assist): none through a scope; of the targets -- SEALs flagged 0x200, AI-driven, alive, of no team
+/// of the player's and not bit 17's, awake -- on the screen (its y halved) within 100 of the centre,
+/// deeper than 40 and short of the fog's last fifth, within the assist's circle (30, widened inside 85
+/// by 9100 x (85 - z)/45 squared units), not behind `from` (its depth) or, with no `from`, within the
+/// weapon's range (none: 1e8): the nearest to the centre, its index and GetTargetPosW.
+pub fn assist(cam: &AssistCam, targets: &[AssistTarget], team: u32, scope: bool, from: Option<[f32; 3]>, max_range: Option<f32>) -> Option<(usize, [f32; 3])> {
+    if scope {
+        return None;
+    }
+    let mut best = None;
+    let mut bestd = 100000000.0f32;
+    for (i, t) in targets.iter().enumerate() {
+        if !t.is_seal || t.flags & 0x200 == 0 || !t.ai || !t.alive {
+            continue;
+        }
+        if t.team & team != 0 || t.team & 0x20000 != 0 {
+            continue;
+        }
+        if !t.awake {
+            continue;
+        }
+        let Some(mut sp) = cam.screen_pos(t.pos) else { continue };
+        sp[1] *= 0.5;
+        let d2 = sp[0] * sp[0] + sp[1] * sp[1];
+        if !(d2 < 10000.0) {
+            continue;
+        }
+        let z = cam.get_z(t.pos);
+        let limit = cam.fog_far - 0.2 * (cam.fog_far - cam.fog_near);
+        if z <= 40.0 || !(z < limit) {
+            continue;
+        }
+        let mut r2 = 900.0f32;
+        if z < 85.0 {
+            r2 += 9100.0 * (0.022222223 * (85.0 - z));
+        }
+        if !(d2 < r2) {
+            continue;
+        }
+        let blocked = match from {
+            Some(f) => cam.get_z(f) < z,
+            None => max_range.unwrap_or(100000000.0) < z,
+        };
+        if blocked || !(d2 < bestd) {
+            continue;
+        }
+        bestd = d2;
+        best = Some((i, t.pos));
+    }
+    best
+}

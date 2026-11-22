@@ -26,6 +26,8 @@ thread_local! {
     static CAST_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The frames whose rays were compared as a prone strafe's / a roll's (the last run's).
     static CROSS_N: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// The fire control (lane pplayer5): m_258's bit 0 fed clear at both reads (the shot withheld).
+    static NO_FIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
@@ -172,6 +174,15 @@ fn play_records() {
             println!("kit control (the kit not run) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the kit control's run agreed with the record");
         }
+        // lane pplayer5's fire control: m_258's bit 0 fed clear on a record that pulls the trigger
+        // (the shot withheld: its round, its kick) -- the run must differ
+        if !kit_weapons.is_empty() && rec.frames.iter().any(|f| f.kit[3].as_ref().and_then(|k| k.trigger.as_ref()).is_some_and(|t| t.trigger == 2)) {
+            NO_FIRE.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_FIRE.with(|c| c.set(false));
+            println!("fire control (m_258's bit 0 clear: the shot withheld) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the fire control's run agreed with the record");
+        }
         // lane pplayer3's aim control: the camera's SetAimPointW calls not fed on a record that
         // traces the aim -- the run must differ
         if rec.frames.iter().any(|f| !f.aim.is_empty()) {
@@ -302,7 +313,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -361,13 +372,17 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             fire: f.kit[0].as_ref().map(|k| {
                 let (t0, t3) = (k.trigger.as_ref(), f.kit[3].as_ref().and_then(|k| k.trigger.as_ref()));
                 let binocs = a.gate.as_ref().is_some_and(|g| g.binocs);
+                // (lane pplayer5) m_258's bit 0, the aim's validity and func_005DEE90 computed (compared
+                // below as `fire`); PLAY_FIRE=record feeds the record's (the earlier lanes' feed)
+                let fed = std::env::var("PLAY_FIRE").is_ok_and(|v| v == "record");
+                let off = NO_FIRE.with(|c| c.get());
                 sim::play::FireFeed {
-                    may_fire: t0.is_some_and(|t| t.may_fire),
-                    tick_may_fire: t3.is_some_and(|t| t.may_fire),
-                    target_sum: k.wep.as_ref().map_or(0, |w| w.target_sum),
-                    scoped: k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs,
-                    aim_valid: t3.map(|t| t.aim_valid),
-                    aim_dot: t3.and_then(|t| t.aim_dot),
+                    may_fire: if off { Some(false) } else { fed.then(|| t0.is_some_and(|t| t.may_fire)) },
+                    tick_may_fire: if off { Some(false) } else { fed.then(|| t3.is_some_and(|t| t.may_fire)) },
+                    target_sum: Some(k.wep.as_ref().map_or(0, |w| w.target_sum)),
+                    scoped: Some(k.wep.as_ref().is_some_and(|w| w.zoomed) && !binocs),
+                    aim_valid: if fed { t3.map(|t| t.aim_valid) } else { None },
+                    aim_dot: if fed { t3.and_then(|t| t.aim_dot) } else { None },
                     infinite: t3.and_then(|t| t.infinite).unwrap_or(false),
                 }
             }),
@@ -389,6 +404,39 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         let n = f.n;
         if std::env::var("PLAY_AT").is_ok_and(|v| v.parse() == Ok(n)) {
             eprintln!("record frame {n} is the player's tick {}", p.frames);
+        }
+        // (lane pplayer5) func_005AB1C0 on the record's target lists (`Aa`): no target there is flagged
+        // 0x200 (seen), so the answer is none by the flag test alone -- the screen, the fog and the
+        // range are not reached (the camera a unit stand-in, unread)
+        for l in &f.shoot {
+            if let record::ShootLine::Assist { targets, ret, .. } = l {
+                let ts: Vec<sim::shoot::AssistTarget> = targets
+                    .iter()
+                    .map(|&(_, fl)| sim::shoot::AssistTarget { is_seal: true, flags: fl, ai: true, alive: true, team: 0, awake: true, pos: [0.0; 3] })
+                    .collect();
+                let reached = ts.iter().any(|t| t.flags & 0x200 != 0);
+                let cam = sim::shoot::AssistCam { w2screen: [0.0; 16], mat: [0.0; 16], fog_near: 0.0, fog_far: 0.0 };
+                let got = if reached { None } else { Some(sim::shoot::assist(&cam, &ts, 1, false, None, None).is_none()) };
+                cmp[29].check(n, got == Some(*ret == -1), || format!("func_005AB1C0 {got:?} (a seen target: not decidable here) the port's {ret}"));
+            }
+        }
+        // (lane pplayer5) the fire inputs computed against the record's `tr` groups (a: PreTick's
+        // m_258 read; d: the kit's Tick's m_258, m_aim_point_valid and func_005DEE90)
+        if let Some(t) = f.kit[0].as_ref().and_then(|k| k.trigger.as_ref()) {
+            if let Some(m) = o.may_fire[0] {
+                cmp[28].check(n, m == t.may_fire, || format!("PreTick's m_258 {m} the port's {}", t.may_fire));
+            }
+        }
+        if let Some(t) = f.kit[3].as_ref().and_then(|k| k.trigger.as_ref()) {
+            if let Some(m) = o.may_fire[1] {
+                cmp[28].check(n, m == t.may_fire, || format!("the kit's m_258 {m} the port's {}", t.may_fire));
+            }
+            if let Some(v) = o.aim_valid {
+                cmp[28].check(n, v == t.aim_valid, || format!("m_aim_point_valid {v} the port's {}", t.aim_valid));
+            }
+            if let (Some(a), Some(b)) = (o.aim_dot, t.aim_dot) {
+                cmp[28].check(n, a.to_bits() == b.to_bits(), || format!("func_005DEE90 {a:e} the port's {b:e}"));
+            }
         }
         cmp[14].check(n, o.draws_diff.is_none(), || o.draws_diff.clone().unwrap_or_default());
         if let Some(t) = a.thr {
