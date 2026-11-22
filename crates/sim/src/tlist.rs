@@ -17,6 +17,7 @@
 //! Held to socom-port lane sense's `[sn]` trace (PLAT_SN_TRACE=1: `U`/`N`/`E`/`I` before each
 //! UpdateTargetList, `o` per OnUpdateTargetList, `u`/`L` after) and to the `[ai] <id> T` lines' order
 //! and distances (`tests/tlist_record.rs`).
+use crate::record::hexf;
 use std::collections::HashMap;
 
 pub const ENT_TYPE_SEAL: i32 = 2;
@@ -448,4 +449,162 @@ impl Lists {
         }
         c
     }
+}
+
+/// The LOD flags UpdateLODFlags writes (blink | interpolate << 1 | lean << 2 | recoil << 3 |
+/// footsteps << 4: the `[sn] D` line's packing).
+pub const LOD_BLINK: u8 = 1;
+pub const LOD_INTERP: u8 = 2;
+pub const LOD_LEAN: u8 = 4;
+pub const LOD_RECOIL: u8 = 8;
+pub const LOD_STEPS: u8 = 16;
+
+/// A target SEAL as CZSealBody::UpdateLODFlags reads it: its distance (the list's), whether the AI
+/// drives it and is awake (neither asleep nor dozing), whether its node was drawn in the last two
+/// frames (CNode::Rendered(2): the renderer's), and its flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LodSeal {
+    pub id: u32,
+    pub dist_sq: f32,
+    pub ai: bool,
+    pub awake: bool,
+    pub rendered: bool,
+    pub flags: u8,
+}
+
+/// The walk's inputs besides the targets: the camera SEAL's kit zoomed, the controllers' switch
+/// (seal_control.cpp's data_003DF1B0), the lean/recoil and footstep limits (OVL2 data 0x64FC70,
+/// 0x64FC78), whether its own node was drawn, its own flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LodIn {
+    pub zoomed: bool,
+    pub opt: bool,
+    pub lean_limit: i32,
+    pub step_limit: i32,
+    pub rendered: bool,
+    pub own: u8,
+}
+
+/// CZSealBody::UpdateLODFlags (seal.cpp, OVL2 0x552850) for the camera's SEAL over its target list
+/// (the SEALs in it, in list order): each target's flags written, its own after.
+pub fn update_lod_flags(inp: &LodIn, seals: &mut [LodSeal]) -> u8 {
+    let mut sq = 10.0f32;
+    sq *= sq;
+    let far = 2500.0f32 * sq;
+    let mid = 625.0f32 * sq;
+    let near = 64.0f32 * sq;
+    let (mut n_lean, mut n_step) = (0, 0);
+    for s in seals.iter_mut() {
+        if s.ai && !s.awake {
+            continue;
+        }
+        let awake = if s.ai { s.awake } else { true };
+        let d = s.dist_sq;
+        let f = &mut s.flags;
+        if (s.rendered && awake) || !inp.opt {
+            *f |= LOD_INTERP;
+            if inp.zoomed {
+                if d < mid {
+                    *f |= LOD_BLINK;
+                }
+            } else if d < near {
+                *f |= LOD_BLINK;
+            } else {
+                *f &= !LOD_BLINK;
+            }
+            if d < far && n_lean < inp.lean_limit {
+                n_lean += 1;
+                *f |= LOD_LEAN | LOD_RECOIL;
+            } else {
+                *f &= !(LOD_LEAN | LOD_RECOIL);
+            }
+        } else {
+            *f &= !(LOD_BLINK | LOD_INTERP | LOD_LEAN | LOD_RECOIL);
+        }
+        if awake && d < far && n_step < inp.step_limit {
+            n_step += 1;
+            *f |= LOD_STEPS;
+        } else {
+            *f &= !LOD_STEPS;
+        }
+    }
+    let mut own = inp.own;
+    if inp.rendered {
+        own |= LOD_BLINK | LOD_INTERP | LOD_LEAN | LOD_RECOIL;
+    }
+    own | LOD_STEPS
+}
+
+/// Every `[sn] D` line: the inputs, the target SEALs with their flags before, and the record's flags
+/// after (per SEAL, then its own).
+pub fn lod_lines(log: &str) -> Vec<(usize, LodIn, Vec<LodSeal>, Vec<u8>, u8)> {
+    let mut v = vec![];
+    let mut frame = 0usize;
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("[sim] F ") {
+            frame = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("[sn] D ") else { continue };
+        let t: Vec<&str> = rest.split_whitespace().collect();
+        let p = || -> Option<(usize, LodIn, Vec<LodSeal>, Vec<u8>, u8)> {
+            let at = |k: &str| t.iter().position(|x| *x == k);
+            let num = |i: usize| t.get(i)?.parse::<i32>().ok();
+            let own = at("own")?;
+            let mut inp = LodIn {
+                zoomed: num(at("zoom")? + 1)? != 0,
+                opt: num(at("opt")? + 1)? != 0,
+                lean_limit: num(at("lim")? + 1)?,
+                step_limit: num(at("lim")? + 2)?,
+                rendered: num(at("rend")? + 1)? != 0,
+                own: num(own + 1)? as u8,
+            };
+            inp.own = num(own + 1)? as u8;
+            let mut seals = vec![];
+            let mut after = vec![];
+            let mut k = at("n")? + 2;
+            while k < own {
+                if t[k] != "|" {
+                    return None;
+                }
+                seals.push(LodSeal {
+                    id: num(k + 1)? as u32,
+                    dist_sq: hexf(t.get(k + 2)?)?,
+                    ai: num(k + 3)? != 0,
+                    awake: num(k + 4)? != 0,
+                    rendered: num(k + 5)? != 0,
+                    flags: num(k + 6)? as u8,
+                });
+                after.push(num(k + 7)? as u8);
+                k += 8;
+            }
+            Some((frame, inp, seals, after, num(own + 2)? as u8))
+        };
+        if let Some(x) = p() {
+            v.push(x);
+        }
+    }
+    v
+}
+
+/// CSealCtrl::SensorTick's m_targetSum (sim::play's `target_sum`, the aim assist's count): the targets
+/// of `me`'s list flagged seen (0x200) that share no team with it and are of a kind there is to perceive
+/// (SensorPerceivable: a living SEAL; a living kind 4 for a player). `kind` answers a target's
+/// (type, alive, team). Err for a living turret (its flags 2 and 0x10 are the turret's: not modelled).
+pub fn target_sum(list: &[Tgt], me_team: u32, ai: bool, kind: impl Fn(u32) -> Option<(i32, bool, u32)>) -> Result<u32, String> {
+    let mut n = 0;
+    for t in list {
+        let Some((ty, alive, team)) = kind(t.id) else { continue };
+        let perceivable = alive
+            && match ty {
+                ENT_TYPE_SEAL => true,
+                3 => return Err(format!("target {}: a turret (TurretSensed's flags not modelled)", t.id)),
+                4 => !ai,
+                _ => false,
+            };
+        if perceivable && t.flags & 0x200 != 0 && team & me_team == 0 {
+            n += 1;
+        }
+    }
+    Ok(n)
 }

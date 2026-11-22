@@ -280,3 +280,48 @@ fn tlist_record() {
         assert!(runs[1].bad > 0, "{dir}: the first-SEAL rule's control agrees: vacuous");
     }
 }
+
+/// UpdateLODFlags ([`sim::tlist::update_lod_flags`]) against the `[sn] D` lines (records made after
+/// socom-port lane sense's second trace commit): every target SEAL's flags after, and the camera
+/// SEAL's own, from the flags before, the list's distances, the AI bits and the renderer's Rendered(2).
+/// Negative control: the zoom ignored.
+#[test]
+fn lod_record() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("SOCOM_LOD_RECS").unwrap_or_else(|_| ["sn-meetC", "sn-meetD"].map(|r| format!("{home}/.cache/socom-sense/{r}")).join(":"));
+    common::require_records("lod_record", &recs);
+    for dir in recs.split(':') {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
+            println!("SKIP: {dir} (no run.log)");
+            continue;
+        };
+        let log = String::from_utf8_lossy(&log);
+        let lines = sim::tlist::lod_lines(&log);
+        let (mut ok, mut seals, mut neg, mut zoomed) = (0usize, 0usize, 0usize, 0usize);
+        let mut first = None;
+        for (frame, inp, s, after, own) in &lines {
+            let mut ours = s.clone();
+            let o = sim::tlist::update_lod_flags(inp, &mut ours);
+            seals += s.len();
+            let got: Vec<u8> = ours.iter().map(|x| x.flags).collect();
+            if &got == after && o == *own {
+                ok += 1;
+            } else if first.is_none() {
+                first = Some(format!("frame {frame}: ours {got:?} own {o}, record {after:?} own {own}"));
+            }
+            if inp.zoomed {
+                zoomed += 1;
+            }
+            let mut i2 = *inp;
+            i2.zoomed = !i2.zoomed;
+            let mut c = s.clone();
+            sim::tlist::update_lod_flags(&i2, &mut c);
+            if c.iter().map(|x| x.flags).collect::<Vec<_>>() != *after {
+                neg += 1;
+            }
+        }
+        println!("{dir}: UpdateLODFlags {ok}/{} calls ({seals} target SEALs, {zoomed} zoomed); control: zoom flipped {neg} differ; first: {first:?}", lines.len());
+        assert!(!lines.is_empty(), "{dir}: no [sn] D lines");
+        assert_eq!(ok, lines.len(), "{first:?}");
+    }
+}
