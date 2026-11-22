@@ -2855,7 +2855,7 @@ fn main() {
                 }
                 continue;
             }
-            if !shoot_pad {
+            if !shoot_pad && seek.is_none() {
             let ph = k * 4 / n.max(1);
             pad.raw[1] = 0;
             if ph == 1 {
