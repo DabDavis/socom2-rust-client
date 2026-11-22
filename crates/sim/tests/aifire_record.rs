@@ -4,7 +4,11 @@
 //! its wide count from the `[rand]` draws before it; every `[cb] Ap` (CSealCtrlAi::PerturbAimVector) its vector in from
 //! the fire frame's choice (the aim point turned into the body's frame, or m_aim_dir) and the following `[cb] Af`
 //! (CZKit::Fire)'s fire position; and the Af line's direction must be the vector out turned by m_quat (VU0).
-//! Negative controls: the wide count ignored (every shot by the accuracy), no turn back, the aim point never taken.
+//! And every `[ai] <id> Fw` line (func_0055F0A0 hooked: its inputs at entry, its outputs) its answer, flags, look, aim
+//! point (CAi::LeadTargetG under flag 2), distance and spread (the weapon's AI accuracy, the difficulty row, the Navy SEAL's
+//! 1.5 -- from the AI's At lines --, GetAccuracyFactor). ai16-shoot-1 (sim_combat_shoot.pad, no WEAK) predates the Fw hook.
+//! Negative controls: the wide count ignored (every shot by the accuracy), no turn back, the aim point never taken, the
+//! lead dropped.
 mod common;
 
 use sim::aifire::{self, AimTarget};
@@ -12,7 +16,7 @@ use sim::aifire::{self, AimTarget};
 fn recs() -> Vec<String> {
     let h = std::env::var("HOME").unwrap();
     std::env::var("SOCOM_AIFIRE_RECS")
-        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/ai16-die-1"))
+        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/ai16-die-1:{h}/.cache/socom-combat/ai16-shoot-1"))
         .split(':')
         .map(str::to_string)
         .collect()
@@ -64,6 +68,7 @@ struct Count {
     wo: usize,
     wo_same: usize,
     wo_neg: usize,
+    wo_aim: usize,
 }
 
 #[test]
@@ -91,7 +96,7 @@ fn aifire_record() {
         let mut draws: Vec<i32> = vec![];
         let mut last_am: Option<[f32; 3]> = None;
         let mut pending: Option<Ap> = None;
-        let mut fp_line: Option<String> = None;
+        let mut navy: std::collections::HashMap<u32, bool> = Default::default();
         for l in r.split(b'\n') {
             let l = l.unwrap();
             if let Some(v) = l.strip_prefix(b"[rand] ") {
@@ -104,58 +109,63 @@ fn aifire_record() {
                 }
                 continue;
             }
-            if l.starts_with(b"[ai] ") && (l.windows(4).any(|w| w == b" Fp ") || l.windows(4).any(|w| w == b" Fq ")) {
+            if l.starts_with(b"[ai] ") && l.windows(4).any(|w| w == b" At ") {
                 let s = String::from_utf8_lossy(&l).into_owned();
                 let t: Vec<&str> = s.split_whitespace().collect();
-                if t[2] == "Fp" {
-                    fp_line = Some(s.clone());
-                    continue;
-                }
-                let Some(fps) = fp_line.take() else { continue };
-                let p: Vec<&str> = fps.split_whitespace().collect();
-                let fl = u32::from_str_radix(after(&p, "fl")[0], 16).unwrap();
-                // func_0055F0A0 ran this tick: 0x200000 on, the parameters not held (0x4000000), not thrown or a rocket
-                if fl & 0x200000 == 0 || fl & 0x40C0000 != 0 {
-                    continue;
-                }
+                navy.insert(t[1].parse::<u32>().unwrap(), after(&t, "nv")[0] == "1");
+                continue;
+            }
+            if l.starts_with(b"[ai] ") && l.windows(4).any(|w| w == b" Fw ") {
+                let s = String::from_utf8_lossy(&l).into_owned();
+                let t: Vec<&str> = s.split_whitespace().collect();
+                let id: u32 = t[1].parse().unwrap();
+                let (i, o) = t.split_at(t.iter().position(|w| *w == "->").unwrap());
+                let fl = u32::from_str_radix(after(i, "fl")[0], 16).unwrap();
                 let mut fpar = aifire::FireParams {
-                    flags: (fl & 0xFFFF) | 0x10000,
-                    target_pos: v3(after(&p, "tp")),
-                    target_vel: v3(after(&p, "tv")),
+                    flags: fl,
+                    target_pos: v3(after(i, "tp")),
+                    target_vel: v3(after(i, "tv")),
                     ..Default::default()
                 };
-                // (setup's own bits for an automatic or a launcher: 0x20000/0x40 -- none here, else the flags differ)
-                fpar.flags &= !0x40;
-                let dif: u32 = after(&t, "dif")[0].parse().unwrap();
-                let s4 = after(&t, "s4")[0] == "1";
+                if fl & 0x40C0000 != 0 {
+                    continue;
+                }
+                let s4 = after(i, "s4")[0] == "1";
+                let dif: u32 = after(i, "dif")[0].parse().unwrap();
+                let Some(&nv) = navy.get(&id) else { continue };
                 let si = aifire::SpreadIn {
-                    weapon_acc: if s4 { 1.0 } else { hexf(after(&t, "wa")[0]) },
+                    weapon_acc: if s4 { 1.0 } else { hexf(after(o, "wa")[0]) },
                     row: row(dif),
-                    navy: false,
+                    navy: nv,
                     target_down: false,
-                    acc_factor: hexf(after(&t, "af")[0]),
+                    acc_factor: hexf(after(i, "af")[0]),
                 };
-                let from = v3(after(&t, "fr"));
-                let fv = v3(after(&t, "fv"));
-                let mv = hexf(after(&t, "mv")[0]);
+                let from = v3(after(i, "fr"));
+                let fv = v3(after(i, "fv"));
+                let mv = hexf(after(i, "mv")[0]);
                 c.wo += 1;
                 let mut a = fpar;
                 let ok = aifire::work_out(&mut a, from, fv, mv, Some(&si));
-                let same = ok == Ok(true)
-                    && a.flags == fl
-                    && bits(a.look_dir_w) == bits(v3(after(&p, "lk")))
-                    && bits(a.aim_point_w) == bits(v3(after(&p, "ap")))
-                    && a.dist.to_bits() == hexf(after(&p, "di")[0]).to_bits()
-                    && a.spread.to_bits() == hexf(after(&p, "sp")[0]).to_bits();
+                let want_ok = o[1] == "1";
+                let aim_same = ok == Ok(want_ok)
+                    && a.flags == u32::from_str_radix(after(o, "fl")[0], 16).unwrap()
+                    && bits(a.look_dir_w) == bits(v3(after(o, "lk")))
+                    && bits(a.aim_point_w) == bits(v3(after(o, "ap")))
+                    && a.dist.to_bits() == hexf(after(o, "di")[0]).to_bits();
+                if aim_same {
+                    c.wo_aim += 1;
+                }
+                let same = aim_same && a.spread.to_bits() == hexf(after(o, "sp")[0]).to_bits();
                 if same {
                     c.wo_same += 1;
                 } else if c.wo - c.wo_same <= 5 {
-                    println!("work_out differs: {ok:?} {:x} {:?} {:?} {} {} | {fps} | {s}", a.flags, a.look_dir_w, a.aim_point_w, a.dist, a.spread);
+                    println!("work_out differs: {ok:?} {:x} {:?} {:?} {} {} | {s}", a.flags, a.look_dir_w, a.aim_point_w, a.dist, a.spread);
                 }
                 // control: not led (flag 2 dropped)
-                let mut b = aifire::FireParams { flags: fpar.flags & !2, ..fpar };
+                fpar.flags &= !2;
+                let mut b = fpar;
                 let _ = aifire::work_out(&mut b, from, fv, mv, Some(&si));
-                if bits(b.aim_point_w) != bits(v3(after(&p, "ap"))) {
+                if bits(b.aim_point_w) != bits(v3(after(o, "ap"))) {
                     c.wo_neg += 1;
                 }
                 continue;
@@ -285,12 +295,13 @@ fn aifire_record() {
         total.wo += c.wo;
         total.wo_same += c.wo_same;
         total.wo_neg += c.wo_neg;
+        total.wo_aim += c.wo_aim;
     }
     println!(
         "ModifyAimDir {}/{} bit for bit ({} wide; control the wide count ignored breaks {}); the vector in {}/{} ({} from the aim point; control m_aim_dir always breaks {}); the round's direction {}/{} (control no turn back breaks {})",
         total.am_same, total.am, total.am_wide, total.am_neg, total.ap_in, total.ap, total.ap_point, total.ap_neg, total.af_same, total.af, total.af_neg
     );
-    println!("func_0055F0A0 (the lead, the look, the aim point, the distance, the spread, the flags) {}/{} (control not led breaks {})", total.wo_same, total.wo, total.wo_neg);
+    println!("func_0055F0A0 (the lead, the look, the aim point, the distance, the flags) {}/{}, with the spread {} (control not led breaks {})", total.wo_aim, total.wo, total.wo_same, total.wo_neg);
     assert_eq!(total.wo_same, total.wo);
     assert_eq!(total.am_same, total.am);
     assert_eq!(total.ap_in, total.ap);
