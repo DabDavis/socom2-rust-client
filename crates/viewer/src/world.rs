@@ -330,6 +330,8 @@ impl Scene {
         let Some(m) = self.mz.as_ref() else { return };
         let Some(f) = m.free.as_ref() else { return };
         eprintln!("[pw] {} walks, {} commands computed; activations {:?}", f.walks, m.stats.computed, m.stats.activated);
+        let carried = f.ctls.iter().filter(|k| k.as_ref().is_some_and(|k| k.look.is_some())).count();
+        eprintln!("[ai28] looks carried at the end {carried}; {:?}; side {}", f.look_counts, f.scan_side);
         if let Some(c) = &m.campar {
             let p = &c.cam.p;
             use pkt::camera::p as w;
