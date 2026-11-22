@@ -4,7 +4,8 @@
 //! the record by their place in theHUD (learned from the first frame: the object whose leaf this side
 //! makes) -- are compared field for field with this side's, the HUD ticked every frame from the
 //! record's own player state (its stance machine's `m_desiredState` / `m_stancechanged`, its kit
-//! line, its dT). `HUD_REC` the record's directory (default ~/.cache/socom-hud/hd1).
+//! line, its dT). `HUD_REC` the record's directory (default ~/.cache/socom-hud/hd6: made after decomp 017fac6c2, the stance word ticked -- CROUCH and PRONE
+//! drawn; hd1, recorded with the port's devirtualised PoseBitmap::Tick, shows STAND throughout and no longer agrees).
 
 use client::hud::{Hud, KitView, Owner};
 use std::collections::BTreeMap;
@@ -102,7 +103,7 @@ fn hud_frames(log: &str) -> BTreeMap<u32, Leaves> {
 #[test]
 fn hud_record() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd1"));
+    let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd6"));
     let Some(disc) = oracle::disc() else {
         println!("SKIP: no disc");
         return;
