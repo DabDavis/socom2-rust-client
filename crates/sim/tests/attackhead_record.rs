@@ -159,6 +159,9 @@ fn run(log: &str, neg: u32) -> Count {
             h => {
                 if h == Head::Gate {
                     c.gate += 1;
+                    if std::env::var("ATTACKHEAD_GATE").is_ok() {
+                        println!("gate line {ln} SEAL {id} nd {nd}");
+                    }
                 } else {
                     c.out += 1;
                 }
