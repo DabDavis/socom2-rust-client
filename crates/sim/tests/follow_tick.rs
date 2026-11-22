@@ -26,6 +26,18 @@ struct Tally {
     repush: usize,
     refused: BTreeMap<String, usize>,
     snake_add_err: usize,
+    /// lane aigoto2: the lines whose master is an AI SEAL
+    ai_master: usize,
+}
+
+/// FOLLOW_TICK_NEG=4: the goal's lead from the F line's normalised velocity (the old feed)
+fn neg_velw() -> bool {
+    std::env::var("FOLLOW_TICK_NEG").is_ok_and(|v| v == "4")
+}
+
+/// FOLLOW_TICK_NEG=3: the stack's pops ignored (no suspension's teleport, no follower let go)
+fn neg_suspend() -> bool {
+    std::env::var("FOLLOW_TICK_NEG").is_ok_and(|v| v == "3")
 }
 
 impl Tally {
@@ -50,6 +62,13 @@ fn run(dir: &str, maps: &AiMaps, c: &followtick::Consts, neg: u32) -> Option<Tal
     let r = gamez::runlog::open(format!("{dir}/run.log")).ok()?;
     let mut t = Tally::default();
     let mut snakes: BTreeMap<u32, (snake::Snake, u32)> = BTreeMap::new();
+    // lane aigoto2: an AI master's m_snake_path (SetSnakePathUpdate's switch: on by the follower's
+    // UpdateFollowParams, off by the master's InvalidateFollowParams once its m_followers is 0) and its
+    // followers (SetFollowMaster at the push; SIGNAL_1's SetFollowMaster(0) when the follow pops)
+    let mut snake_on: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut follows: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut velw: BTreeMap<u32, [f32; 3]> = BTreeMap::new();
+    let mut followers: BTreeMap<u32, i32> = BTreeMap::new();
     let mut states: BTreeMap<u32, followtick::State> = BTreeMap::new();
     let mut here: BTreeMap<u32, u32> = BTreeMap::new();
     let mut frame = 0usize;
@@ -60,11 +79,29 @@ fn run(dir: &str, maps: &AiMaps, c: &followtick::Consts, neg: u32) -> Option<Tal
             frame += 1;
             continue;
         }
+        // lane aigoto2: the master's m_velW as its body's first pass of the frame left it (`[sim] a` the
+        // player's, `[ai] <id> a` an AI's): the goal's lead reads master->m_velW itself, the F line's `m`
+        // group only its normalised copy (m_98) and length (m_bc)
+        if let Some((id, rest)) = line.strip_prefix("[sim] a pos ").map(|r| (2u32, r)).or_else(|| {
+            let r = line.strip_prefix("[ai] ")?;
+            let (id, r) = r.split_once(' ')?;
+            Some((id.parse().ok()?, r.strip_prefix("a pos ")?))
+        }) {
+            let v: Vec<&str> = rest.split_whitespace().collect();
+            if v.get(3) == Some(&"velW") {
+                let f = |i: usize| v.get(i).and_then(|x| sim::record::hexf(x));
+                if let (Some(x), Some(y), Some(z)) = (f(4), f(5), f(6)) {
+                    velw.insert(id, [x, y, z]);
+                }
+            }
+            continue;
+        }
         // the master's moves: UpdateAiMapLoc's SetOccupied(valid, loc, id) (`[ai] o <id> <from> <to>`) right after
         // its AddSnakePoint(loc, 5, 0) (no jump's fall in these records: m_bit14's flag 8 not traced)
         if let Some(rest) = line.strip_prefix("[ai] o ") {
             let o: Vec<&str> = rest.split_whitespace().collect();
             if let (Some(id), Some(to)) = (o.first().and_then(|x| x.parse::<u32>().ok()), o.get(2).and_then(|x| u32::from_str_radix(x, 16).ok()))
+                && snake_on.get(&id).copied().unwrap_or(true)
                 && let Some(e) = snakes.get_mut(&id)
             {
                 e.1 = to;
@@ -80,6 +117,31 @@ fn run(dir: &str, maps: &AiMaps, c: &followtick::Consts, neg: u32) -> Option<Tal
             continue;
         }
         let Ok(id) = tk[0].parse::<u32>() else { continue };
+        // lane aigoto2: the stack's pops. CAiSSuspended::OnSignal(SIGNAL_1) on leaving teleports the SEAL to its
+        // kept place (TeleportTo: func_00525200 resets its m_snakePath -- an AI master's snake emptied after
+        // a suspension); a follow popped (SIGNAL_1: SetFollowMaster(0)) lets its master go
+        if tk[1] == "P" && tk[2] == "-" && !neg_suspend() {
+            if tk[3] == "18"
+                && let Some(e) = snakes.get_mut(&id)
+            {
+                e.0.clear();
+            }
+            if tk[3] == "9"
+                && let Some(m) = follows.remove(&id)
+            {
+                let n = followers.entry(m).or_default();
+                *n -= 1;
+                if *n <= 0
+                    && m != 2
+                    && let Some(e) = snakes.get_mut(&m)
+                {
+                    // the master's next PreTick: InvalidateFollowParams, SetSnakePathUpdate(false, 50)
+                    let on = snake_on.entry(m).or_insert(true);
+                    e.0.set_update(on, false, 50);
+                }
+            }
+            continue;
+        }
         if tk[1] == "p" {
             if let Some(g) = sim::ai::group(&tk[2..]) {
                 here.insert(id, g.here);
@@ -92,11 +154,21 @@ fn run(dir: &str, maps: &AiMaps, c: &followtick::Consts, neg: u32) -> Option<Tal
         let Some(f) = follow::parse_f(&tk[2..]) else { continue };
         let Some(sn) = f.snake else { continue };
         t.lines += 1;
-        // an AI master's snake: InvalidateFollowParams turns it off (and empties it) whenever its m_followers
-        // is not positive -- the followers' count not traced: refused. The player's is never turned off.
+        // lane aigoto2: an AI master's snake as the player's -- InvalidateFollowParams leaves it while the master
+        // has a follower (SetFollowMaster's count), the follower's UpdateFollowParams turns it on (75)
         if f.master != 2 {
-            *t.refused.entry("an AI master's snake (m_followers not traced)".into()).or_default() += 1;
-            continue;
+            t.ai_master += 1;
+        }
+        if follows.insert(id, f.master) != Some(f.master) {
+            *followers.entry(f.master).or_default() += 1;
+        }
+        {
+            let on = snake_on.entry(f.master).or_insert(false);
+            if let Some(e) = snakes.get_mut(&f.master) {
+                e.0.set_update(on, true, 75);
+            } else {
+                *on = true;
+            }
         }
         // the master's snake: seeded from the first line that shows one point (its cell the master's), then each
         // change of the master's cell added (UpdateAiMapLoc's AddSnakePoint(loc, 5, 0): no jump's fall traced)
@@ -126,7 +198,7 @@ fn run(dir: &str, maps: &AiMaps, c: &followtick::Consts, neg: u32) -> Option<Tal
         };
         let inp = |free| followtick::In {
             mpos: f.mpos,
-            mvel: f.mvel,
+            mvel: if neg_velw() { f.mvel } else { velw.get(&f.master).copied().unwrap_or(f.mvel) },
             fdir: f.fdir,
             mloc: f.mloc,
             spos: f.spos,
