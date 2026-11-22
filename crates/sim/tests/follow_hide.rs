@@ -106,6 +106,13 @@ fn run(dir: &str, maps: &AiMaps, c: &hide::Consts, neg: u32) -> Option<Tally> {
                 }
                 continue;
             }
+            "L" => {
+                // lane ai11: func_00556370's record after (PreTick's, before the Tick reads the stamp)
+                if let (Some(l), Some(m)) = (sim::tick::parse_l(&tk[2..]), moving.get_mut(&id)) {
+                    m.1 = l.after.level as u32 | (m.1 & !0xff);
+                }
+                continue;
+            }
             "g" => {
                 let gg = sim::ai::group(&tk[2..]);
                 if let Some(g) = &gg {
@@ -138,12 +145,14 @@ fn run(dir: &str, maps: &AiMaps, c: &hide::Consts, neg: u32) -> Option<Tally> {
         if f.master == 2 && f.step_in == 5 && (f.step_out == 5 || f.step_out == 7) {
             // step 5: on while Moving -- m_7c 1 with the alert stamp clear, else ClearGoal(3) and m_7c 0 -- else to 7
             // with m_6c bit 1 and m_80 cleared (HideCheck's reset to 0 not traced: those frames left out)
-            let (mv, _) = moving.get(&id).copied().unwrap_or((false, 0));
+            let (mv, stamp) = moving.get(&id).copied().unwrap_or((false, 0));
             let at = format!("{dir} frame {frame} seal {id} step 5->{}", f.step_out);
-            if mv && f.fl[5] == 0 {
-                // StampHas(m_stamp, ~0): CAiStamp's m_8 is not the g line's stamp word (0x40000000 there while m_7c
-                // stays 1): not traced -- counted
-                *t.refused.entry("step 5's ClearGoal(3) (the alert stamp's m_8 not traced)".into()).or_default() += 1;
+            // lane ai11: StampHas(m_stamp, ~0) reads CAiStamp's m_8, a byte (zseal.h): the alert's level, the stamp
+            // word's low byte -- its upper bytes (0x40000000 on some) are the allocator's, not read. Set: ClearGoal(3)
+            // and m_7c 0. (HIDE_NEG=3: the whole word tested.)
+            let held = if std::env::var("HIDE_NEG").as_deref() == Ok("3") { stamp != 0 } else { stamp & 0xff != 0 };
+            if mv && (f.fl[5] == 0 || held) {
+                t.check("step5 stamp", (f.fl[5] == 0) == held, || format!("{at}: stamp {stamp:08x} m7c {}", f.fl[5]));
                 continue;
             }
             if mv && f.step_out == 7 {

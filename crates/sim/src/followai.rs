@@ -159,6 +159,7 @@ struct Ops<'a, 'w> {
     unit: Option<crate::hide::UnitLook>,
     look: &'a mut Option<u32>,
     team: u32,
+    alert_level: u8,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -277,9 +278,9 @@ impl followtick::PathOps for Ops<'_, '_> {
     fn moving(&self) -> bool {
         self.goal.is_some()
     }
-    /// the alert stamp: lane ai9's stand-in (level 0, no bits) -- said in the README
+    /// StampHas(m_stamp, ~0): CAiStamp's m_8, a byte -- the alert record's level (lane ai11: carried)
     fn stamped(&self) -> Result<bool, &'static str> {
-        Ok(false)
+        Ok(self.alert_level != 0)
     }
     fn clear_goal3(&mut self) {
         *self.goal = None;
@@ -815,6 +816,7 @@ pub fn frame(
                 unit: f.unit,
                 look: &mut f.look,
                 team,
+                alert_level: f.alert.level,
             };
             // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
             let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;

@@ -365,6 +365,10 @@ pub struct Free {
     /// lane ai4: the AI's task commands (`sim::aitask`) -- each SEAL's controller (None: the player's) and the
     /// constants they read (None until `set_ai`: the commands stay refused)
     pub ctls: Vec<Option<sim::aitask::Ctl>>,
+    /// Lane ai11: each SEAL's m_health where something changed it (by its place in `seals`) -- the API for the damage
+    /// (CZSealBody::SetHealth's callers: UpdateHealth's hits and falls); absent, the constructor's 1.0 (offline
+    /// nothing else writes it: the body refuses any damaging landing, and no shot is computed on this branch)
+    pub health: BTreeMap<usize, f32>,
     pub ai_consts: Option<sim::aitask::Consts>,
     /// lane aistate: the AIs whose alertness took a record-only input (the first reason): their band refuses
     pub aware_lost: BTreeMap<usize, String>,
@@ -452,8 +456,11 @@ impl Free {
             .iter()
             .map(|s| {
                 (!s.player).then(|| {
+                    // lane ai11: m_look_mode AIL_NORMAL (0) -- CSealCtrl's constructor and InitAiBrain both ClearLook(AIL_ALL);
+                    // kept known only while no unmodelled writer can run (`ai_tick`: an awake AI's PreTick, its target look)
                     let mut k = sim::aitask::Ctl {
                         stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
+                        look_mode: Some(0),
                         ..Default::default()
                     };
                     // lane aistate: InitAiBrain's params and courage
@@ -567,6 +574,12 @@ impl Free {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: asleep with its alertness running down (the sleeper's Tick not written)".into());
                 }
                 continue;
+            }
+            // lane ai11: an awake AI's PreTick writes its look (SetLookPosW(7) on a target held or seen, ClearLook(7), the
+            // sensing's and the states' looks) -- the follow's frame keeps its own; any other's look mode is unknown from
+            // here (an asleep AI's PreTick returns before them: its EventTick's reactions are the event pool's, not run)
+            if !navy {
+                k.look_mode = None;
             }
             if let Err(e) = sense(i) {
                 self.aware_lost.entry(i).or_insert(e);
@@ -848,6 +861,7 @@ struct TaskHost<'a> {
     /// planner's queue front ai::ResetPathPlan would restart)
     maps: Option<&'a mut sim::aimap::AiMaps>,
     planning: bool,
+    health: &'a BTreeMap<usize, f32>,
     seals: &'a [FreeSeal],
     ctls: &'a mut Vec<Option<sim::aitask::Ctl>>,
     z: &'a Zanim,
@@ -856,6 +870,10 @@ struct TaskHost<'a> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
+    fn health(&mut self, s: usize) -> Option<f32> {
+        Some(self.health.get(&s).copied().unwrap_or(1.0))
+    }
     /// Lane ai11: CTPaint::Tick on the mission's AI maps (`sim::aimap::AiMaps::paint`): the region cornered at the
     /// cell tiled (modes 1, 2) or its type set (3); a tile then calls ai::ResetPathPlan, which restarts the planner
     /// queue's front plan when it is mid-search -- refused then (no follower plan spans frames here).
@@ -990,7 +1008,7 @@ impl MHost<'_> {
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -999,14 +1017,17 @@ impl MHost<'_> {
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
         // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
         f.apply_seq(z);
-        Some(r.map_err(|e| format!("{e}")))
+        Some(r.map_err(|e| match (std::env::var_os("PW_REFUSED_ANIM"), z.cur_cmd()) {
+            (Some(_), Some((n, _, _))) => format!("{e} ({})", n.split('#').next().unwrap_or(&n)),
+            _ => format!("{e}"),
+        }))
     }
 
     /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
     fn ai_group_unrun(&mut self, z: &Zanim) {
         let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         sim::aitask::group_unrun(&mut h);
     }
 
