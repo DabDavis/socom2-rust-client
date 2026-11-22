@@ -111,6 +111,30 @@ pub struct CharType {
     pub parent: i32,
     /// `m_aiParams` (AI_PARAMS::Parse over the base's copy, or the defaults).
     pub ai_params: AiParams,
+    /// (lane combat) HEALTH_PARAMS (zchar.h): `[health, armor, max]` by location (head, rarm, larm, body, rleg, lleg):
+    /// the constructor's defaults, the base's copy, then Parse over the type's `health` / `armor` blocks.
+    pub health: [[f32; 6]; 3],
+}
+
+/// (lane combat) HEALTH_PARAMS' constructor: head 40, body 80, the arms 50, the legs 75, no armour, the maxima the health.
+pub const HEALTH_DEFAULT: [[f32; 6]; 3] = [[40.0, 50.0, 50.0, 80.0, 75.0, 75.0], [0.0; 6], [40.0, 50.0, 50.0, 80.0, 75.0, 75.0]];
+
+/// (lane combat) `HEALTH_PARAMS::Parse` (OVL2 0x53DDB0, an automatched draft): a `health` block's head, body, larm,
+/// rarm, rleg, lleg each where found, then the maxima copied from the health whole; an `armor` block's the same six
+/// into the armour.
+pub fn parse_health(h: &mut [[f32; 6]; 3], rdr: &Value) {
+    const TAGS: [(&[u8], usize); 6] = [(b"head", 0), (b"body", 3), (b"larm", 2), (b"rarm", 1), (b"rleg", 4), (b"lleg", 5)];
+    if let Some(b) = rdr::findtag(rdr, b"health").and_then(|f| f.value()) {
+        for (t, i) in TAGS {
+            rdr::find_real(b, t, std::slice::from_mut(&mut h[0][i]));
+        }
+        h[2] = h[0];
+    }
+    if let Some(b) = rdr::findtag(rdr, b"armor").and_then(|f| f.value()) {
+        for (t, i) in TAGS {
+            rdr::find_real(b, t, std::slice::from_mut(&mut h[1][i]));
+        }
+    }
 }
 
 /// AI_PARAMS (zchar.h): the defaults its constructor stores, `mask` the fields a file set.
@@ -229,6 +253,7 @@ impl CharType {
             weapons: vec![],
             parent: -1,
             ai_params: AiParams::default(),
+            health: HEALTH_DEFAULT,
         };
         if let Some((i, b)) = base {
             t.parent = i as i32;
@@ -240,6 +265,7 @@ impl CharType {
             t.weapons = b.weapons.clone();
             t.lods = b.lods.clone();
             t.ai_params = b.ai_params;
+            t.health = b.health;
         }
         t
     }
@@ -437,6 +463,7 @@ impl Characters {
             t.texture_asset = Some(x.to_vec());
         }
         t.ai_params.parse(rdr::findtag(rdr, b"ai_params").and_then(|f| f.value()));
+        parse_health(&mut t.health, rdr);
     }
 }
 

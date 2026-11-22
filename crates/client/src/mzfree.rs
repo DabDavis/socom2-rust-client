@@ -76,6 +76,8 @@ pub struct FreeSeal {
     /// lane aistate: m_aiParams (`sim::aware::params`: the entry's over the type's; `None`: not read -- the AI's Tick
     /// refuses)
     pub ai_params: Option<gamez::chars::AiParams>,
+    /// lane combat: `m_isAlive` (made alive; `kill_seal` the death's world side)
+    pub alive: bool,
 }
 
 /// Lane pworld6: `UIPlayMPEG` (zanim_menu.cpp, OVL1 0x27AB30), the mission's UI command 0x101 (objectives' insertion and
@@ -990,6 +992,24 @@ impl crate::mzanim::Mission {
         }
     }
 
+    /// Lane combat: SEAL `i` (the free walk's order) dead -- `kill_seal` on the walk's valves; the team valves stay
+    /// unknown while the turrets and vehicles are not given (`set_hookups`).
+    pub fn kill(&mut self, i: usize) {
+        if let Some(f) = self.free.as_mut() {
+            let known = f.hookups.is_some();
+            let h = f.hookups.clone().unwrap_or_default();
+            kill_seal(&mut self.z, &mut f.seals, &h, i);
+            if !known {
+                for t in 0..32 {
+                    let v = self.z.valve_create(format!("aiteam_{t:02}").as_bytes(), 2);
+                    if !self.z.unknown_valves.iter().any(|u| u.0 == v) {
+                        self.z.unknown_valves.push((v, format!("aiteam_{t:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn walk_camera(&self) -> Option<[f32; 16]> {
         self.nodes.named.get(&b"camera"[..]).copied()
     }
@@ -1629,7 +1649,7 @@ pub fn loaded_team(s: &FreeSeal) -> u32 {
 /// caller) adds nothing.
 pub fn team_counts(seals: &[FreeSeal], hookups: &[Hookup]) -> [i32; 32] {
     let mut count = [0i32; 32];
-    let masks = seals.iter().map(loaded_team).chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
+    let masks = seals.iter().filter(|s| s.alive).map(loaded_team).chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
     for m in masks {
         for (i, c) in count.iter_mut().enumerate() {
             if m & (1 << i) != 0 {
@@ -1651,8 +1671,27 @@ pub fn refresh_team_valves(z: &mut Zanim, seals: &[FreeSeal], hookups: &[Hookup]
         z.set_valve(v, *c);
         z.unknown_valves.retain(|u| u.0 != v);
     }
-    if seals.iter().any(|s| s.player) {
+    if let Some(pl) = seals.iter().find(|s| s.player) {
         let p = z.valve_create(b"player_valve_alive", 2);
-        z.set_valve(p, 1);
+        z.set_valve(p, pl.alive as i32);
     }
+}
+
+/// Lane combat: a SEAL's death as the world sees it (CZSealBody::SetHealth's OnDeath, seal.cpp): `m_isAlive` cleared;
+/// CEntity::OnDeath's controller OnDeath -- an AI's (CSealCtrlAi::OnDeath, seal_ai.cpp OVL2 0x5714B0) shuts its
+/// `<node>_valve_alive` first (SetValveValue 0); then CMission::RefreshTeamValves (CZSealBody::OnDeath's, offline:
+/// the team valves counted again over the living, `player_valve_alive` from the player's `m_isAlive`). The rest of
+/// the AI's OnDeath (its group aborted, the throttles, the cry, the squad told, the dying burst's draw) is the AI
+/// lanes': not done here.
+pub fn kill_seal(z: &mut Zanim, seals: &mut [FreeSeal], hookups: &[Hookup], i: usize) {
+    if !seals[i].alive {
+        return;
+    }
+    seals[i].alive = false;
+    if !seals[i].player {
+        let name = String::from_utf8_lossy(&seals[i].name).into_owned();
+        let v = z.valve_create(format!("{name}_valve_alive").as_bytes(), 2);
+        z.set_valve(v, 0);
+    }
+    refresh_team_valves(z, seals, hookups);
 }

@@ -40,7 +40,7 @@ fn mzfree_valves() {
     let seals: Vec<client::mzfree::FreeSeal> = out
         .iter()
         .filter_map(|o| if let sim::mstart::Outcome::Placed(p) = o { Some(p) } else { None })
-        .map(|p| client::mzfree::FreeSeal { name: p.name.clone(), team: p.teams, player: p.player, pos: p.pos, child: None, ai_params: None })
+        .map(|p| client::mzfree::FreeSeal { name: p.name.clone(), team: p.teams, player: p.player, pos: p.pos, child: None, ai_params: None, alive: true })
         .collect();
     let nc = std::env::var("MZ_NC").unwrap_or_default();
     let mut seals = seals;
@@ -115,5 +115,54 @@ fn mzfree_valves() {
         println!("{d}: {} SEAL valves in order; team valves {same} equal, differ {differ:?}", theirs.len());
         assert!(differ.is_empty(), "{d}: team valves {differ:?} differ from the record");
         assert!(unknown_before == 32 && zz.unknown_valves.is_empty(), "every team valve unknown before the hookups, known after");
+
+        // lane combat: every later death (`kill_seal`: the SEAL's alive valve 0, the team valves counted again over the
+        // living) against the record's looks -- each group of `[fe] v` lines that ends with a `<node>_valve_alive 0` is
+        // one death's valves, in m_list's order: exactly the valves kill_seal changes, at the values it gives. A death
+        // the record shows that the free walk's SEALs do not hold (a vehicle's crew made later) is reported.
+        let mut z2 = zz.clone();
+        let mut ss = seals.clone();
+        let (mut held, mut skipped) = (0, 0);
+        let mut group: Vec<(String, i32)> = vec![];
+        loop {
+            buf.clear();
+            if rd.read_until(b'\n', &mut buf).expect("read") == 0 {
+                break;
+            }
+            let l = String::from_utf8_lossy(&buf);
+            let Some((n, v)) = l.trim_end().strip_prefix("[fe] v ").and_then(|r| r.rsplit_once(' ')) else { continue };
+            let v: i32 = v.parse().unwrap();
+            group.push((n.to_string(), v));
+            if !(v == 0 && n.ends_with("_valve_alive") && n != "player_valve_alive") {
+                if !(n.starts_with("aiteam_") || n.ends_with("_valve_alive")) {
+                    group.clear();
+                }
+                continue;
+            }
+            let name = n.trim_end_matches("_valve_alive");
+            let Some(i) = ss.iter().position(|s| s.name == name.as_bytes() && s.alive) else {
+                skipped += 1;
+                group.clear();
+                continue;
+            };
+            let before: Vec<i32> = z2.valves.iter().map(|v| v.value as i32).collect();
+            let nc_alive = nc == "deathnone";
+            if nc_alive {
+                ss[i].alive = false;
+            } else {
+                client::mzfree::kill_seal(&mut z2, &mut ss, &hookups, i);
+            }
+            let changed: Vec<(String, i32)> = z2
+                .valves
+                .iter()
+                .enumerate()
+                .filter(|(k, v)| before.get(*k).is_none_or(|b| *b != v.value as i32))
+                .map(|(_, v)| (String::from_utf8_lossy(&v.name).into_owned(), v.value as i32))
+                .collect();
+            assert_eq!(changed, group, "{d}: {name}'s death");
+            held += 1;
+            group.clear();
+        }
+        println!("{d}: deaths held {held}, not the walk's SEALs {skipped}");
     }
 }
