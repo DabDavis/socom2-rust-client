@@ -100,27 +100,37 @@ pub fn set_route(c: &aipath::Consts, w: &World, f: &mut Follower, cells: &[Loc],
 /// func_0056C080 (OVL2 0x56C080): m_strafe 0; with no planned points (none, not complete, or planning) m_60c 0 and
 /// the leg's cell the given one (the invalid one: m_mapLocValid) and ClearLook(AIL_DEPLOY); else the leg from the
 /// cell's centre to the path's last point's, flat, its length, done and strafe words cleared. `loc` None is the
-/// invalid cell (SetAiMode(3)'s): with planned points that reads GetCellCenter of the invalid cell -- refused.
-/// Returns whether the deploying look was cleared (ClearLook(9): only a look of mode 9 is dropped).
+/// invalid cell (SetAiMode(3)'s). (lane ai26) CAiMaps::GetCellCenter answers 0 and writes nothing for a cell whose
+/// map index is past the maps (GetMapByIndex: the invalid cell's 0x3F), so m_leg_from (and m_leg_to) keep what the
+/// last leg left, the y still zeroed -- refused only when no leg was ever set here (the constructor leaves them to
+/// the heap). Returns whether the deploying look was cleared (ClearLook(9): only a look of mode 9 is dropped).
 pub fn deploy(maps: &AiMaps, f: &mut Follower, loc: Option<Loc>) -> Result<bool, String> {
     f.leg.strafe = 0.0;
     if f.path.points.is_empty() || !f.path.has_points() || f.path.is_planning() {
         f.leg.leg_dot = 0.0;
         return Ok(true);
     }
-    let from = loc.ok_or("func_0056C080 with planned points from the invalid cell (SetAiMode(3) on a walked path: GetCellCenter of CAiMapLoc::invalid)")?;
     let last = f.path.points[f.path.points.len() - 1].loc;
-    let (Some(a), Some(b)) = (maps.cell_center(from), maps.cell_center(last)) else {
-        return Err("func_0056C080: a centre off the maps".into());
-    };
-    let (a, b) = ([a[0], 0.0, a[2]], [b[0], 0.0, b[2]]);
+    let a = loc.and_then(|l| maps.cell_center(l));
+    let b = maps.cell_center(last);
+    if (a.is_none() || b.is_none()) && !f.leg_set {
+        return Err("func_0056C080: a centre off the maps (the invalid cell) leaves m_leg_from / m_leg_to as they were -- the constructor's heap: no leg set yet".into());
+    }
+    if let Some(a) = a {
+        f.leg.leg_from = a;
+    }
+    if let Some(b) = b {
+        f.leg.leg_to = b;
+    }
+    f.leg.leg_to[1] = 0.0;
+    f.leg.leg_from[1] = 0.0;
+    let (a, b) = (f.leg.leg_from, f.leg.leg_to);
     let d = [b[0] - a[0], 0.0, b[2] - a[2]];
-    f.leg.leg_from = a;
-    f.leg.leg_to = b;
     f.leg.leg_len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     f.leg.leg_done = 0.0;
     f.leg.leg_dot = 0.0;
     f.leg.strafe_time = 0.0;
+    f.leg_set = true;
     Ok(false)
 }
 
@@ -313,6 +323,7 @@ pub fn mode3(
                     f.leg.leg_from = from;
                     f.leg.leg_to = to;
                     f.leg.leg_len = len;
+                    f.leg_set = true;
                 }
                 if let Some(p) = out.push {
                     fudge[0] += p;

@@ -55,6 +55,9 @@ pub struct Follower {
     /// lane aigoto2: IsNavySeal (m_navyseal): a Navy SEAL's follow (FreeNavySeal's cell kinds, the near test,
     /// GetDuckStance, StanceCheck's crouch) or an enemy's behind an AI master (Road2 behind Road1)
     pub navy: bool,
+    /// lane ai26: m_leg_from / m_leg_to written by this side (a leg set): CSealCtrlAi's constructor leaves them to the
+    /// heap, and func_0056C080's GetCellCenter off the maps (the invalid cell) leaves them as they were
+    pub leg_set: bool,
 }
 
 /// Lane ai12: a SEAL the alert names, as func_00556370 and func_00557190 read it: m_posW, m_velW,
@@ -117,6 +120,7 @@ impl Follower {
             collide: false,
             alert: crate::alert::Alert::default(),
             navy: true,
+            leg_set: false,
         }
     }
 }
