@@ -41,6 +41,58 @@ thread_local! {
     static CAMSET: std::cell::RefCell<Option<(f32, Option<[([f32; 3], [f32; 3]); 5]>, sim::body::Vu0, sim::body::Vu0)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// (lane pplayer10) The camera's probes against the live world, each asked compared with the
+/// record's next camera `[di]` line (the `c` group): the ends, then every hit's place and flag word.
+struct Probes<'a, 'w> {
+    w: sim::camera::CollideWorld<'a, 'w>,
+    lines: std::collections::VecDeque<sim::collide::DiLine>,
+    first: Option<String>,
+}
+
+impl Probes<'_, '_> {
+    fn check(&mut self, what: &str, from: [f32; 3], to: [f32; 3], mine: &[sim::camera::CamHit]) {
+        if self.first.is_some() {
+            return;
+        }
+        let Some(d) = self.lines.pop_front() else {
+            self.first = Some(format!("{what} {from:?} -> {to:?}: none in the record"));
+            return;
+        };
+        let b = |p: [f32; 3]| p.map(f32::to_bits);
+        if b(d.set.tail) != b(from) || (d.kind != b'A' && b(d.set.tip) != b(to)) {
+            self.first = Some(format!("{what} {from:?} -> {to:?}, the record's {} {:?} -> {:?}", d.kind as char, d.set.tail, d.set.tip));
+            return;
+        }
+        let ours: Vec<_> = mine.iter().map(|h| (b(h.pos), h.flags)).collect();
+        let theirs: Vec<_> = d.hits.iter().map(|h| (b(h.pos), h.flags)).collect();
+        if ours != theirs {
+            self.first = Some(format!(
+                "{what} {from:?} -> {to:?}: ours {:?} the record's {:?}",
+                mine.iter().map(|h| (h.pos, h.flags, h.seal)).collect::<Vec<_>>(),
+                d.hits.iter().map(|h| (h.pos, h.flags, String::from_utf8_lossy(&h.node).into_owned(), h.index)).collect::<Vec<_>>()
+            ));
+        }
+    }
+}
+
+impl sim::camera::CamWorld for Probes<'_, '_> {
+    fn intersects(&mut self, from: [f32; 3], to: [f32; 3], chars: bool, camera_flag: bool) -> Vec<sim::camera::CamHit> {
+        let h = self.w.intersects(from, to, chars, camera_flag);
+        self.check("chord", from, to, &h);
+        h
+    }
+    fn feelers(&mut self, tail: [f32; 3], tips: [[f32; 3]; 4], mask: u32, chars: bool, camera_flag: bool) -> [Vec<sim::camera::CamHit>; 4] {
+        let h = self.w.feelers(tail, tips, mask, chars, camera_flag);
+        for k in 0..4 {
+            self.check("feeler", tail, tips[k], &h[k]);
+        }
+        h
+    }
+    fn altitude(&mut self, p: [f32; 3]) -> Vec<sim::camera::CamHit> {
+        self.w.altitude(p)
+    }
+}
+
 /// The effects matrix the record's camera matrix implies over ours (`rec = eff * ours`, ours rigid),
 /// as camera_record.rs: the translation row's rounding zeroed.
 fn implied(ours: &[f32; 16], rec: &[f32; 16]) -> [f32; 16] {
@@ -484,7 +536,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let mut cam_refused: Option<(usize, &'static str)> = None;
     let mut cam_after: Option<sim::camera::Camera> = None;
     let mut cam_prev_mat: Option<[f32; 16]> = None;
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -579,6 +631,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         if from_created && n0 != rec.frames[at].n && !p.look.lean {
             p.first_tick_done();
         }
+        // (lane pplayer10) m_aim_point as the camera's tick finds it: the last CheckDIShoot's (the
+        // feed's SetAimPointW calls run inside `tick` here, after the camera in the game);
+        // FirstToThirdPersonTransition reads it (PLAY_CAM_AIMNOW=1: this frame's, the control)
+        let aim_before = p.aim.point;
         let o = match p.tick(st, col, vu0, &inp) {
             Ok(o) => o,
             Err(why) => {
@@ -834,8 +890,17 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         // viewer runs it; its matrix against the frame's Ac (CheckDIShoot's: the camera's SetMatrix):
         // the eye bit for bit and the effects matrix it implies a rotation within 1e-3 of the unit (the
         // camera_jiggle ZAnim is not a sim record's, as camera_record.rs)
+        // (lane pplayer10) the camera ticks only while the dynamics hold it (CAppCamera::Tick's
+        // func_00299C00: CCamera::m_dynamics_controlled, which the mission ZAnim's
+        // DYNAMICS_RELEASE_CAMERA / DYNAMICS_ACQUIRE_CAMERA switch -- a mission camera's film, M51's at
+        // p9-zoom-2 113-142, the menu state 5 there): a sim record does not run the mission's walk, so
+        // the switch is the record's -- the frame has the tick's CheckDIShoot (its Ac line).
+        // PLAY_CAM_HELD=0 ticks it every frame (the control: the short tether eased through the film,
+        // the eye ~0.05 off from 143)
+        let held = ac.is_some() || std::env::var("PLAY_CAM_HELD").is_ok_and(|v| v == "0");
         if let (Some(c), Some((_, _, va, vb))) = (cam.as_mut(), camset.as_mut())
             && cam_refused.is_none()
+            && held
         {
             let root = sim::pose::named(&p.ps.parts, "skel_root").and_then(|i| p.ps.parts.parts[i].as_ref()).map(|x| x.pos);
             let fl = root.map(|root| sim::camera::Followed {
@@ -851,7 +916,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 inwater: p.body.inwater,
                 mounted_or_ladder: false,
                 m_1344: p.m_1344,
-                aim_point: p.aim.point,
+                aim_point: if std::env::var("PLAY_CAM_AIMNOW").is_ok_and(|v| v == "1") { p.aim.point } else { aim_before },
                 fp_no_pullback: p.fp_no_pullback(st.cx),
             });
             match fl {
@@ -865,9 +930,23 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     }
                     c.fts_tick(&fl.node);
                     let was_fp = c.mode == sim::camera::MODE_FP;
-                    let mut w = sim::camera::CollideWorld { col: &mut *col, vu0: vb };
+                    let lines: std::collections::VecDeque<sim::collide::DiLine> = f
+                        .di
+                        .iter()
+                        .filter(|(_, l)| {
+                            let t: Vec<&str> = l.split(' ').collect();
+                            t.iter().rposition(|x| *x == "cam").is_some_and(|c| t.get(c + 4) == Some(&"c"))
+                        })
+                        .filter_map(|(_, l)| sim::collide::parse_di(l, false))
+                        .collect();
+                    let mut w = Probes { w: sim::camera::CollideWorld { col: &mut *col, vu0: vb }, lines, first: None };
                     let mut tr = sim::camera::Trace::default();
-                    match c.tick(va, &fl, &mut w, None, f.dt, f.dt, &mut tr) {
+                    let got = c.tick(va, &fl, &mut w, None, f.dt, f.dt, &mut tr);
+                    let d = w.first.clone().or_else(|| (!w.lines.is_empty()).then(|| format!("{} probes the record's not asked", w.lines.len())));
+                    if ac.is_some() {
+                        cmp[38].check(n, d.is_none(), || d.unwrap_or_default());
+                    }
+                    match got {
                         Err(e) => cam_refused = Some((n, e)),
                         Ok(m) => {
                             if let Some(pitch) = tr.aim_pitch {
