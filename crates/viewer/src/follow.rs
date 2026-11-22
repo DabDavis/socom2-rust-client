@@ -151,6 +151,17 @@ impl Scene {
             let awake: Vec<usize> = (0..f.seals.len())
                 .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && k.refused.is_none()))
                 .collect();
+            // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
+            // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
+            for (j, k) in f.ctls.iter().enumerate() {
+                if let Some(k) = k.as_ref().filter(|k| !k.asleep)
+                    && let Some(r) = &k.refused
+                    && !live.sight_lost.contains_key(&j)
+                {
+                    eprintln!("[ab5] {}: its sightings stop: its controller refused: {r}", String::from_utf8_lossy(&f.seals[j].name));
+                    live.sight_lost.insert(j, format!("its controller refused: {r}"));
+                }
+            }
             // (lane aibody4) OnSetTargetVisible's reactions applied: each awake AI's m_aware worked on a copy (written back
             // after the pass), SensorChance's draws from the game's rand (a copy, put back), the player's 0x400 reads
             let mut aws: std::collections::HashMap<usize, sim::aware::Aware> =
