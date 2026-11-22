@@ -75,9 +75,10 @@ pub struct Combat {
     pub flinches: Vec<(usize, usize)>,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
-    /// (lane aibody5) the frame's rounds as lines for OnWeaponEvent's pass-by (the shooter's entity id, the fire
-    /// position, the end of 1.1 of the weapon's range along the round's direction): a bound on every frame segment
-    pub passes: Vec<(u32, [f32; 3], [f32; 3])>,
+    /// (lane aibody5) the frame's rounds as OnWeaponEvent's segments (the shooter's entity id, m_framestartpos the
+    /// fire position, m_frameendpos the walk's end -- lane aibody10 --, and `noises.len()` before the round's impacts:
+    /// the hearing creates the round's events after its impacts' noises, as HandleIntersections makes them)
+    pub passes: Vec<(u32, [f32; 3], [f32; 3], usize)>,
     /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
     pub death_anims: Option<damage::DeathAnims>,
     /// zwep::personMaterialId's name (OVL1 0x3FD328).
@@ -291,8 +292,6 @@ impl Combat {
                     [d[0] / len, d[1] / len, d[2] / len]
                 }
             };
-            let far = 1.1 * k.max_range;
-            self.passes.push((2, from, [from[0] + dir[0] * far, from[1] + dir[1] * far, from[2] + dir[2] * far]));
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
                 Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
                 Err(e) => self.refuse(e),
@@ -330,8 +329,6 @@ impl Combat {
             explosion_radius: k.radius,
             launcher: k.launcher(),
         };
-        let far = 1.1 * k.max_range;
-        self.passes.push((shooter, from, [from[0] + dir[0] * far, from[1] + dir[1] * far, from[2] + dir[2] * far]));
         match sim::round::Round::launch(&rk, from, dir, carrier) {
             Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
             Err(e) => self.refuse(e),
@@ -397,6 +394,14 @@ impl Combat {
                 })
                 .collect();
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
+            // (lane aibody10) HandleIntersections' end: MakeWeaponEventCallbacks(1) with m_framestartpos the fire position
+            // and m_frameendpos the walk's last `pos` -- the hit HandleImpact stopped at (spent, 4), else DoMiss's (the
+            // frame's end, 1.1 of the range out: a bullet never rests) -- CSealCtrlAi::OnWeaponEvent's segment
+            let end = match imps.last() {
+                Some(l) if l.result != 2 => hits[l.hit].pos,
+                _ => round.tip,
+            };
+            self.passes.push((shooter, round.tail, end, self.noises.len()));
             if imps.is_empty() {
                 eprintln!("[combat] round {}: from {:?}: no impact", self.rounds, round.tail);
             }

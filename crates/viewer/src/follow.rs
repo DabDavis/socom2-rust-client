@@ -1117,8 +1117,8 @@ impl Scene {
                 // the AIs whose hearing is refused
                 let h = &self.hear;
                 eprintln!(
-                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
-                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns,
+                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
+                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.passes, h.helpmes,
                     &h.reacted[h.reacted.len().saturating_sub(12)..], h.lost.len(),
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value))).collect::<Vec<_>>())
                 );

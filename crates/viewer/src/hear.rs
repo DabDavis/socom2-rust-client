@@ -59,6 +59,11 @@ pub(crate) struct Hearing {
     pub sense_drew: u64,
     /// (lane aibody5) the AIs heard to react (frame, census, kind) for the bench
     pub reacted: Vec<(u32, usize, u8)>,
+    /// (lane aibody10) the player's m_event_time[AIE_HELPME] (CreateAiEvent's rate), the HELPMEs made, the
+    /// OnWeaponEvent segments met inside an AI's DistToVector
+    pub helpme_time: Option<f32>,
+    pub helpmes: u64,
+    pub passes: u64,
 }
 
 /// CPnt3D::DistToVector(a, b, &dist): beyond either end the distance to it (0), else to the line (1).
@@ -152,11 +157,25 @@ impl crate::Scene {
                 userdata: Some(0),
             };
             // weapon_pre_tick's impacts, the event task's ageing, entity_tick's fire
-            for n in noises.iter().filter(|n| n.kind != aievent::AIE_WEPFIRE) {
+            // (lane aibody10) each round's HandleIntersections: its impacts' noises, then MakeWeaponEventCallbacks(1) --
+            // every SEAL's OnWeaponEvent in entity order (CSealCtrlAi's; the player's CSealCtrl does nothing)
+            let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
+            let player = live.ins.iter().position(|s| s.player);
+            let mut pi = 0;
+            for (ni, n) in noises.iter().enumerate() {
+                if n.kind == aievent::AIE_WEPFIRE {
+                    continue;
+                }
+                while pi < passes.len() && passes.get(pi + 1).is_some_and(|q| q.3 <= ni) {
+                    on_weapon_event(&mut h, f, live, &teams, player, clock, passes[pi])?;
+                    pi += 1;
+                }
                 h.pool.create(ev(n, 0.1));
             }
-            // (lane aibody8) the voices EnemyCallout made in the last PostTicks (func_0055FEE0 -> CreateAiEvent), created
-            // before this frame's event task ages them
+            while pi < passes.len() {
+                on_weapon_event(&mut h, f, live, &teams, player, clock, passes[pi])?;
+                pi += 1;
+            }
             for (c, ty, dur, pos) in std::mem::take(&mut live.ai_events) {
                 h.own.insert(c, (ty, dur, pos));
             }
@@ -174,42 +193,8 @@ impl crate::Scene {
             for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
                 h.pool.create(ev(n, 0.1));
             }
-            let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
             let consts = f.ai_consts.ok_or("the AI's constants not read")?;
             let row6 = consts.difficulty_table.map(|t| t[consts.difficulty as usize][6]).ok_or("func_005750D0(6): the difficulty table not read")?;
-            // the pass-bys (OnWeaponEvent): bounded by each round's whole line
-            for &(shooter, from, to) in &passes {
-                let st = live.census_of(shooter).and_then(|c| teams.get(c)).copied().unwrap_or(0);
-                let player = live.ins.iter().position(|s| s.player);
-                for (j, c) in f.ctls.iter_mut().enumerate() {
-                    let Some(c) = c.as_mut() else { continue };
-                    if c.refused.is_some() || c.asleep || c.snoozing || !live.ins[j].alive || teams[j] & st != 0 {
-                        continue;
-                    }
-                    let thip = c.ai_params.map(|p| p.thip_range).unwrap_or(f32::INFINITY);
-                    let (hit, d) = dist_to_vector(live.ins[j].pos, from, to);
-                    if hit && d < 70.0f32.max(thip) + 10.0 {
-                        h.lost.entry(j).or_insert_with(|| {
-                            format!("OnWeaponEvent: a round passes {d:.1} from it (within 70 / thip_range {thip}): the projectile's frame segments not modelled")
-                        });
-                        if d < 80.0
-                            && Some(shooter) == player.map(|p| live.seal_id(p))
-                            && let Some(p) = player
-                        {
-                            // the player's AIE_HELPME at its place, 1500: its comrades within the call refused
-                            for (i, t) in teams.iter().enumerate() {
-                                let dd = {
-                                    let (a, b) = (live.ins[i].pos, live.ins[p].pos);
-                                    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
-                                };
-                                if i != p && t & teams[p] != 0 && dd < 1500.0 * 1500.0 * row6 {
-                                    h.lost.entry(i).or_insert_with(|| "hearing: the player's call for help (a pass-by's AIE_HELPME): its frame not modelled".into());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             // each SEAL's own event (func_00550A80), the corpse's kind kept (a corpse's event is judged unwritten)
             h.pool.persist.clear();
             for (j, s) in live.ins.iter().enumerate() {
@@ -372,6 +357,74 @@ impl crate::Scene {
         }
         self.hear = h;
     }
+}
+
+/// (lane aibody10) CZSealBody::HandleWeaponEvent (OVL2 0x5A4F80) for one round: every SEAL's controller's
+/// OnWeaponEvent in entity order -- CSealCtrlAi's (seal_ai.cpp 0x5729F0): awake (neither m_aibit8 nor 9) and alive,
+/// the shooter taken (func_00572D30: m_26c 4 -- no writer offline -- or not of its team), the round's segment
+/// (m_framestartpos, m_frameendpos: the walk's end) passing inside DistToVector's ends: within data_0064FFF8 (70) of
+/// the PLAYER's round, the player's CSealCtrl::CreateAiEvent(AIE_HELPME, 0.5, 1500, false, the player's m_posW, the
+/// AI's id) -- its rate (GetEventRate: 5 s) on the player's m_event_time[9]; within its thip_range the alert
+/// (func_00572240 with 2 * (1 - d / thip) unless a grenade's or an explosive's -- the rounds here are bullets) and
+/// the shooter's target flagged 0x400: REFUSED, said -- m_underfire, m_724/m_730, ScaleRange and the group's Abort
+/// are not carried on the live controller (CAiSShotAt's push, `sim::shotat`, is not live).
+fn on_weapon_event(
+    h: &mut Hearing,
+    f: &mut client::mzfree::Free,
+    live: &crate::tlist::Live,
+    teams: &[u32],
+    player: Option<usize>,
+    clock: f32,
+    (shooter, from, to, _): (u32, [f32; 3], [f32; 3], usize),
+) -> Result<(), String> {
+    let st = live.census_of(shooter).and_then(|c| teams.get(c)).copied();
+    for (j, c) in f.ctls.iter_mut().enumerate() {
+        let Some(c) = c.as_mut() else { continue };
+        if c.asleep || c.snoozing || !live.ins[j].alive {
+            continue;
+        }
+        // func_00572D30: no shooter entity, not taken
+        let Some(st) = st else { continue };
+        if teams[j] & st != 0 {
+            continue;
+        }
+        if c.refused.is_some() {
+            continue;
+        }
+        let (inside, _, d) = sim::ai::dist_to_vector(live.ins[j].pos, from, to);
+        if !inside {
+            continue;
+        }
+        let thip = c.ai_params.map(|p| p.thip_range).ok_or("OnWeaponEvent: the AI's thip_range (m_aiParams) not read")?;
+        if d < 70.0
+            && let Some(p) = player
+            && shooter == live.seal_id(p)
+        {
+            let last = h.helpme_time.unwrap_or(0.0);
+            if clock - last > 5.0 {
+                h.helpme_time = Some(clock);
+                h.pool.create(Event {
+                    id: 0,
+                    ty: aievent::AIE_HELPME,
+                    duration: 0.5,
+                    pos: live.ins[p].pos,
+                    range_sq: Range::Exact(1500.0 * 1500.0),
+                    owner: live.seal_id(p),
+                    visible: false,
+                    userdata: Some(live.seal_id(j)),
+                });
+                h.helpmes += 1;
+            }
+        }
+        if d < thip {
+            c.refused.get_or_insert(format!(
+                "OnWeaponEvent: a round passes {d:.1} from it, within its thip_range {thip}: func_00572240's alert (m_underfire, CAiSShotAt) not carried live"
+            ));
+            h.lost.entry(j).or_insert_with(|| "OnWeaponEvent's alert (func_00572240) not carried live".into());
+        }
+        h.passes += 1;
+    }
+    Ok(())
 }
 
 impl Hearing {
