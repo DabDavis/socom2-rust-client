@@ -1272,6 +1272,9 @@ impl Body {
             // (a callback taken from a record, whose function the record does not name: the pose
             // refuses it)
             0 => self.part_ev(Unknown),
+            // (lane combat3) func_005A2680, the death's: func_005A0040 drops the kit as pickups (DropItem's
+            // parts: the pose refuses it until written)
+            5 => self.part_ev(DropKit),
             _ => return Err("a parenting callback the kit does not know"),
         }
         Ok(())

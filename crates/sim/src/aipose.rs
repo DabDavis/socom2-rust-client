@@ -979,7 +979,7 @@ fn pose_id(parts: &Parts, name: &str) -> Option<usize> {
 
 /// Lane pworld4: the world as a SEAL standing still at its first anim step asks it -- nothing: every
 /// question refused (a first frame that asks one is not a still SEAL's, and is not computed here).
-struct StillEnv;
+pub struct StillEnv;
 
 impl crate::machine::Env for StillEnv {
     fn ok_to_stand(&mut self, _b: &crate::machine::Body, _state: i32) -> R<bool> {

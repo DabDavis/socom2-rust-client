@@ -493,6 +493,11 @@ impl Draws {
     pub fn from_stream(g: crate::ai::Lcg) -> Draws {
         Draws { live: Some(g), ..Default::default() }
     }
+    /// Lane combat3: the record's draws (`[rand]` values) for weighted picks of `kind`, in order, their
+    /// outcome not printed (nothing checked).
+    pub fn values(kind: i32, v: &[i32]) -> Draws {
+        Draws { queue: v.iter().map(|&r| (kind, r, i32::MIN)).collect(), ..Default::default() }
+    }
     /// The weighted draws of the record's PickVariant calls of a phase.
     pub fn of(vs: &[crate::record::Variant], phase: usize) -> Draws {
         Draws {
@@ -1034,7 +1039,7 @@ impl Body {
     /// `func_00588BC0(type, state, flag, kind)`: an anim pushed -- the type for the item, the
     /// blends it replaces popped, the push, the base anim kept in `m_curblend`, reversed when asked,
     /// a pistol anim's callback timed. False when refused by the game (nothing pushed).
-    pub(crate) fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
+    pub fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
         self.limp = true;
         if !self.can_go_on(cx)? {
             self.limp = false;
@@ -1190,6 +1195,37 @@ impl Body {
         Ok(true)
     }
 
+    /// Lane combat3: `func_005A2490(type)`, a death by an anim type (seal_env.cpp, OVL2 0x5A2490): the top
+    /// blend's held part let go (func_005781C0: none on a blend the machine pushes -- `m_20` is no
+    /// anim's here), a weapon change cut short (func_005A5DA0: refused when one is on -- a change's blend on
+    /// top or the overlay), off the ladder (refused on one), unstunned, the blends cleared to the base, the
+    /// anim pushed dead (state 8; the push's kind 13 is the network's) and HangDeathCallback: the
+    /// representative anim's `DropWeapon` (`m_34`) below 1 hangs func_005A2680 there (code 5: the kit
+    /// dropped, func_005A0040). A refused push hangs it on the top as it stands, as the game's does. The
+    /// network's tell (func_00588AB0's event 14) is the online path's.
+    pub fn die(&mut self, cx: &Ctx, ty: i32) -> R<()> {
+        for t in [53, 54, 55, cx.t("F0E0"), cx.t("F0E8")] {
+            if self.stack.top().is_some() && self.is_current(cx, t) {
+                return Err("a death during a weapon change (func_005A5DA0's cut): not written");
+            }
+        }
+        if self.ov.is_some() || self.overlay {
+            return Err("a death under the blend overlay (func_005A5DA0's cut): not written");
+        }
+        if self.stack.state == 5 || self.stack.state == 4 {
+            return Err("a death on a ladder or a hang (func_0059D750, func_005B14E0): not written");
+        }
+        self.stunned = false;
+        self.clear_to_base(cx, false)?;
+        self.push(cx, ty, 8, false)?;
+        let s = self.top()?.rep().script.ok_or("the death's blend has no script")?;
+        let t = cx.common(s)?.tune.drop_weapon;
+        if t < 1.0 {
+            self.top_mut()?.callback = Some(blend::Callback { func: 5, tfrac: t });
+        }
+        Ok(())
+    }
+
     /// `ClearStack(count, prone)`: popped down to `count`, twelve at most; the top's control
     /// cleared and the peek's stance none.
     fn clear_stack(&mut self, cx: &Ctx, count: usize, prone: bool) -> R<()> {
@@ -1211,7 +1247,7 @@ impl Body {
     }
 
     /// `ClearToBase(pop)`: popped down to the base stance's (1, 18 or 26), one more when asked.
-    pub(crate) fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
+    pub fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
         let mut n = 12;
         while self.count() > 1 && n > 0 {
             if self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26) {
@@ -2357,7 +2393,13 @@ impl Body {
         if pop {
             let state = self.top()?.state as i32;
             if state == 8 {
-                return Err("a dead blend's end: not written");
+                // (lane combat3) a dead blend's end: kept on top (airborne, as it is), else the body dead
+                // (BodySetState(8): the controller's OnStateChange the AI's) and the blend held at its end
+                if !self.airborne {
+                    self.stack.state = 8;
+                    self.top_mut()?.tfrac = 1.0;
+                }
+                return Ok(());
             }
             if !self.pop(cx)? {
                 return Err("SealAnim's pop emptied the stack");
@@ -2421,7 +2463,8 @@ impl Body {
     /// done or the throttles interrupt it -- the overlay's trigger refused.
     pub fn tick_anim(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
         if self.stack.state == 8 {
-            return Err("a dead SEAL");
+            // (lane combat3) Tick returns here for a dead body (after the controller's tick): no anim step
+            return Ok(());
         }
         // (Tick reads the top blend's type before the jump: a jump's push skips the anim step's
         // end tests below)
