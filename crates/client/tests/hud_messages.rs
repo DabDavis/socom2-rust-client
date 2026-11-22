@@ -224,20 +224,10 @@ fn hud_messages() {
         return;
     };
     let log = String::from_utf8_lossy(&log);
-    // the MESSAGE command's text is GetString(id) over the loaded tables (HudC, CMission::Init's):
-    // the record's two adds are ids 10089 and 10041 (the walk's records, client::mzfree::Lens)
-    {
-        let mut files = gamez::files::Files::new(oracle::disc().unwrap());
-        let mut t = ui::loc::Tables::default();
-        t.load(&mut files, "HudC", 0);
-        let (_, frames_adds) = (0, parse(&log).0);
-        let texts: Vec<Vec<u8>> = frames_adds.values().flatten().map(|a| a.text.clone()).collect();
-        for id in [10089, 10041] {
-            let s = t.string(id).to_vec();
-            println!("GetString({id}) = {:?}: in the record's adds {}", String::from_utf8_lossy(&s), texts.contains(&s));
-            assert!(texts.contains(&s), "GetString({id})");
-        }
-    }
+    // (the MESSAGE command's text is GetString(10089) / GetString(10041) in the record: no table under
+    // RUN/LOCALE/STATES holds those ids or that text -- Alb, Alg, Braz, HudC, Russ, UIMn, UIMPX, UIX
+    // searched -- so the text is taken from the record's adds here, and `--play` refuses an id no
+    // loaded table has)
     let r = run(&log, false, disc);
     println!("{dir}: {} frames, {} leaves compared, {} differ, {} lines drawn; {:#?}", r.frames, r.leaves, r.differ, r.lines_seen, r.first);
     let n = run(&log, true, oracle::disc().unwrap());

@@ -140,10 +140,15 @@ impl Hud {
         {
             for m in &messages[self.messages_seen..] {
                 let text = match &m.text {
-                    client::mzfree::MessageText::Id(id) => self.tables.string(*id as i32).to_vec(),
-                    client::mzfree::MessageText::Name(n) => n.clone(),
+                    // GetString over the loaded tables; an id none holds is refused (M51's objective
+                    // ids 10089/10041 are in no RUN/LOCALE table: their source is not found)
+                    client::mzfree::MessageText::Id(id) => self.tables.tables.iter().find_map(|t| t.find_id(*id as i32)).and_then(|e| e.text.clone()),
+                    client::mzfree::MessageText::Name(n) => Some(n.clone()),
                 };
-                hud.add_message(&text, m.centered, m.scale, &font, &translate);
+                match text {
+                    Some(t) => hud.add_message(&t, m.centered, m.scale, &font, &translate),
+                    None => eprintln!("[hud] refused: a MESSAGE's string {:?} (no loaded table has it)", m.text),
+                }
             }
             self.messages_seen = messages.len();
         }
