@@ -564,7 +564,7 @@ impl Free {
     /// record-only the value is not the game's and the script's band refuses with that reason (`aware_lost`). StateTick
     /// (PreTick's) reads GetAiAware and m_5c8 as the last Tick left them; then Tick's part runs (`Ctl::aware_tick`:
     /// the timer, DecayTick at the AI params' rate, Saturate01, m_5c8 += dT). An asleep or dozing AI is not ticked
-    /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
+    /// here, as in the game (its PreTick returns false: no Tick).
     pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, rand: &mut dyn FnMut() -> i32) {
         let Some(c) = self.ai_consts else { return };
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
@@ -583,11 +583,10 @@ impl Free {
             if k.refused.is_some() {
                 continue;
             }
+            // lane aibody5: an asleep or dozing AI's PreTick hears (EventTick) and returns false, so CZSealBody::PreTick
+            // leaves m_doPostTick false and PostTick returns before ctrl->Tick (seal.cpp): its alertness's timer and decay
+            // stand still until it wakes -- not ticked here either (was refused when not at rest)
             if k.asleep || k.snoozing {
-                let a = &k.aware;
-                if self.aware_lost.get(&i).is_none() && (a.decay.value != a.decay.goal || a.timer > 0.0) {
-                    k.refused.get_or_insert("CSealCtrlAi::Tick: asleep with its alertness running down (the sleeper's Tick not written)".into());
-                }
                 continue;
             }
             // lane ai11: an awake AI's PreTick writes its look (SetLookPosW(7) on a target held or seen, ClearLook(7), the

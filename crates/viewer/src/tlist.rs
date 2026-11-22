@@ -123,6 +123,12 @@ impl Live {
         Live { turrets, refused, ..Default::default() }
     }
 
+    /// (lane aibody5) Whether the AI at census `ai`'s target list (as the last update left it) holds the entity `id`
+    /// (CTargets::FindTarget's answer); None: no list.
+    pub(crate) fn in_list(&self, ai: usize, id: u32) -> Option<bool> {
+        Some(self.last.as_ref()?.get(&self.seal_id(ai))?.iter().any(|t| t.id == id))
+    }
+
     /// A census SEAL's entity id.
     pub(crate) fn seal_id(&self, census: usize) -> u32 {
         (self.turrets.len() + census) as u32
@@ -550,7 +556,7 @@ impl Live {
 
 impl Live {
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
-    fn valid(&self, ent: u32) -> bool {
+    pub(crate) fn valid(&self, ent: u32) -> bool {
         ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
     }
 

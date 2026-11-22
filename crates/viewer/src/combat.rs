@@ -73,6 +73,9 @@ pub struct Combat {
     pub flinches: Vec<(usize, usize)>,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
+    /// (lane aibody5) the frame's rounds as lines for OnWeaponEvent's pass-by (the shooter's entity id, the fire
+    /// position, the end of 1.1 of the weapon's range along the round's direction): a bound on every frame segment
+    pub passes: Vec<(u32, [f32; 3], [f32; 3])>,
     /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
     pub death_anims: Option<damage::DeathAnims>,
     /// zwep::personMaterialId's name (OVL1 0x3FD328).
@@ -172,6 +175,7 @@ impl Combat {
             death_cam: None,
             fallen: 0,
             noises: vec![],
+            passes: vec![],
             death_anims: animsets.and_then(|a| {
                 let r = gamez::chars::read_rdr(files, b"damanim.rdr")?;
                 Some(damage::DeathAnims::read(&r, &|n| a.type_named(n).unwrap_or(-1)))
@@ -203,6 +207,7 @@ impl Combat {
     ) {
         // (the noises last 0.1 s, CAiEvent's duration: the frame's own, read by the hearing after this call)
         self.noises.clear();
+        self.passes.clear();
         self.cast(p, world, assets, mz);
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
@@ -283,6 +288,8 @@ impl Combat {
                     [d[0] / len, d[1] / len, d[2] / len]
                 }
             };
+            let far = 1.1 * k.max_range;
+            self.passes.push((2, from, [from[0] + dir[0] * far, from[1] + dir[1] * far, from[2] + dir[2] * far]));
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
                 Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
                 Err(e) => self.refuse(e),
@@ -320,6 +327,8 @@ impl Combat {
             explosion_radius: k.radius,
             launcher: k.launcher(),
         };
+        let far = 1.1 * k.max_range;
+        self.passes.push((shooter, from, [from[0] + dir[0] * far, from[1] + dir[1] * far, from[2] + dir[2] * far]));
         match sim::round::Round::launch(&rk, from, dir, carrier) {
             Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
             Err(e) => self.refuse(e),

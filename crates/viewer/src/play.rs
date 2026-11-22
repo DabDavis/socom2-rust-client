@@ -34,6 +34,9 @@ mod btn {
 const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
 
 pub struct Play {
+    /// (lane aibody5) zVid.frameNumber at the seed record's start frame: the run's frame parity (EventTick's alternate
+    /// return reads `(frameNumber ^ id) & 1`) -- a run parameter as the seed's rand is
+    pub frame0: u32,
     /// lane sense4: the player's m_targetSum as the target lists computed it this frame (`tlist.rs`; None: not asked)
     pub target_sum_live: Option<Result<u32, String>>,
     pub target_sum_said: bool,
@@ -202,7 +205,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -213,7 +216,10 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
+        // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
+        let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick

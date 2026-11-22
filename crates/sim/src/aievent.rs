@@ -241,6 +241,72 @@ pub fn event_walks(p: &Pool, pos: [f32; 3], id: u32, mask: u32, scale: f32, awak
     walk(&p.persist, true, pos, mask, id, scale, comrade)
 }
 
+/// What [`event_walks_judged`] hands its judge: the event, whether it is on the persistent list, its distance
+/// squared, and whether its range is only bounded (`Range::AtMost`: GetNextEvent might not answer it at all).
+pub struct Met<'a> {
+    pub ev: &'a Event,
+    pub persist: bool,
+    pub dist_sq: f32,
+    pub bounded: bool,
+}
+
+fn walk_judged(
+    list: &[Event],
+    persist: bool,
+    pos: [f32; 3],
+    mask: u32,
+    owner: u32,
+    scale: f32,
+    seen: &dyn Fn(&Event) -> bool,
+    judge: &mut dyn FnMut(&Met) -> Result<bool, String>,
+) -> Result<bool, String> {
+    for e in list {
+        if mask & (1u32 << (e.ty as u32 & 31)) == 0 || e.owner == owner {
+            continue;
+        }
+        if e.ty != AIE_ENTITY && seen(e) {
+            continue;
+        }
+        let d = [e.pos[0] - pos[0], e.pos[1] - pos[1], e.pos[2] - pos[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r = e.range_sq.sq();
+        if r == 0.0 || dist_sq < r * scale {
+            let m = Met { ev: e, persist, dist_sq, bounded: matches!(e.range_sq, Range::AtMost(_)) };
+            if judge(&m)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Lane aibody5: `CSealCtrlAi::EventTick`'s two walks (after its own event's Tick and the alternate-frame return,
+/// the caller's) with HandleEvent as `judge`: GetNextEvent's answers in order -- the mask, the owner, the AI's seen
+/// bit (`seen`: never a footstep's), the range -- each judged until one is taken; the persistent walk only awake and
+/// with none taken. Answers whether one was taken.
+pub fn event_walks_judged(
+    p: &Pool,
+    pos: [f32; 3],
+    id: u32,
+    mask: u32,
+    scale: f32,
+    awake: bool,
+    seen: &dyn Fn(&Event) -> bool,
+    judge: &mut dyn FnMut(&Met) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut handled = false;
+    if mask != 0 {
+        handled = walk_judged(&p.inuse, false, pos, mask, id, scale, seen, judge)?;
+    }
+    if !awake {
+        return Ok(handled);
+    }
+    if !handled {
+        handled = walk_judged(&p.persist, true, pos, mask, id, scale, seen, judge)?;
+    }
+    Ok(handled)
+}
+
 /// The AI's own event (SEAL_AI_PARAMS' CAiEvent at 0x628: CAiEvent's constructor -- duration 0 -- until
 /// SetAiEvent): its Tick at EventTick's start and whether it still lasts after (`Expired`'s complement: the look).
 pub fn own_tick(duration: &mut f32, dt: f32) -> bool {

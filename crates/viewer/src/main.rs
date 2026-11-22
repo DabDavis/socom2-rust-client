@@ -319,6 +319,13 @@ impl Scene {
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some((sim::sight::Vision::read(&m), sim::vis::Consts::new(&self.ovl.zsealetc)?))
         })();
+        // (lane aibody5) theMission's ai_params.ambient_noise (HandleEvent's CanSeePoint range factor)
+        self.hear.ambient = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::handle::ambient_noise(&m))
+        })();
         if let Some(w) = self.world.as_ref() {
             self.sight_mats = sim::material::Materials::load(&mut self.files, &db, w.default_material.as_deref());
             self.light_grid = Some(pkt::frame::LightGrid::new(w));
@@ -413,6 +420,7 @@ impl Scene {
             _ => None,
         };
         let p = play::Play::new(setup, &rec, child, vu0, cam, place, gear)?;
+        self.hear.frame0 = Some(p.frame0);
         eprintln!("[play] {} seeded from {} at {:?}{}", ch.type_name(), seed.display(), p.player.pos, if place.is_some() { " (the mission's start)" } else { "" });
         Ok(p)
     }
@@ -503,6 +511,7 @@ impl Scene {
             _ => None,
         };
         let mut p = play::Play::created(setup, c, child, vu0, cam)?;
+        self.hear.frame0 = Some(p.frame0);
         // (lane pworld10) hud.rdr's message pop-ups (hudInit)
         match client::popup::Popups::load(&mut self.files) {
             Ok(x) => p.popups = Some(x),
