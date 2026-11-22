@@ -236,7 +236,7 @@ fn mzanim_record() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec22v"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_record: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -496,7 +496,7 @@ fn mzanim_shells() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_SHELL_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_shells: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -566,7 +566,7 @@ fn mzanim_ai() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_AI_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec24a"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_ai: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
@@ -649,7 +649,7 @@ fn mzanim_camparams() {
     let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("MZ_CP_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
-    let present: Vec<&str> = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).collect();
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
     if present.is_empty() {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: mzanim_camparams: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");

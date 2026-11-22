@@ -26,7 +26,7 @@ fn main() {
     let only: Option<u32> = std::env::var("FE_ONLY").ok().and_then(|s| s.parse().ok());
     let rec = Recording::new(dir);
     let fields: std::collections::BTreeSet<u32> = rec.fields().into_iter().collect();
-    let log = std::fs::read(format!("{dir}/run.log")).unwrap_or_default();
+    let log = gamez::runlog::read(format!("{dir}/run.log")).unwrap_or_default();
     let frames = ui::fe::record::parse(&String::from_utf8_lossy(&log));
     let mut disc = oracle::disc().expect("the disc");
     let ovl = overlay::overlays(&mut disc).expect("the overlays");

@@ -210,7 +210,7 @@ fn play_records() {
     println!("LoadVehicles' player: {:?} {:?} (seeds 37, 0, 1, 12345, 0xdeadbeef alike); the control at {}'s {:?}", me.pos, me.quat, String::from_utf8_lossy(&other.name), other.pos);
     let mut all_ok = true;
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

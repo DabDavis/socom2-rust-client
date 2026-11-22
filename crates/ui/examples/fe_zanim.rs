@@ -29,7 +29,7 @@ fn main() {
         "{} sets, {anims} anims, {seqs} sequences, {cmds} commands ({ui} UI); types not core: {other:x?}",
         sets.len()
     );
-    let log = std::fs::read(format!("{dir}/run.log")).unwrap_or_default();
+    let log = gamez::runlog::read(format!("{dir}/run.log")).unwrap_or_default();
     let (mut found, mut tried) = (0, 0);
     for l in String::from_utf8_lossy(&log).lines() {
         let Some(l) = l.strip_prefix("[zanim] ") else { continue };

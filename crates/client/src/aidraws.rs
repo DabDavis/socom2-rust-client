@@ -54,7 +54,7 @@ enum Ev {
 }
 
 fn lines(path: &std::path::Path, mut f: impl FnMut(&str)) -> std::io::Result<()> {
-    let mut r = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(path)?);
+    let mut r = gamez::runlog::open(path)?;
     let mut buf = Vec::new();
     loop {
         buf.clear();

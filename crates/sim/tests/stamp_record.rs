@@ -35,7 +35,7 @@ fn stamp_record() {
     let (mut neg_reset_parted, mut reset) = (false, false);
     let (mut neg_push_parted, mut pushed) = (false, false);
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             assert!(std::env::var("SIM_ALLOW_SKIP").is_ok(), "{dir}: no run.log (SIM_ALLOW_SKIP=1 to skip)");
             println!("SKIP: {dir}");
             continue;

@@ -183,7 +183,7 @@ fn ai_brain_drive() {
     let mut s25_parted: std::collections::BTreeMap<&str, bool> = Default::default();
     for spec in recs.split(':') {
         let (dir, stop) = split_stop(spec);
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };

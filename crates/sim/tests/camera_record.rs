@@ -376,7 +376,7 @@ fn camera_record() {
     let mut all_ok = true;
     for dir in recs.split(':') {
         let t0 = std::time::Instant::now();
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else { continue };
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else { continue };
         let frs = frames(&String::from_utf8_lossy(&log));
         drop(log);
         println!("{dir}: {} frames read in {:?}", frs.len(), t0.elapsed());
@@ -394,7 +394,7 @@ fn camera_record() {
 }
 
 fn mod_common_require(recs: &str) {
-    let found = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).count();
+    let found = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).count();
     if found == 0 && std::env::var("SIM_ALLOW_SKIP").as_deref() != Ok("1") {
         panic!("camera_record: none of its records exist ({recs})");
     }

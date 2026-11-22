@@ -1,7 +1,7 @@
 //! Prints the fall's groups per phase across a record's frames: `fallrec DIR FROM TO`.
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let log = std::fs::read(format!("{}/run.log", a[1])).unwrap();
+    let log = gamez::runlog::read(format!("{}/run.log", a[1])).unwrap();
     let rec = sim::record::parse(&String::from_utf8_lossy(&log));
     let (from, to): (usize, usize) = (a[2].parse().unwrap(), a[3].parse().unwrap());
     for f in rec.frames.iter().filter(|f| f.n >= from && f.n <= to) {

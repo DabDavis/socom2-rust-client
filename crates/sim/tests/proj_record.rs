@@ -654,7 +654,7 @@ fn projectile_record() {
         // s26-weapon-6, s24-weapon-7 and s28-weapon-7, and s30-weapon-8)
         for n in ["s33-weapon-7", "s33-weapon-6", "s33-weapon-8"] {
             let d = format!("{home}/.cache/socom-sim/{n}");
-            if std::path::Path::new(&format!("{d}/run.log")).exists() {
+            if gamez::runlog::exists(format!("{d}/run.log")) {
                 v.push(d);
             }
         }
@@ -699,7 +699,7 @@ fn projectile_record() {
     let kof = |id: u8| ProjK::read(&wr, id, ui::equip::id_type(id), scale, person);
     println!("  the flashbang's flight: {:?}", kof(123));
     for dir in recs.split(':') {
-        let Ok(log) = std::fs::read(format!("{dir}/run.log")) else {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
             continue;
         };

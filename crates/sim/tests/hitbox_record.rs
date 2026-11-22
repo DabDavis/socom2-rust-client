@@ -70,7 +70,7 @@ fn hitbox_record() {
     common::require_records("hitbox_record", &recs);
     let mut bit = [false; 9];
     for dir in recs.split(':') {
-        if !std::path::Path::new(&format!("{dir}/run.log")).exists() {
+        if !gamez::runlog::exists(format!("{dir}/run.log")) {
             panic!("{dir}: no run.log");
         }
         for (k, b) in one(dir).into_iter().enumerate() {
@@ -99,7 +99,7 @@ fn one(dir: &str) -> Vec<bool> {
         .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
-    let log = std::fs::read(format!("{dir}/run.log")).expect("run.log");
+    let log = gamez::runlog::read(format!("{dir}/run.log")).expect("run.log");
     let log = String::from_utf8_lossy(&log);
     let mut d2 = oracle::disc().unwrap();
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");

@@ -62,12 +62,12 @@ pub struct Play {
 pub fn default_seed() -> std::path::PathBuf {
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let k = home.join(".cache/socom-sim/s20-weapon-4");
-    if k.join("run.log").exists() { k } else { home.join(".cache/socom-sim/s8-walk-1") }
+    if gamez::runlog::exists(k.join("run.log")) { k } else { home.join(".cache/socom-sim/s8-walk-1") }
 }
 
 pub fn read_seed(dir: &std::path::Path) -> Result<sim::record::Record, String> {
     use std::io::{BufRead, BufReader};
-    let f = std::fs::File::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let f = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut text = String::new();
     let mut r = BufReader::new(f);
     let mut buf = vec![];

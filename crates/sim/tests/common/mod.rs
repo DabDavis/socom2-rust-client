@@ -7,7 +7,7 @@ pub mod chars;
 /// game-derived and live outside the repository, ~/.cache/socom-sim -- see each test's header for
 /// how they are made), unless SIM_ALLOW_SKIP=1 lets it pass as a skip.
 pub fn require_records(test: &str, recs: &str) {
-    let found = recs.split(':').filter(|d| std::path::Path::new(&format!("{d}/run.log")).exists()).count();
+    let found = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).count();
     if found == 0 {
         if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
             println!("SKIP: {test}: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");

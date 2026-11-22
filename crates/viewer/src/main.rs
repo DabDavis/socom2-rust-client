@@ -1804,7 +1804,7 @@ fn main() {
                 // SAFETY: set before any thread of this process reads the environment
                 unsafe { std::env::set_var("SOCOM_MSTART_REC", log) };
             }
-            let text = String::from_utf8_lossy(&std::fs::read(log).expect("the run log")).into_owned();
+            let text = String::from_utf8_lossy(&gamez::runlog::read(log).expect("the run log")).into_owned();
             let mut files = gamez::files::Files::new(iso::Iso::open(&iso_path).expect("the disc"));
             let w = files
                 .disc_file("run/zweapon.zar")
@@ -1835,7 +1835,7 @@ fn main() {
             // SOCOM_MSTART_REC: the port's run.log of the same pad (`[ms]` lines): the mission's
             // camera and SEALs from its first world frames (mission.rs)
             let rec = std::env::var_os("SOCOM_MSTART_REC")
-                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|p| gamez::runlog::read(p).ok())
                 .map(|t| mission::read(&String::from_utf8_lossy(&t)))
                 .unwrap_or_default();
             let mut m = cam.matrix();

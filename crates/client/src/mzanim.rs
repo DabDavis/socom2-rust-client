@@ -556,7 +556,7 @@ fn hexf(s: &str) -> Option<f32> {
 /// anims outside `anims` (the front end's, the HUD's menus) are left out.
 pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<String>) -> std::io::Result<Vec<RecFrame>> {
     use std::io::BufRead;
-    let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let f = gamez::runlog::open(path)?;
     let mut out: Vec<RecFrame> = vec![];
     let mut cur = RecFrame::default();
     let mut started = false;
@@ -1252,7 +1252,7 @@ pub fn first_shot(rec: &[RecFrame]) -> Option<u32> {
 /// the mission's sets load (the load's own changes, made outside a menu frame, are not in them).
 pub fn read_fe_valves(path: &std::path::Path) -> std::io::Result<Vec<(String, i32)>> {
     use std::io::BufRead;
-    let mut rd = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let mut rd = gamez::runlog::open(path)?;
     let mut out: Vec<(String, i32)> = vec![];
     let mut buf = vec![];
     loop {
