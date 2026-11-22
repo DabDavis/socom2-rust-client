@@ -86,6 +86,8 @@ pub struct Consts {
     pub kinds: Option<[i32; 7]>,
     /// lane aistate3: data_00650020, the speed's floor (func_00570F90's `_saturate` low bound)
     pub speed_lo: Option<f32>,
+    /// lane aistate3: data_0064FC68 (0.1, a world unit in cells: ai::STATE's follow offset)
+    pub cell: f32,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -114,6 +116,8 @@ pub struct Neg {
     /// lane aistate3: SETANIMSET's func_005605A0 not run (the body's weapon kind and the speed left as they were; the
     /// controller refused)
     pub weapon_kind_unrun: bool,
+    /// lane aistate3: ai::STATE not run (the controller refused, its stack and mode left)
+    pub state_unrun: bool,
 }
 
 impl Consts {
@@ -139,6 +143,7 @@ impl Consts {
             difficulty: 1,
             kinds: None,
             speed_lo: zsealetc.at(0x0065_0020, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes),
+            cell: f32::from_le_bytes(zsealetc.at(0x0064_FC68, 4)?.try_into().ok()?),
         })
     }
 
@@ -209,6 +214,12 @@ pub enum Effect {
     /// m_weapon_id = w, each blend's representative's script looked up again, the parts saved, the interpolations the
     /// top's blend-in -- the body's side, the host's to make before the body's next tick ([`Ctl::weapon`] already w)
     TakeWeapon(i32),
+    /// lane aistate3: func_00270BE0(anim, 0) (CZAnim::Pause, no chain): the script's anim paused while a state covers it
+    /// (CAiSScript::OnSignal(2)); the host makes it at once (the walk stops at it)
+    AnimPause(usize),
+    /// lane aistate3: ai::STATE's follow set up -- func_005FD010 (SetFollowMaster(master): the master's follower count and
+    /// its snake path's update, the state's m_master) and SetOffset(cells)
+    FollowMaster { master: usize, cells: [i32; 2] },
     /// ai::STANCE's Begin (SetStance, SetDesiredStance) and End (back unless timeless or prone)
     Stance { stance: i32, peek: i32 },
     StanceEnd,
@@ -338,6 +349,9 @@ pub struct Ctl {
     pub weapon: i32,
     /// lane aistate3: the alert valve's band (m_valve[2], the last AlertBand Tick set; 0 as made)
     pub alert_band: u8,
+    /// lane aistate3: m_follow_master as an ai::STATE push set it (`None`: none set by a command -- a Navy SEAL's creation
+    /// FOLLOW follows the player)
+    pub follow_master: Option<usize>,
 }
 
 impl Default for Ctl {
@@ -368,6 +382,7 @@ impl Default for Ctl {
             speed: 1.0,
             weapon: 0,
             alert_band: 0,
+            follow_master: None,
             view: None,
         }
     }
@@ -447,6 +462,118 @@ impl Ctl {
             t
         };
         true
+    }
+
+    /// Lane aistate3: CSealCtrlAi::PushAiState(state, flags) (seal_aistate.cpp) as far as written: CanPushAiState --
+    /// SUSPENDED always; not asleep or dozing without flag 4; the SEAL alive (`alive`); the stack's mask (flag 2 passes it)
+    /// and not the top's kind again (flag 1); m_14's held-script bit (flag 8 passes it -- without it refused: m_14 not
+    /// kept); CQB always; the stun response refused (its anim's test); the top's own answer
+    /// ([`crate::stack::own_can_push`]) -- then CAiStateStack::Push: SIGNAL_2 to the top (written for the script:
+    /// func_005F6350(2)'s saves, SetAiBit2(false), the own part [`Effect::StackSignal`]`(2)`, CAiSScript::OnSignal(2) --
+    /// m_mode_saved, its anim paused ([`Effect::AnimPause`]), func_00555820(ai, 0) (m_bit3's func_005558D0 refused), m_78
+    /// and BindAnimSet(m_530): a no-op unless an ai::SETANIMSET moved the set (refused)); the new state on and SIGNAL_0
+    /// to it (CAiState::Signal's Reset / SetActive, the own part: SetAiMode(1) -- 6 with the follow on top --,
+    /// func_00570F90(ai, 1.0), SetAiBit2(false), ClearGoal; then its OnSignal(0): written for the follow -- SetAiMode(6),
+    /// func_005628F0 and the path's flags (the AI's route: none on this side, every route refuses), the AI-map collision
+    /// off, its own words (the follow's tick's)); no script response (the follow's GetScriptResponse is the base's 0);
+    /// func_005F7470's words. Returns whether it was pushed; `None` refused (the reason kept).
+    pub fn push_state(&mut self, c: &Consts, state: i32, flags: u32, alive: Option<bool>) -> Option<bool> {
+        use crate::stack;
+        if self.refused.is_some() {
+            return None;
+        }
+        let Some(st) = self.stack.clone() else {
+            self.refuse(format!("PushAiState({state}): the state stack is not computed"));
+            return None;
+        };
+        if state != stack::SUSPENDED {
+            if (self.asleep || self.snoozing) && flags & 4 == 0 {
+                return Some(false);
+            }
+            match alive {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => {
+                    self.refuse(format!("PushAiState({state}): the SEAL alive not computed"));
+                    return None;
+                }
+            }
+            let cur = st.top();
+            let mut ok = flags & 2 != 0 || st.c & 1u32.wrapping_shl(state as u32) != 0;
+            if ok && flags & 1 == 0 {
+                ok = cur != state;
+            }
+            if ok {
+                if flags & 8 == 0 {
+                    self.refuse(format!("CanPushAiState({state}, {flags}): m_14's held-script bit (not kept)"));
+                    return None;
+                }
+                if state == stack::STUNRESPONSE {
+                    self.refuse("CanPushAiState(STUNRESPONSE): the stun anim's blend test".into());
+                    return None;
+                }
+                if !st.kinds.is_empty() {
+                    match stack::own_can_push(cur, state, None) {
+                        Ok(r) => ok = r,
+                        Err(e) => {
+                            self.refuse(format!("CanPushAiState({state}): {e}"));
+                            return None;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                return Some(false);
+            }
+        }
+        // CAiStateStack::Push: SIGNAL_2 to the state covered
+        match st.kinds.first().copied() {
+            None => {}
+            Some(stack::SCRIPT) => {
+                let Some(k) = self.script.as_ref() else {
+                    self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
+                    return None;
+                };
+                if k.bit3 {
+                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
+                    return None;
+                }
+                if self.animset_moved {
+                    self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
+                    return None;
+                }
+                let anim = k.anim;
+                self.effects.push(Effect::StackSignal(2));
+                if let Some(a) = anim {
+                    self.effects.push(Effect::AnimPause(a));
+                }
+                self.effects.push(Effect::RouteClear(false));
+            }
+            Some(t) => {
+                self.refuse(format!("CAiStateStack::Push: SIGNAL_2 to state {t} (its OnSignal not written)"));
+                return None;
+            }
+        }
+        if state != stack::FOLLOW {
+            self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
+            return None;
+        }
+        let mut s2 = st;
+        s2.kinds.insert(0, state);
+        self.stack = Some(s2);
+        // SIGNAL_0's own part, then CAiSFollow::OnSignal(0)
+        self.effects.push(Effect::StackSignal(0));
+        self.set_ai_mode(c, 1, None);
+        if !self.speed_factor(c, 1.0) {
+            self.refuse("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+            return None;
+        }
+        self.set_ai_mode(c, 6, None);
+        self.effects.push(Effect::RouteEnd);
+        if let Some(st) = self.stack.as_mut() {
+            st.update(false);
+        }
+        if self.refused.is_some() { None } else { Some(true) }
     }
 
     /// Lane aistate3: func_005605A0(ai, kind) (OVL2, seal_ai.cpp's port spelling) for a kind other than 1 (kind 1's draw
@@ -1619,11 +1746,55 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                 let _ = ent_seal(block, 0xC, h);
                 let _ = ent_seal(block, 0xC, h);
             }
-            if let Some(d) = d
-                && let Some(ai) = h.ctl(d)
-            {
-                ai.effects.push(Effect::State { kind: rd16(block, 0xA), state: rd16(block, 8) });
-                ai.refuse("ai::STATE: the AI's state stack pushed or popped (not run here)".into());
+            let Some(d) = d else { return Ok(true) };
+            if h.ctl(d).is_none() {
+                return Ok(true);
+            }
+            let (kind, state) = (rd16(block, 0xA), rd16(block, 8));
+            // lane aistate3: CTState's kinds (PUSH 0, POPIF 1, POPTO 2, POP 3) -- the push (flags 8) and POPIF written
+            let alive = if kind == 0 { h.alive(d) } else { None };
+            let master = if kind == 0 && state as i32 == crate::stack::FOLLOW {
+                // CEntity::GetEntityList().GetEntity(GetName(0)): the name at 0x2C
+                let name: Vec<u8> = block.get(0x2C..).unwrap_or(&[]).iter().take_while(|&&b| b != 0).copied().collect();
+                Some(h.entity_by_name(&name).and_then(|e| e.seal))
+            } else {
+                None
+            };
+            // the follow's offset in cells: ceil(-z * data_0064FC68), ceil(x * data_0064FC68)
+            let cells = [(-rdf(block, 0x28) * c.cell).ceil() as i32, (rdf(block, 0x20) * c.cell).ceil() as i32];
+            let ai = h.ctl(d).unwrap();
+            ai.effects.push(Effect::State { kind, state });
+            if c.neg.state_unrun {
+                ai.refuse("ai::STATE not run (the negative control)".into());
+                return Ok(true);
+            }
+            match kind {
+                0 => {
+                    if ai.push_state(c, state as i32, 8, alive) == Some(true)
+                        && let Some(m) = master
+                    {
+                        // func_005FD010 with the entity named a SEAL
+                        match m {
+                            Some(m) => {
+                                ai.follow_master = Some(m);
+                                ai.effects.push(Effect::FollowMaster { master: m, cells });
+                            }
+                            None => ai.refuse("ai::STATE: a follow pushed without a SEAL named (its master none: not written)".into()),
+                        }
+                    }
+                }
+                1 => {
+                    // PopAiState(state): CAiStateStack::Pop(ai, state) -- only when the top is of the kind
+                    match ai.stack.as_ref().map(|s| s.is(state as i32)) {
+                        Some(false) => {}
+                        Some(true) => ai.refuse(format!(
+                            "ai::STATE: PopAiState({state}) -- SIGNAL_1 to it and SIGNAL_3 to the state under it (the stance and bit 2 \
+                             SIGNAL_2 saved: not kept)"
+                        )),
+                        None => ai.refuse("ai::STATE: the AI's state stack not computed".into()),
+                    }
+                }
+                _ => ai.refuse(format!("ai::STATE: kind {kind} (POPTO / POP) not written")),
             }
             Ok(true)
         }
@@ -1704,7 +1875,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
     }
 
     #[test]

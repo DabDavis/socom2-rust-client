@@ -542,6 +542,13 @@ impl Free {
         use sim::aitask::{Effect, SeqOp};
         for c in self.ctls.iter_mut().flatten() {
             c.effects.retain(|e| {
+                // lane aistate3: CAiSScript::OnSignal(2)'s func_00270BE0(m_58, 0): the script's anim paused (no chain)
+                if let Effect::AnimPause(a) = e {
+                    if *a < z.anims.len() {
+                        z.pause_chain(*a, false);
+                    }
+                    return false;
+                }
                 let Effect::Seq { anim, op, name } = e else { return true };
                 if *anim < z.anims.len() {
                     let n = name.as_bytes();
@@ -615,6 +622,16 @@ impl Free {
                     {
                         *r = format!("{r} -- the alertness's input: {why}");
                     }
+                }
+                // lane aistate3: a follow an ai::STATE pushed with an AI SEAL its master (Road2 behind Road1): the follow's
+                // tick here is the Navy SEALs' behind the player (its params and snake path the player's)
+                Some(sim::stack::FOLLOW) if k.follow_master.is_some_and(|m| !self.seals.get(m).is_some_and(|s| s.player)) => {
+                    let m = k.follow_master.unwrap();
+                    let name = self.seals.get(m).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    k.refused.get_or_insert(format!(
+                        "CAiSFollow::Tick: the master an AI SEAL ({name}, census {m}: its UpdateFollowParams and snake path -- the \
+                         follow's tick is written for the player's)"
+                    ));
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
                     if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), dt, rand) {
@@ -897,6 +914,11 @@ impl sim::aitask::Host for TaskHost<'_> {
     /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
     fn health(&mut self, s: usize) -> Option<f32> {
         Some(self.health.get(&s).copied().unwrap_or(1.0))
+    }
+    /// Lane aistate3: m_isAlive -- cleared by UpdateHealth when the health crosses to 0 (`sim::damage`: the viewer's combat
+    /// writes the health after each hit, and none comes back up), so alive while the health is above 0
+    fn alive(&mut self, s: usize) -> Option<bool> {
+        Some(self.health.get(&s).is_none_or(|&h| h > 0.0))
     }
     /// Lane ai11: CTPaint::Tick on the mission's AI maps (`sim::aimap::AiMaps::paint`): the region cornered at the
     /// cell tiled (modes 1, 2) or its type set (3); a tile then calls ai::ResetPathPlan, which restarts the planner

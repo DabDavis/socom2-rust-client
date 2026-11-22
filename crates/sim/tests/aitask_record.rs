@@ -82,6 +82,11 @@ struct RecHost {
     fed: usize,
     group_neg: bool,
     groups_asked: usize,
+    /// lane aistate3: the census by name (id = place + 2)
+    names: BTreeMap<String, usize>,
+    /// the census by name asked only by ai::STATE here (SOUND's entity is left unfound, as before: its SEAL's alive is not
+    /// in the record)
+    names_on: bool,
 }
 
 impl RecHost {
@@ -100,8 +105,11 @@ impl Host for RecHost {
     fn anim(&self) -> String {
         self.anim.clone()
     }
-    fn entity_by_name(&self, _name: &[u8]) -> Option<Ent> {
-        self.ent.map(|id| Ent { id, seal: Some(id as usize), bit13: false })
+    fn entity_by_name(&self, name: &[u8]) -> Option<Ent> {
+        // a TASK_ENT's: the record's id after the tick; else (lane aistate3: ai::STATE's follow master) the census by name
+        self.ent
+            .or_else(|| self.names.get(std::str::from_utf8(name).ok()?).map(|&i| i as u32).filter(|_| self.names_on))
+            .map(|id| Ent { id, seal: Some(id as usize), bit13: false })
     }
     fn entity_by_id(&self, id: u32) -> Option<Ent> {
         (id != u32::MAX).then_some(Ent { id, seal: Some(id as usize), bit13: false })
@@ -226,6 +234,9 @@ struct Out {
     groups: usize,
     /// lane aistate3: func_005605A0's speed (m_speed after SETANIMSET) against the SEAL's next `p` line: same, not
     speed: [usize; 2],
+    /// lane aistate3: ai::STATE's push / pop against the record's P line made by it (the stack after, m_c, m_10): same, not;
+    /// and the follow's master against the record's entity
+    state: [usize; 2],
 }
 
 struct Opts {
@@ -252,9 +263,12 @@ fn kinds() -> Option<(Option<[i32; 7]>, Option<f32>)> {
 
 fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
     let mut out = Out::default();
-    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, difficulty_table: None, difficulty: 1, kinds: k.0, speed_lo: k.1 };
+    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, difficulty_table: None, difficulty: 1, kinds: k.0, speed_lo: k.1, cell: 0.1 };
     // lane aistate3: m_speed ours after a SETANIMSET, held to the SEAL's next p line
     let mut speed_due: BTreeMap<usize, (f32, String)> = BTreeMap::new();
+    // lane aistate3: per SEAL, its stack before the P lines printed since the last C line, and the last P's after
+    let mut p_before: BTreeMap<usize, sim::stack::Stack> = BTreeMap::new();
+    let mut p_after: BTreeMap<usize, (sim::stack::Stack, Option<[u32; 3]>)> = BTreeMap::new();
     let mut ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut anim_seal: BTreeMap<String, String> = BTreeMap::new();
     let mut stacks: BTreeMap<usize, sim::stack::Stack> = BTreeMap::new();
@@ -299,6 +313,10 @@ fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
                     if let Some(p) = sim::stack::parse_p(&t[3..]) {
                         let mut s = sim::stack::Stack { kinds: p.stack.clone(), ..Default::default() };
                         s.update(false);
+                        // lane aistate3: the stack before this command's P lines (a P line prints before its C line)
+                        let before = stacks.get(&id).cloned().unwrap_or_default();
+                        p_before.entry(id).or_insert(before);
+                        p_after.insert(id, (s.clone(), p.words));
                         stacks.insert(id, s);
                     }
                 }
@@ -406,6 +424,8 @@ fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
             fed: 0,
             group_neg: o.group_neg,
             groups_asked: 0,
+            names: ids.clone(),
+            names_on: ty == aitask::STATE,
         };
         if let Some(e) = ent_off(ty)
             && after.len() > e / 4 + 1
@@ -417,12 +437,23 @@ fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
             }
         }
         // the controllers' inputs from the record: the stack, the sleep bits, the look mode and the mode words
+        let mut script_fed = 0;
         for s in seal.into_iter().chain(host.ent.map(|e| e as usize)) {
-            let stack = stacks.get(&s).cloned().unwrap_or_default();
+            // ai::STATE's SEAL: its stack before the push its own P line printed
+            let stack = if ty == aitask::STATE { p_before.get(&s).or(stacks.get(&s)).cloned().unwrap_or_default() } else { stacks.get(&s).cloned().unwrap_or_default() };
+            let script_top = stack.is(sim::stack::SCRIPT);
             let bv = host.view(s, false);
             let b = bits.get(&s).copied();
             let ctl = host.ctls.entry(s).or_default();
             ctl.stack = Some(stack);
+            // lane aistate3: a script on top fed its words as ActivateEx left them (no anim index here, m_bit3 clear: no
+            // route taken before the STATE)
+            if script_top && ctl.script.is_none() {
+                let keep = ctl.stack.take();
+                ctl.push_script(None);
+                ctl.stack = keep;
+                script_fed += 1;
+            }
             ctl.refused = None;
             ctl.effects.clear();
             if let Some(b) = b {
@@ -439,6 +470,7 @@ fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
                 ctl.look_mode = None;
             }
         }
+        host.fed += script_fed;
         let mut bytes: Vec<u8> = before.iter().flat_map(|x| x.to_le_bytes()).collect();
         let first = last_done.get(&key).copied().unwrap_or(true);
         let mut refused = None;
@@ -475,6 +507,27 @@ fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
             }
         }
         ctls = host.ctls;
+        if ty == aitask::STATE
+            && let Some(s) = host.ent.map(|e| e as usize).or(seal)
+            && let Some(ctl) = ctls.get(&s)
+            && ctl.refused.is_none()
+        {
+            let ours = ctl.stack.clone().unwrap_or_default();
+            let rec = p_after.get(&s).cloned();
+            let master_ok = match ctl.effects.iter().rev().find_map(|e| if let aitask::Effect::FollowMaster { master, .. } = e { Some(*master) } else { None }) {
+                // the record's name at 0x2C: the census's id of it
+                Some(m) => before.get(11..).map(|w| w.iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect::<Vec<u8>>()).and_then(|n| ids.get(std::str::from_utf8(&n).ok()?).copied()) == Some(m),
+                None => true,
+            };
+            if rec.as_ref().is_some_and(|(r, w)| r.kinds == ours.kinds && w.is_none_or(|w| w[0] == ours.c && w[1] == ours.m10)) && master_ok {
+                out.state[0] += 1;
+            } else {
+                out.state[1] += 1;
+                out.bad.push(format!("frame {frame}: {l}: SEAL {s}'s stack ours {:?} {:x} {:x} (master ok {master_ok}), the record's P {rec:?}", ours.kinds, ours.c, ours.m10));
+            }
+        }
+        p_before.clear();
+        p_after.clear();
         if ty == aitask::SETANIMSET {
             for (&s, ctl) in &ctls {
                 if ctl.effects.iter().any(|e| matches!(e, aitask::Effect::WeaponKind(_))) {
@@ -535,6 +588,7 @@ fn aitask_record() {
     println!("the controller's m_3f4/m_3f5 after: {} as the record's, {} not", o.mode[0], o.mode[1]);
     println!("draws ours from the stream: {}; SETMODE's sleep seen on {} next p lines", o.draws, o.sleeps);
     println!("func_005605A0's m_speed after SETANIMSET: {} as the SEAL's next p line, {} not", o.speed[0], o.speed[1]);
+    println!("ai::STATE's push / pop: {} as the record's P line, {} not", o.state[0], o.state[1]);
     println!("InGroup computed {}x (the controller's m_group; GROUP commands in the record: {})", o.in_group, o.groups);
     for (r, n) in &o.refusals {
         println!("refused {n}x: {r}");
@@ -559,11 +613,20 @@ fn aitask_record() {
         ("STANCE's timer not run down", Opts { neg: Neg { stance_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
         ("COMM 27/28's unit command left out", Opts { neg: Neg { comm_unit_skipped: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
         ("SETANIMSET's func_005605A0 not run", Opts { neg: Neg { weapon_kind_unrun: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("ai::STATE not run", Opts { neg: Neg { state_unrun: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
     ];
     let mut neg_held = vec![];
     for (n, opts) in &negs {
         let x = run(&lines, opts, k);
         let first = x.bad.first().cloned().unwrap_or_default();
+        // ai::STATE's control refuses the controller: its pushes are then not compared -- it parts by the count held
+        if *n == "ai::STATE not run" {
+            println!("control ({n}): pushes held {} (ours {})", x.state[0], o.state[0]);
+            if x.state[0] >= o.state[0] {
+                neg_held.push(*n);
+            }
+            continue;
+        }
         println!("control ({n}): {} differ{}", x.bad.len(), if x.bad.is_empty() { " -- VACUOUS on this record".to_string() } else { format!("; first {}", &first[..first.len().min(160)]) });
         if x.bad.is_empty() {
             neg_held.push(*n);
@@ -576,4 +639,6 @@ fn aitask_record() {
     assert!(!neg_held.contains(&"every AI in a group (InGroup true)"), "InGroup's control held");
     assert!(!neg_held.contains(&"SETANIMSET's func_005605A0 not run"), "func_005605A0's control held");
     assert!(o.speed[0] > 0 && o.speed[1] == 0, "func_005605A0's speed");
+    assert!(!neg_held.contains(&"ai::STATE not run"), "ai::STATE's control held");
+    assert!(o.state[0] > 0, "ai::STATE's pushes");
 }
