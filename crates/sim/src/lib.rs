@@ -24,6 +24,7 @@ pub mod airand;
 pub mod aitask;
 pub mod aim;
 pub mod aimap;
+pub mod aipath;
 pub mod alert;
 pub mod blend;
 pub mod body;
