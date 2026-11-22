@@ -185,7 +185,7 @@ impl Scene {
                 }
                 continue;
             };
-            x.play.ai_drive = Some((o.thr, o.stance, o.fudge_m));
+            x.play.ai_drive = Some((o.thr, o.stance, o.fudge_m, o.fudge_w));
             if x.play.player.frames % 60 == 0 {
                 eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
             }
