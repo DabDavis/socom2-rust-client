@@ -576,6 +576,13 @@ impl Free {
                     }
                     return false;
                 }
+                // lane aigoto2: CAiSScript::OnSignal(3)'s func_002709B0(m_58, 0): the script's anim going on
+                if let Effect::AnimResume(a) = e {
+                    if *a < z.anims.len() {
+                        z.resume_chain(*a, false);
+                    }
+                    return false;
+                }
                 let Effect::Seq { anim, op, name } = e else { return true };
                 if *anim < z.anims.len() {
                     let n = name.as_bytes();
@@ -1216,6 +1223,52 @@ impl TaskHost<'_> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    /// Lane aigoto2: m_stance and m_aibit2 on the controller's words (the creation's when no frame made them yet:
+    /// `sim::gotoai::mover`)
+    fn stance_bits(&mut self, s: usize) -> Option<(i32, Option<bool>)> {
+        let f = self.mover(s).ok()?;
+        Some((f.stance, f.bit2))
+    }
+    /// Lane aigoto2: CAiSFollow::OnSignal(1) on the follower's words: AbortPathPlan, the path's m_20 bit 0 and m_1c
+    /// bit 3 cleared and its template dropped, SetDoAiMapCollide(true); a prone SEAL's SetStance(1) refused. The
+    /// follow's own words are deleted with the state (a later push makes them anew).
+    fn follow_end(&mut self, s: usize) -> Option<Result<(), String>> {
+        let maps = self.maps.as_deref()?;
+        let occ = self.follow.occupied.clone();
+        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+        let w = sim::aipath::World { maps, occupied: &occupied };
+        let f = self.follow.followers.get_mut(&s)?;
+        if f.stance == 2 {
+            return Some(Err("CAiSFollow::OnSignal(1): a prone follower's SetStance(1) not written".into()));
+        }
+        if let Err(e) = f.path.abort_plan(&w) {
+            return Some(Err(format!("CAiSFollow::OnSignal(1): AbortPathPlan: {e}")));
+        }
+        f.path.set_flags20(0, 1);
+        f.path.set_template(None);
+        f.path.flags &= !8;
+        f.collide = true;
+        let off = f.st.off;
+        f.st = sim::followtick::State::pushed(off, 15.0);
+        self.follow.outs.remove(&s);
+        Some(Ok(()))
+    }
+    /// Lane aigoto2: func_005F6350(3) -- SetStanceDelayed(stance, -1) (CSealCtrlAi 0x563100: a new asked stance takes
+    /// the delay drawn from the stream, as `goto_stance`'s) and SetAiBit2(bit2)
+    fn stance_restore(&mut self, s: usize, stance: i32, bit2: bool) -> Option<Result<(), String>> {
+        let asks = match self.mover(s) {
+            Ok(f) => f.asked != stance,
+            Err(e) => return Some(Err(e)),
+        };
+        if asks {
+            let r = 4.656_613e-10f32 * self.rand.next() as f32;
+            let f = self.follow.followers.get_mut(&s).unwrap();
+            f.m280 = 0.25 + (1.2f32 - 0.25) * r;
+            f.asked = stance;
+        }
+        self.follow.followers.get_mut(&s).unwrap().bit2 = Some(bit2);
+        Some(Ok(()))
+    }
     /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
     fn health(&mut self, s: usize) -> Option<f32> {
         Some(self.health.get(&s).copied().unwrap_or(1.0))
