@@ -95,6 +95,8 @@ pub(crate) struct Live {
     pub attack_counts_gate: [usize; 4],
     /// (lane ai22) TARGET pushes made
     pub attack_counts_gate_push: usize,
+    /// (lane ai26) AttackTick's callout block run, SensorPreTick's callout run, func_00565D30 at the timer's end
+    pub attack_counts_callout: [usize; 3],
     /// (lane ai21) the tail run, FireWhenReady answered true, WillFireWeapon true (AttackTick fired)
     pub attack_counts_tail: [usize; 3],
     /// (lane aibody7) the player's own sightings
@@ -143,6 +145,9 @@ pub(crate) struct Attack {
     pub dicipline: sim::aware::Decay,
     /// (lane ai21) the body's kit's pulls already turned into rounds
     pub last_shots: u32,
+    /// (lane ai26) m_770 (the last callout's clock: the constructor's 0; AttackTick's callout block and SensorPreTick's
+    /// write it -- [`Live::sense_callout`])
+    pub m770: f32,
 }
 
 /// (lane ai18) What AttackTick reads of the AI that the target lists do not hold.
@@ -782,9 +787,23 @@ impl Live {
             return Ok(false);
         }
         // the no-shoot test: the player's m_noshoot clear
-        let a5c8 = ctl.aware.m_5c8;
-        if !(a5c8 < 3.0) {
-            return Err("the grenade callout's block may run (m_5c8 at 3 or more): m_770's other writer, SensorPreTick's callout, not live".into());
+        // (lane ai26) the grenade callout's block (`sim::airand::callout`, held by airand_record's callout chain): m_5c8 at
+        // 3 or more and the clock past m_770 by more than data_0064FF80 -- then Chance(data_00650278 * training) (no
+        // draw when data_0066B218 is set: a bss byte nothing in the decomp writes, 0 in every record's co group) and
+        // m_770 the clock; func_00565110 (the grenade's choice and throw) when the chance comes up: refused
+        let m770 = self.attack.get(&census).map(|a| a.m770).ok_or("the callout: the AI's m_770")?;
+        let training = ctl.ai_params.map(|p| p.training);
+        let co = sim::airand::Callout { m5c8: ctl.aware.m_5c8, m770, training: training.unwrap_or(0.0), forced: false };
+        if let Some(c) = sim::airand::callout(&k, &ai, &co) {
+            if let Some(p) = c {
+                let t = training.ok_or("the callout's chance: m_aiParams.training (InitAiBrain's merge) not read")?;
+                if sim::airand::chance(k.callout_chance * t, &mut G(&mut *i.rand)) {
+                    return Err("the callout's chance came up: func_00565110 (the grenade's choice and throw) not live".into());
+                }
+                let _ = p;
+            }
+            self.attack.get_mut(&census).unwrap().m770 = i.clock;
+            self.attack_counts_callout[0] += 1;
         }
         // (lane ai20) SetGoalDir(4, the own target's m_pos): refused (dot 1) under a goal of a higher kind --
         // `Ctl::goal_above4`, held by goalkind_record -- else the facing's dot with the flattened direction; under the
@@ -925,7 +944,51 @@ impl Live {
             self.attack_counts_tail[1] += 1;
         }
         if o.timer_out {
-            return Err("the tail's timer out: func_00565D30 (the weapon's re-choice) not live".into());
+            // (lane ai26) func_00565D30 (seal_ai.cpp, OVL2 0x565D30: `sim::airand::d30_case`, held by airand_record's Aw
+            // lines) then the two rolled. Its inputs: the item's GetIDType and m_maxfiremode, its m_ai_params' ends
+            // (GetWeaponEffectiveRange), func_0060A850 on the own target and its GetRange (sqrtf(m_distSq): the cache at
+            // m_dist, when set, holds that same root -- Update clears bit 0 whenever the vector changes). m_6c0 (the
+            // count it sets: data_006501F0 / F8) has no reader in the decomp: listed, not carried.
+            let kit = &mut play.player.body.kit;
+            let w = kit.cur().ok_or("func_00565D30: the item in hand")?;
+            let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+            let c = sim::airand::D30Case {
+                id: w.id_type as i32,
+                max_mode: w.max_fire_mode,
+                mode0: mode,
+                min_range: w.ai_range.0,
+                max_range: w.ai_range.1,
+                valid: tg.valid,
+                dist_sq,
+                dist: dist_sq.sqrt(),
+                tflags: 0,
+                navy: false,
+            };
+            let rand = &mut *i.rand;
+            let mut tr = self.attack[&census].tr;
+            let choice = sim::airand::d30_case(&c, Default::default());
+            let new_mode = match choice {
+                sim::airand::D30Choice::None => None,
+                sim::airand::D30Choice::Fixed([a, b, c2, d], m) => {
+                    tr.set_times(a, b, c2, d, &mut G(&mut *rand));
+                    Some(m)
+                }
+                sim::airand::D30Choice::Chance([a, b, c2, d]) => {
+                    let burst = sim::airand::chance(0.5, &mut G(&mut *rand));
+                    tr.set_times(a, b, c2, d, &mut G(&mut *rand));
+                    Some(if burst { sim::airand::BURST } else { sim::airand::AUTOFIRE })
+                }
+            };
+            if let Some(m) = new_mode {
+                kit.set_cur_fire_mode(m);
+                self.attack_unapplied.insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
+            }
+            tr.roll(&mut G(&mut *rand));
+            self.attack.get_mut(&census).unwrap().tr = tr;
+            self.attack_counts_callout[2] += 1;
+            if std::env::var_os("AI26_TRACE").is_some() {
+                eprintln!("[ai26] {census} func_00565D30: {choice:?} mode {new_mode:?} -> m_744 {} m_748 {}", tr.m744, tr.m748);
+            }
         }
         // WillFireWeapon (AttackTick's return): the body's kit with its weapon-up's Weight and CanFire
         let cx = play.setup.ctx();
@@ -938,6 +1001,29 @@ impl Live {
             self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
         }
         Ok(fired)
+    }
+
+    /// (lane ai26) CSealCtrlAi::SensorPreTick's callout after AttackTick (seal_sensors.cpp; `sim::airand::sensor_callout`,
+    /// held by airand_record's callout chain: m_770 at each At line's entry): on the own target as AttackTick left it,
+    /// m_770 and m_aiParams.training -- SensorChance(data_006509F8 * training) from the game's rand (no draw when
+    /// data_0066B7C8 is set: a bss byte nothing in the decomp writes, 0 in every record), func_00565110 when it comes up
+    /// refused (that AI's AttackTick stops), m_770 the clock. Runs for an AI whose AttackTick stopped too (the game's
+    /// SensorPreTick does).
+    pub(crate) fn sense_callout(&mut self, census: usize, navy: bool, clock: f32, training: Option<f32>, k: &sim::airand::SensorConsts, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+        let Some(m770) = self.attack.get(&census).map(|a| a.m770) else { return Ok(()) };
+        let tg = self.own_tg(census);
+        let Some(c) = sim::airand::sensor_callout(k, navy, clock, m770, training.unwrap_or(0.0), false, &tg) else { return Ok(()) };
+        if c.is_some() {
+            let t = training.ok_or("SensorPreTick's callout: m_aiParams.training (InitAiBrain's merge) not read")?;
+            if sim::airand::chance(k.callout_chance * t, &mut G(rand)) {
+                let e = "SensorPreTick's callout chance came up: func_00565110 (the grenade's choice and throw) not live".to_string();
+                self.attack_refused.entry(census).or_insert_with(|| e.clone());
+                return Err(e);
+            }
+        }
+        self.attack.get_mut(&census).unwrap().m770 = clock;
+        self.attack_counts_callout[1] += 1;
+        Ok(())
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).

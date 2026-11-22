@@ -207,6 +207,7 @@ impl Scene {
             let mut spot_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
             let combat = self.combat.as_ref();
             let muzzle = |item: u8| combat.and_then(|c| c.muzzle(item));
+            let sense_k = sim::airand::SensorConsts::new(&self.ovl.zsealetc);
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
             for &j in &awake {
                 let s = &f.seals[j];
@@ -218,7 +219,7 @@ impl Scene {
                 if !live.attack.contains_key(&j)
                     && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
                 {
-                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0 });
+                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0, m770: 0.0 });
                 }
                 {
                     // (lane ai24) the pursuit's m_flags (CanAttack's) from its words
@@ -272,6 +273,12 @@ impl Scene {
                     }
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
                         eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
+                    }
+                    // (lane ai26) SensorPreTick's callout, after AttackTick
+                    if let Some(sk) = sense_k.as_ref()
+                        && let Err(e) = live.sense_callout(j, navy, clock, k.ai_params.map(|p| p.training), sk, &mut draw)
+                    {
+                        eprintln!("[ai26] {}: {e} (frame {})", String::from_utf8_lossy(&s.name), live.frames);
                     }
                 }
                 let k = f.ctls[j].as_ref().unwrap();
@@ -1071,8 +1078,8 @@ impl Scene {
                     }
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (TARGET pushed {}; func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}); stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate_push, l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (TARGET pushed {}; func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}; callouts {} / {}, func_00565D30 {}); stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate_push, l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_counts_callout[0], l.attack_counts_callout[1], l.attack_counts_callout[2], l.attack_refused, l.attack_unapplied
                 );
             }
         }
