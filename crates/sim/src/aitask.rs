@@ -411,6 +411,8 @@ pub struct Ctl {
     pub goal: crate::goal::Goal,
     /// lane ai22: the target state's words (`CAiSTarget`) while it is on the stack ([`Ctl::push_target`])
     pub starget: Option<crate::starget::STarget>,
+    /// lane ai23: the plan (`CAiSPlan`, 24) on the target state's own stack (its step 0's func_005F0990 / 0B30)
+    pub splan: Option<crate::splan::Plan>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
     /// from the target's push on (the script's frames do not read it)
     pub stack_timer: f32,
@@ -521,6 +523,7 @@ impl Default for Ctl {
             view: None,
             goal: Default::default(),
             starget: None,
+            splan: None,
             stack_timer: 0.0,
             take_plan: None,
             suspended: None,
@@ -1227,14 +1230,19 @@ impl Ctl {
     }
 
     /// Lane ai22: CAiStateStack::Pop of the target state (its Tick answered done): CAiState::Signal(SIGNAL_1) --
-    /// func_005F6350(1)'s SetDebug(false), its own stack PopAll'd (empty: no plan is pushed live), func_005F6190 (m_54
+    /// func_005F6350(1)'s SetDebug(false), its own stack PopAll'd (the caller's: the plan's leave), func_005F6190 (m_54
     /// Reset's -1: nothing), the own-stack part ([`Effect::StackSignal`]`(1)`, ClearGoal, SetAiBit2(false)) --,
-    /// CAiSTarget::OnSignal(1) (nothing); data_0044D630 = 26; then SIGNAL_3 to the state under it: refused -- the
-    /// script's (func_005F6350(3)'s restores from SIGNAL_2's saves, which this side does not keep, and CAiSScript::
-    /// OnSignal(3): SetAiMode(m_mode_saved), its anim resumed) is not written.
-    pub fn pop_target(&mut self) {
+    /// CAiSTarget::OnSignal(1) (nothing); data_0044D630 = 26; then SIGNAL_3 to the state under it.
+    /// Lane ai23: the script under it, as [`pop_top`]'s follow: func_005F6350(3) from SIGNAL_2's saves ([`Covered`]: the
+    /// stance and bit 2 handed back for the caller's SetStanceDelayed(stance, -1) / SetAiBit2, then SetAiMode(mode) and
+    /// func_00570F90(speed)), the own part (StackSignal(3), ClearGoal), CAiSScript::OnSignal(3): SetAiMode(m_mode_saved),
+    /// its anim resumed (m_held_once, m_60 0, [`Effect::AnimResume`]), the route's clear; data_0044D630 26 so the
+    /// kind-24 test is off. Refused: the held sequence (flag bit 2), m_bit3's route, a moved anim set, saves not kept.
+    /// `top`: func_0054F6E0 for the SetAiMode calls. Err once refused (the refusal kept).
+    pub fn pop_target(&mut self, c: &Consts, top: Option<bool>) -> Result<Option<(i32, bool)>, String> {
         if !self.stack.as_ref().is_some_and(|s| s.kinds.first() == Some(&crate::stack::TARGET)) {
-            return self.refuse("CAiStateStack::Pop: the target state not on top".into());
+            self.refuse("CAiStateStack::Pop: the target state not on top".into());
+            return Err(self.refused.clone().unwrap_or_default());
         }
         self.debug = false;
         self.effects.push(Effect::StackSignal(1));
@@ -1247,10 +1255,64 @@ impl Ctl {
                 if let Some(st) = self.stack.as_mut() {
                     st.update(false);
                 }
+                Ok(None)
             }
-            Some(t) => self.refuse(format!(
-                "CAiStateStack::Pop of the target: SIGNAL_3 to state {t} under it (func_005F6350(3)'s restores and its OnSignal(3) not written)"
-            )),
+            Some(crate::stack::SCRIPT) => {
+                let r = (|| -> Result<(i32, bool), String> {
+                    let k = self.script.as_ref().ok_or("CAiStateStack::Pop: the script's words not kept")?;
+                    if k.f.flags & 4 != 0 {
+                        return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
+                    }
+                    if k.bit3 {
+                        return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
+                    }
+                    if self.animset_moved {
+                        return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
+                    }
+                    let cov = k.covered.ok_or("func_005F6350(3): the covered state's saves not kept")?;
+                    let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                        return Err("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    };
+                    self.set_ai_mode(c, cov.mode, top);
+                    if !self.speed_factor(c, cov.speed) {
+                        return Err("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    }
+                    self.effects.push(Effect::StackSignal(3));
+                    self.own_signal_goal(3);
+                    let k = self.script.as_mut().unwrap();
+                    let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
+                    k.covered = None;
+                    let anim = k.anim;
+                    if anim.is_some() {
+                        k.f.w.held_once = true;
+                        k.f.w.m60 = 0.0;
+                    }
+                    self.set_ai_mode(c, saved, top);
+                    if let Some(a) = anim {
+                        self.effects.push(Effect::AnimResume(a));
+                    }
+                    self.effects.push(Effect::RouteClear(false));
+                    if let Some(st) = self.stack.as_mut() {
+                        st.update(false);
+                    }
+                    Ok((stance, bit2))
+                })();
+                match r {
+                    Ok(x) => match &self.refused {
+                        Some(e) => Err(e.clone()),
+                        None => Ok(Some(x)),
+                    },
+                    Err(e) => {
+                        self.refuse(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+            Some(t) => {
+                let e = format!("CAiStateStack::Pop of the target: SIGNAL_3 to state {t} under it (its OnSignal(3) not written)");
+                self.refuse(e.clone());
+                Err(e)
+            }
         }
     }
 

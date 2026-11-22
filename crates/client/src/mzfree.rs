@@ -441,6 +441,13 @@ struct TargetHost<'a> {
     timer: f32,
     v: TargetView,
     maps: Option<&'a sim::aimap::AiMaps>,
+    /// lane ai23: the plan's push -- the tunings, the SEAL's m_mapLocValid and m_posW; the plan pushed (the caller's
+    /// to put on the target's own stack); func_005629B0 on the controller's path
+    plan_c: Option<&'a sim::aipath::Consts>,
+    here: Option<sim::aimap::Loc>,
+    seal_pos: Option<[f32; 3]>,
+    pushed: Option<sim::splan::Plan>,
+    route_free: Option<bool>,
 }
 
 impl sim::starget::Host for TargetHost<'_> {
@@ -468,18 +475,104 @@ impl sim::starget::Host for TargetHost<'_> {
     fn m718(&self) -> Result<f32, String> {
         self.v.m718.ok_or_else(|| "m_718: func_00572240's take (a round hit the AI) not carried".into())
     }
-    fn push_plan(&mut self, hide: bool, _: [f32; 3]) -> Result<bool, String> {
-        Err(format!(
-            "step 0's plan: {} (func_005F0CD0's cell, CAiSPlan with the hide planner on the state's own stack) not live",
-            if hide { "func_005F0B30" } else { "func_005F0990" }
-        ))
+    /// lane ai23: func_005F0B30 / func_005F0990 (ai, pos, 5, 2, 2): func_005F0CD0's cell, then the plan pushed on the
+    /// target's own stack (empty: CanPush's mask all ones) with the hide planner
+    fn push_plan(&mut self, hide: bool, pos: [f32; 3]) -> Result<bool, String> {
+        let c = self.plan_c.ok_or("the planners' tunings (OVL2) not read")?;
+        let maps = self.maps.ok_or("the AI maps")?;
+        let here = self.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
+        let sp = self.seal_pos.ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(false) };
+        let mut plan = sim::splan::Plan::begin(None)?;
+        sim::splan::hide_plan(c, maps, &mut plan, cell, hide, 5, 2, 2);
+        self.pushed = Some(plan);
+        Ok(true)
     }
     fn drop_alert(&mut self) -> Result<(), String> {
         Ok(())
     }
     fn path_free(&mut self) -> Result<bool, String> {
-        Err("step 1 (a plan's return) not live".into())
+        self.route_free.ok_or_else(|| "func_005629B0: the controller's path words not made".into())
     }
+}
+
+/// Lane ai23: what the plan's Tick does to its AI -- the controller's path words (`Follower`) and the controller.
+struct PlanHost<'a> {
+    fo: &'a mut sim::followai::Follower,
+    k: &'a mut sim::aitask::Ctl,
+    c: &'a sim::aitask::Consts,
+    /// func_0054F6E0 (the SEAL on top of something) for SetAiMode, the body's
+    top: bool,
+}
+
+impl sim::splan::Host for PlanHost<'_> {
+    fn copy_plan(&mut self, plan: &sim::aipath::Path) -> Result<bool, String> {
+        let ok = self.fo.path.copy_plan(plan);
+        if ok {
+            self.k.set_ai_mode(self.c, 3, Some(self.top));
+        }
+        Ok(ok)
+    }
+    fn hold(&mut self, speed: f32, bit2: bool, bit3: bool, range: f32) -> Result<(), String> {
+        self.k.set_ai_mode(self.c, 3, Some(self.top));
+        if !self.k.speed_factor(self.c, speed) {
+            return Err("func_00570F90: the speed's constants not read".into());
+        }
+        self.fo.speed = self.k.speed;
+        self.fo.bit2 = Some(bit2);
+        if bit3 {
+            return Err("the plan's hold: m_aibit3 set (the mover keeps it false)".into());
+        }
+        // func_005621F0: m_pathTolerance
+        self.fo.leg.path_tolerance = range;
+        Ok(())
+    }
+    fn route_free(&mut self) -> Result<bool, String> {
+        Ok(sim::gotoai::path_free(&self.fo.path))
+    }
+}
+
+/// Lane ai23: the target state's own stack's frame with the plan on it (CAiStateStack::Tick): the planner's task for
+/// the plan's path (between this AI's frames: its answer there the next frame, as the records'), the plan's Tick, and
+/// on its end the pop (SIGNAL_1: SetDebug(false), OnSignal(1)) with the target's step the plan asked. What the target's
+/// stack saw.
+fn plan_frame(
+    f: &mut FollowFree,
+    maps: Option<&sim::aimap::AiMaps>,
+    i: usize,
+    k: &mut sim::aitask::Ctl,
+    c: &sim::aitask::Consts,
+    dt: f32,
+) -> Result<sim::starget::Sub, String> {
+    let maps = maps.ok_or("the plan's frame: no AI maps")?;
+    let kc = f.ai9.clone().ok_or("the plan's frame: the planners' tunings not read")?;
+    let body = f.bodies.get(&i).ok_or("the plan's frame: the SEAL's body not ticked")?.clone();
+    let top = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
+    let occ = f.occupied.clone();
+    let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let w = sim::aipath::World { maps, occupied: &occupied };
+    let fo = f.followers.get_mut(&i).ok_or("the plan's frame: the controller's path words not made")?;
+    if let Some(l) = maps.location(body.pos) {
+        fo.here = Some(l);
+    }
+    let here = fo.here.ok_or("the plan's frame: the SEAL's m_mapLocValid never found")?;
+    let mut plan = k.splan.take().ok_or("the plan's frame without a plan")?;
+    sim::aipath::tick_planner(&kc.plan, &w, &mut plan.path).map_err(|e| format!("the plan's planner: {e}"))?;
+    let r = {
+        let mut h = PlanHost { fo, k, c, top };
+        plan.tick(&kc.plan, &w, here, &mut h)?
+    };
+    if let (Some(p), Some(st)) = (plan.cover_step, k.starget.as_mut()) {
+        st.update_phase(p);
+    }
+    if r != sim::splan::RUNNING {
+        plan.leave(&w)?;
+        k.debug = false;
+        return Ok(sim::starget::Sub::Finished);
+    }
+    plan.phase_time += dt;
+    k.splan = Some(plan);
+    Ok(sim::starget::Sub::Running)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -696,9 +789,20 @@ impl Free {
     pub fn target_push(&mut self, i: usize) -> Result<bool, String> {
         let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
         let top = on_top_of(&self.follow, i);
+        // (lane ai23) func_005F6350(2)'s saves: the controller's m_stance and m_aibit2 as the mover keeps them
+        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_target(&c, top) {
-            Some(p) => Ok(p),
+            Some(p) => {
+                if p
+                    && let Some(sc) = k.script.as_mut()
+                    && let Some(cv) = sc.covered.as_mut()
+                {
+                    cv.stance = bits.map(|b| b.0);
+                    cv.bit2 = bits.and_then(|b| b.1);
+                }
+                Ok(p)
+            }
             None => Err(k.refused.clone().unwrap_or_default()),
         }
     }
@@ -876,10 +980,66 @@ impl Free {
                     let r = (|| -> Result<(), String> {
                         let mut st = k.starget.ok_or("the target state's words (pushed before this side kept them)")?;
                         let v = target(i)?;
-                        let mut h = TargetHost { timer: k.stack_timer, v, maps };
-                        if st.stack_tick(sim::starget::Sub::None, dt, &mut h)? {
+                        // lane ai23: its own stack first -- the plan's frame when one is on it
+                        let trace = std::env::var("AI23_TRACE").is_ok();
+                        let sub = if k.splan.is_some() {
+                            k.starget = Some(st);
+                            let s = plan_frame(&mut self.follow, maps, i, k, &c, dt)?;
+                            st = k.starget.ok_or("the target state's words")?;
+                            if trace {
+                                let fo = self.follow.followers.get(&i);
+                                eprintln!(
+                                    "[ai23] seal {i} t {:.3}: plan {:?} (step {:?}), mode {}, the controller's path {:?} state {:?}",
+                                    self.follow.clock,
+                                    s,
+                                    k.splan.as_ref().map(|p| p.phase),
+                                    k.mode,
+                                    fo.map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>()),
+                                    fo.map(|f| f.path.state)
+                                );
+                            }
+                            s
+                        } else {
+                            sim::starget::Sub::None
+                        };
+                        let fo = self.follow.followers.get(&i);
+                        let mut h = TargetHost {
+                            timer: k.stack_timer,
+                            v,
+                            maps,
+                            plan_c: self.follow.ai9.as_ref().map(|a| &a.plan),
+                            here: fo.and_then(|f| f.here),
+                            seal_pos: self.follow.bodies.get(&i).map(|b| b.pos),
+                            pushed: None,
+                            route_free: fo.map(|f| sim::gotoai::path_free(&f.path)),
+                        };
+                        let pop = st.stack_tick(sub, dt, &mut h)?;
+                        if let Some(p) = h.pushed.take() {
+                            if trace {
+                                eprintln!("[ai23] seal {i} t {:.3}: the target's step 0 pushed CAiSPlan, goal {:?}", self.follow.clock, p.goals);
+                            }
+                            k.splan = Some(p);
+                        }
+                        if pop {
+                            // SIGNAL_1: its own stack PopAll'd (a plan still on it: Virtual14's end)
+                            if let Some(mut p) = k.splan.take() {
+                                let maps = maps.ok_or("the AI maps")?;
+                                let occ = self.follow.occupied.clone();
+                                let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+                                p.leave(&sim::aipath::World { maps, occupied: &occupied })?;
+                            }
                             k.starget = None;
-                            k.pop_target();
+                            let top = on_top_of(&self.follow, i);
+                            if let Some((stance, bit2)) = k.pop_target(&c, top)? {
+                                // func_005F6350(3)'s SetStanceDelayed(stance, -1) and SetAiBit2 on the mover's words
+                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                if fo.asked != stance {
+                                    let r = 4.656_613e-10f32 * rand() as f32;
+                                    fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                                    fo.asked = stance;
+                                }
+                                fo.bit2 = Some(bit2);
+                            }
                         } else {
                             k.starget = Some(st);
                             k.stack_timer += dt;
