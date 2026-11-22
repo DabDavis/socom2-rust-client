@@ -30,6 +30,9 @@ thread_local! {
     static NO_FIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The ground control (lane pplayer5): m_1344 and m_inside not kept by func_0059B440's stand.
     static NO_GROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The pause control (lane pplayer6): the controller's PreTick run on frames the body does not
+    /// tick (the game paused: CSealCtrl::PreTick returns at once there).
+    static PAUSE_CTRL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Gear = [Option<([f32; 3], [f32; 4])>; 3];
@@ -60,7 +63,7 @@ impl Cmp {
 fn play_records() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_PLAY_RECS").unwrap_or_else(|_| {
-        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1"]
+        ["s8-walk-1", "s8-turn-1", "s8-stance-1", "s8-move-1", "s8-slope-1", "s8-wall2-1", "s8-wall2-2", "s20-weapon-4", "s8-jump-1", "p6-pstrafe-1"]
             .map(|r| format!("{home}/.cache/socom-sim/{r}"))
             .join(":")
     });
@@ -173,7 +176,9 @@ fn play_records() {
             // cannot tell the kit run from the kit held)
             let mut ks = rec.frames.iter().filter_map(|f| f.kit[3].as_ref());
             let k0 = ks.next().cloned();
-            ks.any(|k| Some(k) != k0.as_ref())
+            // (lane pplayer6) a round fired or an item changed: p6-pstrafe-1's line changes only in its
+            // pause (the weapon state, the delays) and no compared value reads that
+            ks.any(|k| k0.as_ref().is_some_and(|k0| k.items != k0.items || k.selected != k0.selected || k.shot != k0.shot))
         } {
             let cx = setup.ctx();
             let mut st = setup.statics(&cx);
@@ -193,6 +198,19 @@ fn play_records() {
                 println!("ground control (m_1344 held from the seed) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
                 assert!(!ok, "the ground control's run agreed with the record");
             }
+        }
+        // (lane pplayer6) the pause control: the controller run while the body does not tick, on a
+        // record whose pause opens with a throttle up (the a line before an untick frame) -- the run
+        // must differ
+        if rec.frames.windows(2).any(|w| {
+            let (a0, a1) = (w[0].phases[0].as_ref(), w[1].phases[0].as_ref());
+            a0.is_some_and(|a| a.do_post_tick == Some(true) && a.thr.is_some_and(|t| t.iter().any(|x| *x != 0.0))) && a1.is_some_and(|a| a.do_post_tick == Some(false))
+        }) {
+            PAUSE_CTRL.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            PAUSE_CTRL.with(|c| c.set(false));
+            println!("pause control (the controller run while paused) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the pause control's run agreed with the record");
         }
         // lane pplayer5's fire control: m_258's bit 0 fed clear on a record that pulls the trigger
         // (the shot withheld: its round, its kick) -- the run must differ
@@ -333,8 +351,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
     p.ctl_no_ground_keep = NO_GROUND.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
+    p.ctl_pause_ctrl = PAUSE_CTRL.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -426,6 +445,28 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         let n = f.n;
         if std::env::var("PLAY_AT").is_ok_and(|v| v.parse() == Ok(n)) {
             eprintln!("record frame {n} is the player's tick {}", p.frames);
+        }
+        // (lane pplayer6) the gate computed at the mission's start (`sim::play::constructed_gate`, the
+        // menu's state fed) against the a line's
+        if let (true, Some(g)) = (p.gate_computed, f.phases[0].as_ref().and_then(|a| a.gate.as_ref())) {
+            let mine = &p.gate;
+            let same = mine.menustate == g.menustate && mine.input_enabled == g.input_enabled && mine.eb8 == g.eb8 && mine.zoom.to_bits() == g.zoom.to_bits() && mine.binocs == g.binocs && mine.scope == g.scope && mine.zoomval.to_bits() == g.zoomval.to_bits() && p.ctrl.look_latch as i32 == g.look_latch;
+            cmp[31].check(n, same, || format!("{mine:?} (latch {}) the port's {g:?}", p.ctrl.look_latch));
+        }
+        // (lane pplayer6) the cut's fields computed at the mission's start (`sim::play::constructed_cut`)
+        if let (true, Some(c)) = (p.gate_computed, f.phases[0].as_ref().and_then(|a| a.cut.as_ref())) {
+            let m = &p.cut;
+            let mine = (m.m_1368.to_bits(), m.m_f7c.to_bits(), m.stunned, m.carry, m.ladder);
+            let theirs = (c.m_1368.to_bits(), c.m_f7c.to_bits(), c.stunned, c.carry, c.ladder);
+            cmp[32].check(n, mine == theirs, || format!("{mine:?} the port's {theirs:?}"));
+        }
+        // (lane pplayer6) the ws fields computed from a mission start (m_interp1 the body's, the SEAL's
+        // m_animate_footsteps, m_is_turning, m_weapon_id) against the b line's (after Tick)
+        if let (true, Some(_), Some(w)) = (p.gate_computed, o.b.as_ref(), f.phases[1].as_ref().and_then(|b| b.ws.as_ref())) {
+            let b = &p.body;
+            let mine = (o.interp1_cnp.to_bits(), true, b.is_turning, b.weapon_id);
+            let theirs = (w.interp1.to_bits(), w.animate_footsteps, w.is_turning, w.weapon_id);
+            cmp[33].check(n, mine == theirs, || format!("{mine:?} the port's {theirs:?}"));
         }
         // (lane pplayer5) func_005AB1C0 on the record's target lists (`Aa`): no target there is flagged
         // 0x200 (seen), so the answer is none by the flag test alone -- the screen, the fog and the
