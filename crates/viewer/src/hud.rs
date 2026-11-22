@@ -120,6 +120,12 @@ pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u3
 }
 
 impl Hud {
+    /// (lane combat4) the kit's reticle state as the HUD's spread last left it (CZKit::TickReticule / Recoil's
+    /// `m_retoffsetx/y`, `m_retsize`) -- SetCurAccuracy's input; `None` before the play HUD starts.
+    pub fn kit_ret(&self) -> Option<client::hudret::KitRet> {
+        self.play.as_ref()?.as_ref().ok().map(|(h, _)| h.spread.ret([0.0, 0.0]))
+    }
+
     /// (lane hud) `--play`'s HUD: CHUD::Tick's modelled parts on the player's own state (its stance
     /// machine's `m_desiredState` / `m_stancechanged` -- the HUD takes the flag -- and its kit), the
     /// frame's leaves for [`Hud::draw`]. `None` when the HUD could not start (said once).

@@ -522,10 +522,90 @@ impl Scene {
                     Some((ch.cast.chars.types.get(pl.seal.ty)?.health, pl.child))
                 })
                 .collect();
-            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref()));
+            // (lane combat4) the player's body: the play's world child, the health its custom type's (UiCharType1)
+            let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
+            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me));
         }
+        // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
+        // [1] the same where zVid's aspect is 1), GetZ's two depths, the HUD's spread as last ticked
+        let acc = (|| {
+            let (c, _, _) = p.cam.as_ref()?;
+            if c.zoom.vid_aspect != 1.0 {
+                return None;
+            }
+            let scr_z = self.mz.as_ref()?.campar.as_ref()?.cam.scrz;
+            let k = self.hud.kit_ret()?;
+            // (a scope's or binoculars' class -- 4 and up -- takes the sniper's drift: not modelled, refused)
+            let zc = i8::try_from(p.player.zoom.state).ok().filter(|z| *z < 4)?;
+            let m = p.player.node_matrix();
+            let get_z = |q: [f32; 3]| {
+                let cm = &c.matrix;
+                let d = [(cm[12] - q[0]) * cm[8], (cm[13] - q[1]) * cm[9], (cm[14] - q[2]) * cm[10]];
+                let mut a = 1.0f32 * d[0];
+                a += 1.0 * d[1];
+                a += 1.0 * d[2];
+                a
+            };
+            let fp = p.player.aim.firepos;
+            Some(sim::accuracy::AccIn {
+                scr_z,
+                aspect: c.zoom.aspect,
+                zoom_class: zc,
+                za: get_z(p.player.aim.point),
+                zb: get_z([fp[0] + m[12], fp[1] + m[13], fp[2] + m[14]]),
+                ret: k.offset,
+                size: k.retsize,
+                sniper: [0.0, 0.0],
+                eb8: false,
+                screen: (640, 448),
+            })
+        })();
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
-            cb.frame(p, w, &self.engine.assets, mz);
+            cb.frame(p, w, &self.engine.assets, mz, acc);
+        }
+        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
+        if let Some(mut cb) = self.combat.take() {
+            for (i, w) in std::mem::take(&mut cb.flinches) {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let mut mz = self.mz.take().unwrap();
+                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
+                self.mz = Some(mz);
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
+                }
+            }
+            self.combat = Some(cb);
+        }
+        // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
+        // picks on the mission's stream, as the AI bodies'); its death refused past the valve
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            for w in std::mem::take(&mut cb.player_flinches) {
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<Option<i32>, String> = (|| {
+                    let st = b.damage_stance(&cx)?;
+                    let anim = da.pick_damage(w, st, &mut || mz.draw());
+                    if anim == -1 {
+                        return Ok(None);
+                    }
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().flinch(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let pushed = b.flinch(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    Ok(pushed?.then_some(anim))
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+                }
+            }
         }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame

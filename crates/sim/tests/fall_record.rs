@@ -7,6 +7,9 @@
 //! (`tick_anim`), Tick_0's (`tick0`) and the blend-in's run-down, against `kb` .. `ke`. A later hit on the
 //! corpse (WeaponHitAnim's twitch: a new `die` within the death's 0.05..0.35) ends the run there.
 //! Negative controls: no death pushed (the frame's stack as before), the anim pushed alive (state 1).
+//! Lane combat4: the flinch -- each frame's non-fatal damaging hits on a posed SEAL (the player's included: its own
+//! `[sim]` lines) as FindRandomDamageAnim's stance and pick and WeaponHitAnim's push, against the next frame's `ka`;
+//! control: no flinch.
 mod common;
 
 fn recs() -> Vec<String> {
@@ -41,7 +44,11 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
         if l.starts_with(b"[cb] H ") {
             since_h.clear();
         } else if let Some(v) = l.strip_prefix(b"[rand] ") {
-            if let Some(x) = String::from_utf8_lossy(v).split_whitespace().nth(1).and_then(|x| x.parse().ok()) {
+            // (PickVariant's, the port's 83c2c92, alone: the first hit of a round on the player draws one at
+            // 8485d4e before UpdateHealth -- not the flinch's, whose lists here are all single)
+            let v = String::from_utf8_lossy(v);
+            let mut w = v.split_whitespace();
+            if let (Some("83c2c92"), Some(x)) = (w.next(), w.next().and_then(|x| x.parse().ok())) {
                 since_h.push(x);
             }
         }
@@ -104,6 +111,7 @@ fn fall_record() {
     for dir in &recs {
         let (log, kills) = lines_of(&format!("{dir}/run.log"));
         let hits = HITS.lock().unwrap().clone();
+        let player: Option<u32> = log.lines().find_map(|l| l.strip_prefix("[sim] S ")).and_then(|r| r.split(' ').next()?.parse().ok());
         // the flinches: each frame's damaging hits on a posed SEAL, from the stack before them to the next frame's ka
         let mut by: std::collections::BTreeMap<(u32, u32), Vec<(usize, Vec<i32>)>> = Default::default();
         for (id, n, w, d) in hits {
@@ -115,9 +123,14 @@ fn fall_record() {
             if kills.iter().any(|k| k.0 == *id && k.1 == *fno) {
                 continue;
             }
-            let rec = recs_by.entry(*id).or_insert_with(|| sim::record::seal_pose_record(&log, *id));
-            let Some(k) = rec.frames.iter().position(|f| f.n == *fno as usize && f.machine[0].is_some()) else { continue };
-            let pn = format!("[ai] {id} PN ");
+            // the player (the run's first `[sim] S`) is the record's own `[sim]` lines; any other SEAL its `[ai] <id>`
+            let me = player == Some(*id);
+            let rec = recs_by.entry(*id).or_insert_with(|| if me { sim::record::parse(&log) } else { sim::record::seal_pose_record(&log, *id) });
+            let Some(k) = rec.frames.iter().position(|f| f.n == *fno as usize && f.machine[0].is_some()) else {
+                println!("  flinch SEAL {id} frame {fno}: not posed by this record");
+                continue;
+            };
+            let pn = if me { "[sim] PN ".to_string() } else { format!("[ai] {id} PN ") };
             let Some(model) = log.lines().find_map(|l| l.strip_prefix(pn.as_str())).and_then(|r| r.split(' ').skip_while(|w| *w != "model").nth(1)) else { continue };
             let ty = (0..cast.chars.types.len()).find(|&t| cast.chars.types[t].model_name.as_deref() == Some(model.as_bytes())).expect("a type");
             let motion = common::motion_for(&mut files, rec);
@@ -149,10 +162,14 @@ fn fall_record() {
                     let st = b.damage_stance(&cx)?;
                     let anim = da.pick_damage(*w, st, &mut || q.pop_front().unwrap_or(i32::MIN));
                     *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &q.iter().copied().collect::<Vec<_>>()));
-                    if anim != -1 && !ctl {
-                        b.flinch(&cx, anim)?;
+                    let pushed = if anim != -1 && !ctl { b.flinch(&cx, anim)? } else { false };
+                    let left = cx.draws.borrow_mut().take().map_or(0, |d| d.queue.len());
+                    if !ctl && left > 0 {
+                        return Err(format!("{left} of the record's draws not taken"));
                     }
-                    *cx.draws.borrow_mut() = None;
+                    if !ctl {
+                        println!("  flinch SEAL {id} frame {fno}: where {w} stance {st} anim {anim} pushed {pushed}; draws {d:?}, {left} left");
+                    }
                 }
                 Ok(b)
             };
@@ -337,9 +354,12 @@ fn fall_record() {
             }
         }
     }
-    // (cb-shoot-3 and cb-shoot-1 have none: every damaging hit on a posed SEAL lands in its killing frame; the
-    // player's hits are item 4's -- the flinch is written, not held)
+    // (lane combat4: every damaging hit on walkers 6/7 lands in its killing frame, but the player's are not -- walker 6's
+    // pistol hits the player crouched, 3 frames in cb-shoot-3 and 5 in cb-shoot-1, its own `[sim] k*` lines the stacks)
     println!("flinches: {fl_same} of {fl_n} frames' stacks after the hits bit for bit; {fl_refused} refused; control (no flinch) {fl_neg}");
+    assert!(fl_n > 0, "a non-fatal hit on a posed SEAL");
+    assert_eq!(fl_same, fl_n, "the flinches");
+    assert_eq!(fl_neg, fl_n, "the control (no flinch) must break every flinch frame");
     println!("{deaths} deaths, {pushed} pushes bit for bit, {twitches} twitches, {kinds} weapon kinds taken (the AI's), {held} of {frames} dead frames; controls {neg:?}");
     assert!(deaths > 0);
     assert_eq!(pushed, deaths);

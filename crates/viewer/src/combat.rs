@@ -68,13 +68,23 @@ pub struct Combat {
     pub deaths: Vec<Death>,
     /// (lane combat3) the deaths whose body has been given its fall (`Scene::ai_body_die`).
     pub fallen: usize,
+    /// (lane combat4) the non-fatal damaging hits not yet given their flinch (`Scene::ai_body_flinch`): the
+    /// free-walk index and UpdateHealth's damage location, in the hits' order.
+    pub flinches: Vec<(usize, usize)>,
     /// The noises raised since the hearing last drained them.
     pub noises: Vec<Noise>,
     /// damanim.rdr's tables (ReadDeathAndFlinchAnims), `None` when it or the anim types are not loaded.
-    death_anims: Option<damage::DeathAnims>,
+    pub death_anims: Option<damage::DeathAnims>,
     /// zwep::personMaterialId's name (OVL1 0x3FD328).
     person_name: Vec<u8>,
     pub refused: std::collections::BTreeMap<String, usize>,
+    /// (lane combat4) the player's free-walk index when its body is among the victims (entity id 2).
+    pub player: Option<usize>,
+    /// (lane combat4) the player's non-fatal damaging hits not yet given their flinch (UpdateHealth's location).
+    pub player_flinches: Vec<usize>,
+    /// (lane combat4) the player killed: OnDeath's valve shut (`Mission::kill`), the rest refused (the death
+    /// camera, sim::camera's; CZSealBody::OnDeath's local-player arm; the mission failed is the scripts' on the valve).
+    pub player_dead: bool,
 }
 
 impl Combat {
@@ -85,13 +95,16 @@ impl Combat {
         files: &mut gamez::files::Files,
         ovl: &overlay::Overlays,
         animsets: Option<&gamez::animset::AnimSets>,
+        player: Option<([[f32; 6]; 3], usize)>,
     ) -> Combat {
         let victims: Vec<Option<(Victim, usize)>> = seals
             .iter()
             .zip(health)
             .enumerate()
             .map(|(i, (s, h))| {
-                let (Some((h, child)), false) = (h, s.player) else {
+                // (lane combat4) the player too, its health its type's and its body the play's world child
+                let h = if s.player { player.as_ref() } else { h.as_ref() };
+                let Some((h, child)) = h else {
                     return None;
                 };
                 let child = *child;
@@ -104,7 +117,7 @@ impl Combat {
                 };
                 Some((
                     Victim {
-                        id: i as u32 + 3,
+                        id: if s.player { 2 } else { i as u32 + 3 },
                         pos: s.pos,
                         health,
                         active: true,
@@ -131,6 +144,8 @@ impl Combat {
             .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
             .and_then(|z| z.root.find(b"zweapon.rdr").and_then(|k| z.fetch(k)).map(|b| b.to_vec()))
             .and_then(|b| gamez::rdr::create(&b));
+        let player_idx = seals.iter().position(|s| s.player).filter(|&i| victims[i].is_some());
+        eprintln!("[combat] the player as a target: {player_idx:?}");
         Combat {
             victims,
             weapons: Default::default(),
@@ -144,6 +159,10 @@ impl Combat {
             pending: vec![],
             unperturbed: 0,
             deaths: vec![],
+            flinches: vec![],
+            player: player_idx,
+            player_flinches: vec![],
+            player_dead: false,
             fallen: 0,
             noises: vec![],
             death_anims: animsets.and_then(|a| {
@@ -173,6 +192,7 @@ impl Combat {
         world: &gamez::world::World,
         assets: &gamez::world::Assets,
         mz: &mut client::mzanim::Mission,
+        acc: Option<sim::accuracy::AccIn>,
     ) {
         // (the noises last 0.1 s, CAiEvent's duration: the frame's own, read by the hearing after this call)
         self.noises.clear();
@@ -217,9 +237,20 @@ impl Combat {
         if len <= 0.0 {
             return self.refuse("the aim point at the fire position");
         }
-        // CZKit's direction: the aim point less the fire position, normalised (PerturbAimVector's two draws by the
-        // body's accuracy -- SetCurAccuracy's factors from the camera and the reticle -- not written: unperturbed)
-        let dir = [d[0] / len, d[1] / len, d[2] / len];
+        // (lane combat4) the body's accuracy: SetCurAccuracy on the camera and the HUD's spread (sim::accuracy, held by
+        // accuracy_record); without its inputs the round goes unperturbed (counted, the STAND-IN)
+        let acc = match acc.map(|i| sim::accuracy::set_cur_accuracy(&i)) {
+            Some(Ok(o)) => Some(o.acc),
+            Some(Err(e)) => {
+                self.refuse(e);
+                None
+            }
+            None => {
+                self.refuse("SetCurAccuracy's inputs (the world camera, the HUD's spread): the round unperturbed");
+                None
+            }
+        };
+        let quat = p.player.quat;
         let rk = sim::round::RoundK {
             muzzle: k.muzzle,
             max_range: k.max_range,
@@ -233,9 +264,20 @@ impl Combat {
             if k.sound_radius > 1.0 {
                 self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: 2 });
             }
-            self.unperturbed += 1;
+            // CZKit's direction: the aim point less the fire position, normalised, turned into the body's frame,
+            // PerturbAimVector's two draws (the mission's stream), turned back -- one per projectile
+            let dir = match acc {
+                Some(a) => match sim::accuracy::fire_dir(&mut p.vu0, &quat, aim.point, from, &a, &mut || mz.draw()) {
+                    Ok(d) => d,
+                    Err(e) => return self.refuse(e),
+                },
+                None => {
+                    self.unperturbed += 1;
+                    [d[0] / len, d[1] / len, d[2] / len]
+                }
+            };
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
-                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: None }),
+                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
                 Err(e) => self.refuse(e),
             }
         }
@@ -244,8 +286,8 @@ impl Combat {
     /// (lane combat2) an AI SEAL's round through the same path (CZKit::Fire's direction already perturbed by the
     /// caller -- CSealCtrlAi::PerturbAimVector's, the AI lanes'): `shooter` its entity id, `owner` its free-walk
     /// index. Which AI fires and when is the AI's (its sightings, lane sense3; its shoot state, lane ai): no caller in
-    /// --play yet. The player as the target is refused at the cast (the player's body is not among the cast's
-    /// characters, its damage and death -- the death camera, the mission failed -- not wired).
+    /// --play yet. The player is a target (lane combat4, `Combat::player`: its body among the cast's characters, its
+    /// damage, its flinch, its death's valve; the death camera refused).
     #[allow(dead_code)]
     pub fn queue_round(&mut self, shooter: u32, owner: usize, item: u8, id_type: u8, from: [f32; 3], dir: [f32; 3], carrier: [f32; 3]) {
         let k = match (self.weapons.get(&item), &self.wr) {
@@ -397,6 +439,23 @@ impl Combat {
                         if let Some(f) = mz.free.as_mut() {
                             f.health.insert(i, v.health.health);
                         }
+                        // (lane combat4) UpdateHealth's damage anim on a living SEAL: WeaponHitAnim(FindRandomDamageAnim)
+                        if let (true, Some(damage::Anim::Damage(w))) = (v.health.alive, o.update.and_then(|u| u.anim)) {
+                            if Some(i) == self.player {
+                                self.player_flinches.push(w);
+                            } else {
+                                self.flinches.push((i, w));
+                            }
+                        }
+                        if alive && !v.health.alive && Some(i) == self.player {
+                            // (lane combat4) the player's death: its valve shut (player_valve_alive, the scripts' mission
+                            // failed), the rest refused
+                            eprintln!("[combat] the player killed by {:?}", o.killed_by);
+                            self.player_dead = true;
+                            mz.kill(i);
+                            self.refuse("the player's death: the death anim and fall, the death camera (CDeathCam, sim::camera) and CZSealBody::OnDeath's local-player arm: not written");
+                            continue;
+                        }
                         if alive && !v.health.alive {
                             let name = mz
                                 .free
@@ -433,7 +492,7 @@ impl Combat {
 
     pub fn status(&self) -> String {
         format!(
-            " -- combat: {} rounds, {} hits, kills {:?}; STAND-IN: the aim unperturbed ({} rounds: PerturbAimVector's draws)",
+            " -- combat: {} rounds, {} hits, kills {:?}; the aim unperturbed for {} rounds (SetCurAccuracy's inputs missing)",
             self.rounds, self.hits, self.kills, self.unperturbed
         )
     }
@@ -443,6 +502,7 @@ impl Combat {
         self.victims
             .iter()
             .enumerate()
+            .filter(|(i, _)| Some(*i) != self.player)
             .filter_map(|(i, v)| v.as_ref().filter(|(v, _)| v.health.alive).map(|(_, c)| (i, *c)))
     }
 }
