@@ -81,8 +81,11 @@ impl Scene {
         let n = free.len();
         m.start_free(free, maps, rand);
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
+        // lane aistate2: InitAi's difficulty -- the `ai_difficulty` valve (the front end's rank: ProceedAsLieutenant sets
+        // 1), or 1 with none (this start runs no front end and opens no global_valves.rdr: none)
+        let diff = m.z.valve_by_name(b"ai_difficulty").map(|i| m.z.valves[i].value as i16 as i32);
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
-            f.set_ai(c);
+            f.set_ai(c.with_difficulty(diff));
             // lane ai8: the follow's tunings
             f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }
