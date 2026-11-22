@@ -2717,6 +2717,9 @@ fn main() {
         // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
         let skip_cam = args.iter().any(|a| a == "--skip-cam");
         let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
+        // (lane aibody10) `--hold-pad`: the player stands where it starts -- no stick, no button but the camera skip and
+        // the pop-ups' cross -- so an enemy in view may fire on it; every 300 frames the rounds, hits, its health
+        let hold = args.iter().any(|a| a == "--hold-pad");
         let seek = pos("--seek-pad").and_then(|i| args.get(i + 1)).cloned();
         let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
         let mut shoot_frames = 0u32;
@@ -2732,7 +2735,7 @@ fn main() {
             }
             // (lane pworld11) a pop-up up (the world paused): cross tapped every half second (hudTickScorePopup closes it
             // on cross rising past ForceOpenTime), the cycle held until it closes
-            let popup_up = (full || shoot_pad) && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
+            let popup_up = (full || shoot_pad || hold) && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
             pop_frames = if popup_up { pop_frames + 1 } else { 0 };
             if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
                 pad.down[9] = true;
@@ -2806,6 +2809,18 @@ fn main() {
                         eprintln!("[combat] pad: the nearest enemy at {:.0} units, {err:.1} degrees off", (tx * tx + tz * tz).sqrt());
                     }
                 }
+            }
+            if hold && k % 300 == 0 {
+                let (pl, cb) = (s.combat.as_ref().and_then(|c| c.player), s.combat.as_ref());
+                eprintln!(
+                    "[ab10] hold frame {k}: rounds {} hits {} deaths {} the player's health {:?} hud_cam {} refused {:?}",
+                    cb.map_or(0, |c| c.rounds),
+                    cb.map_or(0, |c| c.hits),
+                    cb.map_or(0, |c| c.deaths.len()),
+                    pl.and_then(|i| cb?.health_of(i)),
+                    s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()),
+                    p.refused
+                );
             }
             if full && !popup_up {
                 let c = cycle % 1600;
@@ -2893,7 +2908,7 @@ fn main() {
                 }
                 continue;
             }
-            if !shoot_pad && seek.is_none() {
+            if !shoot_pad && seek.is_none() && !hold {
             let ph = k * 4 / n.max(1);
             pad.raw[1] = 0;
             if ph == 1 {

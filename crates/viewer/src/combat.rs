@@ -49,6 +49,13 @@ pub struct Noise {
     pub owner: u32,
 }
 
+impl Combat {
+    /// (lane aibody10) a free-walk SEAL's health and life (the bench's line)
+    pub fn health_of(&self, i: usize) -> Option<(f32, bool)> {
+        self.victims.get(i)?.as_ref().map(|(v, _)| (v.health.health, v.health.alive))
+    }
+}
+
 pub struct Combat {
     /// Per free-walk SEAL (its index there): its health, `None` for the player or a SEAL with no body.
     victims: Vec<Option<(Victim, usize)>>,
