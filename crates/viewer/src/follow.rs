@@ -676,8 +676,9 @@ impl Scene {
             let p = &fl.play.player;
             let m = p.node_matrix();
             let top = p.body.stack.top().map_or((0, -1), |t| (t.state as i32, t.anim_type as i32));
-            // (lane aibody9) the node's world matrix: CAiSSuspended::OnSignal(0)'s BuildMTW
-            f.follow.mtw.insert(fl.idx, m);
+            // (lane aibody9) the node's world matrix: CAiSSuspended::OnSignal(0)'s BuildMTW (lane aibody10: the product
+            // with the world's unit, whose +0s the woken SEAL's ToQuat reads)
+            f.follow.mtw.insert(fl.idx, sim::play::build_mtw_world(&m));
             f.follow.bodies.insert(
                 fl.idx,
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1 },
@@ -763,7 +764,7 @@ impl Scene {
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
         let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
         let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
-        let mut teleports: std::collections::BTreeSet<usize> = Default::default();
+        let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -792,12 +793,19 @@ impl Scene {
                         false
                     }
                     // (lane aibody9) CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix) on the body
-                    sim::aitask::Effect::Teleport(_) => {
-                        teleports.insert(j);
+                    sim::aitask::Effect::Teleport(m) => {
+                        teleports.insert(j, *m);
                         false
                     }
                     _ => true,
                 });
+            }
+            // (lane aibody10) CZSealBody::TeleportTo's func_00525200: the body's snake path's points cleared (an AI
+            // master's m_snakePath; m_snake_path, its switch, kept)
+            for j in teleports.keys() {
+                if let Some(mf) = f.follow.ai_masters.get_mut(j) {
+                    mf.snake.clear();
+                }
             }
         }
         let Some(w) = self.world.as_ref() else { return };
@@ -810,13 +818,12 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
-            if teleports.remove(&x.idx) {
-                // REFUSED, said: CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0: ResetAltitude, m_last_altitude
-                // reset, the snake path cleared; CEntity::TeleportTo: the velocities zeroed, m_next_matrix, the quaternion,
-                // UpdatePosW, UpdateAiMapLoc) on the body's words is not written
-                eprintln!("[ab9] {}: woken (the suspended state's pop): TeleportTo on its body not written -- refused", x.name);
-                x.refused = Some("CZSealBody::TeleportTo (the suspended state's pop) not written on the body".into());
-                continue;
+            if let Some(m) = teleports.remove(&x.idx) {
+                // (lane aibody10) CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0) on the body's words, held
+                // to the records' pops (suspend_record: 160/160 next S lines)
+                x.play.player.teleport_to(&m);
+                self.ab.teleports += 1;
+                eprintln!("[ab10] {}: woken (the suspended state's pop): TeleportTo {:?}", x.name, &m[12..15]);
             }
             if let Some(ws) = takes.remove(&x.idx) {
                 // (lane aibody6) a weighted GetScript's PickVariant rand()s were drawn from the game's stream at the call
@@ -1057,7 +1064,7 @@ impl Scene {
             && x.play.player.frames % 100 == 0
             && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
         {
-            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances);
+            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}; teleports {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances, self.ab.teleports);
             for (j, k) in f.ctls.iter().enumerate() {
                 let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
                 let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
@@ -1248,6 +1255,8 @@ pub(crate) struct AbCounts {
     pub weapon_draws: usize,
     /// (lane aibody6) ai::STANCE's Begin/End written on the bodies
     pub stances: usize,
+    /// (lane aibody10) CZSealBody::TeleportTo on a woken body (the suspended state's pop)
+    pub teleports: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 

@@ -33,6 +33,7 @@ fn suspend_record() {
     let neg = std::env::var("SUSP_NEG").as_deref() == Ok("1");
     let (mut pushes, mut pops, mut same, mut refused) = (0, 0, 0, 0);
     let mut failed = vec![];
+    let (mut tele, mut tele_same, mut tele_failed) = (0, 0, vec![]);
     for dir in recs.split(':') {
         let Ok(mut r) = gamez::runlog::open(format!("{dir}/run.log")) else {
             println!("SKIP: {dir}");
@@ -41,12 +42,40 @@ fn suspend_record() {
         let mut last: std::collections::HashMap<String, Vec<i32>> = Default::default();
         let mut buf = Vec::new();
         let (mut dp, mut dq) = (0, 0);
+        // (lane aibody10) each SEAL's last S line, its node's matrix at its push (BuildMTW: the last frame's place),
+        // the pops whose teleport waits for the SEAL's next S line (ours, the control's: no teleport)
+        let mut last_s: std::collections::HashMap<String, ([f32; 3], [f32; 3], [f32; 4])> = Default::default();
+        let mut push_m: std::collections::HashMap<String, [f32; 16]> = Default::default();
+        let mut tele_due: std::collections::HashMap<String, (([f32; 3], [f32; 4]), ([f32; 3], [f32; 4]))> = Default::default();
         loop {
             buf.clear();
             if r.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
                 break;
             }
             let line = String::from_utf8_lossy(&buf);
+            // (lane aibody10) the SEALs' after-frame place and turn (`[sim] S <id> <n> pos .. velW .. quat ..`)
+            if let Some(r) = line.trim_end().strip_prefix("[sim] S ") {
+                let t: Vec<&str> = r.split_whitespace().collect();
+                let at = |k: &str, n: usize| -> Option<Vec<f32>> {
+                    let i = t.iter().position(|x| *x == k)?;
+                    t.get(i + 1..i + 1 + n)?.iter().map(|v| sim::record::hexf(v)).collect()
+                };
+                if let (Some(id), Some(pos), Some(vel), Some(q)) = (t.first(), at("pos", 3), at("velW", 3), at("quat", 4)) {
+                    let s = ([pos[0], pos[1], pos[2]], [vel[0], vel[1], vel[2]], [q[0], q[1], q[2], q[3]]);
+                    if let Some((ours, before)) = tele_due.remove(*id) {
+                        let bits = |a: &[f32]| a.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                        let same_as = |o: &([f32; 3], [f32; 4])| bits(&o.0) == bits(&s.0) && bits(&o.1) == bits(&s.2) && bits(&s.1) == bits(&[0.0; 3]);
+                        let pick = if neg { before } else { ours };
+                        if same_as(&pick) {
+                            tele_same += 1;
+                        } else if tele_failed.len() < 5 {
+                            tele_failed.push(format!("{dir} {id}: teleport ours {:?} record {:?}", pick, s));
+                        }
+                    }
+                    last_s.insert(id.to_string(), s);
+                }
+                continue;
+            }
             let Some(rest) = line.trim_end().strip_prefix("[ai] ") else { continue };
             let t: Vec<&str> = rest.split_whitespace().collect();
             if t.get(1) != Some(&"P") {
@@ -72,7 +101,23 @@ fn suspend_record() {
             let mut st = sim::stack::Stack { kinds: before.clone(), ..Default::default() };
             st.update(false);
             k.stack = Some(st);
-            let m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            let mut m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            if push {
+                // the node's matrix as the last frame left it (m_quat's ToMatrix, m_posW)
+                if let Some(s) = last_s.get(&id) {
+                    gamez::chars::quat_to_matrix(&s.2, &mut m);
+                    m[12..15].copy_from_slice(&s.0);
+                    // BuildMTW under the world (TELE_NEG=1: the node's matrix as it is)
+                    if std::env::var("TELE_NEG").as_deref() != Ok("1") {
+                        m = sim::play::build_mtw_world(&m);
+                    }
+                    push_m.insert(id.clone(), m);
+                } else {
+                    push_m.remove(&id);
+                }
+            } else if let Some(pm) = push_m.get(&id) {
+                m = *pm;
+            }
             let ok = if push {
                 pushes += 1;
                 dp += 1;
@@ -101,6 +146,15 @@ fn suspend_record() {
                 }
                 continue;
             }
+            if pop && push_m.contains_key(&id) {
+                // CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix): the body's place and turn
+                let tm = k.effects.iter().find_map(|e| if let sim::aitask::Effect::Teleport(t) = e { Some(*t) } else { None });
+                if let (Some(tm), Some(b)) = (tm, last_s.get(&id)) {
+                    let (pos, q) = sim::play::teleport_place(&tm);
+                    tele += 1;
+                    tele_due.insert(id.clone(), ((pos, q.0), (b.0, b.2)));
+                }
+            }
             let ours = k.stack.clone().unwrap();
             let w = p.words.unwrap_or_default();
             if ours.kinds == p.stack && ours.c == w[0] && ours.m10 == w[1] {
@@ -115,10 +169,17 @@ fn suspend_record() {
     for f in &failed {
         println!("  {f}");
     }
+    println!("suspend_record: {tele} pops' TeleportTo (the push's node matrix known), {tele_same} as the SEAL's next S line (place, turn, velW 0)");
+    for f in &tele_failed {
+        println!("  {f}");
+    }
     if neg {
         assert!(same < pushes + pops - refused, "the control parts nothing");
+        assert!(tele == 0 || tele_same < tele, "the teleport's control parts nothing");
     } else {
         assert!(pushes + pops > 0, "no suspended push or pop in the records");
         assert_eq!(same + refused, pushes + pops);
+        assert!(tele > 0, "no pop with its push's matrix");
+        assert_eq!(tele_same, tele, "the teleports");
     }
 }

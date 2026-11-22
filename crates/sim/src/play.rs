@@ -343,6 +343,33 @@ pub struct Start {
     pub moved: bool,
 }
 
+/// (lane aibody10) CEntity::TeleportTo(const CMatrix *m)'s place and turn: UpdatePosW (m's row 3) and
+/// `m->ToQuat(&m_quat); m_quat.Normalize()` (rows 0-2 the rotation, as CQuat::ToMatrix writes them).
+pub fn teleport_place(m: &[f32; 16]) -> (P, Quat) {
+    let r = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]];
+    ([m[12], m[13], m[14]], Quat::from_matrix(&r).normalize())
+}
+
+/// (lane aibody10) `CNode::BuildMTW(m)` for a node whose parent is the world (type 6: a SEAL's node), `m` the
+/// unit matrix first (CAiSSuspended::OnSignal(0)): `m.Multiply(GetMatrix(), &m)` -- sceVu0MulMatrix(m, node, unit),
+/// each row of the unit taking the node's rows in turn (`acc = node[0] * u.x; acc += node[1] * u.y; ..`). The values
+/// are the node's, but a -0 the node holds comes out +0 unless every row's word in its column is negative (the
+/// other rows' `x * +0` added): the woken SEAL's quaternion is ToQuat of THIS (s17-meetC: x, z +0, not -0).
+pub fn build_mtw_world(node: &[f32; 16]) -> [f32; 16] {
+    let mut o = [0.0f32; 16];
+    for i in 0..4 {
+        let u = |k: usize| if k == i { 1.0f32 } else { 0.0 };
+        for j in 0..4 {
+            let mut acc = node[j] * u(0);
+            acc += node[4 + j] * u(1);
+            acc += node[8 + j] * u(2);
+            acc += node[12 + j] * u(3);
+            o[4 * i + j] = acc;
+        }
+    }
+    o
+}
+
 /// (lane pplayer6) The gate as the mission start leaves it, computed: CSealCtrl's constructor
 /// (`m_menustate` stateNone, `m_input_enabled` true), CZSealBody's (`m_eb8` 0 -- only the turret's
 /// mount sets it, not written here --, `m_zoomval` 500, `m_zoomstate` third person), the kit's zoom
@@ -1266,6 +1293,26 @@ impl Player {
     /// pworld's `client::mzfree`). CSealCtrl::OnMissionEnd's clear is the mission's end (not run here).
     pub fn player_controls(&mut self, off: bool) {
         self.gate.input_enabled = !off;
+    }
+
+    /// (lane aibody10) `CZSealBody::TeleportTo(const CMatrix *m)` (seal.cpp 0x546CF0) on the body's words:
+    /// ResetAltitude(m's y) -- `m_alt` and bit 8 (the ground probe asked: every SEAL's here); `m_last_altitude` at
+    /// m's place, the normal up, no polygon or node (as LoadVehicle's TeleportTo leaves it in [`Player::created`]);
+    /// the snake path's points cleared (func_00525200: the caller's, an AI master's `m_snakePath`);
+    /// CEntity::TeleportTo (ent_main.cpp): m_velW, m_velM, m_velR, m_next_velw zeroed (m_velR / m_next_velw are
+    /// the tick's own, recomputed before read), `m_quat = m->ToQuat().Normalize()`, m_next_quat, the node at m
+    /// (here the node is rebuilt from `m_quat` and `m_posW`: [`Player::node_matrix`]), UpdatePosW (m's place),
+    /// UpdateAiMapLoc (the caller's cells read `pos`). Not a player: the camera's regions untouched.
+    pub fn teleport_to(&mut self, m: &[f32; 16]) {
+        let (pos, quat) = teleport_place(m);
+        self.body.fall.m_alt = pos[1];
+        self.alt = Ground { pos, norm: [0.0, 1.0, 0.0], flags: 0, region: u32::MAX };
+        self.vel_w = [0.0; 3];
+        self.body.fall.vel_w = [0.0; 3];
+        self.body.vel_m = [0.0; 3];
+        self.quat = quat;
+        self.ps.quat = Some(quat);
+        self.pos = pos;
     }
 
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
