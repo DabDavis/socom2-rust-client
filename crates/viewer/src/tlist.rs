@@ -84,8 +84,9 @@ pub(crate) struct Live {
     pub attack_nobody: usize,
     /// (lane ai18) the let-go's effects on the body not applied here (sticky, said by the bench)
     pub attack_unapplied: std::collections::BTreeSet<String>,
-    /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go)
-    pub attack_counts_gate: [usize; 1],
+    /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go); (lane ai20) the cone tested, the
+    /// cone failed (the trigger let go), the tail run
+    pub attack_counts_gate: [usize; 4],
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -124,6 +125,21 @@ pub(crate) struct AttackIn<'a> {
     /// (lane ai19) the AI maps: `AiMaps.GetRegionTypeContainer(6, m_mapLocValid)` over the cell they give the AI's place
     /// in the list this frame (off the maps m_mapLocValid is the last cell it held: not carried, refused)
     pub maps: Option<&'a sim::aimap::AiMaps>,
+    /// (lane ai20) the controller's goal (`Ctl::goal`, a copy the caller writes back): the let-go's ClearGoal(GOAL_SHOOT),
+    /// the cone's SetGoalDir(4)
+    pub goal: Option<&'a mut sim::goal::Goal>,
+    /// (lane ai20) the AI's facing: its node matrix's `-m[2][0], -m[2][2]` (None: the body not posed)
+    pub face: Option<[f32; 2]>,
+    /// (lane ai20) a census SEAL's GetTargetPosW (its spinehi part through its node), m_velW and m_state
+    pub spot: Option<&'a mut dyn FnMut(usize) -> Result<([f32; 3], [f32; 3], u32), String>>,
+    /// (lane ai20) func_0055F0A0's spread inputs: data_0064FE60[data_0066AFD8][0] (the difficulty row's first figure)
+    pub row0: Option<f32>,
+    /// (lane ai20) GetAccuracyFactor's m_d4 (m_aiParams.accuracy: the merged params, or ai::PARAM_ACCURACY's) and m_70c
+    /// (m_dicipline's value: the constructor's 1, goal 1 -- DecayTick keeps it there -- until OnWeaponHit, OnStunDamage
+    /// or a shot of AttackTick's multiplies it: then refused)
+    pub acc: Result<(f32, f32), String>,
+    /// (lane ai20) an item's muzzle velocity (ZWEAPON's: CZWeapon::GetMuzzleVelocity, LeadTargetG's shot speed)
+    pub muzzle: Option<&'a dyn Fn(u8) -> Option<f32>>,
 }
 
 /// (lane aibody4) The AI's own target: CAiTarget's words ([`sim::target::Target`]) and its aim bits (func_0060A6A0's
@@ -653,7 +669,12 @@ impl Live {
                     t.roll(&mut G(i.rand));
                     self.attack.get_mut(&census).unwrap().tr = t;
                     kit.set_trigger(false);
-                    self.attack_unapplied.insert("func_00565B80's SetWeaponState and func_0060FA90(0) on the AI body, ClearGoal(GOAL_SHOOT)".into());
+                    // (lane ai20) ClearGoal(GOAL_SHOOT) on the controller's carried goal
+                    match i.goal.as_deref_mut() {
+                        Some(g) => sim::goal::clear_goal(g, 4),
+                        None => return Err("func_00565B80's ClearGoal(GOAL_SHOOT): the controller's goal not handed".into()),
+                    }
+                    self.attack_unapplied.insert("func_00565B80's SetWeaponState and func_0060FA90(0) on the AI body".into());
                     self.attack_counts[1] += 1;
                     Ok(false)
                 }
@@ -750,8 +771,88 @@ impl Live {
         if !(a5c8 < 3.0) {
             return Err("the grenade callout's block may run (m_5c8 at 3 or more): m_770's other writer, SensorPreTick's callout, not live".into());
         }
-        let _ = census;
-        Err("SetGoalDir(4)'s cone: the controller's goal kind not carried live (a goal of a higher kind refuses the direction)".into())
+        // (lane ai20) SetGoalDir(4, the own target's m_pos): refused (dot 1) under a goal of a higher kind --
+        // `Ctl::goal_above4`, held by goalkind_record -- else the facing's dot with the flattened direction; under the
+        // cone (LerpW(data_00650288, data_00650280, data_00650290)) the trigger let go
+        let above = ctl.goal_above4()?;
+        let face = i.face.ok_or("SetGoalDir(4): the AI's facing (its node: the body not posed)")?;
+        let g = i.goal.as_deref_mut().ok_or("SetGoalDir(4): the controller's goal not handed")?;
+        let dot = if above { 1.0 } else { sim::goal::set_goal_dir(g, 4, Some(tg.vec), false, face) };
+        self.attack_counts_gate[1] += 1;
+        if dot < k.cone {
+            kit.set_trigger(false);
+            self.attack_counts_gate[2] += 1;
+            return Ok(false);
+        }
+        self.attack_counts_gate[3] += 1;
+        self.attack_tail_live(census, i, kit, tg)
+    }
+
+    /// (lane ai20) AttackTick's tail live (`sim::aifire::attack_tail`, held by aiattack_record / aifire_record): `m_fire`
+    /// carried per AI ([`Attack::fire`]) with the trigger words, func_0055F3B0's setup on the own target's
+    /// GetTargetPosW and m_velW, the item and its fire mode; func_0055F0A0 (when the timer had passed m_748) from the
+    /// AI's own GetTargetPosW and m_velW with the item's muzzle velocity and its spread (the weapon's AI accuracy at
+    /// the straight shot's distance, the difficulty row, the target down, GetAccuracyFactor: m_aiParams.accuracy, the
+    /// AI's stance and m_velW, m_dicipline's 1 -- refused once it may have moved); FireWhenReady refused by name (SetAimPointW on the AI
+    /// body, func_005DEE90, SetWeaponState(1)'s weapon state, CanFire); a held aim (0x4000000) past 3 s rolled on the
+    /// game's stream; the trigger let go and the aim dropped when the aim is not ok; the timer run out:
+    /// func_00565D30 refused; WillFireWeapon with the trigger up (0 or 3: the burst count cleared, no shot), with it
+    /// down refused (the weapon-up Weight and CanFire on the AI body).
+    fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, kit: &mut sim::kit::Kit, tg: sim::target::Tg) -> Result<bool, String> {
+        let tc = self.census_of(tg.ent).ok_or("the tail: the own target a turret (its GetTargetPosW)")?;
+        let spot = i.spot.as_mut().ok_or("the tail: the bodies' spots not handed")?;
+        let (tp, tv, tstate) = spot(tc).map_err(|e| format!("the tail: the target's GetTargetPosW / m_velW: {e}"))?;
+        let (from, fv, stance) = spot(census).map_err(|e| format!("the tail: the AI's GetTargetPosW / m_velW: {e}"))?;
+        let w = kit.cur().ok_or("the tail: the item in hand")?;
+        let mode = kit.fire_modes.get(kit.selected.max(0) as usize).copied().ok_or("the tail: the item's fire mode")?;
+        let muzzle = i.muzzle.and_then(|m| m(w.id)).ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
+        let a = self.attack.get_mut(&census).ok_or("the tail: the AI's trigger words")?;
+        let (mut fire, mut tr) = (a.fire, a.tr);
+        // func_0055F0A0's spread at the distance its straight shot will find (the same setup and shot on a copy: m_dist
+        // is the straight shot's); AI state 4 (DEPLOY on top) takes accuracy 1; the target down (its m_state 2) halves
+        // the row's figure; the factor GetAccuracyFactor's (m_d4, the stance, moving past 25, m_70c)
+        let spread = {
+            let mut q = fire;
+            let ok = q.flags & 0x4000000 == 0
+                && sim::aifire::setup(&mut q, w.id, mode, tp, tv, 6)
+                && q.flags & 0xE0000 == 0
+                && sim::aifire::straight(&mut q, from, fv, muzzle).is_ok();
+            if ok {
+                let deploy = i.states.as_ref().and_then(|s| s.first()).is_some_and(|s| s.0 == 4);
+                let (d4, m70c) = i.acc.clone().map_err(|e| format!("the tail's spread: GetAccuracyFactor -- {e}"))?;
+                Some(sim::aifire::SpreadIn {
+                    weapon_acc: if deploy { 1.0 } else { w.ai_accuracy(q.dist, false) },
+                    row: i.row0.ok_or("the tail's spread: data_0064FE60 (the difficulty table) not read")?,
+                    navy: false,
+                    target_down: tstate == 2,
+                    acc_factor: sim::aifire::accuracy_factor(d4, stance as u8, fv, m70c),
+                })
+            } else {
+                None
+            }
+        };
+        let ti = sim::aifire::TailIn { dt: i.dt, target_pos: tp, target_vel: tv, item: w.id, fire_mode: mode, from, from_vel: fv, muzzle, spread };
+        let rand = &mut *i.rand;
+        let mut roll = |t: &mut sim::airand::Trigger| t.roll(&mut G(&mut *rand));
+        let mut ready = |_: &mut sim::aifire::FireParams| -> Result<bool, &'static str> {
+            Err("FireWhenReady: SetAimPointW on the AI body (func_0060FA90), func_005DEE90 and SetWeaponState(1)'s state, CanFire -- not wired")
+        };
+        let o = sim::aifire::attack_tail(&mut fire, &mut tr, &ti, &mut roll, &mut ready)?;
+        let a = self.attack.get_mut(&census).unwrap();
+        a.fire = fire;
+        a.tr = tr;
+        kit.set_trigger(o.trigger);
+        if o.dropped {
+            self.attack_unapplied.insert("the tail's DropAim: the AI body's aim (SetAimPointW) not run".into());
+        }
+        if o.timer_out {
+            return Err("the tail's timer out: func_00565D30 (the weapon's re-choice) not live".into());
+        }
+        // WillFireWeapon: with the trigger up no shot (the burst count cleared); down refused
+        if kit.trigger == 0 || kit.trigger == 3 {
+            return kit.will_fire_gate(0.0, false, &mut |_| Err("CanFire")).map_err(|e| e.to_string());
+        }
+        Err("WillFireWeapon with the trigger down: the weapon-up Weight and CanFire on the AI body not wired".into())
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).

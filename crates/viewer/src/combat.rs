@@ -52,6 +52,8 @@ pub struct Noise {
 pub struct Combat {
     /// Per free-walk SEAL (its index there): its health, `None` for the player or a SEAL with no body.
     victims: Vec<Option<(Victim, usize)>>,
+    /// (lane ai20) the victims a round has hit (by free-walk index): an AI's OnWeaponHit multiplies its m_dicipline
+    pub hit: std::collections::BTreeSet<usize>,
     weapons: std::collections::HashMap<u8, Option<WeaponK>>,
     wr: Option<gamez::rdr::Value>,
     scale: f32,
@@ -155,6 +157,7 @@ impl Combat {
         eprintln!("[combat] the player as a target: {player_idx:?}");
         Combat {
             victims,
+            hit: Default::default(),
             weapons: Default::default(),
             wr,
             scale,
@@ -421,6 +424,7 @@ impl Combat {
                     );
                     continue;
                 };
+                self.hit.insert(i);
                 let (v, _) = self.victims[i].as_mut().unwrap();
                 let shot = damage::Shot {
                     shooter,
@@ -521,6 +525,15 @@ impl Combat {
             " -- combat: {} rounds, {} hits, kills {:?}; the aim unperturbed for {} rounds (SetCurAccuracy's inputs missing)",
             self.rounds, self.hits, self.kills, self.unperturbed
         )
+    }
+
+    /// (lane ai20) An item's muzzle velocity as the rounds take it (ZWEAPON's, through the same reader as
+    /// [`Combat::queue_round`]); None: no entry.
+    pub fn muzzle(&self, item: u8) -> Option<f32> {
+        match self.weapons.get(&item) {
+            Some(k) => k.map(|k| k.muzzle),
+            None => WeaponK::read(self.wr.as_ref()?, item, self.scale).map(|k| k.muzzle),
+        }
     }
 
     /// The living AI SEALs' places (the pad's aim), by free-walk index.
