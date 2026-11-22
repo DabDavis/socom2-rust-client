@@ -1,0 +1,359 @@
+//! Lane ai16: an AI SEAL's shot -- from its decision to its round's direction -- written from the decomp's
+//! `zseal/seal_ai.cpp` (CSealCtrlAi::AttackTick's firing path, OVL2 0x563E10: the spray func_005659E0, the fire
+//! parameters func_0055F3B0, their working-out func_0055F0A0 with its straight shot func_0055ECC0, FireWhenReady
+//! 0x563BD0), `zkit/seal_kit.cpp` (CZKit's fire frame for an AI: the direction in the body's frame,
+//! CSealCtrlAi::PerturbAimVector 0x5C9250, GetAccuracyFactor 0x5C9270) and `ai/ai_target.cpp`
+//! (CAiTarget::ModifyAimDir, OVL2 0x60A000).
+//!
+//! What a shot is made of: the kit's fire takes the aim point less the fire position, normalised and turned
+//! into the body's frame by the conjugate of `m_quat` -- when the aim point is valid and the weapon-up's zoom
+//! past 0.9 (or the body in state 2) -- else, for an AI, `m_aim_dir` (`m_1440`, already the body's frame: a spray's
+//! `SetAimDirR(unit_nz)`); then ModifyAimDir on the AI's own target: while the target's count `m_40` lasts it is
+//! counted down and the shot thrown WIDE (`Rfloat(-25, 25)` across and `Rfloat(-12.5, -25)` down, over the range);
+//! else the accuracy (`m_fire.m_spread`, 0 in a spray) saturated -- 1 no noise, any other two draws of
+//! `Rfloat(-10, 10)` scaled by the inaccuracy over the range; the noise added, normalised, turned back by `m_quat`.
+//! A target's count is set to `m_44` (ceil of a tuning times the difficulty) each time it comes into sight
+//! (OnSetVisible) and by a spray (func_0060A2D0): the first shots at a newly seen enemy go wide by design.
+//!
+//! Refused (`Err`), never guessed: a turret's fire (`m_eb8`), a lobbed shot (flag 0x20000: the arc), a throw
+//! (0x40000: ComputeThrowFireParams), a rocket (0x80000 aims from the body's place: written, the trigger's
+//! double let-go returned).
+use crate::accuracy::normalize;
+use crate::body::{Quat, Vu0};
+
+type R<T> = Result<T, &'static str>;
+type P = [f32; 3];
+
+/// `Rfloat(min, max)`'s value (zkit.h: `min + (max - min) * 4.656613e-10f * rand()`, the range zero: no draw).
+pub fn rfloat(min: f32, max: f32, draw: &mut dyn FnMut() -> i32) -> f32 {
+    let range = max - min;
+    if range == 0.0 {
+        return min;
+    }
+    let r = 4.656613e-10f32 * draw() as f32;
+    min + range * r
+}
+
+/// The parts of the AI's own target (`CAiTarget`, the controller's 0x67C) the aim reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AimTarget {
+    /// CTarget::m_distSq (0x10), m_dist (0x14), m_flags (0x2c: bit 0 the range computed)
+    pub dist_sq: f32,
+    pub dist: f32,
+    pub flags: u32,
+    /// the wide shots left (0x40) and their count when the target comes into sight (0x44)
+    pub n40: i32,
+    pub n44: i32,
+    /// m_aim_noise (0x34)
+    pub noise: P,
+}
+
+impl AimTarget {
+    /// CTarget::GetRange: worked out on first use.
+    pub fn range(&mut self) -> f32 {
+        if self.flags & 1 == 0 {
+            self.dist = self.dist_sq.sqrt();
+            self.flags |= 1;
+        }
+        self.dist
+    }
+}
+
+/// CAiTarget::ModifyAimDir (OVL2 0x60A000): the noise worked out (see the module) and added, normalised. The
+/// angle (aiAccuracyAngle) is passed and never read.
+pub fn modify_aim_dir(t: &mut AimTarget, v: P, accuracy: f32, draw: &mut dyn FnMut() -> i32) -> P {
+    let range = t.range();
+    if t.n40 <= 0 {
+        let acc = accuracy.clamp(0.0, 1.0);
+        let acc = if accuracy.is_nan() { accuracy } else { acc };
+        if acc == 1.0 {
+            t.noise = [0.0; 3];
+        } else if range > 0.0 {
+            let x = (1.0 - acc) * rfloat(-10.0, 10.0, draw) / range;
+            let y = (1.0 - acc) * rfloat(-10.0, 10.0, draw) / range;
+            t.noise = [x, y, 0.0];
+        }
+    } else {
+        t.n40 -= 1;
+        if range > 0.0 {
+            let x = rfloat(-25.0, 25.0, draw) / range;
+            let y = rfloat(-25.0 * 0.5, -25.0, draw) / range;
+            t.noise = [x, y, 0.0];
+        }
+    }
+    let s = [v[0] + t.noise[0], v[1] + t.noise[1], v[2] + t.noise[2]];
+    normalize(s)
+}
+
+/// Where CZKit's fire frame takes an AI's direction from (seal_kit.cpp's fire, no turret).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DirSrc {
+    /// the aim point (`m_1458`) less the fire position, normalised, turned into the body's frame
+    Point(P),
+    /// `m_aim_dir` (`m_1440`), the body's frame already
+    DirM(P),
+}
+
+/// The fire frame's choice: the aim point valid and (the zoom past 0.9 or the body in state 2) -- else an AI's
+/// `m_aim_dir`. A turret (`m_eb8`) refused.
+pub fn dir_src(aim_point_valid: bool, zoom: f32, state: u32, aim_point: P, aim_dir: P, turret: bool) -> R<DirSrc> {
+    if turret {
+        return Err("a turret's fire (m_eb8: Virtual60/68, not written)");
+    }
+    Ok(if aim_point_valid && (zoom > 0.9 || state == 2) { DirSrc::Point(aim_point) } else { DirSrc::DirM(aim_dir) })
+}
+
+/// An AI's round's direction (CZKit's fire frame for an AI, one projectile): the body's-frame direction, thrown off
+/// by CSealCtrlAi::PerturbAimVector (`m_target.ModifyAimDir(v, m_fire.m_spread, aiAccuracyAngle)`), turned back by
+/// `m_quat` on VU0. Returns (the body's-frame direction before the noise, the world direction).
+pub fn fire_dir(
+    vu0: &mut Vu0,
+    quat: &Quat,
+    src: DirSrc,
+    fp: P,
+    t: &mut AimTarget,
+    spread: f32,
+    draw: &mut dyn FnMut() -> i32,
+) -> R<(P, P)> {
+    let local = match src {
+        DirSrc::Point(pt) => {
+            let v = normalize([pt[0] - fp[0], pt[1] - fp[1], pt[2] - fp[2]]);
+            let q = quat.0;
+            let c = Quat([-q[0], -q[1], -q[2], q[3]]);
+            vu0.apply(&c, v).ok_or("CQuat::Apply's VU0 run")?
+        }
+        DirSrc::DirM(d) => d,
+    };
+    let p = modify_aim_dir(t, local, spread, draw);
+    let w = vu0.apply(quat, p).ok_or("CQuat::Apply's VU0 run")?;
+    Ok((local, w))
+}
+
+/// What func_005659E0 (the spray kept up) did to the controller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spray {
+    /// it fired (AttackTick returns WillFireWeapon then)
+    pub fired: bool,
+    /// m_spraytimer after
+    pub timer: f32,
+}
+
+/// func_005659E0 (OVL2 0x5659E0): none for a Navy SEAL or with the timer out; the item in hand empty stops it;
+/// else the timer run down by dT (stopped at 0), and -- the caller's effects when `fired` -- `m_fire.m_spread` 0,
+/// the target's wide count reset (func_0060A2D0: `m_40 = m_44`), the kit on AUTOFIRE, SetTrigger(true, 0).
+pub fn spray(navy: bool, timer: f32, cur_item_has_ammo: bool, dt: f32) -> Spray {
+    if navy || !(timer > 0.0) {
+        return Spray { fired: false, timer };
+    }
+    if !cur_item_has_ammo {
+        return Spray { fired: false, timer: 0.0 };
+    }
+    let mut t = timer - dt;
+    if t <= 0.0 {
+        t = 0.0;
+    }
+    Spray { fired: true, timer: t }
+}
+
+/// AI_FIREPARAMS' flags and the members the shot reads (zseal.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FireParams {
+    pub flags: u32,
+    pub item: u8,
+    pub target_pos: P,
+    pub target_vel: P,
+    pub look_dir_w: P,
+    pub aim_point_w: P,
+    pub aim_dir_m: P,
+    pub timeout: f32,
+    pub dist: f32,
+    pub spread: f32,
+    pub delay: f32,
+}
+
+fn launcher_id(id: u8) -> bool {
+    (121..=128).contains(&id)
+}
+fn rocket_id(id: u8) -> bool {
+    matches!(id, 151..=153)
+}
+fn automatic_id(id: u8) -> bool {
+    matches!(id, 142 | 143 | 171..=179)
+}
+
+/// func_0055F3B0 (OVL2 0x55F3B0): the fire parameters set up from the kit for a target, unless flag 0x4000000 holds
+/// them -- reset (the fields this module carries zeroed), the item, the target's spot and velocity, `flags | 0x10000`;
+/// a launcher 0x60000 + 0x40 with a 0.5 s delay, a rocket 0x80000, an automatic on a fire mode past 3 0x20000 + 0x40
+/// with the delay. Whether it set them up.
+pub fn setup(p: &mut FireParams, item: u8, fire_mode: i32, pos: P, vel: P, flags: u32) -> bool {
+    if p.flags & 0x4000000 != 0 {
+        return false;
+    }
+    *p = FireParams { item, target_pos: pos, target_vel: vel, flags: flags | 0x10000, ..FireParams::default() };
+    if launcher_id(item) {
+        p.flags |= 0x60000;
+        p.delay = 0.5;
+        p.flags |= 0x40;
+    } else if rocket_id(item) {
+        p.flags |= 0x80000;
+    } else if automatic_id(item) && fire_mode > 3 {
+        p.flags |= 0x20000;
+        p.delay = 0.5;
+        p.flags |= 0x40;
+    }
+    true
+}
+
+/// func_0055ECC0's straight shot (OVL2 0x55ECC0, flag 0x20000 clear): from the SEAL's target spot (`GetTargetPosW`)
+/// at the target's spot -- led under flag 2 (CAi::LeadTargetG: refused) --, the look along it, the aim point the
+/// spot, the model's aim down -z, flags 0xC00000 then 0x1000000 (item 11: 0x2000000 set, 0x800000 cleared), the
+/// distance. A lob (0x20000) refused.
+pub fn straight(p: &mut FireParams, from: P) -> R<bool> {
+    if p.flags & 2 != 0 {
+        return Err("func_0055ECC0's lead (CAi::LeadTargetG, flag 2: not written)");
+    }
+    if p.flags & 0x20000 != 0 {
+        return Err("func_0055ECC0's lob (flag 0x20000: the arc, not written)");
+    }
+    let target = p.target_pos;
+    let d = [target[0] - from[0], target[1] - from[1], target[2] - from[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dn = if len != 0.0 {
+        let inv = 1.0f32 / len;
+        [d[0] * inv, d[1] * inv, d[2] * inv]
+    } else {
+        d
+    };
+    p.aim_point_w = target;
+    p.look_dir_w = dn;
+    p.aim_dir_m = [0.0, 0.0, -1.0];
+    p.flags |= 0xC00000;
+    p.dist = len;
+    p.flags |= 0x1000000;
+    if p.item == 11 {
+        p.flags = (p.flags & !0x800000) | 0x2000000;
+    }
+    Ok(true)
+}
+
+/// What func_0055F0A0's spread reads: the weapon's accuracy at the distance (CAiWepHint::GetWeaponAccuracy, or 1
+/// in AI state 4), the row's first figure (`data_0064FE60[difficulty][0]`; a Navy SEAL's 1.5), the target's SEAL
+/// down (state 2: halved, not for a Navy SEAL), GetAccuracyFactor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpreadIn {
+    pub weapon_acc: f32,
+    pub row: f32,
+    pub navy: bool,
+    pub target_down: bool,
+    pub acc_factor: f32,
+}
+
+/// func_0055F0A0's spread: `f * (acc * GetAccuracyFactor())` held to [0, 1], acc held to [0.25, 1] first.
+pub fn spread(i: &SpreadIn) -> f32 {
+    let acc = i.weapon_acc.clamp(0.25, 1.0);
+    let mut f = if i.navy { 1.5 } else { i.row };
+    if !i.navy && i.target_down {
+        f *= 0.5;
+    }
+    (f * (acc * i.acc_factor)).clamp(0.0, 1.0)
+}
+
+/// CSealCtrlAi::GetAccuracyFactor (OVL2 0x5C9270): `m_d4`, x1.25 crouched, x1.5 prone, x0.7 moving faster than 25
+/// (`ai::is_moving(velW, 625)`: the squared speed past 625), x `m_70c`. Stance: 0 stand, 1 crouch, 2 prone.
+pub fn accuracy_factor(d4: f32, stance: u8, vel_w: P, m70c: f32) -> f32 {
+    let mut f = d4;
+    match stance {
+        2 => f *= 1.5,
+        1 => f *= 1.25,
+        _ => {}
+    }
+    if vel_w[0] * vel_w[0] + vel_w[1] * vel_w[1] + vel_w[2] * vel_w[2] > 625.0 {
+        f *= 0.7;
+    }
+    f * m70c
+}
+
+/// func_0055F0A0 (OVL2 0x55F0A0) on a held-off shot (flag 0x4000000 clear): the straight shot worked out, flag
+/// 0x200000 set and the timeout cleared, the spread; whether 0x200000 is on. `from` the SEAL's GetTargetPosW.
+pub fn work_out(p: &mut FireParams, from: P, si: Option<&SpreadIn>) -> R<bool> {
+    if p.flags & 0x4000000 == 0 {
+        if p.flags & 0x40000 != 0 {
+            return Err("func_0055F0A0's throw (ComputeThrowFireParams: not written)");
+        }
+        if p.flags & 0x80000 != 0 {
+            return Err("func_0055F0A0's rocket (func_0055EBE0 with the trigger let go twice: not wired)");
+        }
+        if straight(p, from)? {
+            if p.flags & 0x2000000 != 0 && p.look_dir_w[1] != 0.0 {
+                p.look_dir_w[1] = 0.0;
+                let l = (p.look_dir_w[0] * p.look_dir_w[0] + p.look_dir_w[2] * p.look_dir_w[2]).sqrt();
+                if l != 0.0 {
+                    let inv = 1.0 / l;
+                    p.look_dir_w[0] *= inv;
+                    p.look_dir_w[2] *= inv;
+                }
+            }
+            p.flags |= 0x200000;
+            p.timeout = 0.0;
+            p.spread = spread(si.ok_or("func_0055F0A0's spread (the weapon's AI accuracy, the difficulty row)")?);
+        }
+    }
+    Ok(p.flags & 0x200000 != 0)
+}
+
+/// What FireWhenReady (OVL2 0x563BD0) reads besides the parameters, each its callee's answer: the body's facing
+/// along the look (`-m_matrix[2] . look`, flag 0x2000000), CanFire(true, true), ai::CheckLineOfFire (8 of slack,
+/// flag 0x800000), the aim set (func_0060F9F0 under 0x100000, func_0060FA90 under 0x400000), the aim's dot
+/// (func_0060F9B0) and the weapon's state after SetWeaponState(1) (flag 0x1000000).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadyIn {
+    pub facing_dot: f32,
+    pub can_fire: bool,
+    pub line_of_fire: bool,
+    pub aim_set: bool,
+    pub aim_dot: f32,
+    pub weapon_state: u32,
+}
+
+/// FireWhenReady: the time run up; the facing within acos 0.92 under 0x2000000; CanFire and the line of fire; the
+/// aim set by its flag (neither: the two aim flags dropped, the time restarted, no shot); under 0x1000000 the aim
+/// within acos 0.98 with the weapon's state 1; under 0x40 the delay run down first. Whether to fire.
+pub fn fire_when_ready(p: &mut FireParams, i: &ReadyIn, dt: f32) -> bool {
+    p.timeout += dt;
+    if p.flags & 0x2000000 != 0 && i.facing_dot < 0.92 {
+        return false;
+    }
+    let mut fire = i.can_fire && (p.flags & 0x800000 == 0 || i.line_of_fire);
+    if fire {
+        if p.flags & 0x100000 != 0 || p.flags & 0x400000 != 0 {
+            fire = i.aim_set;
+        } else {
+            p.flags &= !0x4200000;
+            p.timeout = 0.0;
+            fire = false;
+        }
+        if fire && p.flags & 0x1000000 != 0 {
+            fire = i.aim_dot > 0.98 && i.weapon_state == 1;
+        }
+        if fire && p.flags & 0x40 != 0 {
+            p.delay -= dt;
+            fire = p.delay <= 0.0;
+        }
+    }
+    fire
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_count_runs_down() {
+        let mut t = AimTarget { dist_sq: 100.0, n40: 1, n44: 1, ..Default::default() };
+        let mut d = || 1 << 30;
+        let v = modify_aim_dir(&mut t, [0.0, 0.0, -1.0], 0.0, &mut d);
+        assert_eq!(t.n40, 0);
+        assert!(v[1] < 0.0, "a wide shot drops");
+        assert_eq!(t.range(), 10.0);
+    }
+}
