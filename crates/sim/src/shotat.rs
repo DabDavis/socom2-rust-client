@@ -357,3 +357,76 @@ impl Consts {
         Some(Consts { push: f(0x0064_FDE8)?, moves: f(0x0064_FF60)? })
     }
 }
+
+/// Lane ai16: the under-fire words (CSealCtrlAi: `m_underfire` a CAiDecay at 0x4c8, `m_724` the shooter's spot, `m_730`
+/// its id) and the courage func_00572240 narrows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UnderFire {
+    pub underfire: crate::aware::Decay,
+    pub pos: [f32; 3],
+    pub shooter: Option<u32>,
+    pub courage: f32,
+}
+
+/// Lane ai16: func_00572240's and Tick's OVL2 data -- data_0064FDD8 (the default amount), data_0064FDF0 (the courage's
+/// factor), data_0064FE48 (the fixed courage, left alone), data_00650058 (m_underfire's decay rate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnderK {
+    pub amount: f32,
+    pub courage_k: f32,
+    pub courage_fixed: f32,
+    pub rate: f32,
+}
+
+impl UnderK {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<UnderK> {
+        let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+        Some(UnderK { amount: f(0x0064_FDD8)?, courage_k: f(0x0064_FDF0)?, courage_fixed: f(0x0064_FE48)?, rate: f(0x0065_0058)? })
+    }
+}
+
+/// HandleEvent's AIE_WEPHIT arm (ai/seal_aievent.cpp, OVL2 0x5F95D0): a hit by anyone not a comrade, its point seen
+/// (`AiMaps.CanSeePoint(m_posW, ev.m_pos, ev.m_rangeSq * theMission+0x174)`), taken by func_00572240 with the event's
+/// owner -- the answer `taken`. The arms before the switch (the event's order, the maps, a visible one's cone and chance,
+/// Virtual34) are the caller's.
+pub fn wephit(u: &mut UnderFire, k: &UnderK, comrade: bool, can_see: bool, owner: Option<(u32, [f32; 3])>) -> bool {
+    if comrade || !can_see {
+        return false;
+    }
+    take(u, k, owner, 0.0);
+    true
+}
+
+/// func_00572240 (OVL2 0x572240): an alert taken in -- no entity, nothing; the amount (0: data_0064FDD8) added to
+/// m_underfire's value, m_724 the alert's GetTargetPosW, m_730 its id, the courage narrowed unless it is the fixed one.
+/// The group's Abort (GetGroup) is the caller's.
+pub fn take(u: &mut UnderFire, k: &UnderK, alert: Option<(u32, [f32; 3])>, amount: f32) {
+    let Some((id, pos)) = alert else { return };
+    let amount = if amount == 0.0 { k.amount } else { amount };
+    u.underfire.value += amount;
+    u.pos = pos;
+    u.shooter = Some(id);
+    if k.courage_fixed != u.courage {
+        u.courage *= k.courage_k;
+    }
+}
+
+/// What CSealCtrlAi::Tick does with m_underfire after func_00561B90 (seal_ai.cpp): past data_0064FDE8 and not already
+/// shot at, SHOTAT pushed (its m_5c the shooter's spot, the order sound 13 at 0.15) -- or, refused, SetAiAware(DIRECTION,
+/// m_724) and the words cleared; later in the tick DecayTick(&m_underfire, data_00650058, dT).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnderTick {
+    None,
+    Push([f32; 3]),
+}
+
+pub fn under_tick(u: &UnderFire, push_at: f32, shot_at_on_top: bool) -> UnderTick {
+    if !(u.underfire.value <= push_at) && !shot_at_on_top { UnderTick::Push(u.pos) } else { UnderTick::None }
+}
+
+/// The push refused (PushAiState answered false): the words cleared (the awareness the caller's).
+pub fn under_refused(u: &mut UnderFire) {
+    u.underfire.value = 0.0;
+    u.underfire.goal = 0.0;
+    u.shooter = None;
+}
