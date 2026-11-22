@@ -132,6 +132,7 @@ impl Parts {
             SaveOverlay => self.save_overlay_parts(),
             NoWeapon => self.slots[WEAPON] = None,
             Unknown => return Err("a blend's callback taken from the record (its function not traced)"),
+            DropKit => return Err("the death's kit drop (func_005A0040's DropItem): not written"),
             FindPoints(_) => {}
             Hang(item, h) => {
                 let i = self.item_part(item)?;

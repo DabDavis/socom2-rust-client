@@ -184,6 +184,15 @@ pub struct Camera {
     pub see_note: Option<f32>,
     pub lens_hold: u8,
     pub pause_zoom: f32,
+    /// (lane pworld8) a mission film's kept zoom (hud_missioncams.cpp's `cur_camzoom`, 1 none).
+    pub film_zoom: f32,
+    /// (lane pworld9) HandleNewZoom's lens block's inputs, one per live zoom tick: whether the zoom state's echo
+    /// changed it (bZoomUp || bZoomDown) and the state -- the lens effects' anims are the walk's (client::mzfree::LensFx),
+    /// which takes them after its walk (the game's CameraZoom::Tick follows the scheduler).
+    pub lens_zoom: Vec<(bool, i8)>,
+    /// (lane pworld9) the pause menu's HoldLensFx(2) (true) / ReleaseLensFx(2) (false), in order: their lens anims are
+    /// the walk's.
+    pub lens_pause: Vec<bool>,
 }
 
 /// (lane pplayer10) The factors SeeFarther pushes the world camera's sight out by: night vision's
@@ -369,6 +378,9 @@ impl Camera {
             see_note: Some(0.0),
             lens_hold: 0,
             pause_zoom: 1.0,
+            film_zoom: 1.0,
+            lens_zoom: vec![],
+            lens_pause: vec![],
         }
     }
 
@@ -829,7 +841,37 @@ impl Camera {
             self.zoom.aspect = self.zoom.vid_aspect;
         }
         self.lens_hold |= 2;
+        self.lens_pause.push(true);
         self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pworld8) CZHudMissionCams::PlayCamera's camera: the zoom kept and set to 1 (`cur_camzoom`, when none is
+    /// kept), HoldLensFx(1): the hold taken, SeeFarther(false). Refused unless the video's aspect is 1 (as the pause's).
+    pub fn film_hold(&mut self) -> Result<(), &'static str> {
+        if self.zoom.vid_aspect != 1.0 {
+            return Err("the film's kept zoom (the camera's m_zoom) with a video aspect not 1");
+        }
+        if self.film_zoom == 1.0 {
+            self.film_zoom = self.zoom.aspect;
+            self.zoom.aspect = self.zoom.vid_aspect;
+        }
+        self.lens_hold |= 1;
+        self.see_farther = Some(0.0);
+        Ok(())
+    }
+
+    /// (lane pworld8) CleanupCamera's camera: the kept zoom set back, ReleaseLensFx(1) -- with no hold left,
+    /// SeeFarther as last noted (its RestoreLensFx and lens anims: the walk's, refused there).
+    pub fn film_release(&mut self) -> Result<(), &'static str> {
+        if self.film_zoom != 1.0 {
+            self.zoom.aspect = self.film_zoom * self.zoom.vid_aspect;
+            self.film_zoom = 1.0;
+        }
+        self.lens_hold ^= 1;
+        if self.lens_hold == 0 {
+            self.see_farther = self.see_note;
+        }
         Ok(())
     }
 
@@ -841,6 +883,7 @@ impl Camera {
             self.pause_zoom = 1.0;
         }
         self.lens_hold ^= 2;
+        self.lens_pause.push(false);
         if self.lens_hold == 0 {
             self.see_farther = self.see_note;
         }
@@ -867,6 +910,7 @@ impl Camera {
             zm.increment = 1e8;
             return;
         }
+        self.lens_zoom.push((up || down, z.state));
         let range = z.range;
         // HandleNewZoom's lens block on a change (also when no lens effect plays nor is held: the
         // lens effects' anims are not modelled, and re-run on the same state it adds the same --

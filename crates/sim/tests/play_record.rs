@@ -42,6 +42,11 @@ thread_local! {
     static SEE: std::cell::Cell<Option<sim::camera::SeeFactors>> = const { std::cell::Cell::new(None) };
     /// (lane pplayer10) The world camera's mid plane as LoadWorld leaves it (`play::world_mid_plane`).
     static MID: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// (lane hud4) The record's `[hd] K` lines by zVid's frame number: (dT, the inputs after ` in`, the
+    /// burst count) -- TickReticule's reads (dT >= 0) and each Recoil's line (dT -1).
+    static HDK: std::cell::RefCell<std::collections::HashMap<u32, Vec<(f32, sim::play::RetIn, i32)>>> = std::cell::RefCell::new(Default::default());
+    /// (lane hud4) The ret comparison's controls' counts (equal frames under each): GetStance(false), m_60 0.
+    static HDK_CTL: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     static CAMSET: std::cell::RefCell<Option<(f32, Option<[([f32; 3], [f32; 3]); 5]>, sim::body::Vu0, sim::body::Vu0)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -301,6 +306,7 @@ fn play_records() {
             continue;
         };
         let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        HDK.with(|h| *h.borrow_mut() = hd_k(&String::from_utf8_lossy(&log)));
         drop(log);
         let mut setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
         setup.kit_weapons = kit_weapons.clone();
@@ -489,6 +495,37 @@ fn play_records() {
 
 /// The frame's batch (the `[di]` B lines after phase line `seen`) of sets of type `ty`, without
 /// the player's own, and the place of the player's first among them.
+/// (lane hud4) The `[hd] K` lines (socom-port lane hud3's format: `... in <velM> <velR> <m_60> <airborne>
+/// <m_1350> <stance> <burst> <eb8>`), by frame.
+fn hd_k(log: &str) -> std::collections::HashMap<u32, Vec<(f32, sim::play::RetIn, i32)>> {
+    let mut out: std::collections::HashMap<u32, Vec<_>> = Default::default();
+    let h = |x: &str| record::hexf(x).unwrap_or(f32::NAN);
+    for l in log.lines() {
+        let Some(r) = l.strip_prefix("[hd] K ") else { continue };
+        let t: Vec<&str> = r.split_ascii_whitespace().collect();
+        let Some(i) = t.iter().position(|x| *x == "in") else { continue };
+        if t.len() < i + 15 || t[i + 14] != "0" {
+            continue;
+        }
+        let g = |k: usize| h(t[i + k]);
+        let ri = sim::play::RetIn {
+            vel_m: [g(1), g(2), g(3)],
+            vel_r: [g(4), g(5), g(6)],
+            m_60: g(7),
+            airborne: t[i + 8] == "1",
+            m_1350: [g(9), g(10), g(11)],
+            stance: t[i + 12].parse().unwrap_or(-9),
+        };
+        out.entry(t[0].parse().unwrap_or(0)).or_default().push((h(t[1]), ri, t[i + 13].parse().unwrap_or(-9)));
+    }
+    out
+}
+
+fn ret_bits(r: &sim::play::RetIn) -> ([u32; 10], bool, i32) {
+    let v = [r.vel_m[0], r.vel_m[1], r.vel_m[2], r.vel_r[0], r.vel_r[1], r.vel_r[2], r.m_60, r.m_1350[0], r.m_1350[1], r.m_1350[2]];
+    (v.map(f32::to_bits), r.airborne, r.stance)
+}
+
 fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set>, usize) {
     let mut out = vec![];
     let mut at = None;
@@ -555,7 +592,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let mut cam_refused: Option<(usize, &'static str)> = None;
     let mut cam_after: Option<sim::camera::Camera> = None;
     let mut cam_prev_mat: Option<[f32; 16]> = None;
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid", "hd.ret", "hd.recoil"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -637,6 +674,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                     infinite: t3.and_then(|t| t.infinite).unwrap_or(false),
                 }
             }),
+            ai: None,
         };
         if ac.is_some() {
             prev_ac = ac;
@@ -673,6 +711,28 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         }
         if std::env::var("PLAY_AT").is_ok_and(|v| v.parse() == Ok(n)) {
             eprintln!("record frame {n} is the player's tick {}", p.frames);
+        }
+        // (lane hud4) TickReticule's reads and the Recoils' burst counts against the record's [hd] K lines
+        if let Some(ks) = HDK.with(|h| h.borrow().get(&f.frame_number).cloned()) {
+            if let Some((_, theirs, _)) = ks.iter().find(|k| k.0 >= 0.0) {
+                match &o.ret_in {
+                    Some(mine) => {
+                        cmp[40].check(n, ret_bits(mine) == ret_bits(theirs), || format!("{mine:?} the port's {theirs:?}"));
+                        let mut c = HDK_CTL.with(|c| c.get());
+                        c.0 += 1;
+                        let st = sim::play::RetIn { stance: p.body.stack.state, ..*mine };
+                        c.1 += (ret_bits(&st) == ret_bits(theirs)) as usize;
+                        let m0 = sim::play::RetIn { m_60: 0.0, ..*mine };
+                        c.2 += (ret_bits(&m0) == ret_bits(theirs)) as usize;
+                        HDK_CTL.with(|x| x.set(c));
+                    }
+                    None => cmp[40].check(n, false, || format!("the kit's Tick not run here; the port's {theirs:?}")),
+                }
+            }
+            let theirs: Vec<i32> = ks.iter().filter(|k| k.0 < 0.0).map(|k| k.2).collect();
+            if !theirs.is_empty() || !o.recoils.is_empty() {
+                cmp[41].check(n, theirs == o.recoils, || format!("{:?} the port's {theirs:?}", o.recoils));
+            }
         }
         // (lane pplayer6) the gate computed at the mission's start (`sim::play::constructed_gate`, the
         // menu's state fed) against the a line's
@@ -1006,6 +1066,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     CAMSET.with(|c| *c.borrow_mut() = camset);
     for (k, c) in cmp.iter().enumerate() {
         println!("  {:<11} {:>5} of {:>5}  first diff {:?}", names[k], c.same, c.n, c.first);
+    }
+    let (hn, hs, hm) = HDK_CTL.with(|c| c.replace((0, 0, 0)));
+    if hn > 0 {
+        println!("  hd.ret controls: GetStance(false) {hs} of {hn} equal, m_60 0 {hm} of {hn} equal");
     }
     // every compared value equal on every frame run, the SEALs' collision bit aside (not run here),
     // and the record run past its first ticked frames

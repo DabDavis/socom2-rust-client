@@ -91,6 +91,10 @@ pub struct Tuning {
     /// it, SetDefaults' -1 and -1 for a script motion.rdr does not name; `None` when the tag is the
     /// animation's last item (the game reads the packed slot past it).
     pub normalize: Option<(f32, f32)>,
+    /// `m_34`: motion.rdr's `DropWeapon` (its first item; 1 without it or empty), SetDefaults' -1 for a
+    /// script motion.rdr does not name -- the death's callback time (func_005A2490's HangDeathCallback:
+    /// hung below 1, the kit dropped there).
+    pub drop_weapon: f32,
 }
 
 impl Default for Tuning {
@@ -112,6 +116,7 @@ impl Default for Tuning {
             past_end: false,
             lateral: false,
             normalize: Some((-1.0, -1.0)),
+            drop_weapon: -1.0,
         }
     }
 }
@@ -488,6 +493,10 @@ fn tuning(anim: &Value, c: &Common, id: i32, maxv: f32, real: &dyn Fn(&[u8]) -> 
     t.blend_time = match first(b"BlendTime") {
         Some(Some(r)) => r,
         _ => 0.4,
+    };
+    t.drop_weapon = match first(b"DropWeapon") {
+        Some(Some(r)) => r,
+        _ => 1.0,
     };
     t.past_end = past_end;
     // CalcDistance: the root's run from the first frame to the last

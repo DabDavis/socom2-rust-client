@@ -33,7 +33,32 @@ pub struct Hud {
     /// (lane hud2) the string tables GetString reads (HudC) and the MESSAGE lines already queued.
     tables: ui::loc::Tables,
     messages_seen: usize,
+    /// (lane hud3) the mission's database ("m51"): its string table (`<db>LOC.zar`, the mission package's)
+    /// and mission.rdr's `ExtraStringTables`, as CLoadState::Init's func_002AF360 loads them.
+    pub db: Option<String>,
+    /// (lane hud6) theCompass's anchors the mission's open makes (the nav points and WhoIsTalking; the
+    /// extraction regions'), once from the AI maps; the owner's cell word (GetLocation of the node's
+    /// position a frame before: hd6's `[hd] C`) and that position; what was said once.
+    anchors: Option<(Vec<(Vec<u8>, client::hudcompass::Anchor)>, Vec<(Vec<u8>, client::hudcompass::Anchor)>)>,
+    maploc: u32,
+    prev_pos: Option<[f32; 3]>,
+    said: std::collections::BTreeSet<&'static str>,
 }
+
+/// (lane hud6) What the compass and the team panel read of the live frame: the player's node matrix (its
+/// forward row 2 and position row 3), the AI maps, the teammates' SEALs found in the world (their node names
+/// and positions, as the world holds them), the player's kit.
+pub struct Live<'a> {
+    pub node: [f32; 16],
+    pub maps: Option<&'a sim::aimap::AiMaps>,
+    pub mates: Vec<(Vec<u8>, [f32; 3])>,
+    /// (lane hud6) the message pop-ups (lane pworld10's `client::popup`): the open one drawn
+    pub popups: Option<&'a client::popup::Popups>,
+}
+
+/// The team panel's rows (CTeamNames::Init: team 2's unit -- the player, then able2 -- rows 0 and 1, team
+/// 3's -- bravo1, bravo2 -- rows 2 and 3; the order inside a unit assumed the node names', said).
+const ROW_SEALS: [&[u8]; 3] = [b"able2", b"bravo1", b"bravo2"];
 
 /// The counts of one frame's HUD.
 #[derive(Default, Debug)]
@@ -95,16 +120,25 @@ pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u3
 }
 
 impl Hud {
+    /// (lane combat4) the kit's reticle state as the HUD's spread last left it (CZKit::TickReticule / Recoil's
+    /// `m_retoffsetx/y`, `m_retsize`) -- SetCurAccuracy's input; `None` before the play HUD starts.
+    pub fn kit_ret(&self) -> Option<client::hudret::KitRet> {
+        self.play.as_ref()?.as_ref().ok().map(|(h, _)| h.spread.ret([0.0, 0.0]))
+    }
+
     /// (lane hud) `--play`'s HUD: CHUD::Tick's modelled parts on the player's own state (its stance
     /// machine's `m_desiredState` / `m_stancechanged` -- the HUD takes the flag -- and its kit), the
     /// frame's leaves for [`Hud::draw`]. `None` when the HUD could not start (said once).
     pub fn play_leaves(
         &mut self,
         body: &mut sim::machine::Body,
+        ret: Option<client::hud::RetFrame<'_>>,
         dt: f32,
         files: &mut gamez::files::Files,
         assets: &gamez::world::Assets,
         messages: &[client::mzfree::Message],
+        menu_up: bool,
+        live: Option<&Live<'_>>,
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -121,11 +155,39 @@ impl Hud {
                     &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
                 );
                 let mut hud = client::hud::Hud::init(&font, "font_text_01", &size, &translate);
+                // (lane hud4) BitmapReticule::Init
+                hud.init_reticle(&size);
+                // (lane hud6) MapCompass and CTeamNames' bars: the rows whose SEAL the world has
+                hud.init_compass(&size);
+                let mut rows = [true, false, false, false];
+                for (i, n) in ROW_SEALS.iter().enumerate() {
+                    rows[i + 1] = live.is_some_and(|l| l.mates.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)));
+                }
+                hud.init_team(rows, &size);
                 // (lane hud2) the message queues over CMission::Init's rdrs
                 let arch = ui::assets::RdrArchives::front_end(files);
                 let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
                 hud.init_queues(&font, [rdrs[0].as_ref(), rdrs[1].as_ref(), rdrs[2].as_ref()], &|n| assets.find_texture(n).is_some());
                 self.tables.load(files, "HudC", 0);
+                // (lane hud3) the load screen's func_002AF360(the database): its table -- M51's
+                // MESSAGE ids 10089 / 10041 are m51LOC.rdr's, in run/locale/states/m51loc.zar of the
+                // mission's package -- then each of mission.rdr's ExtraStringTables (CMission::PreOpen)
+                if let Some(db) = self.db.clone() {
+                    self.tables.load(files, &db, 0);
+                    let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+                    let extra = files
+                        .open(&format!("{dir}/{db}/readerm.zar"))
+                        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+                        .and_then(|z| z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create));
+                    let names: Vec<String> = extra
+                        .as_ref()
+                        .and_then(|m| gamez::rdr::findtag(m, b"ExtraStringTables").and_then(|f| f.value()))
+                        .map(|l| l.items().iter().filter_map(|i| i.string()).map(|b| String::from_utf8_lossy(b).into_owned()).collect())
+                        .unwrap_or_default();
+                    for n in names {
+                        self.tables.load(files, &n, 0);
+                    }
+                }
                 Ok((hud, wl))
             })();
             if let Err(e) = &start {
@@ -140,8 +202,8 @@ impl Hud {
         {
             for m in &messages[self.messages_seen..] {
                 let text = match &m.text {
-                    // GetString over the loaded tables; an id none holds is refused (M51's objective
-                    // ids 10089/10041 are in no RUN/LOCALE table: their source is not found)
+                    // GetString over the loaded tables (M51's objective ids 10089/10041: the mission's
+                    // m51 table); an id none holds is refused
                     client::mzfree::MessageText::Id(id) => self.tables.tables.iter().find_map(|t| t.find_id(*id as i32)).and_then(|e| e.text.clone()),
                     client::mzfree::MessageText::Name(n) => Some(n.clone()),
                 };
@@ -153,15 +215,98 @@ impl Hud {
             self.messages_seen = messages.len();
         }
         // (the zoom class, the body's m_200: --play has no zoom control -- not zoomed)
+        // (lane hud3) a mission camera's PlayCamera / the pause menu's OpenPauseMenu: CHUD::Off; their
+        // end (CleanupCamera, TickOffState): CHUD::On -- in between CHUD::Tick's On() arm is skipped
+        if menu_up != hud.menu_up {
+            eprintln!("[hud] CHUD::{} (a mission camera or the pause menu {})", if menu_up { "Off" } else { "On" }, if menu_up { "up" } else { "done" });
+            if menu_up {
+                hud.off();
+            } else {
+                hud.on(body.alive, &size);
+            }
+            hud.menu_up = menu_up;
+        }
         let kit = client::hud::KitView::of(&body.kit, wl, false);
         let before = hud.refused;
+        // (lane hud4) the reticle: the kit's TickReticule / Recoil per tick, then HudTick
+        if let Some(r) = ret {
+            let unclamped = hud.knock_unclamped;
+            hud.tick_reticle(r, wl, &size);
+            if hud.knock_unclamped && !unclamped {
+                eprintln!("[hud] said: a shot's knock left unclamped (Recoil's clamp: no camera that tick, or a video mode not NTSC)");
+            }
+        }
+        // (lane hud6) CTeamNames::Tick: each row's SEAL, m_health (1.0 as made: nothing in --play damages a
+        // SEAL -- said), its kit's HasItemWithAmmo(152) (the player's kit; a teammate's kit is not modelled:
+        // its dot refused, off)
+        if let Some(l) = live {
+            let mut rows = [None; 4];
+            rows[0] = Some(client::hudteam::Row { seal: 0, health: 1.0, satchel: body.kit.has_item_with_ammo(152) });
+            for (i, n) in ROW_SEALS.iter().enumerate() {
+                if l.mates.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)) {
+                    rows[i + 1] = Some(client::hudteam::Row { seal: i + 1, health: 1.0, satchel: false });
+                }
+            }
+            if self.said.insert("team") {
+                eprintln!("[hud] said: the team panel's health is each SEAL's m_health as made (1.0: no damage in --play); the teammates' satchel dots refused (their kits not modelled)");
+            }
+            hud.tick_team(&rows, dt);
+        }
         hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+        // (lane hud6) the queues' Ticks (C2DMessage_Q::Tick, virtual in r0001; exact on hd6: hud_messages)
+        if let Some(font) = self.faces.get("font_text_01").cloned().flatten() {
+            hud.tick_queues(dt, &font);
+        }
+        // (lane hud6) MapCompass::Tick: the owner's node (forward row 2, position row 3), its cell (GetLocation
+        // of the position a frame before, kept when off the maps), theCompass -- the mission's anchors, the
+        // teammates' (ABLE / BRAVO at their SEALs' positions), the extraction's; the objectives' (TickObjectives)
+        // and a sensed enemy's (HOSTILE ACQUIRED) refused
+        if let Some(l) = live
+            && let Some(maps) = l.maps
+        {
+            let (head, tail) = self.anchors.get_or_insert_with(|| (client::hudcompass::mission_anchors(maps), client::hudcompass::extraction_anchors(maps)));
+            let pos = [l.node[12], l.node[13], l.node[14]];
+            if let Some(loc) = maps.location(self.prev_pos.unwrap_or(pos)) {
+                self.maploc = loc.word();
+            }
+            self.prev_pos = Some(pos);
+            let mut mates: Vec<&(Vec<u8>, [f32; 3])> = l.mates.iter().filter(|(n, _)| client::hudcompass::teammate_type(n).is_some()).collect();
+            mates.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            let mut anchors: Vec<Option<client::hudcompass::Anchor>> = head.iter().map(|(_, a)| Some(a.clone())).collect();
+            for (n, p) in mates {
+                let (ty, _) = client::hudcompass::teammate_type(n).unwrap();
+                anchors.push(Some(client::hudcompass::Anchor { enabled: true, ty, pos: *p, maploc: None, point: None }));
+            }
+            anchors.extend(tail.iter().map(|(_, a)| Some(a.clone())));
+            if self.said.insert("compass") {
+                eprintln!(
+                    "[hud] said: the compass's anchors -- {} nav points, {} teammates (their world nodes' positions), {} extraction; the objectives' (TickObjectives) and HOSTILE ACQUIRED refused",
+                    head.len() - 1,
+                    anchors.len() - head.len() - tail.len(),
+                    tail.len()
+                );
+            }
+            let i = client::hudcompass::Input { dt, fwd: [l.node[8], l.node[9], l.node[10]], pos, maploc: self.maploc, anchors: &anchors };
+            hud.tick_compass(&i);
+        }
         if hud.refused != before
             && let Some(r) = hud.refused
         {
             eprintln!("[hud] refused: {r}");
         }
-        Some(hud.leaves())
+        let mut leaves = hud.leaves();
+        // (lane hud6) the open pop-up's items (CHudPopups::Draw), last
+        if let Some(pp) = live.and_then(|l| l.popups)
+            && let Some(m) = pp.shown()
+            && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
+        {
+            let text = client::popup::Popups::text(&self.tables, &m.text_id);
+            let prompt = pp.common.prompt.clone().unwrap_or_default();
+            if !client::hudpopup::leaves(m, &pp.common, &text, &prompt, &font, "font_text_01", &mut leaves) && self.said.insert("popup") {
+                eprintln!("[hud] said: a pop-up's word wider than its window (SkbWrapText's false): the lines before it drawn");
+            }
+        }
+        Some(leaves)
     }
 
     fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<Font> {

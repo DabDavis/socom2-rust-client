@@ -14,11 +14,13 @@
 use crate::Scene;
 
 pub(crate) struct Body {
-    child: usize,
+    pub(crate) child: usize,
     name: String,
     prev: sim::record::Frame,
     parts: sim::pose::Parts,
     refused: Option<String>,
+    /// (lane combat3) killed: the body falls on its own (`sim::aipose::dead_frame`), the AI's frame no longer asked.
+    dead: bool,
 }
 
 pub(crate) struct Bodies {
@@ -150,7 +152,7 @@ impl Scene {
                     }
                     posed += 1;
                     eprintln!("[pw] {name}: its first frame computed and posed ({n} part nodes)");
-                    b.seals.push(Body { child, name, prev, parts, refused: None });
+                    b.seals.push(Body { child, name, prev, parts, refused: None, dead: false });
                 }
                 Err(e) => {
                     refused += 1;
@@ -163,6 +165,77 @@ impl Scene {
         );
     }
 
+    /// (lane combat3) the SEAL `name` killed with its death anim `anim`: func_005A2490 on its body's last stack
+    /// (`sim::machine::Body::die`, held by `sim/tests/fall_record.rs`); from the next frame the body falls on its own
+    /// (a body refused before -- the AI's frame not computed -- falls from where it was held). The ClearToBase pops'
+    /// weighted script picks draw the mission's stream (`draw`).
+    pub(crate) fn ai_body_die(&mut self, name: &[u8], anim: i32, draw: &mut dyn FnMut() -> i32) -> Result<(), String> {
+        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
+        let motion = ch.cast.motion.clone().ok_or("no motion")?;
+        let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
+        let child = b.seals[i].child;
+        let k = ch.seals.iter().position(|(p, _, _)| p.child == child).ok_or("its SEAL gone")?;
+        let ty = ch.seals[k].0.seal.ty;
+        let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+        let mut m = b.seals[i].prev.machine[3].clone().ok_or("the body's last stack not computed")?;
+        {
+            let cx = ctx(b, &motion, set);
+            // the picks' count first (a dry run on any stream: the pops do not depend on the draws), then the
+            // mission's draws for them
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            m.clone().die(&cx, anim)?;
+            let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+            let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(m.weapon_id, &v));
+            m.die(&cx, anim)?;
+            *cx.draws.borrow_mut() = None;
+        }
+        let s = &mut b.seals[i];
+        s.prev.machine[3] = Some(m);
+        s.dead = true;
+        s.refused = None;
+        Ok(())
+    }
+
+    /// (lane combat4) a non-fatal damaging hit at `where_` on the living SEAL `name`: FindRandomDamageAnim offline
+    /// (`Body::damage_stance`, `DeathAnims::pick_damage` -- its `rand() % n` on the mission's stream) and WeaponHitAnim's
+    /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
+    /// `sim/tests/fall_record.rs` (the player's flinches in cb-shoot-3/1). Ok(the anim pushed, or none).
+    pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, draw: &mut dyn FnMut() -> i32) -> Result<Option<i32>, String> {
+        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
+        let motion = ch.cast.motion.clone().ok_or("no motion")?;
+        let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
+        if b.seals[i].dead {
+            return Err("a flinch on a body already fallen".into());
+        }
+        let child = b.seals[i].child;
+        let k = ch.seals.iter().position(|(p, _, _)| p.child == child).ok_or("its SEAL gone")?;
+        let ty = ch.seals[k].0.seal.ty;
+        let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+        let mut m = b.seals[i].prev.machine[3].clone().ok_or("the body's last stack not computed")?;
+        let anim;
+        {
+            let cx = ctx(b, &motion, set);
+            let st = m.damage_stance(&cx)?;
+            anim = da.pick_damage(where_, st, draw);
+            if anim == -1 {
+                return Ok(None);
+            }
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            m.clone().flinch(&cx, anim)?;
+            let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+            let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(m.weapon_id, &v));
+            let pushed = m.flinch(&cx, anim);
+            *cx.draws.borrow_mut() = None;
+            if !pushed? {
+                return Ok(None);
+            }
+        }
+        b.seals[i].prev.machine[3] = Some(m);
+        Ok(Some(anim))
+    }
+
     /// A frame of the AI SEALs' bodies at `dt`: each ticked on from its last frame when the AI's frame is known
     /// (`ai`: by the SEAL's name; `None` -- the AI not run -- refuses the SEAL, its body holding where it is).
     pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Result<AiFrame, String>) {
@@ -172,17 +245,29 @@ impl Scene {
         let mut seals = std::mem::take(&mut b.seals);
         for s in seals.iter_mut().filter(|s| s.refused.is_none()) {
             let r: Result<bool, String> = (|| {
-                let f = ai(&s.name).map_err(|e| format!("the AI's frame not computed ({e}): the body held at its last frame"))?;
-                if !f.awake {
-                    s.prev = sim::aipose::asleep_frame(&s.prev, dt)?;
-                    return Ok(false);
-                }
                 let k = ch.seals.iter().position(|(p, _, _)| p.child == s.child).ok_or("its SEAL gone")?;
                 let ty = ch.seals[k].0.seal.ty;
                 let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
                 let cx = ctx(b, &motion, set);
-                let ph = s.prev.phases[0].as_ref().ok_or("no place")?;
-                let nf = sim::aipose::next_frame(&cx, &s.prev, dt, ph.pos, ph.quat, &f.ai, f.lod)?;
+                let nf = if s.dead {
+                    // (lane combat3) the dead body's tick: its death anim run to the end and held there (the flags
+                    // UpdateLODFlags leaves: the last frame's)
+                    let lod = s.prev.pose('d').map_or(Default::default(), |p| sim::aipose::Lod {
+                        blink: p.blink_eyes,
+                        interpolate: p.interpolate,
+                        lean: p.lean,
+                        recoil: p.recoil_on,
+                    });
+                    sim::aipose::dead_frame(&cx, &s.prev, dt, lod)?
+                } else {
+                    let f = ai(&s.name).map_err(|e| format!("the AI's frame not computed ({e}): the body held at its last frame"))?;
+                    if !f.awake {
+                        s.prev = sim::aipose::asleep_frame(&s.prev, dt)?;
+                        return Ok(false);
+                    }
+                    let ph = s.prev.phases[0].as_ref().ok_or("no place")?;
+                    sim::aipose::next_frame(&cx, &s.prev, dt, ph.pos, ph.quat, &f.ai, f.lod)?
+                };
                 let inp = sim::aipose::Inputs { motion: &motion, tables: &b.tables, prone: sim::aipose::prone_script(&b.sets, &motion) };
                 let rep = sim::aipose::run_next_free(&s.prev, std::slice::from_ref(&nf), &b.types, &inp, &mut b.vu0, &s.parts);
                 let pd = rep.parts_d.get(&nf.n).cloned().ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
@@ -204,5 +289,14 @@ impl Scene {
             }
         }
         b.seals = seals;
+    }
+}
+
+impl Bodies {
+    /// (lane ai13) An AI SEAL body's m_state as its last frame left it (its last phase's), by its world child; None
+    /// with no body or no phase.
+    pub(crate) fn state_of(&self, child: usize) -> Option<i32> {
+        let b = self.seals.iter().find(|s| s.child == child)?;
+        b.prev.phases.iter().rev().flatten().next().map(|p| p.st)
     }
 }

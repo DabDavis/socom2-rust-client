@@ -68,6 +68,19 @@ struct Run {
     /// Lane pworld7: the particles' texture list (`ps.dyn_tex`) against each frame's `[ms] P`: equal, ours a strict
     /// prefix of the record's (the weapons' effects' textures, not modelled), otherwise differing (the first such frame).
     ptex: (usize, usize, usize, Option<(u32, Vec<String>, Vec<String>)>),
+    /// Lane pworld8: `CCamera::m_dynamics_controlled` after each walk against whether the frame ticked the app camera
+    /// (`[sim] Ac`): equal, differing, the first differing frame, walks with no `[sim] F`; the switches at the end.
+    film: (usize, usize, Option<u32>, usize),
+    film_state: Option<client::mzfree::Film>,
+    /// lane pworld10: the pop-ups after the run, and each open's (record frame, frames with no walk after it, the
+    /// opening walk's dT -- a paused frame records none)
+    popups: Option<client::popup::Popups>,
+    popup_pause: Vec<(u32, usize, f32)>,
+    /// lane pworld10: the camera_effects node's matrix after each walk, by the record frame the walk preceded
+    effects: std::collections::HashMap<u32, [f32; 16]>,
+    /// Lane pworld9: while the dynamics are released, the walk's camera node after the walk against the frame's
+    /// `[ms] W` camera: words all equal, differing (the first such frame and the largest difference).
+    film_cam: (usize, usize, Option<u32>, f32),
 }
 
 /// Lane M16: the AI's AttackTick draws of a record (`client::aidraws`: the stream rebuilt, then
@@ -124,6 +137,18 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     if !std::env::var("MZ_NC").is_ok_and(|v| v == "nolens") {
         m.lens = Some(client::mzfree::Lens::default());
     }
+    // lane pworld8: the camera's switch commands computed (MZ_NC=nofilm: fed, the control's other arm)
+    if !std::env::var("MZ_NC").is_ok_and(|v| v == "nofilm") {
+        m.film = Some(client::mzfree::Film::default());
+    }
+    // lane pworld10: HUD_TRIGGER_POPUP computed (hud.rdr's pop-ups; the player alive, the menu state the film's;
+    // MZ_NC=nopopup: fed, the control's other arm)
+    if !std::env::var("MZ_NC").is_ok_and(|v| v == "nopopup")
+        && let Ok(mut p) = client::popup::Popups::load(&mut files)
+    {
+        p.gate = Some(client::popup::Gate { menu: 0, owner_alive: true, help: None, abort: None });
+        m.popups = Some(p);
+    }
     // lane M14: the materials (OBJECT_MOTION's ground: a liquid stops it)
     if let Some(mats) = sim::material::Materials::load(&mut files, "m51", world.default_material.as_deref()) {
         m.set_materials(mats);
@@ -173,6 +198,12 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         mpeg: None,
         lens: None,
         ptex: (0, 0, 0, None),
+        film: (0, 0, None, 0),
+        film_state: None,
+        popups: None,
+        popup_pause: vec![],
+        effects: Default::default(),
+        film_cam: (0, 0, None, 0.0),
     };
     // lane pworld7: each frame's `[ms] P` list (one a RenderWorld, in the frames' order)
     let plists: Vec<Vec<String>> = gamez::runlog::read(&log)
@@ -190,12 +221,51 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         if shift && let Some(n) = rec.get(k + 1) {
             f.dt = n.dt;
         }
+        let opened = m.popups.as_ref().map_or(0, |p| p.opened.len());
         if let Err(e) = m.tick(&mut world.tree, &mut eng.assets, &f) {
             r.err = Some(format!("walk {k} (frame {}): {e}", f.frame));
             break;
         }
+        if let Some(e) = m.camera_effects() {
+            r.effects.insert(f.frame, e);
+        }
+        // lane pworld10: a pop-up opened by this walk -- the frames after it with no walk (PauseGame) and their dT
+        if m.popups.as_ref().is_some_and(|p| p.opened.len() > opened) {
+            let quiet: Vec<&client::mzanim::RecFrame> = rec[k + 1..].iter().take_while(|n| !n.walked).collect();
+            r.popup_pause.push((f.frame, quiet.len(), f.dt));
+        }
         r.agreed += 1;
         r.lines += f.lines.len();
+        // (a frame with no walk -- the scheduler stopped: a pop-up's or the pause's -- ticks no camera either)
+        match (&m.film, f.cam_ticked.filter(|_| f.walked)) {
+            (Some(fl), Some(t)) if fl.dynamics == t => r.film.0 += 1,
+            (Some(_), Some(_)) => {
+                r.film.1 += 1;
+                r.film.2.get_or_insert(f.frame);
+                if std::env::var_os("MZ_FILM_DBG").is_some() {
+                    println!("[film] frame {} walk {k}: dynamics {} cam_ticked {:?}", f.frame, m.film.as_ref().unwrap().dynamics, f.cam_ticked);
+                }
+            }
+            (Some(_), None) => r.film.3 += 1,
+            // (walks with no [sim] F, and frames with no walk)
+            _ => {}
+        }
+        if f.walked
+            && m.film.as_ref().is_some_and(|fl| !fl.dynamics)
+            && let (Some(ours), Some(theirs)) = (m.walk_cam, f.cam)
+        {
+            if ours.iter().zip(&theirs).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                r.film_cam.0 += 1;
+            } else {
+                r.film_cam.1 += 1;
+                r.film_cam.2.get_or_insert(f.frame);
+                let d = ours.iter().zip(&theirs).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                r.film_cam.3 = r.film_cam.3.max(d);
+                if std::env::var_os("MZ_FILM_DBG").is_some() {
+                    println!("[filmcam] frame {} walk {k}: ours {ours:?} theirs {theirs:?}", f.frame);
+                }
+            }
+        }
         if plists_ok {
             let ours: Vec<String> = m.ps.dyn_tex.iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
             let theirs = &plists[k];
@@ -260,6 +330,8 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
     }
     r.mpeg = m.mpeg.take();
     r.lens = m.lens.take();
+    r.film_state = m.film.clone();
+    r.popups = m.popups.take();
     Some(r)
 }
 
@@ -724,6 +796,253 @@ fn mzanim_camparams() {
             if nc != "cpnolerp" {
                 assert!(n.cp.1 > 0 || n.agreed < n.walks, "{d}: the {nc} control should differ");
             }
+        }
+    }
+}
+
+/// Lane pworld8: DYNAMICS_RELEASE_CAMERA / DYNAMICS_ACQUIRE_CAMERA and SET/GET_CAMERA_REGION_TEST computed
+/// (`client::mzfree::Film`): after every walk `CCamera::m_dynamics_controlled` equal to whether the record's frame
+/// ticked the app camera (its `[sim] Ac` line: CAppCamera::Tick runs only under func_00299C00) -- the mission's films
+/// (m51bs, M51's tutorial cameras: otc_init's release, its cleanup's acquire when the HUD's skip stops the camera's
+/// anim). MZ_FILM_RECS (colon-separated), default rec23s and rec22v (rec22v traces no `[sim]` lines: no switch to hold). Negative control: MZ_NC=filmnoswitch (the switch
+/// never changed: the released frames differ). Lane pworld9: while released, the walk's camera node after the walk equal
+/// word for word to the frame's `[ms] W` camera (OBJECT_MOTION_SI_SCRIPT computed: m51tut01's camera); control
+/// MZ_NC=sistill (the script's frames played, the node not moved). Missing records FAIL (SIM_ALLOW_SKIP=1: a skip).
+#[test]
+fn mzanim_film() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_FILM_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s:{home}/.cache/socom-mstart/rec22v"));
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_film: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_film: none of its records exist ({recs}); SIM_ALLOW_SKIP=1 to skip");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        let fl = r.film_state.clone().unwrap_or_default();
+        println!(
+            "{d}: {} of {} walks agree; the camera's switch after the walk equal to the frame's camera tick on {} walks, differing {} (first {:?}), {} with no walk or no [sim] F; commands run {:?} (release, acquire, set region, get region), the region test {}; {:?}",
+            r.agreed, r.walks, r.film.0, r.film.1, r.film.2, r.film.3, fl.ticks, fl.region_test, r.err
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert!(fl.ticks[0] > 0 && fl.ticks[1] > 0, "{d}: the switch commands ran");
+        // (a record with no `[sim]` lines -- rec22v -- has no camera ticks to hold the switch to)
+        let has_sim = r.film.0 + r.film.1 > 0;
+        if has_sim {
+            assert!(r.film.0 > 0 && r.film.1 == 0, "{d}: the camera's switch against its ticks: first differing {:?}", r.film.2);
+        }
+        println!(
+            "{d}: released walks' camera node against the frame's [ms] W: {} equal, {} differ (first {:?}, max {})",
+            r.film_cam.0, r.film_cam.1, r.film_cam.2, r.film_cam.3
+        );
+        assert!(r.film_cam.1 == 0, "{d}: the film's camera against [ms] W: first differing {:?}", r.film_cam.2);
+        println!("{d}: BLUR3D ticks computed {} (the walks' done and dT)", r.st.blur_cmds);
+        if std::env::var_os("MZ_FILM_NO_NC").is_some() {
+            continue;
+        }
+        if has_sim {
+            unsafe { std::env::set_var("MZ_NC", "filmnoswitch") };
+            let n = run(dir, false, false).unwrap();
+            unsafe { std::env::remove_var("MZ_NC") };
+            println!("{d}: negative control filmnoswitch: {} equal, {} differ (first {:?})", n.film.0, n.film.1, n.film.2);
+            assert!(n.film.1 > 0, "{d}: the filmnoswitch control should differ");
+        }
+        // lane pworld9: OBJECT_MOTION_SI_SCRIPT's frames played without the node moved -- the film's camera differs
+        unsafe { std::env::set_var("MZ_NC", "sistill") };
+        let n = run(dir, false, false).unwrap();
+        unsafe { std::env::remove_var("MZ_NC") };
+        println!("{d}: negative control sistill: the film's camera {} equal, {} differ (first {:?})", n.film_cam.0, n.film_cam.1, n.film_cam.2);
+        assert!(n.film_cam.1 > 0, "{d}: the sistill control should differ");
+    }
+}
+
+/// The record's message pop-ups, from its `[screen]` lines: each frame block that first shows the prompt
+/// ("TO CONTINUE"), the lines new to it (the prompt left out) joined -- in order.
+fn screen_popups(log: &std::path::Path) -> Vec<String> {
+    let b = gamez::runlog::read(log).unwrap_or_default();
+    let text = String::from_utf8_lossy(&b);
+    let (mut out, mut prev, mut cur): (Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![]);
+    let mut open = false;
+    let mut flush = |prev: &mut Vec<String>, cur: &mut Vec<String>, open: &mut bool| {
+        let up = cur.iter().any(|l| l.contains("TO CONTINUE"));
+        if up && !*open {
+            let new: Vec<&str> = cur.iter().filter(|l| !prev.contains(l) && !l.contains("TO CONTINUE")).map(String::as_str).collect();
+            out.push(new.join(" ").split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        *open = up;
+        *prev = std::mem::take(cur);
+    };
+    for l in text.lines() {
+        if l.starts_with("[screen] frame ") {
+            flush(&mut prev, &mut cur, &mut open);
+        } else if let Some(t) = l.strip_prefix("[screen]   ") {
+            cur.push(t.to_string());
+        }
+    }
+    flush(&mut prev, &mut cur, &mut open);
+    out
+}
+
+/// Lane pworld10: HUD_TRIGGER_POPUP computed (`client::popup`: hudTriggerPopup by the anim's name over hud.rdr's
+/// AnimCmd triggers, hudOpenPopup's tests -- the menu state the film's, the player alive, the help valve, the abort
+/// valve). Held: every walk agrees (the command done at once, its dT untouched); the messages opened, in order, are
+/// the record's pop-ups (`[screen]`: the text the pop-up's lines show, the TextId through TranslateString -- the
+/// HudC table's text); after each open the record's scheduler is stopped (no walk: PauseGame on the menu state 3). MZ_POPUP_RECS (colon-separated), default rec23s and rec22v. Control MZ_NC=popupnone
+/// (the trigger found, nothing opened): no message opened.
+#[test]
+fn mzanim_popup() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_POPUP_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s:{home}/.cache/socom-mstart/rec22v"));
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_popup: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_popup: none of its records exist ({recs}); SIM_ALLOW_SKIP=1 to skip");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        let p = r.popups.clone().expect("hud.rdr's pop-ups");
+        let mut tables = ui::loc::Tables::default();
+        {
+            let disc = oracle::disc().unwrap();
+            let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
+            let mut files = gamez::files::Files::new(disc);
+            files.mount(Some(&game)).unwrap();
+            tables.load(&mut files, "HudC", 0);
+        }
+        let ours: Vec<String> = p
+            .opened
+            .iter()
+            .map(|&k| String::from_utf8_lossy(&client::popup::Popups::text(&tables, &p.triggers[k].message.text_id)).split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let theirs = screen_popups(&dir.join("run.log"));
+        println!(
+            "{d}: {} of {} walks agree; HUD_TRIGGER_POPUP ticks {}, opened {} (record {}), unknown names {}, refused by the game {}, fed closes {}; pauses {:?}; {:?}",
+            r.agreed, r.walks, p.cmd_ticks, ours.len(), theirs.len(), p.unknown, p.refused_by_game, p.fed_closes, r.popup_pause, r.err
+        );
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        assert!(p.cmd_ticks > 0, "{d}: the command ran");
+        for (i, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+            assert_eq!(a, b, "{d}: pop-up {i}");
+        }
+        assert_eq!(ours.len(), theirs.len(), "{d}: the pop-ups opened");
+        // (a paused frame records no dT: the pause's length against ForceOpenTime is not held, only that it paused)
+        for &(fr, n, _) in &r.popup_pause {
+            assert!(n > 0, "{d}: the scheduler ran on after the open at frame {fr}");
+        }
+        unsafe { std::env::set_var("MZ_NC", "popupnone") };
+        let n = run(dir, false, false).unwrap();
+        unsafe { std::env::remove_var("MZ_NC") };
+        let np = n.popups.unwrap();
+        println!("{d}: negative control popupnone: opened {}", np.opened.len());
+        assert!(np.opened.is_empty(), "{d}: the popupnone control opens nothing");
+    }
+}
+
+/// Lane pworld10: the play camera with the mission's camera_effects, held to a mission record's camera lines -- the
+/// sim camera (`sim::camera_rec`: the record's followed SEAL and probe answers, its `[sim] Ac` eye and matrix) with
+/// each frame's effects node's matrix as this side's walk of the record left it (`client::mzanim`'s camera_jiggle:
+/// the walk that precedes the camera's frame -- the scheduler's anims, then CAppCamera::Tick). Held bit for bit on
+/// every camera tick: the eye and the matrix (the probes reported: rec23s' `[di]` lines carry no group, the camera's
+/// told by the flag before the `Ac` -- 35 frames' chords another system's or ClipChord's; the skeleton root fed from
+/// `[ms] T 1 skel_root`). Control: the effects one walk late (differs); with none the sway is under camera_record's
+/// loose rule (1e-3), reported. MZ_JIGGLE_RECS, default rec23s.
+#[test]
+fn mzanim_camera_jiggle() {
+    let _turn = NC.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("MZ_JIGGLE_RECS").unwrap_or(format!("{home}/.cache/socom-mstart/rec23s"));
+    let present: Vec<&str> = recs.split(':').filter(|d| gamez::runlog::exists(format!("{d}/run.log"))).collect();
+    if present.is_empty() {
+        if std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1") {
+            println!("SKIP: mzanim_camera_jiggle: none of its records ({recs}) exist (SIM_ALLOW_SKIP=1)");
+            return;
+        }
+        panic!("mzanim_camera_jiggle: none of its records exist ({recs}); SIM_ALLOW_SKIP=1 to skip");
+    }
+    for d in present {
+        let dir = std::path::Path::new(d);
+        let Some(r) = run(dir, false, false) else {
+            println!("SKIP: no disc");
+            return;
+        };
+        assert_eq!(r.agreed, r.walks, "{d}: {:?}", r.err);
+        let disc = oracle::disc().unwrap();
+        let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
+        let mut files = gamez::files::Files::new(disc);
+        files.mount(Some(&game)).unwrap();
+        let mut d2 = oracle::disc().unwrap();
+        let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).unwrap();
+        let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
+        let mut eng = gamez::world::Engine::new();
+        let world = eng.load_world(&mut files, "m51").flatten().expect("LoadWorld");
+        let peek = sim::camera::Camera::peek_decay_rate(&mut files).unwrap_or(0.0);
+        let regions = sim::camera_rec::regions(&world, &eng.assets);
+        let log = gamez::runlog::read(dir.join("run.log")).unwrap();
+        let text = String::from_utf8_lossy(&log);
+        let mut frs = sim::camera_rec::frames_with(&text, true);
+        // the skeleton root's place in the SEAL's space (PartInSpace(m_root, 0)): a mission record traces no `[sim] Pd`;
+        // its `[ms] T 1 skel_root` (the player's first child, after the world frame's RenderWorld: the pose the camera's
+        // tick read, the frame's SEAL tick before it) -- fed, the translation row of the part's matrix
+        let mut roots: std::collections::HashMap<u32, [f32; 3]> = Default::default();
+        let mut w = 0u32;
+        for l in text.lines() {
+            if let Some(r) = l.strip_prefix("[ms] W ") {
+                w = r.split(' ').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            } else if let Some(r) = l.strip_prefix("[ms] T 1 skel_root ") {
+                let t: Vec<f32> = r.split(' ').skip(1).filter_map(|x| u32::from_str_radix(x, 16).ok()).map(f32::from_bits).collect();
+                if t.len() >= 16 {
+                    roots.entry(w).or_insert([t[12], t[13], t[14]]);
+                }
+            }
+        }
+        let fed_roots = std::env::var("MZ_JIGGLE_ROOT").map_or(0, |v| v.parse().unwrap_or(0));
+        for f in frs.iter_mut() {
+            if f.root.is_none() {
+                f.root = f.w.and_then(|w| roots.get(&(w + 1 - fed_roots.min(1))).copied());
+            }
+        }
+        drop(text);
+        drop(log);
+        // the walk before the camera's frame: the one preceding world frame w + 1 (`[sim] F n field dT w` follows W w)
+        let fx = &r.effects;
+        let at = |lag: u32| move |f: &sim::camera_rec::Fr| f.w.and_then(|w| fx.get(&(w + 1 - lag)).copied());
+        let o = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(0), peek, sim::camera_rec::Ctl::None, false);
+        let with = frs.iter().filter(|f| f.ac.is_some() && at(0)(f).is_some()).count();
+        println!(
+            "{d}: camera ticks {} ({} with the walk's effects): eye and matrix equal bit for bit on {}, probes too on {}; first difference {:?}; probes alone differing first {:?}; peeking {}, after a peek {}",
+            o.ticks, with, o.view_same, o.same, o.first, o.probe_only, o.peek, o.after_peek
+        );
+        assert!(o.ticks > 0 && with > 0, "{d}: no camera tick with the walk's effects");
+        // (the record's probes carry no group: a probe of another system with the camera flag is not told apart, so
+        // the probes are reported, the view -- the eye and the matrix camera_jiggle multiplies -- held)
+        assert_eq!(o.view_same, o.ticks, "{d}: the camera with camera_jiggle: {:?}", o.first);
+        // the effects not unit (the jiggle's sway moved the node) on the camera's frames: what the controls can see
+        let swayed = frs.iter().filter(|f| f.ac.is_some() && at(0)(f).is_some_and(|e| e != sim::camera_rec::UNIT)).count();
+        println!("{d}: the effects node off the unit matrix on {swayed} camera frames");
+        // (with no effects the rule is camera_record's sim one: the implied effects within 1e-3 of the unit, the eye
+        // bit for bit -- the bit-for-bit matrix is the effects' alone)
+        let n = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(0), peek, sim::camera_rec::Ctl::NoEffects, false);
+        println!("{d}: control (no effects, the loose rule): eye and matrix {} of {}", n.view_same, n.ticks);
+        let l = sim::camera_rec::run(&frs, &regions, &mut vu0, &at(1), peek, sim::camera_rec::Ctl::None, false);
+        println!("{d}: negative control (the effects a walk late): eye and matrix {} of {}", l.view_same, l.ticks);
+        if swayed > 0 {
+            assert!(l.view_same < l.ticks, "{d}: the late-effects control should differ");
         }
     }
 }

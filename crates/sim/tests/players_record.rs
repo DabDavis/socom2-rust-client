@@ -16,13 +16,24 @@ fn players_record() {
         return;
     };
     let ovl = overlay::overlays_cached(&mut d, overlay::cache_dir().as_deref()).expect("the overlays");
-    let (meet, _amount) = players::meet_consts(&ovl.zsealetc).expect("0x64FCC0");
+    let (meet, amount) = players::meet_consts(&ovl.zsealetc).expect("0x64FCC0");
     for dir in recs.split(':') {
         let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
             println!("SKIP: {dir} (no run.log)");
             continue;
         };
-        let calls = players::calls(&String::from_utf8_lossy(&log));
+        let text = String::from_utf8_lossy(&log);
+        let calls = players::calls(&text);
+        // lane ai13: CollidePlayers' raises (func_00558440 with 0x64FCC8) hand the avoid flag data_0066AAC0 (OVL2 .bss,
+        // no writer in the decomp): 0 on every one, ShouldAvoid never asked (`sa -1`) -- the live collide's raise.
+        // Negative control: the line walk's raises (amount dT, avoid 1) are not counted as the collide's
+        let raises: Vec<_> = sim::alert::raises(&text).into_iter().filter(|r| r.level == 1).collect();
+        let coll: Vec<_> = raises.iter().filter(|r| r.amount.to_bits() == amount.to_bits()).collect();
+        let walk = raises.len() - coll.len();
+        assert!(coll.iter().all(|r| !r.flag && r.should_avoid.is_none()), "{dir}: a collide raise with the avoid flag");
+        assert!(raises.iter().filter(|r| r.amount.to_bits() != amount.to_bits()).all(|r| r.flag), "{dir}: a line-walk raise without it");
+        let alerts: usize = calls.iter().map(|c| c.out.alerts.len()).sum();
+        println!("{dir}: {} collide raises (avoid 0, ShouldAvoid not asked), {walk} line-walk raises (avoid 1); the D lines' alerts {alerts}", coll.len());
         let mut per: std::collections::BTreeMap<u32, [usize; 4]> = Default::default();
         let (mut same, mut alerts_same, mut refused, mut neg_differ) = (0usize, 0usize, 0usize, 0usize);
         let mut first: Option<String> = None;

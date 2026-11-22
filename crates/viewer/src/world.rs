@@ -46,6 +46,25 @@ impl Scene {
         m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
         // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
         m.lens = Some(client::mzfree::Lens::default());
+        // lane pworld8: the camera's switches and the mission's films (PlayCamera, HudTick) computed; the world's night
+        // flag the films' lens swap reads
+        m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
+        // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
+        let rates: std::collections::HashMap<Vec<u8>, gamez::chars::AiParams> = {
+            let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+            let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
+                z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
+            });
+            let c = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
+                .map(|r| gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default()));
+            match (v, c) {
+                (Some(v), Some(c)) => sim::mstart::read_vehicles(&v)
+                    .iter()
+                    .filter_map(|e| Some((e.name.clone(), sim::aware::params(e, &c)?)))
+                    .collect(),
+                _ => Default::default(),
+            }
+        };
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -55,14 +74,44 @@ impl Scene {
                     ch.seals.iter().map(|(p, _, _)| p.child).find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
                 });
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child }
+                let ai_params = rates.get(s.name.as_bytes()).copied();
+                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true }
             })
             .collect();
         let n = free.len();
         m.start_free(free, maps, rand);
+        // lane pworld12: CMission::LoadVehicles' CTurret::LoadTurrets and CVehicle::LoadVehicles (ai_turrets.rdr's and
+        // ai_vehicles.rdr's definitions hooked up over the landmarks and the world), so RefreshTeamValves counts them
+        let t = gamez::chars::read_rdr(&mut self.files, b"ai_turrets.rdr");
+        let v = gamez::chars::read_rdr(&mut self.files, b"ai_vehicles.rdr");
+        match (t, v, self.world.as_ref()) {
+            (Some(t), Some(v), Some(w)) => {
+                let (td, vd) = (sim::hookups::defs(&t, b"TURRET"), sim::hookups::defs(&v, b"VEHICLE"));
+                let h: Vec<client::mzfree::Hookup> = sim::hookups::load(&w.landmarks, &w.tree, &td, &vd)
+                    .into_iter()
+                    .map(|(name, team, turret)| client::mzfree::Hookup { name, team, turret, alive: true })
+                    .collect();
+                eprintln!(
+                    "[pw] the load's turrets and vehicles: {}",
+                    h.iter().map(|h| format!("{} {:08x}{}", String::from_utf8_lossy(&h.name), h.team, if h.turret { " turret" } else { "" })).collect::<Vec<_>>().join(", ")
+                );
+                m.set_hookups(h);
+            }
+            _ => eprintln!("[pw] ai_turrets.rdr / ai_vehicles.rdr / the world not read: the team valves stay unknown"),
+        }
+        // lane pworld11: the load's valves (InitalizeTeamValves, each AI SEAL's Initalize, RefreshTeamValves)
+        eprintln!(
+            "[pw] the load's valves: {}",
+            m.z.valves.iter().filter(|v| v.value != 0 || v.name.starts_with(b"aiteam")).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
+        );
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
+        // lane aistate2: InitAi's difficulty -- the `ai_difficulty` valve (the front end's rank: ProceedAsLieutenant sets
+        // 1), or 1 with none (this start runs no front end and opens no global_valves.rdr: none)
+        let diff = m.z.valve_by_name(b"ai_difficulty").map(|i| m.z.valves[i].value as i16 as i32);
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
-            f.set_ai(c);
+            f.set_ai(c.with_difficulty(diff));
+            // lane ai8: the follow's tunings
+            f.follow.consts = sim::followtick::Consts::new(&self.ovl.zsealetc);
         }
         self.mz = Some(m);
         eprintln!("[pw] the mission's ZAnim started with no record: {n} SEALs in its census");
@@ -76,7 +125,14 @@ impl Scene {
         // lane ai7: each awake AI's state frame (CSealCtrlAi::Tick's StateTick: the script's on its anim) before its
         // body; the alertness is lane sense's (not computed: a script's band refuses its controller)
         if let Some(m) = self.mz.as_mut() {
-            m.ai_tick(dt, &|_| None);
+            // lane aistate: the alertness's run-down is ours; its inputs -- the sightings (SensorTick's RequestRay from
+            // the AI's head to the target's neck, answered by the DI pool frames later: the free loop's AIs are unposed
+            // and the pool's batching unmodelled) and hearing (EventTick over the event pool, unwritten) -- are not
+            m.ai_tick(dt, &|_| {
+                Err("the sightings (SensorTick's rays: the AIs' heads unposed, the DI pool unmodelled) and hearing \
+                     (EventTick's event pool) record-only"
+                    .into())
+            });
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));
@@ -181,6 +237,15 @@ impl Scene {
         if let Some(l) = &m.lens {
             eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
         }
+        if let Some(fl) = &m.film {
+            eprintln!(
+                "[pw] films: played {:?}, {} skips, {} clean-ups, {} refused by the game's rule; the camera's dynamics {} (switch commands {:?}), the region test {}, the controllers {}, the AI {}, the menu state {}",
+                fl.played, fl.skips, fl.cleanups, fl.refused_by_game, if fl.dynamics { "held" } else { "RELEASED" }, fl.ticks, fl.region_test, fl.ctrl_switch, fl.ai_enabled, fl.menu
+            );
+        }
+        if let Some(l) = &m.lens {
+            eprintln!("[pw] SCALE_COLOR: {} commands; the light tints {:?} (target {:?}, time {})", l.scale_ticks, l.tint[0], l.tint_target[0], l.tint_time);
+        }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
         // lane ai6: each AI SEAL's controller at the end -- asleep, awake (its tick not run record-free), or refused
         // (the first thing asked of it this side does not compute), counted by reason
@@ -195,5 +260,19 @@ impl Scene {
             *ai.entry(k).or_default() += 1;
         }
         eprintln!("[pw] the AI controllers: {ai:?}");
+        // lane ai8: the follow's state per follower (CAiSFollow::Tick up to its steps) and the player's snake path
+        for (i, fr) in &f.follow.fronts {
+            let st = &f.follow.states[i];
+            eprintln!(
+                "[pw] follow {}: {fr:?} m_76 {} goal {:?} m_114 {} off {:?}",
+                String::from_utf8_lossy(&f.seals[*i].name),
+                st.m76,
+                st.goal,
+                st.dist_goal,
+                st.off
+            );
+        }
+        let sn = &f.follow.snake;
+        eprintln!("[pw] the player's snake path: {} points, m_length {}, the player's cell {:?}", sn.points.len(), sn.length, f.follow.valid);
     }
 }

@@ -70,6 +70,12 @@ pub struct Body {
     // -- not on the k line: the tick's inputs and the velocity
     pub desired_stance: i32,
     pub vel_m: [f32; 3],
+    /// (lane ai10) the controller's m_fudge_velM as ComputeNextPosition reads it (an AI's: PathFollowTick's push
+    /// onto its leg; the player's never set) -- added to velM there and zeroed
+    pub fudge_m: [f32; 3],
+    /// (lane ai12) the controller's m_fudge_velW: added to m_next_velw after the quaternion's Apply, then zeroed
+    /// (an AI's func_00557190 SetFudgeVelW; the player's never set)
+    pub fudge_w: [f32; 3],
     pub m_23c: f32,
     pub m_240: f32,
     pub m_244: f32,
@@ -483,12 +489,19 @@ pub struct Draws {
     /// Lane pplayer: past the queue, the draws from this stream (the game's `rand()`: newlib's LCG,
     /// `crate::ai::Lcg`) -- a live run's PickVariant, nothing to check against.
     pub live: Option<crate::ai::Lcg>,
+    /// (lane combat3) draws taken (queue and stream).
+    pub taken: usize,
 }
 
 impl Draws {
     /// Lane ai5: every weighted pick drawn from the game's stream `g` (no record to check against).
     pub fn from_stream(g: crate::ai::Lcg) -> Draws {
         Draws { live: Some(g), ..Default::default() }
+    }
+    /// Lane combat3: the record's draws (`[rand]` values) for weighted picks of `kind`, in order, their
+    /// outcome not printed (nothing checked).
+    pub fn values(kind: i32, v: &[i32]) -> Draws {
+        Draws { queue: v.iter().map(|&r| (kind, r, i32::MIN)).collect(), ..Default::default() }
     }
     /// The weighted draws of the record's PickVariant calls of a phase.
     pub fn of(vs: &[crate::record::Variant], phase: usize) -> Draws {
@@ -502,6 +515,7 @@ impl Draws {
         }
     }
     fn take(&mut self, kind: i32) -> R<i32> {
+        self.taken += 1;
         if self.queue.is_empty()
             && let Some(l) = self.live.as_mut()
         {
@@ -663,6 +677,34 @@ impl Body {
     pub fn is_current(&self, cx: &Ctx, ty: i32) -> bool {
         let cur = self.curblend as i32;
         ty == cur || cur == cx.base(ty)
+    }
+
+    /// (lane hud4) `CZSealBody::GetStance(flag)` (seal_body.cpp, OVL2 0x58A720): `m_state`; asked with
+    /// the flag, the top blend's anims say it first unless its flag 0x40 is set -- 17 stand or crouch,
+    /// 19 crouch or prone, 25 stand or prone, by its flag 0x20 -- and a crouch with bit 2 of 0x21C
+    /// counts as a stand. The kit's TickReticule asks it (the TargetMods' index). An empty stack: the
+    /// top blend is not there to ask (refused).
+    pub fn get_stance(&self, cx: &Ctx, flag: bool) -> R<i32> {
+        let mut state = self.stack.state;
+        if flag {
+            let top = self.stack.top().ok_or("GetStance(true) over an empty stack")?;
+            if top.flags & 0x40 == 0 {
+                let b = top.flags & 0x20 != 0;
+                if self.is_current(cx, 17) {
+                    return Ok(if b { 1 } else { 0 });
+                }
+                if self.is_current(cx, 19) {
+                    return Ok(if b { 2 } else { 1 });
+                }
+                if self.is_current(cx, 25) {
+                    return Ok(if b { 2 } else { 0 });
+                }
+            }
+            if state == 1 && self.bit_21c_2 {
+                state = 0;
+            }
+        }
+        Ok(state)
     }
 
     fn special_sets(&self) -> R<()> {
@@ -1003,7 +1045,7 @@ impl Body {
     /// `func_00588BC0(type, state, flag, kind)`: an anim pushed -- the type for the item, the
     /// blends it replaces popped, the push, the base anim kept in `m_curblend`, reversed when asked,
     /// a pistol anim's callback timed. False when refused by the game (nothing pushed).
-    pub(crate) fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
+    pub fn push(&mut self, cx: &Ctx, ty: i32, state: i32, rev: bool) -> R<bool> {
         self.limp = true;
         if !self.can_go_on(cx)? {
             self.limp = false;
@@ -1159,6 +1201,120 @@ impl Body {
         Ok(true)
     }
 
+    /// Lane combat3: `func_005A2490(type)`, a death by an anim type (seal_env.cpp, OVL2 0x5A2490): the top
+    /// blend's held part let go (func_005781C0: none on a blend the machine pushes -- `m_20` is no
+    /// anim's here), a weapon change cut short (func_005A5DA0: refused when one is on -- a change's blend on
+    /// top or the overlay), off the ladder (refused on one), unstunned, the blends cleared to the base, the
+    /// anim pushed dead (state 8; the push's kind 13 is the network's) and HangDeathCallback: the
+    /// representative anim's `DropWeapon` (`m_34`) below 1 hangs func_005A2680 there (code 5: the kit
+    /// dropped, func_005A0040). A refused push hangs it on the top as it stands, as the game's does. The
+    /// network's tell (func_00588AB0's event 14) is the online path's.
+    pub fn die(&mut self, cx: &Ctx, ty: i32) -> R<()> {
+        for t in [53, 54, 55, cx.t("F0E0"), cx.t("F0E8")] {
+            if self.stack.top().is_some() && self.is_current(cx, t) {
+                return Err("a death during a weapon change (func_005A5DA0's cut): not written");
+            }
+        }
+        if self.ov.is_some() || self.overlay {
+            return Err("a death under the blend overlay (func_005A5DA0's cut): not written");
+        }
+        if self.stack.state == 5 || self.stack.state == 4 {
+            return Err("a death on a ladder or a hang (func_0059D750, func_005B14E0): not written");
+        }
+        self.stunned = false;
+        self.clear_to_base(cx, false)?;
+        self.push(cx, ty, 8, false)?;
+        let s = self.top()?.rep().script.ok_or("the death's blend has no script")?;
+        let t = cx.common(s)?.tune.drop_weapon;
+        if t < 1.0 {
+            self.top_mut()?.callback = Some(blend::Callback { func: 5, tfrac: t });
+        }
+        Ok(())
+    }
+
+    /// Lane combat3: FindRandomDamageAnim's stance (seal_env.cpp): GetStance(false) -- stand, crouch, prone kept,
+    /// any other refused (idle/carry stand, dead and the rest func_0057DBB0's: not written); a stance change's blend
+    /// (17, 19, 25) refused (its fraction picks: not met); `m_desiredState` set to it (the SEAL not idle or carrying).
+    /// Stunned refused.
+    pub fn damage_stance(&mut self, cx: &Ctx) -> R<usize> {
+        let st = self.get_stance(cx, false)?;
+        if !(0..3).contains(&st) {
+            return Err("FindRandomDamageAnim's stance other than stand, crouch, prone: not written");
+        }
+        if [17, 19, 25].iter().any(|&t| self.is_current(cx, t)) {
+            return Err("FindRandomDamageAnim during a stance change's blend: not written");
+        }
+        if self.stunned {
+            return Err("FindRandomDamageAnim stunned: not written");
+        }
+        if !(7..=10).contains(&self.stack.state) {
+            self.desired_state = st;
+        }
+        Ok(st as usize)
+    }
+
+    /// Lane combat3: WeaponHitAnim (OVL2 0x5A2690) on a living SEAL with a damage anim (`ty` != -1, not a death):
+    /// nothing in the fall's anims (0x3DEED0/D8), the carry's, the hang's or a weapon change's, nor on a ladder, a
+    /// carry state or a special set; under a looping top only from the base stances (1, 18, 26); else func_005A2390 --
+    /// ClearToBase, the anim pushed in the body's state, the blend's bits 4 and 2. A carry, a dead top on a living SEAL
+    /// and `m_eb8` (a held entity, not traced) refused. True when pushed.
+    pub fn flinch(&mut self, cx: &Ctx, ty: i32) -> R<bool> {
+        if !self.alive || ty == -1 {
+            return Err("WeaponHitAnim's flinch asked of a dead SEAL or with no anim");
+        }
+        let tt = |n: &str| match cx.t(n) {
+            -2 => Err("an anim type static WeaponHitAnim tests not among InitializeAnimNames'"),
+            t => Ok(t),
+        };
+        if self.fall.carry {
+            return Err("WeaponHitAnim with a carry (the homing let go): not written");
+        }
+        if self.is_current(cx, tt("EED0")?) || self.is_current(cx, tt("EED8")?) {
+            return Ok(false);
+        }
+        let st = self.stack.state;
+        for n in ["EE08", "EE20", "EE48", "EE40", "EE18", "EE30", "EE38"] {
+            if self.is_current(cx, tt(n)?) {
+                return Ok(false);
+            }
+        }
+        if st == 9 || st == 10 {
+            return Ok(false);
+        }
+        if self.top()?.state == 8 {
+            return Err("a living SEAL's dead top blend hit (the twitch window): not written");
+        }
+        if self.is_changing_weapons(cx, true)? {
+            return Ok(false);
+        }
+        for n in ["EDF0", "EDF8", "EE00"] {
+            if self.is_current(cx, tt(n)?) {
+                return Ok(false);
+            }
+        }
+        if st == 5 || st == 9 || self.animset & (4 | 16) != 0 {
+            // (0x44D400 is not among the k line's sets: 4 is 0x44D3F8 -- refused below if met)
+            if self.animset & 4 != 0 {
+                return Err("WeaponHitAnim under the 0x44D3F8 set (the test is 0x44D400's): not written");
+            }
+            return Ok(false);
+        }
+        if self.top()?.flags & blend::flag::LOOPED != 0 && !(self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26)) {
+            return Ok(false);
+        }
+        // func_005A2390
+        if self.stack.state == 8 {
+            return Ok(false);
+        }
+        self.clear_to_base(cx, false)?;
+        if !self.push(cx, ty, self.stack.state, false)? {
+            // (a refused push hands the old top back: its bits set all the same)
+            return Err("func_005A2390's push refused (the old top's bits set): not written");
+        }
+        self.top_mut()?.flags |= 4 | 2;
+        Ok(true)
+    }
+
     /// `ClearStack(count, prone)`: popped down to `count`, twelve at most; the top's control
     /// cleared and the peek's stance none.
     fn clear_stack(&mut self, cx: &Ctx, count: usize, prone: bool) -> R<()> {
@@ -1180,7 +1336,7 @@ impl Body {
     }
 
     /// `ClearToBase(pop)`: popped down to the base stance's (1, 18 or 26), one more when asked.
-    pub(crate) fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
+    pub fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
         let mut n = 12;
         while self.count() > 1 && n > 0 {
             if self.is_current(cx, 1) || self.is_current(cx, 18) || self.is_current(cx, 26) {
@@ -2326,7 +2482,13 @@ impl Body {
         if pop {
             let state = self.top()?.state as i32;
             if state == 8 {
-                return Err("a dead blend's end: not written");
+                // (lane combat3) a dead blend's end: kept on top (airborne, as it is), else the body dead
+                // (BodySetState(8): the controller's OnStateChange the AI's) and the blend held at its end
+                if !self.airborne {
+                    self.stack.state = 8;
+                    self.top_mut()?.tfrac = 1.0;
+                }
+                return Ok(());
             }
             if !self.pop(cx)? {
                 return Err("SealAnim's pop emptied the stack");
@@ -2390,7 +2552,8 @@ impl Body {
     /// done or the throttles interrupt it -- the overlay's trigger refused.
     pub fn tick_anim(&mut self, cx: &Ctx, env: &mut dyn Env) -> R<()> {
         if self.stack.state == 8 {
-            return Err("a dead SEAL");
+            // (lane combat3) Tick returns here for a dead body (after the controller's tick): no anim step
+            return Ok(());
         }
         // (Tick reads the top blend's type before the jump: a jump's push skips the anim step's
         // end tests below)
@@ -2588,6 +2751,10 @@ impl Body {
             let z = if top.flags & flag::REVERSE != 0 { -8.0 / t } else { 8.0 / t };
             self.vel_m = [self.vel_m[0] + 0.0, self.vel_m[1] + 0.0, self.vel_m[2] + z];
         }
+        // the controller's fudge: m_velM.Add(&ctrl->m_fudge_velM), then zeroed (velR's fudge none here)
+        let fv = self.fudge_m;
+        self.vel_m = [self.vel_m[0] + fv[0], self.vel_m[1] + fv[1], self.vel_m[2] + fv[2]];
+        self.fudge_m = [0.0; 3];
         let mut f50 = 0.0;
         let c = cx.common(top.anims[0].script.ok_or("no script")?)?;
         if !c.tune.use_vel_y {

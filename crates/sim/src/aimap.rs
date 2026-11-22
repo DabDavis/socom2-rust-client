@@ -47,6 +47,11 @@ pub struct Action {
     pub id: u32,
     pub kind: u32,
     pub offset: u32,
+    /// (lane ai9) m_direction (4 bits, 8 for none: the A* search's door test), m_state (3 bits, the
+    /// file's: _reset_cell zeroes it at load, a door's opening sets it at run time), m_type_invalid
+    pub direction: u32,
+    pub state: u32,
+    pub type_invalid: bool,
 }
 
 /// A rectangle of cells, named and typed (`CAiMap::region`, 0x1C bytes): its corner cell, its
@@ -98,10 +103,15 @@ pub struct Map {
     /// (lane pworld) the names table (`m_namesTable`: each name's cell and its 16 bytes), in the file's order --
     /// CAiMaps sorts its tables case-blind (names::Sort); FindName takes the first strncasecmp(.., 15) match
     pub names: Vec<(Loc, Vec<u8>)>,
+    /// (lane hud6) each name's kind (`m_15`, the record's byte 0x15; `names`' order): CAiMaps::UpdateNameTables
+    /// lists kinds 1-5 apart -- kind 1 the nav points (CMission::CreateCompassNavPoints)
+    pub name_kinds: Vec<u8>,
     /// Lane M14: the extra data (`m_mapex`: `ex_bytes` per cell of the first layer, by the cell's
     /// index) -- `CAiMap::GetMapEx`, whose byte 3 ftsGetAltitudeApprox takes for the ground's material.
     pub ex_bytes: u32,
     pub ex: Vec<u8>,
+    /// (lane ai9) whether the map carries a graph (header flag 1: `m_graph`, CAiPath::plan_addleg's detour)
+    pub has_graph: bool,
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -167,12 +177,14 @@ impl Map {
         // names: count, 0x18 each (CAiMap::name: the cell, 16 bytes of name, two bytes)
         let n = u32_at(b, o).ok_or("names")? as i32;
         let mut names = Vec::new();
+        let mut name_kinds = Vec::new();
         for i in 0..n.max(0) as usize {
             let a = o + 4 + 0x18 * i;
             let r = b.get(a..a + 0x18).ok_or("name")?;
             let loc = Loc::from_word(u32::from_le_bytes(r[0..4].try_into().unwrap()));
             let nm = r[4..20].split(|&c| c == 0).next().unwrap_or(&[]).to_vec();
             names.push((loc, nm));
+            name_kinds.push(r[0x15]);
         }
         o += 4 + 0x18 * n.max(0) as usize;
         let n = u32_at(b, o).ok_or("actions")? as i32;
@@ -187,6 +199,9 @@ impl Map {
                 id: (w4 >> 4) & 0xffff,
                 kind: (w4 >> 23) & 0x1f,
                 offset: w8 & 0xf,
+                direction: w4 & 0xf,
+                state: (w4 >> 20) & 7,
+                type_invalid: (w8 >> 4) & 1 != 0,
             });
         }
         o += 0x28 * n.max(0) as usize;
@@ -281,8 +296,10 @@ impl Map {
             actions,
             regions,
             names,
+            name_kinds,
             ex_bytes: mapex,
             ex,
+            has_graph: flags & 1 != 0,
         };
         Ok((map, o))
     }
@@ -290,6 +307,48 @@ impl Map {
     /// `CAiMap::GetRegion(loc)`: the region whose corner is the cell.
     pub fn region_at(&self, l: Loc) -> Option<&Region> {
         self.regions.iter().find(|r| r.loc == l)
+    }
+
+    /// Lane ai11: `CAiMap::Tile(region, value, flags, 0)` (ai_mapwalk.cpp, SOCOM 1's): `ForEachCell` over the
+    /// region's rows clamped to the map's (`_saturate` of y and y + dy to the run count) and each row's run (x from
+    /// max(run start, region x) to min(run end, region x + dx), u16 as the game's), the first of the flags 4 (the
+    /// soil: set where it differs and either flag 1 or the old soil the default, 1, or flag 2 and the old soil steep,
+    /// 11), 8 (the boundary's two bits, 19-20), 16 (the shadow's, 22-23, from the value's low two), 32 (the occupied
+    /// bit, 5); whether any cell changed.
+    pub fn tile(&mut self, r: &Region, value: u32, flags: u32) -> bool {
+        let n = self.runs.len() as i32;
+        let (y0, y1) = ((r.loc.y as i32).clamp(0, n), (r.loc.y as i32 + r.dy as i32).clamp(0, n));
+        let mut changed = false;
+        for y in y0..y1 {
+            let (s, e, i) = self.runs[y as usize];
+            let x0 = (s as i32).max(r.loc.x as u16 as i32);
+            let x1 = (e as i32).min((r.loc.x + r.dx) as u16 as i32);
+            for x in x0..x1 {
+                let Some(c) = self.cells.get_mut((i + (x - s as i32)) as usize) else { continue };
+                let (mask, shift, v) = if flags & 4 != 0 {
+                    let (old, soil) = (*c & 0x1f, value & 0xff);
+                    if old == soil || !(flags & 1 != 0 || old == SOIL_DEFAULT || (flags & 2 != 0 && old == SOIL_STEEP)) {
+                        continue;
+                    }
+                    (0x1f, 0, soil)
+                } else if flags & 8 != 0 {
+                    (3, 19, value & 0xff)
+                } else if flags & 0x10 != 0 {
+                    (3, 22, value)
+                } else if flags & 0x20 != 0 {
+                    (1, 5, (value != 0) as u32)
+                } else {
+                    return changed;
+                };
+                // the compare is the whole value against the field (shadow: `shadow != GetShadow()`, then `& 3`)
+                if v == (*c >> shift) & mask && flags & 4 == 0 {
+                    continue;
+                }
+                *c = (*c & !(mask << shift)) | ((v & mask) << shift);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// `GetCell(loc, 0)`: the run's cell, none off the map.
@@ -592,6 +651,9 @@ fn close_enough(a: f32, b: f32, eps: f32) -> bool {
     d >= -eps && d <= eps
 }
 const SOIL_NOALT: u32 = 10;
+/// CAiMap::SOIL_DEFAULT, SOIL_STEEP (_tile_soil's tests)
+const SOIL_DEFAULT: u32 = 1;
+const SOIL_STEEP: u32 = 11;
 
 impl AiMaps {
     /// `ReadMapSet`: the version, AIMAPS_PARAMS (0x24 bytes), each map, the set's graph and its
@@ -701,6 +763,53 @@ impl AiMaps {
     /// `CAiMaps::GetRegion(loc)`: the cell's map's region cornered there.
     pub fn region_at(&self, l: Loc) -> Option<&Region> {
         self.map(l.map)?.region_at(l)
+    }
+
+    /// Lane aistate: CZSealBody::UpdateAiMapLoc's cells (seal_env.cpp 0x?, PostTick's): `GetLocation(m_posW)`; when found
+    /// m_mapLoc is it, and m_mapLocValid becomes it when its map calls it traversable and it moved off the valid cell's
+    /// x/y (or `bit14`, the fall's flag, is set). Answers (m_mapLoc, m_mapLocValid, moved) -- `None` for m_mapLoc when not
+    /// found (both kept: SetOffMap). The snake point, SetOccupied, m_624 and the off-map bits are the caller's.
+    pub fn update_loc(&self, pos: [f32; 3], loc: Loc, valid: Loc, bit14: bool) -> (Option<Loc>, Loc, bool) {
+        let Some(l) = self.location(pos) else { return (None, valid, false) };
+        let _ = loc;
+        let moved = valid.x != l.x || valid.y != l.y;
+        let walk = self.map(l.map).and_then(|m| m.cell(l)).is_some_and(Map::traversable);
+        if walk && (moved || bit14) {
+            return (Some(l), l, moved);
+        }
+        (Some(l), valid, moved)
+    }
+
+    /// Lane ai11: CTPaint::Tick's map part (seal_tasks.cpp, OVL2 0x5D5700): the region cornered at `loc`
+    /// (CAiMaps::GetRegion), modes 1 and 2 `CAiMaps::Tile(region, value, flags)` (none: nothing) -- whether any cell
+    /// changed; the caller then owes ai::ResetPathPlan (the queue's front plan restarted) --, mode 3
+    /// `SetRegionType(region, (u8)value)` (a missing region is read through null: refused; the type's region lists,
+    /// CAiMaps::m_regions, are not kept here: refused when the type changes). Any other mode does nothing.
+    pub fn paint(&mut self, loc: Loc, value: u16, flags: u32, mode: u8) -> Result<bool, &'static str> {
+        let map = if loc.map == 0 {
+            Some(&mut self.first)
+        } else {
+            self.rest.get_mut(loc.map as usize - 1)
+        };
+        let Some(map) = map else {
+            return match mode {
+                3 => Err("ai::PAINT: SetRegionType on no region (a null read)"),
+                _ => Ok(false),
+            };
+        };
+        let r = map.region_at(loc).cloned();
+        match mode {
+            1 | 2 => Ok(r.is_some_and(|r| map.tile(&r, value as u32, flags))),
+            3 => {
+                let r = r.ok_or("ai::PAINT: SetRegionType on no region (a null read)")?;
+                if r.kind == (value & 0xff) as u32 {
+                    Ok(false)
+                } else {
+                    Err("ai::PAINT: SetRegionType changing a region's type (CAiMaps::m_regions' lists not kept)")
+                }
+            }
+            _ => Ok(false),
+        }
     }
 
     /// `CAiMaps::GetRegion(name, loc)`: the first map's region of the name (case-blind).

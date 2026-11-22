@@ -637,6 +637,12 @@ impl Kit {
         self.weapons.get(self.selected.max(0) as usize).copied().flatten()
     }
 
+    /// (lane hud6) `HasItemWithAmmo(item)`: the first item of that id, a magazine of it holding rounds (the
+    /// team panel's satchel dot asks 152).
+    pub fn has_item_with_ammo(&self, id: u8) -> bool {
+        self.weapons.iter().position(|w| w.is_some_and(|w| w.id == id)).is_some_and(|i| self.item_has_ammo(i))
+    }
+
     /// `ItemHasAmmo(index)`: a magazine of the item holding rounds.
     fn item_has_ammo(&self, i: usize) -> bool {
         i < self.reloads.len() && self.reloads[i].iter().any(|&r| r > 0)
@@ -1266,6 +1272,9 @@ impl Body {
             // (a callback taken from a record, whose function the record does not name: the pose
             // refuses it)
             0 => self.part_ev(Unknown),
+            // (lane combat3) func_005A2680, the death's: func_005A0040 drops the kit as pickups (DropItem's
+            // parts: the pose refuses it until written)
+            5 => self.part_ev(DropKit),
             _ => return Err("a parenting callback the kit does not know"),
         }
         Ok(())

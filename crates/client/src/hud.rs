@@ -11,12 +11,11 @@
 //!   every frame -- the same counts whenever the flag follows every change, which the records hold.
 //!   SetElemsTrans' fade-in (`g_fElemsFadeInTime`: 0 for 1 s, then up over 0.5 s).
 //! - **the stance word** (hud_posebitmap.cpp's PoseBitmap): Init's "STAND" at (545, 380), the HUD's
-//!   colour -- and nothing after. CHUD::Tick's `m_poseBitmap.Tick(dT)` is bound through hud_main.cpp's
-//!   view of the class, which declares no Tick: C2D's empty inline one, so no call is made (r0001's
-//!   CHUD::Tick, OVL1 0x1F7FF0: 66 jals, none to PoseBitmap::Tick at 0x221C40 or C2D::Tick at
-//!   0x1FE330). The word never follows the stance and never fades (hd1: "STAND" at alpha 80 through
-//!   the crouch and prone blocks); `m_stancechanged` is never taken. [`Pose::tick`] is the unit's
-//!   Tick as written, for whatever calls it -- nothing in r0001.
+//!   colour; its Tick sets the owner's stance word when the stance changed (the flag taken) and fades
+//!   it out at 64 a second. Lanes hud/hud2 had it never ticked -- that was the port: CHUD::Tick calls
+//!   it through its table in r0001 (slot 12 of the vtable 0x4056F0: PoseBitmap::Tick 0x221C40), and
+//!   clang devirtualised the member call to C2D's empty Tick since hud_main.cpp's view declared none
+//!   (decomp 017fac6c2, lane hud5). hd1-hd5 were recorded with the fault: STAND through every stance.
 //!
 //! Refused (no leaf made, the reason kept): a launcher's grenade mode (the counts of the item its
 //! ammunition is), a fire mode past 3 (its own graphic), a zoomed kit (the scope's class: the body's
@@ -117,7 +116,7 @@ impl Text {
         Text { on: true, s }
     }
 
-    fn leaf(&self, face: &str) -> Leaf {
+    pub(crate) fn leaf(&self, face: &str) -> Leaf {
         let s = &self.s;
         Leaf::Str {
             reloc: false,
@@ -163,7 +162,7 @@ impl Default for Bmp {
 impl Bmp {
     /// `Load(x, y, handle)`: the handle kept; placed at the texture's size when it has one (else
     /// not moved: TEXTURE_MISSING).
-    fn load(&mut self, x: f32, y: f32, tex: Option<&[u8]>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+    pub(crate) fn load(&mut self, x: f32, y: f32, tex: Option<&[u8]>, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
         self.texture = tex.map(<[u8]>::to_vec);
         if let Some((w, h)) = tex.and_then(size) {
             self.b.x = x as i32;
@@ -174,11 +173,11 @@ impl Bmp {
     }
 
     /// `SetUV(u0, v0, u1, v1)`: v counts down.
-    fn set_uv(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
+    pub(crate) fn set_uv(&mut self, u0: f32, v0: f32, u1: f32, v1: f32) {
         self.b.uv = [[u0, -v0, 0.0, 0.0], [u1, -v1, 1.0, 0.0]];
     }
 
-    fn leaf(&self) -> Leaf {
+    pub(crate) fn leaf(&self) -> Leaf {
         let b = &self.b;
         Leaf::Bitmap {
             on: self.on,
@@ -209,7 +208,7 @@ pub struct Tri {
 
 impl Tri {
     /// The constructor (grey, opaque, the default corners) and C2DBitmapPoly's SetUV for its half.
-    fn new(uv: [f32; 6]) -> Tri {
+    pub(crate) fn new(uv: [f32; 6]) -> Tri {
         let mut t = Tri {
             prim: 3 | 0x10 | 0x40,
             trans: true,
@@ -224,7 +223,7 @@ impl Tri {
         t
     }
 
-    fn set_pos(&mut self, p: [[f32; 2]; 3]) {
+    pub(crate) fn set_pos(&mut self, p: [[f32; 2]; 3]) {
         for i in 0..3 {
             self.vertex[i][0] = p[i][0];
             self.vertex[i][1] = p[i][1];
@@ -232,7 +231,7 @@ impl Tri {
     }
 
     /// `C2DPoly::SetTrans`.
-    fn set_trans(&mut self, a: f32) {
+    pub(crate) fn set_trans(&mut self, a: f32) {
         for c in &mut self.rgb {
             c[3] = a;
         }
@@ -246,7 +245,7 @@ impl Tri {
         }
     }
 
-    fn leaf(&self, on: bool, tex: &Option<Vec<u8>>) -> Leaf {
+    pub(crate) fn leaf(&self, on: bool, tex: &Option<Vec<u8>>) -> Leaf {
         Leaf::Poly {
             on,
             flags: F_TEXTURE | if self.trans { F_TRANS } else { 0 } | if on { F_ON } else { 0 },
@@ -350,6 +349,15 @@ impl Ammo {
         self.head_on = true;
         self.set_mags(self.last_mode, self.last_tex.clone(), size);
         self.mags.on = self.mags_shown;
+    }
+
+    /// (lane hud3) `Off`: the poly, the head and the four bitmaps off (the strings' own flags kept).
+    pub fn off(&mut self) {
+        self.poly_on = false;
+        self.head_on = false;
+        for b in &mut self.bitmaps {
+            b.on = false;
+        }
     }
 
     /// `SetTrans`.
@@ -488,6 +496,39 @@ pub struct Hud {
     /// m_messages3 (small_messages.rdr), m_messages2 (subtitles.rdr); empty until `init_queues`. Never
     /// ticked (CHUD::Tick's calls bind to C2D's empty Tick: `client::hudmsg`).
     pub queues: Vec<crate::hudmsg::Queue>,
+    /// (lane hud3) a menu state other than none (a mission camera playing, the pause menu open):
+    /// CHUD::Tick's `On()` arm does not run -- the caller's, with [`Hud::off`] / [`Hud::on`] at its edges.
+    pub menu_up: bool,
+    /// (lane hud4) BitmapReticule's modelled part (`None` until [`Hud::init_reticle`]) and the kit's
+    /// reticle state it reads (CZKit::TickReticule / Recoil, `crate::hudret::Spread`: the constructor's 0s).
+    pub ret: Option<crate::hudret::Reticule>,
+    pub spread: crate::hudret::Spread,
+    /// (lane hud4) A knock's offsets were left unclamped (Recoil's clamp needs the camera's GetZ of the
+    /// aim point and the eye: not computed here) -- said once by the caller.
+    pub knock_unclamped: bool,
+    /// (lane hud4) `m_bitmap`'s leaf as the last HudTick left it.
+    pub ret_bitmap: Option<Leaf>,
+    /// (lane hud4) BitmapReticule's groups on (CHUD::On for the owner the player, CHUD::Off).
+    pub ret_on: bool,
+    /// (lane hud6) MapCompass (`None` until [`Hud::init_compass`]) and whether CHUD's On / Off left it on
+    /// (MapCompass::Off: the strip and the anchors' list off).
+    pub compass: Option<crate::hudcompass::Compass>,
+    pub compass_on: bool,
+    /// (lane hud6) CTeamNames' bars and dots (`None` until [`Hud::init_team`]), on by CHUD::On for a living
+    /// owner, off by CHUD::Off.
+    pub team: Option<crate::hudteam::Team>,
+    pub team_on: bool,
+}
+
+/// (lane hud4) What the reticle reads off the player's ticks since the HUD's last (`sim::play::Frame`'s
+/// `ret_in` and `recoils`, each with its dT), the kit as the last left it, and the body's zoom state.
+pub struct RetFrame<'a> {
+    pub ticks: &'a [(Option<sim::play::RetIn>, Vec<i32>, f32)],
+    pub kit: &'a sim::kit::Kit,
+    pub zoom_state: i8,
+    /// (lane hud6) each tick's Recoil clamp scales (`hudret::knock_lim`; `ticks`' order; missing or `None`:
+    /// unclamped, said)
+    pub lims: &'a [Option<(f32, f32)>],
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -504,7 +545,51 @@ impl Hud {
         let mut ammo = Ammo::init(font, size);
         // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
         ammo.on(size);
-        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![] }
+        Hud {
+            face: face.to_string(),
+            ammo,
+            pose,
+            fade_in: 0.0,
+            refused: None,
+            queues: vec![],
+            menu_up: false,
+            ret: None,
+            spread: Default::default(),
+            knock_unclamped: false,
+            ret_bitmap: None,
+            ret_on: true,
+            compass: None,
+            compass_on: true,
+            team: None,
+            team_on: true,
+        }
+    }
+
+    /// (lane hud6) CHUD::Init's MapCompass (SetTexture, InitHUD_Compass, SetPos, SetTrans).
+    pub fn init_compass(&mut self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.compass = Some(crate::hudcompass::Compass::init(size));
+    }
+
+    /// (lane hud6) CTeamNames::Init's bars and dots: `rows[i]` a SEAL found for row i (SetupTeamNameEntry).
+    pub fn init_team(&mut self, rows: [bool; 4], size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.team = Some(crate::hudteam::Team::init(rows, size(b"hud_satchel.tif").is_some()));
+    }
+
+    /// (lane hud6) CHUD::Tick's MapCompass::Tick on the frame's reads (nothing while off: its Tick runs,
+    /// its leaves are not drawn).
+    pub fn tick_compass(&mut self, i: &crate::hudcompass::Input<'_>) {
+        if let Some(c) = self.compass.as_mut() {
+            c.tick(i);
+        }
+    }
+
+    /// (lane hud6) CHUD::Tick's `m_teamnames.Tick(dT)` (virtual in r0001: CTeamNames::Tick) on each row's
+    /// SEAL, then SetElemsTrans' SetOpacity under the fade-in -- [`Hud::tick`] runs the fade after: call
+    /// this first.
+    pub fn tick_team(&mut self, rows: &[Option<crate::hudteam::Row>; 4], dt: f32) {
+        if let Some(t) = self.team.as_mut() {
+            t.tick(rows, dt);
+        }
     }
 
     /// CHUD::Init's three queue Inits over CMission::Init's rdrs (messages.rdr, small_messages.rdr,
@@ -530,19 +615,131 @@ impl Hud {
         }
     }
 
+    /// (lane hud4) BitmapReticule::Init's modelled part (CHUD::Init's).
+    pub fn init_reticle(&mut self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.ret = Some(crate::hudret::Reticule::init(size));
+    }
+
+    /// (lane hud4) The frame's reticle: the kit's TickReticule (PrePostTick's kit Tick) on the frame's
+    /// reads, each Recoil after it, then CHUD::Tick's BitmapReticule::HudTick on the kit's state. A turret
+    /// or a zoom past first person is refused (the scope and NVG lenses are not written).
+    pub fn tick_reticle(&mut self, f: RetFrame<'_>, weapons: &ui::equip::Weapons, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        let Some(ret) = self.ret.as_mut() else { return };
+        if f.zoom_state > 1 || f.zoom_state < 0 {
+            self.refused.get_or_insert("the reticle zoomed past first person (scope, NVG, binoculars): not written");
+            return;
+        }
+        let item = usize::try_from(f.kit.selected).ok().and_then(|i| f.kit.weapons.get(i).copied().flatten()).map(|w| w.id);
+        let w = item.and_then(|id| weapons.get(id));
+        for (k, (ri, recoils, dt)) in f.ticks.iter().enumerate() {
+            let lim = f.lims.get(k).copied().flatten();
+            let Some(ri) = ri else { continue };
+            if !(0..=2).contains(&ri.stance) {
+                self.refused.get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
+                continue;
+            }
+            let st = ri.stance as usize;
+            let mods = w.map(|w| (&w.target_mods[st], ui::equip::id_type(w.id)));
+            let m = crate::hudret::Motion { vel_m: ri.vel_m, vel_r: ri.vel_r, m_60: ri.m_60, airborne: ri.airborne, m_1350: ri.m_1350 };
+            self.spread.tick(mods, &m, *dt);
+            if let Some(w) = w {
+                for &b in recoils {
+                    if !self.spread.recoil(w, &w.target_mods[st], b, false, lim) {
+                        self.knock_unclamped = true;
+                    }
+                }
+            }
+        }
+        let k = self.spread.ret([0.0, 0.0]);
+        ret.hud_tick(&k, crate::hudret::reticule_of(item), f.zoom_state == 0, size);
+        self.ret_bitmap = ret.bitmap_leaf(size);
+        if let Some(r) = ret.refused.take() {
+            self.refused.get_or_insert(r);
+        }
+    }
+
+    /// (lane hud5) CHUD::Tick's queue Ticks (`theMission.m_messages`, `m_messages3`, `m_messages2`; the
+    /// chat line m_messages4 is not modelled): virtual calls in r0001 (C2DMessage_Q::Tick, the vtable
+    /// 0x4063B0's slot 12) -- the queues type, fade, scroll and drop. The port's records before decomp
+    /// 017fac6c2 (hd1-hd5) never ticked them (its devirtualised call): held there by not calling this.
+    pub fn tick_queues(&mut self, dt: f32, font: &Font) {
+        for i in [0, 1, 2] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.tick(dt, font);
+            }
+        }
+    }
+
     /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
     pub fn restart_fade(&mut self) {
         self.fade_in = 0.0;
     }
 
+    /// (lane hud3) `CHUD::On` (single player, the owner the player) on the modelled parts: the stance
+    /// word, the counts (CAmmoDisplay::On: nothing for a dead player), m_messages, and m_messages3 only
+    /// for a living player (m_messages4 is not modelled; m_messages2, the subtitles, is no part of it).
+    pub fn on(&mut self, alive: bool, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        if alive {
+            self.ammo.on(size);
+        }
+        self.pose.on = true;
+        self.ret_on = true;
+        // (lane hud6) m_teamnames On for a living owner, Off for a dead one (single player); MapCompass::On
+        self.team_on = alive;
+        self.compass_on = true;
+        if let Some(c) = self.compass.as_mut() {
+            c.set_on(true);
+        }
+        if alive && let Some(q) = self.queues.get_mut(1) {
+            q.on = true;
+        }
+        if let Some(q) = self.queues.get_mut(0) {
+            q.on = true;
+        }
+    }
+
+    /// (lane hud3) `CHUD::Off` on the modelled parts: the stance word, the counts, m_messages and
+    /// m_messages3 off -- the mission cameras' PlayCamera and the pause menu call it (record hd4's
+    /// `[hd] N` callers); CHUD::Tick's own `On()` arm brings them back once the menu state is none.
+    pub fn off(&mut self) {
+        self.pose.on = false;
+        // BitmapReticule::Off: its three groups (the pause test's OnPauseTest group 1 is not modelled)
+        self.ret_on = false;
+        self.ammo.off();
+        // (lane hud6) m_teamnames.Off, m_mapcompass.Off
+        self.team_on = false;
+        self.compass_on = false;
+        if let Some(c) = self.compass.as_mut() {
+            c.set_on(false);
+        }
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
+    /// (lane hud3) CHUD::Tick's `data_00408F08 && !owner->m_socom2_e1_4` arm (the owner alive last
+    /// Tick, not now): m_messages and m_messages3 off (off the network).
+    pub fn owner_died(&mut self) {
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
-        // On(): the stance on, the counts On
-        self.pose.on = true;
-        self.ammo.on(size);
-        // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
-        let _ = (o.desired_state, &o.stance_changed, translate);
+        // On() (menu state none): the stance on, the counts On, m_messages and m_messages3 on
+        if !self.menu_up {
+            self.on(true, size);
+        }
+        // m_poseBitmap.Tick (lane hud5: a virtual call in r0001 -- PoseBitmap::Tick, the vtable 0x4056F0's
+        // slot 12; the port's earlier records devirtualised it to C2D's empty Tick): the flag taken
+        self.pose.tick(*o.stance_changed, o.desired_state, dt, translate);
+        *o.stance_changed = false;
         match o.kit {
             Ok(k) => {
                 if let Err(e) = self.ammo.update(&k, size) {
@@ -563,6 +760,9 @@ impl Hud {
                 1.0
             };
             self.ammo.set_trans(t);
+            if let Some(team) = self.team.as_mut() {
+                team.set_opacity(t);
+            }
             if self.fade_in > 1.5 {
                 self.fade_in = -1.0;
             }
@@ -573,8 +773,23 @@ impl Hud {
     /// the stance word.
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut out = vec![Leaf::Phase(12), Leaf::Phase(13)];
+        // (lane hud4) the reticle -- m_bitmap, the four corners -- first in phase 13's list (hd4's order)
+        if let Some(r) = self.ret.as_ref().filter(|_| self.ret_on) {
+            if let Some(b) = self.ret_bitmap.clone() {
+                out.push(b);
+            }
+            r.leaves(&mut out);
+        }
         for q in &self.queues {
             q.draw(&self.face, &mut out);
+        }
+        // (lane hud6) the compass and the team panel (their place in the list not held to a record: the
+        // leaves are, by `hud_compass` / `hud_team`)
+        if let Some(c) = self.compass.as_ref().filter(|_| self.compass_on) {
+            c.leaves(&mut out);
+        }
+        if let Some(t) = self.team.as_ref().filter(|_| self.team_on) {
+            t.leaves(&mut out);
         }
         self.ammo.leaves(&self.face, &mut out);
         out.push(Leaf::Phase(14));

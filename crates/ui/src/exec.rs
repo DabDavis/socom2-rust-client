@@ -181,6 +181,7 @@ pub mod ty {
     pub const OBJECT_MOTION: u16 = 0x15;
     pub const OBJECT_MOTION_FROM_TO: u16 = 0x16;
     pub const OBJECT_OPACITY_FROM_TO: u16 = 0x19;
+    pub const OBJECT_MOTION_SI_SCRIPT: u16 = 0x1A;
     pub const SOUND: u16 = 0x1E;
     pub const WHILE: u16 = 0x27;
     pub const END_WHILE: u16 = 0x28;
@@ -304,6 +305,8 @@ pub struct Set {
     pub started: bool,
     pub was_started: bool,
     pub available: bool,
+    /// `m_si_script` (`CZAnimSet::LoadSIScript`): OBJECT_MOTION_SI_SCRIPT's scripts (lane pworld9).
+    pub si_scripts: Vec<crate::zanim::SiScript>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -338,6 +341,8 @@ pub struct Zanim {
     /// Lane M16: GetAvailable's passes over an anim not running whose particle source still goes
     /// (CZAnim::Running's second half deciding).
     pub busy_by_sources: usize,
+    /// Lane pworld11: valves whose value is not known here (their index, why): a VALVE test reading one refuses.
+    pub unknown_valves: Vec<(usize, String)>,
 }
 
 fn rd32(b: &[u8], o: usize) -> u32 {
@@ -350,6 +355,12 @@ fn rd16(b: &[u8], o: usize) -> u16 {
 /// control; read at each test, which are few: the tests set it mid-process).
 fn nc_range_node() -> bool {
     std::env::var("MZ_NC").is_ok_and(|v| v == "rangenode")
+}
+
+/// Lane pworld9: MZ_NC=sistill -- OBJECT_MOTION_SI_SCRIPT's frames played without the node moved (a negative
+/// control: the film's camera then stands where the last command left it).
+fn nc_si_still() -> bool {
+    std::env::var("MZ_NC").is_ok_and(|v| v == "sistill")
 }
 
 fn rdf(b: &[u8], o: usize) -> f32 {
@@ -458,6 +469,31 @@ fn quat_mul(t: &[f32; 4], b: &[f32; 4]) -> [f32; 4] {
     };
     o[3] -= tmp[3] + inner;
     o
+}
+
+/// An SI script frame's length: its 16-byte header and 80 bytes for each track (flags 1, 2, 4).
+fn frame_len(flags: u32) -> usize {
+    16 + 80 * ((flags & 1) + (flags >> 1 & 1) + (flags >> 2 & 1)) as usize
+}
+
+/// The flags of the frame at `off`, `None` where the frame and its tracks are not all within the
+/// script's data (the game would read past its buffer; the disc's tile -- `si_census`).
+fn frame_flags(s: &crate::zanim::SiScript, off: usize) -> Option<u32> {
+    let f = u32::from_le_bytes(s.data.get(off..off + 4)?.try_into().unwrap());
+    (off + frame_len(f) <= s.data.len()).then_some(f)
+}
+
+/// `CQuat::Exp(axis)`: (axis * sinf(|axis|) / |axis|, cosf(|axis|)); the unit quaternion at 0.
+fn quat_exp(v: [f32; 3]) -> [f32; 4] {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if len2 == 0.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let len = len2.sqrt();
+    let s = len.sin();
+    let w = len.cos();
+    let k = s / len;
+    [v[0] * k, v[1] * k, v[2] * k, w]
 }
 
 /// `CQuat::Normalize()`: every word by 1 / sqrtf(w*w + the vector's inner product).
@@ -632,6 +668,8 @@ impl Zanim {
             self.cur_anim = None;
             self.cur_seq = None;
             self.sets[si].names = d.names.clone();
+            // CZAnimSet::Load: LoadSIScript grows the set's list (realloc'd onto what it had)
+            self.sets[si].si_scripts.extend(d.si_scripts.iter().cloned());
             for a in &d.anims {
                 let p = &a.params;
                 let w = |o: usize| p.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
@@ -829,6 +867,11 @@ impl Zanim {
         } else if (st == 1 || st == 5) && self.anims[a].activation == 3 {
             self.refuse("OnWeaponHitInit".into());
         }
+    }
+
+    /// `CZAnim::Refresh(false)` from the game's code (lane pworld8: CZHudMissionCams::PlayCamera's).
+    pub fn refresh_anim(&mut self, host: &mut dyn Host, a: usize) {
+        self.refresh(host, a);
     }
 
     /// `CZAnim::Refresh(false)`: the nodes looked up again, the valves forgotten.
@@ -1563,13 +1606,205 @@ impl Zanim {
             ty::OBJECT_MOTION_FROM_TO => self.from_to_begin(host, pc),
             ty::CALL_ANIMATION => self.call_begin(host, pc),
             ty::OBJECT_MOTION => self.motion_begin(host, pc),
-            0x14 | 0x17 | 0x18 | 0x1A | 0x1C | 0x29 => {
+            // zAnimMultiObjectMotionScriptBegin: each node's offset, time and frames cleared
+            ty::OBJECT_MOTION_SI_SCRIPT => {
+                let b = &mut self.anims[a].seq;
+                let count = rd16(b, pc + 4) as usize;
+                for i in 0..count {
+                    let r = pc + 8 + 0x3C * i;
+                    wr32(b, r + 0x10, 0);
+                    wrf(b, r + 0xC, 0.0);
+                    wr32(b, r + 0x38, 0);
+                }
+            }
+            0x14 | 0x17 | 0x18 | 0x1C | 0x29 => {
                 if !host.other_begin(self, ty, pc) {
                     self.refuse(format!("the begin of command {ty:#x}"));
                 }
             }
             _ => host.begin_hook(self, ty, pc),
         }
+    }
+
+    /// `zAnimMultiObjectMotionScriptTick` (lane pworld9): each node's script run from the same
+    /// dT; done when all are, the least time left handed back.
+    fn multi_script_tick(&mut self, host: &mut dyn Host, pc: usize, dt: &mut f32) -> bool {
+        let a = self.cur_anim.unwrap();
+        let count = rd16(&self.anims[a].seq, pc + 4) as usize;
+        if count == 0 {
+            return true;
+        }
+        let t = *dt;
+        let mut left = t;
+        let mut done = true;
+        for i in 0..count {
+            *dt = t;
+            if !self.script_tick(host, a, pc + 8 + 0x3C * i, dt) {
+                done = false;
+            }
+            if *dt < left {
+                left = *dt;
+            }
+        }
+        *dt = left;
+        done
+    }
+
+    /// `zAnimObjectMotionScriptTick`: one node's script (the record at `r`), frame after frame until
+    /// dT or the script runs out. A missing node or script is done, as the game's.
+    fn script_tick(&mut self, host: &mut dyn Host, a: usize, r: usize, dt: &mut f32) -> bool {
+        let node = self.anims[a].seq[r + 5] as usize;
+        if node == 0 {
+            return true;
+        }
+        let Some(n) = self.get_node(host, a, node, false) else { return true };
+        let index = self.anims[a].seq[r + 7] as usize;
+        let set = self.anims[a].set;
+        let Some(script) = self.sets.get(set).and_then(|s| s.si_scripts.get(index)).cloned() else {
+            return true;
+        };
+        let mut t = self.cmd_timer();
+        let mut done = false;
+        if rd32(&self.anims[a].seq, r + 0x10) as i32 >= script.size {
+            return true;
+        }
+        loop {
+            let off = rd32(&self.anims[a].seq, r + 0x10) as usize;
+            let Some(flags) = frame_flags(&script, off) else {
+                self.refuse(format!("OBJECT_MOTION_SI_SCRIPT: a frame past its script's data ({off:#x})"));
+                return true;
+            };
+            match self.apply_script_frame(host, a, r, n, &script, off, t, dt) {
+                Some(u) => t += u,
+                None => return true,
+            }
+            if *dt > 0.0 {
+                let b = &mut self.anims[a].seq;
+                let f = rd32(b, r + 0x38).wrapping_add(1);
+                wr32(b, r + 0x38, f);
+                wr32(b, r + 0x10, (off + frame_len(flags)) as u32);
+                wrf(b, r + 0xC, 0.0);
+                if (off + frame_len(flags)) as i32 >= script.size {
+                    done = true;
+                }
+            }
+            if !(*dt > 0.0 && !done) {
+                break;
+            }
+        }
+        done
+    }
+
+    /// `apply_script_frame`: the frame at `off` played from `t` for up to dT -- waiting for its
+    /// start, then the node moved along it (on into the next frame without a stop when that one
+    /// has the same tracks and starts by then). The time used; `None` refused.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_script_frame(
+        &mut self,
+        host: &mut dyn Host,
+        a: usize,
+        r: usize,
+        n: NodeId,
+        script: &crate::zanim::SiScript,
+        off: usize,
+        mut t: f32,
+        dt: &mut f32,
+    ) -> Option<f32> {
+        let d = &script.data;
+        let flags = rd32(d, off);
+        let start = rdf(d, off + 4);
+        let end = rdf(d, off + 8);
+        let mut used = 0.0f32;
+        if t + *dt < start {
+            let wait = *dt;
+            *dt = 0.0;
+            return Some(wait);
+        }
+        if t < start {
+            used = start - t;
+            t = start;
+            *dt -= used;
+        }
+        let step;
+        if t + *dt > end {
+            let next = off + frame_len(flags);
+            if (next as i32) < script.size {
+                let Some(nf) = frame_flags(script, next) else {
+                    self.refuse(format!("OBJECT_MOTION_SI_SCRIPT: a frame past its script's data ({next:#x})"));
+                    return None;
+                };
+                if nf == flags && t + *dt > rdf(d, next + 4) {
+                    let left = end - t;
+                    *dt -= left;
+                    used += left;
+                    // the record's time the frame's end and its offset as it was -- its frames
+                    // count keeps the ++ (the game restores only the offset)
+                    let b = &mut self.anims[a].seq;
+                    wrf(b, r + 0xC, end);
+                    let f = rd32(b, r + 0x38).wrapping_add(1);
+                wr32(b, r + 0x38, f);
+                    return Some(used);
+                }
+            }
+            step = end - t;
+        } else {
+            step = *dt;
+        }
+        let b = &mut self.anims[a].seq;
+        let time = rdf(b, r + 0xC) + step;
+        wrf(b, r + 0xC, time);
+        let cflags = b[r + 4];
+        let origin = [rdf(b, r + 0x14), rdf(b, r + 0x18), rdf(b, r + 0x1C)];
+        let mut k = off + 16;
+        let cubic = |k: usize, axis: usize| {
+            let c = |i: usize| rdf(d, k + 0x20 + 16 * axis + 4 * i);
+            c(0) + time * (c(1) + time * (c(2) + time * c(3)))
+        };
+        if flags & 1 != 0 {
+            let mut p = if cflags & 0x10 != 0 {
+                if script.spline {
+                    [rdf(d, k + 0x20), rdf(d, k + 0x30), rdf(d, k + 0x40)]
+                } else {
+                    [rdf(d, k), rdf(d, k + 4), rdf(d, k + 8)]
+                }
+            } else if script.spline {
+                [cubic(k, 0), cubic(k, 1), cubic(k, 2)]
+            } else {
+                std::array::from_fn(|i| rdf(d, k + 4 * i) + rdf(d, k + 0x10 + 4 * i) * time)
+            };
+            if cflags & 1 != 0 {
+                for i in 0..3 {
+                    p[i] += origin[i];
+                }
+            }
+            if !nc_si_still() {
+                host.set_position(n, p);
+            }
+            k += 80;
+        }
+        if flags & 2 != 0 {
+            let key: [f32; 4] = std::array::from_fn(|i| rdf(d, k + 4 * i));
+            let q = if cflags & 0x10 != 0 {
+                key
+            } else {
+                let v = if script.spline {
+                    [cubic(k, 0), cubic(k, 1), cubic(k, 2)]
+                } else {
+                    std::array::from_fn(|i| rdf(d, k + 0x10 + 4 * i) * time)
+                };
+                quat_normalize(quat_mul(&quat_exp(v), &key))
+            };
+            if host.rotation(n).is_none() {
+                self.refuse("OBJECT_MOTION_SI_SCRIPT turning a node the host keeps no matrix for".into());
+                return None;
+            }
+            if !nc_si_still() {
+                host.set_rotation(n, q);
+            }
+        }
+        used += step;
+        *dt -= step;
+        Some(used)
     }
 
     /// `zAnimCallAnimBegin`: the call's arguments gathered -- the anim's own (1), two nodes (2, 4),
@@ -1992,6 +2227,7 @@ impl Zanim {
                 None => host.other(self, ty, pc, dt).unwrap_or(true),
             },
             ty::OBJECT_MOTION => self.motion_tick(host, pc, dt),
+            ty::OBJECT_MOTION_SI_SCRIPT => self.multi_script_tick(host, pc, dt),
             // lane M16: zAnimRangeTestTick (a node the host cannot place: the host's answer, fed)
             ty::RANGE_TEST => match self.range_test(host, pc) {
                 Some(d) => d,
@@ -2829,6 +3065,11 @@ impl Zanim {
             None
         };
         let Some(v) = v else { return false };
+        if let Some((_, why)) = self.unknown_valves.iter().find(|u| u.0 == v) {
+            let why = why.clone();
+            self.refuse(why);
+            return false;
+        }
         let x = self.valves[v].value;
         let mut c = value;
         if fl & 0x10 != 0 {
@@ -3265,6 +3506,30 @@ impl Zanim {
     pub fn seq_pc(&self, a: usize, k: usize) -> Option<usize> {
         let o = self.seq_at(a, k)?;
         Some(rd32(&self.anims[a].seq, o + 8) as usize - o)
+    }
+
+    /// `func_00270BE0(anim, chain)` (CZAnim::Pause with SOCOM II's flag): a running anim paused, the chain's too when
+    /// asked; whether any was. (Running's particle half is the host's: the anim's own state here.)
+    pub fn pause_chain(&mut self, a: usize, chain: bool) -> bool {
+        let mut paused = false;
+        if running(self.anims[a].state) {
+            self.anims[a].paused = true;
+            paused = true;
+        }
+        if chain && let Some(s) = self.anims[a].sibling {
+            paused |= self.pause_chain(s, chain);
+        }
+        paused
+    }
+
+    /// `func_002709B0(anim, chain)` (CZAnim::Resume): the anim unpaused, the chain's too when asked; whether any runs.
+    pub fn resume_chain(&mut self, a: usize, chain: bool) -> bool {
+        self.anims[a].paused = false;
+        let mut r = running(self.anims[a].state);
+        if chain && let Some(s) = self.anims[a].sibling {
+            r |= self.resume_chain(s, chain);
+        }
+        r
     }
 
     /// `func_002707C0`: a running anim stopped (the game's code: its owner's), off the scheduler.

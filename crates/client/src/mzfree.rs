@@ -73,6 +73,11 @@ pub struct FreeSeal {
     pub pos: [f32; 3],
     /// its world child, when made
     pub child: Option<usize>,
+    /// lane aistate: m_aiParams (`sim::aware::params`: the entry's over the type's; `None`: not read -- the AI's Tick
+    /// refuses)
+    pub ai_params: Option<gamez::chars::AiParams>,
+    /// lane combat: `m_isAlive` (made alive; `kill_seal` the death's world side)
+    pub alive: bool,
 }
 
 /// Lane pworld6: `UIPlayMPEG` (zanim_menu.cpp, OVL1 0x27AB30), the mission's UI command 0x101 (objectives' insertion and
@@ -112,10 +117,246 @@ impl Mpeg {
     }
 }
 
+/// Lane pworld9: CameraZoom's lens effects (thezoom.cpp) as the free walk drives them: the lens anims (`data_00408CA0`,
+/// LoadLensFx's names; the blindplayer anims `data_00408C88`), the effect before and now (`data_003DC350` /
+/// `data_003DC358`, the image's 8 and 8), the playing anim (`data_00408CC8`), what its Activate gave (`data_00408CD0`),
+/// the missing count (`data_00408CE8`), the hold (`data_00408CF0`) and LensFxOn (`data_003DC360`, the image's 1).
+/// LoadLensFx at the first free walk (CMission::Start, after the sets' Start); HandleNewZoom's SetLensFx after each walk
+/// (the zoom ticks the caller hands over: `zoom`); HoldLensFx(1) at PlayCamera; ReleaseLensFx(1) at CleanupCamera
+/// (`release`); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) (`pause`). Refused (`refused`: the lens anims' state
+/// unknown from there, and TRUE_COLOR_SCALE / SCALE_COLOR with it): a weapon's zoom state (5-12: HasThermal, the night,
+/// the scope's starlight -- the kit's). Running is the anim's own state (CZAnim::Running's particle half: the lens anims start
+/// no source on the disc's M51 -- not checked per anim).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LensFx {
+    pub on: bool,
+    pub anims: [Option<usize>; 9],
+    pub blind: [Option<usize>; 3],
+    pub prev: u8,
+    pub cur: u8,
+    pub playing: Option<usize>,
+    pub activated: Option<usize>,
+    pub missing: u32,
+    pub hold: u8,
+    pub loaded: bool,
+    /// HandleNewZoom's inputs since the last walk (changed, zoom state), in order
+    pub zoom: Vec<(bool, i8)>,
+    /// CleanupCamera's ReleaseLensFx(1) due before the next walk
+    pub release: bool,
+    /// the pause menu's HoldLensFx(2) (true) / ReleaseLensFx(2) (false) since the last walk, in order (the caller's)
+    pub pause: Vec<bool>,
+    /// SetLensFx calls made (effect, whether an anim was activated)
+    pub sets: Vec<(u8, bool)>,
+    /// Lane pworld10: what a weapon's zoom state picks its lens by (the caller's; `None`: those states refused)
+    pub weapon: Option<WeaponLens>,
+    pub refused: Option<String>,
+}
+
+impl Default for LensFx {
+    fn default() -> Self {
+        LensFx {
+            on: true,
+            anims: [None; 9],
+            blind: [None; 3],
+            prev: 8,
+            cur: 8,
+            playing: None,
+            activated: None,
+            missing: 0,
+            hold: 0,
+            loaded: false,
+            zoom: vec![],
+            release: false,
+            pause: vec![],
+            sets: vec![],
+            weapon: None,
+            refused: None,
+        }
+    }
+}
+
+/// Lane pworld10: HandleNewZoom's inputs for a weapon's zoom state (thezoom.cpp): `CZSealBody::HasThermal(0)` (the kit
+/// holds item 195, the goggles), the world's `m_night_mission`, and whether the mission read a `weapon_overrides`
+/// primary or secondary (theMission+0x194 / +0x19C: CMission::Read; M51 has none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponLens {
+    pub thermal: bool,
+    pub night: bool,
+    pub scoped: bool,
+}
+
+impl WeaponLens {
+    /// From the kit's items (`weapons`, by item index: `None` an empty slot) -- `None` where the kit is not modelled.
+    pub fn from_kit(kit: &sim::kit::Kit, night: bool, scoped: bool) -> Option<WeaponLens> {
+        if !kit.on || kit.weapons.len() != kit.items.len() {
+            return None;
+        }
+        Some(WeaponLens { thermal: kit.weapons.iter().flatten().any(|w| w.id == 195), night, scoped })
+    }
+}
+
+/// LoadLensFx's names, by LENS_FX (init, none, thermal, nvg, starlight scope, scope, binocs, first, third person).
+pub const LENS_FX_ANIMS: [&str; 9] = [
+    "init_lens_fx",
+    "to_no_lens_fx",
+    "to_thermal_lens_fx",
+    "to_nvg_lens_fx",
+    "to_starlight_scope_lens_fx",
+    "to_scope_lens_fx",
+    "to_binocs_lens_fx",
+    "to_first_person_lens_fx",
+    "to_third_person_lens_fx",
+];
+
+impl LensFx {
+    /// `CameraZoom::LoadLensFx`: the effects third person, ClearLensFx, the anims named, SetLensFx(third person).
+    /// (The lens colours it notes, data_00408D00.., are read by nothing modelled.)
+    pub fn load(&mut self, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.prev = 8;
+        self.cur = 8;
+        // ClearLensFx
+        self.anims = [None; 9];
+        self.blind = [None; 3];
+        if let Some(a) = self.playing.take() {
+            z.stop(host, a);
+        }
+        self.activated = None;
+        for (k, n) in [b"blindplayer01", b"blindplayer02", b"blindplayer03"].iter().enumerate() {
+            self.blind[k] = z.get_anim(&n[..]);
+        }
+        if self.on {
+            for (k, n) in LENS_FX_ANIMS.iter().enumerate() {
+                self.anims[k] = z.get_anim(n.as_bytes());
+            }
+        }
+        self.set(8, z, host);
+        self.loaded = true;
+    }
+
+    /// `LensFxAnim(fx)`: the effect's anim, or no lens's.
+    fn anim_of(&self, fx: u8) -> Option<usize> {
+        self.anims.get(fx as usize).copied().flatten().or(self.anims[1])
+    }
+
+    /// `CameraZoom::SetLensFx(fx)` (and SetLensFxEnum): unless held, the effect before noted, the playing anim
+    /// stopped, the effect's anim (or no lens's) activated.
+    pub fn set(&mut self, fx: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        if self.hold != 0 {
+            return;
+        }
+        self.prev = self.cur;
+        self.cur = fx;
+        if let Some(a) = self.playing {
+            z.stop(host, a);
+            self.activated = None;
+        }
+        self.playing = self.anim_of(fx);
+        match self.playing {
+            Some(a) => {
+                self.activated = z.activate(host, a, None);
+                self.missing = 0;
+            }
+            None => self.missing += 1,
+        }
+        if self.prev == 9 {
+            self.prev = self.cur;
+        }
+        self.sets.push((fx, self.activated.is_some()));
+    }
+
+    /// HandleNewZoom's lens block for one zoom tick (`changed` bZoomUp || bZoomDown, `state` the SEAL's zoom state):
+    /// on a change, the effect not yet set, or no anim activated and no hold -- the state's effect. `Err` for the
+    /// states whose effect is the kit's (a weapon's zoom).
+    pub fn zoom_tick(&mut self, changed: bool, state: i8, z: &mut Zanim, host: &mut dyn ui::exec::Host) -> Result<(), String> {
+        if !(changed || self.cur == 0 || self.activated.is_none() && self.hold == 0) {
+            return Ok(());
+        }
+        let fx = match state {
+            0 => 8,
+            1 => 7,
+            2 => 2,
+            3 => 3,
+            // binoculars: SetLensFx only with LensFxOn
+            4 if self.on => 6,
+            4 => return Ok(()),
+            // lane pworld10: ZOOMSTATE_WEAPONDEF1-8 -- HasThermal(0) the thermal's; else the night mission or a scoped
+            // mission's starlight the starlight scope's (Apply_LensEffects only without LensFxOn); else the scope's
+            5..=12 => {
+                let w = self.weapon.ok_or_else(|| format!("HandleNewZoom: a weapon's zoom state {state}: the kit's thermal, the night, the overrides not given"))?;
+                if w.thermal {
+                    2
+                } else if w.night || w.scoped {
+                    if w.scoped && !w.night {
+                        return Err("HandleNewZoom: a mission's weapon_overrides (the starlight by the item's class, CZWeapon::IsPrimary/IsSecondary) not written".into());
+                    }
+                    if !self.on {
+                        return Err("HandleNewZoom: the starlight scope's Apply_LensEffects without LensFxOn (the kit's) not written".into());
+                    }
+                    4
+                } else {
+                    5
+                }
+            }
+            // default: with LensFxOn no lens's effect (else the kit's Apply_LensEffects(false) alone)
+            _ if self.on => 1,
+            _ => return Ok(()),
+        };
+        self.set(fx, z, host);
+        Ok(())
+    }
+
+    /// `CameraZoom::HoldLensFx(hold)`'s lens anims: the hold taken -- the playing anim stopped, the effect then 9 --,
+    /// on 1 the first person's anim started unless running, the blindplayer anims paused (chains). The colours, the
+    /// tints and thePipe's two words are the caller's.
+    pub fn hold_fx(&mut self, hold: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) {
+        self.hold |= hold;
+        if self.hold != 0 {
+            self.activated = None;
+            if let Some(a) = self.playing.take() {
+                z.stop(host, a);
+                self.prev = self.cur;
+                self.cur = 9;
+            }
+        }
+        if hold == 1
+            && let Some(fp) = self.anims[7]
+            && !z.anim_running(fp)
+        {
+            z.activate(host, fp, None);
+        }
+        for b in self.blind.iter().flatten() {
+            z.pause_chain(*b, true);
+        }
+    }
+
+    /// `CameraZoom::ReleaseLensFx(hold)`'s lens anims: the hold xor-ed; with none left RestoreLensFx (SetLensFx of the
+    /// effect before), the blindplayer anims resumed (chains), the first person's anim stopped if running. The
+    /// colours and SeeFarther are the caller's. Whether no hold is left.
+    pub fn release_fx(&mut self, hold: u8, z: &mut Zanim, host: &mut dyn ui::exec::Host) -> bool {
+        self.hold ^= hold;
+        if self.hold != 0 {
+            return false;
+        }
+        let prev = self.prev;
+        self.set(prev, z, host);
+        for b in self.blind.iter().flatten() {
+            z.resume_chain(*b, true);
+        }
+        if let Some(fp) = self.anims[7]
+            && z.anim_running(fp)
+        {
+            z.stop(host, fp);
+        }
+        true
+    }
+}
+
 /// The walk's state with no record.
 #[derive(Clone, Debug, Default)]
 pub struct Free {
     pub seals: Vec<FreeSeal>,
+    /// Lane pworld9: CameraZoom's lens effects' anims.
+    pub lensfx: LensFx,
     /// refusals by kind (the anim holds there)
     pub refused: BTreeMap<String, usize>,
     /// the game's activations queued for the next walk: the anim and its arguments
@@ -126,16 +367,87 @@ pub struct Free {
     /// lane ai4: the AI's task commands (`sim::aitask`) -- each SEAL's controller (None: the player's) and the
     /// constants they read (None until `set_ai`: the commands stay refused)
     pub ctls: Vec<Option<sim::aitask::Ctl>>,
+    /// Lane ai11: each SEAL's m_health where something changed it (by its place in `seals`): the viewer's combat writes
+    /// `sim::damage::Health::health` after each hit; absent, the constructor's 1.0 (the body refuses any damaging
+    /// landing, so offline nothing else writes it)
+    pub health: BTreeMap<usize, f32>,
     pub ai_consts: Option<sim::aitask::Consts>,
+    /// lane aistate: the AIs whose alertness took a record-only input (the first reason): their band refuses
+    pub aware_lost: BTreeMap<usize, String>,
     /// Lane pworld5: the player body's `m_inside` as its tick left it (PLAYER_INDOORS' answer), the caller's each frame
     /// (`None`: the player not ticked -- the command refused).
     pub player_inside: Option<bool>,
+    /// Lane ai8: the follow (CAiSFollow::Tick up to its steps) of the AIs following the player
+    pub follow: FollowFree,
+    /// lane aistate2: ai::snooze_time (data_0066AFF0: InitAi's -2.0) and aiEnabled as the caller gives it each frame (the
+    /// film's SetAiEnabled: `Film::ai_enabled`)
+    pub snooze_time: f32,
+    pub ai_enabled: bool,
+    /// Lane pworld12: the turrets and vehicles the load made (`sim::hookups::load`); `None`: not given -- the team
+    /// valves stay unknown
+    pub hookups: Option<Vec<Hookup>>,
+}
+
+/// Lane pworld12: a turret or vehicle the mission's load made (CTurret::LoadTurrets / CVehicle::LoadVehicles), as
+/// RefreshTeamValves counts it: its node's name, its team mask (the definition's, joined to 27 / 26), alive.
+#[derive(Clone, Debug)]
+pub struct Hookup {
+    pub name: Vec<u8>,
+    pub team: u32,
+    pub turret: bool,
+    pub alive: bool,
+}
+
+/// Lane ai8: what the follow reads of its master, the player (`Free::player_moved`), and each follower's state.
+#[derive(Clone, Debug, Default)]
+pub struct FollowFree {
+    pub consts: Option<sim::followtick::Consts>,
+    /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
+    pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    /// the player's m_mapLocValid (None: the creation's invalid cell)
+    pub valid: Option<sim::aimap::Loc>,
+    pub snake: sim::snake::Snake,
+    pub snake_on: bool,
+    pub params: sim::followtick::Params,
+    /// each follower's state (by its place in `Free::seals`), and the Tick's last answer
+    pub states: BTreeMap<usize, sim::followtick::State>,
+    pub fronts: BTreeMap<usize, sim::followtick::Front>,
+    /// Lane ai9: the follower's whole frame (`sim::followai`) for each follower whose body the caller ticks
+    /// (`bodies`, given before `ai_tick`): its controller, and what the frame left for the body (`outs`)
+    pub ai9: Option<Ai9Consts>,
+    pub followers: BTreeMap<usize, sim::followai::Follower>,
+    pub bodies: BTreeMap<usize, sim::followai::Body>,
+    pub outs: BTreeMap<usize, sim::followai::Out>,
+    /// the player's body state, weapon state and GetMaxZMotion forward speed (the caller's, each frame)
+    pub master_body: Option<(i32, i32, Option<f32>)>,
+    /// each SEAL's cell this frame (the occupied cells: UpdateAiMapLoc's SetOccupied of every SEAL)
+    pub occupied: Vec<sim::aimap::Loc>,
+    /// lane ai11: the game clock (theMission's m_timer: the AI frames' dT summed in single precision, added before
+    /// the AIs tick -- the records' first `ck` is the first frame's dT)
+    pub clock: f32,
+}
+
+/// Lane ai9: the tunings `sim::followai` reads (OVL2), read once by the caller.
+#[derive(Clone, Debug)]
+pub struct Ai9Consts {
+    pub steps: sim::followtick::StepConsts,
+    pub plan: sim::aipath::Consts,
+    pub ai: sim::ai::Consts,
+    pub follow: sim::follow::Consts,
+    pub ladder_anims: [i32; 3],
+    /// lane ai10: the hide's words (func_00559580's order, the counts' slack, step 4's reach and period)
+    pub hide: sim::hide::Consts,
+    /// lane ai11: func_00556370's tunings and the raises' (the alert record's tick and the line walk's raise)
+    pub tick: sim::tick::TickConsts,
+    pub alert: sim::alert::Consts,
 }
 
 impl Free {
     /// The AI task commands run from here on (lane ai4): every non-player SEAL a controller as CSealCtrlAi's
     /// constructor leaves it (its state stack not computed: INSTATE refuses, SetAiMode refuses the controller).
     pub fn set_ai(&mut self, c: sim::aitask::Consts) {
+        // lane aistate2: InitAi's data_0066AFF0 = -2.0 (ai::snooze_time: the first snooze pass ~3 s in)
+        self.snooze_time = -2.0;
         // lane ai6: the creation's PopAll (an empty stack, `sim::aitask::Ctl::created_stack`'s words); a Navy SEAL's
         // FOLLOW (CSealUnit::Tick's m_a1 chain: IssueCommand(4) -- the chain's trigger not run here, its push held on
         // every Navy AI SEAL of five m51 records, tests/ai_created) pushed here, before the first walk; anyone else's
@@ -145,13 +457,57 @@ impl Free {
             .seals
             .iter()
             .map(|s| {
-                (!s.player).then(|| sim::aitask::Ctl {
-                    stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
-                    ..Default::default()
+                (!s.player).then(|| {
+                    // lane ai11: m_look_mode AIL_NORMAL (0) -- CSealCtrl's constructor and InitAiBrain both ClearLook(AIL_ALL);
+                    // kept known only while no unmodelled writer can run (`ai_tick`: an awake AI's PreTick, its target look)
+                    let mut k = sim::aitask::Ctl {
+                        stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
+                        look_mode: Some(0),
+                        ..Default::default()
+                    };
+                    // lane aistate: InitAiBrain's params and courage
+                    if let Some(p) = s.ai_params {
+                        k.init_params(&c, p);
+                    }
+                    k
                 })
             })
             .collect();
         self.ai_consts = Some(c);
+        // lane ai8: the player's snake path on, 75 long, as every record's first F line has it (state 4, its one point
+        // the player's cell: the creation's UpdateAiMapLoc added it, so it was on before -- who turned it on is not
+        // found; the followers' UpdateFollowParams would turn it on at their first Tick anyway)
+        self.follow.snake.set_update(&mut self.follow.snake_on, true, 75);
+    }
+
+    /// Lane ai8: the player's m_posW, m_velW and node matrix row 2 after its Tick (the player ticks first: its followers'
+    /// Ticks read them this frame).
+    /// The first call stands for the creation's UpdateAiMapLoc (the records' `[ai] o 2 ffffffff <cell>` before their
+    /// first frame: the player's cell first in its snake).
+    pub fn player_place(&mut self, maps: &sim::aimap::AiMaps, pos: [f32; 3], vel: [f32; 3], row2: [f32; 3]) {
+        if self.follow.valid.is_none() {
+            self.player_moved(maps, pos);
+        }
+        self.follow.master = Some((pos, vel, row2));
+    }
+
+    /// Lane ai8: the player's place after its tick (`CZSealBody::UpdateAiMapLoc`, the PostTick's: the cell kept when it
+    /// can be walked and moved -- the snake path's AddSnakePoint(loc, 5, 0): the player's jump is refused, so no fall's
+    /// flag 8), after its followers' Ticks; InvalidateFollowParams' per-frame clear (the player's parameters brought up
+    /// to date again at the next frame's first follower Tick).
+    pub fn player_moved(&mut self, maps: &sim::aimap::AiMaps, pos: [f32; 3]) {
+        let f = &mut self.follow;
+        f.params.current = false;
+        let Some(l) = maps.location(pos) else { return };
+        let walk = maps.map(l.map).and_then(|m| m.cell(l)).is_some_and(sim::aimap::Map::traversable);
+        if !walk || f.valid.is_some_and(|v| v.x == l.x && v.y == l.y) {
+            return;
+        }
+        f.valid = Some(l);
+        if f.snake.add_point(maps, l, 5, 0).is_err() {
+            f.snake = Default::default();
+            f.snake_on = false;
+        }
     }
 
     /// Lane ai6: an anim of the game's start activations ran: `<name>_start` is OnMissionStart's ActivateEx(1, true) --
@@ -189,15 +545,48 @@ impl Free {
     }
 
     /// Lane ai7: each awake AI's state frame as far as computed (CSealCtrlAi::Tick's StateTick: the script on top --
-    /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once. `aware`: the AI's
-    /// GetAiAware and m_5c8 where computed (lane sense's; `None` refuses the script's band).
-    pub fn ai_tick(&mut self, z: &mut Zanim, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+    /// `Ctl::script_tick`; any other state refuses the controller), its sequence calls made at once.
+    /// Lane aistate: the alertness ours -- `sense(i)` says whether this frame's SetAiAware callers for the AI `i` are
+    /// computed (Ok: none this frame) or still record-only (Err: why -- the sightings' rays, hearing); once one was
+    /// record-only the value is not the game's and the script's band refuses with that reason (`aware_lost`). StateTick
+    /// (PreTick's) reads GetAiAware and m_5c8 as the last Tick left them; then Tick's part runs (`Ctl::aware_tick`:
+    /// the timer, DecayTick at the AI params' rate, Saturate01, m_5c8 += dT). An asleep or dozing AI is not ticked
+    /// here: refused once its alertness is not at rest (value at its goal, no timer), where skipping would differ.
+    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, rand: &mut dyn FnMut() -> i32) {
         let Some(c) = self.ai_consts else { return };
+        // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
+        self.follow.clock += dt;
+        // PreTick(float, void *)'s clock: with aiEnabled, snooze_time += dT; past snooze_rate (1.0) offline, the pass
+        if self.ai_enabled {
+            self.snooze_time += dt;
+            if !(self.snooze_time <= 1.0) {
+                self.snooze_time = 0.0;
+                self.snooze_check();
+            }
+        }
         for i in 0..self.ctls.len() {
+            let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             let Some(k) = self.ctls[i].as_mut() else { continue };
-            if k.refused.is_some() || k.asleep || k.snoozing {
+            if k.refused.is_some() {
                 continue;
             }
+            if k.asleep || k.snoozing {
+                let a = &k.aware;
+                if self.aware_lost.get(&i).is_none() && (a.decay.value != a.decay.goal || a.timer > 0.0) {
+                    k.refused.get_or_insert("CSealCtrlAi::Tick: asleep with its alertness running down (the sleeper's Tick not written)".into());
+                }
+                continue;
+            }
+            // lane ai11: an awake AI's PreTick writes its look (SetLookPosW(7) on a target held or seen, ClearLook(7), the
+            // sensing's and the states' looks) -- the follow's frame keeps its own; any other's look mode is unknown from
+            // here (an asleep AI's PreTick returns before them: its EventTick's reactions are the event pool's, not run)
+            if !navy {
+                k.look_mode = None;
+            }
+            if let Err(e) = sense(i) {
+                self.aware_lost.entry(i).or_insert(e);
+            }
+            let aware = self.aware_lost.get(&i).is_none().then(|| k.aware_band());
             let top = k.stack.as_ref().and_then(|s| s.kinds.first().copied());
             match top {
                 Some(sim::stack::SCRIPT) => {
@@ -207,8 +596,23 @@ impl Free {
                     // CZAnim::Running: the state, or a particle source (none of the walk's free path goes on past its
                     // anim: `sources_live` is false here)
                     let running = a.map(|a| zz.anim_running(a));
-                    let inp = sim::aitask::ScriptIn { running, aware: aware(i), exists: &exists, dt };
+                    let inp = sim::aitask::ScriptIn { running, aware, exists: &exists, dt };
                     k.script_tick(&c, &inp);
+                    if let (Some(r), None, Some(why)) = (k.refused.as_mut(), aware, self.aware_lost.get(&i))
+                        && r.contains("m_5c8")
+                    {
+                        *r = format!("{r} -- the alertness's input: {why}");
+                    }
+                }
+                Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), dt, rand) {
+                        k.refused.get_or_insert(e);
+                    }
+                }
+                Some(sim::stack::FOLLOW) => {
+                    if let Err(e) = follow_tick(&mut self.follow, &self.seals, maps, i, dt) {
+                        k.refused.get_or_insert(e);
+                    }
                 }
                 Some(t) => {
                     k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
@@ -219,8 +623,61 @@ impl Free {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
                 }
             }
+            // Tick's alertness part (the AI alive: no death is computed in the free loop; awake, so bit 15's guard is off)
+            if k.refused.is_none()
+                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive: true }, navy, dt)
+            {
+                k.refused.get_or_insert(e);
+            }
         }
         self.apply_seq(z);
+    }
+
+    /// Lane aistate2: the snoozer's pass (CSealCtrlAi::PreTick(float, void *), seal_sensors.cpp: the "ai_pre_tick" task,
+    /// before the AIs' Ticks, once snooze_time passes snooze_rate offline; `sim::snooze::pass`, held by lane sense's
+    /// snooze_record) as far as it is decided without what is not computed here. The pass reads the player's target list,
+    /// its visibility of each AI and its view cone (lane sense3's sightings: not on master), and theMission's
+    /// m_ai_active_limit / m_ai_unsnoozable_limit (not read here) -- but only for a candidate: an awake AI (bits 8 and 9
+    /// clear) outside both bands (XZ within 400 and -100..300 in height of the player and of squad 3's leader) or a
+    /// dozing one beyond 200 of both. With none the pass answers nothing (`awake` and `snoozing` empty: no
+    /// SetSnoozing), whatever those inputs. So at each pass (snooze_time from InitAi's -2 past snooze_rate 1.0: the
+    /// first ~3 s in, then each second) every controller that could be a candidate is refused with the reason, and the others go on; the target list is taken as every AI
+    /// SEAL (a superset: an AI not on it is no candidate). The leader is squad 3's first SEAL (InitalizeSealUnit's
+    /// bit 3, the entity order: `sim::aitask::sp_unit_of`). A pass whose answer is computed lands with lane sense3.
+    fn snooze_check(&mut self) {
+        let Some((player, _, _)) = self.follow.master else { return };
+        // (the player's place is its tick's; an AI stands where it was made: none moves yet)
+        let leader = self.seals.iter().find(|s| sim::aitask::sp_unit_of(s.team) == 3).map(|s| if s.player { player } else { s.pos });
+        let band = |c: [f32; 3], p: [f32; 3]| {
+            let (dx, dy, dz) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+            !(dy < sim::snooze::MIN_DY) && !(dy > sim::snooze::MAX_DY) && dx * dx + dz * dz < sim::snooze::SLEEP_RADIUS_SQ
+        };
+        let near = |c: [f32; 3], p: [f32; 3]| {
+            let (dx, dz) = (p[0] - c[0], p[2] - c[2]);
+            dx * dx + dz * dz <= sim::snooze::WAKEUP_RADIUS_SQ
+        };
+        for i in 0..self.ctls.len() {
+            let Some(pos) = self.seals.get(i).map(|s| s.pos) else { continue };
+            let Some(k) = self.ctls[i].as_mut() else { continue };
+            if k.refused.is_some() {
+                continue;
+            }
+            let candidate = if !k.asleep && !k.snoozing {
+                !(band(player, pos) || leader.is_some_and(|l| band(l, pos)))
+            } else if k.snoozing {
+                !(near(player, pos) || leader.is_some_and(|l| near(l, pos)))
+            } else {
+                false
+            };
+            if candidate {
+                k.refused.get_or_insert(
+                    "CSealCtrlAi::PreTick's snooze pass: a candidate (outside the player's and the leader's bands) -- the \
+                     player's visibility of it and view cone (lane sense3's sightings) and the mission's AI limits not \
+                     computed"
+                        .into(),
+                );
+            }
+        }
     }
 
     /// Lane ai4: a SEAL's AI awake as the task commands left it (SETMODE's / COMM's / PARAM's SetSleeping: 0x264's
@@ -239,9 +696,184 @@ impl Free {
     }
 }
 
+/// Lane ai8: CAiSFollow::Tick for the follower `i` (`seals[i]`), its master the player, up to the steps
+/// (`sim::followtick::front`). The follower stands where it was made (no AI moves it yet): its place is its census
+/// place, its m_mapLocValid that place's cell. Its slot in the staggered column (SetFormation(1, n): CSealUnit's
+/// walk over its SEALs) is its place among the Navy AI SEALs -- the records' 3, 4, 5 took slots 0, 1, 2. The start
+/// (m_76) creeps with no goal: StopThrottles -- the body stands; its GetDuckStance / SetStanceDelayed are not
+/// written (the stance asked kept). Past the start the steps (HideCheck, StanceCheck, the route's A* planner)
+/// refuse.
+fn follow_tick(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, dt: f32) -> Result<(), String> {
+    let maps = maps.ok_or("the follow: no AI maps")?;
+    let c = match &f.consts {
+        Some(c) => c.clone(),
+        None => return Err("the follow's tunings (OVL2) not read".into()),
+    };
+    let (mpos, mvel, row2) = f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?;
+    if !f.states.contains_key(&i) {
+        let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
+        let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
+        // OnSignal(SIGNAL_0): m_68 = data_00650C28 (15.0)
+        f.states.insert(i, sim::followtick::State::pushed(off, 15.0));
+    }
+    // the master's UpdateFollowParams (twice in the Tick: the second returns at once), the snake turned on
+    if f.params.update(mvel, row2, dt) {
+        f.snake.set_update(&mut f.snake_on, true, 75);
+    }
+    let me = &seals[i];
+    let sloc = maps.location(me.pos).map(|l| l.word()).ok_or("the follower off the AI maps")?;
+    let inp = sim::followtick::In {
+        mpos,
+        mvel,
+        fdir: f.params.formation_dir,
+        mloc: f.valid.map(|l| l.word()).ok_or("the player's cell not known")?,
+        spos: me.pos,
+        sloc,
+        // m_aware_counter: no enemy holds a teammate aware until the perception says so (sense2's): every follower
+        // of the records' meets held with it 0
+        free_navy_seal: me.team & 2 != 0,
+        team: me.team,
+        point_mode: false,
+    };
+    let st = f.states.get_mut(&i).unwrap();
+    let r = sim::followtick::front(&c, maps, st, &mut f.snake, &inp).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
+    f.fronts.insert(i, r.clone());
+    match r {
+        sim::followtick::Front::Start => Ok(()),
+        sim::followtick::Front::PointMode => Err("CAiSFollow::Tick: the point-out's look not written".into()),
+        sim::followtick::Front::Goal { close, .. } => Err(format!(
+            "CAiSFollow::Tick: the steps past the goal (HideCheck, StanceCheck, {}) not written",
+            if close { "step 4's hide" } else { "SetRoute's A* planner" }
+        )),
+    }
+}
+
+/// Lane ai10: the follower's squad as CSealUnit::GetMyLookDir reads it -- CreateSinglePlayerUnits' squads by the
+/// team (`sim::aitask::sp_unit_of`), each SEAL joined in the entity list's order (InitalizeSealUnit: the first
+/// joined its front), m_follow_source the player (alpha's FT_COMMAND 6 passed to its sub-units 2 and 3; held by
+/// tests/follow_hide.rs: 23/23 looks), m_a4 clear (no command sets the squad's look in the free mission). Other
+/// squads: none (SetHideLook refuses).
+fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
+    let n = sim::aitask::sp_unit_of(seals[i].team);
+    if n != 2 && n != 3 {
+        return None;
+    }
+    let members: Vec<usize> = (0..seals.len()).filter(|&j| sim::aitask::sp_unit_of(seals[j].team) == n).collect();
+    Some(sim::hide::UnitLook { set: None, source_player: true, unit_num: n, front: members.first() == Some(&i), size: members.len() })
+}
+
+/// Lane ai9: the follower `i`'s whole frame (`sim::followai::frame`) on its body as the caller ticked it: the
+/// planner, PreTick's dispatch and PathFollowTick, the ramp, the follow's Tick and its steps, PostTick's stance.
+/// Its slot as `follow_tick`'s. The game's draws (StanceCheck, SetStanceDelayed) from the walk's stream: the
+/// order of the AI's draws against the walk's and the particles' within a frame is not measured.
+fn follow_frame(f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>, i: usize, group: Option<bool>, stack_m10: Option<u32>, dt: f32, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+    let maps = maps.ok_or("the follow: no AI maps")?;
+    let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
+    let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
+    let (mpos, mvel, row2) = f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?;
+    let (mstate, mweapon, max_fwd) = f.master_body.ok_or("the follow: the player's body state not given")?;
+    if !f.followers.contains_key(&i) {
+        let slot = seals.iter().take(i).filter(|s| !s.player && s.team & 2 != 0).count();
+        let off = sim::followtick::formation_cells(1, slot).ok_or("SetFormation past the 8 slots")?;
+        let mut fo = sim::followai::Follower::new(off);
+        fo.unit = unit_look(seals, i);
+        f.followers.insert(i, fo);
+    }
+    if f.params.update(mvel, row2, dt) {
+        f.snake.set_update(&mut f.snake_on, true, 75);
+    }
+    let m = sim::followai::Master {
+        pos: mpos,
+        vel: mvel,
+        row2,
+        fdir: f.params.formation_dir,
+        loc: f.valid.ok_or("the player's cell not known")?,
+        state: mstate,
+        weapon_state: mweapon,
+        max_fwd,
+    };
+    let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims, hide: &k.hide };
+    let occ = f.occupied.clone();
+    let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    let body = f.bodies.get(&i).ok_or("no body")?;
+    // lane ai11: the SEALs as the alert reads them -- an id their census place + 1 (the game's are pointers: any
+    // nonzero name), m_mapLocValid (the player's `valid`, a follower's last cell), m_velW
+    let mut known: Vec<(u32, [f32; 3], [f32; 3], Option<sim::aimap::Loc>, Option<i32>)> = Vec::new();
+    for (j, s) in seals.iter().enumerate() {
+        if s.player {
+            known.push((j as u32 + 1, mpos, mvel, f.valid, None));
+        } else if let (Some(b), Some(fo)) = (f.bodies.get(&j), f.followers.get(&j)) {
+            known.push((j as u32 + 1, b.pos, b.vel, fo.here, Some(fo.stance)));
+        }
+    }
+    let me = i as u32 + 1;
+    let (my_vel, my_stance) = (body.vel, f.followers.get(&i).map_or(0, |x| x.stance));
+    let team = seals[i].team;
+    let others: Vec<Option<sim::aimap::Loc>> = seals
+        .iter()
+        .enumerate()
+        .filter(|(j, s)| !s.player && *j != i && !f.followers.contains_key(j))
+        .map(|(_, s)| maps.location(s.pos))
+        .collect();
+    let at_cell = |l: sim::aimap::Loc| -> Result<Option<(u32, u32, bool)>, &'static str> {
+        // func_00569AA0: the first living (awake, when AI-driven) SEAL of the target list on the cell (SameCell: x, y)
+        let same = |c: Option<sim::aimap::Loc>| c.is_some_and(|c| c.x == l.x && c.y == l.y);
+        if others.iter().any(|&c| same(c)) {
+            return Err("func_00569AA0: a SEAL not followed on the met cell (its awake state, stance and place in the target list not computed)");
+        }
+        let hits: Vec<_> = known.iter().filter(|k| k.0 != me && same(k.3)).collect();
+        let Some(h) = hits.first() else { return Ok(None) };
+        if hits.len() > 1 {
+            return Err("func_00569AA0: two SEALs on the met cell (the target list's order not computed)");
+        }
+        Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?)))
+    };
+    // lane ai12: the player's controller is the player's (IsPlayer), a follower's an AI's; its m_throttle[0] the
+    // follower's as its own frame last left it (the player's is not read: func_00557190 reads it of an AI only)
+    let thrs: Vec<(usize, f32)> = f.followers.iter().map(|(j, x)| (*j, x.thr[0])).collect();
+    let thr0 = |j: usize| thrs.iter().find(|t| t.0 == j).map_or(0.0, |t| t.1);
+    let who = |id: u32| {
+        known.iter().find(|k| k.0 == id).map(|k| {
+            let j = k.0 as usize - 1;
+            let player = seals[j].player;
+            sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
+        })
+    };
+    // the target: STAND-IN, said -- CAiTarget as the creation left it (no entity: func_0060A850 false); the
+    // perception that sets it (SensorTick's sightings, EventTick) is not run record-free for the followers
+    let al = sim::followai::AlertIn {
+        clock: f.clock,
+        group,
+        me,
+        at_cell: &at_cell,
+        who: &who,
+        tick: &k.tick,
+        k: &k.alert,
+        stack_m10,
+        target_seen: Some(false),
+    };
+    let fo = f.followers.get_mut(&i).unwrap();
+    let r = sim::followai::frame(&c, maps, fo, &mut f.snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
+    match r {
+        Ok(o) => {
+            f.outs.insert(i, o);
+            Ok(())
+        }
+        Err(e) => {
+            f.outs.remove(&i);
+            Err(e)
+        }
+    }
+}
+
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
 /// running anim's SEAL arguments its `Arg::Int(1, i)` (the activation's select), the stream the walk's.
 struct TaskHost<'a> {
+    /// lane ai11: the mission's AI maps (ai::PAINT writes them), and whether a follower's plan is mid-search (the
+    /// planner's queue front ai::ResetPathPlan would restart)
+    maps: Option<&'a mut sim::aimap::AiMaps>,
+    planning: bool,
+    health: &'a BTreeMap<usize, f32>,
     seals: &'a [FreeSeal],
     ctls: &'a mut Vec<Option<sim::aitask::Ctl>>,
     z: &'a Zanim,
@@ -250,6 +882,39 @@ struct TaskHost<'a> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
+    fn health(&mut self, s: usize) -> Option<f32> {
+        Some(self.health.get(&s).copied().unwrap_or(1.0))
+    }
+    /// Lane ai11: CTPaint::Tick on the mission's AI maps (`sim::aimap::AiMaps::paint`): the region cornered at the
+    /// cell tiled (modes 1, 2) or its type set (3); a tile then calls ai::ResetPathPlan, which restarts the planner
+    /// queue's front plan when it is mid-search -- refused then (no follower plan spans frames here).
+    fn paint(&mut self, loc: u32, value: u16, flags: u32, mode: u8) -> Result<(), String> {
+        let maps = self.maps.as_deref_mut().ok_or("ai::PAINT: no AI maps")?;
+        let l = sim::aimap::Loc::from_word(loc);
+        let tiles = matches!(mode, 1 | 2) && maps.region_at(l).is_some();
+        if tiles && self.planning {
+            return Err("ai::PAINT: ai::ResetPathPlan with a plan mid-search (the queue's restart not written)".into());
+        }
+        if std::env::var_os("AI11_PAINT").is_some()
+            && let Some(r) = maps.region_at(l).cloned()
+        {
+            let mut h = std::collections::BTreeMap::<u32, usize>::new();
+            for y in r.loc.y..r.loc.y + r.dy {
+                for x in r.loc.x..r.loc.x + r.dx {
+                    if let Some(c) = maps.first.cell(sim::aimap::Loc { map: 0, x, y }) {
+                        *h.entry(c >> 19 & 3).or_default() += 1;
+                    }
+                }
+            }
+            eprintln!("[ai11] PAINT before: boundary histogram {h:?}");
+        }
+        let r = maps.paint(l, value, flags, mode).map_err(|e| e.to_string())?;
+        if std::env::var_os("AI11_PAINT").is_some() {
+            eprintln!("[ai11] PAINT {l:?} value {value} flags {flags:#x} mode {mode}: region {:?} changed {r}", maps.region_at(l).map(|r| (&r.name, r.dx, r.dy, r.kind)));
+        }
+        Ok(())
+    }
     fn arg_seal(&mut self, index: i32) -> Option<usize> {
         let args = self.z.anims[self.a].args.as_ref()?;
         let mut sel = args.iter().filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
@@ -278,6 +943,9 @@ impl sim::aitask::Host for TaskHost<'_> {
     }
     fn ctl(&mut self, s: usize) -> Option<&mut sim::aitask::Ctl> {
         self.ctls.get_mut(s)?.as_mut()
+    }
+    fn anim_index(&self) -> Option<usize> {
+        Some(self.a)
     }
     fn rand(&mut self) -> i32 {
         self.rand.next()
@@ -351,7 +1019,8 @@ impl MHost<'_> {
         let seq = &z.anims[a].seq;
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
-        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let planning = f.follow.followers.values().any(|x| x.path.is_planning());
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -360,13 +1029,17 @@ impl MHost<'_> {
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
         // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
         f.apply_seq(z);
-        Some(r.map_err(|e| format!("{e}")))
+        Some(r.map_err(|e| match (std::env::var_os("PW_REFUSED_ANIM"), z.cur_cmd()) {
+            (Some(_), Some((n, _, _))) => format!("{e} ({})", n.split('#').next().unwrap_or(&n)),
+            _ => format!("{e}"),
+        }))
     }
 
     /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
     fn ai_group_unrun(&mut self, z: &Zanim) {
         let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
-        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        let planning = f.follow.followers.values().any(|x| x.path.is_planning());
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
         sim::aitask::group_unrun(&mut h);
     }
 
@@ -382,9 +1055,11 @@ impl MHost<'_> {
 
 impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
-    pub fn ai_tick(&mut self, dt: f32, aware: &dyn Fn(usize) -> Option<(i32, f32)>) {
+    pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
         if let Some(f) = self.free.as_mut() {
-            f.ai_tick(&mut self.z, dt, aware);
+            f.ai_enabled = self.film.as_ref().is_none_or(|m| m.ai_enabled);
+            let r = &mut self.ps.rand;
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, &mut || r.next());
         }
     }
 
@@ -421,7 +1096,47 @@ impl crate::mzanim::Mission {
             }
             pending.push((format!("{name}_ambient"), args()));
         }
+        load_valves(&mut self.z, &seals);
         self.free = Some(Free { seals, pending, ..Default::default() });
+    }
+
+
+    /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
+    /// dynamics are released: the view then).
+    /// Lane pworld12: the turrets and vehicles the load made, given after `start_free` (CMission::LoadVehicles makes
+    /// them before the SEALs' last RefreshTeamValves): the team valves recomputed and known from here on.
+    pub fn set_hookups(&mut self, hookups: Vec<Hookup>) {
+        if let Some(f) = self.free.as_mut() {
+            refresh_team_valves(&mut self.z, &f.seals, &hookups);
+            f.hookups = Some(hookups);
+        }
+    }
+
+    /// (lane combat2) a draw from the mission's one stream (`rand()`, continued from the start): the death anim's pick.
+    pub fn draw(&mut self) -> i32 {
+        self.ps.rand.next()
+    }
+
+    /// Lane combat: SEAL `i` (the free walk's order) dead -- `kill_seal` on the walk's valves; the team valves stay
+    /// unknown while the turrets and vehicles are not given (`set_hookups`).
+    pub fn kill(&mut self, i: usize) {
+        if let Some(f) = self.free.as_mut() {
+            let known = f.hookups.is_some();
+            let h = f.hookups.clone().unwrap_or_default();
+            kill_seal(&mut self.z, &mut f.seals, &h, i);
+            if !known {
+                for t in 0..32 {
+                    let v = self.z.valve_create(format!("aiteam_{t:02}").as_bytes(), 2);
+                    if !self.z.unknown_valves.iter().any(|u| u.0 == v) {
+                        self.z.unknown_valves.push((v, format!("aiteam_{t:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn walk_camera(&self) -> Option<[f32; 16]> {
+        self.nodes.named.get(&b"camera"[..]).copied()
     }
 
     /// One walk with no record at `dt` (the scheduler's), the camera `cam` (the node universe's, the last frame's).
@@ -470,7 +1185,11 @@ impl crate::mzanim::Mission {
     /// The frame time is the walk's dT and the dynamic LOD the `lodLevel` valve's (the host's clock sets both in the
     /// game: said).
     pub(crate) fn particle_free(&mut self, tree: &mut gamez::node::Node, rec: &crate::mzanim::RecFrame) -> Result<(), String> {
-        let Some(cam) = rec.cam.or(self.last_cam) else { return Ok(()) };
+        // lane pworld8: while a film has the dynamics released, the world camera is the node the walk's anim placed
+        // (CAppCamera::Tick does not run): the frame's camera is the walk's, not the caller's
+        let released = self.film.as_ref().is_some_and(|f| !f.dynamics);
+        let walked = if released { self.nodes.named.get(&b"camera"[..]).copied() } else { None };
+        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else { return Ok(()) };
         self.nodes.named.insert(b"camera".to_vec(), cam);
         let campos = [cam[12], cam[13], cam[14]];
         if self.ps.wind_known {
@@ -526,11 +1245,130 @@ pub struct Lens {
     pub messages: Vec<Message>,
     /// TRUE_COLOR_SCALE ticks run
     pub ticks: usize,
+    /// Lane pworld8: SCALE_COLOR's writes (vis_vu.cpp's statics): `CVisual::m_lightTint`, `m_lightTintTarget`,
+    /// `m_lightTintRate` (the particles' Draw functions read the tint), the tint switch (data_004B4A68) and its time
+    /// (data_004B4A78); the commands run
+    pub tint: [[f32; 4]; 4],
+    pub tint_target: [[f32; 4]; 4],
+    pub tint_rate: [[f32; 4]; 4],
+    pub tint_on: bool,
+    pub tint_time: f32,
+    pub scale_ticks: usize,
+    /// Lane pworld8: the lens state unknown (CleanupCamera's ReleaseLensFx(1) lens anims not written): the colours'
+    /// and tints' commands refused from here; MESSAGE (the queue) goes on.
+    pub dropped: bool,
 }
 
 impl Default for Lens {
     fn default() -> Self {
-        Lens { color: [[1.0, 1.0, 1.0, 0.0]; 4], messages: vec![], ticks: 0 }
+        Lens {
+            color: [[1.0, 1.0, 1.0, 0.0]; 4],
+            messages: vec![],
+            ticks: 0,
+            tint: [[0.33, 0.33, 0.33, 0.0]; 4],
+            tint_target: [[0.33, 0.33, 0.33, 0.0]; 4],
+            tint_rate: [[1.0, 1.0, 1.0, 0.0]; 4],
+            tint_on: false,
+            tint_time: 0.0,
+            scale_ticks: 0,
+            dropped: false,
+        }
+    }
+}
+
+impl Lens {
+    /// Lane pworld8: SCALE_COLOR (zanim_cmd_tick.cpp's func_00264580, timeless: true, the dT untouched) on its record
+    /// (`zanim_cmd_scalecolor`: the channels byte 4, the colour at 8, the scale -- SetLightTint(s)' time -- at 0x18):
+    /// every channel (flag 0x10, CVisual::SetLightTints) or each whose bit 0-3 is set (SetLightTint).
+    pub fn scale_color(&mut self, rec: &[u8]) -> Result<bool, String> {
+        let ch = *rec.get(4).ok_or("SCALE_COLOR: a short record")?;
+        let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"));
+        let color = [f(8)?, f(12)?, f(16)?, f(20)?];
+        let time = f(24)?;
+        self.scale_ticks += 1;
+        if ch & 0x10 != 0 {
+            self.set_light_tints(color, time);
+        } else {
+            for i in 0..4 {
+                if ch & (1 << i) != 0 {
+                    self.set_light_tint(color, i, time);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The colour's rgb to a third, its alpha thrice (`1.0f / 0.33f` folded in f32).
+    fn tint_of(color: [f32; 4]) -> [f32; 4] {
+        [color[0] * 0.33, color[1] * 0.33, color[2] * 0.33, color[3] * (1.0f32 / 0.33f32)]
+    }
+
+    /// CVisual::SetLightTints (0x3B78D0): at once for no time, else each target the colour and each rate the step
+    /// from the tint over the time.
+    pub fn set_light_tints(&mut self, color: [f32; 4], time: f32) {
+        self.tint_on = true;
+        self.tint_time = time;
+        let c = Self::tint_of(color);
+        if time == 0.0 {
+            self.tint_target = [c; 4];
+            self.tint = [c; 4];
+        } else {
+            let inv = 1.0 / time;
+            for i in 0..4 {
+                self.tint_target[i] = c;
+                self.tint_rate[i] = std::array::from_fn(|k| (c[k] - self.tint[i][k]) * inv);
+            }
+        }
+    }
+
+    /// CVisual::SetLightTint (0x3B76B0): one channel likewise (the rate's `* (1.0f / time)`).
+    pub fn set_light_tint(&mut self, color: [f32; 4], i: usize, time: f32) {
+        self.tint_on = true;
+        self.tint_time = time;
+        let c = Self::tint_of(color);
+        self.tint_target[i] = c;
+        if time == 0.0 {
+            self.tint[i] = c;
+        } else {
+            self.tint_rate[i] = std::array::from_fn(|k| (c[k] - self.tint[i][k]) * (1.0 / time));
+        }
+    }
+
+    /// CVisual::UpdateLightTints' tint half (the frame's, `dT`): while the switch is up and a target or a tint is off
+    /// the default, the tints stepped by their rates, set to their targets once the time runs out. (The lens
+    /// colours' product, `m_lensScale`, is [`Lens::lens_scale`].)
+    pub fn update_light_tints(&mut self, dt: f32) {
+        if !self.tint_on {
+            return;
+        }
+        let def = [0.33f32, 0.33, 0.33, 0.0];
+        self.tint_on = self.tint_target.iter().any(|t| *t != def) || self.tint.iter().any(|t| *t != def);
+        if self.tint_on {
+            self.tint_time -= dt;
+            for k in 0..4 {
+                let step: [f32; 4] = std::array::from_fn(|c| self.tint_rate[k][c] * dt);
+                for c in 0..4 {
+                    self.tint[k][c] += step[c];
+                }
+            }
+            if self.tint_time <= 0.0 {
+                self.tint_time = 0.0;
+                self.tint = self.tint_target;
+            }
+        }
+    }
+
+    /// UpdateLightTints' lens half: `m_lensScale` -- the lens colours' rgb multiplied, their alphas summed, plus 0.5.
+    pub fn lens_scale(&self) -> [f32; 4] {
+        let mut s = self.color[0];
+        for c in &self.color[1..] {
+            s[0] *= c[0];
+            s[1] *= c[1];
+            s[2] *= c[2];
+            s[3] += c[3];
+        }
+        s[3] += 0.5;
+        s
     }
 }
 
@@ -644,4 +1482,341 @@ impl Lens {
         self.messages.push(Message { text, centered: b[11] != 0, scale: f32::from_le_bytes(b[12..16].try_into().unwrap()) });
         Ok(true)
     }
+}
+
+/// Lane pworld8: the camera's switches and the mission's films, computed (`Mission::film`; `None`: fed or refused).
+///
+/// **Both walks**: DYNAMICS_RELEASE_CAMERA / DYNAMICS_ACQUIRE_CAMERA (zcam_main.cpp's CmdTickControlSwitch: the
+/// command's `_camera_control_cmd` -- release the byte 4's bit 0, acquire its bit 1, MW's bit-fields from the low bit
+/// -- clears or sets the static `CCamera::m_dynamics_controlled`, OVL1 0x3DE200, the image's 1 to begin with;
+/// CAppCamera::Tick runs only while it is set, `func_00299C00`), SET_CAMERA_REGION_TEST (CmdTickSetRegions: the byte
+/// 4's bit 0 sets `m_do_region_test`, 0x3DE208, the image's 0) and GET_CAMERA_REGION_TEST (its answer) -- each
+/// timeless, done at once.
+///
+/// **The free walk only**: CZHudMissionCams (hud_missioncams.cpp) as the walk drives it. HUD_TRIGGER_MISSION_CAM's
+/// Begin calls PlayCamera(identifier): refused by the game while a camera plays, with the HUD owner (offline the
+/// player) not alive (`m_socom2_e1_4`), the `mission_abort` valve at 1 or 2, or the score pop-up up (offline never:
+/// hudTickScorePopup opens it only in a network game); else the camera's anim refreshed and activated
+/// (`Refresh(false)`, `ActivateArg(0, 0)`), the weapons' tick / the AI / the controllers switched off
+/// (`CSealCtrl::SetEnabled(false)`: data_003DF1B0, the image's 1), the camera's zoom kept and set to 1 and the lens
+/// effects held (`cam_hold`, the caller's camera), the menu state kept and set to 5 (stateFullScreenMapAnim).
+/// HudTick (after the frame: here before the next walk) -- the cross KEY_RISING with the owner's input on stops the
+/// anim and holds three frames; the held frames counted down; else once the anim no longer runs CleanupCamera: the
+/// AI and controllers on, the menu state given back, the zoom given back and ReleaseLensFx(1) (`cam_hold`), the
+/// player's pad flushed (func_00592CA0: Flush, then the buttons 9, 8, 6, 7 KEY_UP -- `pad_flush`).
+/// Not modelled, said: the letterbox and its strings, the HUD off/on, the master volume, the film's music, the
+/// dialogue voices, the heartbeat sensor, the rumble, the recogniser, the core state's skipped swaps. The lens anims
+/// (HoldLensFx / ReleaseLensFx) are [`LensFx`]'s; the night mission's lens swap runs only without LensFxOn (refused
+/// then).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Film {
+    /// the four command ids (release, acquire, set region test, get region test) by the walk's names
+    pub ids: [Option<u16>; 4],
+    /// `CCamera::m_dynamics_controlled`
+    pub dynamics: bool,
+    /// `CCamera::m_do_region_test`
+    pub region_test: bool,
+    /// the four commands' ticks
+    pub ticks: [usize; 4],
+    /// `CSealCtrl::SetEnabled`'s switch (data_003DF1B0) and the AI's (`CSealCtrlAi::SetAiEnabled`)
+    pub ctrl_switch: bool,
+    pub ai_enabled: bool,
+    /// the player's menu state: the caller's before the walk, the films' after it
+    pub menu: i32,
+    /// `m_lastmenustate`
+    pub last_menu: i32,
+    /// the caller's: the HUD owner's controller's `m_input_enabled`, this frame's cross KEY_RISING, the owner alive
+    pub input_enabled: bool,
+    pub cross_rising: bool,
+    pub owner_alive: Option<bool>,
+    /// the world's `m_night_mission` and the HUD owner's `m_zoomstate` (-1 ZOOMSTATE_UNKNOWN), the caller's
+    pub night: Option<bool>,
+    pub zoom_state: Option<i32>,
+    /// `CameraZoom::LensFxOn()` (data_003DC360, the image's 1)
+    pub lens_on: bool,
+    /// `m_pause_for_frame`
+    pub pause_for_frame: u8,
+    /// the camera's hold (true: PlayCamera's SetZoom(1) / HoldLensFx(1); false: CleanupCamera's zoom back /
+    /// ReleaseLensFx(1)), in order, for the caller's camera
+    pub cam_hold: Vec<bool>,
+    /// func_00592CA0 due on the player's pad
+    pub pad_flush: bool,
+    /// PlayCamera's films played (the anim's name), skips, clean-ups, refusals by the game's rule
+    pub played: Vec<String>,
+    pub skips: usize,
+    pub cleanups: usize,
+    pub refused_by_game: usize,
+}
+
+impl Default for Film {
+    fn default() -> Self {
+        Film {
+            ids: [None; 4],
+            dynamics: true,
+            region_test: false,
+            ticks: [0; 4],
+            ctrl_switch: true,
+            ai_enabled: true,
+            menu: 0,
+            last_menu: 0,
+            input_enabled: true,
+            cross_rising: false,
+            owner_alive: None,
+            night: None,
+            zoom_state: None,
+            lens_on: true,
+            pause_for_frame: 0,
+            cam_hold: vec![],
+            pad_flush: false,
+            played: vec![],
+            skips: 0,
+            cleanups: 0,
+            refused_by_game: 0,
+        }
+    }
+}
+
+/// The names of [`Film::ids`]' commands, in order.
+pub const FILM_CMDS: [&str; 4] = ["DYNAMICS_RELEASE_CAMERA", "DYNAMICS_ACQUIRE_CAMERA", "SET_CAMERA_REGION_TEST", "GET_CAMERA_REGION_TEST"];
+
+impl Film {
+    /// One of the camera's switch commands (`k` its place in [`FILM_CMDS`]) on its record `rec`: its answer.
+    pub fn cmd(&mut self, k: usize, rec: &[u8]) -> Result<bool, String> {
+        let b = *rec.get(4).ok_or_else(|| format!("{}: a short record", FILM_CMDS[k]))?;
+        self.ticks[k] += 1;
+        Ok(match k {
+            // CmdTickControlSwitch: release, else acquire (a record with neither changes nothing)
+            // MZ_NC=filmnoswitch: the switch never changed (a negative control)
+            0 | 1 if crate::particles::nc("filmnoswitch") => true,
+            0 | 1 => {
+                if b & 1 != 0 {
+                    self.dynamics = false;
+                } else if b & 2 != 0 {
+                    self.dynamics = true;
+                }
+                true
+            }
+            2 => {
+                self.region_test = b & 1 != 0;
+                true
+            }
+            _ => self.region_test,
+        })
+    }
+
+    /// PlayCamera's tests before its anim is activated (`playing` a camera already up, `abort` the `mission_abort`
+    /// valve's value): whether it goes on. `Err` where the game's state is not known here.
+    pub fn may_play(&mut self, playing: bool, abort: Option<u16>) -> Result<bool, String> {
+        if playing {
+            return Ok(false);
+        }
+        let alive = self.owner_alive.ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
+        let go = alive && !matches!(abort, Some(1 | 2));
+        if !go {
+            self.refused_by_game += 1;
+            return Ok(false);
+        }
+        // the lens swap after the anim's activation -- only without LensFxOn (lane pworld9: data_003DC360, the image's
+        // 1: never here); HoldLensFx(1)'s lens anims are `LensFx::hold_fx`
+        if !self.lens_on {
+            let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
+            let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
+            if night && zs != -1 {
+                return Err(format!("PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// PlayCamera after its anim is activated: the switches off, the camera held, the menu state kept and set to 5.
+    pub fn play(&mut self, anim: &[u8]) {
+        self.played.push(String::from_utf8_lossy(anim).into_owned());
+        self.pause_for_frame = 0;
+        self.ai_enabled = false;
+        self.ctrl_switch = false;
+        self.cam_hold.push(true);
+        self.last_menu = self.menu;
+        self.menu = 5;
+    }
+
+    /// HudTick while a camera plays (`running`: its anim still on the scheduler): `Some(true)` the anim to be stopped
+    /// (the skip), `Some(false)` the camera cleaned up (CleanupCamera run here), `None` nothing.
+    pub fn hud_tick(&mut self, running: bool) -> Option<bool> {
+        let mut stop = None;
+        if self.cross_rising && self.input_enabled {
+            stop = Some(true);
+            self.skips += 1;
+            self.pause_for_frame = 3;
+        }
+        if self.pause_for_frame > 0 {
+            self.pause_for_frame -= 1;
+            return stop;
+        }
+        // (a skip this frame sets three held frames first: the clean-up is not reached the same tick)
+        if !running {
+            self.cleanup();
+            return Some(false);
+        }
+        stop
+    }
+
+    /// CleanupCamera's state.
+    fn cleanup(&mut self) {
+        self.ai_enabled = true;
+        self.ctrl_switch = true;
+        self.menu = self.last_menu;
+        self.cam_hold.push(false);
+        self.pad_flush = true;
+        self.cleanups += 1;
+    }
+}
+
+impl MHost<'_> {
+    /// Lane pworld8: CZHudMissionCams::PlayCamera(identifier) with no record (HUD_TRIGGER_MISSION_CAM's Begin): the
+    /// camera by its identifier (GetMissionCamByIdentifier: the list's first equal), the game's tests, its anim
+    /// refreshed and activated, then [`Film::play`].
+    pub(crate) fn film_play(&mut self, z: &mut Zanim, id: Option<Vec<u8>>) -> Result<(), String> {
+        let Some(cam) = id.and_then(|id| self.missioncams.iter().find(|c| c.0 == id).cloned()) else {
+            self.mcam.2 += 1;
+            return Ok(());
+        };
+        let abort = z.valve_by_name(b"mission_abort").map(|v| z.valves[v].value);
+        let film = self.film.as_deref_mut().ok_or("no film state")?;
+        if !film.may_play(self.hud_cam.is_some(), abort)? {
+            self.mcam.1 += 1;
+            return Ok(());
+        }
+        // a camera with no ON_CALL_ANIMATION: CMissionCam's m_anim null -- PlayCamera returns
+        let Some(name) = cam.1 else { return Ok(()) };
+        let Some(a) = z.get_anim(&name) else { return Err(format!("PlayCamera: the camera's anim {} not loaded", String::from_utf8_lossy(&name))) };
+        z.refresh_anim(self, a);
+        if std::env::var_os("PW_FILM_DBG").is_some() {
+            for i in 1..6 {
+                let n = z.get_node(self, a, i, true);
+                let names: Vec<String> = (0..8).filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned())).collect();
+                eprintln!("[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}", String::from_utf8_lossy(&name), z.node_ref_word(a, i), n, n.and_then(|n| self.nodes.places.get(n).cloned()));
+            }
+        }
+        if z.activate(self, a, None).is_none() {
+            return Ok(());
+        }
+        self.hud_cam = Some(name.clone());
+        self.mcam.0 += 1;
+        self.film.as_deref_mut().unwrap().play(&name);
+        // CameraZoom::HoldLensFx(1) (thezoom.cpp): the hold taken (the caller's camera: `cam_hold`, SeeFarther(false)),
+        // the playing lens anim stopped, the first-person lens anim activated when not running, the blindplayer anims
+        // paused (lane pworld9: `LensFx::hold_fx`), ResetLensColorsOnly (the lens colours white with no alpha, the light
+        // tints white at once) and thePipe's two words (0x6E0: BLUR3D's level; 0x6D0) cleared
+        if let Some(f) = self.free.as_deref_mut() {
+            let mut lf = std::mem::take(&mut f.lensfx);
+            lf.hold_fx(1, z, self);
+            self.free.as_deref_mut().unwrap().lensfx = lf;
+        }
+        if let Some(l) = self.lens.as_deref_mut() {
+            l.color = Lens::default().color;
+            l.set_light_tints([1.0, 1.0, 1.0, 0.0], 0.0);
+        }
+        self.effect.color0.m_0 = 0;
+        self.effect.out[0] = 0;
+        Ok(())
+    }
+}
+
+/// Lane pworld11: the valves the mission's load leaves before its first walk, which a record-free run never had
+/// (each the anims then made at 0 on first use: objectives' `Foreman_dead` sequence, started with the anim, waits
+/// only while `Foreman_valve_alive` is 1, so at 0 it failed SOBJ7 -- "OBJECTIVE FAILED: FOREMAN KILLED" -- on the
+/// first walk). In the game's order:
+/// - CMission::InitalizeTeamValves (fts_player.cpp, OVL1 0x2B2840): `aiteam_00`..`aiteam_31`, then
+///   `player_valve_alive`, each CValve::Create(name, 0, 2);
+/// - each AI SEAL's CSealCtrlAi::Initalize (seal_ai.cpp, OVL2 0x573D20; ftsCreateSeal's PostCreateSeal calls it,
+///   LoadVehicle's InitAiBrain repeats it on the same names): `<node>_error`, `<node>_valve_alive`,
+///   `<node>_valve_aware` (get_valve 0, 1, 2), the alive one set to 1 -- every AI SEAL the mission makes, whatever
+///   its kit (the Informant's and the Foreman's too);
+/// - CMission::RefreshTeamValves (fts_player.cpp, OVL1 0x2B23A0; every creation's last call): offline, the team
+///   valves cleared, then each live entity counted on every bit of its team mask, the player's alive valve set from
+///   the player's SEAL (made alive); the respawners' waiting list is empty at the start. The SEALs' share is
+///   set, but the turrets' and vehicles' is not, so the team valves are marked unknown (a VALVE test refuses).
+///
+/// Held to rec22v's valve list at the mission's start (`[fe] v`): the SEALs' three valves each, in this order, and
+/// the SEALs' share of the team counts (29 of 32 whole; the three the turrets join, not).
+pub fn load_valves(z: &mut Zanim, seals: &[FreeSeal]) {
+    let teams: Vec<usize> = (0..32).map(|i| z.valve_create(format!("aiteam_{i:02}").as_bytes(), 2)).collect();
+    let player = z.valve_create(b"player_valve_alive", 2);
+    for s in seals.iter().filter(|s| !s.player) {
+        let name = String::from_utf8_lossy(&s.name);
+        let _ = z.valve_create(format!("{name}_error").as_bytes(), 2);
+        let alive = z.valve_create(format!("{name}_valve_alive").as_bytes(), 2);
+        let _ = z.valve_create(format!("{name}_valve_aware").as_bytes(), 2);
+        z.set_valve(alive, 1);
+    }
+    if seals.iter().any(|s| s.player) {
+        z.set_valve(player, 1);
+    }
+    // the SEALs' share only until the turrets and vehicles are given (`refresh_team_valves`): a test of a team valve
+    // refuses meanwhile (rec22v: aiteam_26 5, _27 2, _30 34 where the SEALs as made give 2, 0, 32)
+    let count = team_counts(seals, &[]);
+    for (i, &v) in teams.iter().enumerate() {
+        z.set_valve(v, count[i]);
+        z.unknown_valves.push((v, format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+    }
+}
+
+/// Lane pworld12: a SEAL's team mask as RefreshTeamValves reads it after the load: an AI SEAL on team 1 (the navy
+/// SEALs) joined team 26 by LoadVehicle's InitAiBrain (seal_ai.cpp, OVL2 0x573130: `m_team & 2` -> JoinTeam(26)).
+/// (FreeSeal's `team` stays the vehicles.rdr mask the other lanes read.)
+pub fn loaded_team(s: &FreeSeal) -> u32 {
+    if !s.player && s.team & 2 != 0 { s.team | 1 << 26 } else { s.team }
+}
+
+/// Lane pworld12: CMission::RefreshTeamValves' counts (fts_player.cpp, OVL1 0x2B23A0; offline): every live entity on
+/// each bit of its mask -- the SEALs (alive: the free loop computes no death) and the turrets and vehicles; the
+/// spawners' waiting list (none: M51's vehicles.rdr recycles no entry -- `sim::mstart::Outcome::Spawner`, said by the
+/// caller) adds nothing.
+pub fn team_counts(seals: &[FreeSeal], hookups: &[Hookup]) -> [i32; 32] {
+    let mut count = [0i32; 32];
+    let masks = seals.iter().filter(|s| s.alive).map(loaded_team).chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
+    for m in masks {
+        for (i, c) in count.iter_mut().enumerate() {
+            if m & (1 << i) != 0 {
+                *c += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Lane pworld12: RefreshTeamValves with the turrets and vehicles known: the 32 team valves set to `team_counts` (the
+/// valve made by load_valves; SetValue, so the look lists a change) and no longer unknown; `player_valve_alive` from
+/// the player's SEAL (alive). The game runs it at the load and on a SEAL's Destroy / ReCreate and the TEAM command,
+/// not each frame; the free loop computes no death, so the start's counts hold.
+pub fn refresh_team_valves(z: &mut Zanim, seals: &[FreeSeal], hookups: &[Hookup]) {
+    let count = team_counts(seals, hookups);
+    for (i, c) in count.iter().enumerate() {
+        let v = z.valve_create(format!("aiteam_{i:02}").as_bytes(), 2);
+        z.set_valve(v, *c);
+        z.unknown_valves.retain(|u| u.0 != v);
+    }
+    if let Some(pl) = seals.iter().find(|s| s.player) {
+        let p = z.valve_create(b"player_valve_alive", 2);
+        z.set_valve(p, pl.alive as i32);
+    }
+}
+
+/// Lane combat: a SEAL's death as the world sees it (CZSealBody::SetHealth's OnDeath, seal.cpp): `m_isAlive` cleared;
+/// CEntity::OnDeath's controller OnDeath -- an AI's (CSealCtrlAi::OnDeath, seal_ai.cpp OVL2 0x5714B0) shuts its
+/// `<node>_valve_alive` first (SetValveValue 0); then CMission::RefreshTeamValves (CZSealBody::OnDeath's, offline:
+/// the team valves counted again over the living, `player_valve_alive` from the player's `m_isAlive`). The rest of
+/// the AI's OnDeath (its group aborted, the throttles, the cry, the squad told, the dying burst's draw) is the AI
+/// lanes': not done here.
+pub fn kill_seal(z: &mut Zanim, seals: &mut [FreeSeal], hookups: &[Hookup], i: usize) {
+    if !seals[i].alive {
+        return;
+    }
+    seals[i].alive = false;
+    if !seals[i].player {
+        let name = String::from_utf8_lossy(&seals[i].name).into_owned();
+        let v = z.valve_create(format!("{name}_valve_alive").as_bytes(), 2);
+        z.set_valve(v, 0);
+    }
+    refresh_team_valves(z, seals, hookups);
 }

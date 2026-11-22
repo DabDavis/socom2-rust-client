@@ -38,10 +38,16 @@ pub struct Play {
     pub player: Player,
     /// The SEAL's world child.
     pub child: usize,
+    /// (lane ai9) An AI follower's body: its controller's throttles and asked stance for the next tick
+    /// (`sim::play::Input::ai`), no pad, no fire feed, no camera.
+    pub ai_drive: Option<([f32; 4], Option<i32>, [f32; 3], [f32; 3])>,
     prev: [bool; 16],
     acc: f32,
     pub ticks: u64,
     pub refused: Option<&'static str>,
+    /// (lane ai13) a tick parked at CollidePlayers ([`Play::step_with`], [`Play::resume`]): its input, pad states,
+    /// state at the split and whether it was the frame's last
+    pub parked: Option<(Input, Vec<u8>, Box<sim::play::Mid>, bool)>,
     /// The follow camera's yaw behind the SEAL (eased).
     cam_yaw: Option<f32>,
     /// The game's VU0 programs (CQuat::Apply, the polygon tests).
@@ -61,7 +67,26 @@ pub struct Play {
     /// (lane pplayer10) The pause menu (`sim::pause`: CZPauseTest -- START opens it, the world stops)
     /// and the options its lines toggle (from the image's: the DEPLOY path stores none).
     pub pause: sim::pause::Pause,
+    /// (lane hud4) Each tick's reticle reads since the HUD last took them (`Frame::ret_in`, `recoils`, dT).
+    pub hud_ticks: Vec<(Option<sim::play::RetIn>, Vec<i32>, f32)>,
+    /// (lane hud6) each of those ticks' Recoil clamp scales (`client::hudret::knock_lim`: the world camera as the
+    /// tick found it, the aim point, the fire position; `None` without a camera or off NTSC)
+    pub hud_lims: Vec<Option<(f32, f32)>>,
+    /// (lane pworld8) The mission's films (`client::mzfree::Film`, the walk's): `CCamera::m_dynamics_controlled` (the
+    /// app camera ticks only while set), `CSealCtrl::SetEnabled`'s switch (the controller's PreTick/Tick/PostTick
+    /// return at once while off: `Input::ticks` / `Input::switch`), this tick's cross KEY_RISING (HudTick's skip).
+    pub cam_controlled: bool,
+    /// (lane pworld10) The message pop-ups (`client::popup`, hud.rdr's): the mission's walk opens one
+    /// (HUD_TRIGGER_POPUP, the viewer lends it to the walk), the menu state 3 stops the world (CHUD::PauseGame, as the
+    /// pause menu's), CHUD::Tick's hudTickScorePopup closes it on the cross released past ForceOpenTime.
+    pub popups: Option<client::popup::Popups>,
+    pub ctrl_switch: bool,
+    pub cross_rising: bool,
     pub opts: sim::pause::Options,
+    /// (lane pworld9) The frame's last tick's camera deferred until after the frame's walk (`finish`): set while the
+    /// mission's walk runs with no record; the pad state of that tick.
+    pub defer_camera: bool,
+    pending: Option<Vec<u8>>,
 }
 
 /// The seed record read only as far as its seed needs (the front end's frames and the mission's
@@ -169,7 +194,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -180,7 +205,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -191,17 +216,29 @@ impl Play {
     /// CAMERA_PARAMS clip commands not applied) and SeeFarther's factor (lane pplayer10), `_AutoAim` on (the
     /// pause menu's option, the game's default: the assist (`sim::shoot::assist`) over the player's
     /// targets -- a STAND-IN, none seen: the AI's sense not computed), offline.
-    pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+    /// (lane ai13) The step with CollidePlayers between each tick's halves (`collide`: the SEAL, its tick's
+    /// context and state at the split -- the scheduler's body_collide_tick, after every entity's Tick).
+    #[allow(clippy::type_complexity)]
+    pub fn step_with(
+        &mut self,
+        pad: &Pad,
+        dt: f32,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<[f32; 16]>,
+        collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<bool, &'static str>,
+    ) {
         if self.refused.is_some() {
             return;
         }
         self.acc = (self.acc + dt).min(4.0 / 60.0);
-        let cx = self.setup.ctx();
-        let st = self.setup.statics(&cx);
-        let mut col = sim::collide::Collide::new(world, assets);
-        col.materials = Some(&self.setup.mats);
         while self.acc >= 1.0 / 60.0 {
             self.acc -= 1.0 / 60.0;
+            let last = self.acc < 1.0 / 60.0;
+            let cx = self.setup.ctx();
+            let st = self.setup.statics(&cx);
+            let mut col = sim::collide::Collide::new(world, assets);
+            col.materials = Some(&self.setup.mats);
             let state: Vec<u8> = (0..16)
                 .map(|i| match (self.prev[i], pad.down[i]) {
                     (false, true) => 1,
@@ -211,19 +248,25 @@ impl Play {
                 })
                 .collect();
             self.prev = pad.down;
+            self.cross_rising = state[btn::CROSS] == 3;
             let mut state = state;
             // (lane pplayer10) CHUD::PauseGame: with the pause menu up the scheduler does not run -- no
             // entity, no camera -- while CInput's pad and CameraZoom::Tick do; then the HUD's pause tick
-            if self.pause.open {
+            if self.paused() {
+                drop(col);
                 self.player.pad.tick(pad.raw, 1.0 / 60.0);
                 if let Some(c) = self.cam.as_mut() {
                     c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, 1.0 / 60.0);
                 }
                 Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
+                Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, &mut state);
                 continue;
             }
             let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
             inp.options = Some((self.opts.pitch_factor, sim::play::IMAGE_OPTIONS.1));
+            // (lane pworld8) the controllers' switch (a mission film's SetEnabled(false))
+            inp.ticks = self.ctrl_switch;
+            inp.switch = self.ctrl_switch;
             // (lane pplayer5) the fire inputs computed by the player (m_258's bit 0, the scope, the
             // aim's validity, func_005DEE90) but m_targetSum: the player's targets seen are the
             // perception's (CSealCtrl::SensorTick: the rays, the visibility -- the AI's, not computed
@@ -233,28 +276,117 @@ impl Play {
             // seen (0x200): those flags are the perception's visibility, record-only (refused live), so
             // the count is not computable here yet -- the stand-in stays until they are
             inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
+            if let Some(d) = self.ai_drive.take() {
+                // the fire feed's m_targetSum the player's STAND-IN (0: the perception not computed), said
+                inp.ai = Some(d);
+                inp.options = None;
+            }
             // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
             if self.ticks == 1 && !self.player.look.lean {
                 self.player.first_tick_done();
             }
-            match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
-                Ok(_) => self.ticks += 1,
-                Err(e) => {
-                    eprintln!("[play] tick {}: refused: {e}", self.ticks);
-                    self.refused = Some(e);
-                    return;
-                }
+            let r = match self.player.tick_first(&st, &mut col, &mut self.vu0, &inp) {
+                Ok(sim::play::Half::Done(o)) => Ok(o),
+                Ok(sim::play::Half::Mid(mut m)) => match collide(&mut self.player, st.cx, &mut m) {
+                    Ok(true) => {
+                        self.parked = Some((inp, state, m, last));
+                        return;
+                    }
+                    Ok(false) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            drop(col);
+            drop(st);
+            drop(cx);
+            if !self.tick_end(r, state, last, world, assets, effects) {
+                return;
             }
+        }
+    }
+
+    /// (lane ai13) A tick parked at CollidePlayers by [`Play::step_with`]'s hook (Ok(true)) finished: `collide` run on
+    /// it (every SEAL's first half done), then the tick from entity_preposttick on and the tick's end.
+    #[allow(clippy::type_complexity)]
+    pub fn resume(
+        &mut self,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<[f32; 16]>,
+        collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<(), &'static str>,
+    ) {
+        let Some((inp, state, mut m, last)) = self.parked.take() else { return };
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        let r = match collide(&mut self.player, st.cx, &mut m) {
+            Ok(()) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+            Err(e) => Err(e),
+        };
+        drop(col);
+        drop(st);
+        drop(cx);
+        self.tick_end(r, state, last, world, assets, effects);
+    }
+
+    /// The tick's end: its account (or its refusal: false, the loop stops), then the camera's part (`tail`).
+    fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
+        match r {
+            Ok(o) => {
+                self.ticks += 1;
+                // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
+                let lim = self.cam.as_ref().and_then(|(c, _, _)| {
+                    let m = self.player.node_matrix();
+                    client::hudret::knock_lim(&c.matrix, c.zoom.aspect, c.zoom.vid_aspect, self.player.aim.point, self.player.aim.firepos, [m[12], m[13], m[14]])
+                });
+                self.hud_lims.push(lim);
+                self.hud_ticks.push((o.ret_in, o.recoils, 1.0 / 60.0));
+            }
+            Err(e) => {
+                eprintln!("[play] tick {}: refused: {e}", self.ticks);
+                self.refused = Some(e);
+                return false;
+            }
+        }
+        if last && self.defer_camera {
+            self.pending = Some(state);
+            return false;
+        }
+        self.tail(&mut state, world, assets, effects);
+        true
+    }
+
+    /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:
+    /// CAppCamera::Tick on the walk's switch, the zoom, the pause menu's tick, the reticle's cast.
+    pub fn finish(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+        if let Some(mut state) = self.pending.take() {
+            self.tail(&mut state, world, assets, effects);
+        }
+    }
+
+    /// One 60 Hz tick's part after the entities: the camera, the pause menu, the reticle's cast.
+    fn tail(&mut self, state: &mut Vec<u8>, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        {
             // the game camera after every entity's tick (CAppCamera::Tick), then its CheckDIShoot
-            let m = Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0);
+            // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
+            // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
+            // the game's scheduler runs the anims before the camera; the earlier ticks' before it
+            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
-            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
-            let Some(m) = m else { continue };
+            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
+            Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state);
+            let Some(m) = m else { return };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
-                continue;
+                return;
             }
-            let Some(lim) = st.aim_lim else { continue };
+            let Some(lim) = st.aim_lim else { return };
             let cast = (|| -> Result<sim::shoot::Out, &'static str> {
                 // (lane pplayer10) the plane SeeFarther left: the world's and the zoom's factor (CameraZoom's
                 // last tick: the scope's, the binoculars', night vision's -- p9-zoom-2's Ac lines' 850 / 1150)
@@ -282,6 +414,20 @@ impl Play {
         }
     }
 
+    /// (lane pworld10) CHUD::PauseGame: the pause menu or a message pop-up up (both set the menu state 3).
+    pub fn paused(&self) -> bool {
+        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some())
+    }
+
+    /// (lane pworld10) hudTickScorePopup's pop-up part (CHUD::Tick's last call, after the pause menu's).
+    fn popup_tick(popups: &mut Option<client::popup::Popups>, menu: &mut i32, ticks: u64, state: &mut [u8]) {
+        if let Some(p) = popups.as_mut()
+            && p.hud_tick(state, menu, 1.0 / 60.0)
+        {
+            eprintln!("[play] tick {ticks}: the pop-up closed (menu state {menu})");
+        }
+    }
+
     /// (lane pplayer10) The pause menu's HUD tick on the frame's pad state (the controller's input on:
     /// no mission film or other switch this side runs turns it off); a line it cannot do refuses the play.
     fn pause_tick(pause: &mut sim::pause::Pause, opts: &mut sim::pause::Options, menu: &mut i32, cam: Option<&mut sim::camera::Camera>, refused: &mut Option<&'static str>, ticks: u64, state: &mut [u8]) {
@@ -293,6 +439,14 @@ impl Play {
         if before != (pause.open, pause.sel, *opts) {
             eprintln!("[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})", if pause.open { "open" } else { "closed" }, pause.sel, opts);
         }
+    }
+
+    /// (lane pworld8) func_00592CA0 on the player's pad (CleanupCamera): CPad::Flush(false) -- every button KEY_UP and
+    /// `m_held` cleared, the sticks' `m_210`/`m_220` cleared and CPad::Tick(1/30) on the pad as it reads now (`raw`)
+    /// -- then the buttons 9, 8, 6, 7 set KEY_UP (already). `m_click` (-3 each) has no consumer here.
+    pub fn pad_flush(&mut self, raw: [u8; 4]) {
+        self.prev = [false; 16];
+        self.player.pad.tick(raw, 1.0 / 30.0);
     }
 
     /// (lane pplayer5) The play's line for the window: the kit's shots and rounds, the stand-ins.

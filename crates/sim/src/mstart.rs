@@ -39,10 +39,12 @@ pub struct Entry {
     pub nosnooze: bool,
     pub start: Vec<Start>,
     pub respawn: Vec<Start>,
+    /// `m_aiParams`: the entry's `ai_params` over the defaults (CSealCtrlAi's before InitAiBrain's Merge)
+    pub ai_params: gamez::chars::AiParams,
 }
 
 /// ParseTeams: an array of team numbers into a mask; a number outside 0-31 is the mask itself.
-fn parse_teams(v: Option<&Value>) -> u32 {
+pub fn parse_teams(v: Option<&Value>) -> u32 {
     let Some(v) = v.filter(|v| v.is_array()) else { return 0 };
     let mut mask = 0u32;
     for it in v.items() {
@@ -100,6 +102,11 @@ pub fn read_vehicles(r: &Value) -> Vec<Entry> {
                 nosnooze: b(b"nosnooze"),
                 start: starts(rdr::findtag(e, b"setup").and_then(|f| f.value())),
                 respawn: starts(rdr::findtag(e, b"respawn_setup").and_then(|f| f.value())),
+                ai_params: {
+                    let mut p = gamez::chars::AiParams::default();
+                    p.parse(rdr::findtag(e, b"ai_params").and_then(|f| f.value()));
+                    p
+                },
             }
         })
         .collect()

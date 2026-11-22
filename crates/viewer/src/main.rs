@@ -41,7 +41,10 @@
 
 mod aibody;
 mod chars;
+mod collide;
+mod combat;
 mod fe;
+mod follow;
 mod hud;
 mod mission;
 mod pad;
@@ -90,6 +93,10 @@ struct Scene {
     hud: hud::Hud,
     /// (lane hud) `--play`'s computed HUD leaves for the next frame (`hud::Hud::play_leaves`).
     hud_leaves: Option<Vec<mission::HudLeaf>>,
+    /// (lane pworld10) the pop-ups opened so far (the log's)
+    popups_seen: usize,
+    /// (lane pworld10) the mission read a weapon_overrides primary or secondary (HandleNewZoom's `scoped`)
+    weapon_overrides: bool,
     /// The mission's AI maps (`sim::aimap`: the shade's GetInterpolatedShadow), read at the load.
     aimaps: Option<sim::aimap::AiMaps>,
     /// Each SEAL's node place on the frame before (the shade's m_posW: PostCheckDIDown runs before
@@ -104,6 +111,13 @@ struct Scene {
     mz: Option<client::mzanim::Mission>,
     /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
     ai_bodies: Option<aibody::Bodies>,
+    /// Lane combat: `--play`'s shots at the mission's SEALs (`combat.rs`).
+    combat: Option<combat::Combat>,
+    /// lane ai9: the Navy SEALs following the player, their bodies driven by their controllers
+    followers: Vec<follow::Follower>,
+    followers_tried: bool,
+    /// lane ai13: CollidePlayers live (`collide.rs`)
+    collide: follow::CollideState,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -166,12 +180,18 @@ impl Scene {
             rec_frame: None,
             hud: hud::Hud::default(),
             hud_leaves: None,
+            popups_seen: 0,
+            weapon_overrides: false,
             aimaps: None,
             seal_prev: Default::default(),
             ripples: None,
             rec_has_wt: false,
             mz: None,
             ai_bodies: None,
+            combat: None,
+            followers: Vec::new(),
+            followers_tried: false,
+            collide: Default::default(),
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -370,6 +390,13 @@ impl Scene {
         if std::env::var("PW_WORLD").map_or(true, |v| v != "0") {
             self.world_start(&db, &seals, &teams, rand);
         }
+        // lane ai9: the other SEALs made where the start put them and their first frame (as `start_play`'s, lane ai5;
+        // PW_AI_BODIES=0: not made) -- the created run made none, so its Navy SEALs had no body to follow with
+        if std::env::var("PW_AI_BODIES").map_or(true, |v| v != "0") {
+            let crew = self.crew(&db, &[]);
+            self.make_ai_seals(&seals, &crew);
+            self.ai_bodies_start(1.0 / 60.0);
+        }
         let (pos, quat, _) = place.ok_or("LoadVehicles placed no player")?;
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
@@ -433,21 +460,205 @@ impl Scene {
             }
             _ => None,
         };
-        let p = play::Play::created(setup, c, child, vu0, cam)?;
+        let mut p = play::Play::created(setup, c, child, vu0, cam)?;
+        // (lane pworld10) hud.rdr's message pop-ups (hudInit)
+        match client::popup::Popups::load(&mut self.files) {
+            Ok(x) => p.popups = Some(x),
+            Err(e) => eprintln!("[play] the pop-ups: {e} (HUD_TRIGGER_POPUP refused)"),
+        }
         eprintln!("[play] the player created at the mission's start {pos:?} (no record): its first tick the run's");
         Ok(p)
     }
 
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
-        let w = self.world.as_ref().unwrap();
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
-        p.step(pad, dt, w, &self.engine.assets, effects);
+        // (lane pworld8) the last tick's cross for the films' HudTick (CHUD::Tick after that frame: here before the walk)
+        let cross = p.cross_rising;
+        // (lane pworld9) the frame's last camera tick after the walk (the game's scheduler: the anims, then the camera)
+        p.defer_camera = self.mz.as_ref().is_some_and(|m| m.free.is_some());
+        // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
+        // CollidePlayers between their halves against the followers as their last tick left them
+        let seen = self.collide_seen(&mut p.player, p.child);
+        let k = self.collide.k;
+        let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
+        let ticked = p.ctrl_switch;
+        let mut last_check = self.collide.player_check;
+        let mut pc = None;
+        let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<bool, &'static str> {
+            let (Some(k), Some(seen), Some(id)) = (k, seen.as_ref(), pid) else { return Ok(false) };
+            let check = pl.ctl_check_collision(cx, ticked, last_check)?;
+            last_check = check;
+            let me = pl.collide_me(cx, m, id, check, true)?;
+            let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
+            let call = me.state != 8 && check && collide::moving(me.f44, k.stop_sq);
+            let o = if call { Some(collide::collide_one(&me, seen, k.meet)?) } else { None };
+            pl.collide_apply(m, o.as_ref(), &others);
+            let mut at = pl.collide_other(false);
+            at.ai = false;
+            let reach = seen.iter().find(|s| s.id == id).map_or(f32::INFINITY, |s| s.reach);
+            pc = Some((me, o, collide::Seen { id, pos: at.pos, state: at.state, weight: Some(at.weight), ai: false, alive: pl.body.alive, reach }));
+            Ok(false)
+        };
+        let w = self.world.as_ref().unwrap();
+        p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        self.collide.player_check = last_check;
+        if let Some(x) = pc {
+            self.collide.player = Some(x);
+        }
+        // (lane combat) the rounds the player's kit fired cast at the mission's SEALs; a death to the walk's valves
+        if self.combat.is_none()
+            && let (Some(f), Some(ch)) = (self.mz.as_ref().and_then(|m| m.free.as_ref()), self.chars.as_ref())
+        {
+            // each SEAL's body: the world child aibody posed under its name (FreeSeal's `child` is the census's, made
+            // before the bodies)
+            let wt = self.world.as_ref().map(|w| &w.tree);
+            let health: Vec<Option<([[f32; 6]; 3], usize)>> = f
+                .seals
+                .iter()
+                .map(|s| {
+                    let (pl, _, _) = ch.seals.iter().find(|(pl, _, _)| wt.and_then(|t| t.children.get(pl.child)).is_some_and(|n| n.name == s.name))?;
+                    Some((ch.cast.chars.types.get(pl.seal.ty)?.health, pl.child))
+                })
+                .collect();
+            // (lane combat4) the player's body: the play's world child, the health its custom type's (UiCharType1)
+            let me = ch.cast.chars.types.iter().find(|t| t.name == b"UiCharType1").map(|t| (t.health, p.child));
+            self.combat = Some(combat::Combat::new(&f.seals, &health, &mut self.files, &self.ovl, ch.cast.animsets.as_ref(), me));
+        }
+        // (lane combat4) SetCurAccuracy's inputs: the world camera's scrZ, the game camera's matrix and zoom aspect (its
+        // [1] the same where zVid's aspect is 1), GetZ's two depths, the HUD's spread as last ticked
+        let acc = (|| {
+            let (c, _, _) = p.cam.as_ref()?;
+            if c.zoom.vid_aspect != 1.0 {
+                return None;
+            }
+            let scr_z = self.mz.as_ref()?.campar.as_ref()?.cam.scrz;
+            let k = self.hud.kit_ret()?;
+            // (a scope's or binoculars' class -- 4 and up -- takes the sniper's drift: not modelled, refused)
+            let zc = i8::try_from(p.player.zoom.state).ok().filter(|z| *z < 4)?;
+            let m = p.player.node_matrix();
+            let get_z = |q: [f32; 3]| {
+                let cm = &c.matrix;
+                let d = [(cm[12] - q[0]) * cm[8], (cm[13] - q[1]) * cm[9], (cm[14] - q[2]) * cm[10]];
+                let mut a = 1.0f32 * d[0];
+                a += 1.0 * d[1];
+                a += 1.0 * d[2];
+                a
+            };
+            let fp = p.player.aim.firepos;
+            Some(sim::accuracy::AccIn {
+                scr_z,
+                aspect: c.zoom.aspect,
+                zoom_class: zc,
+                za: get_z(p.player.aim.point),
+                zb: get_z([fp[0] + m[12], fp[1] + m[13], fp[2] + m[14]]),
+                ret: k.offset,
+                size: k.retsize,
+                sniper: [0.0, 0.0],
+                eb8: false,
+                screen: (640, 448),
+            })
+        })();
+        if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
+            cb.frame(p, w, &self.engine.assets, mz, acc);
+        }
+        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
+        if let Some(mut cb) = self.combat.take() {
+            for (i, w) in std::mem::take(&mut cb.flinches) {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let mut mz = self.mz.take().unwrap();
+                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
+                self.mz = Some(mz);
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
+                }
+            }
+            self.combat = Some(cb);
+        }
+        // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
+        // picks on the mission's stream, as the AI bodies'); its death refused past the valve
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            for w in std::mem::take(&mut cb.player_flinches) {
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<Option<i32>, String> = (|| {
+                    let st = b.damage_stance(&cx)?;
+                    let anim = da.pick_damage(w, st, &mut || mz.draw());
+                    if anim == -1 {
+                        return Ok(None);
+                    }
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().flinch(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let pushed = b.flinch(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    Ok(pushed?.then_some(anim))
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+                }
+            }
+        }
+        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
+        // stream); the body ticks on dead from the next frame
+        if let Some(cb) = self.combat.as_mut() {
+            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
+            cb.fallen = cb.deaths.len();
+            for (i, anim) in new {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let r = anim.and_then(|a| {
+                    let mut mz = self.mz.take().unwrap();
+                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
+                    self.mz = Some(mz);
+                    r
+                });
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(()) => eprintln!("[combat] {n}: falls"),
+                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
+                }
+            }
+        }
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
             let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs);
+            // (lane hud3) the HUD off while a mission camera plays (CZHudMissionCams' m_animhandle) or
+            // the pause menu is open
+            let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
+            let ticks = std::mem::take(&mut p.hud_ticks);
+            let kit = p.player.body.kit.clone();
+            let lims = std::mem::take(&mut p.hud_lims);
+            let ret = client::hud::RetFrame { ticks: &ticks, kit: &kit, zoom_state: p.player.zoom.state, lims: &lims };
+            // (lane hud6) the compass's and the team panel's reads: the player's node, the AI maps, the teammates'
+            // SEALs as the world holds them
+            let w = self.world.as_ref().unwrap();
+            let mates = self
+                .mz
+                .as_ref()
+                .and_then(|m| m.free.as_ref())
+                .map(|f| {
+                    f.seals
+                        .iter()
+                        .filter(|s| !s.player && client::hudcompass::teammate_type(&s.name).is_some())
+                        .map(|s| {
+                            // the SEAL's node as the world holds it (its placement when it has none)
+                            let pos = s.child.and_then(|c| w.tree.children.get(c)).map(|n| n.matrix()).map_or(s.pos, |m| [m[12], m[13], m[14]]);
+                            (s.name.clone(), pos)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let maps = self.aimaps.as_ref().or_else(|| self.mz.as_ref().and_then(|m| m.aimaps.as_ref()));
+            let live = hud::Live { node: p.player.node_matrix(), maps, mates, popups: p.popups.as_ref() };
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up, Some(&live));
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
@@ -462,20 +673,143 @@ impl Scene {
         }
         // lane pworld3: the mission's walk with no record (the scheduler's anims before the camera), from the last
         // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
-        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
+        // (lane pworld10) CHUD::PauseGame (the pause menu or a pop-up: menu state 3): the scheduler -- the walk -- stops
+        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !p.paused() {
             let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
             // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
             // until it has stood on a polygon flagged 26: the command refuses)
             if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
                 f.player_inside = p.player.inside;
+                // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
+                // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
+                // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
+                let night = self.world.as_ref().is_some_and(|w| w.night_mission);
+                f.lensfx.weapon = client::mzfree::WeaponLens::from_kit(&p.player.body.kit, night, self.weapon_overrides);
+                if let Some(c) = p.cam.as_mut() {
+                    f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
+                    f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
+                }
+            }
+            // lane ai8: what the followers' Ticks read of the player this frame
+            let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+            if let (Some(m), Some(r)) = (self.mz.as_mut(), row2)
+                && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+            {
+                f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
+            }
+            // lane ai9: the followers' bodies made once the walk runs free, then as their AI reads them this frame
+            if !self.followers_tried && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
+                self.followers_tried = true;
+                self.followers_setup();
+            }
+            if let Some(r) = row2 {
+                self.followers_pre(p, [r[8], r[9], r[10]]);
+            }
+            // (lane pworld8) the films' inputs: the player's menu state, input switch, life, zoom state, the cross
+            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+                f.menu = p.player.gate.menustate;
+                f.input_enabled = p.player.gate.input_enabled;
+                f.owner_alive = Some(p.player.body.alive);
+                f.zoom_state = Some(p.player.zoom.state as i32);
+                f.cross_rising = cross;
+            }
+            // (lane pworld10) the pop-ups lent to the walk (HUD_TRIGGER_POPUP: hudOpenPopup's state, the player's)
+            if let Some(m) = self.mz.as_mut() {
+                m.popups = p.popups.take();
+                if let Some(x) = m.popups.as_mut() {
+                    let g = x.gate.get_or_insert(client::popup::Gate { menu: 0, owner_alive: true, help: None, abort: None });
+                    g.menu = p.player.gate.menustate;
+                    g.owner_alive = p.player.body.alive;
+                }
             }
             self.world_tick(dt, last);
+            if let Some(m) = self.mz.as_mut() {
+                p.popups = m.popups.take();
+                // (a film's menu state is written back below; without a film the pop-up's)
+                if m.film.is_none()
+                    && let Some(g) = p.popups.as_ref().and_then(|x| x.gate)
+                {
+                    p.player.gate.menustate = g.menu;
+                }
+                if let Some(x) = p.popups.as_ref().and_then(|x| x.shown()) {
+                    if p.popups.as_ref().is_some_and(|y| y.opened.len() > self.popups_seen) {
+                        self.popups_seen = p.popups.as_ref().unwrap().opened.len();
+                        eprintln!("[play] tick {}: the pop-up {:?} opened (menu state {:?}: the world paused)", p.ticks, String::from_utf8_lossy(&x.text_id), p.popups.as_ref().and_then(|y| y.gate).map(|g| g.menu));
+                    }
+                }
+            }
+            // lane ai9: the followers' bodies on their controllers' throttles
+            self.followers_tick();
+            // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
+            // the camera's hold, the pad's flush
+            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+                p.player.gate.menustate = f.menu;
+                p.ctrl_switch = f.ctrl_switch;
+                p.cam_controlled = f.dynamics;
+                for h in std::mem::take(&mut f.cam_hold) {
+                    if let Some(c) = p.cam.as_mut() {
+                        let r = if h { c.0.film_hold() } else { c.0.film_release() };
+                        if let Err(e) = r {
+                            eprintln!("[play] the film's camera: {e}");
+                            p.refused.get_or_insert(e);
+                        }
+                    }
+                }
+                if std::mem::take(&mut f.pad_flush) {
+                    p.pad_flush(pad.raw);
+                }
+            }
+            // lane ai8: the player's PostTick (UpdateAiMapLoc: its cell, the snake path its followers lay their goals
+            // beside) after the AIs' Ticks
+            if let Some(m) = self.mz.as_mut()
+                && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+            {
+                f.player_moved(maps, p.player.pos);
+            }
+        }
+        // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
+        {
+            let w = self.world.as_ref().unwrap();
+            p.finish(w, &self.engine.assets, effects);
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());
+        // (lane pworld8) while a film holds the camera (the dynamics released) the view is the world camera node as
+        // the walk's anim placed it (m51bs's OBJECT_MOTION_FROM_TO on `camera`), and the next walk reads it so
+        if std::env::var_os("PW_FILM_DBG").is_some()
+            && let Some(m) = self.mz.as_ref()
+        {
+            eprintln!("[pw] film: dynamics {:?}, the walk's camera {:?}", m.film.as_ref().map(|f| f.dynamics), m.walk_camera().map(|c| [c[12], c[13], c[14]]));
+            for a in m.z.task_anims("m51bs") {
+                eprintln!("[pw] film: m51bs copy {a}: seq 0 running {} pc {:?}, seq 1 running {} pc {:?}", m.z.seq_running(a, 0), m.z.seq_pc(a, 0), m.z.seq_running(a, 1), m.z.seq_pc(a, 1));
+            }
+        }
+        let cam = match self.mz.as_ref().filter(|m| m.film.as_ref().is_some_and(|f| !f.dynamics)).and_then(|m| m.walk_camera()) {
+            Some(c) => c,
+            None => cam,
+        };
         // (the camera the next walk reads: this frame's)
         if let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) {
             m.last_cam = Some(cam);
+        }
+        // (lane ai12) AI12_CAM=1: a DEBUG view, not the game's -- from above and behind the player, looking at the
+        // middle of the player and the followers (the walk still reads the game's camera, above); AI12_CAM_UP and
+        // AI12_CAM_BACK the eye's height and distance (default 120, 160 units)
+        if std::env::var_os("AI12_CAM").is_some() && !self.followers.is_empty() {
+            let pos: Vec<[f32; 3]> = std::iter::once(p.player.pos).chain(self.followers.iter().map(|f| f.play.player.pos)).collect();
+            let n = pos.len() as f32;
+            let c = pos.iter().fold([0.0f32; 3], |a, q| [a[0] + q[0] / n, a[1] + q[1] / n, a[2] + q[2] / n]);
+            let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let (up, back) = (env("AI12_CAM_UP", 120.0), env("AI12_CAM_BACK", 160.0));
+            // behind the centre along the player's facing (the node's row 2 points backward for a SEAL)
+            let r = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+            let f = r.map_or([0.0, 0.0, 1.0], |m| [m[8], 0.0, m[10]]);
+            let l = (f[0] * f[0] + f[2] * f[2]).sqrt().max(1e-6);
+            let eye = [c[0] + f[0] / l * back, c[1] + up, c[2] + f[2] / l * back];
+            if p.ticks % 60 == 0 {
+                eprintln!("[ai12] cam: centre {c:?} eye {eye:?} followers {:?}", self.followers.iter().map(|f| f.play.player.pos).collect::<Vec<_>>());
+            }
+            return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
         }
         cam
     }
@@ -752,6 +1086,7 @@ impl Scene {
     /// (the first tick's pose is not computed: a stand-in, flagged).
     #[allow(clippy::type_complexity)]
     fn computed_start(&mut self, db: &str, seed: u32) -> Result<(Vec<mission::Seal>, f32, Option<([f32; 3], [f32; 4], Option<f32>)>, Vec<(u32, bool)>, u64), String> {
+        self.hud.db = Some(db.to_string());
         let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
         let z = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).ok_or("no readerm.zar")?;
         let read = |n: &[u8]| z.root.find(n).and_then(|k| z.fetch(k)).and_then(gamez::rdr::create);
@@ -760,6 +1095,9 @@ impl Scene {
         let mut aim = [0f32];
         if let Some(m) = read(b"mission.rdr") {
             gamez::rdr::find_real(&m, b"init_aim_pitch", &mut aim);
+            // (lane pworld10) CMission::Read's weapon_overrides (theMission+0x194 / +0x19C: a primary / secondary read)
+            let w = gamez::rdr::findtag(&m, b"weapon_overrides").and_then(|f| f.value());
+            self.weapon_overrides = w.is_some_and(|w| gamez::rdr::find_int(w, b"primary", &mut [0]) || gamez::rdr::find_int(w, b"secondary", &mut [0]));
         }
         let maps = self.aimaps.as_ref().ok_or("no AI maps")?;
         let entries = sim::mstart::read_vehicles(&v);
@@ -1249,7 +1587,9 @@ impl Scene {
             if missing > 0 {
                 eprintln!("[ms] frame {}: {missing} particles' textures not in the manager's table", f.frame_number);
             }
-            self.pipe.particles = elems;
+            // (lane pworld12) MSTART_PARTICLES=none: the negative control -- no particle drawn, so a field whose
+            // particles are in view differs from the port's
+            self.pipe.particles = if std::env::var("MSTART_PARTICLES").is_ok_and(|v| v == "none") { vec![] } else { elems };
             // the sets' visible counts (the port's TestFOV: MSTART_VISIBLE=0 computes them here)
             self.pipe.set_visible = (!f.sets.is_empty() && std::env::var("MSTART_VISIBLE").map_or(true, |v| v != "0"))
                 .then(|| f.sets.iter().map(|s| s.visible).collect());
@@ -2162,10 +2502,67 @@ fn main() {
         // button lightly), prone (hard), up (hard), a jump, fire, prone, first person and the zoom stepped
         // in and out (slots 4/5), up, a hot swap and back -- repeated to n
         let full = args.iter().any(|a| a == "--full-pad");
+        // (lane hud6) `--skip-cam`: cross tapped half a second into each mission camera -- the player skipping
+        // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
+        let skip_cam = args.iter().any(|a| a == "--skip-cam");
+        let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
+        let mut shoot_frames = 0u32;
+        let mut cam_frames = 0u32;
+        let (mut cycle, mut pop_frames) = (0u32, 0u32);
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
-            if full {
-                let c = k % 1600;
+            if skip_cam {
+                cam_frames = if s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) { cam_frames + 1 } else { 0 };
+                if (30..33).contains(&cam_frames) {
+                    pad.down[9] = true;
+                }
+            }
+            // (lane pworld11) a pop-up up (the world paused): cross tapped every half second (hudTickScorePopup closes it
+            // on cross rising past ForceOpenTime), the cycle held until it closes
+            let popup_up = (full || shoot_pad) && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
+            pop_frames = if popup_up { pop_frames + 1 } else { 0 };
+            if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
+                pad.down[9] = true;
+            }
+            // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
+            // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
+            // stick walks on while it is farther than 150 units and in front, R1 held in bursts while within 3 degrees
+            if shoot_pad
+                && !popup_up
+                && let (Some(cb), Some(f), Some(w)) = (s.combat.as_ref(), s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
+            {
+                let m = p.player.node_matrix();
+                let (fx, fz) = (-m[8], -m[10]);
+                let from = [m[12], m[13], m[14]];
+                let near = cb
+                    .alive()
+                    .filter(|(i, _)| f.seals[*i].team & 2 == 0)
+                    .filter_map(|(_, c)| w.tree.children.get(c).map(|n| n.matrix()))
+                    .map(|n| (n[12] - from[0], n[14] - from[2]))
+                    .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
+                if let Some((tx, tz)) = near {
+                    let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+                    let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
+                    // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
+                    let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
+                    pad.raw[2] = (128.0 - dev) as u8;
+                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 {
+                        pad.raw[1] = 0;
+                    }
+                    shoot_frames += 1;
+                    // R1 held 8 frames of 20 (the weapon raised by the first press, the round once the aim is within
+                    // func_005DEE90's 0.9)
+                    if err.abs() < 3.0 && shoot_frames % 20 < 8 {
+                        pad.down[10] = true;
+                    }
+                    if shoot_frames % 120 == 0 {
+                        eprintln!("[combat] pad: the nearest enemy at {:.0} units, {err:.1} degrees off", (tx * tx + tz * tz).sqrt());
+                    }
+                }
+            }
+            if full && !popup_up {
+                let c = cycle % 1600;
+                cycle += 1;
                 let tap = |at: u32| c >= at && c < at + 3;
                 match c {
                     0..=179 => pad.raw[1] = 0,
@@ -2249,6 +2646,7 @@ fn main() {
                 }
                 continue;
             }
+            if !shoot_pad {
             let ph = k * 4 / n.max(1);
             pad.raw[1] = 0;
             if ph == 1 {
@@ -2268,6 +2666,14 @@ fn main() {
             // weapon raised, then the shot once the aim is within func_005DEE90's 0.9), tapped after
             if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
                 pad.down[10] = true;
+            }
+            }
+            // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
+            if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
+                && k + t >= n
+            {
+                pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+                pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
             }
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
@@ -2299,7 +2705,7 @@ fn main() {
                 );
             }
             if k % 60 == 0 || k % 60 == 30 {
-                eprintln!("[play] frame {k}: pos {:?} state {} item {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.refused);
+                eprintln!("[play] frame {k}: pos {:?} state {} item {} menu {} controllers {} camera held {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.gate.menustate, p.ctrl_switch, p.cam_controlled, p.refused);
             }
         }
         s.pipe.settle();
@@ -2520,7 +2926,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 } else {
                     "no texture manager: GS memory as it stands"
                 },
-                self.play.as_ref().map_or(String::new(), |p| p.status())
+                self.play.as_ref().map_or(String::new(), |p| p.status()) + &s.combat.as_ref().map_or(String::new(), |c| c.status())
             )
         }
 
