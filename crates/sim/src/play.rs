@@ -31,6 +31,10 @@
 //! m_recoilParam's start, the weapon-up's sequence where no kit weapon-up is traced, the aim's points
 //! where the aim does not run, and the template's first tick itself. While the body does not tick
 //! (the game paused, the controllers off) the controller's PreTick is not run.
+//!
+//! (lane pplayer7) [`Player::created`] needs no record at all: the player before its first tick as
+//! its creation and the mission's start leave it (the kit [`crate::kit::Kit::created`], the setup
+//! [`Setup::load_created`]); the first tick is then the record's frame 0, bit for bit on every record.
 
 use crate::body::{Quat, Vu0};
 use crate::collide::{Collide, Hit, Set};
