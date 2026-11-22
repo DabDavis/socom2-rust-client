@@ -286,11 +286,7 @@ pub fn get_damage(s: &Shot, pos: P, minimum: f32) -> R<f32> {
         }
     }
     Ok(if damage != 0.0 && !(damage < minimum) {
-        if control() == 4 {
-            damage
-        } else {
-            14.0 * damage
-        }
+        if control() == 4 { damage } else { 14.0 * damage }
     } else {
         0.0
     })
@@ -455,18 +451,32 @@ pub struct WeaponK {
     pub effective: f32,
     pub max_range: f32,
     pub bonus: f32,
+    /// (lane combat2) `Muzzle_Velocity` by the scale (SetProjectile's), `ArmingDistance` by the scale (0 absent),
+    /// and the item's class (`GetIDType`: the caller's, `with_class`; 0 unset) -- `sim::round`'s.
+    pub muzzle: f32,
+    pub arming_distance: f32,
+    pub id_type: u8,
 }
 
 impl WeaponK {
+    pub fn with_class(mut self, id_type: u8) -> WeaponK {
+        self.id_type = id_type;
+        self
+    }
+    /// `CZFTSWeapon::IsGrenadeLauncherAmmo`: class 171 or 185.
+    pub fn launcher(&self) -> bool {
+        matches!(self.id_type, 171 | 185)
+    }
+    /// `CZWeapon::IsDirectFire`: none of 171, 185, 121, 151, 190, 230 (a ONE_FRAME shot); `None` the class unset.
+    pub fn direct(&self) -> Option<bool> {
+        (self.id_type != 0).then(|| !matches!(self.id_type, 171 | 185 | 121 | 151 | 190 | 230))
+    }
+
     pub fn read(rdr: &gamez::rdr::Value, id: u8, scale: f32) -> Option<WeaponK> {
         use gamez::rdr;
         let real = |e: &gamez::rdr::Value, tag: &[u8]| {
             let mut v = [0f32];
-            if rdr::find_real(e, tag, &mut v) {
-                v[0]
-            } else {
-                0.0
-            }
+            if rdr::find_real(e, tag, &mut v) { v[0] } else { 0.0 }
         };
         let w = rdr::findtag(rdr, b"ZWEAPON")?.value()?.items().iter().find(|e| {
             let mut i = [0i32];
@@ -489,6 +499,9 @@ impl WeaponK {
             effective: real(w, b"Effective_Range") * scale,
             max_range: real(w, b"Maximum_Range") * scale,
             bonus: real(w, b"Damage_Modifier"),
+            muzzle: real(w, b"Muzzle_Velocity") * scale,
+            arming_distance: real(w, b"ArmingDistance") * scale,
+            id_type: 0,
         })
     }
 }

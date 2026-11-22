@@ -6,11 +6,14 @@
 //! (its character type's) and the weapon's ZWEAPON / ZAMMO fields; a death shuts its `<node>_valve_alive` and
 //! refreshes the team valves (`client::mzfree::kill_seal`, held on rec22v).
 //!
-//! STAND-IN, said on the screen: the round's flight. The game fires a CZProjectile that moves a muzzle velocity's
-//! step a frame under gravity (`sim::proj`'s pre_tick) and walks each frame's segment (HandleIntersections); here
-//! the whole range is one straight ray at the shot's frame -- the same line less the drop and the targets' movement
-//! during the flight. Not done here (the AI lanes'): the AI's reaction (the controller's OnWeaponHit, NotifyTargetDown,
-//! the dying state's anims -- the body holds its last pose), the event a shot is (the AI's hearing).
+//! Lane combat2: the round is the game's -- a direct-fire weapon's shot is ONE_FRAME (`sim::round`, held to
+//! cb-shoot-3/cb-shoot-1's 94 rays): fired in the entities' tick, its ray (1.1 of Maximum_Range along the
+//! direction plus the carrier's velocity) registered at the next frame's PreTick and walked in its PostTick
+//! (HandleIntersections, HandleImpact's range cut), each impact on a SEAL its OnWeaponHit. There is no flight to
+//! step (no gravity: PreTick's NORMAL arm is the grenades'). STAND-IN, said on the screen: the direction is the
+//! aim unperturbed (PerturbAimVector's two draws by SetCurAccuracy's factors -- the camera and the reticle -- not
+//! written). Not done here (the AI lanes'): the AI's reaction (the controller's OnWeaponHit, NotifyTargetDown), the
+//! event a shot is (the AI's hearing).
 
 use sim::damage::{self, Victim, WeaponK};
 
@@ -25,6 +28,14 @@ pub struct Combat {
     pub hits: u32,
     pub rounds: u32,
     pub kills: Vec<String>,
+    /// (lane combat2) the rounds fired this frame, cast at the next (their PreTick's ray), with the item and class.
+    pending: Vec<(sim::round::Round, u8, u8, WeaponK)>,
+    /// Rounds launched along the unperturbed aim (the STAND-IN's count).
+    pub unperturbed: u32,
+    /// The deaths so far (free-walk index, OnWeaponHit's answer): the anims' and OnDeath's input.
+    pub deaths: Vec<(usize, damage::Out)>,
+    /// zwep::personMaterialId's name (OVL1 0x3FD328).
+    person_name: Vec<u8>,
     pub refused: std::collections::BTreeMap<String, usize>,
 }
 
@@ -91,6 +102,13 @@ impl Combat {
             hits: 0,
             rounds: 0,
             kills: vec![],
+            pending: vec![],
+            unperturbed: 0,
+            deaths: vec![],
+            person_name: ovl
+                .ftscore
+                .at(0x3FD328, 32)
+                .map_or(vec![], |b| b.iter().take_while(|&&c| c != 0).copied().collect()),
             refused: Default::default(),
         }
     }
@@ -111,6 +129,7 @@ impl Combat {
         assets: &gamez::world::Assets,
         mz: &mut client::mzanim::Mission,
     ) {
+        self.cast(p, world, assets, mz);
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
         self.last_shots = kit.shots;
@@ -126,7 +145,7 @@ impl Combat {
         let k = match (self.weapons.get(&w.id), &self.wr) {
             (Some(k), _) => *k,
             (None, Some(wr)) => {
-                let k = WeaponK::read(wr, w.id, self.scale);
+                let k = WeaponK::read(wr, w.id, self.scale).map(|k| k.with_class(w.id_type));
                 self.weapons.insert(w.id, k);
                 k
             }
@@ -135,6 +154,9 @@ impl Combat {
         let Some(k) = k else {
             return self.refuse("the weapon's ZWEAPON / ZAMMO entry");
         };
+        if k.direct() != Some(true) {
+            return self.refuse("an indirect-fire item's shot (a grenade, a launcher: sim::proj's flight)");
+        }
         let aim = &p.player.aim;
         if !aim.point_valid {
             return self.refuse("the aim point not valid");
@@ -148,11 +170,40 @@ impl Combat {
         if len <= 0.0 {
             return self.refuse("the aim point at the fire position");
         }
-        let to = [
-            from[0] + d[0] / len * k.max_range,
-            from[1] + d[1] / len * k.max_range,
-            from[2] + d[2] / len * k.max_range,
-        ];
+        // CZKit's direction: the aim point less the fire position, normalised (PerturbAimVector's two draws by the
+        // body's accuracy -- SetCurAccuracy's factors from the camera and the reticle -- not written: unperturbed)
+        let dir = [d[0] / len, d[1] / len, d[2] / len];
+        let rk = sim::round::RoundK {
+            muzzle: k.muzzle,
+            max_range: k.max_range,
+            pierce: k.pierce,
+            arming_distance: k.arming_distance,
+            explosion_radius: k.radius,
+            launcher: k.launcher(),
+        };
+        for _ in 0..n * w.projectiles.max(1) as u32 {
+            self.unperturbed += 1;
+            match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
+                Ok(r) => self.pending.push((r, w.id, w.id_type, k)),
+                Err(e) => self.refuse(e),
+            }
+        }
+    }
+
+    /// The rounds fired last frame (SetProjectile in the entities' tick): this frame's PreTick registers each one's
+    /// ray -- 1.1 of the range along it, the shooter ignored -- against the bodies as they stand now, and PostTick
+    /// walks its hits (`sim::round`: HandleIntersections, HandleImpact), each impact on a SEAL its OnWeaponHit.
+    fn cast(
+        &mut self,
+        p: &mut crate::play::Play,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        mz: &mut client::mzanim::Mission,
+    ) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
         // the AI SEALs' bodies as the world holds them (aibody's pose), the living and the dead alike
         let mut col = sim::collide::Collide::new(world, assets);
         let (idx, nodes): (Vec<usize>, Vec<gamez::node::Node>) = self
@@ -162,69 +213,64 @@ impl Combat {
             .filter_map(|(i, v)| v.as_ref().and_then(|(_, c)| world.tree.children.get(*c)).map(|n| (i, n.clone())))
             .unzip();
         col.set_chars(nodes);
-        let vu0 = &mut p.vu0;
-        for _ in 0..n * w.projectiles.max(1) as u32 {
+        let person = p.setup.mats.resolve(&self.person_name);
+        for (mut round, item, id_type, k) in pending {
             self.rounds += 1;
             let mut s = sim::collide::Set {
-                word0: 0x50000,
-                tail: from,
-                tip: to,
-                buf: 256,
+                word0: 0x50002,
+                tail: round.tail,
+                tip: round.tip,
+                buf: 40,
                 mask: 0xFFFF_FFFF,
                 ignore: None,
                 hits: vec![],
             };
-            col.intersect(vu0, &mut s, std::ptr::null());
-            // HandleIntersections for a round (no bounce): the hits nearest first, a material with penetration 1 passed
-            // through, each other one an impact (HandleImpact's range cut: `damage::impact_range`) -- on into the
-            // next while it goes on (2), done once spent (4)
-            let mut hits = std::mem::take(&mut s.hits);
-            let d2 = |p: [f32; 3]| (0..3).map(|k| (p[k] - from[k]) * (p[k] - from[k])).sum::<f32>();
-            hits.sort_by(|a, b| d2(a.pos).total_cmp(&d2(b.pos)));
-            let mut range = k.max_range;
-            let mut last = None;
-            let mut seq = vec![];
-            for h in hits {
-                let pen = p.setup.mats.ex(h.material() as usize).penetration;
-                if pen == 1.0 {
-                    continue;
-                }
-                let (r, cur) = damage::impact_range(range, d2(h.pos), pen, k.pierce);
-                if r == 4 && d2(h.pos) > range * range {
-                    break;
-                }
-                range = cur;
-                let owner = col.chars.iter().position(|a| holds(&a.node, h.node_ptr)).map(|k| idx[k]);
-                // (HandleImpact's `same`: a SEAL the round hit last takes no second hit)
-                if owner.is_none() || owner != last {
-                    seq.push((h.clone(), owner));
-                }
-                last = owner;
-                if r == 4 {
-                    break;
-                }
-            }
-            if seq.is_empty() {
-                eprintln!("[combat] round {}: from {from:?} to {to:?}: no impact", self.rounds);
+            col.intersect(&mut p.vu0, &mut s, std::ptr::null());
+            let owners: Vec<Option<usize>> = s
+                .hits
+                .iter()
+                .map(|h| col.chars.iter().position(|a| holds(&a.node, h.node_ptr)).map(|k| idx[k]))
+                .collect();
+            let hits: Vec<sim::round::RHit> = s
+                .hits
+                .iter()
+                .zip(&owners)
+                .map(|(h, o)| sim::round::RHit {
+                    pos: h.pos,
+                    norm: h.norm,
+                    material: if h.index == usize::MAX {
+                        0
+                    } else {
+                        p.setup.mats.of_poly(h.material())
+                    },
+                    seal: o.map(|i| i as u32),
+                    owned: false,
+                })
+                .collect();
+            let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
+            if imps.is_empty() {
+                eprintln!("[combat] round {}: from {:?}: no impact", self.rounds, round.tail);
             }
             self.key += 1;
-            for (h, owner) in seq {
-                let Some(i) = owner else {
+            for imp in imps {
+                let h = &s.hits[imp.hit];
+                let Some(i) = owners[imp.hit] else {
                     eprintln!(
-                        "[combat] round {}: the world's {} at {:?}",
+                        "[combat] round {}: the world's {} at {:?} -> {}",
                         self.rounds,
                         String::from_utf8_lossy(&h.node),
-                        h.pos
+                        h.pos,
+                        imp.result
                     );
                     continue;
                 };
                 let (v, _) = self.victims[i].as_mut().unwrap();
                 let shot = damage::Shot {
                     shooter: 2,
-                    item: w.id,
-                    id_type: w.id_type,
+                    item,
+                    id_type,
                     first_hit: true,
-                    inst: from,
+                    inst: round.tail,
                     impact: k.impact,
                     explosion: k.explosion,
                     radius: k.radius,
@@ -253,8 +299,9 @@ impl Combat {
                                 .free
                                 .as_ref()
                                 .map_or(String::new(), |f| String::from_utf8_lossy(&f.seals[i].name).into_owned());
-                            eprintln!("[combat] {name} killed (the death anim and the AI's OnDeath beyond the valves: not done here)");
+                            eprintln!("[combat] {name} killed");
                             self.kills.push(name);
+                            self.deaths.push((i, o));
                             mz.kill(i);
                         }
                     }
@@ -266,8 +313,8 @@ impl Combat {
 
     pub fn status(&self) -> String {
         format!(
-            " -- combat: {} rounds, {} hits, kills {:?}; STAND-IN: each round one ray (the flight not stepped)",
-            self.rounds, self.hits, self.kills
+            " -- combat: {} rounds, {} hits, kills {:?}; STAND-IN: the aim unperturbed ({} rounds: PerturbAimVector's draws)",
+            self.rounds, self.hits, self.kills, self.unperturbed
         )
     }
 

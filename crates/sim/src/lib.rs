@@ -59,6 +59,7 @@ pub mod proj;
 pub mod pursue;
 pub mod record;
 pub mod replay;
+pub mod round;
 pub mod scan;
 pub mod shoot;
 pub mod snake;
