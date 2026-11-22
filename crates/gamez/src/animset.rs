@@ -326,8 +326,8 @@ impl AnimSets {
     ) -> Result<Option<(u32, usize)>, &'static str> {
         let Some(r) = self.rec(set, ty) else { return Ok(None) };
         if let Some(gs) = &r.groups {
-            // PickVariant(kind)
-            let mut v = r.id;
+            // PickVariant(kind): -1 for no group of the kind (the record's own anim only without groups)
+            let mut v = -1;
             for g in gs {
                 if g.kind == kind {
                     v = Self::variant(g, draw)?;

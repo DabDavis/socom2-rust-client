@@ -340,7 +340,7 @@ impl Env for RecEnv<'_> {
         Err("func_0054D620's probes: not written")
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
-        slope(b, self.quat, self.norm, self.water, z, x)
+        slope(b, self.quat, self.norm, self.water, SLACK.with(|s| *s.borrow()), z, x)
     }
     fn root_pos(&mut self, _b: &Body, top: &Blend) -> R<[f32; 3]> {
         root_pos(self.motion, top)
@@ -506,7 +506,7 @@ pub fn root_pos(m: &gamez::motion::Motion, top: &Blend) -> R<[f32; 3]> {
 /// `func_005B56C0`: each throttle turned down by the ground's slope along its axis (the body's x for
 /// the side throttle, its -z for the move throttle: rows of `CQuat::ToMatrix`), squared; the water's
 /// slowing first (dynamics.rdr's `min_water_factor`, `water_factor_slope`).
-pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], z: &mut f32, x: &mut f32) -> R<()> {
+pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], slack: f32, z: &mut f32, x: &mut f32) -> R<()> {
     if b.airborne {
         return Ok(());
     }
@@ -533,7 +533,6 @@ pub fn slope(b: &Body, q: [f32; 4], norm: [f32; 3], water: [f32; 2], z: &mut f32
     };
     let neg = |v: [f32; 3]| v.map(|c| -c);
     // (the slack is data_003F3428: the caller's)
-    let slack = SLACK.with(|s| *s.borrow());
     if !crate::blend::close_enough(*z, 0.0, slack) {
         let mut s = 1.0f32;
         if *z > 0.0 {

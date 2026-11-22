@@ -544,6 +544,9 @@ struct PlayEnv<'a, 'w> {
     vu0: &'a mut Vu0,
     motion: &'a gamez::motion::Motion,
     water: [f32; 2],
+    /// data_003F3428 (func_005B56C0's still test; lane aibody2: was mrun's thread-local, 0.03 unless mrun's
+    /// replay had set it -- the AIs' small throttles were slowed by the slope the game leaves alone)
+    slack: f32,
     quat: [f32; 4],
     pos: P,
     norm: P,
@@ -627,7 +630,7 @@ impl Env for PlayEnv<'_, '_> {
         Ok(h0 || h1)
     }
     fn slope(&mut self, b: &Body, z: &mut f32, x: &mut f32) -> R<()> {
-        crate::mrun::slope(b, self.quat, self.norm, self.water, z, x)
+        crate::mrun::slope(b, self.quat, self.norm, self.water, self.slack, z, x)
     }
     fn root_pos(&mut self, _b: &Body, top: &crate::blend::Blend) -> R<P> {
         crate::mrun::root_pos(self.motion, top)
@@ -1487,6 +1490,7 @@ impl Player {
                 vu0: &mut *vu0,
                 motion: cx.motion,
                 water: cx.water,
+                slack: cx.slack,
                 quat: self.quat.0,
                 pos: self.pos,
                 norm: self.alt.norm,
@@ -1582,6 +1586,7 @@ impl Player {
                 vu0: &mut *vu0,
                 motion: cx.motion,
                 water: cx.water,
+                slack: cx.slack,
                 quat: self.quat.0,
                 pos: self.pos,
                 norm: self.alt.norm,

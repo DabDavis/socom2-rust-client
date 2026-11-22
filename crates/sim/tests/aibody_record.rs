@@ -9,7 +9,7 @@
 //!
 //! SOCOM_AB_RECS (default ~/.cache/socom-sense/sn3-meet6A and ~/.cache/socom-combat/cb-shoot-{1..4}),
 //! SOCOM_AB_IDS (default the terrorists 6, 7, 8, 9, 22, 23, 24 and the teammates 3, 4, 5), SOCOM_AB_FRAMES (frames
-//! run per SEAL, default 600). Negative control: the throttles zeroed (a walker's or turner's place must part).
+//! run per SEAL, default 600), AB_TF (each frame's top blend, ours and the port's, and the draws fed). Negative control: the throttles zeroed (a walker's or turner's place must part).
 mod common;
 use sim::play::{Input, Player, Setup};
 use sim::record;
@@ -54,6 +54,9 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
         inp.options = None;
         inp.ticks = a.do_post_tick == Some(true);
         let d = draws.get(&f.n).cloned().unwrap_or_default();
+        if std::env::var("AB_TF").is_ok() && !(d[0].is_empty() && d[1].is_empty()) {
+            eprintln!("draws {} {:?}", f.n, d);
+        }
         inp.draws = Some([sim::machine::Draws::any(&d[0]), sim::machine::Draws::any(&d[1])]);
         inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
         let thr = if zero_thr { [0.0; 4] } else { thr };
@@ -101,6 +104,18 @@ fn run(rec: &record::Record, draws: &std::collections::HashMap<usize, [Vec<i32>;
         }
         if o.e.st != e.st || f.machine[4].as_ref().is_some_and(|m| m.stack.state != p.body.stack.state) {
             stage.push(format!("state {} the port's {}", p.body.stack.state, e.st));
+        }
+        if bits(&p.alt.norm) != bits(&e.alt_norm) || bits(&p.alt.pos) != bits(&e.alt_pos) {
+            stage.push(format!("e.alt {:?} {:?} the port's {:?} {:?}", p.alt.pos, p.alt.norm, e.alt_pos, e.alt_norm));
+        }
+        if let Some(m) = &f.machine[4]
+            && let (Some(ob), Some(rb)) = (p.body.stack.blends.last(), m.stack.blends.last())
+            && (ob.tfrac.to_bits() != rb.tfrac.to_bits() || ob.anim_type != rb.anim_type)
+        {
+            stage.push(format!("e.top {} tfrac {} the port's {} {}", ob.anim_type, ob.tfrac, rb.anim_type, rb.tfrac));
+        }
+        if std::env::var("AB_TF").is_ok() && let (Some(m), Some(ob)) = (&f.machine[4], p.body.stack.blends.last()) && let Some(rb) = m.stack.blends.last() {
+            eprintln!("tf {} dt {} ours {} {} port {} {} n {} ours {:?} port {:?}", f.n, f.dt, ob.anim_type, ob.tfrac, rb.anim_type, rb.tfrac, m.stack.blends.len(), ob.anims.iter().map(|a| (a.script, a.playback, a.wt, a.script_wt)).collect::<Vec<_>>(), rb.anims.iter().map(|a| (a.script, a.playback, a.wt, a.script_wt)).collect::<Vec<_>>());
         }
         if !stage.is_empty() && r.stage.is_none() && std::env::var("AB_DUMP").is_ok() {
             if let Some(m) = &f.machine[1] {
