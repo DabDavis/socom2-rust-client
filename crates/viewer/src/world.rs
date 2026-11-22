@@ -145,15 +145,10 @@ impl Scene {
             self.hear_frame(dt);
         }
         if let Some(m) = self.mz.as_mut() {
-            // (lane aibody3) the sightings are computed through the ray's frame; an AI whose sighting asks OnSetTargetVisible's
-            // reactions (SetAiAware, the react test, SetTarget) is lost to the alertness from then (`Live::reacted`)
-            let lost = self.tlive.as_ref().map(|l| {
-                let mut m = l.sight_lost.clone();
-                for (k, v) in &l.reacted {
-                    m.entry(*k).or_insert_with(|| v.clone());
-                }
-                (l.seeded, m)
-            });
+            // (lane aibody3) the sightings are computed through the ray's frame; (lane aibody4) OnSetTargetVisible's reactions
+            // that write the alertness, the CTargets and the own target are applied (`Live::react`): an AI is lost to the
+            // alertness only where its sightings are refused (`Live::sight_lost`)
+            let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
             let hear = &self.hear;
             m.ai_tick(dt, &|i| {
                 let sight = match &lost {

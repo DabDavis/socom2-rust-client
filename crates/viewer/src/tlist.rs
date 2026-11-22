@@ -51,15 +51,57 @@ pub(crate) struct Live {
     pub slots: std::collections::BTreeMap<(usize, usize), sim::rayframe::Slot>,
     /// (lane aibody3) the frame's registered rays' hits, by DiIntersect index
     hits: Vec<Option<Vec<sim::vis::Hit>>>,
-    /// (lane aibody3) the AIs that saw an enemy (sticky): OnSetTargetVisible's reactions (the react test's draw,
-    /// SetAiAware(SPECIFIC), the callouts, SetTarget(best) by func_0060B7F0's threat) are not applied here, so the
-    /// alertness's input is lost from then
-    pub reacted: std::collections::BTreeMap<usize, String>,
+    /// (lane aibody4) by census place, the reactions OnSetTargetVisible / SetTarget asked of the AI that are not applied
+    /// here (sticky, for the bench): the callouts' sounds and order anim (func_00605770, EnemyCallout), the sighting
+    /// counted on the target's stats (IncrTimesSeen), sound 64, the squad's sound 63 -- none of them writes the AI's
+    /// alertness, its CTargets or its own target. What does is applied (SetAiAware, the react test's draw, the own
+    /// target's writers, SetTarget(best)) or refuses the AI's sightings ([`Live::sight_lost`]).
+    pub unapplied: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
+    /// (lane aibody4) each AI's own target (CAiTarget at the controller's 0x67C) as its writers here left it
+    pub own: std::collections::BTreeMap<usize, Own>,
+    /// (lane aibody4) EnemyCallout's first call for (the caller's team, the target): the squad told (Notify(0) ->
+    /// ShareTarget) -- the callers this frame, read by the hearing (the sighting sound's AIE_VOICE event) and the squad
+    pub told: Vec<(usize, u32, usize)>,
+    /// (lane aibody4) the (team, target) pairs the squads were told of (m_UnitsSeenBy's bit, by team)
+    pub told_seen: std::collections::BTreeSet<(u32, usize)>,
+    /// (lane aibody4) the callers whose EnemyCallout played its sighting sound with an AIE_VOICE event (func_0055FEE0:
+    /// PlayAiSound's gap and the event's range not modelled) -- the hearing's to take
+    pub voices: Vec<usize>,
+    /// (lane aibody4) SetTarget(best) calls that changed the AI's target (frame, AI, target) for the bench
+    pub set_targets: Vec<(u32, usize, usize)>,
     /// (lane aibody3) the bench's counts: rays asked, registered, answered (a DiIntersect taken), sightings (seen),
     /// unperceived fades
     pub rays: [usize; 5],
     /// (lane aibody3) first sightings (frame, AI, target) for the bench
     pub sightings: Vec<(u32, usize, usize)>,
+}
+
+/// (lane aibody4) The AI's own target: CAiTarget's words ([`sim::target::Target`]) and its aim bits (func_0060A6A0's
+/// m_aimBits, [`sim::seen::AimTarget`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Own {
+    pub t: sim::target::Target,
+    pub aim: sim::seen::AimTarget,
+}
+
+/// (lane aibody4) What OnSetTargetVisible and SensorTick's SetTarget read and write on the AI's side.
+pub(crate) struct Side<'a> {
+    /// m_aware (SetAiAware's)
+    pub aware: &'a mut sim::aware::Aware,
+    pub navy: bool,
+    pub team: u32,
+    /// SetAiAware's -1 delay (data_0064FE60[difficulty][5])
+    pub delay: Option<f32>,
+    /// m_aiParams.target_delay as InitAiBrain left it (the difficulty's scale, clamped)
+    pub target_delay: Option<f32>,
+    /// theMission's clock
+    pub clock: f32,
+    /// a target SEAL's (AiStateIs(AI_STATE_RUSH), GetWeaponState()) -- read only where the 0x400 mark asks it
+    pub kit: &'a dyn Fn(usize) -> Result<(bool, i32), String>,
+    /// a target SEAL's m_posW and its node's row 2 (func_0060B7F0's facing)
+    pub body: &'a dyn Fn(usize) -> Option<([f32; 3], [f32; 3])>,
+    /// `Rfloat(0, 1) <= p`: one draw of the game's rand (SensorChance)
+    pub chance: &'a mut dyn FnMut(f32) -> bool,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -302,7 +344,7 @@ impl Live {
         seals: &[(u32, bool)],
         dt: f32,
         perceive: &mut dyn FnMut(usize, f32) -> Result<Option<([f32; 3], [f32; 3])>, String>,
-        reacts: &dyn Fn(usize) -> sim::airand::ReactIn,
+        side: &mut Side,
     ) -> Result<(), String> {
         if let Some(r) = self.sight_lost.get(&census) {
             return Err(r.clone());
@@ -349,12 +391,7 @@ impl Live {
                 sim::rayframe::pre_tick(&mut self.pool, sl, p, me, tid, dt);
                 if p.is_none() {
                     self.rays[4] += 1;
-                    let r = sim::airand::ReactIn { visible: false, flags: sl.flags, dist_sq: d, ..reacts(j) };
-                    let o = sim::seen::on_visible(&r, &seen_in(sl, true), || false);
-                    if o.aware.is_some() || o.lost_event || o.own_visible.is_some() {
-                        self.reacted.entry(census).or_insert_with(|| format!("an enemy (census {j}) lost from sight: SetAiAware(DIRECTION) / the lost event not applied"));
-                    }
-                    sl.apply(&o);
+                    self.react(census, j, false, true, d, side)?;
                 }
             }
             if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
@@ -408,46 +445,61 @@ impl Live {
         mats: &sim::material::Materials,
         w: &[[f32; 7]; 4],
         c: &sim::vis::Consts,
-        inputs: &mut dyn FnMut(usize, f32, [f32; 3], [f32; 3]) -> Result<(sim::sight::Inputs, bool), String>,
-        reacts: &dyn Fn(usize) -> sim::airand::ReactIn,
+        inputs: &mut dyn FnMut(usize, f32, [f32; 3], [f32; 3]) -> Result<sim::sight::Inputs, String>,
+        invisible: &dyn Fn(usize) -> bool,
+        side: &mut Side,
     ) -> Result<(), String> {
         if let Some(r) = self.sight_lost.get(&census) {
             return Err(r.clone());
         }
-        let keys: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == census && self.slots[k].ray != 0).copied().collect();
-        let dist: std::collections::HashMap<usize, f32> = self.last_seals(census).unwrap_or_default().into_iter().collect();
+        // CSealCtrl::SensorTick over the list in its order: each perceivable target's threat (func_0060B7F0, its flags
+        // before this frame's take: the best of those already seen is the target), then its registered ray taken
+        let list: Vec<sim::tlist::Tgt> = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census)).cloned()).unwrap_or_default();
         let mut res = Ok(());
-        for k in keys {
-            let j = k.1;
-            let Some(&d) = dist.get(&j) else { continue };
+        let (mut best, mut seen_best) = (None, 0.0f32);
+        for tg in &list {
+            let Some(j) = self.census_of(tg.id) else { continue };
+            let Some(s) = self.ins.get(j) else { continue };
+            // SensorPerceivable: a living SEAL (the turrets' lists' entries are the turrets': not reached here)
+            if !s.alive {
+                continue;
+            }
+            let k = (census, j);
+            let flags = self.slots.get(&k).map_or(0, |sl| sl.flags);
+            if s.team & side.team == 0 {
+                let Some((_, fwd)) = (side.body)(j) else {
+                    res = Err(format!("the target (census {j})'s node (func_0060B7F0's facing) not posed"));
+                    break;
+                };
+                let threat = sim::seen::threat(tg.dist_sq, true, flags, tg.vec, fwd);
+                if !(threat < 0.0) && flags & 0x200 != 0 && threat >= seen_best {
+                    seen_best = threat;
+                    best = Some((j, tg.vec, tg.dist_sq));
+                }
+            }
+            if self.slots.get(&k).is_none_or(|sl| sl.ray == 0) {
+                continue;
+            }
+            let d = tg.dist_sq;
             let hits = &self.hits;
             let sl = self.slots.get_mut(&k).unwrap();
-            let mut invisible = false;
-            let mut inp = |a: [f32; 3], b: [f32; 3]| -> Result<sim::sight::Inputs, String> {
-                let (i, inv) = inputs(j, d, a, b)?;
-                invisible = inv;
-                Ok(i)
-            };
-            // m_invisible: no live writer in --play (BodySrc's false), so the take's answer stands
-            let r = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, false);
-            let _ = invisible;
+            let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
+            // m_invisible: the mission's filter's 0x2000 for the player, InitAiBrain's theMission+0x140 for a Navy AI (both 0
+            // offline: false) -- the target's as the caller has it
+            let r = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j));
             match r {
                 Ok(Some(Some(a))) => {
                     self.rays[2] += 1;
-                    let r = sim::airand::ReactIn { visible: a.seen, flags: sl.flags, dist_sq: d, ..reacts(j) };
                     let was = sl.flags & 0x200 != 0;
-                    let o = sim::seen::on_visible(&r, &seen_in(sl, false), || false);
-                    sl.apply(&o);
                     if a.seen {
                         self.rays[3] += 1;
                         if !was {
                             self.sightings.push((frame, census, j));
                         }
-                        self.reacted.entry(census).or_insert_with(|| {
-                            format!("it saw an enemy (census {j}): OnSetTargetVisible's reactions (the react test, SetAiAware(SPECIFIC), SetTarget by func_0060B7F0's threat) not applied")
-                        });
-                    } else if o.aware.is_some() || o.lost_event {
-                        self.reacted.entry(census).or_insert_with(|| format!("an enemy (census {j}) lost from sight: SetAiAware(DIRECTION) not applied"));
+                    }
+                    if let Err(e) = self.react(census, j, a.seen, false, d, side) {
+                        res = Err(e);
+                        break;
                     }
                 }
                 Ok(_) => {}
@@ -456,6 +508,14 @@ impl Live {
                     break;
                 }
             }
+        }
+        // SetTarget(best): CSealCtrlAi's (the same entity: nothing; CanAttack a SEAL's true) -- CAiTarget::SetTarget's copy
+        // and stamps, bit 17 cleared; a Navy SEAL's ChooseWeapon refused; another's first sight of the player's side the
+        // squad's sound 63 (not applied)
+        if res.is_ok()
+            && let Some((j, vec, _)) = best
+        {
+            res = self.set_target(census, j, vec, frame, side);
         }
         if let Err(e) = &res {
             self.sight_lost.insert(census, e.clone());
@@ -479,8 +539,136 @@ impl Live {
     }
 }
 
-/// OnSetTargetVisible's SeenIn for an enemy SEAL (`fresh`: no ray). The target's rush and weapon (the 0x400 mark) are
-/// not known here: read as neither -- 0x400 is not part of [`Live::seen`]'s answer.
-fn seen_in(sl: &sim::rayframe::Slot, fresh: bool) -> sim::seen::SeenIn {
-    sim::seen::SeenIn { fresh, friendly: false, seal: true, rushing: false, weapon_state: 0, unk20: sl.unk20, target_delay: 0.0, current: false, sound64: false, aim_bit: None }
+impl Live {
+    /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
+    fn valid(&self, ent: u32) -> bool {
+        ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
+    }
+
+    /// The own target as a line's `tg` group (the react test's and `current`'s reads).
+    fn own_tg(&self, census: usize) -> sim::target::Tg {
+        let o = self.own.get(&census).copied().unwrap_or_default();
+        let t = o.t;
+        let pos = self.census_of(t.ent).and_then(|c| self.ins.get(c)).map_or([0.0; 3], |s| s.pos);
+        sim::target::Tg {
+            valid: self.valid(t.ent),
+            ent: t.ent,
+            alive: self.census_of(t.ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive),
+            flags: t.flags,
+            time_lost_sight: t.tls,
+            time_visible: t.tvis,
+            last_pos: t.last_pos,
+            vec: t.vec,
+            pos,
+        }
+    }
+
+    /// (lane aibody4) CSealCtrlAi::OnSetTargetVisible(target `j`, `visible`, fresh: no ray) APPLIED: the slot's flags and
+    /// sighting time ([`sim::seen::on_visible`]); the react test's SensorChance(0.25) drawn from the game's rand; SetAiAware
+    /// through [`sim::aware::Aware::set_band`]; the own target's OnSetVisible and func_0060A6A0 (copy, aim bit). Not
+    /// applied, listed in [`Live::unapplied`]: func_00605770's sound 70 and standing order anim, EnemyCallout's sighting
+    /// sound, IncrTimesSeen, sound 64. EnemyCallout's first call for a (team, target) tells the squad ([`Live::told`]).
+    /// Refused (Err): the 0x400 mark's reads not known, the lost event (SetAiEvent(2, Rfloat(1, 3)): the AI's event,
+    /// HandleEvent's -- not live), or an AI whose own target its squad's ShareTarget may have written.
+    pub(crate) fn react(&mut self, census: usize, j: usize, visible: bool, fresh: bool, d: f32, side: &mut Side) -> Result<(), String> {
+        let tid = self.seal_id(j);
+        let sl = self.slots.get(&(census, j)).copied().unwrap_or_default();
+        let tg = self.own_tg(census);
+        let r = sim::airand::ReactIn { ent: tid, visible, flags: sl.flags, dist_sq: d, aware: side.aware.band() as i32, navy: side.navy, clock: side.clock, tg };
+        // the 0x400 mark's reads: a first sighting of a SEAL not already marked -- near, its AI's RUSH state; far, its
+        // weapon state
+        let (mut rushing, mut weapon_state) = (false, 0);
+        if visible && sl.flags & 0x600 == 0 {
+            let (r, w) = (side.kit)(j).map_err(|e| format!("the 0x400 mark on census {j}: {e}"))?;
+            rushing = r;
+            weapon_state = w;
+        }
+        let s = sim::seen::SeenIn {
+            fresh,
+            friendly: false,
+            seal: true,
+            rushing,
+            weapon_state,
+            unk20: sl.unk20,
+            target_delay: side.target_delay.ok_or("m_aiParams.target_delay (InitAiBrain's) not read")?,
+            current: tg.ent != 0 && tg.ent == tid,
+            sound64: false,
+            aim_bit: Some(self.own.get(&census).is_some_and(|o| o.aim.bit())),
+        };
+        let mut drew = None;
+        let o = sim::seen::on_visible(&r, &s, || {
+            let c = (side.chance)(0.25);
+            drew = Some(c);
+            c
+        });
+        if o.lost_event {
+            return Err(format!("its own target (census {j}) lost from sight: SetAiEvent(2, Rfloat(1, 3)) -- the AI's event (HandleEvent's) not live"));
+        }
+        let note = |u: &mut std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>, w: &str| {
+            u.entry(census).or_default().insert(w.to_string());
+        };
+        if matches!(o.react, Some(sim::airand::React::Callout)) || drew == Some(true) {
+            note(&mut self.unapplied, "func_00605770: sound 70 and, standing, the order anim (func_00571010)");
+        }
+        if o.callout.is_some() {
+            // EnemyCallout(target, player or 0): the unit's m_UnitsSeenBy bit -- the first for the squad tells it
+            // (Notify(0): ShareTarget, the pointing) and plays the sighting's sound with its AIE_VOICE event
+            let team = side.team;
+            if self.told_seen.insert((team, j)) {
+                self.told.push((census, team, j));
+            }
+            note(&mut self.unapplied, "EnemyCallout's sighting sound");
+        }
+        if o.times_seen {
+            note(&mut self.unapplied, "IncrTimesSeen (the target's stats)");
+        }
+        if o.flags & 0x400 != 0 && sl.flags & 0x400 == 0 && !rushing {
+            note(&mut self.unapplied, "sound 64 (Bit16 && NotBit17 not read)");
+        }
+        // m_event.Initalize(): the AI's event -- none handled while its hearing is computed (nothing met): no change
+        let own = self.own.entry(census).or_default();
+        let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
+        if let Some(v) = o.own_visible {
+            sim::target::on_set_visible(&mut own.t, tg.valid, v, tpos, side.clock);
+        }
+        let flags = o.flags;
+        if o.own_update {
+            let vec = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))).and_then(|l| l.iter().find(|t| t.id == tid)).map_or([0.0; 3], |t| t.vec);
+            let own = self.own.entry(census).or_default();
+            own.aim.set(Some((tid, flags)));
+            sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, side.clock);
+        }
+        if let Some(sl) = self.slots.get_mut(&(census, j)) {
+            sl.apply(&o);
+        } else {
+            self.slots.entry((census, j)).or_default().apply(&o);
+        }
+        if let Some((band, time)) = o.aware {
+            side.aware.set_band(sim::aware::Who { asleep15: false, alive: true }, band, time, side.navy, side.delay).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// (lane aibody4) CSealCtrlAi::SetTarget(best) at SensorTick's end: the same entity does nothing; else CAiTarget::SetTarget
+    /// (func_0060A6A0's copy and aim bits, the acquisition and sighting stamped, the last place and the time lost to sight).
+    fn set_target(&mut self, census: usize, j: usize, vec: [f32; 3], frame: u32, side: &mut Side) -> Result<(), String> {
+        let tid = self.seal_id(j);
+        if self.own.get(&census).is_some_and(|o| o.t.ent == tid) {
+            return Ok(());
+        }
+        if side.navy {
+            return Err("SetTarget: a Navy SEAL's ChooseWeapon (the hint by the target's range) not live".into());
+        }
+        let flags = self.slots.get(&(census, j)).map_or(0, |s| s.flags);
+        let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
+        let own = self.own.entry(census).or_default();
+        let _ = own.aim.set(Some((tid, flags)));
+        let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, side.clock);
+        sim::target::set_target(&mut own.t, changed, true, tpos, side.clock);
+        self.set_targets.push((frame, census, j));
+        if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
+            self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
+        }
+        Ok(())
+    }
 }
