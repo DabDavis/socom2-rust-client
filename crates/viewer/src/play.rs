@@ -67,6 +67,10 @@ pub struct Play {
     /// app camera ticks only while set), `CSealCtrl::SetEnabled`'s switch (the controller's PreTick/Tick/PostTick
     /// return at once while off: `Input::ticks` / `Input::switch`), this tick's cross KEY_RISING (HudTick's skip).
     pub cam_controlled: bool,
+    /// (lane pworld10) The message pop-ups (`client::popup`, hud.rdr's): the mission's walk opens one
+    /// (HUD_TRIGGER_POPUP, the viewer lends it to the walk), the menu state 3 stops the world (CHUD::PauseGame, as the
+    /// pause menu's), CHUD::Tick's hudTickScorePopup closes it on the cross released past ForceOpenTime.
+    pub popups: Option<client::popup::Popups>,
     pub ctrl_switch: bool,
     pub cross_rising: bool,
     pub opts: sim::pause::Options,
@@ -181,7 +185,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -192,7 +196,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], defer_camera: false, pending: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -228,13 +232,14 @@ impl Play {
             let mut state = state;
             // (lane pplayer10) CHUD::PauseGame: with the pause menu up the scheduler does not run -- no
             // entity, no camera -- while CInput's pad and CameraZoom::Tick do; then the HUD's pause tick
-            if self.pause.open {
+            if self.paused() {
                 drop(col);
                 self.player.pad.tick(pad.raw, 1.0 / 60.0);
                 if let Some(c) = self.cam.as_mut() {
                     c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, 1.0 / 60.0);
                 }
                 Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
+                Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, &mut state);
                 continue;
             }
             let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
@@ -299,6 +304,7 @@ impl Play {
             let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
             Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
+            Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state);
             let Some(m) = m else { return };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
@@ -329,6 +335,20 @@ impl Play {
                     self.cast_refused = Some(e);
                 }
             }
+        }
+    }
+
+    /// (lane pworld10) CHUD::PauseGame: the pause menu or a message pop-up up (both set the menu state 3).
+    pub fn paused(&self) -> bool {
+        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some())
+    }
+
+    /// (lane pworld10) hudTickScorePopup's pop-up part (CHUD::Tick's last call, after the pause menu's).
+    fn popup_tick(popups: &mut Option<client::popup::Popups>, menu: &mut i32, ticks: u64, state: &mut [u8]) {
+        if let Some(p) = popups.as_mut()
+            && p.hud_tick(state, menu, 1.0 / 60.0)
+        {
+            eprintln!("[play] tick {ticks}: the pop-up closed (menu state {menu})");
         }
     }
 

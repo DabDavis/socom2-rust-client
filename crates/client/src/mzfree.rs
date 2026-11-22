@@ -145,6 +145,8 @@ pub struct LensFx {
     pub pause: Vec<bool>,
     /// SetLensFx calls made (effect, whether an anim was activated)
     pub sets: Vec<(u8, bool)>,
+    /// Lane pworld10: what a weapon's zoom state picks its lens by (the caller's; `None`: those states refused)
+    pub weapon: Option<WeaponLens>,
     pub refused: Option<String>,
 }
 
@@ -165,8 +167,29 @@ impl Default for LensFx {
             release: false,
             pause: vec![],
             sets: vec![],
+            weapon: None,
             refused: None,
         }
+    }
+}
+
+/// Lane pworld10: HandleNewZoom's inputs for a weapon's zoom state (thezoom.cpp): `CZSealBody::HasThermal(0)` (the kit
+/// holds item 195, the goggles), the world's `m_night_mission`, and whether the mission read a `weapon_overrides`
+/// primary or secondary (theMission+0x194 / +0x19C: CMission::Read; M51 has none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponLens {
+    pub thermal: bool,
+    pub night: bool,
+    pub scoped: bool,
+}
+
+impl WeaponLens {
+    /// From the kit's items (`weapons`, by item index: `None` an empty slot) -- `None` where the kit is not modelled.
+    pub fn from_kit(kit: &sim::kit::Kit, night: bool, scoped: bool) -> Option<WeaponLens> {
+        if !kit.on || kit.weapons.len() != kit.items.len() {
+            return None;
+        }
+        Some(WeaponLens { thermal: kit.weapons.iter().flatten().any(|w| w.id == 195), night, scoped })
     }
 }
 
@@ -254,7 +277,24 @@ impl LensFx {
             // binoculars: SetLensFx only with LensFxOn
             4 if self.on => 6,
             4 => return Ok(()),
-            5..=12 => return Err(format!("HandleNewZoom: a weapon's zoom state {state} (the lens effect by HasThermal, the night, the scope's starlight: the kit's)")),
+            // lane pworld10: ZOOMSTATE_WEAPONDEF1-8 -- HasThermal(0) the thermal's; else the night mission or a scoped
+            // mission's starlight the starlight scope's (Apply_LensEffects only without LensFxOn); else the scope's
+            5..=12 => {
+                let w = self.weapon.ok_or_else(|| format!("HandleNewZoom: a weapon's zoom state {state}: the kit's thermal, the night, the overrides not given"))?;
+                if w.thermal {
+                    2
+                } else if w.night || w.scoped {
+                    if w.scoped && !w.night {
+                        return Err("HandleNewZoom: a mission's weapon_overrides (the starlight by the item's class, CZWeapon::IsPrimary/IsSecondary) not written".into());
+                    }
+                    if !self.on {
+                        return Err("HandleNewZoom: the starlight scope's Apply_LensEffects without LensFxOn (the kit's) not written".into());
+                    }
+                    4
+                } else {
+                    5
+                }
+            }
             // default: with LensFxOn no lens's effect (else the kit's Apply_LensEffects(false) alone)
             _ if self.on => 1,
             _ => return Ok(()),

@@ -23,6 +23,7 @@ pub mod mzanim;
 pub mod mzfree;
 pub mod particles;
 pub mod pipeline;
+pub mod popup;
 pub mod seals;
 pub mod textures;
 pub mod tick;
