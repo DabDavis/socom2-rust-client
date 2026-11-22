@@ -457,7 +457,28 @@ impl Scene {
             let ticks = std::mem::take(&mut p.hud_ticks);
             let kit = p.player.body.kit.clone();
             let ret = client::hud::RetFrame { ticks: &ticks, kit: &kit, zoom_state: p.player.zoom.state };
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up);
+            // (lane hud6) the compass's and the team panel's reads: the player's node, the AI maps, the teammates'
+            // SEALs as the world holds them
+            let w = self.world.as_ref().unwrap();
+            let mates = self
+                .mz
+                .as_ref()
+                .and_then(|m| m.free.as_ref())
+                .map(|f| {
+                    f.seals
+                        .iter()
+                        .filter(|s| !s.player && client::hudcompass::teammate_type(&s.name).is_some())
+                        .map(|s| {
+                            // the SEAL's node as the world holds it (its placement when it has none)
+                            let pos = s.child.and_then(|c| w.tree.children.get(c)).map(|n| n.matrix()).map_or(s.pos, |m| [m[12], m[13], m[14]]);
+                            (s.name.clone(), pos)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let maps = self.aimaps.as_ref().or_else(|| self.mz.as_ref().and_then(|m| m.aimaps.as_ref()));
+            let live = hud::Live { node: p.player.node_matrix(), maps, mates };
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up, Some(&live));
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()

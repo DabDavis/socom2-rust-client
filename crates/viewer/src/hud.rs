@@ -36,7 +36,27 @@ pub struct Hud {
     /// (lane hud3) the mission's database ("m51"): its string table (`<db>LOC.zar`, the mission package's)
     /// and mission.rdr's `ExtraStringTables`, as CLoadState::Init's func_002AF360 loads them.
     pub db: Option<String>,
+    /// (lane hud6) theCompass's anchors the mission's open makes (the nav points and WhoIsTalking; the
+    /// extraction regions'), once from the AI maps; the owner's cell word (GetLocation of the node's
+    /// position a frame before: hd6's `[hd] C`) and that position; what was said once.
+    anchors: Option<(Vec<(Vec<u8>, client::hudcompass::Anchor)>, Vec<(Vec<u8>, client::hudcompass::Anchor)>)>,
+    maploc: u32,
+    prev_pos: Option<[f32; 3]>,
+    said: std::collections::BTreeSet<&'static str>,
 }
+
+/// (lane hud6) What the compass and the team panel read of the live frame: the player's node matrix (its
+/// forward row 2 and position row 3), the AI maps, the teammates' SEALs found in the world (their node names
+/// and positions, as the world holds them), the player's kit.
+pub struct Live<'a> {
+    pub node: [f32; 16],
+    pub maps: Option<&'a sim::aimap::AiMaps>,
+    pub mates: Vec<(Vec<u8>, [f32; 3])>,
+}
+
+/// The team panel's rows (CTeamNames::Init: team 2's unit -- the player, then able2 -- rows 0 and 1, team
+/// 3's -- bravo1, bravo2 -- rows 2 and 3; the order inside a unit assumed the node names', said).
+const ROW_SEALS: [&[u8]; 3] = [b"able2", b"bravo1", b"bravo2"];
 
 /// The counts of one frame's HUD.
 #[derive(Default, Debug)]
@@ -110,6 +130,7 @@ impl Hud {
         assets: &gamez::world::Assets,
         messages: &[client::mzfree::Message],
         menu_up: bool,
+        live: Option<&Live<'_>>,
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -128,6 +149,13 @@ impl Hud {
                 let mut hud = client::hud::Hud::init(&font, "font_text_01", &size, &translate);
                 // (lane hud4) BitmapReticule::Init
                 hud.init_reticle(&size);
+                // (lane hud6) MapCompass and CTeamNames' bars: the rows whose SEAL the world has
+                hud.init_compass(&size);
+                let mut rows = [true, false, false, false];
+                for (i, n) in ROW_SEALS.iter().enumerate() {
+                    rows[i + 1] = live.is_some_and(|l| l.mates.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)));
+                }
+                hud.init_team(rows, &size);
                 // (lane hud2) the message queues over CMission::Init's rdrs
                 let arch = ui::assets::RdrArchives::front_end(files);
                 let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
@@ -182,6 +210,7 @@ impl Hud {
         // (lane hud3) a mission camera's PlayCamera / the pause menu's OpenPauseMenu: CHUD::Off; their
         // end (CleanupCamera, TickOffState): CHUD::On -- in between CHUD::Tick's On() arm is skipped
         if menu_up != hud.menu_up {
+            eprintln!("[hud] CHUD::{} (a mission camera or the pause menu {})", if menu_up { "Off" } else { "On" }, if menu_up { "up" } else { "done" });
             if menu_up {
                 hud.off();
             } else {
@@ -199,7 +228,59 @@ impl Hud {
                 eprintln!("[hud] said: a shot's knock left unclamped (Recoil's clamp: the camera's GetZ of the aim point and the eye, not computed)");
             }
         }
+        // (lane hud6) CTeamNames::Tick: each row's SEAL, m_health (1.0 as made: nothing in --play damages a
+        // SEAL -- said), its kit's HasItemWithAmmo(152) (the player's kit; a teammate's kit is not modelled:
+        // its dot refused, off)
+        if let Some(l) = live {
+            let mut rows = [None; 4];
+            rows[0] = Some(client::hudteam::Row { seal: 0, health: 1.0, satchel: body.kit.has_item_with_ammo(152) });
+            for (i, n) in ROW_SEALS.iter().enumerate() {
+                if l.mates.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)) {
+                    rows[i + 1] = Some(client::hudteam::Row { seal: i + 1, health: 1.0, satchel: false });
+                }
+            }
+            if self.said.insert("team") {
+                eprintln!("[hud] said: the team panel's health is each SEAL's m_health as made (1.0: no damage in --play); the teammates' satchel dots refused (their kits not modelled)");
+            }
+            hud.tick_team(&rows, dt);
+        }
         hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+        // (lane hud6) the queues' Ticks (C2DMessage_Q::Tick, virtual in r0001; exact on hd6: hud_messages)
+        if let Some(font) = self.faces.get("font_text_01").cloned().flatten() {
+            hud.tick_queues(dt, &font);
+        }
+        // (lane hud6) MapCompass::Tick: the owner's node (forward row 2, position row 3), its cell (GetLocation
+        // of the position a frame before, kept when off the maps), theCompass -- the mission's anchors, the
+        // teammates' (ABLE / BRAVO at their SEALs' positions), the extraction's; the objectives' (TickObjectives)
+        // and a sensed enemy's (HOSTILE ACQUIRED) refused
+        if let Some(l) = live
+            && let Some(maps) = l.maps
+        {
+            let (head, tail) = self.anchors.get_or_insert_with(|| (client::hudcompass::mission_anchors(maps), client::hudcompass::extraction_anchors(maps)));
+            let pos = [l.node[12], l.node[13], l.node[14]];
+            if let Some(loc) = maps.location(self.prev_pos.unwrap_or(pos)) {
+                self.maploc = loc.word();
+            }
+            self.prev_pos = Some(pos);
+            let mut mates: Vec<&(Vec<u8>, [f32; 3])> = l.mates.iter().filter(|(n, _)| client::hudcompass::teammate_type(n).is_some()).collect();
+            mates.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+            let mut anchors: Vec<Option<client::hudcompass::Anchor>> = head.iter().map(|(_, a)| Some(a.clone())).collect();
+            for (n, p) in mates {
+                let (ty, _) = client::hudcompass::teammate_type(n).unwrap();
+                anchors.push(Some(client::hudcompass::Anchor { enabled: true, ty, pos: *p, maploc: None, point: None }));
+            }
+            anchors.extend(tail.iter().map(|(_, a)| Some(a.clone())));
+            if self.said.insert("compass") {
+                eprintln!(
+                    "[hud] said: the compass's anchors -- {} nav points, {} teammates (their world nodes' positions), {} extraction; the objectives' (TickObjectives) and HOSTILE ACQUIRED refused",
+                    head.len() - 1,
+                    anchors.len() - head.len() - tail.len(),
+                    tail.len()
+                );
+            }
+            let i = client::hudcompass::Input { dt, fwd: [l.node[8], l.node[9], l.node[10]], pos, maploc: self.maploc, anchors: &anchors };
+            hud.tick_compass(&i);
+        }
         if hud.refused != before
             && let Some(r) = hud.refused
         {

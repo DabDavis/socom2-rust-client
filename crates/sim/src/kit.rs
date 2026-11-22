@@ -637,6 +637,12 @@ impl Kit {
         self.weapons.get(self.selected.max(0) as usize).copied().flatten()
     }
 
+    /// (lane hud6) `HasItemWithAmmo(item)`: the first item of that id, a magazine of it holding rounds (the
+    /// team panel's satchel dot asks 152).
+    pub fn has_item_with_ammo(&self, id: u8) -> bool {
+        self.weapons.iter().position(|w| w.is_some_and(|w| w.id == id)).is_some_and(|i| self.item_has_ammo(i))
+    }
+
     /// `ItemHasAmmo(index)`: a magazine of the item holding rounds.
     fn item_has_ammo(&self, i: usize) -> bool {
         i < self.reloads.len() && self.reloads[i].iter().any(|&r| r > 0)

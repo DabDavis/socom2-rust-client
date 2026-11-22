@@ -510,6 +510,14 @@ pub struct Hud {
     pub ret_bitmap: Option<Leaf>,
     /// (lane hud4) BitmapReticule's groups on (CHUD::On for the owner the player, CHUD::Off).
     pub ret_on: bool,
+    /// (lane hud6) MapCompass (`None` until [`Hud::init_compass`]) and whether CHUD's On / Off left it on
+    /// (MapCompass::Off: the strip and the anchors' list off).
+    pub compass: Option<crate::hudcompass::Compass>,
+    pub compass_on: bool,
+    /// (lane hud6) CTeamNames' bars and dots (`None` until [`Hud::init_team`]), on by CHUD::On for a living
+    /// owner, off by CHUD::Off.
+    pub team: Option<crate::hudteam::Team>,
+    pub team_on: bool,
 }
 
 /// (lane hud4) What the reticle reads off the player's ticks since the HUD's last (`sim::play::Frame`'s
@@ -547,6 +555,37 @@ impl Hud {
             knock_unclamped: false,
             ret_bitmap: None,
             ret_on: true,
+            compass: None,
+            compass_on: true,
+            team: None,
+            team_on: true,
+        }
+    }
+
+    /// (lane hud6) CHUD::Init's MapCompass (SetTexture, InitHUD_Compass, SetPos, SetTrans).
+    pub fn init_compass(&mut self, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.compass = Some(crate::hudcompass::Compass::init(size));
+    }
+
+    /// (lane hud6) CTeamNames::Init's bars and dots: `rows[i]` a SEAL found for row i (SetupTeamNameEntry).
+    pub fn init_team(&mut self, rows: [bool; 4], size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        self.team = Some(crate::hudteam::Team::init(rows, size(b"hud_satchel.tif").is_some()));
+    }
+
+    /// (lane hud6) CHUD::Tick's MapCompass::Tick on the frame's reads (nothing while off: its Tick runs,
+    /// its leaves are not drawn).
+    pub fn tick_compass(&mut self, i: &crate::hudcompass::Input<'_>) {
+        if let Some(c) = self.compass.as_mut() {
+            c.tick(i);
+        }
+    }
+
+    /// (lane hud6) CHUD::Tick's `m_teamnames.Tick(dT)` (virtual in r0001: CTeamNames::Tick) on each row's
+    /// SEAL, then SetElemsTrans' SetOpacity under the fade-in -- [`Hud::tick`] runs the fade after: call
+    /// this first.
+    pub fn tick_team(&mut self, rows: &[Option<crate::hudteam::Row>; 4], dt: f32) {
+        if let Some(t) = self.team.as_mut() {
+            t.tick(rows, dt);
         }
     }
 
@@ -641,6 +680,12 @@ impl Hud {
         }
         self.pose.on = true;
         self.ret_on = true;
+        // (lane hud6) m_teamnames On for a living owner, Off for a dead one (single player); MapCompass::On
+        self.team_on = alive;
+        self.compass_on = true;
+        if let Some(c) = self.compass.as_mut() {
+            c.set_on(true);
+        }
         if alive && let Some(q) = self.queues.get_mut(1) {
             q.on = true;
         }
@@ -657,6 +702,12 @@ impl Hud {
         // BitmapReticule::Off: its three groups (the pause test's OnPauseTest group 1 is not modelled)
         self.ret_on = false;
         self.ammo.off();
+        // (lane hud6) m_teamnames.Off, m_mapcompass.Off
+        self.team_on = false;
+        self.compass_on = false;
+        if let Some(c) = self.compass.as_mut() {
+            c.set_on(false);
+        }
         for i in [0, 1] {
             if let Some(q) = self.queues.get_mut(i) {
                 q.on = false;
@@ -705,6 +756,9 @@ impl Hud {
                 1.0
             };
             self.ammo.set_trans(t);
+            if let Some(team) = self.team.as_mut() {
+                team.set_opacity(t);
+            }
             if self.fade_in > 1.5 {
                 self.fade_in = -1.0;
             }
@@ -724,6 +778,14 @@ impl Hud {
         }
         for q in &self.queues {
             q.draw(&self.face, &mut out);
+        }
+        // (lane hud6) the compass and the team panel (their place in the list not held to a record: the
+        // leaves are, by `hud_compass` / `hud_team`)
+        if let Some(c) = self.compass.as_ref().filter(|_| self.compass_on) {
+            c.leaves(&mut out);
+        }
+        if let Some(t) = self.team.as_ref().filter(|_| self.team_on) {
+            t.leaves(&mut out);
         }
         self.ammo.leaves(&self.face, &mut out);
         out.push(Leaf::Phase(14));
