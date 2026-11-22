@@ -22,6 +22,10 @@ fn recs() -> Vec<String> {
 /// PickVariant draws (`[rand] 83c2c92`: the port's caller there) between the death anim's pick and the kill --
 /// ClearToBase's pops and the push looking their weighted scripts up).
 type Kill = (u32, u32, Vec<i32>);
+/// A non-fatal damaging hit (UpdateHealth's Damage anim: the health down, a bullet's type 5): (id, the `[sim] F` number
+/// after, where, the `[rand]` draws since its OnWeaponHit's entry -- FindRandomDamageAnim's, then the push's picks).
+type Hit = (u32, u32, usize, Vec<i32>);
+static HITS: std::sync::Mutex<Vec<Hit>> = std::sync::Mutex::new(vec![]);
 fn lines_of(log: &str) -> (String, Vec<Kill>) {
     let r = gamez::runlog::open(log).expect("the record");
     use std::io::BufRead;
@@ -29,8 +33,18 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
     let mut kills = vec![];
     let mut pending: Vec<(u32, Vec<i32>)> = vec![];
     let mut picks: Vec<i32> = vec![];
+    let mut since_h: Vec<i32> = vec![];
+    let mut hits: Vec<(u32, usize, Vec<i32>)> = vec![];
+    HITS.lock().unwrap().clear();
     for l in r.split(b'\n') {
         let l = l.unwrap();
+        if l.starts_with(b"[cb] H ") {
+            since_h.clear();
+        } else if let Some(v) = l.strip_prefix(b"[rand] ") {
+            if let Some(x) = String::from_utf8_lossy(v).split_whitespace().nth(1).and_then(|x| x.parse().ok()) {
+                since_h.push(x);
+            }
+        }
         if l.starts_with(b"[rand] 8440171 ") {
             picks.clear();
         } else if let Some(v) = l.strip_prefix(b"[rand] 83c2c92 ") {
@@ -43,9 +57,12 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
         let t: Vec<&str> = l.split_whitespace().collect();
         if l.starts_with("[cb] U ") && t[t.len() - 2] == "1" && t[t.len() - 1] == "0" {
             pending.push((t[2].parse().unwrap(), std::mem::take(&mut picks)));
+        } else if l.starts_with("[cb] U ") && t[t.len() - 1] == "1" && t[4] == "5" && t[6] != t[7] {
+            hits.push((t[2].parse().unwrap(), t[3].parse().unwrap(), since_h.clone()));
         } else if l.starts_with("[sim] F ") {
             let n: u32 = t[2].parse().unwrap();
             kills.extend(pending.drain(..).map(|(id, p)| (id, n, p)));
+            HITS.lock().unwrap().extend(hits.drain(..).map(|(id, w, d)| (id, n, w, d)));
         }
         if l.starts_with("[ai] ") || l.starts_with("[sim] ") {
             out.push_str(&l);
@@ -82,8 +99,80 @@ fn fall_record() {
     let mut vu0 = sim::body::Vu0::new(&ovl.ftscore).expect("VU0");
     let tables = sim::pose::LookTables::from_overlay(&ovl.zsealetc, &mut vu0).expect("the look tables");
     let (mut deaths, mut pushed, mut frames, mut held, mut neg) = (0, 0, 0, 0, [0usize; 2]);
+    let damanim = gamez::chars::read_rdr(&mut files, b"damanim.rdr").expect("damanim.rdr");
+    let (mut fl_n, mut fl_same, mut fl_refused, mut fl_neg) = (0, 0, 0, 0);
     for dir in &recs {
         let (log, kills) = lines_of(&format!("{dir}/run.log"));
+        let hits = HITS.lock().unwrap().clone();
+        // the flinches: each frame's damaging hits on a posed SEAL, from the stack before them to the next frame's ka
+        let mut by: std::collections::BTreeMap<(u32, u32), Vec<(usize, Vec<i32>)>> = Default::default();
+        for (id, n, w, d) in hits {
+            by.entry((id, n)).or_default().push((w, d));
+        }
+        let mut recs_by: std::collections::HashMap<u32, sim::record::Record> = Default::default();
+        for ((id, fno), hs) in &by {
+            // (a frame that also kills the SEAL: the death's ClearToBase takes the flinch off -- not a flinch's hold)
+            if kills.iter().any(|k| k.0 == *id && k.1 == *fno) {
+                continue;
+            }
+            let rec = recs_by.entry(*id).or_insert_with(|| sim::record::seal_pose_record(&log, *id));
+            let Some(k) = rec.frames.iter().position(|f| f.n == *fno as usize && f.machine[0].is_some()) else { continue };
+            let pn = format!("[ai] {id} PN ");
+            let Some(model) = log.lines().find_map(|l| l.strip_prefix(pn.as_str())).and_then(|r| r.split(' ').skip_while(|w| *w != "model").nth(1)) else { continue };
+            let ty = (0..cast.chars.types.len()).find(|&t| cast.chars.types[t].model_name.as_deref() == Some(model.as_bytes())).expect("a type");
+            let motion = common::motion_for(&mut files, rec);
+            let mut sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");
+            let types = sim::kit::item_variants(&mut sets, &ovl.zsealetc).expect("the statics");
+            let set = sets.find(&cast.chars.types[ty].anim_sets[0]).expect("the type's anim set");
+            let da = sim::damage::DeathAnims::read(&damanim, &|n| sets.type_named(n).unwrap_or(-1));
+            let cx = sim::machine::Ctx {
+                motion: &motion,
+                sets: &sets,
+                set,
+                moves: sets.move_blends(set, &motion, types["CrouchStrafeLeft"]),
+                types: types.clone(),
+                slack: rd(0x3F3428),
+                slack_t: rd(0x3F3420),
+                ease,
+                water,
+                step_height: dy.step_height,
+                picks: Default::default(),
+                draws: Default::default(),
+            };
+            let Some(before) = rec.frames[..k].iter().rev().find_map(|f| f.machine.iter().rev().flatten().next()).cloned() else { continue };
+            let ka = rec.frames[k].machine[0].clone().unwrap();
+            fl_n += 1;
+            let run = |ctl: bool| -> Result<sim::machine::Body, String> {
+                let mut b = before.clone();
+                for (w, d) in hs {
+                    let mut q: std::collections::VecDeque<i32> = d.iter().copied().collect();
+                    let st = b.damage_stance(&cx)?;
+                    let anim = da.pick_damage(*w, st, &mut || q.pop_front().unwrap_or(i32::MIN));
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &q.iter().copied().collect::<Vec<_>>()));
+                    if anim != -1 && !ctl {
+                        b.flinch(&cx, anim)?;
+                    }
+                    *cx.draws.borrow_mut() = None;
+                }
+                Ok(b)
+            };
+            let cmp = |b: &sim::machine::Body| {
+                let mut o = b.clone();
+                o.m_2e0 = ka.m_2e0;
+                o.diff(&ka)
+            };
+            match run(false) {
+                Ok(b) => match cmp(&b) {
+                    None => fl_same += 1,
+                    Some(d) => println!("  flinch SEAL {id} frame {fno} ({} hits, draws {:?}): {d}", hs.len(), hs.iter().map(|h| &h.1).collect::<Vec<_>>()),
+                },
+                Err(e) => {
+                    fl_refused += 1;
+                    println!("  flinch SEAL {id} frame {fno}: refused {e}");
+                }
+            }
+            fl_neg += run(true).map_or(true, |b| cmp(&b).is_some()) as usize;
+        }
         println!("{dir}: kills {kills:?}");
         for (id, fno, picks) in &kills {
             let (id, fno) = (*id, *fno);
@@ -248,6 +337,9 @@ fn fall_record() {
             }
         }
     }
+    // (cb-shoot-3 and cb-shoot-1 have none: every damaging hit on a posed SEAL lands in its killing frame; the
+    // player's hits are item 4's -- the flinch is written, not held)
+    println!("flinches: {fl_same} of {fl_n} frames' stacks after the hits bit for bit; {fl_refused} refused; control (no flinch) {fl_neg}");
     println!("{deaths} deaths, {pushed} pushes bit for bit, {twitches} twitches, {kinds} weapon kinds taken (the AI's), {held} of {frames} dead frames; controls {neg:?}");
     assert!(deaths > 0);
     assert_eq!(pushed, deaths);
