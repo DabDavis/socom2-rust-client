@@ -48,6 +48,8 @@ pub struct Play {
     /// (lane ai13) a tick parked at CollidePlayers ([`Play::step_with`], [`Play::resume`]): its input, pad states,
     /// state at the split and whether it was the frame's last
     pub parked: Option<(Input, Vec<u8>, Box<sim::play::Mid>, bool)>,
+    /// (lane ai14) the down probes asked this frame with the bodies near (`Frame::down_chars`), for the frame's end
+    pub down_chars: Vec<(sim::collide::Set, Vec<([u32; 3], Vec<u8>)>)>,
     /// The follow camera's yaw behind the SEAL (eased).
     cam_yaw: Option<f32>,
     /// The game's VU0 programs (CQuat::Apply, the polygon tests).
@@ -194,7 +196,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -205,7 +207,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -336,6 +338,9 @@ impl Play {
         match r {
             Ok(o) => {
                 self.ticks += 1;
+                if let Some(d) = o.down_chars.clone() {
+                    self.down_chars.push(d);
+                }
                 // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
                 let lim = self.cam.as_ref().and_then(|(c, _, _)| {
                     let m = self.player.node_matrix();

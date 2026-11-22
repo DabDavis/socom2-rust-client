@@ -25,13 +25,20 @@ pub(crate) struct CollideState {
     pub player: Option<(sim::players::Me, Option<sim::players::Out>, crate::collide::Seen)>,
     pub counts: crate::collide::Counts,
     pub refused_said: std::collections::BTreeSet<&'static str>,
+    /// (lane ai14) every SEAL's body at this frame's start (the down probes' characters), the made SEALs' trees as
+    /// first seen (by world child: `char_node` sets each posed part's node), each SEAL's satchel at its first frame,
+    /// the PERSON material (OVL1 0x3FD328's name)
+    pub bodies: Vec<crate::collide::ProbeBody>,
+    pub clean: std::collections::HashMap<usize, gamez::chars::Seal>,
+    pub satchel: std::collections::HashMap<usize, bool>,
+    pub person: Option<usize>,
 }
 
 impl Scene {
     /// (lane ai13) Every SEAL of the walk's census as the target lists see it now (the frame's PreTickAll): the
     /// player, the followers (their bodies), the others (the census's place, their bodies' state; weight not
     /// computed). Kept as this frame's; the last frame's moved to `last`.
-    pub(crate) fn collide_seen(&mut self, player: &mut sim::play::Player, child: usize) -> Option<Vec<crate::collide::Seen>> {
+    pub(crate) fn collide_seen(&mut self, player: &mut sim::play::Player, child: usize, mats: &sim::material::Materials) -> Option<Vec<crate::collide::Seen>> {
         if self.collide.k.is_none() {
             self.collide.k = crate::collide::CollideK::new(&self.ovl.zsealetc);
             if self.collide.k.is_none() && self.collide.refused_said.insert("k") {
@@ -41,24 +48,43 @@ impl Scene {
         let f = self.mz.as_ref()?.free.as_ref()?;
         let mut v = vec![];
         let mut fl = std::mem::take(&mut self.followers);
+        let mut bodies = vec![];
+        let cs = &mut self.collide;
+        if cs.person.is_none() {
+            let name: Vec<u8> = self.ovl.ftscore.at(0x3FD328, 32).map(|b| b.iter().take_while(|&&c| c != 0).copied().collect()).unwrap_or_default();
+            cs.person = Some(mats.resolve(&name));
+        }
+        // (lane ai14) a posed body's made tree as first seen, its satchel by its kit then
+        let mut src = |c: usize, pl: &sim::play::Player| -> Option<crate::collide::BodySrc> {
+            if !cs.clean.contains_key(&c) {
+                let s = self.chars.as_ref()?.seals.iter().find(|s| s.0.child == c)?;
+                cs.clean.insert(c, s.0.seal.clone());
+            }
+            let sat = *cs.satchel.entry(c).or_insert_with(|| crate::collide::satchel_worn(&pl.body.kit));
+            Some(crate::collide::BodySrc::of(c, pl, sat))
+        };
         for (j, s) in f.seals.iter().enumerate() {
             let id = j as u32 + 1;
             let x = if s.player {
                 let o = player.collide_other(false);
                 let reach = crate::collide::reach(self.world.as_ref(), Some(child));
+                bodies.push(crate::collide::ProbeBody { id, pos: o.pos, reach, src: src(child, player) });
                 crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: false, alive: player.body.alive, reach }
             } else if let Some(x) = fl.iter_mut().find(|x| x.idx == j && x.refused.is_none()) {
                 let o = x.play.player.collide_other(true);
                 let reach = crate::collide::reach(self.world.as_ref(), Some(x.play.child));
+                bodies.push(crate::collide::ProbeBody { id, pos: o.pos, reach, src: src(x.play.child, &x.play.player) });
                 crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: true, alive: x.play.player.body.alive, reach }
             } else {
                 let st = s.child.and_then(|c| self.ai_bodies.as_ref()?.state_of(c));
                 let Some(st) = st else { continue };
                 let reach = crate::collide::reach(self.world.as_ref(), s.child);
+                bodies.push(crate::collide::ProbeBody { id, pos: s.pos, reach, src: None });
                 crate::collide::Seen { id, pos: s.pos, state: if s.alive { st } else { 8 }, weight: None, ai: true, alive: s.alive, reach }
             };
             v.push(x);
         }
+        self.collide.bodies = bodies;
         self.followers = fl;
         self.collide.last = self.collide.now.take();
         self.collide.now = Some(v.clone());
@@ -286,6 +312,7 @@ impl Scene {
             let x = &mut fl[n];
             let id = x.idx as u32 + 1;
             let mut counts = std::mem::take(&mut self.collide.counts);
+            let cs = &self.collide;
             let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<(), &'static str> {
                 let Some(k) = k else { return Ok(()) };
                 // SensorPreTick's mark, off on a ladder (m_bit13, data_0066B1A8 0)
@@ -300,6 +327,14 @@ impl Scene {
                     raises.extend(o.alerts.iter().copied());
                 }
                 pl.collide_apply(m, o.as_ref(), &others);
+                // (lane ai14) the bodies near the down probe (as the frame's start left them) posed into its batch
+                if m.alt_chars && !m.chars_far
+                    && let Some(person) = cs.person
+                {
+                    let f = sim::play::Player::mid_f44(m);
+                    m.chars = crate::collide::probe_chars(&cs.bodies, &cs.clean, person, id, pl.pos, (f[0] * f[0] + f[2] * f[2]).sqrt());
+                    counts.probe_chars += 1;
+                }
                 Ok(())
             };
             x.play.resume(w, &self.engine.assets, None, &mut hook);
@@ -359,5 +394,56 @@ impl Scene {
             }
         }
         self.followers = fl;
+    }
+
+    /// (lane ai14) The down probes asked this frame with the bodies near in their batch: the records' batch meets
+    /// every body as THIS frame's PrePostTick left it (`tests/probe_bodies_record.rs`: s36-refuseC 9,731 / 9,731
+    /// probes, the last frame's bodies the control), but the viewer ticks the player whole before the followers and
+    /// each follower whole in turn, so the probes took the bodies as the frame's start had them. Each is asked again
+    /// here on the bodies at the frame's end (the player's and the followers' parts and places now); a difference is
+    /// counted and said (`probe_stale`), as ai13's `player_stale`.
+    pub(crate) fn probe_recheck(&mut self, p: &mut crate::play::Play) {
+        let mut asks: Vec<(usize, Vec<(sim::collide::Set, Vec<([u32; 3], Vec<u8>)>)>)> = vec![(p.child, std::mem::take(&mut p.down_chars))];
+        for x in self.followers.iter_mut() {
+            asks.push((x.play.child, std::mem::take(&mut x.play.down_chars)));
+        }
+        if asks.iter().all(|a| a.1.is_empty()) {
+            return;
+        }
+        let (Some(w), Some(person)) = (self.world.as_ref(), self.collide.person) else { return };
+        // the bodies now: the census's ids by world child (the frame's start list), each posed SEAL's state now
+        let mut now: Vec<crate::collide::ProbeBody> = vec![];
+        for b in &self.collide.bodies {
+            let Some(src) = b.src.as_ref() else {
+                now.push(crate::collide::ProbeBody { id: b.id, pos: b.pos, reach: b.reach, src: None });
+                continue;
+            };
+            let pl = if src.child == p.child { Some(&p.player) } else { self.followers.iter().find(|x| x.play.child == src.child).map(|x| &x.play.player) };
+            let Some(pl) = pl else { continue };
+            let sat = self.collide.satchel.get(&src.child).copied().unwrap_or(true);
+            now.push(crate::collide::ProbeBody { id: b.id, pos: pl.pos, reach: b.reach, src: Some(crate::collide::BodySrc::of(src.child, pl, sat)) });
+        }
+        let mut vu0 = std::mem::replace(&mut p.vu0, sim::body::Vu0::new(&self.ovl.ftscore).expect("the VU0 microcode"));
+        for (child, list) in asks {
+            let Some(me) = self.collide.bodies.iter().find(|b| b.src.as_ref().is_some_and(|s| s.child == child)).map(|b| b.id) else { continue };
+            for (set, hits) in list {
+                let mut col = sim::collide::Collide::new(w, &self.engine.assets);
+                col.materials = Some(&p.setup.mats);
+                // the bodies whose box reaches the probe (its tail the stepped place)
+                let Some(nodes) = crate::collide::probe_chars(&now, &self.collide.clean, person, me, set.tail, 0.0) else {
+                    self.collide.counts.probe_unposed += 1;
+                    continue;
+                };
+                col.set_chars(nodes);
+                let mut s = [set];
+                col.batch(&mut vu0, &mut s, &[std::ptr::null()]);
+                let again: Vec<([u32; 3], Vec<u8>)> = s[0].hits.iter().map(|h| (h.pos.map(f32::to_bits), h.node.clone())).collect();
+                if again != hits {
+                    self.collide.counts.probe_stale += 1;
+                    eprintln!("[ai14] SEAL {me}'s down probe met the bodies as the frame's start had them: {} hits, {} on the frame's end bodies", hits.len(), again.len());
+                }
+            }
+        }
+        p.vu0 = vu0;
     }
 }

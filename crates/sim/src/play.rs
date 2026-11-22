@@ -216,6 +216,11 @@ pub struct Mid {
     pub alt_chars: bool,
     /// no other SEAL's body box reaches this one's down probe (the caller's, with the collide)
     pub chars_far: bool,
+    /// (lane ai14) the other SEALs' bodies posed for the collision (`crate::aipose::char_node`) as the down probes'
+    /// batch meets them -- every SEAL's as the last frame's end left them (the PostTick batch runs before any
+    /// SEAL's SetPosition: hitbox_record's early rays) -- this SEAL's own left out (its set's m_Node marks the
+    /// set done for its whole tree). The caller's, when `alt_chars` and not `chars_far`; None refuses then.
+    pub chars: Option<Vec<gamez::node::Node>>,
 }
 
 pub fn world_mid_plane(world: &gamez::world::World) -> Option<f32> {
@@ -265,6 +270,9 @@ pub struct Snap {
 /// at the end), the controller's throttles, the step's and the ground's values.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
+    /// (lane ai14) the down probe asked with the bodies near in its batch (`Mid::chars`): the set as asked (no hits)
+    /// and the hits it met, each (point's bits, node name) -- for the caller to ask again on the frame's end bodies
+    pub down_chars: Option<(Set, Vec<([u32; 3], Vec<u8>)>)>,
     pub thr: [f32; 4],
     pub desired_state: i32,
     pub a: Option<Snap>,
@@ -1818,13 +1826,13 @@ impl Player {
         }
         out.f44 = f44;
         out.b = Some(self.snap());
-        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true })))
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None })))
     }
 
     /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
     /// collide left it.
     fn tick_b(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
-        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far } = mid;
+        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars } = mid;
         let cx = st.cx;
         let dt = inp.dt;
         // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
@@ -2080,17 +2088,31 @@ impl Player {
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
         // (lane ai13) m_altitude_characters (CollidePlayers met a prone or dead SEAL upright) puts the characters
-        // in the down probe (SetAltitudeCharacters, func_005B0840: the word's bit 17); the bodies' boxes are not in
-        // this side's world -- only a probe no SEAL stands near can do without them
-        if alt_chars && !chars_far {
-            return Err("the down probe with m_altitude_characters over a SEAL's body box (the bodies not in this side's collide world)");
+        // in the down probe (SetAltitudeCharacters, func_005B0840: the word's bit 17: 0x70001); (lane ai14) the
+        // other SEALs' posed bodies put in the collide world for the batch (`Mid::chars`), only a probe no SEAL
+        // stands near doing without them
+        let with_chars = alt_chars && !chars_far;
+        let word0 = if alt_chars { 0x70001 } else { 0x50001 };
+        if with_chars {
+            match chars {
+                Some(n) => col.set_chars(n),
+                None => return Err("the down probe with m_altitude_characters over a SEAL's body box (a body near not posed for the collision)"),
+            }
         }
         let at = inp.down.1.min(inp.down.0.len());
         let mut down: Vec<Set> = inp.down.0.clone();
-        down.insert(at, Set { word0: 0x50001, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] });
+        down.insert(at, Set { word0, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] });
         let ign: Vec<*const gamez::node::Node> = down.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut down, &ign);
+        if with_chars {
+            col.set_chars(vec![]);
+        }
         let down = vec![down.swap_remove(at)];
+        if with_chars {
+            let mut asked = down[0].clone();
+            asked.hits.clear();
+            out.down_chars = Some((asked, down[0].hits.iter().map(|h| (h.pos.map(f32::to_bits), h.node.clone())).collect()));
+        }
         if std::env::var("PLAY_DOWN").is_ok_and(|v| v.parse() == Ok(self.frames)) {
             for h in &down[0].hits {
                 // SAFETY: the world's node
