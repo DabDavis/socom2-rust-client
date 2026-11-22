@@ -652,6 +652,28 @@ impl Kit {
         Ok(false)
     }
 
+    /// CZKit::Tick's empty magazine with no pull (lane ai17: the player's and an AI's kit): a gun using ammunition, the
+    /// burst not spent and the trigger down or falling -- a round left in the item asks the reload (true: the caller's
+    /// `kit_reload`), else the burst counted. Offline: no refill.
+    pub fn empty_click(&mut self, infinite: bool) -> bool {
+        let i = self.selected.max(0) as usize;
+        let Some(w) = self.weapons.get(i).copied().flatten() else { return false };
+        if self.cur_mag_has_ammo(infinite) || !(uses_ammo(w.id) && direct_fire(w.id_type)) {
+            return false;
+        }
+        let shots = self.shot_count();
+        let more = self.burst_count < shots;
+        let click = more && (self.trigger == 1 || self.trigger == 2);
+        if click {
+            if more && self.cur_item_has_ammo() {
+                return true;
+            } else if more {
+                self.burst_count += 1;
+            }
+        }
+        false
+    }
+
     /// `GetShotCount()`: one without ammunition, none on safety, three in burst, all in automatic.
     pub fn shot_count(&self) -> i32 {
         if !self.cur_item_has_ammo() {
@@ -1861,22 +1883,8 @@ impl Body {
             let b = self.kit.get_fire_delay();
             self.handle_fire(cx, b, inp, clear)?;
             self.kit.waiting_to_raise = false;
-        } else if let Some(w) = self.kit.weapons.get(i).copied().flatten()
-            && !self.kit.cur_mag_has_ammo(inp.infinite)
-        {
-            if uses_ammo(w.id) && direct_fire(w.id_type) {
-                let shots = self.kit.shot_count();
-                let more = self.kit.burst_count < shots;
-                let click = more && (self.kit.trigger == 1 || self.kit.trigger == 2);
-                // (offline: no refill)
-                if click {
-                    if more && self.kit.cur_item_has_ammo() {
-                        self.kit_reload(cx)?;
-                    } else if more {
-                        self.kit.burst_count += 1;
-                    }
-                }
-            }
+        } else if self.kit.empty_click(inp.infinite) {
+            self.kit_reload(cx)?;
         }
         self.kit.m_81c -= dt;
         if self.kit.m_81c <= 0.0 {

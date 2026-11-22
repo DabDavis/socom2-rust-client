@@ -50,6 +50,7 @@ struct Count {
     ak_kit_same: usize,
     lof_false: usize,
     uf: usize,
+    chose: usize,
     uf_same: usize,
     first_bad: Vec<String>,
 }
@@ -95,6 +96,7 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
     let mut fr_ans: HashMap<u32, bool> = HashMap::new();
     let mut trig: HashMap<u32, i32> = HashMap::new();
     let mut af: HashMap<u32, usize> = HashMap::new();
+    let mut am_empty: HashMap<u32, bool> = HashMap::new();
     let of = |id: u8| ws.iter().find(|w| w.id == id).copied();
     for (ln, line) in r.split(b'\n').enumerate() {
         let Ok(line) = line else { break };
@@ -115,6 +117,8 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
             let ka = sim::record::kit_line(after(&t, "->")).expect("the kit after");
             let rounds = af.remove(&id).unwrap_or(0);
             c.ak += 1;
+            // the trigger the kit read: the latest seen of it (AttackTick's comes before the kit's tick)
+            trig.insert(id, tr);
             let mut k = sim::kit::Kit::from_line(&kb, &of, [0; 4]);
             k.on = true;
             k.trigger = tr;
@@ -144,6 +148,11 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
             // the cadence: on a pull the burst counted and m_81c the fire delay, then m_81c run down by dT
             // (stopped at 0); the delay's own path leaves both
             if kb.fire_delay == 0.0 {
+                // (no pull: an empty magazine's click counts the burst, or asks the reload -- refused here)
+                let reload = !fired && k.empty_click(false);
+                if reload {
+                    c.bad(format!("line {ln}: SEAL {id}: the empty magazine's reload (kit_reload: the body's)"));
+                }
                 let (bc, mut m81) = if fired { (k.burst_count + 1, k.get_fire_delay()) } else { (k.burst_count, k.m_81c) };
                 m81 -= dt;
                 if m81 <= 0.0 {
@@ -218,6 +227,10 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
                 if let (Some(ans), Some(&before)) = (fr_ans.remove(&id), trig.get(&id)) {
                     c.trig += 1;
                     let mut k = sim::kit::Kit { trigger: before, ..Default::default() };
+                    if am_empty.get(&id) == Some(&true) {
+                        c.chose += 1;
+                        k.set_trigger(false);
+                    }
                     if neg == 2 {
                         k.trigger = i32::from(ans);
                     } else {
@@ -254,7 +267,24 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
                     c.bad(format!("line {ln}: SEAL {id} Uf: ours {:e} the record's {}", u.underfire.value, out[0]));
                 }
             }
-            "At" => {}
+            "P" => {
+                // a state signalled on the controller's own stack (CAiState::Signal, OVL2 0x5F6FA0): the trigger let go
+                // twice -- UP whatever it was (`aitask`'s StackSignal)
+                if after(&t, "r")[0] == "1"
+                    && let Some(tr) = trig.get_mut(&id)
+                {
+                    let mut k = sim::kit::Kit { trigger: *tr, ..Default::default() };
+                    k.set_trigger(false);
+                    k.set_trigger(false);
+                    *tr = k.trigger;
+                }
+            }
+            "At" => {
+                // CurItemHasAmmo at the tick's entry: empty, and the tick went on to the aim, ChooseWeapon ran and
+                // (a weapon found) let the trigger go once (seal_ai.cpp's SetTrigger(false) after the pick)
+                let am = t.iter().position(|w| *w == "am").map(|i| t[i + 1] == "1");
+                am_empty.insert(id, am == Some(false));
+            }
             _ => {}
         }
     }
@@ -282,8 +312,8 @@ fn aiattack_record() {
         }
         let c = run(&log, &ws, &uk, neg);
         println!(
-            "{d}: m_underfire taken {}/{}; Fr {}/{} (SetAimPointW's answer fed {}, line of fire refused {}), trigger {}/{}, kit ticks {}: the pull {}/{} ({} fired), the burst and m_81c {}/{}",
-            c.uf_same, c.uf, c.fr_same, c.fr, c.aim_fed, c.lof_false, c.trig_same, c.trig, c.ak, c.ak_fire_same, c.ak, c.ak_fired, c.ak_kit_same, c.ak
+            "{d}: m_underfire taken {}/{}; Fr {}/{} (SetAimPointW's answer fed {}, line of fire refused {}), trigger {}/{} (ChooseWeapon's let-go {}), kit ticks {}: the pull {}/{} ({} fired), the burst and m_81c {}/{}",
+            c.uf_same, c.uf, c.fr_same, c.fr, c.aim_fed, c.lof_false, c.trig_same, c.trig, c.chose, c.ak, c.ak_fire_same, c.ak, c.ak_fired, c.ak_kit_same, c.ak
         );
         for b in &c.first_bad {
             println!("  {b}");
