@@ -10,7 +10,8 @@
 //! m_target_inc at the first update (`I`). The include/update flags' changes between updates are
 //! replayed as SetIncludeInTargetList / SetUpdateTargetList calls in m_list order (the add list's
 //! order is then checked by the lists it builds).
-//! SOCOM_TLIST_RECS (default ~/.cache/socom-sense/sn-meet{A,B}).
+//! SOCOM_TLIST_RECS (default ~/.cache/socom-sense/sn-meet{A,B,C,D}; C and D carry the `[sn] D` lines: the player's
+//! list's SEALs and distances as UpdateLODFlags reads them, checked too).
 mod common;
 use sim::record::hexf;
 use sim::tlist::{Branch, Ent, Lists};
@@ -19,7 +20,7 @@ use std::io::BufRead;
 
 fn recs() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    std::env::var("SOCOM_TLIST_RECS").unwrap_or_else(|_| ["sn-meetA", "sn-meetB"].map(|r| format!("{home}/.cache/socom-sense/{r}")).join(":"))
+    std::env::var("SOCOM_TLIST_RECS").unwrap_or_else(|_| ["sn-meetA", "sn-meetB", "sn-meetC", "sn-meetD"].map(|r| format!("{home}/.cache/socom-sense/{r}")).join(":"))
 }
 
 /// The negative controls: what each changes.
@@ -107,7 +108,7 @@ fn tlist_record() {
         let mut o_lines: Vec<(u32, bool, bool)> = vec![];
         let mut seeded = false;
         let mut in_block = false;
-        let (mut updates, mut ons, mut tlines, mut tdists) = (0usize, 0usize, 0usize, 0usize);
+        let (mut updates, mut ons, mut tlines, mut tdists, mut dlines) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut branches = [0usize; 3];
         // the comparison of every list against the L lines, after an update's L lines are all in
         let mut pending_lcheck = false;
@@ -173,6 +174,26 @@ fn tlist_record() {
                 if !same {
                     let i = ours.iter().zip(&rec).position(|(a, b)| a.0 != b.0 || a.1.to_bits() != b.1.to_bits());
                     r.miss(format!("frame {frame} T line of {id}: first differing entry {i:?} (ours n {}, record n {})", ours.len(), rec.len()));
+                }
+                continue;
+            }
+            if line.starts_with("[sn] D ") {
+                // the camera SEAL's (the player's) list as UpdateLODFlags reads it: its SEALs' ids in
+                // order and distances, against ours
+                if let Some((_, _, seals, _, _)) = sim::tlist::lod_lines(line).pop() {
+                    let me: u32 = line.split_whitespace().nth(2).unwrap().parse().unwrap();
+                    let ours: Vec<(u32, u32)> = runs[0]
+                        .lists
+                        .list(me)
+                        .iter()
+                        .filter(|t| state.get(&t.id).map(|e| e.ty) == Some(2))
+                        .map(|t| (t.id, t.dist_sq.to_bits()))
+                        .collect();
+                    let rec: Vec<(u32, u32)> = seals.iter().map(|x| (x.id, x.dist_sq.to_bits())).collect();
+                    dlines += 1;
+                    if ours != rec {
+                        runs[0].miss(format!("frame {frame}: the camera SEAL {me}'s list (D line) differs"));
+                    }
                 }
                 continue;
             }
@@ -264,7 +285,7 @@ fn tlist_record() {
             check_lists(&mut runs, &want_l, &order, frame);
         }
         println!(
-            "{dir}: {updates} updates (removed {}, added {}, robin {}), {ons} OnUpdateTargetList, {tlines} T lines ({tdists} targets) to frame {frame}",
+            "{dir}: {updates} updates (removed {}, added {}, robin {}), {ons} OnUpdateTargetList, {tlines} T lines ({tdists} targets), {dlines} D lines (the player's list) to frame {frame}",
             branches[0], branches[1], branches[2]
         );
         for r in &runs {
@@ -284,7 +305,7 @@ fn tlist_record() {
 /// UpdateLODFlags ([`sim::tlist::update_lod_flags`]) against the `[sn] D` lines (records made after
 /// socom-port lane sense's second trace commit): every target SEAL's flags after, and the camera
 /// SEAL's own, from the flags before, the list's distances, the AI bits and the renderer's Rendered(2).
-/// Negative control: the zoom ignored.
+/// Negative control: Rendered(2) ignored (every SEAL taken as drawn). Vacuous on sn-meet{C,D}: the zoom (never zoomed).
 #[test]
 fn lod_record() {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -312,15 +333,16 @@ fn lod_record() {
             if inp.zoomed {
                 zoomed += 1;
             }
-            let mut i2 = *inp;
-            i2.zoomed = !i2.zoomed;
             let mut c = s.clone();
-            sim::tlist::update_lod_flags(&i2, &mut c);
+            for x in c.iter_mut() {
+                x.rendered = true;
+            }
+            sim::tlist::update_lod_flags(inp, &mut c);
             if c.iter().map(|x| x.flags).collect::<Vec<_>>() != *after {
                 neg += 1;
             }
         }
-        println!("{dir}: UpdateLODFlags {ok}/{} calls ({seals} target SEALs, {zoomed} zoomed); control: zoom flipped {neg} differ; first: {first:?}", lines.len());
+        println!("{dir}: UpdateLODFlags {ok}/{} calls ({seals} target SEALs, {zoomed} zoomed); control: every SEAL taken as drawn {neg} differ; first: {first:?}", lines.len());
         assert!(!lines.is_empty(), "{dir}: no [sn] D lines");
         assert_eq!(ok, lines.len(), "{first:?}");
     }
