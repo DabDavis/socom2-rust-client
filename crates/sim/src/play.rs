@@ -23,6 +23,14 @@
 //! (menu state, zoom: no pause menu or scope), the cut's `m_1368`/`m_f7c`/carry/ladder, the peek's
 //! `m_desiredStance` (no d-pad), the jump (refused when asked), the wall step's ray (refused when the
 //! aim's points are set), the water.
+//!
+//! (lane pplayer6) From a mission start (`Player::start`, `gate_computed`) the gate
+//! ([`constructed_gate`]: the zoom buttons refused), the cut's held fields ([`constructed_cut`]), the
+//! look's flags (UpdateLODFlags' own, the constructor's look) and the wall step's / foot pin's
+//! m_interp1, m_animate_footsteps, m_is_turning and m_weapon_id are computed; still the template's:
+//! m_recoilParam's start, the weapon-up's sequence where no kit weapon-up is traced, the aim's points
+//! where the aim does not run, and the template's first tick itself. While the body does not tick
+//! (the game paused, the controllers off) the controller's PreTick is not run.
 
 use crate::body::{Quat, Vu0};
 use crate::collide::{Collide, Hit, Set};
@@ -239,6 +247,8 @@ pub struct Frame {
     pub may_fire: [Option<bool>; 2],
     pub aim_dot: Option<f32>,
     pub aim_valid: Option<bool>,
+    /// (lane pplayer6) `m_interp1` at ComputeNextPosition (Tick's last: the b line's).
+    pub interp1_cnp: f32,
 }
 
 /// [`Player::start`]'s: the player, the template's next frame (the pad's and the draws' run on from
@@ -247,6 +257,41 @@ pub struct Start {
     pub player: Player,
     pub next: usize,
     pub moved: bool,
+}
+
+/// (lane pplayer6) The gate as the mission start leaves it, computed: CSealCtrl's constructor
+/// (`m_menustate` stateNone, `m_input_enabled` true), CZSealBody's (`m_eb8` 0 -- only the turret's
+/// mount sets it, not written here --, `m_zoomval` 500, `m_zoomstate` third person), the kit's zoom
+/// 1 with neither the binoculars nor the scope in use (both need a zoom state past third person:
+/// CSealCtrl's zoom buttons, `pad->m_state[4]` / `[5]`, which [`Player::tick`] refuses), the look
+/// latch (`data_0066B3D8`) 0. Every record's gate is this on every frame but the pause menu's
+/// `m_menustate` (fed by `Input::menu`).
+pub fn constructed_gate() -> record::Gate {
+    record::Gate { menustate: 0, input_enabled: true, eb8: false, zoom: 1.0, binocs: false, scope: false, zoomval: 500.0, look_latch: 0 }
+}
+
+/// (lane pplayer6) PreTick's cut inputs this side does not take from the body, as the mission start
+/// leaves them, computed: CZSealBody's constructor's `m_1368` 1 (func_00553DC0 sets it online only:
+/// CSealCtrl's network countdown), `m_f7c` 0 (func_00543F70 counts it online only, while the SEAL's
+/// network life is not up), `m_am_stunned` false (seal_body.cpp's damage stun: no damage reaches the
+/// player here), `m_carry` none (the body pickup's action: not written), `m_ladder` none
+/// (`data_003F3438`: the ladder's grab not written). Offline. The rest of the group (airborne,
+/// CanTurn, the blends) is the body's each frame.
+pub fn constructed_cut() -> record::Cut {
+    record::Cut {
+        m_1368: 1.0,
+        m_f7c: 0.0,
+        stunned: false,
+        airborne: false,
+        carry: false,
+        blend_eae0: false,
+        buddy_carry_pickup: false,
+        buddy_carried_pickup: false,
+        blend_46: false,
+        blend_ef08: false,
+        can_turn: true,
+        ladder: crate::body::NO_LADDER,
+    }
 }
 
 /// The record's mission start: the first frame the player's machine ticks (its PreTick with the
@@ -318,6 +363,12 @@ pub struct Player {
     /// (lane pplayer5) The world camera's direction as its last CheckDIShoot saw it (the next
     /// PreTick's UpdateAimDir reads the camera before it ticks again); `None` before the first.
     pub cam_z: Option<P>,
+    /// (lane pplayer6) The gate is [`constructed_gate`]'s (a mission start), not a seed record's:
+    /// the zoom buttons refused (IncrZoomState / DecrZoomState, CanZoom: not written).
+    pub gate_computed: bool,
+    /// A negative control's switch (lane pplayer6): the controller's PreTick run while the body does
+    /// not tick (the pause's early return not taken).
+    pub ctl_pause_ctrl: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -654,6 +705,8 @@ impl Player {
                 look_done: q.looks[0].done,
             },
             gate: e.gate.clone().or(a.gate.clone())?,
+            gate_computed: false,
+            ctl_pause_ctrl: false,
             cut: e.cut.clone().or(a.cut.clone())?,
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
@@ -726,7 +779,26 @@ impl Player {
                 p.body.fall.m_alt = y;
             }
         }
+        // (lane pplayer6) the gate computed, not the template's
+        p.gate = constructed_gate();
+        p.gate_computed = true;
+        p.ctrl.look_latch = 0;
+        p.cut = constructed_cut();
+        // (lane pplayer6) the look's flags computed: m_animate_me the constructor's (and every
+        // SetAnimate's) true; UpdateLODFlags' own when the node is rendered -- m_interpolate_animations,
+        // m_lean_into_turns, m_do_weapon_recoil all on (the player is drawn every frame); m_look_dir
+        // the constructor's unit_nz (nothing else writes it); the head's CLook the constructor's done
+        // (no look started: CLook's starts not written). m_recoilParam still the template's (the kit's
+        // shots move it)
+        p.look = Look { animate_me: true, interpolate: true, lean: true, recoil_on: true, recoil: p.look.recoil, look_dir: [0.0, 0.0, -1.0], look_done: true };
         Some(Start { player: p, next: i0 + 1, moved: !same })
+    }
+
+    /// (lane pplayer6) The mission ZAnim's PLAYER_CONTROLS (CftsPlayer::CmdTickControls): `off` clears
+    /// the controller's `m_input_enabled`, else sets it -- for the walk that runs the command (lane
+    /// pworld's `client::mzfree`). CSealCtrl::OnMissionEnd's clear is the mission's end (not run here).
+    pub fn player_controls(&mut self, off: bool) {
+        self.gate.input_enabled = !off;
     }
 
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
@@ -827,6 +899,12 @@ impl Player {
         if let Some(m) = inp.menu {
             self.gate.menustate = m;
         }
+        // (lane pplayer6) CSealCtrl's zoom buttons (seal_control.cpp: CanZoom, then m_state[5] pressed
+        // DecrZoomState, m_state[4] IncrZoomState, the menu down): the zoom state, the kit's zoom, the
+        // scope and the binoculars would leave the constructed gate -- not written
+        if self.gate_computed && self.gate.menustate == 0 && (inp.state.get(4) == Some(&1) || inp.state.get(5) == Some(&1)) {
+            return Err("the zoom buttons (CanZoom, IncrZoomState / DecrZoomState: the zoom state, the kit's zoom, the scope, the binoculars): not written");
+        }
         let g = self.gate.clone();
         let gate = crate::ctrl::Gate {
             menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
@@ -840,7 +918,13 @@ impl Player {
                 ([-m[8], -m[9], -m[10]], if self.ctl_no_tilt { [0.0, 1.0, 0.0] } else { self.m_1344 })
             }),
         };
-        self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
+        // (lane pplayer6) CSealCtrl::PreTick returns at once while the game is paused (data_0043668C's
+        // 1 or 2) or the controllers are off (data_003DF1B0) -- the body's m_doPostTick false
+        // (`Input::ticks`): the throttles, the stance button and the jump not run, m_throttle kept
+        // (p6-pstrafe-1 843: the pause menu opened on a turn, the port's turn throttle held)
+        if inp.ticks || self.ctl_pause_ctrl {
+            self.ctrl.throttles_pre_tick(&st.layout, sticks, sticks, &inp.state, &gate, &st.aim, dt)?;
+        }
         let thr = self.ctrl.throttle;
         out.thr = thr;
         let s = &mut self.body;
@@ -853,7 +937,9 @@ impl Player {
             waterdepth: s.waterdepth,
             vel_m: s.vel_m,
         };
-        s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
+        if inp.ticks {
+            s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
+        }
         out.desired_state = s.desired_state;
         // lane pplayer2: the controller's jump (CSealCtrl::PreTick, seal_control.cpp): with jump and
         // action on one button (IsJumpAndActionShared), its press (function 0, out of the menus) jumps
@@ -864,7 +950,7 @@ impl Player {
             let b = st.layout.buttons[f];
             if b == crate::ctrl::BUTTON_NONE { 0 } else { inp.state.get(b as usize).copied().unwrap_or(0) }
         };
-        if g.menustate != 1 {
+        if inp.ticks && g.menustate != 1 {
             let sel = inp.action_selection;
             let sel_ok = sel & 0x2000 == 0 && sel & 0x20000 == 0 && sel & 0x80 == 0;
             if st.layout.buttons[5] == st.layout.buttons[0] {
@@ -1181,8 +1267,10 @@ impl Player {
         let top = s.stack.top().ok_or("an empty stack")?.clone();
         // (lane pplayer3) m_wep_seq.LinearWeight(): the kit's, else the seed's
         let wlin = s.kit.wep.as_mut().map(|w| crate::kit::seq_linear_weight(&mut w.seq));
+        // (lane pplayer6) from a mission start m_animate_footsteps is UpdateLODFlags' own (the SEAL's:
+        // true every PreTick); m_wep_seq the kit's (no weapon-up traced: still the seed's)
         if let (Some(ws), Some(along)) = (&self.ws, ps.along)
-            && ws.animate_footsteps
+            && (ws.animate_footsteps || self.gate_computed)
         {
             let pin = crate::pose::PinIn {
                 gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && wlin.unwrap_or(ws.wep_linear_weight) == 0.0,
@@ -1234,6 +1322,7 @@ impl Player {
                 self.inside = Some(self.alt.flags & (1 << 23) != 0);
             }
         }
+        out.interp1_cnp = s.stack.interp1;
         let ci = crate::step::CnpIn {
             pos: self.pos,
             f44,
@@ -1259,6 +1348,14 @@ impl Player {
             // aim and fire points' nodes and m_curr_aimpos (the last UpdateAimParams', when the aim
             // runs), m_wep_seq.Weight() (the kit's); m_interp1 still the seed's
             ws: self.ws.clone().map(|mut w| {
+                // (lane pplayer6) from a mission start: m_interp1 the body's (after the rundown)
+                if self.gate_computed {
+                    w.interp1 = s.stack.interp1;
+                    w.is_turning = s.is_turning;
+                    w.animate_footsteps = true;
+                    w.weapon_id = s.weapon_id;
+                    w.wep_linear_weight = wlin.unwrap_or(w.wep_linear_weight);
+                }
                 if self.aim_on {
                     w.aimpt = self.aim.aimpt;
                     w.firept = self.aim.firept;
@@ -1310,7 +1407,7 @@ impl Player {
             step_height: st.dy.step_height,
             quat: self.quat.0,
             node_pos: self.pos,
-            firept: cws.is_some_and(|w| w.firept),
+            firept: if self.gate_computed && self.aim_on { self.aim.firept } else { cws.is_some_and(|w| w.firept) },
             firepos: s.firepos,
             wep_linear: wlin.unwrap_or(cws.map_or(0.0, |w| w.wep_linear_weight)),
             m_1340: s.fall.m_1340,
