@@ -1,4 +1,4 @@
-//! Lane combat: a weapon's hit on a SEAL (`sim::damage`) held to the port's record (socom-port lane combat:
+//! Lane combat: a weapon's hit on a SEAL (`sim::damage`) held to the port's records cb-shoot-3 (the player kills walker 6) and cb-shoot-1 (socom-port lane combat:
 //! `SIM=2 PLAT_POSE_TRACE=2 PLAT_POSE_IDS=3,4,5,6,7,23 PLAT_RAND_TRACE=1 PLAT_DI_TRACE=1 PLAT_AI_TRACE=1 PLAT_CB_TRACE=1
 //! tools/sim_record.sh ~/.cache/socom-combat/cb-shoot-1 test/sim_combat_shoot.pad`; SOCOM_CB_REC overrides).
 //!
@@ -11,8 +11,13 @@
 
 use sim::damage::{self, Health, Shot, Victim};
 
-fn rec() -> String {
-    std::env::var("SOCOM_CB_REC").unwrap_or_else(|_| format!("{}/.cache/socom-combat/cb-shoot-1/run.log", std::env::var("HOME").unwrap()))
+fn recs() -> Vec<String> {
+    let h = std::env::var("HOME").unwrap();
+    std::env::var("SOCOM_CB_REC")
+        .unwrap_or_else(|_| format!("{h}/.cache/socom-combat/cb-shoot-3/run.log:{h}/.cache/socom-combat/cb-shoot-1/run.log"))
+        .split(':')
+        .map(str::to_string)
+        .collect()
 }
 
 fn f(s: &str) -> f32 {
@@ -235,11 +240,18 @@ fn run(cs: &[Case]) -> (usize, usize, usize, Option<String>) {
 
 #[test]
 fn damage_record() {
-    let log = rec();
-    if !gamez::runlog::exists(&log) {
-        eprintln!("no record at {log}: skipped");
-        return;
+    for log in recs() {
+        if !gamez::runlog::exists(&log) {
+            eprintln!("no record at {log}: skipped");
+            continue;
+        }
+        eprintln!("{log}:");
+        one(&log);
     }
+}
+
+fn one(log: &str) {
+    let log = log.to_string();
     let (cs, imps) = cases(&log);
     assert!(!cs.is_empty(), "the record has no [cb] H line");
     let (held, bad, refused, first) = run(&cs);
