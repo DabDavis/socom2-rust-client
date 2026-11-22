@@ -423,7 +423,6 @@ impl Scene {
             let sat = self.collide.satchel.get(&src.child).copied().unwrap_or(true);
             now.push(crate::collide::ProbeBody { id: b.id, pos: pl.pos, reach: b.reach, src: Some(crate::collide::BodySrc::of(src.child, pl, sat)) });
         }
-        let mut vu0 = std::mem::replace(&mut p.vu0, sim::body::Vu0::new(&self.ovl.ftscore).expect("the VU0 microcode"));
         for (child, list) in asks {
             let Some(me) = self.collide.bodies.iter().find(|b| b.src.as_ref().is_some_and(|s| s.child == child)).map(|b| b.id) else { continue };
             for (set, hits) in list {
@@ -436,7 +435,7 @@ impl Scene {
                 };
                 col.set_chars(nodes);
                 let mut s = [set];
-                col.batch(&mut vu0, &mut s, &[std::ptr::null()]);
+                col.batch(&mut p.vu0, &mut s, &[std::ptr::null()]);
                 let again: Vec<([u32; 3], Vec<u8>)> = s[0].hits.iter().map(|h| (h.pos.map(f32::to_bits), h.node.clone())).collect();
                 if again != hits {
                     self.collide.counts.probe_stale += 1;
@@ -444,6 +443,5 @@ impl Scene {
                 }
             }
         }
-        p.vu0 = vu0;
     }
 }
