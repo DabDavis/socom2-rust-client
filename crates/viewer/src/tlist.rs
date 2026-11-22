@@ -184,6 +184,10 @@ pub(crate) struct AttackIn<'a> {
     pub acc: Result<(f32, f32), String>,
     /// (lane ai20) an item's muzzle velocity (ZWEAPON's: CZWeapon::GetMuzzleVelocity, LeadTargetG's shot speed)
     pub muzzle: Option<&'a dyn Fn(u8) -> Option<f32>>,
+    /// (lane ai26) func_00565110's: the grenade table and func_00572190's wait (OVL2), and whether a round has hit the
+    /// AI (OnWeaponHit's m_40c: then not carried; None: no combat)
+    pub grenade: Option<sim::airand::GrenadeConsts>,
+    pub hit: Option<bool>,
 }
 
 /// (lane aibody4) The AI's own target: CAiTarget's words ([`sim::target::Target`]) and its aim bits (func_0060A6A0's
@@ -798,7 +802,8 @@ impl Live {
             if let Some(p) = c {
                 let t = training.ok_or("the callout's chance: m_aiParams.training (InitAiBrain's merge) not read")?;
                 if sim::airand::chance(k.callout_chance * t, &mut G(&mut *i.rand)) {
-                    return Err("the callout's chance came up: func_00565110 (the grenade's choice and throw) not live".into());
+                    let gk = i.grenade.ok_or("func_00565110: the grenade table (OVL2) not read")?;
+                    self.grenade_choice(census, &gk, k.grenade_wait, i.clock, m770, Some(top), i.hit, &play.player.body.kit)?;
                 }
                 let _ = p;
             }
@@ -1009,21 +1014,50 @@ impl Live {
     /// data_0066B7C8 is set: a bss byte nothing in the decomp writes, 0 in every record), func_00565110 when it comes up
     /// refused (that AI's AttackTick stops), m_770 the clock. Runs for an AI whose AttackTick stopped too (the game's
     /// SensorPreTick does).
-    pub(crate) fn sense_callout(&mut self, census: usize, navy: bool, clock: f32, training: Option<f32>, k: &sim::airand::SensorConsts, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sense_callout(&mut self, census: usize, navy: bool, clock: f32, training: Option<f32>, k: &sim::airand::SensorConsts, rand: &mut dyn FnMut() -> i32, gk: Option<&sim::airand::GrenadeConsts>, kit: Option<&sim::kit::Kit>, top: Option<i32>, hit: Option<bool>) -> Result<(), String> {
         let Some(m770) = self.attack.get(&census).map(|a| a.m770) else { return Ok(()) };
         let tg = self.own_tg(census);
         let Some(c) = sim::airand::sensor_callout(k, navy, clock, m770, training.unwrap_or(0.0), false, &tg) else { return Ok(()) };
         if c.is_some() {
             let t = training.ok_or("SensorPreTick's callout: m_aiParams.training (InitAiBrain's merge) not read")?;
             if sim::airand::chance(k.callout_chance * t, &mut G(rand)) {
-                let e = "SensorPreTick's callout chance came up: func_00565110 (the grenade's choice and throw) not live".to_string();
-                self.attack_refused.entry(census).or_insert_with(|| e.clone());
-                return Err(e);
+                let r = match (gk, kit) {
+                    (Some(gk), Some(kit)) => self.grenade_choice(census, gk, k.grenade_wait, clock, m770, top, hit, kit),
+                    _ => Err("func_00565110: the grenade table (OVL2) or the AI's kit not to hand".to_string()),
+                };
+                if let Err(e) = r {
+                    let e = format!("SensorPreTick's callout: {e}");
+                    self.attack_refused.entry(census).or_insert_with(|| e.clone());
+                    return Err(e);
+                }
             }
         }
         self.attack.get_mut(&census).unwrap().m770 = clock;
         self.attack_counts_callout[1] += 1;
         Ok(())
+    }
+
+    /// (lane ai26) func_00565110(ai, EQUIP_NONE, own target, 0) ([`sim::airand::grenade_choice`]) for the AI at `census`:
+    /// m_40c InitAiBrain's 0 until a round hits it (OnWeaponHit: refused then), the own target's team and m_distSq,
+    /// the player's m_noshoot the constructor's clear, HasGrenadeRounds on the AI's kit.
+    #[allow(clippy::too_many_arguments)]
+    fn grenade_choice(&self, census: usize, gk: &sim::airand::GrenadeConsts, wait: f32, clock: f32, m770: f32, top: Option<i32>, hit: Option<bool>, kit: &sim::kit::Kit) -> Result<bool, String> {
+        match hit {
+            None => return Err("func_00572190: m_40c (OnWeaponHit's) -- the rounds' hits not known".into()),
+            Some(true) => return Err("func_00572190: m_40c -- the AI was hit by a round (OnWeaponHit's time not carried)".into()),
+            Some(false) => {}
+        }
+        let tg = self.own_tg(census);
+        let me = self.ins.get(census).ok_or("func_00565110: the AI not in the list")?;
+        let t = self.census_of(tg.ent).and_then(|c| self.ins.get(c)).ok_or("func_00565110: the own target's entity")?;
+        let navy = me.team & 2 != 0;
+        let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+        let r = sim::airand::grenade_choice(gk, wait, clock, m770, 0.0, top, navy, t.team & me.team != 0, false, dist_sq, &|item| u8::try_from(item).is_ok_and(|id| kit.has_rounds(id, 1)));
+        if std::env::var_os("AI26_TRACE").is_some() {
+            eprintln!("[ai26] {census} func_00565110 at {clock}: d^2 {dist_sq} -> {r:?}");
+        }
+        r
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).

@@ -208,6 +208,7 @@ impl Scene {
             let combat = self.combat.as_ref();
             let muzzle = |item: u8| combat.and_then(|c| c.muzzle(item));
             let sense_k = sim::airand::SensorConsts::new(&self.ovl.zsealetc);
+            let grenade_k = sim::airand::GrenadeConsts::new(&self.ovl.zsealetc);
             // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
             for &j in &awake {
                 let s = &f.seals[j];
@@ -262,6 +263,8 @@ impl Scene {
                             muzzle: Some(&muzzle),
                             row0,
                             acc,
+                            grenade: grenade_k,
+                            hit: combat.map(|c| c.hit.contains(&j)),
                         },
                     );
                     goals_out.push((j, goal));
@@ -276,7 +279,18 @@ impl Scene {
                     }
                     // (lane ai26) SensorPreTick's callout, after AttackTick
                     if let Some(sk) = sense_k.as_ref()
-                        && let Err(e) = live.sense_callout(j, navy, clock, k.ai_params.map(|p| p.training), sk, &mut draw)
+                        && let Err(e) = live.sense_callout(
+                            j,
+                            navy,
+                            clock,
+                            k.ai_params.map(|p| p.training),
+                            sk,
+                            &mut draw,
+                            grenade_k.as_ref(),
+                            self.followers.iter().find(|x| x.idx == j && x.refused.is_none()).map(|x| &x.play.player.body.kit),
+                            k.stack.as_ref().map(|s| s.top()),
+                            combat.map(|c| c.hit.contains(&j)),
+                        )
                     {
                         eprintln!("[ai26] {}: {e} (frame {})", String::from_utf8_lossy(&s.name), live.frames);
                     }

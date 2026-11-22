@@ -356,6 +356,56 @@ impl GateConsts {
     }
 }
 
+/// Lane ai26: func_00565110's grenade table (`data_00650210`, OVL2: eight `{EQUIP_ITEM, min, max}` -- the target's
+/// squared range bounds) and func_00572190's wait (`data_00650000`).
+#[derive(Clone, Copy, Debug)]
+pub struct GrenadeConsts {
+    pub table: [(i32, f32, f32); 8],
+    pub busy_wait: f32,
+}
+
+impl GrenadeConsts {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<GrenadeConsts> {
+        let w = |va: u32| zsealetc.at(va, 4).and_then(|b| Some(u32::from_le_bytes(b.try_into().ok()?)));
+        let mut table = [(0, 0.0, 0.0); 8];
+        for (i, t) in table.iter_mut().enumerate() {
+            let a = 0x0065_0210 + 12 * i as u32;
+            *t = (w(a)? as i32, f32::from_bits(w(a + 4)?), f32::from_bits(w(a + 8)?));
+        }
+        Some(GrenadeConsts { table, busy_wait: f32::from_bits(w(0x0065_0000)?) })
+    }
+}
+
+/// Lane ai26: func_00565110(ai, EQUIP_NONE, target, 0) (seal_ai.cpp, OVL2 0x565110) -- the callouts' call -- as far as
+/// it goes without a throw: not within the wait of `m_770` (the clock less it), func_00572190 (not a Navy SEAL: within
+/// `data_00650000` of `m_40c`, or state 28 on top: busy -- false); the target a team mate: false; `noshoot`: item 123
+/// asked -- refused (its rounds and throw); a Navy SEAL: false; else the table's first entry whose squared ranges hold
+/// the target's `m_distSq` with the SEAL holding a round (`rounds`: HasGrenadeRounds(item, 1)) -- its throw's reach
+/// (func_00565460) and the throw (func_00564D20) refused; none: false.
+#[allow(clippy::too_many_arguments)]
+pub fn grenade_choice(k: &GrenadeConsts, wait: f32, clock: f32, m770: f32, m40c: f32, top: Option<i32>, navy: bool, friend: bool, noshoot: bool, dist_sq: f32, rounds: &dyn Fn(i32) -> bool) -> Result<bool, String> {
+    let since = clock - m770;
+    let busy = !navy && (clock - m40c < k.busy_wait || top == Some(28));
+    if !(since > wait) || busy {
+        return Ok(false);
+    }
+    if friend {
+        return Ok(false);
+    }
+    if noshoot {
+        return Err("func_00565110: item 123 at a target not to be shot (its rounds and throw) not live".into());
+    }
+    if navy {
+        return Ok(false);
+    }
+    for &(item, min, max) in &k.table {
+        if dist_sq >= min && dist_sq <= max && rounds(item) {
+            return Err(format!("func_00565110: grenade {item} in reach with a round -- func_00565460 (the throw's reach) and func_00564D20 (the throw) not live"));
+        }
+    }
+    Ok(false)
+}
+
 /// Lane S34: the grenade callout's inputs at AttackTick's entry (the `At` line's `co` group): `m_5c8` (the
 /// time since the alertness's band changed), `m_770` (the last grenade's clock), `m_aiParams.training` and
 /// `data_0066B218` (the chance overridden).

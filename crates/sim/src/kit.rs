@@ -735,6 +735,23 @@ impl Kit {
         self.weapons.iter().position(|w| w.is_some_and(|w| w.id == id)).is_some_and(|i| self.item_has_ammo(i))
     }
 
+    /// (lane ai26) seal_ai.cpp's HasGrenadeRounds(ai, item, count >= 0): `HasItem(item)` and `GetAmmoTotal(GetItemIndex(item))
+    /// >= count` -- GetItemIndex the first item of that id with a magazine holding rounds, else the last of that id;
+    /// GetAmmoTotal the sum of its ten magazines.
+    pub fn has_rounds(&self, id: u8, count: i32) -> bool {
+        let mut found = None;
+        for (i, w) in self.weapons.iter().enumerate() {
+            if w.is_some_and(|w| w.id == id) {
+                found = Some(i);
+                if self.reloads.get(i).is_some_and(|r| r.iter().any(|&x| x > 0)) {
+                    break;
+                }
+            }
+        }
+        let Some(i) = found else { return false };
+        self.reloads.get(i).map_or(0, |r| r.iter().sum::<i32>()) >= count
+    }
+
     /// (lane ai24) `CZKit::SetCurFireMode(mode)` (OVL2 0x5C37B0) for a mode up to AUTOFIRE (3): set when the item has
     /// it (`m_maxfiremode`) and the ammunition (ItemHasAmmo); m_weaponinfoChanged (the HUD's) not kept. False with no item.
     pub fn set_cur_fire_mode(&mut self, mode: i32) -> bool {
