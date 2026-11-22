@@ -926,6 +926,19 @@ impl Scene {
             }
             return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
         }
+        // (lane aibody3) AB_CAM=NAME: a camera on the census SEAL of that name (its driven body's place), from the
+        // player's side -- AB_CAM_UP above the player, looking at the SEAL's chest
+        if let Ok(name) = std::env::var("AB_CAM") {
+            let at = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| {
+                let j = f.seals.iter().position(|s| s.name.eq_ignore_ascii_case(name.as_bytes()))?;
+                Some(self.followers.iter().find(|x| x.idx == j).map_or(f.seals[j].pos, |x| x.play.player.pos))
+            });
+            if let Some(t) = at {
+                let up = std::env::var("AB_CAM_UP").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0f32);
+                let e = p.player.pos;
+                return client::camera::Fly::looking([e[0], e[1] + up, e[2]], [t[0], t[1] + 12.0, t[2]]).matrix();
+            }
+        }
         cam
     }
 
