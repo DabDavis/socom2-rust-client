@@ -98,7 +98,7 @@ impl Consts {
 
 /// The cell's word as the planner reads it after the map's load: the collision soil reset to default
 /// (`_reset_cell`), the occupied bit cleared (`[ai] o`'s set is the whole of it).
-fn soil(cell: u32) -> u32 {
+pub(crate) fn soil(cell: u32) -> u32 {
     let s = cell & 0x1f;
     if s == SOIL_COLLISION { 1 } else { s }
 }
@@ -111,7 +111,7 @@ fn same(a: Loc, b: Loc) -> bool {
 
 /// `GetCellAction` (x and y compared, the map aside), only where the cell's action bit is set
 /// (ValidateCells keeps the bit only where the table has the action).
-fn cell_action<'m>(map: &'m Map, l: Loc, cell: u32) -> Option<&'m crate::aimap::Action> {
+pub(crate) fn cell_action<'m>(map: &'m Map, l: Loc, cell: u32) -> Option<&'m crate::aimap::Action> {
     if cell & 0x80 == 0 {
         return None;
     }

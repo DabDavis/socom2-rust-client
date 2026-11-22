@@ -235,6 +235,8 @@ pub enum Effect {
     /// the stance already the AI's or one with no state) and SetDesiredStance's `m_desiredStance` (the peek side; the
     /// stance timer infinite) -- the host's to write before the body's next tick
     BodyStance { state: Option<i32>, peek: i32 },
+    /// lane ai24: the pursuit's SetStance on an enemy -- DoSetStance's `m_desiredState` alone (the peek left)
+    BodyState(i32),
     /// ai::STATE: the AI's stack pushed or popped (CTState's kinds)
     State { kind: u16, state: u16 },
     /// ai::SOUND: a sound of the task's (its name) played at the SEAL (`plays`: None where the alertness test is
@@ -398,6 +400,8 @@ pub struct Ctl {
     pub starget: Option<crate::starget::STarget>,
     /// lane ai23: the plan (`CAiSPlan`, 24) on the target state's own stack (its step 0's func_005F0990 / 0B30)
     pub splan: Option<crate::splan::Plan>,
+    /// lane ai24: the pursuit's words (CAiSPursue), while it is on the stack
+    pub spursue: Option<crate::pursue::Live>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
     /// from the target's push on (the script's frames do not read it)
     pub stack_timer: f32,
@@ -483,6 +487,7 @@ impl Default for Ctl {
             goal: Default::default(),
             starget: None,
             splan: None,
+            spursue: None,
             stack_timer: 0.0,
             take_plan: None,
         }
@@ -709,6 +714,21 @@ impl Ctl {
         r
     }
 
+    /// Lane ai24: AttackTick's `PushAiState(AI_STATE_PURSUE, 0)` once CanPushAiState allowed it, then m_timer (5 for a
+    /// Navy SEAL, else -1), Bit16OnlyT's flags and SetActive(true) ([`crate::pursue::Live::begin`]): [`Ctl::stack_push`]
+    /// -- CAiSPursue::OnSignal(0) adds nothing to CAiState::Signal's own part.
+    pub fn push_pursue(&mut self, c: &Consts, on_top: Option<bool>, navy: bool, bit16_only: bool) -> Option<bool> {
+        if self.refused.is_some() {
+            return None;
+        }
+        let r = self.stack_push(c, crate::stack::PURSUE, on_top);
+        if r == Some(true) {
+            self.spursue = Some(crate::pursue::Live::begin(navy, bit16_only));
+            self.stack_timer = 0.0;
+        }
+        r
+    }
+
     /// CAiStateStack::Push (seal_aistate.cpp) of a state CanPushAiState allowed: SIGNAL_2 to the state covered (written
     /// for the script), the new state on and SIGNAL_0 to it -- written for the follow and the target (lane ai22).
     pub fn stack_push(&mut self, c: &Consts, state: i32, on_top: Option<bool>) -> Option<bool> {
@@ -754,7 +774,7 @@ impl Ctl {
                 return None;
             }
         }
-        if state != stack::FOLLOW && state != stack::TARGET {
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
@@ -773,6 +793,8 @@ impl Ctl {
         if state == stack::TARGET {
             // CAiSTarget::OnSignal(0)
             self.set_ai_mode(c, 4, on_top);
+        } else if state == stack::PURSUE {
+            // (lane ai24) CAiSPursue::OnSignal(0): nothing
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);
@@ -943,8 +965,9 @@ impl Ctl {
     /// kind-24 test is off. Refused: the held sequence (flag bit 2), m_bit3's route, a moved anim set, saves not kept.
     /// `top`: func_0054F6E0 for the SetAiMode calls. Err once refused (the refusal kept).
     pub fn pop_target(&mut self, c: &Consts, top: Option<bool>) -> Result<Option<(i32, bool)>, String> {
-        if !self.stack.as_ref().is_some_and(|s| s.kinds.first() == Some(&crate::stack::TARGET)) {
-            self.refuse("CAiStateStack::Pop: the target state not on top".into());
+        // (lane ai24) the pursuit's pop is the same: CAiSPursue::OnSignal(1) does nothing
+        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE))) {
+            self.refuse("CAiStateStack::Pop: the target / pursuit state not on top".into());
             return Err(self.refused.clone().unwrap_or_default());
         }
         self.debug = false;

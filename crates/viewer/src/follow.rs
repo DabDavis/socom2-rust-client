@@ -101,7 +101,7 @@ impl Scene {
         let mut aws_out = None;
         // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
         let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
-        let mut pushes_out: (Vec<usize>, u32) = (vec![], 0);
+        let mut pushes_out: (Vec<(usize, bool)>, u32) = (vec![], 0);
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -491,11 +491,13 @@ impl Scene {
                     }
                 }
                 // (lane ai22) AttackTick's TARGET pushes on the controllers (before the goal its cone wrote after them)
-                for &j in &pushes_out.0 {
+                // (lane ai24) and the PURSUE pushes
+                for &(j, target) in &pushes_out.0 {
                     let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
-                    match f.target_push(j) {
-                        Ok(p) => eprintln!("[ai22] {name}: frame {}: PushAiState(TARGET) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
-                        Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState(TARGET) refused: {e}", pushes_out.1),
+                    let what = if target { "TARGET" } else { "PURSUE" };
+                    match if target { f.target_push(j) } else { f.pursue_push(j) } {
+                        Ok(p) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                        Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) refused: {e}", pushes_out.1),
                     }
                 }
                 for (j, g) in goals_out {
@@ -722,7 +724,7 @@ impl Scene {
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
-        let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, i32)>> = Default::default();
+        let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -734,11 +736,16 @@ impl Scene {
                     // (lane aibody6) ai::STANCE's Begin: DoSetStance's m_desiredState and SetDesiredStance's m_desiredStance
                     // (forced, the timer infinite); its End: SetDesiredStance(2, 0, true) -- the peek none
                     sim::aitask::Effect::BodyStance { state, peek } => {
-                        stances.entry(j).or_default().push((*state, *peek));
+                        stances.entry(j).or_default().push((*state, Some(*peek)));
+                        false
+                    }
+                    // (lane ai24) the pursuit's SetStance: the state alone
+                    sim::aitask::Effect::BodyState(st) => {
+                        stances.entry(j).or_default().push((Some(*st), None));
                         false
                     }
                     sim::aitask::Effect::StanceEnd => {
-                        stances.entry(j).or_default().push((None, 2));
+                        stances.entry(j).or_default().push((None, Some(2)));
                         false
                     }
                     _ => true,
@@ -788,7 +795,9 @@ impl Scene {
                 if let Some(st) = st {
                     b.desired_state = st;
                 }
-                b.desired_stance = peek;
+                if let Some(peek) = peek {
+                    b.desired_stance = peek;
+                }
                 self.ab.stances += 1;
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT

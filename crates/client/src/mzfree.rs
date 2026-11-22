@@ -435,6 +435,8 @@ pub struct TargetView {
     pub stay_put: bool,
     /// m_718: `None` once func_00572240 may have written it (a round hit the AI: its take is not carried)
     pub m718: Option<f32>,
+    /// lane ai24: the item in hand fires fully automatic (m_maxfiremode >= 3: SetSprayTimer acts); None: no item
+    pub full_auto: Option<bool>,
 }
 
 struct TargetHost<'a> {
@@ -529,6 +531,122 @@ impl sim::splan::Host for PlanHost<'_> {
     }
     fn route_free(&mut self) -> Result<bool, String> {
         Ok(sim::gotoai::path_free(&self.fo.path))
+    }
+}
+
+/// Lane ai24: what the pursuit's Tick does to its AI -- the controller, the mover's path and stance words, the maps.
+struct PursueHost<'a> {
+    k: &'a mut sim::aitask::Ctl,
+    c: &'a sim::aitask::Consts,
+    v: TargetView,
+    maps: &'a sim::aimap::AiMaps,
+    plan: &'a sim::aipath::Consts,
+    follow: &'a mut FollowFree,
+    i: usize,
+    top: Option<bool>,
+    rand: &'a mut dyn FnMut() -> i32,
+}
+
+impl PursueHost<'_> {
+    fn fo(&mut self) -> Result<&mut sim::followai::Follower, String> {
+        if !self.follow.followers.contains_key(&self.i) {
+            let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the pursuit: the SEAL's body not ticked")?;
+            self.follow.followers.insert(self.i, sim::gotoai::mover(self.maps.location(pos)));
+        }
+        Ok(self.follow.followers.get_mut(&self.i).unwrap())
+    }
+}
+
+impl sim::pursue::Host for PursueHost<'_> {
+    fn stack_timer(&self) -> f32 {
+        self.k.stack_timer
+    }
+    fn target_valid(&self) -> bool {
+        self.v.valid
+    }
+    fn held(&self) -> bool {
+        self.v.held
+    }
+    fn underfire(&self) -> Result<f32, String> {
+        self.v.m718.ok_or_else(|| "m_underfire: func_00572240's take (a round hit the AI) not carried".into())
+    }
+    fn target_pos(&self) -> Result<[f32; 3], String> {
+        self.v.pos.ok_or_else(|| "the pursuit: the target's entity (none)".into())
+    }
+    fn search(&mut self, pos: [f32; 3], look: bool) -> Result<(Option<sim::aimap::Loc>, i32), String> {
+        let here = self.fo()?.here.ok_or("func_0055F7F0 / F940: the SEAL's m_mapLocValid never found")?;
+        Ok(sim::pursue::search(self.maps, here, pos, sim::pursue::SEARCH_RADIUS, look))
+    }
+    fn set_route(&mut self, cell: sim::aimap::Loc) -> Result<bool, String> {
+        let occ = self.follow.occupied.clone();
+        let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+        let w = sim::aipath::World { maps: self.maps, occupied: &occupied };
+        let plan = self.plan;
+        let fo = self.fo()?;
+        let ok = sim::gotoai::set_route(plan, &w, fo, &[cell], sim::gotoai::enemy_route_type(false))?;
+        if ok {
+            self.k.set_ai_mode(self.c, 3, self.top);
+        }
+        Ok(ok)
+    }
+    fn set_ai_mode(&mut self, mode: u8) -> Result<(), String> {
+        self.k.set_ai_mode(self.c, mode, self.top);
+        Ok(())
+    }
+    fn set_desired_stance(&mut self, stance: i32, _delay: f32) -> Result<(), String> {
+        // SetDesiredStance(stance, delay, false): only prone (the peek none) or a held target
+        if stance == 2 {
+            self.k.effects.push(sim::aitask::Effect::BodyStance { state: None, peek: 2 });
+        } else if self.v.held {
+            return Err("SetDesiredStance(side, delay) on a held target: the body's stance timer (m_stance_timer) not carried".into());
+        }
+        Ok(())
+    }
+    fn stance(&self) -> Result<i32, String> {
+        self.follow.followers.get(&self.i).map(|f| f.stance).ok_or_else(|| "the controller's m_stance (no mover words)".into())
+    }
+    fn set_stance(&mut self, stance: i32) -> Result<(), String> {
+        // SetStance: m_stance_asked, m_280 0, DoSetStance (as TaskHost::ai_stance)
+        let fo = self.fo()?;
+        if stance == 2 && fo.stance != 2 {
+            return Err("SetStance(PRONE): DoSetStance's func_00562C80 (the room to lie down) not given here".into());
+        }
+        let state = (fo.stance != stance && matches!(stance, 0 | 1)).then_some(stance);
+        fo.stance = stance;
+        fo.asked = -1;
+        fo.m280 = 0.0;
+        if let Some(st) = state {
+            self.k.effects.push(sim::aitask::Effect::BodyState(st));
+        }
+        Ok(())
+    }
+    fn speed(&mut self, speed: f32) -> Result<(), String> {
+        if !self.k.speed_factor(self.c, speed) {
+            return Err("func_00570F90: the speed's constants not read".into());
+        }
+        let sp = self.k.speed;
+        self.fo()?.speed = sp;
+        Ok(())
+    }
+    fn set_bit2(&mut self, b: bool) -> Result<(), String> {
+        self.fo()?.bit2 = Some(b);
+        Ok(())
+    }
+    fn spray(&mut self, _t: f32) -> Result<(), String> {
+        // SetSprayTimer: nothing in mode 2, with nothing in hand, or an item that cannot fire fully automatic
+        if self.k.mode == 2 || self.v.full_auto != Some(true) {
+            return Ok(());
+        }
+        Err("SetSprayTimer on a fully automatic item: SetWeaponState(1), SetAimDirR(unit_nz) and m_spraytimer (the viewer's attack words) not carried".into())
+    }
+    fn path_free(&mut self) -> Result<bool, String> {
+        Ok(sim::gotoai::path_free(&self.fo()?.path))
+    }
+    fn desired_stance(&self) -> Result<i32, String> {
+        Err("the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
+    }
+    fn rand(&mut self) -> i32 {
+        (self.rand)()
     }
 }
 
@@ -805,6 +923,33 @@ impl Free {
         }
     }
 
+    /// Lane ai24: AttackTick's `PushAiState(AI_STATE_PURSUE, 0)` on AI `i` once CanPushAiState allowed it
+    /// ([`sim::aitask::Ctl::push_pursue`]: an enemy's m_timer -1, Bit16OnlyT false -- m_aibit16 is the player's orders'),
+    /// the covered script's saves as [`Free::target_push`]'s.
+    pub fn pursue_push(&mut self, i: usize) -> Result<bool, String> {
+        let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
+        let top = on_top_of(&self.follow, i);
+        let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
+        if navy {
+            return Err("PURSUE on a Navy SEAL: Bit16OnlyT (m_aibit16, the player's orders) not carried".into());
+        }
+        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+        let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
+        match k.push_pursue(&c, top, false, false) {
+            Some(p) => {
+                if p
+                    && let Some(sc) = k.script.as_mut()
+                    && let Some(cv) = sc.covered.as_mut()
+                {
+                    cv.stance = bits.map(|b| b.0);
+                    cv.bit2 = bits.and_then(|b| b.1);
+                }
+                Ok(p)
+            }
+            None => Err(k.refused.clone().unwrap_or_default()),
+        }
+    }
+
     pub fn ai_tick(
         &mut self,
         z: &mut Zanim,
@@ -1049,6 +1194,61 @@ impl Free {
                         }
                     } else if k.refused.is_none() && navy {
                         k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame (the follow's) not written".into());
+                    }
+                }
+                // lane ai24: the pursuit AttackTick pushed (CAiStateStack::Tick: its own stack never pushed -- its Tick;
+                // running, the stack's clock by dT; done, the pop with SIGNAL_3 to the script under it)
+                Some(sim::stack::PURSUE) => {
+                    let r = (|| -> Result<(), String> {
+                        let mut st = k.spursue.ok_or("the pursuit's words (pushed before this side kept them)")?;
+                        let v = target(i)?;
+                        let maps = maps.ok_or("the pursuit: no AI maps")?;
+                        let kc = self.follow.ai9.clone().ok_or("the pursuit: the planners' tunings not read")?;
+                        let top = on_top_of(&self.follow, i);
+                        let before = st.m.phase;
+                        let pop = {
+                            let mut h = PursueHost { k: &mut *k, c: &c, v, maps, plan: &kc.plan, follow: &mut self.follow, i, top, rand: &mut *rand };
+                            st.stack_tick(dt, &mut h)?
+                        };
+                        if std::env::var("AI23_TRACE").is_ok() {
+                            eprintln!(
+                                "[ai24] seal {i} t {:.3}: pursuit step {before} -> {} (flags {:x}, m_5c {}), pop {pop}, mode {}, path {:?}",
+                                self.follow.clock,
+                                st.m.phase,
+                                st.m.flags,
+                                st.m.m5c,
+                                k.mode,
+                                self.follow.followers.get(&i).map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
+                            );
+                        }
+                        if pop {
+                            k.spursue = None;
+                            let top = on_top_of(&self.follow, i);
+                            if let Some((stance, bit2)) = k.pop_target(&c, top)? {
+                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                if fo.asked != stance {
+                                    let r = 4.656_613e-10f32 * rand() as f32;
+                                    fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                                    fo.asked = stance;
+                                }
+                                fo.bit2 = Some(bit2);
+                            }
+                        } else {
+                            k.spursue = Some(st);
+                            k.stack_timer += dt;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSPursue: {e}"));
+                    }
+                    // the mode's frame (3: the route walked; 1: standing) on the body's path words
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                            k.refused.get_or_insert(e);
+                        }
                     }
                 }
                 Some(t) => {

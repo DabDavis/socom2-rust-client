@@ -287,3 +287,416 @@ pub fn tick(u: &ULine, draws: &[i32]) -> Result<Out, &'static str> {
     let r = if m.active { AI_RUNNING } else { AI_DONE };
     Ok(Out { m, r, modes, draws: n })
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane ai24: the pursuit live -- its cell searches computed (FindLookLoc / FindCoverLoc on the AI map, func_0055FA90's
+// side) and its Tick on a host's controller instead of a record's U line.
+
+use crate::aimap::{AiMaps, Loc, Map};
+use crate::aipath::{cell_action, soil};
+
+/// The radius both searches are asked (CAiSPursue::Tick's 10).
+pub const SEARCH_RADIUS: i32 = 10;
+
+
+/// `CAiMap::GetDirDelta`: the turn from `a` to `b`, -4 to 4.
+pub fn dir_delta(a: u32, b: u32) -> i32 {
+    let mut d = b as i32 - a as i32;
+    if d > 4 {
+        d -= 8;
+    } else if d < -4 {
+        d += 8;
+    }
+    d
+}
+
+/// CPnt3D::Normalize: x * (1 / len) each, a zero vector left.
+fn normalize(p: [f32; 3]) -> [f32; 3] {
+    let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+    if l != 0.0 {
+        let inv = 1.0 / l;
+        [p[0] * inv, p[1] * inv, p[2] * inv]
+    } else {
+        p
+    }
+}
+
+/// `CAiMap::GetClosestDir(const CAiMapLoc &, const CPnt3D *)`: from the cell's centre toward the point, level,
+/// normalised; none (DIR_COUNT, 8) off the map.
+pub fn closest_dir_to(map: &Map, from: Loc, to: [f32; 3], action_offset: f32) -> u32 {
+    match map.cell_center(from, action_offset) {
+        Some(c) => crate::hide::closest_dir(normalize([to[0] - c[0], 0.0, to[2] - c[2]])),
+        None => 8,
+    }
+}
+
+/// `_open_cell`: walkable, no action on it, no overlay over it (the overlays -- CVehicle's -- taken as empty, as
+/// `aipath`'s planners take them).
+fn open_cell(cell: u32) -> bool {
+    !matches!(soil(cell), 0 | 8 | 9 | 10) && cell & 0x80 == 0
+}
+
+fn opaque(cell: u32) -> bool {
+    matches!(soil(cell), 0 | 8 | 10)
+}
+
+/// `CAiMap::CanSeeLine(from, const CPnt3D *)` (`_SeeLineCallback`): the walk from the cell's centre to the point at
+/// 0.2 stops at an opaque cell or a shut door / type-7 action (the file's state, as `cell_line_visibility`'s).
+pub fn can_see_line(map: &Map, from: Loc, to: [f32; 3], action_offset: f32) -> bool {
+    map.walk_line(from, Err(to), 0.2, action_offset, &mut |s| {
+        if opaque(s.cell) {
+            return false;
+        }
+        if let Some(a) = cell_action(map, s.loc, s.cell) {
+            let ty = if a.type_invalid { 0 } else { a.kind };
+            if (ty == 1 || ty == 7) && a.state == 0 {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// What a flood's callback sees (`MAP_FLOODFILL_STRUCT`): mode 1 a cell taken off the queue (`loc`), mode 0 a
+/// neighbour of it (`start`, its word `cell`, the direction `dir` it was stepped in); the callback sets mode 2 to end.
+struct Flood {
+    mode: u8,
+    loc: Loc,
+    start: Loc,
+    cell: u32,
+    dir: u32,
+}
+
+/// `CAiMap::FloodFill`: breadth first from `loc` over up to (2 radius)^2 cells -- each taken off the queue handed
+/// over (mode 1: false ends it), then its eight neighbours N..NW not yet marked (mode 0: one taken is marked and,
+/// unless the callback set mode 2 -- the end --, queued). The start is not marked. The direction's order the game
+/// builds is never read. Whether it ended.
+fn flood_fill(map: &Map, loc: Loc, radius: i32, f: &mut dyn FnMut(&mut Flood) -> bool) -> bool {
+    let mut marked: std::collections::HashSet<(u32, u32)> = Default::default();
+    let mut open = std::collections::VecDeque::from([loc]);
+    let max = radius * 2 * (radius * 2);
+    let mut count = 0;
+    let mut done = false;
+    let mut s = Flood { mode: 1, loc, start: loc, cell: 0, dir: 0 };
+    while !done && !open.is_empty() && count < max {
+        s.loc = open.pop_front().unwrap();
+        count += 1;
+        s.mode = 1;
+        if !f(&mut s) {
+            done = true;
+        } else {
+            s.mode = 0;
+            for i in 0..8u32 {
+                if done {
+                    break;
+                }
+                if let Some((n, c)) = map.neighbor(s.loc, i)
+                    && !marked.contains(&(n.x, n.y))
+                {
+                    s.start = n;
+                    s.cell = c;
+                    s.dir = i;
+                    if f(&mut s) {
+                        marked.insert((n.x, n.y));
+                        if s.mode == 2 {
+                            done = true;
+                        } else {
+                            open.push_back(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    done
+}
+
+/// `CAiMap::FindLookLoc` (`look`) / `FindCoverLoc`: from the cell's centre toward the point (its direction handed
+/// back), the flood with `_find_look` (an open cell taken; a taken one from which the point is seen ends it) or
+/// `_find_cover` (an open cell taken; an opaque one squarely between -- its own closest direction to the point the
+/// step's -- ends it, the cell being tested found). The cell found and the direction; None when the centre is off the
+/// map or nothing is found.
+pub fn find_loc(map: &Map, loc: Loc, pos: [f32; 3], radius: i32, look: bool, action_offset: f32) -> Option<(Loc, u32)> {
+    let c = map.cell_center(loc, action_offset)?;
+    let d = [pos[0] - c[0], 0.0, pos[2] - c[2]];
+    let len = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    let d = if len != 0.0 {
+        let inv = 1.0 / len;
+        [d[0] * inv, 0.0, d[2] * inv]
+    } else {
+        d
+    };
+    let dir = crate::hide::closest_dir(d);
+    let mut found = loc;
+    let ok = flood_fill(map, loc, radius, &mut |s| {
+        if look {
+            match s.mode {
+                0 => open_cell(s.cell),
+                1 => {
+                    if can_see_line(map, s.loc, pos, action_offset) {
+                        s.mode = 2;
+                        found = s.loc;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            match s.mode {
+                0 => {
+                    if open_cell(s.cell) {
+                        true
+                    } else if opaque(s.cell) {
+                        if dir_delta(closest_dir_to(map, s.start, pos, action_offset), s.dir) == 0 {
+                            s.mode = 2;
+                            found = s.loc;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                1 => true,
+                _ => false,
+            }
+        }
+    });
+    ok.then_some((found, dir))
+}
+
+/// func_0055FA90: the side a found cell faces from its direction -- 2 when the cell ahead may be stepped on; else 1
+/// when the cell to the right (dir + 1) does not stop the eye, -1 when the one to the left (dir - 1) does not (the left
+/// tested last).
+pub fn side(map: &Map, loc: Loc, dir: u32) -> i32 {
+    let ahead = if dir < 8 { map.neighbor(loc, dir) } else { None };
+    if ahead.is_some_and(|(_, c)| crate::aimap::Map::traversable(c)) {
+        return 2;
+    }
+    let mut side = 2;
+    if let Some((_, c)) = map.neighbor(loc, (dir + 9) % 8)
+        && !opaque(c)
+    {
+        side = 1;
+    }
+    if let Some((_, c)) = map.neighbor(loc, (dir + 7) % 8)
+        && !opaque(c)
+    {
+        side = -1;
+    }
+    side
+}
+
+/// func_0055F7F0 (`look`) / func_0055F940: on the map of the SEAL's m_mapLocValid, the search and its side; `side`
+/// 2 when nothing is found (or no map). The cell found.
+pub fn search(maps: &AiMaps, here: Loc, pos: [f32; 3], radius: i32, look: bool) -> (Option<Loc>, i32) {
+    let Some(map) = maps.map(here.map) else { return (None, 2) };
+    match find_loc(map, here, pos, radius, look, maps.action_offset) {
+        Some((cell, dir)) => (Some(cell), side(map, cell, dir)),
+        None => (None, 2),
+    }
+}
+
+/// What the live Tick asks of its AI (the controller and its SEAL).
+pub trait Host {
+    /// the controller's stack's clock (m_stateStack.m_timer)
+    fn stack_timer(&self) -> f32;
+    /// func_0060A850: the target counts
+    fn target_valid(&self) -> bool;
+    /// m_6a8 & 0x200 (TargetHeld's bit)
+    fn held(&self) -> bool;
+    /// m_underfire.m_value
+    fn underfire(&self) -> Result<f32, String>;
+    /// the target's entity's m_posW
+    fn target_pos(&self) -> Result<[f32; 3], String>;
+    /// func_0055F7F0 (`look`) / func_0055F940 toward a point (radius 10): the cell and the side
+    fn search(&mut self, pos: [f32; 3], look: bool) -> Result<(Option<Loc>, i32), String>;
+    /// SetRoute(cell) (its SetAiMode(3) included on success)
+    fn set_route(&mut self, cell: Loc) -> Result<bool, String>;
+    fn set_ai_mode(&mut self, mode: u8) -> Result<(), String>;
+    /// SetDesiredStance(stance, delay, false): the body's m_desiredStance and the stance timer, only for prone or a held
+    /// target (the test is the host's, as the game's is inside the call)
+    fn set_desired_stance(&mut self, stance: i32, delay: f32) -> Result<(), String>;
+    /// the controller's m_stance
+    fn stance(&self) -> Result<i32, String>;
+    /// SetStance(stance)
+    fn set_stance(&mut self, stance: i32) -> Result<(), String>;
+    /// func_00570F90(speed)
+    fn speed(&mut self, speed: f32) -> Result<(), String>;
+    fn set_bit2(&mut self, b: bool) -> Result<(), String>;
+    /// SetSprayTimer(t)
+    fn spray(&mut self, t: f32) -> Result<(), String>;
+    /// func_005629B0: the path free
+    fn path_free(&mut self) -> Result<bool, String>;
+    /// the SEAL's m_desiredStance
+    fn desired_stance(&self) -> Result<i32, String>;
+    /// rand() on the game's stream
+    fn rand(&mut self) -> i32;
+}
+
+/// CAiSPursue's words live: CAiState's it uses and its own (m_timer, m_5c).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    pub m: Members,
+    pub phase_time: f32,
+    pub timer: f32,
+}
+
+impl Live {
+    /// The push's words: CAiState::Signal(SIGNAL_0)'s reset (phase 0, its clock 0, the flags clean), then AttackTick's
+    /// `m_timer = IsNavySeal() ? 5 : -1`, Bit16OnlyT's SetFlags(4, 2) and SetActive(true). CAiSPursue::OnSignal(0)
+    /// does nothing.
+    pub fn begin(navy: bool, bit16_only: bool) -> Live {
+        let mut l = Live { m: Members { active: true, ..Default::default() }, phase_time: 0.0, timer: if navy { 5.0 } else { -1.0 } };
+        if bit16_only {
+            l.m.flags = (l.m.flags | DIRTY) & !2 | 4;
+        }
+        l
+    }
+
+    fn set_look(&mut self, look: bool) {
+        let (set, clear) = if look { (PF_LOOK, PF_COVER) } else { (PF_COVER, PF_LOOK) };
+        self.m.flags |= DIRTY;
+        self.m.flags &= !clear;
+        self.m.flags |= set;
+    }
+
+    fn rfloat(h: &mut dyn Host, min: f32, range: f32) -> f32 {
+        let r = 4.656_613e-10_f32 * h.rand() as f32;
+        min + range * r
+    }
+
+    fn chance(h: &mut dyn Host, p: f32) -> bool {
+        Self::rfloat(h, 0.0, 1.0) <= p
+    }
+
+    /// `CAiSPursue::Tick` (OVL2 0x559930) on a host. Steps 5-7 (the search around the last known place: SetLookPosW's
+    /// frantic look, the scan, ClearLook, func_0060A5B0) refused by name: the AI's look is not carried live.
+    pub fn tick(&mut self, h: &mut dyn Host) -> Result<i32, String> {
+        // `return m_done = AI_DONE`: m_active left (the stack pops on the answer)
+        if !h.target_valid() {
+            return Ok(AI_DONE);
+        }
+        if self.timer != -1.0 && !(h.stack_timer() <= self.timer) {
+            return Ok(AI_DONE);
+        }
+        let mut step = self.m.phase;
+        let held = h.target_valid() && h.held();
+        match step {
+            0 => {
+                if self.m.flags & 6 != 0 {
+                    step = 1;
+                } else if h.underfire()? > 0.0 {
+                    step = 1;
+                    if self.m.flags & 6 == 0 {
+                        self.set_look(!held);
+                    }
+                } else {
+                    self.set_look(!held);
+                }
+            }
+            1 => {
+                h.set_desired_stance(STANCE_PRONE, 0.0)?;
+                let mut stance = h.stance()?;
+                let mut found = None;
+                if self.m.flags & 2 != 0 {
+                    let (c, s) = h.search(h.target_pos()?, true)?;
+                    found = c;
+                    self.m.m5c = s;
+                    h.set_bit2(true)?;
+                } else if self.m.flags & 4 != 0 {
+                    let (c, s) = h.search(h.target_pos()?, false)?;
+                    found = c;
+                    self.m.m5c = s;
+                    h.set_bit2(true)?;
+                    stance = 0;
+                    if Self::chance(h, 0.5) {
+                        let t = Self::rfloat(h, 0.25, 1.25);
+                        h.spray(t)?;
+                    }
+                }
+                if let Some(cell) = found
+                    && h.set_route(cell)?
+                {
+                    h.set_ai_mode(3)?;
+                    h.set_stance(stance)?;
+                    h.speed(1.0)?;
+                    step = 2;
+                }
+                if step != 2 {
+                    step = 4;
+                    self.m.time = WAIT_TIME + h.stack_timer();
+                    h.set_stance(1)?;
+                }
+            }
+            2 => {
+                if !h.path_free()? {
+                    h.set_ai_mode(3)?;
+                } else {
+                    h.spray(0.0)?;
+                    let s = if Self::chance(h, 0.5) { 1 } else { 0 };
+                    h.set_stance(s)?;
+                    step = 3;
+                }
+            }
+            3 => {
+                h.set_ai_mode(1)?;
+                if held {
+                    self.set_look(true);
+                    if (h.underfire()? > 0.0 && !(self.phase_time < 1.0)) || !(self.phase_time < COVER_TIME) {
+                        step = 1;
+                        self.set_look(false);
+                    }
+                } else if self.m.flags & 4 != 0 {
+                    if !(self.phase_time < LOOK_TIME) {
+                        step = 1;
+                        self.set_look(true);
+                    }
+                } else if self.m.flags & 2 != 0 {
+                    if h.desired_stance()? == STANCE_PRONE {
+                        h.set_desired_stance(self.m.m5c, 1.5)?;
+                        self.m.m5c = STANCE_PRONE;
+                        if !(self.phase_time < COVER_TIME) {
+                            step = 5;
+                        }
+                    }
+                } else {
+                    step = 0;
+                }
+            }
+            4 => {
+                h.set_desired_stance(STANCE_PRONE, 0.0)?;
+                if !(h.stack_timer() < self.m.time) {
+                    step = 5;
+                    self.set_look(true);
+                }
+            }
+            5..=7 => {
+                return Err(format!(
+                    "CAiSPursue::Tick step {step} (the search around the last known place): SetLookPosW(AIL_FRANTIC) / the scan / ClearLook -- the AI's look not carried live"
+                ));
+            }
+            _ => return Err("CAiSPursue::Tick: a step past 7".into()),
+        }
+        // CAiState::UpdatePhase
+        if step != self.m.phase {
+            self.phase_time = 0.0;
+            self.m.phase = step;
+        }
+        Ok(if self.m.active { AI_RUNNING } else { AI_DONE })
+    }
+
+    /// The stack's frame with the pursuit on top (CAiStateStack::Tick: its own stack is never pushed, so its Tick):
+    /// whether it is to be popped; else its step clock has run by dT (the stack's clock is the host's to run).
+    pub fn stack_tick(&mut self, dt: f32, h: &mut dyn Host) -> Result<bool, String> {
+        let r = if !self.m.active { AI_DONE } else { self.tick(h)? };
+        if r != AI_RUNNING {
+            return Ok(true);
+        }
+        self.phase_time += dt;
+        Ok(false)
+    }
+}

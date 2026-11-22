@@ -83,7 +83,7 @@ pub(crate) struct Live {
     pub attack_refused: std::collections::BTreeMap<usize, String>,
     /// (lane ai22) the TARGET pushes AttackTick made this frame (CanPushAiState allowed them): applied to the controllers
     /// after the sensing pass (`Free::target_push`), before the AIs' Ticks
-    pub target_pushes: Vec<usize>,
+    pub target_pushes: Vec<(usize, bool)>,
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
     /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
@@ -754,15 +754,12 @@ impl Live {
                 own_rec: None,
             };
             if sim::stack::can_push(kind, 0, st, &pi, || sim::stack::own_can_push(top, kind, pi.script))? {
-                if !target {
-                    return Err("the PURSUE push allowed: CAiSPursue's Begin/Tick not live".into());
-                }
-                // (lane ai22) PushAiState(TARGET, 0): the push's own words on the controller after this pass
-                // (`Free::target_push`); here the two signals' ClearGoal(GOAL_NONE) (SIGNAL_2 to the top, SIGNAL_0 to the
-                // target) on the goal the cone writes next
-                let g = i.goal.as_deref_mut().ok_or("the TARGET push's ClearGoal: the controller's goal not handed")?;
+                // (lane ai22) PushAiState(TARGET, 0) / (lane ai24) PushAiState(PURSUE, 0): the push's own words on the
+                // controller after this pass (`Free::target_push` / `Free::pursue_push`); here the two signals'
+                // ClearGoal(GOAL_NONE) (SIGNAL_2 to the top, SIGNAL_0 to the new state) on the goal the cone writes next
+                let g = i.goal.as_deref_mut().ok_or("the TARGET / PURSUE push's ClearGoal: the controller's goal not handed")?;
                 sim::goal::clear_goal(g, 0);
-                self.target_pushes.push(census);
+                self.target_pushes.push((census, target));
                 self.attack_counts_gate_push += 1;
             }
         }
