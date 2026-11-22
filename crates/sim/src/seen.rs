@@ -37,6 +37,9 @@ pub struct SeenIn {
     pub current: bool,
     /// Bit16(this) && NotBit17(this): sound 64 allowed
     pub sound64: bool,
+    /// the AI's target's aim bit (CAiTarget's word at 0x30, bit 0): func_0060A6A0 on the same target puts
+    /// it back as 0x800 -- it is the target's 0x800 when the AI took it (SetTarget), not on the line
+    pub aim_bit: Option<bool>,
 }
 
 /// What the body did and asks for.
@@ -56,8 +59,10 @@ pub struct SeenOut {
     pub event_reset: bool,
     /// the AI's target's OnSetVisible(seen)
     pub own_visible: Option<bool>,
-    /// func_0060A6A0(mine, &target) at the end
+    /// func_0060A6A0(mine, &target) at the end: the target the AI's own (the same entity: not changed),
+    /// its 0x800 then the aim bit's -- None when the aim bit was not given (`aim_refused`)
     pub own_update: bool,
+    pub aim_refused: bool,
     /// SetAiAware(level, 0, time): (3 SPECIFIC, -1 at once near and unaware / 0) or (1 DIRECTION, -1)
     pub aware: Option<(u32, f32)>,
     /// SetAiEvent(2, Rfloat(1, 3), &target's place): one draw
@@ -121,6 +126,7 @@ pub fn on_visible(r: &ReactIn, s: &SeenIn, chance: impl FnOnce() -> bool) -> See
         *f |= 0x200;
         o.aware = Some((3, aware));
         o.own_update = valid && s.current;
+        aim(&mut o, s);
     } else {
         if *f & 0x200 != 0 {
             if s.current && valid {
@@ -134,8 +140,21 @@ pub fn on_visible(r: &ReactIn, s: &SeenIn, chance: impl FnOnce() -> bool) -> See
         }
         *f &= !0x200;
         o.own_update = s.current;
+        aim(&mut o, s);
     }
     o
+}
+
+/// func_0060A6A0 on the AI's own target (the same entity): the target's 0x800 the aim bit's.
+fn aim(o: &mut SeenOut, s: &SeenIn) {
+    if !o.own_update {
+        return;
+    }
+    match s.aim_bit {
+        Some(true) => o.flags |= 0x800,
+        Some(false) => o.flags &= !0x800,
+        None => o.aim_refused = true,
+    }
 }
 
 /// CSealCtrl::OnSetTargetVisible's bits: 1 (2) fresh, 9 (0x200) visible.

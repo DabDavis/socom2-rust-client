@@ -30,6 +30,8 @@ fn seen_record() {
         // [flags, unk20, the 0x400 mark, 0x800], (agree, of); controls: target_delay ignored, the rush ignored
         let mut n = [[0usize; 2]; 4];
         let mut neg = [0usize; 2];
+        let mut aim_fed = 0usize;
+        let mut changed = 0usize;
         let mut first = vec![];
         let mut frame = 0usize;
         let mut by_react: std::collections::BTreeMap<String, usize> = Default::default();
@@ -65,6 +67,7 @@ fn seen_record() {
                             target_delay: hexf(x.get(6)?)?,
                             current: r.tg.ent == r.ent,
                             sound64: false,
+                            aim_bit: None,
                         };
                         Some((r, s))
                     })();
@@ -78,6 +81,12 @@ fn seen_record() {
                     let Some(u20) = after(&t, "u20").and_then(|x| hexf(x.first()?)) else { continue };
                     // bit 1 is the ray's (diNonVolCount: func_0060B120's walk; not on the line): taken
                     s.fresh = fl & 2 != 0;
+                    // the aim bit (m_aimBits, not traced) fed from the answer where func_0060A6A0 runs
+                    let probe = seen::on_visible(&r, &s, || false);
+                    if probe.own_update {
+                        s.aim_bit = Some(fl & 0x800 != 0);
+                        aim_fed += 1;
+                    }
                     let o = seen::on_visible(&r, &s, || false);
                     *by_react.entry(format!("{:?}", o.react)).or_default() += 1;
                     n[0][1] += 1;
@@ -89,6 +98,9 @@ fn seen_record() {
                     n[1][1] += 1;
                     if o.unk20.to_bits() == u20.to_bits() {
                         n[1][0] += 1;
+                    }
+                    if (r.flags ^ fl) & 0x300 != 0 {
+                        changed += 1;
                     }
                     if (r.flags ^ fl) & 0x400 != 0 {
                         n[2][1] += 1;
@@ -113,7 +125,7 @@ fn seen_record() {
             }
         }
         println!(
-            "{dir}: OnSetTargetVisible flags {}/{}, m_unk20 {}/{}, 0x400 changes {}/{}, 0x800 changes {}/{}; react {by_react:?}; controls: target_delay 0 {} differ, the rush flipped {} differ",
+            "{dir}: OnSetTargetVisible flags {}/{}, m_unk20 {}/{}, 0x400 changes {}/{}, 0x800 changes {}/{}; react {by_react:?}; controls: target_delay 0 {} differ, the rush flipped {} differ; the aim bit fed on {aim_fed}; flag 0x100 or 0x200 changed on {changed}",
             n[0][0], n[0][1], n[1][0], n[1][1], n[2][0], n[2][1], n[3][0], n[3][1], neg[0], neg[1]
         );
         for f in &first {

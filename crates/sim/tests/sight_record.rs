@@ -4,14 +4,15 @@
 //! cell, GetLightIntensity of kinds 4 and 3 over the world's lights) and EntityLight's answer
 //! (factor 3), the mission's AI parameters (`fg`: mission.rdr's ai_params), and the answer itself
 //! with every computable part computed (the target's speed, visibility and stance -- factors 1, 2, 4
-//! -- and the range taken from the line). SOCOM_SIGHT_RECS (default s11-meet{C,D}, sn-meet{C,D}).
+//! -- and the range taken from the line). SOCOM_SIGHT_RECS (default s11-meet{C,D}, sn-meet{C,D}, sn2-meet6{E,F} -- the last with the target's m_mapLoc, place
+//! and stance: `tm`).
 mod common;
 use sim::{aimap, sight, vis};
 
 fn recs() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     std::env::var("SOCOM_SIGHT_RECS").unwrap_or_else(|_| {
-        [format!("{home}/.cache/socom-ai/s11-meetC"), format!("{home}/.cache/socom-ai/s11-meetD"), format!("{home}/.cache/socom-sense/sn-meetC"), format!("{home}/.cache/socom-sense/sn-meetD")].join(":")
+        [format!("{home}/.cache/socom-ai/s11-meetC"), format!("{home}/.cache/socom-ai/s11-meetD"), format!("{home}/.cache/socom-sense/sn-meetC"), format!("{home}/.cache/socom-sense/sn-meetD"), format!("{home}/.cache/socom-sense/sn2-meet6E"), format!("{home}/.cache/socom-sense/sn2-meet6F")].join(":")
     })
 }
 
