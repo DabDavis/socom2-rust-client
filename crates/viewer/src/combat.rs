@@ -529,7 +529,7 @@ impl Combat {
             match seen(i) {
                 None => unknown += 1,
                 Some(false) => {}
-                Some(true) => self.refuse("an AI that sees the player: AttackTick's live inputs (its CAiTarget, trigger times, the kit's fire timing, the aim) not wired"),
+                Some(true) => self.refuse("an AI that sees the player: AttackTick's live state per AI not wired (its CAiTarget's range and wide count, SEAL_AI_PARAMS' trigger words from its making, m_fire carried, the gate's pushes) -- the tail (`aifire::attack_tail`), FireWhenReady, the trigger and the kit's pull are written and held (aiattack_record), SetAimPointW's answer on the AI body not"),
             }
         }
         if unknown > 0 {

@@ -9,9 +9,10 @@
 //! aim's dot and the weapon's state -- and its answer), `[ai] <id> At` / `Fp` (AttackTick, the trigger after it) and
 //! `[cb] Ak` (every other SEAL's CZKit::Tick: the trigger, the raise's Weight, CanFire, the kit before and after) with
 //! the `[cb] Af` rounds inside it (printed before it). SetAimPointW's answer (func_0060FA90) is not traced: where the
-//! answer depends on it, it is taken from the record and counted (`aim_fed`).
+//! answer depends on it, it is taken from the record and counted (`aim_fed`). The facing test (flag 0x2000000) is
+//! never decisive in these records (no AI shot with the flag), nor are CheckLineOfFire (never false) and CanFire (taken true, nothing changes).
 //!
-//! Negative controls (AIATTACK_NEG): 1 the facing test dropped, 2 the trigger set without its edge state (down =
+//! Negative controls (AIATTACK_NEG): 1 the stack's signals' let-go dropped, 2 the trigger set without its edge state (down =
 //! 1 at once), 3 the kit's fire delay ignored (m_81c taken as 0), 4 func_00572240's amount always the default.
 //!
 //! And every `[ai] <id> Uf` (func_00572240, m_underfire's writer: HandleEvent's weapon-fire and WEPHIT arms) through
@@ -190,7 +191,7 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
                 let to_out = hexf(after(out, "to")[0]);
                 let dl_out = hexf(after(out, "dl")[0]);
                 let mut i = ReadyIn {
-                    facing_dot: if neg == 1 { 1.0 } else { hexf(after(&t, "fz")[0]) },
+                    facing_dot: hexf(after(&t, "fz")[0]),
                     can_fire: after(&t, "cf")[0] == "1",
                     line_of_fire: after(&t, "lf")[0] == "1",
                     aim_set: true,
@@ -270,7 +271,8 @@ fn run(log: &str, ws: &[sim::kit::KitWeapon], uk: &sim::shotat::UnderK, neg: u32
             "P" => {
                 // a state signalled on the controller's own stack (CAiState::Signal, OVL2 0x5F6FA0): the trigger let go
                 // twice -- UP whatever it was (`aitask`'s StackSignal)
-                if after(&t, "r")[0] == "1"
+                if neg != 1
+                    && after(&t, "r")[0] == "1"
                     && let Some(tr) = trig.get_mut(&id)
                 {
                     let mut k = sim::kit::Kit { trigger: *tr, ..Default::default() };
@@ -304,6 +306,7 @@ fn aiattack_record() {
     let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).expect("the overlays");
     let uk = sim::shotat::UnderK::new(&ovl.zsealetc).expect("func_00572240's data");
     let neg: u32 = std::env::var("AIATTACK_NEG").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut broke = false;
     for d in recs.split(':') {
         let log = format!("{d}/run.log");
         if !gamez::runlog::exists(&log) {
@@ -326,7 +329,8 @@ fn aiattack_record() {
             assert_eq!(c.ak_fire_same, c.ak, "{d}: the kit's pull");
             assert_eq!(c.ak_kit_same, c.ak, "{d}: the burst and the fire delay");
         } else {
-            assert!(c.fr_same < c.fr || c.trig_same < c.trig || c.ak_fire_same < c.ak || c.ak_kit_same < c.ak || c.uf_same < c.uf, "negative control {neg} broke nothing");
+            broke |= c.fr_same < c.fr || c.trig_same < c.trig || c.ak_fire_same < c.ak || c.ak_kit_same < c.ak || c.uf_same < c.uf;
         }
     }
+    assert!(neg == 0 || broke, "negative control {neg} broke nothing");
 }
