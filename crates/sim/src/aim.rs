@@ -395,7 +395,7 @@ impl Aim {
                 return Ok(());
             }
         };
-        let id = crate::pose::named(parts, name).ok_or("the gear part's name")?;
+        let id = crate::pose::named(parts, name).ok_or("AimWeapon: the gear part's name")?;
         let (_, q) = parts.part_in_space(vu0, id, None)?;
         self.dir = vu0.apply(&Quat(q), [1.0, 0.0, 0.0]).ok_or("CQuat::Apply")?;
         Ok(())
@@ -423,6 +423,13 @@ impl Aim {
                 .and_then(|i| parts.parts[i].as_ref())
                 .is_some_and(|p| rh.is_some_and(|h| p.parent == h as i32))
         };
+        // GetNodePos(null) answers false: with neither node (an unarmed SEAL's gear part has none -- GetFirepointNode
+        // answers the part's null node) both positions stay as they were, whatever the fire class
+        if aim.is_none() && fire.is_none() {
+            self.aimpt = false;
+            self.firept = false;
+            return Ok(());
+        }
         let fc = match fc {
             0 if in_hand("rifle") => 1,
             0 if in_hand("pistol") => 2,

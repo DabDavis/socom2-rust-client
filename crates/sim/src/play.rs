@@ -2379,6 +2379,11 @@ impl Setup {
         let mut ids = gamez::chars::BodyIds::default();
         let mut named: Vec<(i32, Vec<u8>)> = vec![];
         for (id, _, name) in &rec.parts {
+            // (lane aibody3) a part with no node has no name: an unarmed SEAL's rifle and pistol slots (its kit took no
+            // item, so FirstFrame hung no model there) -- the ids' reserved top slots, named below
+            if name.is_empty() {
+                continue;
+            }
             if ids.part(name.as_bytes()) != *id {
                 return Err(format!("the part {name}'s id"));
             }
