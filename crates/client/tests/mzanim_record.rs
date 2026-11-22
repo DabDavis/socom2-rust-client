@@ -175,7 +175,7 @@ fn run(dir: &std::path::Path, shift: bool, stale: bool) -> Option<Run> {
         ptex: (0, 0, 0, None),
     };
     // lane pworld7: each frame's `[ms] P` list (one a RenderWorld, in the frames' order)
-    let plists: Vec<Vec<String>> = std::fs::read(&log)
+    let plists: Vec<Vec<String>> = gamez::runlog::read(&log)
         .map(|b| {
             String::from_utf8_lossy(&b)
                 .lines()

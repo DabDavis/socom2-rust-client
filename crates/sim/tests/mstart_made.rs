@@ -36,7 +36,7 @@ fn mstart_made() {
         return;
     };
     let Ok(log) = std::fs::read_to_string(format!("{rec}/run.log")).or_else(|_| {
-        std::fs::read(format!("{rec}/run.log")).map(|b| String::from_utf8_lossy(&b).into_owned())
+        gamez::runlog::read(format!("{rec}/run.log")).map(|b| String::from_utf8_lossy(&b).into_owned())
     }) else {
         assert!(std::env::var("SIM_ALLOW_SKIP").as_deref() == Ok("1"), "mstart_made: no {rec}/run.log");
         return;
