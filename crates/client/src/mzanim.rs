@@ -278,6 +278,10 @@ pub struct RecFrame {
     /// signal rises on release; rec23s: the cross 1, 2 ... 2, then 3 at the walk m51bs stops) --
     /// CZHudMissionCams::HudTick's skip.
     pub cross_rising: bool,
+    /// Lane pworld8: whether the walk's frame ticked the app camera (`[sim] Ac`, CAppCamera::Tick under
+    /// `func_00299C00`: PLAT_SIM_TRACE=1) -- the last `[sim] F` before the walk's `[ms] Wt` and an Ac after it;
+    /// `None`: no `[sim] F` traced.
+    pub cam_ticked: Option<bool>,
     /// The record's command type names (`[fe] C`'s fifth word) and its callers' names (`[ms] Zn`),
     /// gathered into the first walk.
     pub cmd_names: BTreeMap<u16, String>,
@@ -996,6 +1000,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 cur.rand_v.push(w[4].parse().unwrap_or(-1));
                 cur.rand_at.push(cur.lines.len());
             }
+        } else if started && l.starts_with("[sim] F ") {
+            cur.cam_ticked = Some(false);
+        } else if started && l.starts_with("[sim] Ac ") {
+            cur.cam_ticked = Some(true);
         } else if started && let Some(r) = l.strip_prefix("[sim] I ") {
             if r.as_bytes().get(9) == Some(&b'3') {
                 cur.cross_rising = true;
@@ -1663,6 +1671,7 @@ pub struct MHost<'a> {
     pub mpeg: Option<&'a mut crate::mzfree::Mpeg>,
     /// Lane pworld7: TRUE_COLOR_SCALE's lens colours and MESSAGE's queue (`None`: the commands fed or refused).
     pub lens: Option<&'a mut crate::mzfree::Lens>,
+    pub film: Option<&'a mut crate::mzfree::Film>,
     pub rand_used: BTreeMap<usize, usize>,
     /// Lane M16: the stream's state after the run's seed (`Mission::seed`).
     pub seed: Option<u64>,
@@ -2517,6 +2526,13 @@ impl Host for MHost<'_> {
             // the game's state this side does not keep: taken as passing (counted)
             let Some(a) = z.cur_anim else { return };
             let id = z.name(a, z.anims[a].seq[pc + 4] as usize).map(<[u8]>::to_vec);
+            if self.free.is_some() && self.film.is_some() {
+                // lane pworld8: PlayCamera with no record (mzfree::Film)
+                if let Err(e) = self.film_play(z, id) {
+                    z.refused.get_or_insert(e);
+                }
+                return;
+            }
             match id.and_then(|id| self.missioncams.iter().find(|c| c.0 == id)) {
                 Some(c) if self.hud_cam.is_none() => {
                     if let Some(anim) = &c.1 {
@@ -2704,12 +2720,15 @@ impl Host for MHost<'_> {
                 }
             };
         }
-        if (ty == 0x24 || ty == 0x37) && self.lens.is_some() && !self.feeds(z, ty) {
+        if (ty == 0x24 || ty == 0x37 || ty == 0x23) && self.lens.is_some() && !self.feeds(z, ty) {
             // lane pworld7: TRUE_COLOR_SCALE (func_002642F0) and MESSAGE (zAnimMessageTick)
             let a = z.cur_anim?;
             let b = &z.anims[a].seq;
             let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
-            let r = if ty == 0x24 {
+            let r = if ty == 0x23 {
+                // lane pworld8: SCALE_COLOR (func_00264580)
+                self.lens.as_mut().unwrap().scale_color(&rec)
+            } else if ty == 0x24 {
                 let timer = z.cmd_timer();
                 self.lens.as_mut().unwrap().true_color_scale(&rec, timer, dt)
             } else {
@@ -2729,6 +2748,21 @@ impl Host for MHost<'_> {
             // path (timeless: the dT untouched); what they do to theWaterRippleManager is client::tick::Ripples'
             self.stats.ripple_cmds += 1;
             return Some(true);
+        }
+        if let Some(k) = self.film.as_ref().and_then(|f| f.ids.iter().position(|i| *i == Some(ty)))
+            && !self.feeds(z, ty)
+        {
+            // lane pworld8: DYNAMICS_RELEASE/ACQUIRE_CAMERA, SET/GET_CAMERA_REGION_TEST (mzfree::Film)
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            return match self.film.as_mut().unwrap().cmd(k, &rec) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    Some(false)
+                }
+            };
         }
         if self.campar.as_ref().is_some_and(|c| c.id == ty) && !self.feeds(z, ty) {
             // lane pworld6: CAMERA_PARAMS (CCamera::CmdTickParams) on the world camera
@@ -3078,6 +3112,9 @@ pub struct Mission {
     pub mpeg: Option<crate::mzfree::Mpeg>,
     /// Lane pworld7: TRUE_COLOR_SCALE and MESSAGE computed in both walks (`mzfree::Lens`); `None`, fed/refused.
     pub lens: Option<crate::mzfree::Lens>,
+    /// Lane pworld8: the camera's switches (both walks) and the mission's films (the free walk), `mzfree::Film`; `None`:
+    /// fed/refused.
+    pub film: Option<crate::mzfree::Film>,
     pub player_inside: bool,
     pub player_alt: Option<([f32; 3], bool)>,
     pub istats: IStats,
@@ -3256,6 +3293,7 @@ impl Mission {
             campar: None,
             mpeg: None,
             lens: None,
+            film: None,
             player_inside: false,
             player_alt: None,
             istats: IStats::default(),
@@ -3338,6 +3376,7 @@ impl Mission {
             campar: None,
             mpeg: None,
             lens: None,
+            film: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3475,7 +3514,33 @@ impl Mission {
         // record's stop, as the game's acts are here -- and holds three frames (m_pause_for_frame);
         // the held frames counted down; else the camera cleared once its anim no longer runs
         // (MZ_NC=mcamnoskip: the skip's hold not kept -- a negative control)
-        if let Some(n) = &self.hud_cam {
+        // lane pworld8: the camera's switch commands by the walk's names
+        let film_ids = crate::mzfree::FILM_CMDS.map(|n| self.cmd_names.iter().find(|x| x.1 == n).map(|x| *x.0));
+        if let Some(f) = self.film.as_mut() {
+            f.ids = film_ids;
+        }
+        // lane pworld8: the free walk's HudTick (mzfree::Film) -- the skip's stop made once the host is up
+        let mut film_stop: Option<Vec<u8>> = None;
+        if self.free.is_some()
+            && let (Some(f), Some(n)) = (self.film.as_mut(), self.hud_cam.clone())
+        {
+            let running = !self.z.task_anims(&String::from_utf8_lossy(&n)).is_empty();
+            match f.hud_tick(running) {
+                Some(true) => film_stop = Some(n),
+                Some(false) => {
+                    self.hud_cam = None;
+                    self.istats.mcam_cleared += 1;
+                    // CleanupCamera's ReleaseLensFx(1) with no hold left: RestoreLensFx, the lens colours reset,
+                    // func_002709B0 on the three lens anims, the first-person lens anim stopped -- not written: the
+                    // lens state unknown from here (TRUE_COLOR_SCALE / MESSAGE refused after)
+                    self.lens = None;
+                    if let Some(fr) = self.free.as_mut() {
+                        *fr.refused.entry("CleanupCamera: ReleaseLensFx(1)'s lens anims (RestoreLensFx, func_002709B0) not written: the lens state dropped".into()).or_default() += 1;
+                    }
+                }
+                None => {}
+            }
+        } else if let Some(n) = &self.hud_cam {
             if rec.cross_rising && !crate::particles::nc("mcamnoskip") {
                 self.hud_pause = 3;
                 self.istats.mcam_skips += 1;
@@ -3621,7 +3686,16 @@ impl Mission {
             campar: self.campar.as_mut(),
             mpeg: self.mpeg.as_mut(),
             lens: self.lens.as_mut(),
+            film: self.film.as_mut(),
         };
+        // lane pworld8: HudTick's skip (the last frame's: func_002707C0 on the camera's anim -- its cleanup sequence
+        // runs, the anims it called with stop-on-exit stopped: otc_init's DYNAMICS_ACQUIRE_CAMERA)
+        if let Some(n) = film_stop {
+            for a in self.z.task_anims(&String::from_utf8_lossy(&n)) {
+                self.z.stop(&mut host, a);
+                *host.stats.stopped.entry(String::from_utf8_lossy(&n).into_owned()).or_default() += 1;
+            }
+        }
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
             for (n, v) in vs {

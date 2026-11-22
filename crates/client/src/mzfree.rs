@@ -358,6 +358,12 @@ impl crate::mzanim::Mission {
         self.free = Some(Free { seals, pending, ..Default::default() });
     }
 
+    /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
+    /// dynamics are released: the view then).
+    pub fn walk_camera(&self) -> Option<[f32; 16]> {
+        self.nodes.named.get(&b"camera"[..]).copied()
+    }
+
     /// One walk with no record at `dt` (the scheduler's), the camera `cam` (the node universe's, the last frame's).
     /// `Err` only where the walk itself cannot go on.
     pub fn tick_free(&mut self, tree: &mut gamez::node::Node, assets: &mut gamez::world::Assets, dt: f32, cam: Option<[f32; 16]>) -> Result<(), String> {
@@ -460,11 +466,126 @@ pub struct Lens {
     pub messages: Vec<Message>,
     /// TRUE_COLOR_SCALE ticks run
     pub ticks: usize,
+    /// Lane pworld8: SCALE_COLOR's writes (vis_vu.cpp's statics): `CVisual::m_lightTint`, `m_lightTintTarget`,
+    /// `m_lightTintRate` (the particles' Draw functions read the tint), the tint switch (data_004B4A68) and its time
+    /// (data_004B4A78); the commands run
+    pub tint: [[f32; 4]; 4],
+    pub tint_target: [[f32; 4]; 4],
+    pub tint_rate: [[f32; 4]; 4],
+    pub tint_on: bool,
+    pub tint_time: f32,
+    pub scale_ticks: usize,
 }
 
 impl Default for Lens {
     fn default() -> Self {
-        Lens { color: [[1.0, 1.0, 1.0, 0.0]; 4], messages: vec![], ticks: 0 }
+        Lens {
+            color: [[1.0, 1.0, 1.0, 0.0]; 4],
+            messages: vec![],
+            ticks: 0,
+            tint: [[0.33, 0.33, 0.33, 0.0]; 4],
+            tint_target: [[0.33, 0.33, 0.33, 0.0]; 4],
+            tint_rate: [[1.0, 1.0, 1.0, 0.0]; 4],
+            tint_on: false,
+            tint_time: 0.0,
+            scale_ticks: 0,
+        }
+    }
+}
+
+impl Lens {
+    /// Lane pworld8: SCALE_COLOR (zanim_cmd_tick.cpp's func_00264580, timeless: true, the dT untouched) on its record
+    /// (`zanim_cmd_scalecolor`: the channels byte 4, the colour at 8, the scale -- SetLightTint(s)' time -- at 0x18):
+    /// every channel (flag 0x10, CVisual::SetLightTints) or each whose bit 0-3 is set (SetLightTint).
+    pub fn scale_color(&mut self, rec: &[u8]) -> Result<bool, String> {
+        let ch = *rec.get(4).ok_or("SCALE_COLOR: a short record")?;
+        let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"));
+        let color = [f(8)?, f(12)?, f(16)?, f(20)?];
+        let time = f(24)?;
+        self.scale_ticks += 1;
+        if ch & 0x10 != 0 {
+            self.set_light_tints(color, time);
+        } else {
+            for i in 0..4 {
+                if ch & (1 << i) != 0 {
+                    self.set_light_tint(color, i, time);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The colour's rgb to a third, its alpha thrice (`1.0f / 0.33f` folded in f32).
+    fn tint_of(color: [f32; 4]) -> [f32; 4] {
+        [color[0] * 0.33, color[1] * 0.33, color[2] * 0.33, color[3] * (1.0f32 / 0.33f32)]
+    }
+
+    /// CVisual::SetLightTints (0x3B78D0): at once for no time, else each target the colour and each rate the step
+    /// from the tint over the time.
+    pub fn set_light_tints(&mut self, color: [f32; 4], time: f32) {
+        self.tint_on = true;
+        self.tint_time = time;
+        let c = Self::tint_of(color);
+        if time == 0.0 {
+            self.tint_target = [c; 4];
+            self.tint = [c; 4];
+        } else {
+            let inv = 1.0 / time;
+            for i in 0..4 {
+                self.tint_target[i] = c;
+                self.tint_rate[i] = std::array::from_fn(|k| (c[k] - self.tint[i][k]) * inv);
+            }
+        }
+    }
+
+    /// CVisual::SetLightTint (0x3B76B0): one channel likewise (the rate's `* (1.0f / time)`).
+    pub fn set_light_tint(&mut self, color: [f32; 4], i: usize, time: f32) {
+        self.tint_on = true;
+        self.tint_time = time;
+        let c = Self::tint_of(color);
+        self.tint_target[i] = c;
+        if time == 0.0 {
+            self.tint[i] = c;
+        } else {
+            self.tint_rate[i] = std::array::from_fn(|k| (c[k] - self.tint[i][k]) * (1.0 / time));
+        }
+    }
+
+    /// CVisual::UpdateLightTints' tint half (the frame's, `dT`): while the switch is up and a target or a tint is off
+    /// the default, the tints stepped by their rates, set to their targets once the time runs out. (The lens
+    /// colours' product, `m_lensScale`, is [`Lens::lens_scale`].)
+    pub fn update_light_tints(&mut self, dt: f32) {
+        if !self.tint_on {
+            return;
+        }
+        let def = [0.33f32, 0.33, 0.33, 0.0];
+        self.tint_on = self.tint_target.iter().any(|t| *t != def) || self.tint.iter().any(|t| *t != def);
+        if self.tint_on {
+            self.tint_time -= dt;
+            for k in 0..4 {
+                let step: [f32; 4] = std::array::from_fn(|c| self.tint_rate[k][c] * dt);
+                for c in 0..4 {
+                    self.tint[k][c] += step[c];
+                }
+            }
+            if self.tint_time <= 0.0 {
+                self.tint_time = 0.0;
+                self.tint = self.tint_target;
+            }
+        }
+    }
+
+    /// UpdateLightTints' lens half: `m_lensScale` -- the lens colours' rgb multiplied, their alphas summed, plus 0.5.
+    pub fn lens_scale(&self) -> [f32; 4] {
+        let mut s = self.color[0];
+        for c in &self.color[1..] {
+            s[0] *= c[0];
+            s[1] *= c[1];
+            s[2] *= c[2];
+            s[3] += c[3];
+        }
+        s[3] += 0.5;
+        s
     }
 }
 
@@ -577,5 +698,232 @@ impl Lens {
         };
         self.messages.push(Message { text, centered: b[11] != 0, scale: f32::from_le_bytes(b[12..16].try_into().unwrap()) });
         Ok(true)
+    }
+}
+
+/// Lane pworld8: the camera's switches and the mission's films, computed (`Mission::film`; `None`: fed or refused).
+///
+/// **Both walks**: DYNAMICS_RELEASE_CAMERA / DYNAMICS_ACQUIRE_CAMERA (zcam_main.cpp's CmdTickControlSwitch: the
+/// command's `_camera_control_cmd` -- release the byte 4's bit 0, acquire its bit 1, MW's bit-fields from the low bit
+/// -- clears or sets the static `CCamera::m_dynamics_controlled`, OVL1 0x3DE200, the image's 1 to begin with;
+/// CAppCamera::Tick runs only while it is set, `func_00299C00`), SET_CAMERA_REGION_TEST (CmdTickSetRegions: the byte
+/// 4's bit 0 sets `m_do_region_test`, 0x3DE208, the image's 0) and GET_CAMERA_REGION_TEST (its answer) -- each
+/// timeless, done at once.
+///
+/// **The free walk only**: CZHudMissionCams (hud_missioncams.cpp) as the walk drives it. HUD_TRIGGER_MISSION_CAM's
+/// Begin calls PlayCamera(identifier): refused by the game while a camera plays, with the HUD owner (offline the
+/// player) not alive (`m_socom2_e1_4`), the `mission_abort` valve at 1 or 2, or the score pop-up up (offline never:
+/// hudTickScorePopup opens it only in a network game); else the camera's anim refreshed and activated
+/// (`Refresh(false)`, `ActivateArg(0, 0)`), the weapons' tick / the AI / the controllers switched off
+/// (`CSealCtrl::SetEnabled(false)`: data_003DF1B0, the image's 1), the camera's zoom kept and set to 1 and the lens
+/// effects held (`cam_hold`, the caller's camera), the menu state kept and set to 5 (stateFullScreenMapAnim).
+/// HudTick (after the frame: here before the next walk) -- the cross KEY_RISING with the owner's input on stops the
+/// anim and holds three frames; the held frames counted down; else once the anim no longer runs CleanupCamera: the
+/// AI and controllers on, the menu state given back, the zoom given back and ReleaseLensFx(1) (`cam_hold`), the
+/// player's pad flushed (func_00592CA0: Flush, then the buttons 9, 8, 6, 7 KEY_UP -- `pad_flush`).
+/// Not modelled, said: the letterbox and its strings, the HUD off/on, the master volume, the film's music, the
+/// dialogue voices, the heartbeat sensor, the rumble, the recogniser, the core state's skipped swaps; the night
+/// mission's lens swap (refused where it would act: a player zoom state not unknown on a night mission is not
+/// kept here -- `lens_swap` refused).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Film {
+    /// the four command ids (release, acquire, set region test, get region test) by the walk's names
+    pub ids: [Option<u16>; 4],
+    /// `CCamera::m_dynamics_controlled`
+    pub dynamics: bool,
+    /// `CCamera::m_do_region_test`
+    pub region_test: bool,
+    /// the four commands' ticks
+    pub ticks: [usize; 4],
+    /// `CSealCtrl::SetEnabled`'s switch (data_003DF1B0) and the AI's (`CSealCtrlAi::SetAiEnabled`)
+    pub ctrl_switch: bool,
+    pub ai_enabled: bool,
+    /// the player's menu state: the caller's before the walk, the films' after it
+    pub menu: i32,
+    /// `m_lastmenustate`
+    pub last_menu: i32,
+    /// the caller's: the HUD owner's controller's `m_input_enabled`, this frame's cross KEY_RISING, the owner alive
+    pub input_enabled: bool,
+    pub cross_rising: bool,
+    pub owner_alive: Option<bool>,
+    /// the world's `m_night_mission` and the HUD owner's `m_zoomstate` (-1 ZOOMSTATE_UNKNOWN), the caller's
+    pub night: Option<bool>,
+    pub zoom_state: Option<i32>,
+    /// `m_pause_for_frame`
+    pub pause_for_frame: u8,
+    /// the camera's hold (true: PlayCamera's SetZoom(1) / HoldLensFx(1); false: CleanupCamera's zoom back /
+    /// ReleaseLensFx(1)), in order, for the caller's camera
+    pub cam_hold: Vec<bool>,
+    /// func_00592CA0 due on the player's pad
+    pub pad_flush: bool,
+    /// PlayCamera's films played (the anim's name), skips, clean-ups, refusals by the game's rule
+    pub played: Vec<String>,
+    pub skips: usize,
+    pub cleanups: usize,
+    pub refused_by_game: usize,
+}
+
+impl Default for Film {
+    fn default() -> Self {
+        Film {
+            ids: [None; 4],
+            dynamics: true,
+            region_test: false,
+            ticks: [0; 4],
+            ctrl_switch: true,
+            ai_enabled: true,
+            menu: 0,
+            last_menu: 0,
+            input_enabled: true,
+            cross_rising: false,
+            owner_alive: None,
+            night: None,
+            zoom_state: None,
+            pause_for_frame: 0,
+            cam_hold: vec![],
+            pad_flush: false,
+            played: vec![],
+            skips: 0,
+            cleanups: 0,
+            refused_by_game: 0,
+        }
+    }
+}
+
+/// The names of [`Film::ids`]' commands, in order.
+pub const FILM_CMDS: [&str; 4] = ["DYNAMICS_RELEASE_CAMERA", "DYNAMICS_ACQUIRE_CAMERA", "SET_CAMERA_REGION_TEST", "GET_CAMERA_REGION_TEST"];
+
+impl Film {
+    /// One of the camera's switch commands (`k` its place in [`FILM_CMDS`]) on its record `rec`: its answer.
+    pub fn cmd(&mut self, k: usize, rec: &[u8]) -> Result<bool, String> {
+        let b = *rec.get(4).ok_or_else(|| format!("{}: a short record", FILM_CMDS[k]))?;
+        self.ticks[k] += 1;
+        Ok(match k {
+            // CmdTickControlSwitch: release, else acquire (a record with neither changes nothing)
+            // MZ_NC=filmnoswitch: the switch never changed (a negative control)
+            0 | 1 if crate::particles::nc("filmnoswitch") => true,
+            0 | 1 => {
+                if b & 1 != 0 {
+                    self.dynamics = false;
+                } else if b & 2 != 0 {
+                    self.dynamics = true;
+                }
+                true
+            }
+            2 => {
+                self.region_test = b & 1 != 0;
+                true
+            }
+            _ => self.region_test,
+        })
+    }
+
+    /// PlayCamera's tests before its anim is activated (`playing` a camera already up, `abort` the `mission_abort`
+    /// valve's value): whether it goes on. `Err` where the game's state is not known here.
+    pub fn may_play(&mut self, playing: bool, abort: Option<u16>) -> Result<bool, String> {
+        if playing {
+            return Ok(false);
+        }
+        let alive = self.owner_alive.ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
+        let go = alive && !matches!(abort, Some(1 | 2));
+        if !go {
+            self.refused_by_game += 1;
+            return Ok(false);
+        }
+        // the lens swap after the anim's activation: on a night mission with the owner's zoom state known,
+        // Apply_LensEffects(false) and CameraZoom::SetLensFx(1) (LensFxAnim(1) activated) -- and at CleanupCamera
+        // ReleaseLensFx(1)'s RestoreLensFx, the lens colours, the lens anims' restarts: not written
+        let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
+        let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
+        if night && zs != -1 {
+            return Err(format!("PlayCamera: the night mission's lens swap (zoom state {zs}: SetLensFx(1), HoldLensFx(1) on the lens anims, ReleaseLensFx(1) at the clean-up) not written"));
+        }
+        if zs > 1 {
+            return Err(format!("PlayCamera: a zoom state's lens effect up (zoom state {zs}): HoldLensFx(1)'s stop of its anim not written"));
+        }
+        Ok(true)
+    }
+
+    /// PlayCamera after its anim is activated: the switches off, the camera held, the menu state kept and set to 5.
+    pub fn play(&mut self, anim: &[u8]) {
+        self.played.push(String::from_utf8_lossy(anim).into_owned());
+        self.pause_for_frame = 0;
+        self.ai_enabled = false;
+        self.ctrl_switch = false;
+        self.cam_hold.push(true);
+        self.last_menu = self.menu;
+        self.menu = 5;
+    }
+
+    /// HudTick while a camera plays (`running`: its anim still on the scheduler): `Some(true)` the anim to be stopped
+    /// (the skip), `Some(false)` the camera cleaned up (CleanupCamera run here), `None` nothing.
+    pub fn hud_tick(&mut self, running: bool) -> Option<bool> {
+        let mut stop = None;
+        if self.cross_rising && self.input_enabled {
+            stop = Some(true);
+            self.skips += 1;
+            self.pause_for_frame = 3;
+        }
+        if self.pause_for_frame > 0 {
+            self.pause_for_frame -= 1;
+            return stop;
+        }
+        // (a skip this frame sets three held frames first: the clean-up is not reached the same tick)
+        if !running {
+            self.cleanup();
+            return Some(false);
+        }
+        stop
+    }
+
+    /// CleanupCamera's state.
+    fn cleanup(&mut self) {
+        self.ai_enabled = true;
+        self.ctrl_switch = true;
+        self.menu = self.last_menu;
+        self.cam_hold.push(false);
+        self.pad_flush = true;
+        self.cleanups += 1;
+    }
+}
+
+impl MHost<'_> {
+    /// Lane pworld8: CZHudMissionCams::PlayCamera(identifier) with no record (HUD_TRIGGER_MISSION_CAM's Begin): the
+    /// camera by its identifier (GetMissionCamByIdentifier: the list's first equal), the game's tests, its anim
+    /// refreshed and activated, then [`Film::play`].
+    pub(crate) fn film_play(&mut self, z: &mut Zanim, id: Option<Vec<u8>>) -> Result<(), String> {
+        let Some(cam) = id.and_then(|id| self.missioncams.iter().find(|c| c.0 == id).cloned()) else {
+            self.mcam.2 += 1;
+            return Ok(());
+        };
+        let abort = z.valve_by_name(b"mission_abort").map(|v| z.valves[v].value);
+        let film = self.film.as_deref_mut().ok_or("no film state")?;
+        if !film.may_play(self.hud_cam.is_some(), abort)? {
+            self.mcam.1 += 1;
+            return Ok(());
+        }
+        // a camera with no ON_CALL_ANIMATION: CMissionCam's m_anim null -- PlayCamera returns
+        let Some(name) = cam.1 else { return Ok(()) };
+        let Some(a) = z.get_anim(&name) else { return Err(format!("PlayCamera: the camera's anim {} not loaded", String::from_utf8_lossy(&name))) };
+        z.refresh_anim(self, a);
+        if z.activate(self, a, None).is_none() {
+            return Ok(());
+        }
+        self.hud_cam = Some(name.clone());
+        self.mcam.0 += 1;
+        self.film.as_deref_mut().unwrap().play(&name);
+        // CameraZoom::HoldLensFx(1) (thezoom.cpp): the hold taken (the caller's camera: `cam_hold`), SeeFarther(false),
+        // the first-person lens anim (data_00408CA0[lens_fx_first_person]: to_first_person_lens_fx, as rec23s' walk
+        // after m51bs shows) activated when not running, ResetLensColorsOnly (the lens colours white, no alpha; the
+        // light maps' tints: the renderer's, not kept)
+        if let Some(fp) = z.get_anim(b"to_first_person_lens_fx")
+            && z.task_anims("to_first_person_lens_fx").is_empty()
+        {
+            z.activate(self, fp, None);
+        }
+        if let Some(l) = self.lens.as_deref_mut() {
+            l.color = Lens::default().color;
+        }
+        Ok(())
     }
 }

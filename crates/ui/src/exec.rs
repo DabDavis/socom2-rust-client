@@ -831,6 +831,11 @@ impl Zanim {
         }
     }
 
+    /// `CZAnim::Refresh(false)` from the game's code (lane pworld8: CZHudMissionCams::PlayCamera's).
+    pub fn refresh_anim(&mut self, host: &mut dyn Host, a: usize) {
+        self.refresh(host, a);
+    }
+
     /// `CZAnim::Refresh(false)`: the nodes looked up again, the valves forgotten.
     fn refresh(&mut self, host: &mut dyn Host, a: usize) {
         for r in &mut self.anims[a].node_refs {
