@@ -404,3 +404,136 @@ impl crate::mzanim::Mission {
         Ok(())
     }
 }
+
+/// Lane pworld7: what TRUE_COLOR_SCALE and MESSAGE write, computed in both walks (`Mission::lens`; `None`: fed or
+/// refused). TRUE_COLOR_SCALE (zanim_cmd_tick.cpp's func_002642F0) sets `zdb::CVisual::m_lensColor[4]` (vis_vu.cpp: four
+/// (1, 1, 1, 0) at start; thezoom.cpp's lens effects read them) -- the chosen channels' rgb (flag 0x10) and/or a (0x20),
+/// then an expression (zAnimColorExpr: before its first key eased from the first chosen channel's colour, between
+/// keys interpolated, past the last the last's) over a time. MESSAGE (zAnimMessageTick) adds a line to the mission's
+/// message queue (`C2DMessage_Q::Add_Message(text, MSGTYPE_PLAYER, centered, 0, scale)`: the text the string table's by
+/// id, or the anim's own name): kept here in order, its drawing the HUD's (not written).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lens {
+    pub color: [[f32; 4]; 4],
+    pub messages: Vec<Message>,
+    /// TRUE_COLOR_SCALE ticks run
+    pub ticks: usize,
+}
+
+impl Default for Lens {
+    fn default() -> Self {
+        Lens { color: [[1.0, 1.0, 1.0, 0.0]; 4], messages: vec![], ticks: 0 }
+    }
+}
+
+/// One MESSAGE: the string table's id (`text` > 0) or the anim's name, centred, the scale (the record's `time`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MessageText {
+    Id(u16),
+    Name(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub text: MessageText,
+    pub centered: bool,
+    pub scale: f32,
+}
+
+fn f32_at(rec: &[u8], o: usize) -> Result<f32, String> {
+    rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("TRUE_COLOR_SCALE: the record ends before {o}"))
+}
+
+impl Lens {
+    /// TRUE_COLOR_SCALE's tick on its record `rec` (the command's bytes): `cmd_timer` the sequence's, `dt` the walk's.
+    pub fn true_color_scale(&mut self, rec: &[u8], cmd_timer: f32, dt: &mut f32) -> Result<bool, String> {
+        self.ticks += 1;
+        let ch = *rec.get(4).ok_or("TRUE_COLOR_SCALE: a short record")?;
+        let rgba = [f32_at(rec, 8)?, f32_at(rec, 12)?, f32_at(rec, 16)?, f32_at(rec, 20)?];
+        let expr_len = i16::from_le_bytes([rec[24], rec[25]]);
+        let expr_off = i16::from_le_bytes([rec[26], rec[27]]);
+        let time = f32_at(rec, 28)?;
+        if ch & 0x30 != 0 {
+            for i in 0..4 {
+                if ch & (1 << i) != 0 {
+                    if ch & 0x10 != 0 {
+                        self.color[i][..3].copy_from_slice(&rgba[..3]);
+                    }
+                    if ch & 0x20 != 0 {
+                        self.color[i][3] = rgba[3];
+                    }
+                }
+            }
+        }
+        if expr_len > 0 {
+            let n = expr_len as usize;
+            let o = expr_off as usize;
+            let key = |i: usize| -> Result<(f32, [f32; 4]), String> {
+                let b = o + 20 * i;
+                Ok((f32_at(rec, b)?, [f32_at(rec, b + 4)?, f32_at(rec, b + 8)?, f32_at(rec, b + 12)?, f32_at(rec, b + 16)?]))
+            };
+            let mut t = *dt + cmd_timer;
+            if !(time <= 0.0) && !(t <= time) {
+                t = time;
+            }
+            let first = (0..4).find(|&i| ch & (1 << i) != 0);
+            let mut c = first.map_or([0.0; 4], |i| self.color[i]);
+            // zAnimColorExpr
+            let (t0, k0) = key(0)?;
+            if t < t0 {
+                let f = t / t0;
+                for k in 0..4 {
+                    c[k] += f * (k0[k] - c[k]);
+                }
+            } else {
+                let mut found = false;
+                for i in 0..n - 1 {
+                    let (ta, ka) = key(i)?;
+                    let (tb, kb) = key(i + 1)?;
+                    if t <= tb {
+                        let f = (t - ta) / (tb - ta);
+                        for k in 0..4 {
+                            c[k] = ka[k] + f * (kb[k] - ka[k]);
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    c = key(n - 1)?.1;
+                }
+            }
+            for i in 0..4 {
+                if ch & (1 << i) != 0 {
+                    self.color[i] = c;
+                }
+            }
+        }
+        let mut done = true;
+        if !(time <= 0.0) {
+            let t = cmd_timer;
+            if !(*dt + t <= time) {
+                *dt -= time - t;
+            } else {
+                done = false;
+                *dt = 0.0;
+            }
+        }
+        // MZ_NC=lensnotdone: the command never done (a negative control: the walk's answer)
+        Ok(done && !std::env::var("MZ_NC").is_ok_and(|v| v == "lensnotdone"))
+    }
+
+    /// MESSAGE's tick on its record: the line queued; `name` the anim's name of the record's index. Always done.
+    pub fn message(&mut self, rec: &[u8], name: impl Fn(usize) -> Option<Vec<u8>>) -> Result<bool, String> {
+        let b = rec.get(..16).ok_or("MESSAGE: a short record")?;
+        let ni = u16::from_le_bytes([b[4], b[5]]);
+        let text = u16::from_le_bytes([b[6], b[7]]);
+        let text = if text > 0 {
+            MessageText::Id(text)
+        } else {
+            MessageText::Name(name(ni as usize).ok_or("MESSAGE: the anim has no such name")?)
+        };
+        self.messages.push(Message { text, centered: b[11] != 0, scale: f32::from_le_bytes(b[12..16].try_into().unwrap()) });
+        Ok(true)
+    }
+}

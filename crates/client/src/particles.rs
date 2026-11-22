@@ -735,6 +735,11 @@ pub struct System {
     pub wind_known: bool,
     /// `m_dT` (Instance::List::Tick's step).
     pub m_dt: f32,
+    /// Lane pworld7: `m_dyntexlist`'s textures (zparticle.cpp, 0x45C460: the list RenderWorld's alpha buffer takes),
+    /// each added once (`Add(tex, true)`) in the order a PARTICLE_SOURCE first named it -- its random list or its
+    /// texture sequence (AddDynTexture) -- a name no library has left out (the caller's: mzanim) -- and kept until the mission's close (FlushDynTexList). Held to the
+    /// records' `[ms] P` lists where only the mission's sources ran (the weapons' effects add theirs: not modelled).
+    pub dyn_tex: Vec<Tex>,
 }
 
 impl System {
@@ -756,6 +761,7 @@ impl System {
             wind: Wind::default(),
             wind_known: true,
             m_dt: 0.0,
+            dyn_tex: vec![],
         }
     }
 
@@ -1622,6 +1628,9 @@ impl System {
                 let name = i16::from_le_bytes([rec[k], rec[k + 1]]) as usize;
                 let fr = f(k + 4);
                 if let Some(t) = texture(name) {
+                    if !self.dyn_tex.contains(&t) {
+                        self.dyn_tex.push(t.clone());
+                    }
                     if flags & 0x4000000 != 0 {
                         self.sources[s].textures.push(t);
                     } else {
