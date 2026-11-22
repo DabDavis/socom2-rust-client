@@ -35,6 +35,7 @@ struct Tally {
     overlay_kept: usize,
     snake_parted: usize,
     snake_emptied: usize,
+    snake_summed: usize,
     /// the plans by path type
     types: BTreeMap<u32, usize>,
     path_lens: BTreeMap<usize, usize>,
@@ -219,17 +220,27 @@ fn run(dir: &str, maps: &AiMaps, c: &aipath::Consts, neg: u32) -> Option<Tally> 
         // the tracked snake held to the line's (points, m_length); a template from one that parted is refused
         // an AI master's snake emptied (InvalidateFollowParams' SetSnakeLength(0) while it has no followers:
         // m_followers not traced) -- taken up again from the line's empty one
+        // (CAiPath::Clear: the points dropped, m_length kept)
         if let Some(sn) = f.snake
             && sn.1 == 0
-            && sn.2 == 0.0
             && f.master != 2
-            && snakes.get(&f.master).is_some_and(|s| !s.points.is_empty())
+            && let Some(s) = snakes.get_mut(&f.master)
+            && !s.points.is_empty()
         {
-            let mut s = snake::Snake::default();
-            let mut on = false;
-            s.set_update(&mut on, true, sn.3);
-            snakes.insert(f.master, s);
+            s.clear();
             t.snake_emptied += 1;
+        }
+        // the follow's Tick sums the master's snake afresh (seal_aifollow.cpp: m_snakePath.GetLength(true),
+        // the start test) where AddSnakePoint keeps only the longest step: taken when the line shows it
+        if let (Some(sn), Some(s)) = (f.snake, snakes.get_mut(&f.master))
+            && s.points.len() as u32 == sn.1
+            && s.length.to_bits() != sn.2.to_bits()
+        {
+            let mut k = s.clone();
+            if k.get_length(true).to_bits() == sn.2.to_bits() {
+                *s = k;
+                t.snake_summed += 1;
+            }
         }
         if let (Some(sn), Some(s)) = (f.snake, snakes.get(&f.master)) {
             let ok = (s.points.len() as u32, s.length.to_bits(), s.snake_len) == (sn.1, sn.2.to_bits(), sn.3);
