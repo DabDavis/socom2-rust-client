@@ -216,11 +216,11 @@ impl Scene {
                 if !live.attack.contains_key(&j)
                     && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
                 {
-                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default() });
+                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), fired: false, last_shots: 0 });
                 }
                 {
                     let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&k| (k, None)).collect());
-                    let kit = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play.player.body.kit);
+                    let body = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play);
                     let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
                     let had = live.attack_refused.contains_key(&j);
@@ -246,7 +246,7 @@ impl Scene {
                             dt,
                             clock,
                             states,
-                            kit,
+                            body,
                             rand: &mut draw,
                             k: gate_k,
                             ctl: Some(k),
@@ -519,7 +519,7 @@ impl Scene {
         let first_frame = made.items.first().map(|&i| if gamez::chars::fire_class(i) == 1 { 1 } else { 2 });
         let quat = sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0;
         let pos = [node[12], node[13], node[14]];
-        let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: false, first_frame };
+        let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: true, first_frame };
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
         let mut p = crate::play::Play::created(setup, c, child, vu0, None)?;
         // (lane aibody) CZSealBody's IsAi tests (SmoothXZThrottles, CanInterrupt)
@@ -581,6 +581,45 @@ impl Scene {
         };
         f.follow.master_body = Some((st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd));
         let _ = prow2;
+    }
+
+    /// (lane ai21) Each enemy body's kit pulls of this frame (CZKit::Tick's HandleFireWeapon in its tick: `shots`
+    /// counted) turned into rounds -- the AI's fire frame (`tlist::Live::ai_rounds`) on the mission's stream -- and
+    /// queued through [`crate::combat::Combat::queue_round`] (cast next frame, as the player's).
+    pub(crate) fn followers_rounds(&mut self) {
+        let (Some(live), Some(cb), Some(mz)) = (self.tlive.as_mut(), self.combat.as_mut(), self.mz.as_mut()) else { return };
+        // CAiTarget's constructor's m_44: ceil(data_006510F0 * data_0064FE60[data_0066AFD8][2])
+        let n44 = (|| {
+            let c = mz.free.as_ref()?.ai_consts.as_ref()?;
+            let k = f32::from_le_bytes(self.ovl.zsealetc.at(0x0065_10F0, 4)?.try_into().ok()?);
+            Some((k * c.difficulty_table?[c.difficulty as usize][2]).ceil() as i32)
+        })();
+        for x in self.followers.iter_mut().filter(|x| x.refused.is_none() && x.enemy) {
+            let Some(a) = live.attack.get_mut(&x.idx) else { continue };
+            let kit = &x.play.player.body.kit;
+            let n = kit.shots.saturating_sub(a.last_shots);
+            a.last_shots = kit.shots;
+            if n == 0 {
+                continue;
+            }
+            let Some(w) = kit.cur() else { continue };
+            let per = kit.shot.unwrap_or(1).max(0) as u32;
+            let r = match n44 {
+                None => Err("CAiTarget's m_44 (data_006510F0, the difficulty row) not read".to_string()),
+                Some(n44) => live.ai_rounds(x.idx, &mut x.play, n * per, n44, &mut || mz.draw()),
+            };
+            match r {
+                Ok(rounds) => {
+                    let id = live.seal_id(x.idx);
+                    let vel = x.play.player.vel_w;
+                    for (from, dir) in rounds {
+                        eprintln!("[ai21] {} fires item {} from {:?} dir {:?}", x.name, w.id, from, dir);
+                        cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
+                    }
+                }
+                Err(e) => eprintln!("[ai21] {}: its pull not turned into a round: {e}", x.name),
+            }
+        }
     }
 
     /// After the AI's frame: each follower's body ticked on its controller's throttles and stance, then posed.
@@ -877,8 +916,8 @@ impl Scene {
                     }
                 }
                 eprintln!(
-                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}; cone tested {}, failed {}, tail run {}); stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_refused, l.attack_unapplied
+                    "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}); stopped {:?}; not applied {:?}",
+                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_refused, l.attack_unapplied
                 );
             }
         }

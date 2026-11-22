@@ -383,6 +383,19 @@ impl Aim {
         self.update_aim_dir(vu0, lim, b)
     }
 
+    /// (lane ai21) func_005DEE90 (seal_weapon.cpp, OVL2 0x5DEE90): `m_aim_dir . m_aim_goal` -- FireWhenReady's aim test
+    /// through func_0060F9B0 (a turret's 1 is the caller's).
+    pub fn dot(&self) -> f32 {
+        let (d, g) = (self.dir, self.goal);
+        d[0] * g[0] + d[1] * g[1] + d[2] * g[2]
+    }
+
+    /// (lane ai21) func_0060FA90 (seal_ai.cpp's extern, OVL2 0x60FA90) on the body: `SetAimPointW(point, NULL, false)`
+    /// and its answer -- the controller's own copy (m_7b0 1 with the point, 2 and the unit -z without) is the caller's.
+    pub fn ai_aim_at(&mut self, vu0: &mut Vu0, lim: &Limits, b: &Body, point: Option<P>) -> R<bool> {
+        self.set_aim_point_w(vu0, lim, b, point, None, false)
+    }
+
     /// `AimWeapon()` (OVL2 0x5A8790): the rifle's or the pistol's part in space, its x axis the
     /// aim's direction; any other item straight ahead.
     pub fn aim_weapon(&mut self, vu0: &mut Vu0, parts: &Parts, item: u8) -> R<()> {

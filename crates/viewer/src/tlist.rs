@@ -87,6 +87,8 @@ pub(crate) struct Live {
     /// (lane ai19) the gate's own exits: func_005658D0 false (the trigger let go); (lane ai20) the cone tested, the
     /// cone failed (the trigger let go), the tail run
     pub attack_counts_gate: [usize; 4],
+    /// (lane ai21) the tail run, FireWhenReady answered true, WillFireWeapon true (AttackTick fired)
+    pub attack_counts_tail: [usize; 3],
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -104,6 +106,11 @@ pub(crate) struct Attack {
     pub tr: sim::airand::Trigger,
     pub spray: f32,
     pub fire: sim::aifire::FireParams,
+    /// (lane ai21) AttackTick's WillFireWeapon answered true once: m_dicipline multiplied (data_0064FE28) -- its
+    /// decay toward 1 not carried, so GetAccuracyFactor's m_70c is refused from then on
+    pub fired: bool,
+    /// (lane ai21) the body's kit's pulls already turned into rounds
+    pub last_shots: u32,
 }
 
 /// (lane ai18) What AttackTick reads of the AI that the target lists do not hold.
@@ -114,8 +121,8 @@ pub(crate) struct AttackIn<'a> {
     pub clock: f32,
     /// the stack's states top first (kind, m_flags where carried); None: no stack
     pub states: Option<Vec<(i32, Option<u32>)>>,
-    /// its body's kit (the follower's): None -- no body
-    pub kit: Option<&'a mut sim::kit::Kit>,
+    /// (lane ai21) its body (the follower's Play: its kit, its aim, its weapon state, CanFire): None -- no body
+    pub body: Option<&'a mut crate::play::Play>,
     /// the game's stream (newlib's rand: RollTime's draws)
     pub rand: &'a mut dyn FnMut() -> i32,
     /// (lane ai19) the gate's tunings (OVL2: [`sim::airand::GateConsts`]); None: not read
@@ -148,6 +155,10 @@ pub(crate) struct AttackIn<'a> {
 pub(crate) struct Own {
     pub t: sim::target::Target,
     pub aim: sim::seen::AimTarget,
+    /// (lane ai21) CAiTarget's m_40 (the wide shots left) and m_aim_noise: None while it is m_44 (the constructor's
+    /// `ceil(data_006510F0 * func_005750D0(2))`, OnSetVisible(true)'s and SetTarget's copy on a change)
+    pub n40: Option<i32>,
+    pub noise: [f32; 3],
 }
 
 /// (lane aibody4) What OnSetTargetVisible and SensorTick's SetTarget read and write on the AI's side.
@@ -632,14 +643,15 @@ impl Live {
         if let Some(e) = self.attack_refused.get(&census) {
             return Err(e.clone());
         }
-        if i.kit.is_none() {
+        if i.body.is_none() {
             // (no body yet -- the followers are made after the first frames: not sticky, its draws missing)
             self.attack_nobody += 1;
             return Err("the AI's body (its kit) not made yet".into());
         }
         let r = (|| -> Result<bool, String> {
             let a = *self.attack.get(&census).ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;
-            let kit = i.kit.take().ok_or("the AI's body (its kit)")?;
+            let play = i.body.take().ok_or("the AI's body (its kit)")?;
+            let kit = &mut play.player.body.kit;
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
             self.attack.get_mut(&census).unwrap().spray = sp.timer;
             if sp.fired {
@@ -658,7 +670,7 @@ impl Live {
                 b: self.pool.attack_budget(),
             };
             match sim::aifire::attack_head(&hi, 0) {
-                sim::aifire::Head::LetGo(_) => {
+                sim::aifire::Head::LetGo(lg) => {
                     let mut t = self.attack[&census].tr;
                     struct G<'a>(&'a mut dyn FnMut() -> i32);
                     impl sim::airand::Rand for G<'_> {
@@ -668,13 +680,16 @@ impl Live {
                     }
                     t.roll(&mut G(i.rand));
                     self.attack.get_mut(&census).unwrap().tr = t;
-                    kit.set_trigger(false);
+                    // (lane ai21) func_00565B80 on the body (no AI rides a turret here: func_0060F9A0 false):
+                    // SetWeaponState(state) and func_0060FA90(0) -- SetAimPointW(NULL): the aim invalid, the goal -z
+                    play.player.ai_set_weapon_state(lg.weapon_state).map_err(|e| format!("func_00565B80's SetWeaponState({}): {e}", lg.weapon_state))?;
+                    body_aim(play, None).map_err(|e| format!("func_00565B80's func_0060FA90(0): {e}"))?;
+                    play.player.body.kit.set_trigger(false);
                     // (lane ai20) ClearGoal(GOAL_SHOOT) on the controller's carried goal
                     match i.goal.as_deref_mut() {
                         Some(g) => sim::goal::clear_goal(g, 4),
                         None => return Err("func_00565B80's ClearGoal(GOAL_SHOOT): the controller's goal not handed".into()),
                     }
-                    self.attack_unapplied.insert("func_00565B80's SetWeaponState and func_0060FA90(0) on the AI body".into());
                     self.attack_counts[1] += 1;
                     Ok(false)
                 }
@@ -684,7 +699,7 @@ impl Live {
                 }
                 sim::aifire::Head::Gate => {
                     self.attack_counts[3] += 1;
-                    self.attack_gate(census, &mut i, kit, &states, tg, may)
+                    self.attack_gate(census, &mut i, play, &states, tg, may)
                 }
             }
         })();
@@ -709,10 +724,12 @@ impl Live {
     /// constructor's clear, no mission command here sets it), the callout block (decided where it cannot run; where it
     /// could, refused: m_770 has SensorPreTick's callout for a writer, not live) and SetGoalDir(4)'s cone (refused: the
     /// controller's goals are not carried live, and a goal of a higher kind refuses the direction).
-    fn attack_gate(&mut self, census: usize, i: &mut AttackIn, kit: &mut sim::kit::Kit, states: &[(i32, Option<u32>)], tg: sim::target::Tg, may: bool) -> Result<bool, String> {
+    fn attack_gate(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, states: &[(i32, Option<u32>)], tg: sim::target::Tg, may: bool) -> Result<bool, String> {
         let k = i.k.ok_or("the gate's tunings (OVL2) not read")?;
         let ctl = i.ctl.ok_or("the AI's controller")?;
-        self.attack_unapplied.insert("AttackTick's SetWeaponState(1) on the AI body".into());
+        // (lane ai21) SetWeaponState(1) on the body (not in a turret)
+        play.player.ai_set_weapon_state(1).map_err(|e| format!("AttackTick's SetWeaponState(1): {e}"))?;
+        let kit = &mut play.player.body.kit;
         let range = (tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2]).sqrt();
         let w = kit.cur().ok_or("the item in hand")?;
         if !w.known {
@@ -762,7 +779,7 @@ impl Live {
             }
         }
         if !g.fire {
-            kit.set_trigger(false);
+            play.player.body.kit.set_trigger(false);
             self.attack_counts_gate[0] += 1;
             return Ok(false);
         }
@@ -780,12 +797,12 @@ impl Live {
         let dot = if above { 1.0 } else { sim::goal::set_goal_dir(g, 4, Some(tg.vec), false, face) };
         self.attack_counts_gate[1] += 1;
         if dot < k.cone {
-            kit.set_trigger(false);
+            play.player.body.kit.set_trigger(false);
             self.attack_counts_gate[2] += 1;
             return Ok(false);
         }
         self.attack_counts_gate[3] += 1;
-        self.attack_tail_live(census, i, kit, tg)
+        self.attack_tail_live(census, i, play, tg)
     }
 
     /// (lane ai20) AttackTick's tail live (`sim::aifire::attack_tail`, held by aiattack_record / aifire_record): `m_fire`
@@ -798,7 +815,8 @@ impl Live {
     /// game's stream; the trigger let go and the aim dropped when the aim is not ok; the timer run out:
     /// func_00565D30 refused; WillFireWeapon with the trigger up (0 or 3: the burst count cleared, no shot), with it
     /// down refused (the weapon-up Weight and CanFire on the AI body).
-    fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, kit: &mut sim::kit::Kit, tg: sim::target::Tg) -> Result<bool, String> {
+    fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, tg: sim::target::Tg) -> Result<bool, String> {
+        let kit = &play.player.body.kit;
         let tc = self.census_of(tg.ent).ok_or("the tail: the own target a turret (its GetTargetPosW)")?;
         let spot = i.spot.as_mut().ok_or("the tail: the bodies' spots not handed")?;
         let (tp, tv, tstate) = spot(tc).map_err(|e| format!("the tail: the target's GetTargetPosW / m_velW: {e}"))?;
@@ -808,6 +826,9 @@ impl Live {
         let muzzle = i.muzzle.and_then(|m| m(w.id)).ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
         let a = self.attack.get_mut(&census).ok_or("the tail: the AI's trigger words")?;
         let (mut fire, mut tr) = (a.fire, a.tr);
+        if a.fired {
+            return Err("the tail's spread: m_dicipline multiplied by an earlier shot (data_0064FE28; its decay toward 1 not carried)".into());
+        }
         // func_0055F0A0's spread at the distance its straight shot will find (the same setup and shot on a copy: m_dist
         // is the straight shot's); AI state 4 (DEPLOY on top) takes accuracy 1; the target down (its m_state 2) halves
         // the row's figure; the factor GetAccuracyFactor's (m_d4, the stance, moving past 25, m_70c)
@@ -831,28 +852,94 @@ impl Live {
                 None
             }
         };
+        // (lane ai21) ai::CheckLineOfFire's list: the shooter's target list in its order (the entries' entities as they
+        // stand: alive, on its side, m_posW)
+        let me = self.seal_id(census);
+        let my_team = self.ins.get(census).map_or(0, |s| s.team);
+        let lof: Option<Vec<sim::aifire::LofEntry>> = self.last.as_ref().and_then(|m| m.get(&me)).map(|l| {
+            l.iter()
+                .filter(|t| t.id != 0)
+                .map(|t| {
+                    let s = self.census_of(t.id).and_then(|c| self.ins.get(c));
+                    sim::aifire::LofEntry {
+                        is_target: t.id == tg.ent,
+                        alive: s.is_some_and(|s| s.alive),
+                        friend: s.is_some_and(|s| s.team & my_team != 0),
+                        pos: s.map_or([0.0; 3], |s| s.pos),
+                    }
+                })
+                .collect()
+        });
+        let shooter = self.ins.get(census).map(|s| s.pos).ok_or("the tail: the AI not in the list")?;
+        let target_pos = tg.valid.then_some(tg.pos);
         let ti = sim::aifire::TailIn { dt: i.dt, target_pos: tp, target_vel: tv, item: w.id, fire_mode: mode, from, from_vel: fv, muzzle, spread };
         let rand = &mut *i.rand;
         let mut roll = |t: &mut sim::airand::Trigger| t.roll(&mut G(&mut *rand));
-        let mut ready = |_: &mut sim::aifire::FireParams| -> Result<bool, &'static str> {
-            Err("FireWhenReady: SetAimPointW on the AI body (func_0060FA90), func_005DEE90 and SetWeaponState(1)'s state, CanFire -- not wired")
+        let dt = i.dt;
+        let mut said: Option<String> = None;
+        // FireWhenReady (seal_ai.cpp, OVL2 0x563BD0) on the body: each callee asked where the game asks it -- the facing
+        // under 0x2000000 (SetLookDirW(AIL_11): refused), CanFire(true, true), CheckLineOfFire under 0x800000,
+        // func_0060FA90 under 0x400000 (0x100000's func_0060F9F0 refused), SetWeaponState(1) and func_0060F9B0 under
+        // 0x1000000 -- then `sim::aifire::fire_when_ready` over those answers (held by aiattack_record / aiaim_record)
+        let mut ready = |p: &mut sim::aifire::FireParams| -> Result<bool, &'static str> {
+            let r = (|| -> Result<bool, String> {
+                if p.flags & 0x2000000 != 0 {
+                    return Err("FireWhenReady's facing (flag 0x2000000: item 11): SetLookDirW(AIL_11) not live".into());
+                }
+                let cx = play.setup.ctx();
+                let cf = play.player.ai_can_fire(&cx).map_err(|e| format!("FireWhenReady's CanFire: {e}"))?;
+                let lf = if cf && p.flags & 0x800000 != 0 {
+                    let l = lof.as_ref().ok_or("ai::CheckLineOfFire: the shooter's target list not held")?;
+                    sim::aifire::check_line_of_fire(target_pos, shooter, l, 8.0)
+                } else {
+                    true
+                };
+                let mut ri = sim::aifire::ReadyIn { facing_dot: 1.0, can_fire: cf, line_of_fire: lf, aim_set: false, aim_dot: 0.0, weapon_state: 0 };
+                if cf && (p.flags & 0x800000 == 0 || lf) {
+                    if p.flags & 0x100000 != 0 {
+                        return Err("FireWhenReady's aim in the SEAL's frame (flag 0x100000: func_0060F9F0) not live".into());
+                    }
+                    if p.flags & 0x400000 != 0 {
+                        ri.aim_set = body_aim(play, Some(p.aim_point_w)).map_err(|e| format!("FireWhenReady's func_0060FA90: {e}"))?;
+                        if ri.aim_set && p.flags & 0x1000000 != 0 {
+                            play.player.ai_set_weapon_state(1).map_err(|e| format!("FireWhenReady's SetWeaponState(1): {e}"))?;
+                            ri.aim_dot = play.player.aim.dot();
+                            ri.weapon_state = play.player.weapon_state().ok_or("FireWhenReady: the body's weapon-up not made")?;
+                        }
+                    }
+                }
+                Ok(sim::aifire::fire_when_ready(p, &ri, dt))
+            })();
+            r.map_err(|e| {
+                said = Some(e);
+                "FireWhenReady refused"
+            })
         };
-        let o = sim::aifire::attack_tail(&mut fire, &mut tr, &ti, &mut roll, &mut ready)?;
+        let o = match sim::aifire::attack_tail(&mut fire, &mut tr, &ti, &mut roll, &mut ready) {
+            Ok(o) => o,
+            Err(e) => return Err(said.take().unwrap_or_else(|| e.to_string())),
+        };
         let a = self.attack.get_mut(&census).unwrap();
         a.fire = fire;
         a.tr = tr;
-        kit.set_trigger(o.trigger);
-        if o.dropped {
-            self.attack_unapplied.insert("the tail's DropAim: the AI body's aim (SetAimPointW) not run".into());
+        play.player.body.kit.set_trigger(o.trigger);
+        self.attack_counts_tail[0] += 1;
+        if o.ready == Some(true) {
+            self.attack_counts_tail[1] += 1;
         }
         if o.timer_out {
             return Err("the tail's timer out: func_00565D30 (the weapon's re-choice) not live".into());
         }
-        // WillFireWeapon: with the trigger up no shot (the burst count cleared); down refused
-        if kit.trigger == 0 || kit.trigger == 3 {
-            return kit.will_fire_gate(0.0, false, &mut |_| Err("CanFire")).map_err(|e| e.to_string());
+        // WillFireWeapon (AttackTick's return): the body's kit with its weapon-up's Weight and CanFire
+        let cx = play.setup.ctx();
+        let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
+        if fired {
+            // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0
+            self.attack.get_mut(&census).unwrap().fired = true;
+            self.attack_counts_tail[2] += 1;
+            self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
         }
-        Err("WillFireWeapon with the trigger down: the weapon-up Weight and CanFire on the AI body not wired".into())
+        Ok(fired)
     }
 
     /// func_0060A850 on an entity id: an entity, alive, and an AI's not asleep (m_aibit8/9: the controller's asleep).
@@ -945,6 +1032,10 @@ impl Live {
         let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
         if let Some(v) = o.own_visible {
             sim::target::on_set_visible(&mut own.t, tg.valid, v, tpos, side.clock);
+            // (lane ai21) m_40 = m_44 with the time visible
+            if tg.valid && v {
+                own.n40 = None;
+            }
         }
         let flags = o.flags;
         if o.own_update {
@@ -980,10 +1071,53 @@ impl Live {
         let _ = own.aim.set(Some((tid, flags)));
         let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, side.clock);
         sim::target::set_target(&mut own.t, changed, true, tpos, side.clock);
+        if changed {
+            own.n40 = None;
+        }
         self.set_targets.push((frame, census, j));
         if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
             self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
         }
         Ok(())
+    }
+}
+
+/// (lane ai21) func_0060FA90 on a follower's body: `SetAimPointW(point, NULL, false)` ([`sim::play::Player::ai_aim_at`]);
+/// the controller's copy (m_7b0, m_7a4: read by nothing live) not kept.
+fn body_aim(play: &mut crate::play::Play, point: Option<[f32; 3]>) -> Result<bool, String> {
+    let cx = play.setup.ctx();
+    let st = play.setup.statics(&cx);
+    play.player.ai_aim_at(&st, &mut play.vu0, point).map_err(|e| e.to_string())
+}
+
+impl Live {
+    /// (lane ai21) CZKit's fire frame for an AI's pull (seal_kit.cpp, one per projectile): the direction's source
+    /// (`sim::aifire::dir_src`: the aim point valid and func_005DEE90 past 0.9 or prone, else m_aim_dir), the fire
+    /// position (m_curr_firepos placed; GetFirepointPos by name refused), CSealCtrlAi::PerturbAimVector
+    /// (`m_target.ModifyAimDir(v, m_fire.m_spread)`: the own target's range, m_40 / m_44 and its noise -- held by
+    /// aifire_record), turned back by m_quat. Returns each projectile's (from, world direction); `n44` the
+    /// constructor's count, `draw` the game's stream.
+    pub(crate) fn ai_rounds(&mut self, census: usize, play: &mut crate::play::Play, n: u32, n44: i32, draw: &mut dyn FnMut() -> i32) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+        let spread = self.attack.get(&census).ok_or("the AI's fire parameters (m_fire) not carried")?.fire.spread;
+        let tg = self.own_tg(census);
+        let own = self.own.entry(census).or_default();
+        let p = &play.player;
+        let a = p.aim;
+        if !a.firept {
+            return Err("the AI's fire point (m_curr_firept clear: GetFirepointPos by name) not written".into());
+        }
+        let from = [a.firepos[0] + p.pos[0], a.firepos[1] + p.pos[1], a.firepos[2] + p.pos[2]];
+        let quat = sim::body::Quat(p.quat.0);
+        let src = sim::aifire::dir_src(a.point_valid, a.dot(), p.body.stack.state as u32, a.point, a.dir, false).map_err(str::to_string)?;
+        let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+        let mut t = sim::aifire::AimTarget { dist_sq, dist: 0.0, flags: 0, n40: own.n40.unwrap_or(n44), n44, noise: own.noise };
+        let mut out = vec![];
+        for _ in 0..n {
+            let (_, w) = sim::aifire::fire_dir(&mut play.vu0, &quat, src, from, &mut t, spread, draw).map_err(str::to_string)?;
+            out.push((from, w));
+        }
+        own.n40 = Some(t.n40);
+        own.noise = t.noise;
+        Ok(out)
     }
 }
