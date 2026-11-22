@@ -447,7 +447,10 @@ impl Scene {
         // (lane hud) the HUD computed on the player's state (CHUD::Tick, after the world's tick)
         if std::env::var("MSTART_HUD").map_or(true, |v| v != "0") {
             let msgs = self.mz.as_ref().and_then(|m| m.lens.as_ref()).map_or(&[][..], |l| &l.messages[..]);
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs);
+            // (lane hud3) the HUD off while a mission camera plays (CZHudMissionCams' m_animhandle) or
+            // the pause menu is open
+            let menu_up = self.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) || p.pause.open;
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, dt, &mut self.files, &self.engine.assets, msgs, menu_up);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()

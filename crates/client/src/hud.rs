@@ -497,6 +497,9 @@ pub struct Hud {
     /// m_messages3 (small_messages.rdr), m_messages2 (subtitles.rdr); empty until `init_queues`. Never
     /// ticked (CHUD::Tick's calls bind to C2D's empty Tick: `client::hudmsg`).
     pub queues: Vec<crate::hudmsg::Queue>,
+    /// (lane hud3) a menu state other than none (a mission camera playing, the pause menu open):
+    /// CHUD::Tick's `On()` arm does not run -- the caller's, with [`Hud::off`] / [`Hud::on`] at its edges.
+    pub menu_up: bool,
 }
 
 /// One frame's inputs: the owner's stance (`m_desiredState`) and whether it changed.
@@ -513,7 +516,7 @@ impl Hud {
         let mut ammo = Ammo::init(font, size);
         // Init's end: ZoomOut (the counts on and updated, the stance on) and SetElemsTrans' clock
         ammo.on(size);
-        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![] }
+        Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None, queues: vec![], menu_up: false }
     }
 
     /// CHUD::Init's three queue Inits over CMission::Init's rdrs (messages.rdr, small_messages.rdr,
@@ -586,8 +589,10 @@ impl Hud {
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
-        // On(): the stance on, the counts On, m_messages and m_messages3 on
-        self.on(true, size);
+        // On() (menu state none): the stance on, the counts On, m_messages and m_messages3 on
+        if !self.menu_up {
+            self.on(true, size);
+        }
         // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
         let _ = (o.desired_state, &o.stance_changed, translate);
         match o.kit {

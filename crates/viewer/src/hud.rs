@@ -108,6 +108,7 @@ impl Hud {
         files: &mut gamez::files::Files,
         assets: &gamez::world::Assets,
         messages: &[client::mzfree::Message],
+        menu_up: bool,
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -175,6 +176,16 @@ impl Hud {
             self.messages_seen = messages.len();
         }
         // (the zoom class, the body's m_200: --play has no zoom control -- not zoomed)
+        // (lane hud3) a mission camera's PlayCamera / the pause menu's OpenPauseMenu: CHUD::Off; their
+        // end (CleanupCamera, TickOffState): CHUD::On -- in between CHUD::Tick's On() arm is skipped
+        if menu_up != hud.menu_up {
+            if menu_up {
+                hud.off();
+            } else {
+                hud.on(body.alive, &size);
+            }
+            hud.menu_up = menu_up;
+        }
         let kit = client::hud::KitView::of(&body.kit, wl, false);
         let before = hud.refused;
         hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
