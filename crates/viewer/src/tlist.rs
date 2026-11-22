@@ -46,6 +46,20 @@ pub(crate) struct Live {
     pub ins: Vec<SealIn>,
     /// (lane aibody2) the AIs' cone tests made live (an enemy within range) and how many perceived nothing
     pub cone_tests: usize,
+    /// (lane aibody3) the sensor rays' pool (CDiPool) and each (AI, target) CTarget's slot by census places
+    pub pool: sim::dipool::Pool,
+    pub slots: std::collections::BTreeMap<(usize, usize), sim::rayframe::Slot>,
+    /// (lane aibody3) the frame's registered rays' hits, by DiIntersect index
+    hits: Vec<Option<Vec<sim::vis::Hit>>>,
+    /// (lane aibody3) the AIs that saw an enemy (sticky): OnSetTargetVisible's reactions (the react test's draw,
+    /// SetAiAware(SPECIFIC), the callouts, SetTarget(best) by func_0060B7F0's threat) are not applied here, so the
+    /// alertness's input is lost from then
+    pub reacted: std::collections::BTreeMap<usize, String>,
+    /// (lane aibody3) the bench's counts: rays asked, registered, answered (a DiIntersect taken), sightings (seen),
+    /// unperceived fades
+    pub rays: [usize; 5],
+    /// (lane aibody3) first sightings (frame, AI, target) for the bench
+    pub sightings: Vec<(u32, usize, usize)>,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -286,7 +300,9 @@ impl Live {
         team: u32,
         far: f32,
         seals: &[(u32, bool)],
-        perceive: &mut dyn FnMut(usize, f32) -> Result<bool, String>,
+        dt: f32,
+        perceive: &mut dyn FnMut(usize, f32) -> Result<Option<([f32; 3], [f32; 3])>, String>,
+        reacts: &dyn Fn(usize) -> sim::airand::ReactIn,
     ) -> Result<(), String> {
         if let Some(r) = self.sight_lost.get(&census) {
             return Err(r.clone());
@@ -298,20 +314,47 @@ impl Live {
                 Err(_) if self.seeded && self.last.is_none() => vec![],
                 Err(e) => return Err(e),
             };
+            // a CTarget gone from the list (its removal drops its ray: seal_sensors.cpp's `if (d) d->Drop()`)
+            let gone: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == census && !last.iter().any(|(j, _)| *j == k.1)).copied().collect();
+            for k in gone {
+                if let Some(mut sl) = self.slots.remove(&k) {
+                    self.pool.drop(&mut sl.ray);
+                }
+            }
             let mut range = v.visrange * v.visrange;
             let f = far * far;
             if f < range {
                 range = f;
             }
+            let me = self.seal_id(census);
+            // CSealCtrlAi::SensorPreTick over the last list in its order: each living enemy's perception (_GetTargetPerception:
+            // the range, the cone, a fast target ahead, a Navy SEAL's near behind) -- perceived: its ray asked; not: the
+            // fade, its ray dropped, OnSetTargetVisible(false, no ray)
             for (j, d) in last {
                 let Some(&(t, alive)) = seals.get(j) else { continue };
-                if alive && t & team == 0 && d <= range {
+                if !alive || t & team != 0 {
+                    continue;
+                }
+                let p = if d <= range {
                     self.cone_tests += 1;
-                    match perceive(j, d) {
-                        Ok(false) => {}
-                        Ok(true) => return Err(format!("an enemy (census {j}) perceived (in its view cone): the ray's answer not computed live")),
-                        Err(e) => return Err(format!("an enemy (census {j}) within its sight range, the cone test refused: {e}")),
+                    perceive(j, d).map_err(|e| format!("an enemy (census {j}) within its sight range, the perception refused: {e}"))?
+                } else {
+                    None
+                };
+                let sl = self.slots.entry((census, j)).or_default();
+                let tid = self.turrets.len() as u32 + j as u32;
+                if p.is_some() {
+                    self.rays[0] += 1;
+                }
+                sim::rayframe::pre_tick(&mut self.pool, sl, p, me, tid, dt);
+                if p.is_none() {
+                    self.rays[4] += 1;
+                    let r = sim::airand::ReactIn { visible: false, flags: sl.flags, dist_sq: d, ..reacts(j) };
+                    let o = sim::seen::on_visible(&r, &seen_in(sl, true), || false);
+                    if o.aware.is_some() || o.lost_event || o.own_visible.is_some() {
+                        self.reacted.entry(census).or_insert_with(|| format!("an enemy (census {j}) lost from sight: SetAiAware(DIRECTION) / the lost event not applied"));
                     }
+                    sl.apply(&o);
                 }
             }
             if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
@@ -329,7 +372,115 @@ impl Live {
         })();
         if let Err(e) = &r {
             self.sight_lost.insert(census, e.clone());
+            // its CTargets' requests let go (no SensorTick will take them)
+            let mine: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == census).copied().collect();
+            for k in mine {
+                if let Some(mut sl) = self.slots.remove(&k) {
+                    self.pool.drop(&mut sl.ray);
+                }
+            }
         }
         r
     }
+
+    /// (lane aibody3) target_pretick: the pool's first six live requests registered, each ray answered by `answer` (the
+    /// world's delayed batch, character hits off, in index order).
+    pub(crate) fn rays_pre_tick(&mut self, dt: f32, answer: &mut dyn FnMut(&[sim::dipool::Ray]) -> Vec<Vec<sim::vis::Hit>>) {
+        let rays = self.pool.pre_tick(dt, &mut |_| true);
+        self.rays[1] += rays.len();
+        let hits = answer(&rays);
+        self.hits = vec![None; self.pool.count.max(0) as usize];
+        for (r, h) in rays.iter().zip(hits) {
+            if let Some(x) = self.hits.get_mut(r.index) {
+                *x = Some(h);
+            }
+        }
+    }
+
+    /// (lane aibody3) CSealCtrl::SensorTick's take for the AI at `census`: each CTarget with a registered ray -- its answer
+    /// (func_0060AA20 with `inputs(target)`, the slot's visibility and flags), the blend, OnSetTargetVisible(seen, the ray:
+    /// never fresh). A first sighting puts the AI in `reacted` (its reactions not applied).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ai_sense_tick(
+        &mut self,
+        census: usize,
+        frame: u32,
+        mats: &sim::material::Materials,
+        w: &[[f32; 7]; 4],
+        c: &sim::vis::Consts,
+        inputs: &mut dyn FnMut(usize, f32, [f32; 3], [f32; 3]) -> Result<(sim::sight::Inputs, bool), String>,
+        reacts: &dyn Fn(usize) -> sim::airand::ReactIn,
+    ) -> Result<(), String> {
+        if let Some(r) = self.sight_lost.get(&census) {
+            return Err(r.clone());
+        }
+        let keys: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == census && self.slots[k].ray != 0).copied().collect();
+        let dist: std::collections::HashMap<usize, f32> = self.last_seals(census).unwrap_or_default().into_iter().collect();
+        let mut res = Ok(());
+        for k in keys {
+            let j = k.1;
+            let Some(&d) = dist.get(&j) else { continue };
+            let hits = &self.hits;
+            let sl = self.slots.get_mut(&k).unwrap();
+            let mut invisible = false;
+            let mut inp = |a: [f32; 3], b: [f32; 3]| -> Result<sim::sight::Inputs, String> {
+                let (i, inv) = inputs(j, d, a, b)?;
+                invisible = inv;
+                Ok(i)
+            };
+            // m_invisible: no live writer in --play (BodySrc's false), so the take's answer stands
+            let r = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, false);
+            let _ = invisible;
+            match r {
+                Ok(Some(Some(a))) => {
+                    self.rays[2] += 1;
+                    let r = sim::airand::ReactIn { visible: a.seen, flags: sl.flags, dist_sq: d, ..reacts(j) };
+                    let was = sl.flags & 0x200 != 0;
+                    let o = sim::seen::on_visible(&r, &seen_in(sl, false), || false);
+                    sl.apply(&o);
+                    if a.seen {
+                        self.rays[3] += 1;
+                        if !was {
+                            self.sightings.push((frame, census, j));
+                        }
+                        self.reacted.entry(census).or_insert_with(|| {
+                            format!("it saw an enemy (census {j}): OnSetTargetVisible's reactions (the react test, SetAiAware(SPECIFIC), SetTarget by func_0060B7F0's threat) not applied")
+                        });
+                    } else if o.aware.is_some() || o.lost_event {
+                        self.reacted.entry(census).or_insert_with(|| format!("an enemy (census {j}) lost from sight: SetAiAware(DIRECTION) not applied"));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    res = Err(format!("the ray's answer for census {j}: {e}"));
+                    break;
+                }
+            }
+        }
+        if let Err(e) = &res {
+            self.sight_lost.insert(census, e.clone());
+        }
+        res
+    }
+
+    /// (lane aibody3) target_post_tick.
+    pub(crate) fn rays_post_tick(&mut self) {
+        self.pool.post_tick();
+    }
+
+    /// (lane aibody3) Whether the AI at `ai` sees the SEAL at `target` (its CTarget's 0x200, all census places): None
+    /// while that AI's sightings are not computed (refused, or the lists not live); Some(false) for a target never
+    /// perceived (no CTarget slot: its flags the constructor's).
+    pub(crate) fn seen(&self, ai: usize, target: usize) -> Option<bool> {
+        if self.refused.is_some() || !self.seeded || self.sight_lost.contains_key(&ai) {
+            return None;
+        }
+        Some(self.slots.get(&(ai, target)).is_some_and(|s| s.flags & 0x200 != 0))
+    }
+}
+
+/// OnSetTargetVisible's SeenIn for an enemy SEAL (`fresh`: no ray). The target's rush and weapon (the 0x400 mark) are
+/// not known here: read as neither -- 0x400 is not part of [`Live::seen`]'s answer.
+fn seen_in(sl: &sim::rayframe::Slot, fresh: bool) -> sim::seen::SeenIn {
+    sim::seen::SeenIn { fresh, friendly: false, seal: true, rushing: false, weapon_state: 0, unk20: sl.unk20, target_delay: 0.0, current: false, sound64: false, aim_bit: None }
 }

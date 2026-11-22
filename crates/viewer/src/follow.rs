@@ -125,7 +125,7 @@ impl Scene {
             let (bodies, vu0) = (&self.collide.bodies, &mut self.collide.vu0);
             // (lane aibody2) _GetTargetPerception's cone test: the AI's view cone (UpdateViewCone: its head, its look, the
             // node's back) against the target's neck, or the target's speed ahead, or -- a Navy SEAL -- near behind
-            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<bool, String> {
+            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<Option<([f32; 3], [f32; 3])>, String> {
                 let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let me = body(i).ok_or("the AI's body not posed (its head)")?;
@@ -137,26 +137,133 @@ impl Scene {
                 let s = sim::sense::Sense { cone, visrange: view.visrange, team, navy: team & 2 != 0, far: Some(far), ..Default::default() };
                 let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                 let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
-                sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())
+                // RequestRay's eye: GetHeadPosW (the AI's head, as the cone's point: the same pose)
+                Ok(sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())?.then_some((head, neck)))
             };
-            for (j, s) in f.seals.iter().enumerate() {
-                let Some(Some(k)) = f.ctls.get(j) else { continue };
-                if k.asleep || k.refused.is_some() || live.sight_lost.contains_key(&j) {
+            let dt = self.sn4_dt;
+            let clock = f.follow.clock;
+            let awake: Vec<usize> = (0..f.seals.len())
+                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && k.refused.is_none()))
+                .collect();
+            // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
+            for &j in &awake {
+                let s = &f.seals[j];
+                let k = f.ctls[j].as_ref().unwrap();
+                if live.sight_lost.contains_key(&j) {
                     continue;
                 }
+                let team = client::mzfree::loaded_team(s);
+                let navy = team & 2 != 0;
+                let band = k.aware.band() as i32;
+                let turrets = live.turrets.len() as u32;
+                let reacts = move |t: usize| sim::airand::ReactIn { ent: turrets + t as u32, visible: false, flags: 0, dist_sq: 0.0, aware: band, navy, clock, tg: Default::default() };
                 let r = match far {
                     Some(far) => {
-                        let team = client::mzfree::loaded_team(s);
                         let view = k.view;
-                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far))
+                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, dt, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far), &reacts)
                     }
                     None => Err("the world camera's m_mid_plane".into()),
                 };
                 if let Err(e) = r {
-                    live.sight_lost.entry(j).or_insert_with(|| e.clone());
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
                 }
             }
+            // (lane aibody3) target_pretick: the pool's registered rays answered by the world's delayed batch (type 2,
+            // every region, character hits off, the viewer's node ignored: no SEAL body is in the world's walk)
+            if let (Some(w), Some(_)) = (self.world.as_ref(), live.seeded.then_some(())) {
+                let assets = &self.engine.assets;
+                let mut vu0 = vu0.as_mut();
+                live.rays_pre_tick(dt, &mut |rays| {
+                    let Some(vu0) = vu0.as_deref_mut() else { return vec![] };
+                    if rays.is_empty() {
+                        return vec![];
+                    }
+                    let mut col = sim::collide::Collide::new(w, assets);
+                    col.materials = Some(mats);
+                    let mut sets: Vec<_> = rays
+                        .iter()
+                        .map(|r| sim::collide::Set { word0: 2, tail: r.tail, tip: r.tip, buf: sim::dipool::HITS, mask: u32::MAX, ignore: None, hits: vec![] })
+                        .collect();
+                    let ign = vec![std::ptr::null(); sets.len()];
+                    col.batch(vu0, &mut sets, &ign);
+                    sets.iter()
+                        .map(|s| {
+                            s.hits
+                                .iter()
+                                .map(|h| sim::vis::Hit { pos: h.pos, material: h.material() as i32, node: String::from_utf8_lossy(&h.node).into_owned(), seal: 0, under: false })
+                                .collect()
+                        })
+                        .collect()
+                });
+            }
+            // CSealCtrl::SensorTick (each AI's entity tick): the registered rays taken and answered. The target's speed and
+            // stance are the frame's start (said: the game reads them where its tick order leaves them)
+            let (w, c) = (sim::vis::weights(), self.sight_k.as_ref());
+            let sightk = c.copied();
+            let maps = self.mz.as_ref().and_then(|m| m.aimaps.as_ref());
+            let lights = self.light_grid.as_ref();
+            for &j in &awake {
+                let s = &f.seals[j];
+                let k = f.ctls[j].as_ref().unwrap();
+                if live.sight_lost.contains_key(&j) {
+                    continue;
+                }
+                let team = client::mzfree::loaded_team(s);
+                let navy = team & 2 != 0;
+                let band = k.aware.band() as i32;
+                let turrets = live.turrets.len() as u32;
+                let reacts = move |t: usize| sim::airand::ReactIn { ent: turrets + t as u32, visible: false, flags: 0, dist_sq: 0.0, aware: band, navy, clock, tg: Default::default() };
+                let group = k.group;
+                let params = s.ai_params;
+                let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                let world = self.world.as_ref();
+                let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<(sim::sight::Inputs, bool), String> {
+                    let (vision, cs) = sightk.ok_or("SensorTick's constants or the mission's vision not read")?;
+                    let p = params.ok_or("the AI's m_aiParams not read")?;
+                    let grouped = group.ok_or("InGroup not known (visual_sens halved in a group)")?;
+                    let tb = body(t).ok_or("the target's body not posed")?;
+                    let maps = maps.ok_or("no AI maps")?;
+                    let lights = lights.ok_or("the world's light grid")?;
+                    let world = world.ok_or("no world")?;
+                    let v = tb.vel_w;
+                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    let pos = tb.node_pos;
+                    // GetFogVisibility(tail, tip) is asked only with the mission's fog weight on (m51's 0): the camera's fog
+                    // terms are not read here
+                    if vision.fog != 0.0 {
+                        return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
+                    }
+                    let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
+                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos)).map_err(|e| e.to_string())?;
+                    let max = if cs.min_range > p.visual_range { cs.min_range } else { p.visual_range };
+                    Ok((
+                        sim::sight::Inputs {
+                            left: 0.0,
+                            range: d.sqrt(),
+                            item190: false,
+                            max,
+                            inv: 1.0 / max,
+                            speed,
+                            vis: 0.0,
+                            stance: Some(tb.stance),
+                            light,
+                            line,
+                            fog: vision.fog,
+                            fog_vis: 0.0,
+                            flags: 0,
+                            sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
+                        },
+                        tb.invisible,
+                    ))
+                };
+                let Some(mats) = self.sight_mats.as_ref() else { break };
+                let Some((_, cs)) = sightk else { break };
+                let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &reacts);
+                if let Err(e) = r {
+                    eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
+                }
+            }
+            live.rays_post_tick();
         }
         self.collide.last = self.collide.now.take();
         self.collide.now = Some(v.clone());
@@ -519,6 +626,13 @@ impl Scene {
             if let Some(l) = self.tlive.as_ref() {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
                 eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
+                eprintln!(
+                    "[ab] frame {}: rays asked {}, registered {}, answered {}, seen {}, unperceived fades {}; first sightings {:?}; AIs whose reactions are not applied {:?}",
+                    x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.reacted.keys().collect::<Vec<_>>()
+                );
+                for (k, v) in &l.sight_lost {
+                    eprintln!("[ab]   census {k} lost: {v}");
+                }
             }
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {

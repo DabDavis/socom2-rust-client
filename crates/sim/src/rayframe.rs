@@ -63,25 +63,29 @@ pub struct Answer {
 
 /// SensorTick's take on a slot: `Ok(None)` when its request is not registered (nothing done), `Ok(Some(None))` when
 /// registered without a DiIntersect (taken, no visibility worked out), else the answer -- written into the slot
-/// (m_aware, m_visibility). `hits` the DiIntersect's (by index); `inp` func_0060AA20's other inputs (its `left` and
-/// `vis` filled here: the line left and the slot's visibility); `invisible` the target SEAL's m_invisible.
+/// (m_aware, m_visibility). `hits` the DiIntersect's (by index); `inp` func_0060AA20's other inputs from the ray's
+/// tail and tip (the line visibility, the fog's: ComputeLineVisibility and GetFogVisibility take the DiIntersect's
+/// ends) -- its `left`, `vis` and `flags` filled here (the line left, the slot's visibility and flags);
+/// `invisible` the target SEAL's m_invisible.
 #[allow(clippy::too_many_arguments)]
 pub fn take(
     pool: &mut Pool,
     s: &mut Slot,
     hits: &dyn Fn(usize) -> Option<Vec<vis::Hit>>,
     mats: &crate::material::Materials,
-    inp: sight::Inputs,
+    inp: &mut dyn FnMut(P, P) -> Result<sight::Inputs, String>,
     w: &[[f32; 7]; 4],
     c: &vis::Consts,
     invisible: bool,
-) -> Result<Option<Option<Answer>>, &'static str> {
-    let tail = s.ray.checked_sub(1).map(|q| pool.reqs[q].tail);
+) -> Result<Option<Option<Answer>>, String> {
+    let ends = s.ray.checked_sub(1).map(|q| (pool.reqs[q].tail, pool.reqs[q].tip));
     let Some(t) = pool.take(&mut s.ray) else { return Ok(None) };
     let Some((index, age)) = t else { return Ok(Some(None)) };
+    let (tail, tip) = ends.ok_or("the request's ends")?;
     let hits = hits(index).ok_or("the DiIntersect's hits not answered")?;
-    let left = vis::line_left(tail.ok_or("the request's tail")?, &hits, mats)?;
-    let (x, _) = sight::answer(&sight::Inputs { left, vis: s.vis, ..inp }, w);
+    let left = vis::line_left(tail, &hits, mats)?;
+    let i = inp(tail, tip)?;
+    let (x, _) = sight::answer(&sight::Inputs { left, vis: s.vis, flags: s.flags, ..i }, w);
     let (x, v, mut seen) = vis::blend(x, age, s.vis, c.lo, c.hi, c.seen);
     s.aware = x;
     s.vis = v;

@@ -138,12 +138,22 @@ impl Scene {
             // lane sense4: the sightings computed (none asked) while no enemy came within the AI's sight range
             // (`tlist.rs`: Live::ai_sight); hearing still record-only
             // lane sense5: hearing computed (`hear.rs`: the event pool and each AI's EventTick walks) while it meets nothing
+            // lane aibody3: the sightings computed through the sensor ray's frame (`tlist.rs`: ai_sight, rays_pre_tick,
+            // ai_sense_tick) while they ask no reaction of the AI
         }
         if self.mz.is_some() {
             self.hear_frame(dt);
         }
         if let Some(m) = self.mz.as_mut() {
-            let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
+            // (lane aibody3) the sightings are computed through the ray's frame; an AI whose sighting asks OnSetTargetVisible's
+            // reactions (SetAiAware, the react test, SetTarget) is lost to the alertness from then (`Live::reacted`)
+            let lost = self.tlive.as_ref().map(|l| {
+                let mut m = l.sight_lost.clone();
+                for (k, v) in &l.reacted {
+                    m.entry(*k).or_insert_with(|| v.clone());
+                }
+                (l.seeded, m)
+            });
             let hear = &self.hear;
             m.ai_tick(dt, &|i| {
                 let sight = match &lost {

@@ -197,7 +197,7 @@ fn rayframe_records() {
                     let Some((p, _, _)) = c.perc.as_ref() else {
                         // no perception computed on the record's side: its line left was 0
                         last_v = Some((key, None));
-                        let _ = rayframe::take(&mut pool, sl, &|_| Some(hits.clone()), &mats, inputs(&c, &maps, 0.0, 0.0, None, 0.0), &w, &consts, false);
+                        let _ = rayframe::take(&mut pool, sl, &|_| Some(hits.clone()), &mats, &mut |a, b| Ok(inputs(&c, &maps, a, b, 0.0, 0.0, None)), &w, &consts, false);
                         continue;
                     };
                     let stance = match p.factor[4] {
@@ -205,9 +205,7 @@ fn rayframe_records() {
                         x if x == 0.5 => Some(1),
                         _ => Some(0),
                     };
-                    let inp = inputs(&c, &maps, p.factor[1], p.factor[3], stance, sl.flags as f32);
-                    let inp = sight::Inputs { flags: sl.flags, ..inp };
-                    match rayframe::take(&mut pool, sl, &|_| Some(hits.clone()), &mats, inp, &w, &consts, false) {
+                    match rayframe::take(&mut pool, sl, &|_| Some(hits.clone()), &mats, &mut |a, b| Ok(inputs(&c, &maps, a, b, p.factor[1], p.factor[3], stance)), &w, &consts, false) {
                         Ok(Some(Some(a))) => {
                             t.v_b[1] += 1;
                             if a.left.to_bits() == c.b120.to_bits() {
@@ -311,8 +309,8 @@ fn rayframe_records() {
 
 /// func_0060AA20's inputs off the V line where fed (range, the perception's limits, the fog's words and visibility,
 /// the viewer's visual_sens; the target's speed, light and stance) and the line visibility computed.
-fn inputs(c: &vis::VisCall, maps: &sim::aimap::AiMaps, speed: f32, light: f32, stance: Option<u32>, _f: f32) -> sight::Inputs {
-    let line = c.ray.as_ref().and_then(|(a, b, _)| sight::line_visibility(maps, *a, *b, 1).ok()).unwrap_or(0.0);
+fn inputs(c: &vis::VisCall, maps: &sim::aimap::AiMaps, tail: [f32; 3], tip: [f32; 3], speed: f32, light: f32, stance: Option<u32>) -> sight::Inputs {
+    let line = sight::line_visibility(maps, tail, tip, 1).unwrap_or(0.0);
     let fog = sight::Vision::from_words(&c.fog_words).map_or(0.0, |v| v.fog);
     sight::Inputs {
         left: 0.0,
