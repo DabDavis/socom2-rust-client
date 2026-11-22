@@ -39,6 +39,8 @@ pub(crate) struct CollideState {
     pub clean: std::collections::HashMap<usize, gamez::chars::Seal>,
     pub satchel: std::collections::HashMap<usize, bool>,
     pub person: Option<usize>,
+    /// (lane aibody2) the sensing pass's VU0 (the heads and necks: PartInSpace)
+    pub vu0: Option<sim::body::Vu0>,
 }
 
 impl Scene {
@@ -117,13 +119,37 @@ impl Scene {
             // m_mid_plane plus SeeFarther's factor (the player's scope)
             let far = self.sn4_far;
             let seals: Vec<(u32, bool)> = f.seals.iter().map(|s| (client::mzfree::loaded_team(s), s.alive)).collect();
+            if self.collide.vu0.is_none() {
+                self.collide.vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            }
+            let (bodies, vu0) = (&self.collide.bodies, &mut self.collide.vu0);
+            // (lane aibody2) _GetTargetPerception's cone test: the AI's view cone (UpdateViewCone: its head, its look, the
+            // node's back) against the target's neck, or the target's speed ahead, or -- a Navy SEAL -- near behind
+            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<bool, String> {
+                let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
+                let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
+                let me = body(i).ok_or("the AI's body not posed (its head)")?;
+                let look = me.look.ok_or("the AI's look turning (m_look: ScanTick's, not live)")?;
+                let (head, m) = me.part_w(vu0, "head")?;
+                let cone = sim::sense::view_cone_ai(head, sim::throw::rotate(&m, look), &m, view.visrange, view.fovtan);
+                let tb = body(j).ok_or("the target's body not posed (its neck)")?;
+                let (neck, _) = tb.part_w(vu0, "neck")?;
+                let s = sim::sense::Sense { cone, visrange: view.visrange, team, navy: team & 2 != 0, far: Some(far), ..Default::default() };
+                let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
+                let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
+                sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())
+            };
             for (j, s) in f.seals.iter().enumerate() {
                 let Some(Some(k)) = f.ctls.get(j) else { continue };
                 if k.asleep || k.refused.is_some() || live.sight_lost.contains_key(&j) {
                     continue;
                 }
                 let r = match far {
-                    Some(far) => live.ai_sight(j, k.view.as_ref(), client::mzfree::loaded_team(s), far, &seals),
+                    Some(far) => {
+                        let team = client::mzfree::loaded_team(s);
+                        let view = k.view;
+                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far))
+                    }
                     None => Err("the world camera's m_mid_plane".into()),
                 };
                 if let Err(e) = r {
@@ -492,6 +518,7 @@ impl Scene {
             );
             if let Some(l) = self.tlive.as_ref() {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
+                eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
             }
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {
@@ -575,4 +602,9 @@ pub(crate) struct AbCounts {
     pub ctl_refused: usize,
     pub asleep: usize,
     pub said: std::collections::BTreeSet<usize>,
+}
+
+/// (lane aibody2) the AI controllers awake and not refused now (the sightings' candidates).
+fn f_awake(s: &Scene) -> usize {
+    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.ctls.iter().filter(|k| matches!(k, Some(k) if !k.asleep && k.refused.is_none())).count())
 }

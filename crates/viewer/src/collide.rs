@@ -206,6 +206,12 @@ pub(crate) struct BodySrc {
     pub quat: [f32; 4],
     pub held: Option<&'static [u8]>,
     pub satchel: bool,
+    /// (lane aibody2) the body's look as Tick_0 last left it (an AI's `m_look.m_curr_dir`; a body with no CLook
+    /// state straight ahead only when its look is done -- else `None`) and its `m_velW` (the frame's start: the
+    /// sensing pass's reads)
+    pub look: Option<[f32; 3]>,
+    pub vel_w: [f32; 3],
+    pub node_pos: [f32; 3],
 }
 
 /// The item in hand's node (PostCreateSeal's name by its fire class: rifle, pistol, launcher; a grenade's or no
@@ -226,8 +232,16 @@ pub(crate) fn satchel_worn(kit: &sim::kit::Kit) -> bool {
 }
 
 impl BodySrc {
+    /// (lane aibody2) `GetHeadPosW` / `GetNeckPosW`: the part through the node's matrix (`sim::dipool::part_w`), and the
+    /// node's matrix (the frame's start: the sensing pass runs before the bodies' tick -- eyes_record's measure).
+    pub(crate) fn part_w(&self, vu0: &mut sim::body::Vu0, name: &str) -> Result<([f32; 3], [f32; 16]), &'static str> {
+        let m = sim::throw::node_matrix(&self.quat, self.node_pos);
+        Ok((sim::dipool::part_w(&self.parts, vu0, &m, name)?, m))
+    }
+
     pub(crate) fn of(child: usize, pl: &sim::play::Player, satchel: bool) -> BodySrc {
-        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel }
+        let look = pl.ai_look.map(|l| l.curr_dir).or(pl.look.look_done.then_some(pl.look.look_dir));
+        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel, look, vel_w: pl.vel_w, node_pos: pl.pos }
     }
 }
 

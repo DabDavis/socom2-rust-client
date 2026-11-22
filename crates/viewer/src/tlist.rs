@@ -44,6 +44,8 @@ pub(crate) struct Live {
     pub sight_lost: std::collections::BTreeMap<usize, String>,
     /// lane sense5: the census SEALs as this frame's update read them (the hearing's places)
     pub ins: Vec<SealIn>,
+    /// (lane aibody2) the AIs' cone tests made live (an enemy within range) and how many perceived nothing
+    pub cone_tests: usize,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -271,7 +273,21 @@ impl Live {
     /// sightings are computed: none (Ok). From the first such target, refused for good (the ray's answer, the cone
     /// test and the reactions after it are not live). `view` the AI's (InitAiBrain's: `Ctl::view`; m_visrange's value
     /// as set -- the reactions that scale it are not run here, and an AI whose controller refused is not asked).
-    pub(crate) fn ai_sight(&mut self, census: usize, view: Option<&sim::sense::View>, team: u32, far: f32, seals: &[(u32, bool)]) -> Result<(), String> {
+    ///
+    /// (lane aibody2) An enemy within range is asked of `perceive` (target census, its m_distSq): _GetTargetPerception's
+    /// cone test on the AI's posed head and look and the target's neck and m_velW (the frame's start). One not
+    /// perceived asks no ray and stays unseen (its visibility 0 decays to 0, OnSetTargetVisible(false) changes
+    /// nothing): still computed. A perceived one refuses for good (its ray: the DI pool, line_left, answer, blend,
+    /// on_visible -- not live).
+    pub(crate) fn ai_sight(
+        &mut self,
+        census: usize,
+        view: Option<&sim::sense::View>,
+        team: u32,
+        far: f32,
+        seals: &[(u32, bool)],
+        perceive: &mut dyn FnMut(usize, f32) -> Result<bool, String>,
+    ) -> Result<(), String> {
         if let Some(r) = self.sight_lost.get(&census) {
             return Err(r.clone());
         }
@@ -290,7 +306,12 @@ impl Live {
             for (j, d) in last {
                 let Some(&(t, alive)) = seals.get(j) else { continue };
                 if alive && t & team == 0 && d <= range {
-                    return Err(format!("an enemy (census {j}) within its sight range: the ray's answer not computed live"));
+                    self.cone_tests += 1;
+                    match perceive(j, d) {
+                        Ok(false) => {}
+                        Ok(true) => return Err(format!("an enemy (census {j}) perceived (in its view cone): the ray's answer not computed live")),
+                        Err(e) => return Err(format!("an enemy (census {j}) within its sight range, the cone test refused: {e}")),
+                    }
                 }
             }
             if let Some(l) = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))) {
