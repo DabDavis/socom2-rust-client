@@ -84,6 +84,7 @@ fn kit_weapons(disc: iso::Iso) -> Vec<sim::kit::KitWeapon> {
             known: true,
             recoil_pct: w.recoil_pct,
             max_range: 0.0,
+            ai_range: w.ai_range,
             zoom_modes: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.0).unwrap_or_default(),
             num_zoom: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.1).unwrap_or(0),
         })
@@ -333,4 +334,99 @@ fn aiattack_record() {
         }
     }
     assert!(neg == 0 || broke, "negative control {neg} broke nothing");
+}
+
+/// Lane ai19: CAiWepHint::GetWeaponAccuracy (`KitWeapon::ai_accuracy`, AttackTick's ChooseWeapon test and
+/// func_0055F0A0's spread) and the reader's `ai_params` (`ui::equip::Weapon::ai_range`) held to the records: each
+/// `[ai] <id> Fw` line's `wa` (the accuracy at its `di`) against ours over the weapon whose optimal range the SEAL's
+/// last `Aw` line printed (`er`: m_ai_params' two ends) -- that range found in the disc's list (the reader), its
+/// `hard_min` the list's (refused where weapons of that range disagree). Control AIACC_NEG=1: the accuracy doubled -- NOT decisive here
+/// (every recorded shot is within the default range 50..1000: the answer 1 either way).
+#[test]
+fn ai_weapon_accuracy() {
+    let recs = recs();
+    let Some(disc) = oracle::disc() else {
+        println!("SKIP: no disc");
+        return;
+    };
+    common::require_records("ai_weapon_accuracy", &recs);
+    {
+        let mut files = gamez::files::Files::new(oracle::disc().unwrap());
+        let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").unwrap(), 0, 1).unwrap();
+        let b = wz.fetch(wz.root.find(b"zweapon.rdr").unwrap()).unwrap();
+        let has = |p: &[u8]| b.windows(p.len()).filter(|w| w.eq_ignore_ascii_case(p)).count();
+        println!("zweapon.rdr: `ai_params` {} times, `optimal_range` {}, `hard_min` {}", has(b"ai_params"), has(b"optimal_range"), has(b"hard_min"));
+    }
+    let ws = kit_weapons(disc);
+    let neg = std::env::var("AIACC_NEG").is_ok();
+    let mut broke = false;
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    for w in &ws {
+        *kinds.entry(format!("{:?}", w.ai_range)).or_default() += 1;
+    }
+    println!("the disc's weapons by m_ai_params: {kinds:?}");
+    for d in recs.split(':') {
+        let log = format!("{d}/run.log");
+        if !gamez::runlog::exists(&log) {
+            continue;
+        }
+        let r = gamez::runlog::open(&log).unwrap();
+        let mut er: std::collections::HashMap<String, (f32, f32)> = Default::default();
+        let (mut n, mut same, mut unknown, mut ambiguous) = (0, 0, 0, 0);
+        let mut first: Option<String> = None;
+        let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+        for l in r.split(b'\n') {
+            let l = l.unwrap();
+            if !l.starts_with(b"[ai] ") {
+                continue;
+            }
+            let s = String::from_utf8_lossy(&l).into_owned();
+            let t: Vec<&str> = s.split_whitespace().collect();
+            match t.get(2) {
+                Some(&"Aw") => {
+                    let e = after(&t, "er");
+                    er.insert(t[1].to_string(), (hexf(e[0]), hexf(e[1])));
+                }
+                Some(&"Fw") => {
+                    let (i, o) = t.split_at(t.iter().position(|w| *w == "->").unwrap());
+                    if after(i, "s4")[0] == "1" || u32::from_str_radix(after(i, "fl")[0], 16).unwrap() & 0x40C0000 != 0 {
+                        continue;
+                    }
+                    let Some(&(lo, hi)) = er.get(t[1]) else { continue };
+                    let wa = hexf(after(o, "wa")[0]);
+                    if wa < 0.0 {
+                        continue; // no weapon
+                    }
+                    n += 1;
+                    *seen.entry(format!("{lo}..{hi} {}", if wa == 1.0 { "1" } else if wa == 0.0 { "0" } else { "between" })).or_default() += 1;
+                    let of: Vec<&sim::kit::KitWeapon> = ws.iter().filter(|w| w.ai_range.0 == lo && w.ai_range.1 == hi).collect();
+                    if of.is_empty() {
+                        unknown += 1;
+                        continue;
+                    }
+                    if of.iter().any(|w| w.ai_range.2 != of[0].ai_range.2) {
+                        ambiguous += 1;
+                        continue;
+                    }
+                    let ours = of[0].ai_accuracy(hexf(after(o, "di")[0]), neg);
+                    if ours.to_bits() == wa.to_bits() {
+                        same += 1;
+                    } else if first.is_none() {
+                        first = Some(format!("SEAL {}: range {lo}..{hi} at {}: ours {ours} the record's {wa}", t[1], hexf(after(o, "di")[0])));
+                    }
+                }
+                _ => {}
+            }
+        }
+        println!("{d}: GetWeaponAccuracy {same}/{n} (range not in the list {unknown}, hard_min ambiguous {ambiguous}) first {first:?}; by range and answer {seen:?}");
+        if neg {
+            broke |= same < n;
+        } else {
+            assert!(n > 0, "{d}: no Fw lines with an Aw range");
+            assert_eq!(unknown + ambiguous, 0, "{d}: the reader's ranges");
+            assert_eq!(same, n, "{d}: GetWeaponAccuracy");
+        }
+    }
+    // (not decisive in these records: every shot at 50..1000, inside it -- the control is said, not asserted)
+    println!("control {}: {}", neg, if broke { "parts" } else { "agrees everywhere (not decisive)" });
 }

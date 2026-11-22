@@ -50,6 +50,10 @@ pub struct Weapon {
     pub recoil_pct: f32,
     /// `Maximum_Range` as read (the reader scales it by the world's scale, OVL1 0x3DFE10).
     pub max_range: f32,
+    /// (lane ai19) `m_ai_params` (CZWeapon::AI_PARAMS::Read, zwep_weapon.cpp, from the entry's `ai_params`): the
+    /// optimal range (the constructor's 50 .. 1000; `optimal_range`'s two reals only when the first is below the
+    /// second) and `hard_min` (the tag present) -- CAiWepHint::GetWeaponAccuracy's.
+    pub ai_range: (f32, f32, bool),
     /// `IconTextureName` ("NOT FOUND" absent; lane hud): the texture the weapon list's Hookup
     /// looks up (`m_icon` only when a loaded library has it) -- the HUD's item icon.
     pub icon: Option<Vec<u8>>,
@@ -266,6 +270,18 @@ impl Weapons {
                     reload_after_shot: rdr::findtag(e, b"ReloadAfterShot").is_some(),
                     recoil_pct: real(b"RecoilPct", 0.0),
                     max_range: real(b"Maximum_Range", 0.0),
+                    ai_range: {
+                        let mut r = (50.0f32, 1000.0f32, false);
+                        if let Some(a) = rdr::findtag(e, b"ai_params").and_then(|f| f.value()) {
+                            let mut v = [0f32; 2];
+                            if rdr::find_real(a, b"optimal_range", &mut v) && v[0] < v[1] {
+                                r.0 = v[0];
+                                r.1 = v[1];
+                            }
+                            r.2 = rdr::findtag(a, b"hard_min").is_some();
+                        }
+                        r
+                    },
                     icon: Some(s(b"IconTextureName")),
                     max_fire_mode: max_mode[0],
                     has_fire_modes: modes,

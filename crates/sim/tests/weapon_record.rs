@@ -234,6 +234,7 @@ fn weapon_record(dir: &str, one: bool, saves: bool, sel: bool, thr: bool, blk: b
                 known: true,
                 recoil_pct: w.recoil_pct,
                 max_range: w.max_range * scale,
+                ai_range: w.ai_range,
                 zoom_modes: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.0).unwrap_or_default(),
                 num_zoom: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.1).unwrap_or(0),
             })
