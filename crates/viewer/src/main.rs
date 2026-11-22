@@ -605,6 +605,8 @@ impl Scene {
         })();
         if let (Some(cb), Some(mz), Some(w)) = (self.combat.as_mut(), self.mz.as_mut(), self.world.as_ref()) {
             cb.frame(p, w, &self.engine.assets, mz, acc);
+            // (lane ai16) the AIs' fire, gated on their sighting of the player (none computed yet: refused)
+            cb.ai_attack(&|_| None);
         }
         // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
         if let Some(mut cb) = self.combat.take() {
