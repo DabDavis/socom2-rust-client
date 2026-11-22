@@ -44,6 +44,7 @@ mod chars;
 mod collide;
 mod combat;
 mod fe;
+mod hear;
 mod follow;
 mod hud;
 mod mission;
@@ -121,6 +122,8 @@ struct Scene {
     collide: follow::CollideState,
     /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
     tlive: Option<tlist::Live>,
+    /// lane sense5: the AI event pool and the AIs' hearing
+    hear: hear::Hearing,
     /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
     sn4_far: Option<f32>,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
@@ -198,6 +201,7 @@ impl Scene {
             followers_tried: false,
             collide: Default::default(),
             tlive: None,
+            hear: Default::default(),
             sn4_far: None,
             sky_check: (0, 0),
             mz_rec: vec![],

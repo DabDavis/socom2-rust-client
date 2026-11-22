@@ -19,6 +19,7 @@
 //! machine by `mrun::run_posed`.
 
 pub mod ai;
+pub mod aievent;
 pub mod aipose;
 pub mod airand;
 pub mod aitask;

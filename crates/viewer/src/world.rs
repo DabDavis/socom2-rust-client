@@ -131,19 +131,34 @@ impl Scene {
         // AI (asleep: ticked on; awake or its controller refused: refused once, holding its last frame)
         // lane ai7: each awake AI's state frame (CSealCtrlAi::Tick's StateTick: the script's on its anim) before its
         // body; the alertness is lane sense's (not computed: a script's band refuses its controller)
-        if let Some(m) = self.mz.as_mut() {
+        {
             // lane aistate: the alertness's run-down is ours; its inputs -- the sightings (SensorTick's RequestRay from
             // the AI's head to the target's neck, answered by the DI pool frames later: the free loop's AIs are unposed
             // and the pool's batching unmodelled) and hearing (EventTick over the event pool, unwritten) -- are not
             // lane sense4: the sightings computed (none asked) while no enemy came within the AI's sight range
             // (`tlist.rs`: Live::ai_sight); hearing still record-only
+            // lane sense5: hearing computed (`hear.rs`: the event pool and each AI's EventTick walks) while it meets nothing
+        }
+        if self.mz.is_some() {
+            self.hear_frame(dt);
+        }
+        if let Some(m) = self.mz.as_mut() {
             let lost = self.tlive.as_ref().map(|l| (l.seeded, l.sight_lost.clone()));
-            m.ai_tick(dt, &|i| match &lost {
-                Some((true, lost)) => match lost.get(&i) {
-                    Some(e) => Err(format!("the sightings: {e}; and hearing (EventTick's event pool) record-only")),
-                    None => Err("hearing (EventTick's event pool: CAiEvent's pool not written) record-only -- the sightings computed: none".into()),
-                },
-                _ => Err("the sightings (the target lists not live) and hearing (EventTick's event pool) record-only".into()),
+            let hear = &self.hear;
+            m.ai_tick(dt, &|i| {
+                let sight = match &lost {
+                    Some((true, lost)) => match lost.get(&i) {
+                        Some(e) => Err(format!("the sightings: {e}")),
+                        None => Ok(()),
+                    },
+                    _ => Err("the sightings (the target lists not live)".to_string()),
+                };
+                match (sight, hear.of(i)) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(a), Ok(())) => Err(format!("{a} (hearing computed: nothing)")),
+                    (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
+                    (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+                }
             });
         }
         let frames = self.ai_frames();

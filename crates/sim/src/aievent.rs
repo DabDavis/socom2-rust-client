@@ -1,0 +1,306 @@
+//! Lane sense5: hearing -- the AI events (ai/ai_events.cpp: CAiEvent's in-use and persistent lists, `Create`,
+//! the scheduler's `CAiEvent::Tick`, `GetNextEvent`), each SEAL's own event kept up to the frame (seal.cpp's
+//! func_00550A80: its footsteps, kind 3, or its corpse, kind 5), `CSealCtrlAi::UpdateEventMask` and
+//! `CSealCtrlAi::EventTick`'s two walks (ai/seal_aievent.cpp) -- as far as their answer is decided without
+//! `CSealCtrlAi::HandleEvent` (OVL2 0x5F95D0: the event queue, the state's Virtual34, the kinds' reactions --
+//! not written). A walk that FINDS an event hands it to HandleEvent: refused there ([`Heard::Found`]). A walk that
+//! finds none is the game's: nothing handled, nothing marked (the seen bits only HandleEvent's MarkEvent sets).
+//!
+//! The footstep's range is decided only between its bounds here: alive and not an asleep AI's, it is
+//! `data_0064FCA0` standing (no throttle), else saturated to [`data_0064FCA0`, `data_0064FCA8`] after the speed,
+//! the ground's noise, `m_invisible` and theMission+0x170 -- so `max(lo, hi)` bounds it whatever those are; an
+//! asleep or dozing AI's is 1e-6 squared; a corpse's 400 (kind 5, seen 10 up) until a HandleEvent clears its kind.
+//! [`Event::bound`] says which: a walk that meets an event whose bound reaches the AI is refused as found, since
+//! only the exact range would say (`Heard::Maybe`). Not modelled (the callers refuse): a round's pass-by events
+//! (seal_control.cpp / seal_ai.cpp: DistToVector within 70 -> AIE_HELPME at 1500), CreateAiEvent's callouts, the
+//! ZAnim EVENT task, the explosion's (zwep_projectile.cpp's kind 8).
+
+/// CAiEvent::EVENT
+pub const AIE_UNKNOWN: u8 = 0;
+pub const AIE_GENERIC: u8 = 1;
+pub const AIE_POINT: u8 = 2;
+pub const AIE_ENTITY: u8 = 3;
+pub const AIE_VOICE: u8 = 4;
+pub const AIE_CORPSE: u8 = 5;
+pub const AIE_WEPHIT: u8 = 6;
+pub const AIE_WEPFIRE: u8 = 7;
+pub const AIE_EXPLOSION: u8 = 8;
+pub const AIE_HELPME: u8 = 9;
+pub const AIE_ALARM: u8 = 10;
+pub const AIE_LIGHTSOFF: u8 = 11;
+pub const AIE_DOOR: u8 = 12;
+
+/// CAiEvent::NoExpire
+pub const NO_EXPIRE: f32 = -99.0;
+/// s_eventMinDuration
+pub const MIN_DURATION: f32 = 0.1;
+
+const fn bits(k: &[u8]) -> u32 {
+    let mut m = 0u32;
+    let mut i = 0;
+    while i < k.len() {
+        m |= 1 << k[i];
+        i += 1;
+    }
+    m
+}
+
+/// UpdateEventMask's statics (MakeMaskEx's lists, AIE_NONE last and not a bit).
+pub const MASK_ALL: u32 = !(1 << AIE_UNKNOWN);
+pub const MASK_ASLEEP: u32 =
+    bits(&[AIE_UNKNOWN, AIE_GENERIC, AIE_POINT, AIE_ENTITY, AIE_VOICE, AIE_CORPSE, AIE_DOOR, AIE_HELPME, AIE_ALARM, AIE_LIGHTSOFF]);
+pub const MASK_UNAWARE: u32 =
+    bits(&[AIE_UNKNOWN, AIE_GENERIC, AIE_POINT, AIE_ENTITY, AIE_CORPSE, AIE_HELPME, AIE_ALARM, AIE_LIGHTSOFF, AIE_EXPLOSION]);
+pub const MASK_DEAF: u32 = bits(&[AIE_UNKNOWN, AIE_GENERIC, AIE_ALARM, AIE_LIGHTSOFF, AIE_CORPSE, AIE_POINT, AIE_DOOR]);
+
+/// `CSealCtrlAi::UpdateEventMask` (OVL2 0x572D70): `awake` AiAwake (bits 8 and 9 clear), `online` theNetwork.m_9.
+pub fn event_mask(team: u32, awake: bool, online: bool) -> u32 {
+    let mut m = MASK_ALL;
+    if team & 2 != 0 {
+        m &= !MASK_DEAF;
+    } else {
+        if !awake || team & 0x400_0000 != 0 {
+            m &= !MASK_ASLEEP;
+        }
+        if team & 0x1000_0000 != 0 || team & 0x2_0000 != 0 {
+            m &= !MASK_UNAWARE;
+        }
+    }
+    if online {
+        m = 0;
+    }
+    m
+}
+
+/// The footstep's constants (OVL2 data: func_00550A80's data_0064FCA0 / data_0064FCA8).
+#[derive(Clone, Copy, Debug)]
+pub struct Consts {
+    pub foot_lo: f32,
+    pub foot_hi: f32,
+}
+
+impl Consts {
+    pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
+        let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)? })
+    }
+
+    /// The most a living, not-asleep SEAL's footstep range can be (func_00550A80: lo standing, else saturated).
+    pub fn foot_max(&self) -> f32 {
+        self.foot_lo.max(self.foot_hi)
+    }
+}
+
+/// How well an event's squared range is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Range {
+    Exact(f32),
+    /// at most this (squared)
+    AtMost(f32),
+}
+
+impl Range {
+    fn sq(self) -> f32 {
+        match self {
+            Range::Exact(r) | Range::AtMost(r) => r,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub id: u32,
+    pub ty: u8,
+    pub duration: f32,
+    pub pos: [f32; 3],
+    pub range_sq: Range,
+    pub owner: u32,
+    pub visible: bool,
+}
+
+impl Event {
+    pub fn persistent(&self) -> bool {
+        self.duration == NO_EXPIRE
+    }
+}
+
+/// The SEAL's own event as func_00550A80 leaves it (PrePostTick): `alive`, `ai_asleep` (an AI's controller with
+/// bit 8 or 9 set), `corpse_kind` whether a dead SEAL's event still has a kind (no HandleEvent has cleared it).
+pub fn own_event(k: &Consts, owner: u32, pos: [f32; 3], alive: bool, ai_asleep: bool, corpse_kind: bool) -> Option<Event> {
+    let (ty, range_sq, visible, pos) = if alive {
+        if ai_asleep {
+            (AIE_ENTITY, Range::Exact(0.000_001_000_000_1), false, pos)
+        } else {
+            let m = k.foot_max();
+            (AIE_ENTITY, Range::AtMost(m * m), false, pos)
+        }
+    } else if corpse_kind {
+        (AIE_CORPSE, Range::Exact(160000.0), true, [pos[0], pos[1] + 10.0, pos[2]])
+    } else {
+        return None;
+    };
+    Some(Event { id: 0, ty, duration: NO_EXPIRE, pos, range_sq, owner, visible })
+}
+
+/// CAiEvent's lists: the running ones (made by Create with a duration, aged by the scheduler's Tick) and the
+/// persistent ones (here each SEAL's own, set up again each frame by the caller: [`own_event`]).
+#[derive(Clone, Debug, Default)]
+pub struct Pool {
+    pub inuse: Vec<Event>,
+    pub persist: Vec<Event>,
+    pub next_id: u32,
+}
+
+impl Pool {
+    /// CAiEvent::Create on an Acquire'd event: the next id; persistent or running at least MIN_DURATION.
+    pub fn create(&mut self, mut e: Event) {
+        e.id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if e.persistent() {
+            self.persist.push(e);
+        } else {
+            if e.duration < MIN_DURATION {
+                e.duration = MIN_DURATION;
+            }
+            self.inuse.push(e);
+        }
+    }
+
+    /// The "CAiEventTick" task (4.5): every running event's Tick(dT) (`m_duration -= dT`, done at <= 0), the done
+    /// ones removed in order (remove_if).
+    pub fn tick(&mut self, dt: f32) {
+        self.inuse.retain_mut(|e| {
+            if e.duration == NO_EXPIRE {
+                return true;
+            }
+            e.duration -= dt;
+            !(e.duration <= 0.0)
+        });
+    }
+}
+
+/// What a walk met.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    /// no event passed GetNextEvent: nothing handled
+    None,
+    /// GetNextEvent answered this one (exact range): HandleEvent decides -- not written
+    Found { persist: bool, id: u32, ty: u8, owner: u32, dist_sq: f32 },
+    /// an event whose range is known only by its bound reaches the AI: whether GetNextEvent answers it is not known
+    Maybe { persist: bool, ty: u8, owner: u32, dist_sq: f32 },
+}
+
+/// `CAiEvent::GetNextEvent` over one list from its start (no seen bits set: only HandleEvent marks), `mask` the AI's,
+/// `owner` its id; the first answered that HandleEvent would not answer false without a side effect (`comrade`, see
+/// [`event_walks`]).
+fn walk(list: &[Event], persist: bool, pos: [f32; 3], mask: u32, owner: u32, scale: f32, comrade: &dyn Fn(u32) -> bool) -> Heard {
+    for e in list {
+        if mask & (1u32 << (e.ty as u32 & 31)) == 0 {
+            continue;
+        }
+        if e.owner == owner {
+            continue;
+        }
+        // HandleEvent on a comrade's footstep: not seen (ENTITY never marked), the own event's order, the owner's SEAL
+        // (func_00572D30: m_26c is never 4 -- InitAiBrain writes 0..3), GetLocation (unknown: false, ENTITY unmarked),
+        // not visible, MarkEvent (ENTITY: nothing), the state's Virtual34 (the base's true: the caller's `comrade`
+        // answers false for a state that overrides it), AIE_ENTITY's case `if (!comrade)`: false -- whatever the range
+        if e.ty == AIE_ENTITY && comrade(e.owner) {
+            continue;
+        }
+        let d = [e.pos[0] - pos[0], e.pos[1] - pos[1], e.pos[2] - pos[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r = e.range_sq.sq();
+        let hit = r == 0.0 || dist_sq < r * scale;
+        if hit {
+            return match e.range_sq {
+                Range::Exact(_) => Heard::Found { persist, id: e.id, ty: e.ty, owner: e.owner, dist_sq },
+                Range::AtMost(_) => Heard::Maybe { persist, ty: e.ty, owner: e.owner, dist_sq },
+            };
+        }
+    }
+    Heard::None
+}
+
+/// `CSealCtrlAi::EventTick`'s walks for an AI at `pos` (its m_posW), `id` its entity id, `mask` its m_eventMask,
+/// `scale` m_audiofactor x func_005750D0(6), `awake` (bits 8, 9 clear: the persistent walk). `comrade(owner)`: the
+/// event's owner a SEAL sharing a team bit with the AI AND the AI's top state's Virtual34 the base's (not
+/// CAiSAction's or CAiSBreach's) -- HandleEvent then answers a footstep false with no side effect. The alternate-frame
+/// return is NOT applied: an event any walk could meet is answered (the frame's parity, zVid.frameNumber ^ the id,
+/// only decides which walk meets it first). The own event's look (SetLookPosW(5) while it lasts) is the caller's.
+pub fn event_walks(p: &Pool, pos: [f32; 3], id: u32, mask: u32, scale: f32, awake: bool, comrade: &dyn Fn(u32) -> bool) -> Heard {
+    if mask != 0 {
+        let h = walk(&p.inuse, false, pos, mask, id, scale, comrade);
+        if h != Heard::None {
+            return h;
+        }
+    }
+    if !awake {
+        return Heard::None;
+    }
+    walk(&p.persist, true, pos, mask, id, scale, comrade)
+}
+
+/// The AI's own event (SEAL_AI_PARAMS' CAiEvent at 0x628: CAiEvent's constructor -- duration 0 -- until
+/// SetAiEvent): its Tick at EventTick's start and whether it still lasts after (`Expired`'s complement: the look).
+pub fn own_tick(duration: &mut f32, dt: f32) -> bool {
+    if *duration != NO_EXPIRE {
+        *duration -= dt;
+    }
+    !(*duration != NO_EXPIRE && *duration <= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks() {
+        // a Navy SEAL hears all but the deaf set; an asleep terrorist only weapon fire, hits and explosions
+        assert_eq!(event_mask(2, true, false) & (1 << AIE_ENTITY), 1 << AIE_ENTITY);
+        assert_eq!(event_mask(2, true, false) & (1 << AIE_CORPSE), 0);
+        assert_eq!(event_mask(4, false, false), (1 << AIE_WEPHIT) | (1 << AIE_WEPFIRE) | (1 << AIE_EXPLOSION) | 0xFFFF_E000);
+        assert_eq!(event_mask(4, true, true), 0);
+    }
+
+    #[test]
+    fn pool_ages() {
+        let mut p = Pool::default();
+        p.create(Event { id: 0, ty: AIE_WEPFIRE, duration: 0.05, pos: [0.0; 3], range_sq: Range::Exact(100.0), owner: 1, visible: false });
+        assert_eq!(p.inuse[0].duration, MIN_DURATION);
+        let h = event_walks(&p, [5.0, 0.0, 0.0], 9, event_mask(4, true, false), 1.0, true, &|_| false);
+        assert!(matches!(h, Heard::Found { ty: AIE_WEPFIRE, .. }));
+        // its own shot is not heard
+        assert_eq!(event_walks(&p, [5.0, 0.0, 0.0], 1, MASK_ALL, 1.0, true, &|_| false), Heard::None);
+        // a comrade's footstep at any range: false, nothing done; an enemy's within the bound: not known
+        let k = Consts { foot_lo: 30.0, foot_hi: 60.0 };
+        let mut q = Pool::default();
+        q.create(own_event(&k, 3, [10.0, 0.0, 0.0], true, false, false).unwrap());
+        assert_eq!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, true, &|o| o == 3), Heard::None);
+        assert!(matches!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, true, &|_| false), Heard::Maybe { .. }));
+        assert_eq!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, false, &|_| false), Heard::None);
+        p.tick(0.06);
+        assert_eq!(p.inuse.len(), 1);
+        p.tick(0.06);
+        assert!(p.inuse.is_empty());
+    }
+}
+
+/// Every event `CAiEvent::GetNextEvent` answers on one list from its start, in order (no seen bits: the caller
+/// drops the ones a HandleEvent marked), with its distance squared -- the walk's HandleEvent calls until one answers
+/// true. Ranges as recorded (`Range::Exact`); a bounded one is answered when its bound reaches.
+pub fn answered(list: &[Event], pos: [f32; 3], mask: u32, owner: u32, scale: f32) -> Vec<(usize, f32)> {
+    let mut v = vec![];
+    for (i, e) in list.iter().enumerate() {
+        if mask & (1u32 << (e.ty as u32 & 31)) == 0 || e.owner == owner {
+            continue;
+        }
+        let d = [e.pos[0] - pos[0], e.pos[1] - pos[1], e.pos[2] - pos[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let r = e.range_sq.sq();
+        if r == 0.0 || dist_sq < r * scale {
+            v.push((i, dist_sq));
+        }
+    }
+    v
+}
