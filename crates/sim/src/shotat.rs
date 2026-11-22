@@ -37,8 +37,8 @@ const SPRAY_CHANCE: f32 = 0.15;
 pub const INFINITE: f32 = -1.0;
 /// AI_LOOK 6 (the shot's point)
 pub const LOOK_SHOT: u8 = 6;
-/// GOAL_MOVE
-pub const GOAL_MOVE: u8 = 1;
+/// GOAL_MOVE (ai_states.h's GOAL_TYPE: NONE 0, SCAN 1, LOOK 2, MOVE 3, SHOOT 4, AVOID 5, RECOVER 6)
+pub const GOAL_MOVE: u8 = 3;
 
 /// `4.656613e-10f * rand()` (the chance's factor)
 pub fn unit(r: i32) -> f32 {
@@ -46,19 +46,30 @@ pub fn unit(r: i32) -> f32 {
 }
 
 /// `Rfloat(min, range)` as a float: the minimum, plus the range times a draw when the range is not zero.
-pub fn rfloat(min: f32, range: f32, h: &mut dyn Host) -> f32 {
+pub fn rfloat(min: f32, range: f32, site: Draw, h: &mut dyn Host) -> f32 {
     if range == 0.0 {
         min
     } else {
-        let r = unit(h.rand());
+        let r = unit(h.rand(site));
         min + range * r
     }
+}
+
+/// Where the state draws (the host's stream is the mission's; a record names each draw's caller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draw {
+    /// signal 0's Random(0.05, 0.2) (the Rfloat's out-of-line copy)
+    Wait,
+    /// func_00609190's chance
+    React,
+    /// signal 1's Random(0.25, 0.25) (the Rfloat's copy)
+    StanceBack,
 }
 
 /// What the shot-at state reads of and does to its AI. Every call is the game's, in the game's order.
 pub trait Host {
     /// newlib's rand() (the mission's one stream)
-    fn rand(&mut self) -> i32;
+    fn rand(&mut self, site: Draw) -> i32;
     /// m_stateStack.m_timer (the controller's stack's clock: zeroed by the push, run by every running tick)
     fn stack_timer(&self) -> f32;
     /// m_stance (SEAL_STANCE)
@@ -159,7 +170,7 @@ impl ShotAt {
     pub fn begin(p5c: [f32; 3], h: &mut dyn Host) -> Result<ShotAt, String> {
         let mut s = ShotAt { active: true, p5c, ..Default::default() };
         s.stance = h.stance();
-        s.time = rfloat(0.05, 0.2, h);
+        s.time = rfloat(0.05, 0.2, Draw::Wait, h);
         if h.aware() < GENERAL {
             h.order_anim()?;
         }
@@ -168,7 +179,7 @@ impl ShotAt {
 
     /// Signal 1 (the pop): the stance back after a quarter second's draw, the look cleared, m_718.
     pub fn end(&mut self, h: &mut dyn Host) -> Result<(), String> {
-        let d = rfloat(0.25, 0.25, h);
+        let d = rfloat(0.25, 0.25, Draw::StanceBack, h);
         h.set_stance_delayed(self.stance, d)?;
         h.clear_look(LOOK_SHOT)?;
         h.clear_718();
@@ -188,7 +199,7 @@ impl ShotAt {
 
     /// func_00609190: the reaction at the state's step (m_phase, not the Tick's local step).
     fn react(&self, h: &mut dyn Host) -> Result<(), String> {
-        let chance = unit(h.rand());
+        let chance = unit(h.rand(Draw::React));
         match self.phase {
             2 => {
                 h.play_ai_sound(72, 0.25, 0)?;
