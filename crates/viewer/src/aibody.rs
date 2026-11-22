@@ -14,7 +14,7 @@
 use crate::Scene;
 
 pub(crate) struct Body {
-    child: usize,
+    pub(crate) child: usize,
     name: String,
     prev: sim::record::Frame,
     parts: sim::pose::Parts,

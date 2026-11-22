@@ -38,6 +38,9 @@ pub struct Play {
     pub player: Player,
     /// The SEAL's world child.
     pub child: usize,
+    /// (lane ai9) An AI follower's body: its controller's throttles and asked stance for the next tick
+    /// (`sim::play::Input::ai`), no pad, no fire feed, no camera.
+    pub ai_drive: Option<([f32; 4], Option<i32>)>,
     prev: [bool; 16],
     acc: f32,
     pub ticks: u64,
@@ -175,7 +178,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -186,7 +189,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, ctrl_switch: true, cross_rising: false })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -243,6 +246,11 @@ impl Play {
             // seen (0x200): those flags are the perception's visibility, record-only (refused live), so
             // the count is not computable here yet -- the stand-in stays until they are
             inp.fire = Some(sim::play::FireFeed { target_sum: Some(0), ..Default::default() });
+            if let Some(d) = self.ai_drive.take() {
+                // the fire feed's m_targetSum the player's STAND-IN (0: the perception not computed), said
+                inp.ai = Some(d);
+                inp.options = None;
+            }
             // (lane pplayer7) UpdateLODFlags' flags once the created player has ticked once
             if self.ticks == 1 && !self.player.look.lean {
                 self.player.first_tick_done();

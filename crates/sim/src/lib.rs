@@ -33,6 +33,7 @@ pub mod collide;
 pub mod ctrl;
 pub mod follow;
 pub mod followtick;
+pub mod followai;
 pub mod goal;
 pub mod hold;
 pub mod kit;
