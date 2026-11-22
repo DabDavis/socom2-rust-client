@@ -315,8 +315,11 @@ impl Scene {
             aws_out = Some((aws, rnd));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
+        self.hear.sense_drew = 0;
         if let (Some((aws, rnd)), Some(m)) = (aws_out, self.mz.as_mut()) {
             if let Some(r) = rnd {
+                // (lane aibody5) the sensing's draws this frame: the hearing's in the same frame refuse (their order)
+                self.hear.sense_drew = r.draws.wrapping_sub(m.ps.rand.draws);
                 m.ps.rand = r;
             }
             if let Some(f) = m.free.as_mut() {
@@ -695,6 +698,18 @@ impl Scene {
                 );
                 for (k, v) in &l.sight_lost {
                     eprintln!("[ab]   census {k} lost: {v}");
+                }
+                // (lane aibody5) hearing judged: HandleEvent calls, taken by kind, SetAiAware / own events applied, reactions,
+                // the AIs whose hearing is refused
+                let h = &self.hear;
+                eprintln!(
+                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
+                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns,
+                    &h.reacted[h.reacted.len().saturating_sub(12)..], h.lost.len(),
+                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value))).collect::<Vec<_>>())
+                );
+                for (k, v) in &h.lost {
+                    eprintln!("[ab5]   census {k} hearing refused: {v}");
                 }
             }
         }

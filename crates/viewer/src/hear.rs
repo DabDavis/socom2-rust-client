@@ -53,6 +53,8 @@ pub(crate) struct Hearing {
     pub owns: u64,
     /// (lane aibody5) HandleEvent's draws this frame (the sensing's draws in the same frame refuse: their order)
     pub drew: u32,
+    /// (lane aibody5) the sensing's draws this frame (follow.rs's write-back)
+    pub sense_drew: u64,
     /// (lane aibody5) the AIs heard to react (frame, census, kind) for the bench
     pub reacted: Vec<(u32, usize, u8)>,
 }
@@ -269,7 +271,13 @@ impl crate::Scene {
                 h.walks += 1;
                 h.calls += calls;
                 h.drew += w.draws;
-                let r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
+                let mut r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
+                if r.is_ok() && w.draws > 0 && h.sense_drew > 0 {
+                    r = Err(format!(
+                        "hearing: HandleEvent drew from rand in a frame the sensing drew {} times: the per-AI order of the draws (each AI's PreTick) not measured",
+                        h.sense_drew
+                    ));
+                }
                 if let Err(why) = r {
                     eprintln!("[ab5] {}: its hearing stops being computed: {why}", String::from_utf8_lossy(&f.seals[j].name));
                     if !awake {
