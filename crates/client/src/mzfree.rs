@@ -479,6 +479,9 @@ pub struct Lens {
     pub tint_on: bool,
     pub tint_time: f32,
     pub scale_ticks: usize,
+    /// Lane pworld8: the lens state unknown (CleanupCamera's ReleaseLensFx(1) lens anims not written): the colours'
+    /// and tints' commands refused from here; MESSAGE (the queue) goes on.
+    pub dropped: bool,
 }
 
 impl Default for Lens {
@@ -493,6 +496,7 @@ impl Default for Lens {
             tint_on: false,
             tint_time: 0.0,
             scale_ticks: 0,
+            dropped: false,
         }
     }
 }

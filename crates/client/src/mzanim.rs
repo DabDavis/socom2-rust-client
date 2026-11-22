@@ -2720,6 +2720,11 @@ impl Host for MHost<'_> {
                 }
             };
         }
+        if (ty == 0x24 || ty == 0x23) && self.lens.as_ref().is_some_and(|l| l.dropped) && !self.feeds(z, ty) {
+            // lane pworld8: the lens state dropped at a film's clean-up (mzfree::Lens::dropped)
+            z.refused.get_or_insert(format!("{}: the lens state unknown after a film's clean-up (ReleaseLensFx(1)'s lens anims not written)", if ty == 0x24 { "TRUE_COLOR_SCALE" } else { "SCALE_COLOR" }));
+            return Some(false);
+        }
         if (ty == 0x24 || ty == 0x37 || ty == 0x23) && self.lens.is_some() && !self.feeds(z, ty) {
             // lane pworld7: TRUE_COLOR_SCALE (func_002642F0) and MESSAGE (zAnimMessageTick)
             let a = z.cur_anim?;
@@ -3532,8 +3537,10 @@ impl Mission {
                     self.istats.mcam_cleared += 1;
                     // CleanupCamera's ReleaseLensFx(1) with no hold left: RestoreLensFx, the lens colours reset,
                     // func_002709B0 on the three lens anims, the first-person lens anim stopped -- not written: the
-                    // lens state unknown from here (TRUE_COLOR_SCALE / MESSAGE refused after)
-                    self.lens = None;
+                    // lens state unknown from here (TRUE_COLOR_SCALE / SCALE_COLOR refused after; MESSAGE goes on)
+                    if let Some(l) = self.lens.as_mut() {
+                        l.dropped = true;
+                    }
                     if let Some(fr) = self.free.as_mut() {
                         *fr.refused.entry("CleanupCamera: ReleaseLensFx(1)'s lens anims (RestoreLensFx, func_002709B0) not written: the lens state dropped".into()).or_default() += 1;
                     }
