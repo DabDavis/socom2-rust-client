@@ -3,8 +3,8 @@
 //! applied as a port record's `[hd] N` (each CHUD::On / Off, its caller) and `[hd] T` (after each
 //! CHUD::Tick: data_00408F08 before and after) lines say they ran, held to the queues the record drew:
 //! each `[hd] Q` (C2DMessage_Q::Draw, before its IsOn test) of m_messages (theMission+0x1c0) and
-//! m_messages3 (+0xb80) is on exactly when leaves of that queue follow it. Negative control: the
-//! owner-died arm left out. `HUD_REC` the record (default ~/.cache/socom-hud/hd4).
+//! m_messages3 (+0xb80) is on exactly when leaves of that queue follow it. Negative control: CHUD::Off's
+//! calls left out (hd4 never runs the owner-died arm: no death). `HUD_REC` the record (default ~/.cache/socom-hud/hd4).
 
 #[derive(Default)]
 struct Out {
@@ -16,7 +16,7 @@ struct Out {
     first: Vec<String>,
 }
 
-fn run(log: &str, died_arm: bool) -> Out {
+fn run(log: &str, died_arm: bool, offs: bool) -> Out {
     let mut o = Out::default();
     // the modelled flags: m_messages, m_messages3 (CHUD::Init leaves both on)
     let mut q = [true, true];
@@ -66,7 +66,9 @@ fn run(log: &str, died_arm: bool) -> Out {
                     }
                     "N" => {
                         o.offs += 1;
-                        q = [false, false];
+                        if offs {
+                            q = [false, false];
+                        }
                     }
                     "T" => {
                         let (b, a) = (t[2] == "1", t[3] == "1");
@@ -96,10 +98,11 @@ fn hud_onoff() {
         return;
     };
     let log = String::from_utf8_lossy(&log);
-    let r = run(&log, true);
+    let r = run(&log, true, true);
     println!("{dir}: {} queue draws, {} differ ({} On, {} Off, {} owner-died arms); {:#?}", r.draws, r.differ, r.ons, r.offs, r.died, r.first);
-    let n = run(&log, false);
-    println!("negative control (the owner-died arm left out): {} differ", n.differ);
+    let n = run(&log, true, false);
+    println!("negative control (CHUD::Off's calls left out): {} differ", n.differ);
     assert!(r.draws > 0 && r.offs > 0);
     assert_eq!(r.differ, 0);
+    assert!(n.differ > 0);
 }
