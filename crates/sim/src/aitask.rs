@@ -21,6 +21,7 @@ pub const NAMES: [&str; 34] = [
     "STOPALL", "TEAM", "TURRET", "VALVE", "WAIT",
 ];
 pub const COMM: u16 = 0x201;
+pub const GROUP: u16 = 0x209;
 pub const DEBUG: u16 = 0x203;
 pub const GOTO: u16 = 0x208;
 pub const HOLD: u16 = 0x20A;
@@ -45,6 +46,17 @@ pub fn name(ty: u16) -> Option<&'static str> {
 /// The commands this module runs (Begin/Tick/End as the decomp's).
 pub fn runs(ty: u16) -> bool {
     matches!(ty, COMM | DEBUG | HOLD | INSTATE | SETMODE | SIGNAL | GOTO | ANIMATE | PARAM | LOOKAT | SETANIMSET | SOUND | STATE | PAINT | STANCE)
+}
+
+/// Lane ai5: an ai::GROUP's Begin this side does not run (CTGroup::Begin: CAiGroup::AddMember on each SEAL its block
+/// names, each one's SetGroup(this) when its PushAiState(AI_STATE_HOLD) succeeds): every AI's InGroup is not known
+/// from then on ([`Ctl::group`] `None`) -- the names are not read here, so none is assumed out of it.
+pub fn group_unrun(h: &mut dyn Host) {
+    for s in 0..h.seal_count() {
+        if let Some(c) = h.ctl(s) {
+            c.group = None;
+        }
+    }
 }
 
 /// The constant the commands read from OVL2.
@@ -158,6 +170,11 @@ pub struct Ctl {
     pub entity_on: bool,
     /// m_look_mode (`None`: not known -- LOOKAT's look refuses the walk)
     pub look_mode: Option<u8>,
+    /// Lane ai5: InGroup (`m_group != 0`, ai_group.cpp 0x60E6E0): the constructor's SetGroup(0) leaves it false;
+    /// only ai::GROUP's Begin (CTGroup::Begin -> CAiGroup::AddMember -> SetGroup(this), not run here: the walk
+    /// refuses it, [`group_unrun`]) puts an AI in one, and RemoveMember / the death's SetGroup(0) take it out.
+    /// `None`: not known (a GROUP named the SEAL)
+    pub group: Option<bool>,
     /// the parameters ai::PARAM set (AI_PARAM -> the value's word)
     pub params: std::collections::BTreeMap<u16, u32>,
     /// the effects queued for the AI's own tick
@@ -182,6 +199,7 @@ impl Default for Ctl {
             stack: None,
             entity_on: true,
             look_mode: None,
+            group: Some(false),
             params: Default::default(),
             effects: Vec::new(),
             refused: None,
@@ -350,9 +368,10 @@ pub trait Host {
     fn alive(&mut self, _s: usize) -> Option<bool> {
         None
     }
-    /// CSealCtrlAi::InGroup (the AI in a unit's group), when computed
-    fn in_group(&mut self, _s: usize) -> Option<bool> {
-        None
+    /// CSealCtrlAi::InGroup (the AI in a unit's group: `m_group != 0`), when computed -- the controller's
+    /// [`Ctl::group`] by default
+    fn in_group(&mut self, s: usize) -> Option<bool> {
+        self.ctl(s).and_then(|c| c.group)
     }
     /// LOOKAT's point (kind 1) or entity (kind 2) look: SetLookPosW's answer, when computed
     fn look_at(&mut self, _s: usize, _kind: u8, _pos: [f32; 3], _ent: Option<Ent>) -> Option<bool> {

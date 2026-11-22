@@ -208,6 +208,9 @@ impl MHost<'_> {
                 None => {}
             }
         }
+        if ty == sim::aitask::GROUP {
+            self.ai_group_unrun(z);
+        }
         if let Some(n) = ai_cmd(ty) {
             z.refused.get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
         }
@@ -267,6 +270,13 @@ impl MHost<'_> {
         };
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
         Some(r.map_err(|e| format!("{e}")))
+    }
+
+    /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
+    fn ai_group_unrun(&mut self, z: &Zanim) {
+        let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
+        let mut h = TaskHost { seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand };
+        sim::aitask::group_unrun(&mut h);
     }
 
     /// Lane ai4: a command's End with no record (CmdTick's `cmd->end`): the AI's tasks' through `sim::aitask`.

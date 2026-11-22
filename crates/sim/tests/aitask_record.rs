@@ -80,6 +80,8 @@ struct RecHost {
     draws_ours: usize,
     draw_bad: Vec<String>,
     fed: usize,
+    group_neg: bool,
+    groups_asked: usize,
 }
 
 impl RecHost {
@@ -165,10 +167,14 @@ impl Host for RecHost {
         Some(b.alive == 1)
     }
     fn in_group(&mut self, s: usize) -> Option<bool> {
-        // not in the record: fed from whether the record's tick drew (said)
-        let _ = s;
-        self.fed += 1;
-        Some(!self.draws.iter().any(|d| d.0 == "CTSetAnimSet::Tick"))
+        // lane ai5: computed (the controller's m_group: the constructor's 0, only a GROUP sets it); the control
+        // puts every AI in a group
+        if self.group_neg {
+            return Some(true);
+        }
+        let g = self.ctl(s)?.group;
+        self.groups_asked += 1;
+        g
     }
     fn paint(&mut self, _loc: u32, _value: u16, _flags: u32, _mode: u8) -> Result<(), String> {
         Ok(())
@@ -215,12 +221,16 @@ struct Out {
     draws: usize,
     sleeps: usize,
     refusals: BTreeMap<String, usize>,
+    /// lane ai5: InGroup asked (computed) and GROUP commands seen
+    in_group: usize,
+    groups: usize,
 }
 
 struct Opts {
     neg: Neg,
     shift: usize,
     draw_skip: bool,
+    group_neg: bool,
 }
 
 fn run(lines: &[&str], o: &Opts) -> Out {
@@ -303,6 +313,13 @@ fn run(lines: &[&str], o: &Opts) -> Out {
         if r.is_some() {
             k += 1;
         }
+        if ty == aitask::GROUP {
+            // lane ai5: a GROUP's Begin this side does not run -- every AI's InGroup unknown from here (none in rec25a)
+            out.groups += 1;
+            for c in ctls.values_mut() {
+                c.group = None;
+            }
+        }
         if !aitask::runs(ty) {
             draws.clear();
             continue;
@@ -359,6 +376,8 @@ fn run(lines: &[&str], o: &Opts) -> Out {
             draws_ours: 0,
             draw_bad: vec![],
             fed: 0,
+            group_neg: o.group_neg,
+            groups_asked: 0,
         };
         if let Some(e) = ent_off(ty)
             && after.len() > e / 4 + 1
@@ -404,6 +423,7 @@ fn run(lines: &[&str], o: &Opts) -> Out {
             let _ = aitask::end(ty, &mut bytes, &c, &mut host);
         }
         st[2] += host.fed;
+        out.in_group += host.groups_asked;
         out.draws += host.draws_ours;
         for d in host.draw_bad.drain(..) {
             out.bad.push(format!("frame {frame}: {l}: {d}"));
@@ -464,13 +484,14 @@ fn aitask_record() {
         return;
     };
     let lines: Vec<&str> = log.lines().collect();
-    let o = run(&lines, &Opts { neg: Neg::default(), shift: 0, draw_skip: false });
+    let o = run(&lines, &Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: false });
     for (n, s) in &o.stats {
         println!("ai::{n}: {}/{} ticks as the record (inputs fed {}, refused {})", s[0], s[1], s[2], s[3]);
     }
     println!("the task's SEAL: {} as the record's [fe] S, {} not, {} with no S line or another argument", o.map[0], o.map[1], o.map[2]);
     println!("the controller's m_3f4/m_3f5 after: {} as the record's, {} not", o.mode[0], o.mode[1]);
     println!("draws ours from the stream: {}; SETMODE's sleep seen on {} next p lines", o.draws, o.sleeps);
+    println!("InGroup computed {}x (the controller's m_group; GROUP commands in the record: {})", o.in_group, o.groups);
     for (r, n) in &o.refusals {
         println!("refused {n}x: {r}");
     }
@@ -480,17 +501,18 @@ fn aitask_record() {
     let ok = o.bad.is_empty();
     // the negative controls
     let negs: Vec<(&str, Opts)> = vec![
-        ("the SEAL mapping shifted by one", Opts { neg: Neg::default(), shift: 1, draw_skip: false }),
-        ("the draws from the state one step on", Opts { neg: Neg::default(), shift: 0, draw_skip: true }),
-        ("SETMODE's sleep left out", Opts { neg: Neg { setmode_no_sleep: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("DEBUG/COMM/SIGNAL's dT kept", Opts { neg: Neg { dt_kept: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("a TASK_ENT not written back", Opts { neg: Neg { ent_no_write: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("HOLD's timer not run down", Opts { neg: Neg { hold_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("INSTATE's whole-stack flag ignored", Opts { neg: Neg { instate_top_only: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("ANIMATE's blocking ignored", Opts { neg: Neg { animate_no_block: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("GOTO's route test ignored", Opts { neg: Neg { goto_path_ignored: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("LOOKAT's look mode ignored", Opts { neg: Neg { lookat_mode_ignored: true, ..Default::default() }, shift: 0, draw_skip: false }),
-        ("STANCE's timer not run down", Opts { neg: Neg { stance_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false }),
+        ("the SEAL mapping shifted by one", Opts { neg: Neg::default(), shift: 1, draw_skip: false, group_neg: false }),
+        ("the draws from the state one step on", Opts { neg: Neg::default(), shift: 0, draw_skip: true, group_neg: false }),
+        ("SETMODE's sleep left out", Opts { neg: Neg { setmode_no_sleep: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("DEBUG/COMM/SIGNAL's dT kept", Opts { neg: Neg { dt_kept: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("a TASK_ENT not written back", Opts { neg: Neg { ent_no_write: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("HOLD's timer not run down", Opts { neg: Neg { hold_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("INSTATE's whole-stack flag ignored", Opts { neg: Neg { instate_top_only: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("ANIMATE's blocking ignored", Opts { neg: Neg { animate_no_block: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("GOTO's route test ignored", Opts { neg: Neg { goto_path_ignored: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("LOOKAT's look mode ignored", Opts { neg: Neg { lookat_mode_ignored: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("every AI in a group (InGroup true)", Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: true }),
+        ("STANCE's timer not run down", Opts { neg: Neg { stance_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
     ];
     let mut neg_held = vec![];
     for (n, opts) in &negs {
@@ -505,4 +527,5 @@ fn aitask_record() {
     // the mapping and the draws must part; the rest are said
     assert!(!neg_held.contains(&"the SEAL mapping shifted by one"), "the SEAL mapping's control held");
     assert!(!neg_held.contains(&"the draws from the state one step on"), "the draws' control held");
+    assert!(!neg_held.contains(&"every AI in a group (InGroup true)"), "InGroup's control held");
 }
