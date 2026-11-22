@@ -505,3 +505,77 @@ impl WeaponK {
         })
     }
 }
+
+/// (lane combat2) `AnimSet::ReadDeathAndFlinchAnims` (OVL2 0x5A4840): `damanim.rdr` (data/common) read into the
+/// location-by-stance tables -- HEAD/RARM/LARM/BODY/RLEG/LLEG_DEATH_ANIMATIONS (`deathanim`), TEAMMATE_*_DEATH
+/// (`teammatedeathanim`), *_FLINCH (`damageanim`), each block's STAND, CROUCH, PRONE lists of NAME (the rifle's
+/// type, FindAnimType: -1 unknown) and PISTOL_NAME (the pistol tables, kept: SetPistolAnim maps them per set).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeathAnims {
+    pub death: [[Vec<i32>; 3]; 6],
+    pub pistol_death: [[Vec<i32>; 3]; 6],
+    pub mate_death: [[Vec<i32>; 3]; 6],
+    pub mate_pistol_death: [[Vec<i32>; 3]; 6],
+    pub damage: [[Vec<i32>; 3]; 6],
+    pub pistol_damage: [[Vec<i32>; 3]; 6],
+}
+
+const LOCS: [&[u8]; 6] = [b"HEAD", b"RARM", b"LARM", b"BODY", b"RLEG", b"LLEG"];
+
+impl DeathAnims {
+    /// `find`: FindAnimType (the type map's number for a name; -1 none).
+    pub fn read(rdr: &gamez::rdr::Value, find: &dyn Fn(&[u8]) -> i32) -> DeathAnims {
+        use gamez::rdr;
+        let mut d = DeathAnims::default();
+        let mut read = |name: &[u8], rifles: &mut [[Vec<i32>; 3]; 6], pistols: &mut [[Vec<i32>; 3]; 6], loc: usize| {
+            let Some(block) = rdr::findtag(rdr, name).and_then(|f| f.value()) else { return };
+            for (st, tag) in [b"STAND".as_slice(), b"CROUCH", b"PRONE"].iter().enumerate() {
+                let Some(list) = rdr::findtag(block, tag).and_then(|f| f.value()) else { continue };
+                for e in list.items() {
+                    let n = rdr::find_string(e, b"NAME").flatten();
+                    let p = rdr::find_string(e, b"PISTOL_NAME").flatten();
+                    rifles[loc][st].push(n.map_or(-1, find));
+                    pistols[loc][st].push(p.map_or(-1, find));
+                }
+            }
+        };
+        let (mut a, mut b) = (std::mem::take(&mut d.death), std::mem::take(&mut d.pistol_death));
+        for (l, n) in LOCS.iter().enumerate() {
+            read(&[n, &b"_DEATH_ANIMATIONS"[..]].concat(), &mut a, &mut b, l);
+        }
+        let (mut c, mut e) = (std::mem::take(&mut d.mate_death), std::mem::take(&mut d.mate_pistol_death));
+        for (l, n) in LOCS.iter().enumerate() {
+            read(&[&b"TEAMMATE_"[..], n, b"_DEATH_ANIMATIONS"].concat(), &mut c, &mut e, l);
+        }
+        let (mut f, mut g) = (std::mem::take(&mut d.damage), std::mem::take(&mut d.pistol_damage));
+        for (l, n) in LOCS.iter().enumerate() {
+            read(&[n, &b"_FLINCH_ANIMATIONS"[..]].concat(), &mut f, &mut g, l);
+        }
+        DeathAnims { death: a, pistol_death: b, mate_death: c, mate_pistol_death: e, damage: f, pistol_damage: g }
+    }
+
+    /// `func_005A0950(seal, loc, state)` (OVL2): one of the table's at random -- a SEAL of the player's team (not the
+    /// player) by the teammates' table, its location 3's for the stance, then standing's, when the pick is none;
+    /// anyone else by the deaths' (location 3's for the stance when none); the deaths' location 3 standing anim when
+    /// all else is none. One draw (`rand() % n`) only when the list has more than one. `Err`: a fallback the table
+    /// leaves empty (the game indexes an empty vector).
+    pub fn pick_death(&self, loc: usize, state: usize, teammate: bool, rand: &mut dyn FnMut() -> i32) -> R<i32> {
+        let first = |t: &[[Vec<i32>; 3]; 6], l: usize, s: usize| t[l][s].first().copied().ok_or("an empty death table's first (the game reads past the vector)");
+        let mut anim = -1;
+        let t = if teammate { &self.mate_death } else { &self.death };
+        let n = t[loc][state].len();
+        if n > 0 {
+            anim = t[loc][state][if n == 1 { 0 } else { (rand() % n as i32) as usize }];
+            if anim == -1 {
+                anim = first(t, 3, state)?;
+            }
+            if teammate && anim == -1 {
+                anim = first(t, 3, 0)?;
+            }
+        }
+        if anim == -1 {
+            anim = first(&self.death, 3, 0)?;
+        }
+        Ok(anim)
+    }
+}
