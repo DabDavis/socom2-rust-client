@@ -62,6 +62,10 @@ pub struct SeenOut {
     /// func_0060A6A0(mine, &target) at the end: the target the AI's own (the same entity: not changed),
     /// its 0x800 then the aim bit's -- None when the aim bit was not given (`aim_refused`)
     pub own_update: bool,
+    /// lane ai25: the flags func_0060A6A0 copies into the AI's own target (`m_target.m_flags = t->m_flags`) --
+    /// the entry's BEFORE the aim bit is put back on it (the copy comes first): the own target's 0x800 is the
+    /// time's (seen past target_delay), the entry's the aim bit's. Valid when `own_update`.
+    pub copied: u32,
     pub aim_refused: bool,
     /// SetAiAware(level, 0, time): (4 SPECIFIC, -1 at once near and unaware / 0) or (3 DIRECTION, -1) -- AI_AWARE's
     /// numbers (zseal.h: AIA_DIRECTION 3, AIA_SPECIFIC 4; lane sense2 had written 3 and 1)
@@ -151,6 +155,7 @@ fn aim(o: &mut SeenOut, s: &SeenIn) {
     if !o.own_update {
         return;
     }
+    o.copied = o.flags;
     match s.aim_bit {
         Some(true) => o.flags |= 0x800,
         Some(false) => o.flags &= !0x800,

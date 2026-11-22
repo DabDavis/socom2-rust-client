@@ -1051,7 +1051,8 @@ impl Live {
             let vec = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))).and_then(|l| l.iter().find(|t| t.id == tid)).map_or([0.0; 3], |t| t.vec);
             let own = self.own.entry(census).or_default();
             own.aim.set(Some((tid, flags)));
-            sim::target::copy_target(&mut own.t, Some((tid, vec, flags)), tpos, side.clock);
+            // (lane ai25) the copy takes the entry's flags before the aim bit is put back (func_0060A6A0's order)
+            sim::target::copy_target(&mut own.t, Some((tid, vec, o.copied)), tpos, side.clock);
         }
         if let Some(sl) = self.slots.get_mut(&(census, j)) {
             sl.apply(&o);

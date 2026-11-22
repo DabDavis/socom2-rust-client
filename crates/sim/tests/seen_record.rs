@@ -35,6 +35,11 @@ fn seen_record() {
         let mut first = vec![];
         let mut frame = 0usize;
         let mut by_react: std::collections::BTreeMap<String, usize> = Default::default();
+        // lane ai25: the own target's flags func_0060A6A0 copied (ours: `copied`; the old reading: the entry's after
+        // the aim bit) against the NEXT W line's `tg` flags for the same AI and target -- [agree, of, old agrees,
+        // of which 0x800 differs between the two readings]
+        let mut pend: std::collections::HashMap<u32, (u32, u32, u32)> = Default::default();
+        let mut own = [0usize; 4];
         for line in log.lines() {
             if let Some(rest) = line.strip_prefix("[sim] F ") {
                 frame = rest.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(frame);
@@ -45,6 +50,18 @@ fn seen_record() {
             let Some(id) = t.first().and_then(|x| x.parse::<u32>().ok()) else { continue };
             match t.get(1) {
                 Some(&"W") if t.get(2) == Some(&"1") => {
+                    if let (Some((ent, ours, old)), Some(tg)) = (pend.remove(&id), after(&t, "tg").and_then(target::Tg::parse)) {
+                        // a held target only (entity 0: none held -- the not-seen arm's copy with no target)
+                        if tg.ent == ent && ent != 0 {
+                            own[1] += 1;
+                            own[0] += (tg.flags & 0x800 == ours & 0x800) as usize;
+                            own[2] += (tg.flags & 0x800 == old & 0x800) as usize;
+                            own[3] += ((ours ^ old) & 0x800 != 0) as usize;
+                            if tg.flags & 0x800 != ours & 0x800 && std::env::var("AI25_OWN").is_ok() {
+                                println!("  own f{frame} {id}->{ent} ours {ours:x} old {old:x} rec {:x} | {rest}", tg.flags);
+                            }
+                        }
+                    }
                     let p = (|| {
                         let r = airand::ReactIn {
                             ent: t.get(3)?.parse().ok()?,
@@ -88,6 +105,11 @@ fn seen_record() {
                         aim_fed += 1;
                     }
                     let o = seen::on_visible(&r, &s, || false);
+                    if o.own_update {
+                        pend.insert(id, (r.ent, o.copied, o.flags));
+                    } else {
+                        pend.remove(&id);
+                    }
                     *by_react.entry(format!("{:?}", o.react)).or_default() += 1;
                     n[0][1] += 1;
                     if o.flags == fl {
@@ -128,6 +150,8 @@ fn seen_record() {
             "{dir}: OnSetTargetVisible flags {}/{}, m_unk20 {}/{}, 0x400 changes {}/{}, 0x800 changes {}/{}; react {by_react:?}; controls: target_delay 0 {} differ, the rush flipped {} differ; the aim bit fed on {aim_fed}; flag 0x100 or 0x200 changed on {changed}",
             n[0][0], n[0][1], n[1][0], n[1][1], n[2][0], n[2][1], n[3][0], n[3][1], neg[0], neg[1]
         );
+        println!("{dir}: the own target's 0x800 after func_0060A6A0's copy (the next W line's tg): ours {}/{}, the entry's after the aim bit {}/{} (the readings differ on {})", own[0], own[1], own[2], own[1], own[3]);
+        assert_eq!(own[0], own[1], "{dir}: the own target's copied 0x800");
         for f in &first {
             println!("  {f}");
         }
