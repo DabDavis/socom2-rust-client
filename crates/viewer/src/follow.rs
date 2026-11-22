@@ -531,6 +531,21 @@ impl Scene {
         let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing)).collect());
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
+        // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
+        // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
+        let mut takes: std::collections::HashMap<usize, Vec<i32>> = Default::default();
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+            for (j, c) in f.ctls.iter_mut().enumerate() {
+                let Some(c) = c.as_mut() else { continue };
+                c.effects.retain(|e| match e {
+                    sim::aitask::Effect::TakeWeapon(w) => {
+                        takes.entry(j).or_default().push(*w);
+                        false
+                    }
+                    _ => true,
+                });
+            }
+        }
         let Some(w) = self.world.as_ref() else { return };
         let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
         let mut fl = std::mem::take(&mut self.followers);
@@ -541,6 +556,21 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
+            if let Some(ws) = takes.remove(&x.idx) {
+                // a weighted GetScript (PickVariant's rand(), drawn from the game's stream at the walk's call) is refused:
+                // this body's draws are not ordered with the walk's here
+                let cx = x.play.setup.ctx();
+                let r = ws.iter().try_for_each(|&w| sim::aipose::take_weapon_kind(&mut x.play.player.body, &cx, w));
+                match r {
+                    Ok(()) => self.ab.weapon_taken += ws.len(),
+                    Err(e) => {
+                        let e = format!("func_0057D710 (ai::SETANIMSET's weapon kind {ws:?}): {e}");
+                        eprintln!("[ab] {}: its body refused: {e}", x.name);
+                        x.refused = Some(e);
+                        continue;
+                    }
+                }
+            }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
                 x.play.player.asleep_tick(1.0 / 60.0);
@@ -705,6 +735,28 @@ impl Scene {
                 }
             }
         }
+        // (lane aistate3) every 100 frames: each awake AI controller -- its stack, alertness band, speed and weapon kind, or
+        // what refused it
+        if let Some(x) = fl.first()
+            && x.play.player.frames % 100 == 0
+            && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
+        {
+            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}):", x.play.player.frames, self.ab.weapon_taken);
+            for (j, k) in f.ctls.iter().enumerate() {
+                let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
+                let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                match &k.refused {
+                    Some(r) => eprintln!("[as]   {name} (census {j}): refused: {r}"),
+                    None => eprintln!(
+                        "[as]   {name} (census {j}): stack {:?} band {} speed {} weapon {}",
+                        k.stack.as_ref().map(|s| s.kinds.clone()),
+                        k.aware.band(),
+                        k.speed,
+                        k.weapon
+                    ),
+                }
+            }
+        }
         if let Some(x) = fl.first()
             && x.play.player.frames % 300 == 0
         {
@@ -832,6 +884,8 @@ pub(crate) struct AbCounts {
     pub idle: usize,
     pub ctl_refused: usize,
     pub asleep: usize,
+    /// (lane aistate3) func_0057D710 made on the bodies (ai::SETANIMSET's weapon kind)
+    pub weapon_taken: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 

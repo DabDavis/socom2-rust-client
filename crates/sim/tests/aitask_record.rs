@@ -224,6 +224,8 @@ struct Out {
     /// lane ai5: InGroup asked (computed) and GROUP commands seen
     in_group: usize,
     groups: usize,
+    /// lane aistate3: func_005605A0's speed (m_speed after SETANIMSET) against the SEAL's next `p` line: same, not
+    speed: [usize; 2],
 }
 
 struct Opts {
@@ -233,9 +235,26 @@ struct Opts {
     group_neg: bool,
 }
 
-fn run(lines: &[&str], o: &Opts) -> Out {
+/// The disc's constants func_005605A0 reads: data_0066AD00 (FindAnimKind over m51's anim sets) and data_00650020.
+fn kinds() -> Option<(Option<[i32; 7]>, Option<f32>)> {
+    let disc = oracle::disc()?;
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb"))?;
+    let mut files = gamez::files::Files::new(disc);
+    files.mount(Some(&game))?;
+    let mut d2 = oracle::disc()?;
+    let ovl = overlay::overlays_cached(&mut d2, overlay::cache_dir().as_deref()).ok()?;
+    let builtin = gamez::animset::builtin_names(&|a, n| ovl.zsealetc.at(a, n).map(|b| b.to_vec()))?;
+    let motion = gamez::motion::Motion::load(&mut files, "m51")?;
+    let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion)?;
+    let c = aitask::Consts::new(&ovl.zsealetc)?.with_kinds(&sets);
+    Some((c.kinds, c.speed_lo))
+}
+
+fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
     let mut out = Out::default();
-    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, difficulty_table: None, difficulty: 1 };
+    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, difficulty_table: None, difficulty: 1, kinds: k.0, speed_lo: k.1 };
+    // lane aistate3: m_speed ours after a SETANIMSET, held to the SEAL's next p line
+    let mut speed_due: BTreeMap<usize, (f32, String)> = BTreeMap::new();
     let mut ids: BTreeMap<String, usize> = BTreeMap::new();
     let mut anim_seal: BTreeMap<String, String> = BTreeMap::new();
     let mut stacks: BTreeMap<usize, sim::stack::Stack> = BTreeMap::new();
@@ -274,16 +293,25 @@ fn run(lines: &[&str], o: &Opts) -> Out {
             continue;
         }
         if l.starts_with("[ai] ") && t.len() > 3 {
-            let Ok(id) = t[2].parse::<usize>() else { continue };
-            match t[3] {
+            let Ok(id) = t[1].parse::<usize>() else { continue };
+            match t[2] {
                 "P" => {
-                    if let Some(p) = sim::stack::parse_p(&t[4..]) {
+                    if let Some(p) = sim::stack::parse_p(&t[3..]) {
                         let mut s = sim::stack::Stack { kinds: p.stack.clone(), ..Default::default() };
                         s.update(false);
                         stacks.insert(id, s);
                     }
                 }
                 "p" => {
+                    if let Some((ours, at)) = speed_due.remove(&id) {
+                        let rec = t.iter().position(|x| *x == "stn").and_then(|i| hexf(t[i - 1]));
+                        if rec.is_some_and(|r| r.to_bits() == ours.to_bits()) {
+                            out.speed[0] += 1;
+                        } else {
+                            out.speed[1] += 1;
+                            out.bad.push(format!("{at}: SEAL {id}'s m_speed ours {ours}, the next p line's {rec:?}"));
+                        }
+                    }
                     let b = t.iter().position(|x| *x == "bits").and_then(|i| hexw(t[i + 1])).unwrap();
                     bits.insert(id, b);
                     pending_sleep.retain(|&(sid, f)| {
@@ -447,6 +475,13 @@ fn run(lines: &[&str], o: &Opts) -> Out {
             }
         }
         ctls = host.ctls;
+        if ty == aitask::SETANIMSET {
+            for (&s, ctl) in &ctls {
+                if ctl.effects.iter().any(|e| matches!(e, aitask::Effect::WeaponKind(_))) {
+                    speed_due.insert(s, (ctl.speed, format!("frame {frame}: {l}")));
+                }
+            }
+        }
         let ours: Vec<u32> = bytes.chunks(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
         match (got, refused) {
             (Err(e), _) | (_, Some(e)) => {
@@ -460,6 +495,11 @@ fn run(lines: &[&str], o: &Opts) -> Out {
                     out.bad.push(format!("frame {frame}: {l}: ours done {d} dT {dt} words {ours:08x?}; the record's dT {dt_out} words {after:08x?}"));
                 }
             }
+        }
+        // lane aistate3: a COMM 27 (the unit's wake: CTComm's SetSleeping(false) over the team's SEALs -- the team not fed
+        // here) wakes the SEALs a SETMODE slept: their next p line is awake, so a sleep pending is not checked past it
+        if ty == aitask::COMM && after.get(3) == Some(&27) {
+            pending_sleep.clear();
         }
         if ty == aitask::SETMODE
             && let Some(s) = seal
@@ -479,18 +519,22 @@ fn run(lines: &[&str], o: &Opts) -> Out {
 fn aitask_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let path = std::env::var("AITASK_REC").unwrap_or(format!("{home}/.cache/socom-ai4/rec25a-ai.log"));
-    let Ok(log) = std::fs::read_to_string(&path) else {
+    let Ok(log) = gamez::runlog::read(&path) else {
         println!("SKIP: {path}");
         return;
     };
+    let log = String::from_utf8_lossy(&log);
     let lines: Vec<&str> = log.lines().collect();
-    let o = run(&lines, &Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: false });
+    let k = kinds().expect("the disc's anim kinds and speed floor (oracle::disc)");
+    println!("data_0066AD00 (the kinds' anim kinds) {:?}, data_00650020 {:?}", k.0, k.1);
+    let o = run(&lines, &Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: false }, k);
     for (n, s) in &o.stats {
         println!("ai::{n}: {}/{} ticks as the record (inputs fed {}, refused {})", s[0], s[1], s[2], s[3]);
     }
     println!("the task's SEAL: {} as the record's [fe] S, {} not, {} with no S line or another argument", o.map[0], o.map[1], o.map[2]);
     println!("the controller's m_3f4/m_3f5 after: {} as the record's, {} not", o.mode[0], o.mode[1]);
     println!("draws ours from the stream: {}; SETMODE's sleep seen on {} next p lines", o.draws, o.sleeps);
+    println!("func_005605A0's m_speed after SETANIMSET: {} as the SEAL's next p line, {} not", o.speed[0], o.speed[1]);
     println!("InGroup computed {}x (the controller's m_group; GROUP commands in the record: {})", o.in_group, o.groups);
     for (r, n) in &o.refusals {
         println!("refused {n}x: {r}");
@@ -514,10 +558,11 @@ fn aitask_record() {
         ("every AI in a group (InGroup true)", Opts { neg: Neg::default(), shift: 0, draw_skip: false, group_neg: true }),
         ("STANCE's timer not run down", Opts { neg: Neg { stance_no_rundown: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
         ("COMM 27/28's unit command left out", Opts { neg: Neg { comm_unit_skipped: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
+        ("SETANIMSET's func_005605A0 not run", Opts { neg: Neg { weapon_kind_unrun: true, ..Default::default() }, shift: 0, draw_skip: false, group_neg: false }),
     ];
     let mut neg_held = vec![];
     for (n, opts) in &negs {
-        let x = run(&lines, opts);
+        let x = run(&lines, opts, k);
         let first = x.bad.first().cloned().unwrap_or_default();
         println!("control ({n}): {} differ{}", x.bad.len(), if x.bad.is_empty() { " -- VACUOUS on this record".to_string() } else { format!("; first {}", &first[..first.len().min(160)]) });
         if x.bad.is_empty() {
@@ -529,4 +574,6 @@ fn aitask_record() {
     assert!(!neg_held.contains(&"the SEAL mapping shifted by one"), "the SEAL mapping's control held");
     assert!(!neg_held.contains(&"the draws from the state one step on"), "the draws' control held");
     assert!(!neg_held.contains(&"every AI in a group (InGroup true)"), "InGroup's control held");
+    assert!(!neg_held.contains(&"SETANIMSET's func_005605A0 not run"), "func_005605A0's control held");
+    assert!(o.speed[0] > 0 && o.speed[1] == 0, "func_005605A0's speed");
 }

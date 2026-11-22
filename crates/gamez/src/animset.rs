@@ -93,6 +93,8 @@ pub struct AnimSets {
     type_names: HashMap<Vec<u8>, i32>,
     /// DefineFPAnims run ([`AnimSets::define_fp_anims`]): the pistol's and first-person variants known.
     fp_defined: bool,
+    /// Lane aistate3: the variant kinds by name (`data_0044C460`: "default" 0, then each new "modes" name in read order).
+    kinds: HashMap<Vec<u8>, i32>,
 }
 
 fn s(v: Option<&Value>) -> Option<&[u8]> {
@@ -246,7 +248,13 @@ impl AnimSets {
             a.resolve(k, 0);
         }
         a.type_names = types;
+        a.kinds = kinds;
         Some(a)
+    }
+
+    /// Lane aistate3: `FindAnimKind(name)` (OVL2 0x5E4F20): a variant kind by name, -1 for none.
+    pub fn find_kind(&self, name: &[u8]) -> i32 {
+        self.kinds.get(name).copied().unwrap_or(-1)
     }
 
     /// `func_005E3940(set)`: each included set found by name and inherited.

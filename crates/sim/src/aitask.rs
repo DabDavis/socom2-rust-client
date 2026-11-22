@@ -80,6 +80,12 @@ pub struct Consts {
     /// lane aistate2: data_0066AFD8 -- InitAi's (seal_ai.cpp): the `ai_difficulty` valve's value saturated to 0..7, or
     /// 1 with no such valve ([`Consts::with_difficulty`])
     pub difficulty: i32,
+    /// lane aistate3: data_0066AD00, the anim kinds of the AI's weapon kinds 0-6 (InitAi's: 0, FindAnimKind of "bored02",
+    /// "bored02", "bored03", "suspicious", "ready", "conversation" -- [`Consts::with_kinds`]); `None`: not read (func_005605A0
+    /// refuses)
+    pub kinds: Option<[i32; 7]>,
+    /// lane aistate3: data_00650020, the speed's floor (func_00570F90's `_saturate` low bound)
+    pub speed_lo: Option<f32>,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -105,6 +111,9 @@ pub struct Neg {
     pub stance_no_rundown: bool,
     /// COMM 27/28: the unit's IssueCommand left out (the controllers woken or put to sleep once)
     pub comm_unit_skipped: bool,
+    /// lane aistate3: SETANIMSET's func_005605A0 not run (the body's weapon kind and the speed left as they were; the
+    /// controller refused)
+    pub weapon_kind_unrun: bool,
 }
 
 impl Consts {
@@ -128,7 +137,18 @@ impl Consts {
                 Some(t)
             })(),
             difficulty: 1,
+            kinds: None,
+            speed_lo: zsealetc.at(0x0065_0020, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes),
         })
+    }
+
+    /// InitAi's data_0066AD00 (seal_ai.cpp): [0] = 0, [2] = FindAnimKind("bored02"), [3] = FindAnimKind("bored03"),
+    /// [1] = [2], [4] "suspicious", [5] "ready", [6] "conversation" (-1 for a name the sets lack).
+    pub fn with_kinds(mut self, sets: &gamez::animset::AnimSets) -> Consts {
+        let k = |n: &[u8]| sets.find_kind(n);
+        let b2 = k(b"bored02");
+        self.kinds = Some([0, b2, b2, k(b"bored03"), k(b"suspicious"), k(b"ready"), k(b"conversation")]);
+        self
     }
 
     /// InitAi's data_0066AFD8 from the `ai_difficulty` valve (`None`: no such valve -- 1); `_saturate(.., 0, 7)`.
@@ -185,6 +205,10 @@ pub enum Effect {
     AnimSet { set: Option<Vec<u8>>, keep: bool },
     /// ai::SETANIMSET's func_005605A0: the weapon kind drawn (2 or 3)
     WeaponKind(u8),
+    /// lane aistate3: func_0058C5D0(seal, w) -> func_0057D710 on the SEAL's body (`sim::aipose::take_weapon_kind`):
+    /// m_weapon_id = w, each blend's representative's script looked up again, the parts saved, the interpolations the
+    /// top's blend-in -- the body's side, the host's to make before the body's next tick ([`Ctl::weapon`] already w)
+    TakeWeapon(i32),
     /// ai::STANCE's Begin (SetStance, SetDesiredStance) and End (back unless timeless or prone)
     Stance { stance: i32, peek: i32 },
     StanceEnd,
@@ -304,6 +328,16 @@ pub struct Ctl {
     /// ai::SETANIMSET's func_0058C4B0 ran on it (it may rewrite m_530 too, seal_tasks.cpp's keep): the script's pop
     /// then rebinds a set this side does not know, and refuses
     pub animset_moved: bool,
+    /// lane aistate3: m_768 (the speed factor last asked: func_00570F90's `t`; the constructor's 1.0)
+    pub m_768: f32,
+    /// lane aistate3: m_speed (0x1C4: m_768 held between data_00650020 and 1, or 0.12 while the body holds a bored kind;
+    /// the constructor's 1.0)
+    pub speed: f32,
+    /// lane aistate3: the body's m_weapon_id as the AI's calls left it (CZSealBody's constructor's 0; only func_0057D710
+    /// writes it, through func_005605A0 -- every caller of which is the AI's)
+    pub weapon: i32,
+    /// lane aistate3: the alert valve's band (m_valve[2], the last AlertBand Tick set; 0 as made)
+    pub alert_band: u8,
 }
 
 impl Default for Ctl {
@@ -330,6 +364,10 @@ impl Default for Ctl {
             ai_params: None,
             courage: None,
             animset_moved: false,
+            m_768: 1.0,
+            speed: 1.0,
+            weapon: 0,
+            alert_band: 0,
             view: None,
         }
     }
@@ -346,6 +384,16 @@ impl Ctl {
         self.aware.tick(who, p.aware_decay, dt, navyseal);
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
+        }
+        // lane aistate3: AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0) -- a change sets the
+        // valve and takes the band's weapon kind (func_005604C0 / func_005604D0(4 | 5): the body's anim kind and the
+        // speed, CSndInstance::AwarenessUpgrade): not written -- refused rather than the body's kind left behind
+        if self.aware.band() != self.alert_band {
+            return Err(format!(
+                "CSealCtrlAi::Tick: the alert band's change {} -> {} (the valve, func_005604C0/D0's weapon kind: not written)",
+                self.alert_band,
+                self.aware.band()
+            ));
         }
         self.aware.m_5c8 += dt;
         Ok(())
@@ -381,6 +429,49 @@ impl Ctl {
 
     fn refuse(&mut self, why: String) {
         self.refused.get_or_insert(why);
+    }
+
+    /// Lane aistate3: func_00570F90 (OVL2): m_768 = t, m_speed = t held between data_00650020 and 1 -- 0.12 (0x3DF5C28F)
+    /// when func_005609F0(ai, 1): the body's m_weapon_id is data_0066AD00[2] or [3] (a bored kind). `false`: the
+    /// constants not read (the caller refuses).
+    pub fn speed_factor(&mut self, c: &Consts, t: f32) -> bool {
+        let (Some(k), Some(lo)) = (c.kinds, c.speed_lo) else { return false };
+        self.m_768 = t;
+        let hi = if self.weapon == k[2] || self.weapon == k[3] { f32::from_bits(0x3DF5_C28F) } else { 1.0 };
+        // _saturate(v, lo, hi): above hi to hi, else below lo to lo
+        self.speed = if t > hi {
+            hi
+        } else if t < lo {
+            lo
+        } else {
+            t
+        };
+        true
+    }
+
+    /// Lane aistate3: func_005605A0(ai, kind) (OVL2, seal_ai.cpp's port spelling) for a kind other than 1 (kind 1's draw
+    /// is the caller's: `rand() * 4.656613e-10 <= 0.5` gives 2, else 3, through the same call) -- none in a group but
+    /// kind 6 (`grouped`: InGroup); else w = data_0066AD00[kind] and, when the body's m_weapon_id is not w,
+    /// func_0058C5D0(seal, w) -- w taken unless negative ([`Effect::TakeWeapon`]) -- and func_00570F90(ai, m_768).
+    /// Returns whether the kind was taken; `Err` the constants not read.
+    pub fn weapon_kind(&mut self, c: &Consts, kind: u8, grouped: bool) -> Result<bool, String> {
+        if grouped && kind != 6 {
+            return Ok(false);
+        }
+        let k = c.kinds.ok_or("func_005605A0: data_0066AD00 (the kinds' anim kinds) not read")?;
+        let w = *k.get(kind as usize).ok_or("func_005605A0: a kind past the table")?;
+        if w == self.weapon {
+            return Ok(false);
+        }
+        let taken = w >= 0;
+        if taken {
+            self.weapon = w;
+            self.effects.push(Effect::TakeWeapon(w));
+        }
+        if !self.speed_factor(c, self.m_768) {
+            return Err("func_00570F90: data_00650020 (the speed's floor) not read".into());
+        }
+        Ok(taken)
     }
 
     /// Lane ai6: the state stack a mission's AI SEAL has before its first frame (held by `tests/ai_created.rs` on
@@ -1497,10 +1588,15 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                     // kind's weapon anim taken unless held (the body's) and the speed asked again
                     let grouped = h.in_group(d).ok_or("ai::SETANIMSET: func_005605A0's InGroup not computed")?;
                     if !grouped {
+                        // lane aistate3: kind 1's draw, then func_005605A0(ai, 2 | 3) -- its InGroup asked again (the same)
                         let kind = if h.rand() as f32 * 4.656_613e-10f32 <= 0.5 { 2 } else { 3 };
                         let ai = h.ctl(d).unwrap();
                         ai.effects.push(Effect::WeaponKind(kind));
-                        ai.refuse("ai::SETANIMSET: func_005605A0's weapon anim (func_0058C5D0) and speed (not run here)".into());
+                        if c.neg.weapon_kind_unrun {
+                            ai.refuse("ai::SETANIMSET: func_005605A0 not run (the negative control)".into());
+                        } else if let Err(e) = ai.weapon_kind(c, kind, false) {
+                            ai.refuse(format!("ai::SETANIMSET: {e}"));
+                        }
                     }
                 }
             } else if let Some(n) = h.anim_name(rd16(block, 0xC)) {
@@ -1608,7 +1704,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1 }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None }
     }
 
     #[test]

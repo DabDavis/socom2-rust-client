@@ -111,6 +111,14 @@ impl Scene {
         // 1), or 1 with none (this start runs no front end and opens no global_valves.rdr: none)
         let diff = m.z.valve_by_name(b"ai_difficulty").map(|i| m.z.valves[i].value as i16 as i32);
         if let (Some(f), Some(c)) = (m.free.as_mut(), sim::aitask::Consts::new(&self.ovl.zsealetc)) {
+            // lane aistate3: data_0066AD00 (InitAi's FindAnimKind of the bored/suspicious/ready/conversation kinds)
+            let c = match self.chars.as_ref().and_then(|ch| ch.cast.animsets.as_ref()) {
+                Some(sets) => c.with_kinds(sets),
+                None => {
+                    eprintln!("[as] the anim sets not read: data_0066AD00 unknown (func_005605A0 refuses)");
+                    c
+                }
+            };
             f.set_ai(c.with_difficulty(diff));
             // lane sense4: InitAiBrain's view (the camera's reach: LoadWorld's m_mid_plane)
             match (sim::sense::ViewConsts::new(&self.ovl.zsealetc), self.world.as_ref()) {
