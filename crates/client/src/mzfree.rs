@@ -437,6 +437,8 @@ pub struct TargetView {
     pub m718: Option<f32>,
     /// lane ai24: the item in hand fires fully automatic (m_maxfiremode >= 3: SetSprayTimer acts); None: no item
     pub full_auto: Option<bool>,
+    /// lane ai25: the own target's m_last_pos (CAiTarget at 0x58); None: no target held
+    pub last_pos: Option<[f32; 3]>,
 }
 
 struct TargetHost<'a> {
@@ -646,6 +648,14 @@ impl sim::pursue::Host for PursueHost<'_> {
     }
     fn desired_stance(&self) -> Result<i32, String> {
         Err("the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
+    }
+    // (lane ai25) steps 5-7's reads that are carried; the look (m_look_*), m_mapLocValid, the path's search limit
+    // and status and func_0060A5B0's write are the trait's refusals
+    fn last_pos(&self) -> Result<[f32; 3], String> {
+        self.v.last_pos.ok_or_else(|| "the own target's m_last_pos: no target held".to_string())
+    }
+    fn location(&self, pos: [f32; 3]) -> Result<Option<sim::aimap::Loc>, String> {
+        Ok(self.maps.location(pos))
     }
     fn rand(&mut self) -> i32 {
         (self.rand)()

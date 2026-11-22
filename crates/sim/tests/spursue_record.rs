@@ -8,7 +8,8 @@
 //! record's when ours is not asked), its members and answer against the line's after-members.
 //! Held (15 records): 51 step-1 searches -- 47 the record's side and step, 4 (3 distinct) `KNOWN`, unexplained; the goal
 //! the route ends on where the p line shows it (a path of two points or fewer) 2/2; the live Tick 2612/2612 U lines.
-//! PURSUE_NEG=1: look and cover swapped -- must part; 2: radius 5 -- must part. SOCOM_SPURSUE_RECS overrides the list.
+//! PURSUE_NEG=1: look and cover swapped -- must part; 2: radius 5 -- must part; 3 (lane ai25): func_00562960 always
+//! failed -- steps 6's live Tick must part. Lane ai25: steps 5-7 live on the U lines whose Tick calls no look (257/257). SOCOM_SPURSUE_RECS overrides the list.
 use std::collections::BTreeMap;
 use std::io::BufRead;
 
@@ -36,6 +37,10 @@ struct Tally {
     no_input: usize,
     live_n: usize,
     live_same: usize,
+    /// lane ai25: steps 5-7 through the live Tick: answered (no look call, the record's path status), agreeing, refused
+    late_n: usize,
+    late_same: usize,
+    late_refused: usize,
     first: Vec<String>,
 }
 
@@ -151,6 +156,34 @@ fn run(dir: &str, maps: &AiMaps, neg: u32, t: &mut Tally) -> Option<()> {
                 fn rand(&mut self) -> i32 {
                     if self.draws.is_empty() { 0 } else { self.draws.remove(0) }
                 }
+                fn path_status(&self) -> Result<i8, String> {
+                    // PURSUE_NEG=3: the path's status read as failed always -- steps 6's must part
+                    if std::env::var("PURSUE_NEG").as_deref() == Ok("3") {
+                        return Ok(1);
+                    }
+                    Ok(self.u.path_status as i8)
+                }
+            }
+            if u.before.phase >= 5 {
+                // (lane ai25) the record has no look words: a frame whose Tick calls the look (or needs the last known
+                // place) is refused; the rest must agree
+                let mut l = pursue::Live { m: u.before, phase_time: u.phase_time, timer: u.timer };
+                let mut h = H { u: &u, draws: vec![] };
+                match l.tick(&mut h) {
+                    Ok(r) => {
+                        t.late_n += 1;
+                        let mut a = u.after;
+                        a.flags &= !0x8000_0000;
+                        let mut m = l.m;
+                        m.flags &= !0x8000_0000;
+                        if m == a && r == u.r {
+                            t.late_same += 1;
+                        } else if t.first.len() < 10 {
+                            t.first.push(format!("{dir} ai {id} frame {frame}: late live {m:?} r {r}, record {a:?} r {}", u.r));
+                        }
+                    }
+                    Err(_) => t.late_refused += 1,
+                }
             }
             if u.before.phase < 5 {
                 let mut l = pursue::Live { m: u.before, phase_time: u.phase_time, timer: u.timer };
@@ -260,7 +293,7 @@ fn spursue_record() {
     }
     println!("{t:#?}");
     if neg == 0 {
-        assert!(t.step1 > 0 && t.differ == 0 && t.path_differ == 0 && t.live_same == t.live_n, "{t:#?}");
+        assert!(t.step1 > 0 && t.differ == 0 && t.path_differ == 0 && t.live_same == t.live_n && t.late_same == t.late_n, "{t:#?}");
     } else {
         assert!(t.differ > 0 || t.path_differ > 0, "negative control {neg} did not part");
     }

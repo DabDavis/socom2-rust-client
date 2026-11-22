@@ -200,6 +200,7 @@ impl Scene {
                             stay_put: sniper || region6,
                             m718: (hit == Some(false)).then_some(0.0),
                             full_auto: kit.cur().map(|w| w.max_fire_mode >= 3),
+                            last_pos: (tg.ent != 0).then_some(tg.last_pos),
                         })
                     })
                     .collect(),

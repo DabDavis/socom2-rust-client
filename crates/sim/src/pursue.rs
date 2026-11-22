@@ -535,7 +535,64 @@ pub trait Host {
     fn desired_stance(&self) -> Result<i32, String>;
     /// rand() on the game's stream
     fn rand(&mut self) -> i32;
+    /// (lane ai25) the controller's look (CSealCtrl's m_look_*: seal_look.cpp): one call, its answer (SetLookPosW's and
+    /// SetLookDirR's; the setters answer true). Its draws (SetDefaultLookParams' Rfloats) are the host's, on the game's
+    /// stream at the call's place.
+    fn look(&mut self, _call: LookCall) -> Result<bool, String> {
+        Err("the AI's look (CSealCtrl's m_look_*) not carried".into())
+    }
+    /// (lane ai25) m_look_mode
+    fn look_mode(&self) -> Result<i32, String> {
+        Err("the AI's look mode not carried".into())
+    }
+    /// (lane ai25) the own target's m_last_pos (CAiTarget at 0x58)
+    fn last_pos(&self) -> Result<[f32; 3], String> {
+        Err("the own target's last known place not carried".into())
+    }
+    /// (lane ai25) func_0060A5B0: m_last_pos taken from the target's entity's m_posW
+    fn update_last_pos(&mut self) -> Result<(), String> {
+        Err("func_0060A5B0 (the last known place's update) not carried".into())
+    }
+    /// (lane ai25) SameCell(cell, the SEAL's m_mapLocValid)
+    fn same_cell(&self, _cell: Loc) -> Result<bool, String> {
+        Err("the SEAL's m_mapLocValid not carried".into())
+    }
+    /// (lane ai25) AiMaps.GetLocation(pos): the cell, or None (the call's false)
+    fn location(&self, _pos: [f32; 3]) -> Result<Option<Loc>, String> {
+        Err("AiMaps.GetLocation not given".into())
+    }
+    /// (lane ai25) m_path.m_search_limit = v
+    fn set_search_limit(&mut self, _v: u32) -> Result<(), String> {
+        Err("the path's m_search_limit not carried".into())
+    }
+    /// (lane ai25) func_00562960: m_path.m_status, or 0 in path states 1-3 or a held 4
+    fn path_status(&self) -> Result<i8, String> {
+        Err("func_00562960 (the path's status) not carried".into())
+    }
 }
+
+/// (lane ai25) The look calls CAiSPursue::Tick makes (seal_look.cpp's CSealCtrl members).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LookCall {
+    /// SetLookPosW(look, pos)
+    PosW(i32, [f32; 3]),
+    /// SetLookDirR(look, dir, exact)
+    DirR(i32, [f32; 3], bool),
+    /// ClearLook(look) (-1 AIL_ALL)
+    Clear(i32),
+    ScanAngle(f32),
+    ScanRate(f32),
+    Flags(u32),
+    /// ModifyLookFlags(set, clear)
+    Modify(u32, u32),
+    Timer(f32),
+}
+
+/// AI_LOOK (zseal.h): AIL_ALL -1, AIL_FRANTIC 6 -- CAiSPursue's s_look
+pub const AIL_ALL: i32 = -1;
+pub const AIL_FRANTIC: i32 = 6;
+/// data_0064FDB8: the search limit a pursuit's route takes
+pub const PURSUE_SEARCH_LIMIT: u32 = 25000;
 
 /// CAiSPursue's words live: CAiState's it uses and its own (m_timer, m_5c).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -573,8 +630,9 @@ impl Live {
         Self::rfloat(h, 0.0, 1.0) <= p
     }
 
-    /// `CAiSPursue::Tick` (OVL2 0x559930) on a host. Steps 5-7 (the search around the last known place: SetLookPosW's
-    /// frantic look, the scan, ClearLook, func_0060A5B0) refused by name: the AI's look is not carried live.
+    /// `CAiSPursue::Tick` (OVL2 0x559930) on a host. Steps 5-7 (lane ai25: the search around the last known place --
+    /// SetLookPosW's frantic look, the scan, ClearLook, func_0060A5B0) through the host's look ([`Host::look`]): a host
+    /// that does not carry the AI's look refuses there.
     pub fn tick(&mut self, h: &mut dyn Host) -> Result<i32, String> {
         // `return m_done = AI_DONE`: m_active left (the stack pops on the answer)
         if !h.target_valid() {
@@ -614,7 +672,7 @@ impl Live {
                     h.set_bit2(true)?;
                     stance = 0;
                     if Self::chance(h, 0.5) {
-                        let t = Self::rfloat(h, 0.25, 1.25);
+                        let t = Self::rfloat(h, 0.25, 1.0); // (lane ai25) Rfloat(0.25, 1.25): min and MAX -- the range 1.0 (was passed as 1.25)
                         h.spray(t)?;
                     }
                 }
@@ -674,10 +732,82 @@ impl Live {
                     self.set_look(true);
                 }
             }
-            5..=7 => {
-                return Err(format!(
-                    "CAiSPursue::Tick step {step} (the search around the last known place): SetLookPosW(AIL_FRANTIC) / the scan / ClearLook -- the AI's look not carried live"
-                ));
+            // (lane ai25) the search around the last known place (seal_ai.cpp CAiSPursue::Tick's STEP_5..7)
+            5 => {
+                if !held {
+                    let mut ok = false;
+                    let last = h.last_pos()?;
+                    let (mut cell, side) = h.search(last, true)?;
+                    self.m.m5c = side;
+                    if let Some(c) = cell {
+                        ok = true;
+                        if h.same_cell(c)? {
+                            cell = h.location(last)?;
+                            ok = cell.is_some();
+                        }
+                    }
+                    if ok && h.set_route(cell.unwrap())? {
+                        h.set_search_limit(PURSUE_SEARCH_LIMIT)?;
+                        h.set_stance(1)?;
+                        h.set_ai_mode(3)?;
+                        h.speed(0.35)?;
+                        if h.look(LookCall::PosW(AIL_FRANTIC, last))? {
+                            h.look(LookCall::ScanAngle(0.523_598_8))?;
+                            h.look(LookCall::Flags(4))?;
+                        }
+                        step = 6;
+                        self.m.time = 5.0 + h.stack_timer();
+                    }
+                } else {
+                    step = 1;
+                }
+                if step != 6 {
+                    self.m.active = false;
+                    h.look(LookCall::Clear(AIL_ALL))?;
+                }
+            }
+            6 => {
+                if !(h.stack_timer() < self.m.time) {
+                    step = 7;
+                    h.set_ai_mode(1)?;
+                    let last = h.last_pos()?;
+                    if h.look(LookCall::PosW(AIL_FRANTIC, last))? {
+                        h.look(LookCall::ScanAngle(0.523_598_8))?;
+                        h.look(LookCall::Modify(4, 0))?;
+                    }
+                    let t = Self::rfloat(h, 1.5, 1.0);
+                    self.m.time = t + h.stack_timer();
+                } else if h.path_status()? != 0 {
+                    self.m.active = false;
+                } else if held {
+                    step = 1;
+                } else if h.path_free()? {
+                    h.update_last_pos()?;
+                    let last = h.last_pos()?;
+                    h.look(LookCall::PosW(AIL_FRANTIC, last))?;
+                    step = 5;
+                }
+            }
+            7 => {
+                if held {
+                    step = 1;
+                } else if !(h.stack_timer() < self.m.time) {
+                    let t = Self::rfloat(h, 1.0, 2.0);
+                    self.m.time = t + h.stack_timer();
+                    let last = h.last_pos()?;
+                    if h.look(LookCall::PosW(AIL_FRANTIC, last))? {
+                        h.look(LookCall::ScanAngle(1.483_529_8))?;
+                        let r = Self::rfloat(h, 0.25, 0.5);
+                        h.look(LookCall::ScanRate(r))?;
+                        h.look(LookCall::Flags(5))?;
+                    }
+                    h.set_ai_mode(3)?;
+                    step = 6;
+                } else if h.look_mode()? != AIL_FRANTIC && h.look(LookCall::DirR(AIL_FRANTIC, [0.0, 0.0, -1.0], true))? {
+                    h.look(LookCall::Modify(1, 0))?;
+                    h.look(LookCall::ScanAngle(1.570_796_4))?;
+                    h.look(LookCall::Timer(2.5))?;
+                }
             }
             _ => return Err("CAiSPursue::Tick: a step past 7".into()),
         }
