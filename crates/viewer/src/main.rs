@@ -453,7 +453,62 @@ impl Scene {
         self.frame_only_m(&cam.matrix(), t)
     }
 
+    /// The HUD's leaves drawn as CCoreState::Tick draws after RenderWorld (lane M6; lane hud moved it
+    /// out of `mission_frame` for `--play`): AlphaEnable, each phase's FIFO commands, the leaves.
+    fn draw_hud(&mut self, leaves: &[mission::HudLeaf], par: usize) {
+        self.pipe.ztest_on_write(false); // AlphaEnable(true): the z write off
+        // the leaves of each part: before phase 13's mark, before 14's, the rest
+        let at = |p: i32| leaves.iter().position(|l| matches!(l, mission::HudLeaf::Phase(q) if *q == p));
+        let (i13, i14) = (at(13).unwrap_or(leaves.len()), at(14).unwrap_or(leaves.len()));
+        let parts = [&leaves[..i13.min(i14)], &leaves[i13.min(i14)..i14.max(i13.min(i14))], &leaves[i14.max(i13.min(i14))..]];
+        let mut refused: Vec<String> = vec![];
+        let (mut nl, mut nk) = (0, 0);
+        for (k, part) in parts.iter().enumerate() {
+            let a = &self.engine.assets;
+            match k {
+                0 => {
+                    self.pipe.fifo_phase(a, 13, par, true);
+                    self.pipe.fifo_phase(a, 12, par ^ 1, false);
+                }
+                1 => {
+                    self.pipe.fifo_phase(a, 14, 0, true);
+                    self.pipe.fifo_phase(a, 13, par, false);
+                }
+                _ => {
+                    self.pipe.fifo_load_phase0(a);
+                    self.pipe.fifo_phase(a, 14, 0, false);
+                }
+            }
+            self.pipe.settle();
+            let mut words: Vec<Vec<u32>> = vec![];
+            let d = {
+                let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
+                self.hud.draw(part, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
+            };
+            for w in words {
+                self.pipe.feed_vif(&w);
+            }
+            nl += d.leaves;
+            nk += d.kicks;
+            refused.extend(d.refused);
+        }
+        self.pipe.ztest_on_write(true); // AlphaEnable(false)
+        if !refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
+            let n = refused.len();
+            refused.dedup();
+            eprintln!("[hud] {nl} leaves, {nk} kicks; refused {n}: {:?}", &refused[..refused.len().min(8)]);
+        }
+    }
+
     fn frame_only_m(&mut self, m: &[f32; 16], t: &mut Times) -> FrameStats {
+        // (lane hud) `--play`'s computed HUD: RenderWorld, the HUD, the swap (on this thread)
+        if let Some(leaves) = self.hud_leaves.take() {
+            let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+            self.draw_hud(&leaves, (st.world_result & 1) as usize);
+            self.pipe.swap(true, true);
+            t.pkt += st.t_pkt;
+            return st;
+        }
         let st = if std::env::var_os("VIEW_OP15").is_some() {
             self.pipe
                 .frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
@@ -1217,48 +1272,7 @@ impl Scene {
         let par = (st.world_result & 1) as usize;
         let leaves = self.rec_frame.as_ref().and_then(|f| f.hud.clone()).or_else(|| self.hud_leaves.take()).filter(|_| std::env::var("MSTART_HUD").map_or(true, |v| v != "0"));
         if let Some(leaves) = leaves {
-            self.pipe.ztest_on_write(false); // AlphaEnable(true): the z write off
-            // the leaves of each part: before phase 13's mark, before 14's, the rest
-            let at = |p: i32| leaves.iter().position(|l| matches!(l, mission::HudLeaf::Phase(q) if *q == p));
-            let (i13, i14) = (at(13).unwrap_or(leaves.len()), at(14).unwrap_or(leaves.len()));
-            let parts = [&leaves[..i13.min(i14)], &leaves[i13.min(i14)..i14.max(i13.min(i14))], &leaves[i14.max(i13.min(i14))..]];
-            let mut refused: Vec<String> = vec![];
-            let (mut nl, mut nk) = (0, 0);
-            for (k, part) in parts.iter().enumerate() {
-                let a = &self.engine.assets;
-                match k {
-                    0 => {
-                        self.pipe.fifo_phase(a, 13, par, true);
-                        self.pipe.fifo_phase(a, 12, par ^ 1, false);
-                    }
-                    1 => {
-                        self.pipe.fifo_phase(a, 14, 0, true);
-                        self.pipe.fifo_phase(a, 13, par, false);
-                    }
-                    _ => {
-                        self.pipe.fifo_load_phase0(a);
-                        self.pipe.fifo_phase(a, 14, 0, false);
-                    }
-                }
-                self.pipe.settle();
-                let mut words: Vec<Vec<u32>> = vec![];
-                let d = {
-                    let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
-                    self.hud.draw(part, &mut self.files, &self.engine.assets, tm, &mut |w| words.push(w))
-                };
-                for w in words {
-                    self.pipe.feed_vif(&w);
-                }
-                nl += d.leaves;
-                nk += d.kicks;
-                refused.extend(d.refused);
-            }
-            self.pipe.ztest_on_write(true); // AlphaEnable(false)
-            if !refused.is_empty() || std::env::var_os("MSTART_HUD_VERBOSE").is_some() {
-                let n = refused.len();
-                refused.dedup();
-                eprintln!("[hud] {nl} leaves, {nk} kicks; refused {n}: {:?}", &refused[..refused.len().min(8)]);
-            }
+            self.draw_hud(&leaves, par);
             return st;
         }
         let a = &self.engine.assets;
@@ -1680,7 +1694,9 @@ impl Scene {
 
     /// One frame from a camera matrix.
     fn frame_m(&mut self, m: &[f32; 16], t: &mut Times) -> (FrameStats, u32, u32, Vec<u8>) {
-        let st = if std::env::var_os("VIEW_OP15").is_some() {
+        let st = if self.hud_leaves.is_some() {
+            self.frame_only_m(m, t) // (lane hud) the play's HUD drawn with the frame
+        } else if std::env::var_os("VIEW_OP15").is_some() {
             self.pipe
                 .frame(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions)
         } else {
