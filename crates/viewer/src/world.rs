@@ -80,6 +80,11 @@ impl Scene {
             .collect();
         let n = free.len();
         m.start_free(free, maps, rand);
+        // lane pworld11: the load's valves (InitalizeTeamValves, each AI SEAL's Initalize, RefreshTeamValves)
+        eprintln!(
+            "[pw] the load's valves: {}",
+            m.z.valves.iter().filter(|v| v.value != 0 || v.name.starts_with(b"aiteam")).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
+        );
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
         // lane aistate2: InitAi's difficulty -- the `ai_difficulty` valve (the front end's rank: ProceedAsLieutenant sets
         // 1), or 1 with none (this start runs no front end and opens no global_valves.rdr: none)

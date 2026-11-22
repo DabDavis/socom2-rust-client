@@ -871,8 +871,10 @@ impl crate::mzanim::Mission {
             }
             pending.push((format!("{name}_ambient"), args()));
         }
+        load_valves(&mut self.z, &seals);
         self.free = Some(Free { seals, pending, ..Default::default() });
     }
+
 
     /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
     /// dynamics are released: the view then).
@@ -1460,5 +1462,53 @@ impl MHost<'_> {
         self.effect.color0.m_0 = 0;
         self.effect.out[0] = 0;
         Ok(())
+    }
+}
+
+/// Lane pworld11: the valves the mission's load leaves before its first walk, which a record-free run never had
+/// (each the anims then made at 0 on first use: objectives' `Foreman_dead` sequence, started with the anim, waits
+/// only while `Foreman_valve_alive` is 1, so at 0 it failed SOBJ7 -- "OBJECTIVE FAILED: FOREMAN KILLED" -- on the
+/// first walk). In the game's order:
+/// - CMission::InitalizeTeamValves (fts_player.cpp, OVL1 0x2B2840): `aiteam_00`..`aiteam_31`, then
+///   `player_valve_alive`, each CValve::Create(name, 0, 2);
+/// - each AI SEAL's CSealCtrlAi::Initalize (seal_ai.cpp, OVL2 0x573D20; ftsCreateSeal's PostCreateSeal calls it,
+///   LoadVehicle's InitAiBrain repeats it on the same names): `<node>_error`, `<node>_valve_alive`,
+///   `<node>_valve_aware` (get_valve 0, 1, 2), the alive one set to 1 -- every AI SEAL the mission makes, whatever
+///   its kit (the Informant's and the Foreman's too);
+/// - CMission::RefreshTeamValves (fts_player.cpp, OVL1 0x2B23A0; every creation's last call): offline, the team
+///   valves cleared, then each live entity counted on every bit of its team mask, the player's alive valve set from
+///   the player's SEAL (made alive); the respawners' waiting list is empty at the start. The SEALs' share is
+///   set, but the turrets' and vehicles' is not, so the team valves are marked unknown (a VALVE test refuses).
+///
+/// Held to rec22v's valve list at the mission's start (`[fe] v`): the SEALs' three valves each, in this order, and
+/// the SEALs' share of the team counts (29 of 32 whole; the three the turrets join, not).
+pub fn load_valves(z: &mut Zanim, seals: &[FreeSeal]) {
+    let teams: Vec<usize> = (0..32).map(|i| z.valve_create(format!("aiteam_{i:02}").as_bytes(), 2)).collect();
+    let player = z.valve_create(b"player_valve_alive", 2);
+    for s in seals.iter().filter(|s| !s.player) {
+        let name = String::from_utf8_lossy(&s.name);
+        let _ = z.valve_create(format!("{name}_error").as_bytes(), 2);
+        let alive = z.valve_create(format!("{name}_valve_alive").as_bytes(), 2);
+        let _ = z.valve_create(format!("{name}_valve_aware").as_bytes(), 2);
+        z.set_valve(alive, 1);
+    }
+    let mut count = [0i32; 32];
+    for s in seals {
+        if s.player {
+            z.set_valve(player, 1);
+        }
+        for (i, c) in count.iter_mut().enumerate() {
+            if s.team & (1 << i) != 0 {
+                *c += 1;
+            }
+        }
+    }
+    // the SEALs' share only: the game's count adds every other live entity -- each turret (CTurret::Init: its
+    // definition's TEAM, then JoinTeam(27); veh_turret.cpp) and vehicle -- which this run does not make (rec22v:
+    // aiteam_26 5, _27 2, _30 34 where the SEALs give 2, 0, 32; the other 29 equal). So a test of any team valve
+    // refuses.
+    for (i, &v) in teams.iter().enumerate() {
+        z.set_valve(v, count[i]);
+        z.unknown_valves.push((v, format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
     }
 }
