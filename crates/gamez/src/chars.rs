@@ -1081,10 +1081,14 @@ impl Seal {
     /// lower spine and made gear (`gear[1]`). The models stay as made (the unit matrix) until OrientParts. `gear`:
     /// [`crate::chars`]' rifle and pistol gears ([None, rifle, pistol]). Refused (Err): no kit made (the weapons not
     /// loaded); a launcher model to hang (ReParentTo*'s third arm, the launcher's gear: not modelled). Returns the
-    /// models hung.
+    /// models hung -- 0 for an unarmed SEAL (no item 0 or 1: FirstFrame changes no part).
     pub fn kit_first_frame(&mut self, gear: [Option<([f32; 3], [f32; 4])>; 3]) -> Result<usize, String> {
-        if self.items.is_empty() || self.kit.is_empty() {
+        if self.kit.is_empty() {
             return Err("no kit made (Cast::weapons not loaded)".into());
+        }
+        if self.items.is_empty() {
+            // an unarmed SEAL (the kit made, no weapon taken): FirstFrame calls no ChangeItemModel
+            return Ok(0);
         }
         let index = |c: u8| self.items.iter().position(|&i| fire_class(i) == c).map(|i| i as i64).unwrap_or(-1);
         let (pi, si, li) = (index(1), index(2), index(4));
