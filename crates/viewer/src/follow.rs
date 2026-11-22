@@ -693,7 +693,7 @@ impl Scene {
                     let id = live.seal_id(x.idx);
                     let vel = x.play.player.vel_w;
                     for (from, dir) in rounds {
-                        eprintln!("[ai21] {} fires item {} from {:?} dir {:?}", x.name, w.id, from, dir);
+                        eprintln!("[ai21] frame {}: {} fires item {} from {:?} dir {:?}", live.frames, x.name, w.id, from, dir);
                         cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
                     }
                 }
