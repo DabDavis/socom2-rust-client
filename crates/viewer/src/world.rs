@@ -121,6 +121,20 @@ impl Scene {
                 }
             };
             f.set_ai(c.with_difficulty(diff));
+            // (lane ai28) the AIs' looks carried from InitAiBrain's ClearLook (`mstart::made`'s brain look: the words the
+            // constructors leave to the heap -- the pad and m_look_data_mdir -- taken as 0; ClearLook writes the flags)
+            f.scan = sim::scan::Consts::new(&self.ovl.zsealetc);
+            f.scan_side = self.ovl.zsealetc.at(0x0065_0DD0, 4).map_or(f32::NAN, |b| f32::from_le_bytes(b.try_into().unwrap()));
+            for (i, s) in f.seals.iter().enumerate() {
+                // (a Navy SEAL's look is its follow's: not carried here)
+                if s.team & 2 != 0 {
+                    continue;
+                }
+                if let (Some(Some(k)), Some(Ok(l))) = (f.ctls.get_mut(i), self.ai_brain.get(&s.name)) {
+                    k.look = Some(*l);
+                    k.look_mode = Some(l.mode as u8);
+                }
+            }
             // lane sense4: InitAiBrain's view (the camera's reach: LoadWorld's m_mid_plane)
             match (sim::sense::ViewConsts::new(&self.ovl.zsealetc), self.world.as_ref()) {
                 (Some(vc), Some(w)) => f.set_view(&vc, sim::play::world_mid_plane(w)),
@@ -222,6 +236,15 @@ impl Scene {
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
                 }
             }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
+            // (lane ai28) the pursuits' func_0060A5B0 on the own targets
+            if let Some(f) = m.free.as_mut() {
+                let ups = std::mem::take(&mut f.last_pos_updates);
+                if let Some(l) = self.tlive.as_mut() {
+                    for i in ups {
+                        l.update_last_pos(i);
+                    }
+                }
+            }
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));

@@ -386,6 +386,8 @@ pub fn mode1(
     al: &AlertIn,
     i: &In,
     dt: f32,
+    glance: &mut dyn FnMut(Option<crate::aimap::Loc>) -> Result<(), String>,
+    ctl_goal: Option<&mut crate::goal::Goal>,
 ) -> Result<Out, String> {
     if let Some(l) = maps.location(body.pos) {
         f.here = Some(l);
@@ -396,13 +398,28 @@ pub fn mode1(
         if !target && i.top != crate::stack::ACTION {
             *m_3fc -= dt;
             if *m_3fc < 0.0 {
-                return Err("func_00567690: the glance (Rfloat(10, 5)'s draw, SetLookDirW(AIL_NORMAL, func_00559580's direction) under the look mode -- not computed)".into());
+                // (lane ai28) `m_3fc = s_wait` (the static Rfloat(10, 5): 10 less up to 5, one draw), then the glance --
+                // with no look of a higher mode, SetLookDirW(AIL_NORMAL, func_00559580(&m_mapLocValid, 0, 0x40000, 0, 20,
+                // 0)) and on its answer ModifyLookFlags(1, 2): the host's, on the controller's carried look
+                let draw = i.rand.ok_or("func_00567690: s_wait's draw (the game's stream not given)")?;
+                *m_3fc = 10.0 + -5.0 * (4.656_613e-10f32 * draw() as f32);
+                glance(f.here)?;
             }
         } else {
             *m_3fc = 0.0;
         }
     }
-    let goal = creep_goal(c, f, body, i, mode, !alert_r, dt);
+    // (lane ai28) the controller's own goal (ScanTick's SetGoalDir(1) after a glance or a look with flag 1): CreepTick
+    // on it when the walk holds no point of its own; both at once refused (which kind wins is the goal's, one word here)
+    let goal = match ctl_goal {
+        Some(g) if g.pos_valid || g.dir_valid => {
+            if f.goal.is_some() {
+                return Err("func_00567690's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the walk's point at once (one m_goal in the game: not merged here)".into());
+            }
+            creep_ctl(c, f, g, body, i, mode, !alert_r, dt)?.0
+        }
+        _ => creep_goal(c, f, body, i, mode, !alert_r, dt),
+    };
     finish(c, maps, f, body, al, i, mode, goal, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)
 }
 
@@ -420,6 +437,16 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     }
     let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
     let walk = !alert_r;
+    let (thg, mode1) = creep_ctl(c, f, goal, body, i, 4, walk, dt)?;
+    let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
+    Ok((out, mode1))
+}
+
+/// CSealCtrlAi::CreepTick(dT, walk) on the controller's goal (lane ai22's mode-4 body; lane ai28 mode 1's too): none
+/// valid, StopThrottles(false); a point with `walk` refused (the line walk); else CSealCtrl::CreepTick and with no valid
+/// part left ClearGoal (and SetAiMode(1) asked: the second answer).
+#[allow(clippy::too_many_arguments)]
+fn creep_ctl(c: &followai::Consts, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, i: &In, mode: u8, walk: bool, dt: f32) -> Result<([f32; 3], bool), String> {
     let mut mode1 = false;
     let thg = if !goal.pos_valid && !goal.dir_valid {
         // StopThrottles(false)
@@ -440,7 +467,7 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
             face: [-body.row2[0], -body.row2[2]],
             thr: [f.thr[0], f.thr[1]],
             walk,
-            mode: 4,
+            mode,
             alert: i.aware,
             look_mode: if i.look9 { 9 } else { 0 },
             navy_seal: false,
@@ -455,8 +482,7 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
         }
         o.goal.unwrap_or(f.thg)
     };
-    let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
-    Ok((out, mode1))
+    Ok((thg, mode1))
 }
 
 /// Lane ai27: func_005698A0's pick past its two tests (seal_ai.cpp): none set -- data_00650198 either way by

@@ -417,6 +417,8 @@ pub struct Free {
     /// (lane ai28) the looks' counts: PreTick's target look (pos, clear), the glances, ScanTick (ran, the body's
     /// SetLookDir, SetGoalDir(1), the timer's ClearLook, sweeps)
     pub look_counts: LookCounts,
+    /// (lane ai28) func_0060A5B0 asked this frame (the own target's m_last_pos from its entity: the caller's target lists)
+    pub last_pos_updates: Vec<usize>,
 }
 
 /// (lane ai28) What the AIs' carried looks did.
@@ -572,6 +574,10 @@ struct PursueHost<'a> {
     i: usize,
     top: Option<bool>,
     rand: &'a mut dyn FnMut() -> i32,
+    /// (lane ai28) the look's constants (`None`: the look refuses), its counts, and func_0060A5B0 asked
+    lk: Option<&'a sim::goal::LookConsts>,
+    counts: &'a mut LookCounts,
+    last_pos_update: bool,
 }
 
 impl PursueHost<'_> {
@@ -684,6 +690,60 @@ impl sim::pursue::Host for PursueHost<'_> {
     }
     fn rand(&mut self) -> i32 {
         (self.rand)()
+    }
+    // (lane ai28) the look on the controller's carried words; m_mapLocValid, the path's limit and status; func_0060A5B0
+    fn look(&mut self, call: sim::pursue::LookCall) -> Result<bool, String> {
+        use sim::goal::LookOp;
+        use sim::pursue::LookCall as C;
+        let lk = self.lk.ok_or("the look's constants not read")?;
+        let (look, op) = match call {
+            C::PosW(l, pos) => {
+                let at = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("SetLookPosW: the SEAL's place (no body)")?;
+                (l, LookOp::Pos { pos, at })
+            }
+            C::DirR(l, dir, exact) => (l, LookOp::DirR { dir, exact }),
+            C::Clear(l) => (l, LookOp::Clear),
+            C::ScanAngle(a) => (-1, LookOp::ScanAngle(a)),
+            C::ScanRate(r) => (-1, LookOp::ScanRate(r)),
+            C::Flags(f) => (-1, LookOp::Flags(f)),
+            C::Modify(set, clear) => (-1, LookOp::Modify { set, clear }),
+            C::Timer(t) => (-1, LookOp::Timer(t)),
+        };
+        let mut n = 0usize;
+        let rand = &mut *self.rand;
+        let mut rd = || {
+            n += 1;
+            rand()
+        };
+        let r = self.k.look_call(lk, look, &op, &mut rd);
+        self.counts.draws += n;
+        r
+    }
+    fn look_mode(&self) -> Result<i32, String> {
+        self.k.look.map(|l| l.mode as i32).ok_or_else(|| "the AI's look (CSealCtrl's m_look_*) not carried".to_string())
+    }
+    fn same_cell(&self, cell: sim::aimap::Loc) -> Result<bool, String> {
+        // SameCell (seal_ai.cpp's inline): x and y alike
+        let here = self.follow.followers.get(&self.i).and_then(|f| f.here).ok_or("the SEAL's m_mapLocValid never found")?;
+        Ok(cell.x == here.x && cell.y == here.y)
+    }
+    fn set_search_limit(&mut self, v: u32) -> Result<(), String> {
+        self.fo()?.path.search_limit = v;
+        Ok(())
+    }
+    fn path_status(&self) -> Result<i8, String> {
+        // func_00562960: 0 in path states 1-3 or a held 4 (func_005629B0 false), else m_status
+        let fo = self.follow.followers.get(&self.i).ok_or("func_00562960: the SEAL's path words not made")?;
+        Ok(if sim::gotoai::path_free(&fo.path) { fo.path.status as i8 } else { 0 })
+    }
+    fn update_last_pos(&mut self) -> Result<(), String> {
+        // func_0060A5B0: m_last_pos = the target entity's m_posW (none: nothing) -- the own target's words are the
+        // target lists' (the caller writes them back: `Free::last_pos_updates`)
+        if let Some(p) = self.v.pos {
+            self.v.last_pos = Some(p);
+            self.last_pos_update = true;
+        }
+        Ok(())
     }
 }
 
@@ -1330,7 +1390,7 @@ impl Free {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
+                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                                 k.refused.get_or_insert(e);
                             }
                         } else {
@@ -1456,7 +1516,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
                     } else if k.refused.is_none() && navy {
@@ -1474,8 +1534,28 @@ impl Free {
                         let top = on_top_of(&self.follow, i);
                         let before = st.m.phase;
                         let pop = {
-                            let mut h = PursueHost { k: &mut *k, c: &c, v, maps, plan: &kc.plan, follow: &mut self.follow, i, top, rand: &mut *rand };
-                            st.stack_tick(dt, &mut h)?
+                            let mut h = PursueHost {
+                                k: &mut *k,
+                                c: &c,
+                                v,
+                                maps,
+                                plan: &kc.plan,
+                                follow: &mut self.follow,
+                                i,
+                                top,
+                                rand: &mut *rand,
+                                lk: self.scan.as_ref().map(|s| &s.look),
+                                counts: &mut self.look_counts,
+                                last_pos_update: false,
+                            };
+                            let r = st.stack_tick(dt, &mut h);
+                            if h.last_pos_update {
+                                self.last_pos_updates.push(i);
+                                if let Some(Ok(v)) = self.views.get_mut(i) {
+                                    v.last_pos = h.v.last_pos;
+                                }
+                            }
+                            r?
                         };
                         if std::env::var("AI23_TRACE").is_ok() {
                             eprintln!(
@@ -1513,7 +1593,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -1602,7 +1682,7 @@ impl Free {
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RUSH)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand) {
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -2069,6 +2149,8 @@ fn goto_frame(
     vehicles: Option<usize>,
     dt: f32,
     rand: &mut dyn FnMut() -> i32,
+    lk: Option<&sim::goal::LookConsts>,
+    counts: &mut LookCounts,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the AI's frame: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -2141,7 +2223,34 @@ fn goto_frame(
         }),
         1 => {
             let mut g = k.m_3fc.ok_or("func_00567690: m_3fc not known (no SetAiMode(1) made it)")?;
-            let r = sim::gotoai::mode1(&cc, maps, fo, &mut g, false, &body, &al, &inp, dt);
+            // (lane ai28) the glance on the carried look: LookAllowed(AIL_NORMAL), func_00559580's best of five
+            // directions by sight out to 20 cells from m_mapLocValid (no map: direction 0), SetLookDirW(AIL_NORMAL,
+            // it) and ModifyLookFlags(1, 2) on its answer
+            let look = &mut k.look;
+            let look_mode = &mut k.look_mode;
+            let hc = &cc.hide;
+            let mut glance = |here: Option<sim::aimap::Loc>| -> Result<(), String> {
+                let lk = lk.ok_or("func_00567690's glance: the look's constants not read")?;
+                let l = look.as_mut().ok_or("func_00567690's glance: the AI's look (CSealCtrl's m_look_*) not carried")?;
+                counts.glances += 1;
+                if 0 >= l.mode as i32 {
+                    let here = here.ok_or("func_00567690's glance: m_mapLocValid never found")?;
+                    let dir = sim::hide::best_dir(maps, here, None, 0x40000, 20, hc.order, hc.slack)?.map_or(0, |b| b.0);
+                    let mut n = 0usize;
+                    let mut rd = || {
+                        n += 1;
+                        (rc.borrow_mut())()
+                    };
+                    let mut d = sim::goal::LiveDraws { rand: &mut rd, used: 0 };
+                    if sim::goal::look_call(l, lk, 0, &sim::goal::LookOp::DirMap { dir }, &mut d)? {
+                        sim::goal::look_call(l, lk, 0, &sim::goal::LookOp::Modify { set: 1, clear: 2 }, &mut d)?;
+                    }
+                    counts.draws += n;
+                    *look_mode = Some(l.mode as u8);
+                }
+                Ok(())
+            };
+            let r = sim::gotoai::mode1(&cc, maps, fo, &mut g, false, &body, &al, &inp, dt, &mut glance, Some(&mut k.goal));
             k.m_3fc = Some(g);
             r
         }

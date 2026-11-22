@@ -1944,7 +1944,7 @@ pub(crate) fn can_pitch(cx: &Ctx, s: &Body) -> R<bool> {
 /// `CZSealBody::CanHeadLook()` (seal_body.cpp, OVL2 0x587B40; lane pworld4): true without a blend; not in
 /// states 8, 9, 10 (nor the top blend in 8); else the top blend's first anim's overlay chain's last script's
 /// `NoHeadlooks` absent.
-pub(crate) fn can_head_look(cx: &Ctx, s: &Body) -> R<bool> {
+pub fn can_head_look(cx: &Ctx, s: &Body) -> R<bool> {
     let Some(top) = s.stack.top() else { return Ok(true) };
     let st = s.stack.state;
     if st == 8 || top.state == 8 || st == 9 || st == 10 {

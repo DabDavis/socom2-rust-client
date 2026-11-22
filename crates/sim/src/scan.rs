@@ -92,7 +92,7 @@ pub struct Neg {
 /// `CSealCtrl::ScanTick(dT)` on the look's words.
 pub fn scan_tick(l: &mut Look, i: &In, k: &Consts, vu0: &mut crate::body::Vu0, d: &mut Draws, neg: Neg) -> Result<Out, &'static str> {
     let settled = i.settled;
-    scan_tick_with(l, i, k, vu0, d, neg, &mut |_, _| Ok(settled))
+    scan_tick_with(l, i, k, vu0, d, neg, &mut |_, _, _| Ok(settled))
 }
 
 /// (lane ai28) ScanTick with the body's SetLookDir made by `settle(direction, rate)` (its answer: live, the body's
@@ -104,7 +104,7 @@ pub fn scan_tick_with(
     vu0: &mut crate::body::Vu0,
     d: &mut dyn DrawSrc,
     neg: Neg,
-    settle: &mut dyn FnMut(V3, f32) -> Result<bool, &'static str>,
+    settle: &mut dyn FnMut(&mut crate::body::Vu0, V3, f32) -> Result<bool, &'static str>,
 ) -> Result<Out, &'static str> {
     let mut o = Out { side: i.side, ..Out::default() };
     if !i.slice && l.flags == 0 {
@@ -145,7 +145,7 @@ pub fn scan_tick_with(
             let r = d.rfloat(l.rate[0], l.rate[1])?;
             let rate = k.rate_lo * (1.0 - r) + k.rate_hi * r;
             o.look_dir = Some((out, rate));
-            settled = settle(out, rate)?;
+            settled = settle(vu0, out, rate)?;
             l.mdir = out;
         }
         if l.kind != goal::LOOK_DIRR && ((!settled && l.flags & 2 == 0) || l.flags & 1 != 0) {
