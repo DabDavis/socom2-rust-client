@@ -10,8 +10,13 @@
 //!   taken; every write of that flag is the kit's own (seal_kit.cpp's 18), so this side updates
 //!   every frame -- the same counts whenever the flag follows every change, which the records hold.
 //!   SetElemsTrans' fade-in (`g_fElemsFadeInTime`: 0 for 1 s, then up over 0.5 s).
-//! - **the stance word** (hud_posebitmap.cpp's PoseBitmap): SetPose on `StanceChanged()` (the HUD
-//!   is the flag's only reader: it clears it), else the word fading at 64/s.
+//! - **the stance word** (hud_posebitmap.cpp's PoseBitmap): Init's "STAND" at (545, 380), the HUD's
+//!   colour -- and nothing after. CHUD::Tick's `m_poseBitmap.Tick(dT)` is bound through hud_main.cpp's
+//!   view of the class, which declares no Tick: C2D's empty inline one, so no call is made (r0001's
+//!   CHUD::Tick, OVL1 0x1F7FF0: 66 jals, none to PoseBitmap::Tick at 0x221C40 or C2D::Tick at
+//!   0x1FE330). The word never follows the stance and never fades (hd1: "STAND" at alpha 80 through
+//!   the crouch and prone blocks); `m_stancechanged` is never taken. [`Pose::tick`] is the unit's
+//!   Tick as written, for whatever calls it -- nothing in r0001.
 //!
 //! Refused (no leaf made, the reason kept): a launcher's grenade mode (the counts of the item its
 //! ammunition is), a fire mode past 3 (its own graphic), a zoomed kit (the scope's class: the body's
@@ -474,7 +479,8 @@ pub struct Hud {
     pub face: String,
     pub ammo: Ammo,
     pub pose: Pose,
-    /// `g_fElemsFadeInTime` (CHUD::Init: 0; -1 once done).
+    /// `g_fElemsFadeInTime` (CHUD::Init: 0; -1 once done). SwitchToCompassMap restarts it (the map's
+    /// close: `restart_fade`), which this side does not model -- the mission's opening ends in it.
     pub fade_in: f32,
     pub refused: Option<&'static str>,
 }
@@ -496,14 +502,19 @@ impl Hud {
         Hud { face: face.to_string(), ammo, pose, fade_in: 0.0, refused: None }
     }
 
+    /// `SwitchToCompassMap`'s `g_fElemsFadeInTime = 0`.
+    pub fn restart_fade(&mut self) {
+        self.fade_in = 0.0;
+    }
+
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
         // On(): the stance on, the counts On
         self.pose.on = true;
         self.ammo.on(size);
-        let changed = std::mem::take(o.stance_changed);
-        self.pose.tick(changed, o.desired_state, dt, translate);
+        // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
+        let _ = (o.desired_state, &o.stance_changed, translate);
         match o.kit {
             Ok(k) => {
                 if let Err(e) = self.ammo.update(&k, size) {

@@ -140,18 +140,35 @@ fn hud_record() {
     // the HUD's start: the first frame the player's machine ticks (the mission's), CHUD::Init there
     let start = sim::play::mission_start(&rec).expect("the mission's first ticked frame");
     let mut hud = Hud::init(&font, "font_text_01", &size, &translate);
+    let mut hud_neg = hud.clone();
+    let mut texts: std::collections::BTreeSet<String> = Default::default();
+    let mut neg_frames = (0usize, 0usize);
     // the objects: learned from the first HUD frame where a leaf of ours matches its record leaf's
     // kind and text/texture (then fixed for the run)
     let mut objs: Option<Vec<(u8, u64)>> = None;
     let (mut frames, mut compared, mut differ) = (0usize, 0usize, 0usize);
     let mut neg = (0usize, 0usize);
+    let mut skipped = 0usize;
+    let mut fading = 0usize;
     let mut first_diff: Vec<String> = vec![];
     for f in &rec.frames[start..] {
         let Some(m) = f.machine.iter().rev().flatten().next() else { continue };
         let Some(k) = f.kit.iter().rev().flatten().next() else { continue };
         let mut changed = m.stance_changed;
         hud.tick(Owner { desired_state: m.desired_state, stance_changed: &mut changed, kit: KitView::of_line(k, &wl, false) }, f.dt, &size, &translate);
+        // the negative control: the same HUD fed the kit's next item as the selected one
+        let mut kn = k.clone();
+        if kn.num_items > 0 {
+            kn.selected = (kn.selected + 1).rem_euclid(kn.num_items);
+        }
+        hud_neg.tick(Owner { desired_state: m.desired_state, stance_changed: &mut changed, kit: KitView::of_line(&kn, &wl, false) }, f.dt, &size, &translate);
         let Some(r) = hd.get(&f.frame_number) else { continue };
+        // compared only in play (the menu state none after the frame): the HUD's Off() callers --
+        // the mission cameras, the pause menus -- are not modelled, CHUD::Tick's On() runs only there
+        if f.pad.as_ref().and_then(|p| p.menustate) != Some(0) {
+            skipped += 1;
+            continue;
+        }
         let ours: Vec<Leaf> = hud.leaves().into_iter().filter(|l| !matches!(l, Leaf::Phase(_))).collect();
         if objs.is_none() {
             // each of ours: the first record leaf of its kind whose texture or text matches, in order
@@ -165,15 +182,53 @@ fn hud_record() {
             let mut from = 0;
             for o in &ours {
                 let Some(i) = r[from..].iter().position(|(_, l)| key(l) == key(o)) else {
-                    panic!("frame {}: no record leaf for {}", f.frame_number, key(o));
+                    println!("frame {}: no record leaf for {}", f.frame_number, key(o));
+                    break;
                 };
                 v.push(r[from + i].0);
                 from += i + 1;
             }
-            println!("objects: {v:x?}");
+            if v.len() < ours.len() {
+                skipped += 1;
+                continue;
+            }
+            println!("objects (learned at frame {}): {v:x?}", f.frame_number);
             objs = Some(v);
         }
+        // the elements' fade-in: its clock restarts at the map's close (SwitchToCompassMap, the
+        // mission's opening -- not modelled); frames where either side is still fading are counted apart
+        let rec_fading = r.iter().any(|(_, l)| matches!(l, Leaf::Str { text, color, .. } if text.contains(&b'/') && color[3] != 80.0));
+        if rec_fading || hud.fade_in >= 0.0 {
+            fading += 1;
+            continue;
+        }
         frames += 1;
+        for l in &ours {
+            match l {
+                Leaf::Str { text, on: true, .. } => {
+                    texts.insert(String::from_utf8_lossy(text).into_owned());
+                }
+                Leaf::Bitmap { texture: Some(t), on: true, .. } => {
+                    texts.insert(t.clone());
+                }
+                _ => {}
+            }
+        }
+        {
+            let negl: Vec<Leaf> = hud_neg.leaves().into_iter().filter(|l| !matches!(l, Leaf::Phase(_))).collect();
+            let o = objs.as_ref().unwrap();
+            let bad = o.iter().zip(&negl).enumerate().any(|(j, (ob, l))| {
+                let nth = o[..j].iter().filter(|x| *x == ob).count();
+                r.iter().filter(|(x, _)| x == ob).nth(nth).is_some_and(|(_, rl)| same(l, rl).is_err())
+            });
+            neg_frames.1 += 1;
+            neg_frames.0 += bad as usize;
+        }
+        if std::env::var_os("HUD_DEBUG").is_some() {
+            let st = r.iter().find_map(|(o, l)| match l { Leaf::Str { text, color, .. } if *o == objs.as_ref().unwrap()[9] => Some((String::from_utf8_lossy(text).into_owned(), color[3])), _ => None });
+            let am = r.iter().find_map(|(_, l)| match l { Leaf::Str { text, color, .. } if text.contains(&b'/') => Some(color[3]), _ => None });
+            println!("dbg frame {} field {} dt {} ds {} sc {} rec {:?} ammo a {:?} ours fade {}", f.frame_number, f.field, f.dt, m.desired_state, m.stance_changed, st, am, hud.fade_in);
+        }
         for (o, l) in objs.as_ref().unwrap().iter().zip(&ours) {
             // the object's leaves in the record: a C2DBitmapPoly prints two (its triangles) under one object
             let recs: Vec<&Leaf> = r.iter().filter(|(x, _)| x == o).map(|(_, l)| l).collect();
@@ -199,13 +254,16 @@ fn hud_record() {
             }
         }
     }
+    println!("the texts and textures drawn: {texts:?}");
+    println!("control (the kit's next item selected): {} of {} frames differ", neg_frames.0, neg_frames.1);
     for d in &first_diff {
         println!("{d}");
     }
     println!(
-        "{frames} HUD frames, {compared} leaves compared, {differ} differ; refused: {:?}; control (the next recorded frame's leaf): {} of {} differ",
+        "{frames} HUD frames ({skipped} not in play or before the objects were learned, {fading} fading in: not compared), {compared} leaves compared, {differ} differ; refused: {:?}; control (the next recorded frame's leaf): {} of {} differ",
         hud.refused, neg.0, neg.1
     );
     assert!(frames > 0 && compared > 0);
     assert_eq!(differ, 0, "the computed HUD's leaves");
+    assert!(neg_frames.0 * 2 > neg_frames.1, "the control should differ on most frames");
 }
