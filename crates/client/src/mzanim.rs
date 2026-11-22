@@ -1661,6 +1661,8 @@ pub struct MHost<'a> {
     pub campar: Option<&'a mut crate::camparams::CamPar>,
     /// Lane pworld6: PlayMPEG's toggle (`None`: the UI command fed or refused).
     pub mpeg: Option<&'a mut crate::mzfree::Mpeg>,
+    /// Lane pworld7: TRUE_COLOR_SCALE's lens colours and MESSAGE's queue (`None`: the commands fed or refused).
+    pub lens: Option<&'a mut crate::mzfree::Lens>,
     pub rand_used: BTreeMap<usize, usize>,
     /// Lane M16: the stream's state after the run's seed (`Mission::seed`).
     pub seed: Option<u64>,
@@ -2582,6 +2584,10 @@ impl Host for MHost<'_> {
             if let Err(e) = self.ps.command(s, &rec, &args, if flags & 0x10 != 0 { node_id } else { None }, node_world, &tex, &model) {
                 z.refused.get_or_insert(e);
             }
+            // lane pworld7: m_dyntexlist holds handles -- a name no library has (GetTexHandle null: M51's "NA") is not
+            // listed (the records' `[ms] P` lack it)
+            let assets = &self.assets;
+            self.ps.dyn_tex.retain(|t| assets.find_texture(t).is_some());
             return Some(true);
         }
         if ui::zanim::cmd_name(ty) == Some("LIGHT") && !self.feeds(z, ty) {
@@ -2689,6 +2695,26 @@ impl Host for MHost<'_> {
                 Err(e) => {
                     z.refused.get_or_insert(e);
                     Some(true)
+                }
+            };
+        }
+        if (ty == 0x24 || ty == 0x37) && self.lens.is_some() && !self.feeds(z, ty) {
+            // lane pworld7: TRUE_COLOR_SCALE (func_002642F0) and MESSAGE (zAnimMessageTick)
+            let a = z.cur_anim?;
+            let b = &z.anims[a].seq;
+            let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
+            let r = if ty == 0x24 {
+                let timer = z.cmd_timer();
+                self.lens.as_mut().unwrap().true_color_scale(&rec, timer, dt)
+            } else {
+                let names: Vec<Option<Vec<u8>>> = (0..=u16::from_le_bytes([rec[4], rec[5]]) as usize).map(|i| z.name(a, i).map(|n| n.to_vec())).collect();
+                self.lens.as_mut().unwrap().message(&rec, |i| names.get(i).cloned().flatten())
+            };
+            return match r {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    z.refused.get_or_insert(e);
+                    Some(false)
                 }
             };
         }
@@ -3044,6 +3070,8 @@ pub struct Mission {
     pub campar: Option<crate::camparams::CamPar>,
     /// Lane pworld6: PlayMPEG's toggle (`mzfree::Mpeg`): the mission's films computed in both walks; `None`, fed/refused.
     pub mpeg: Option<crate::mzfree::Mpeg>,
+    /// Lane pworld7: TRUE_COLOR_SCALE and MESSAGE computed in both walks (`mzfree::Lens`); `None`, fed/refused.
+    pub lens: Option<crate::mzfree::Lens>,
     pub player_inside: bool,
     pub player_alt: Option<([f32; 3], bool)>,
     pub istats: IStats,
@@ -3221,6 +3249,7 @@ impl Mission {
             altitude: None,
             campar: None,
             mpeg: None,
+            lens: None,
             player_inside: false,
             player_alt: None,
             istats: IStats::default(),
@@ -3302,6 +3331,7 @@ impl Mission {
             free: None,
             campar: None,
             mpeg: None,
+            lens: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3584,6 +3614,7 @@ impl Mission {
             free: self.free.as_mut(),
             campar: self.campar.as_mut(),
             mpeg: self.mpeg.as_mut(),
+            lens: self.lens.as_mut(),
         };
         // the valves the game set since the last walk (records with [fe] v lines)
         let set_valves = |z: &mut Zanim, st: &mut Stats, vs: &[(String, i32)]| {
