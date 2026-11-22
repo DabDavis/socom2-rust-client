@@ -32,6 +32,8 @@ pub struct Follower {
     /// m_aibit2 where known (SetAiBit2 under GetAiAware() >= 2: the alertness not computed -- a write of true
     /// makes it unknown, a write of false leaves it false either way)
     pub bit2: Option<bool>,
+    /// SetHideLook ran with its look not computed (m_6c bit 1 then unknown)
+    pub look_unknown: bool,
     /// m_mapLocValid (the last cell found)
     pub here: Option<Loc>,
 }
@@ -52,6 +54,7 @@ impl Follower {
             m280: 0.0,
             bit2: Some(false),
             here: None,
+            look_unknown: false,
         }
     }
 }
@@ -311,7 +314,15 @@ pub fn frame(
             }
             f.st.m6c &= !2;
         } else {
-            return Err("func_005FAE70: the master does not see the follower (SetHideLook's creep) not written".into());
+            // the master does not see it: SetHideLook (true: CreepTick(dT, false), the AI-map collision on; false:
+            // StopThrottles(false)) -- with no goal point both stop the throttles (`crate::follow::creep_stops`). The
+            // look itself (func_00559580's direction, GetMyLookDir) and the flag it sets (m_6c bit 1) are not
+            // computed: `look_unknown` (read by nothing written here: HideCheck's hide arm refuses); the body's
+            // AI-map collision is not modelled by the player's body either way
+            if f.st.m6c & 2 == 0 {
+                f.look_unknown = true;
+            }
+            f.thr = [0.0; 4];
         }
     } else {
         // CreepTick(dT, false) with no goal: StopThrottles (crate::follow::creep_stops)
