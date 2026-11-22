@@ -56,7 +56,7 @@ impl Prefs {
 
 /// `CZWeapon::GetIDType` (ui::equip's, which sim does not depend on): the item's class by its id's
 /// range -- `IsPrimary` the classes 31/51/81/91/101/141, `IsSecondary` 4, `IsLauncher` 145.
-fn id_type(item: u8) -> u8 {
+pub fn id_type(item: u8) -> u8 {
     const STARTS: [u8; 17] = [4, 31, 51, 81, 91, 101, 121, 141, 145, 151, 171, 185, 190, 201, 205, 230, 254];
     STARTS.windows(2).find(|w| item >= w[0] && item < w[1]).map_or(254, |w| w[0])
 }

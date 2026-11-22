@@ -394,6 +394,11 @@ pub struct Ctl {
     /// the cone's `kind > 4` ([`crate::goal::High`]), is the game's while no writer of kind 5 or 6 can have run
     /// ([`Ctl::goal_above4`]); the other words are not the game's and nothing live reads them.
     pub goal: crate::goal::Goal,
+    /// lane ai22: the target state's words (`CAiSTarget`) while it is on the stack ([`Ctl::push_target`])
+    pub starget: Option<crate::starget::STarget>,
+    /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
+    /// from the target's push on (the script's frames do not read it)
+    pub stack_timer: f32,
     /// lane aibody6: func_0057D710's GetScript lookups on this SEAL's body as it stands for the AI's frame (the host's:
     /// its blends' representatives and its anim set) -- the weighted ones' PickVariant `rand()`s are drawn from the game's
     /// stream AT the call ([`Ctl::draw_takes`]), so a [`Effect::TakeWeapon`] carries its draws; `None`: no body (a take's
@@ -474,6 +479,8 @@ impl Default for Ctl {
             follow_cells: None,
             view: None,
             goal: Default::default(),
+            starget: None,
+            stack_timer: 0.0,
             take_plan: None,
         }
     }
@@ -679,6 +686,34 @@ impl Ctl {
                 return Some(false);
             }
         }
+        self.stack_push(c, state, None)
+    }
+
+    /// Lane ai22: CSealCtrlAi::AttackTick's `PushAiState(AI_STATE_TARGET, 0)` once CanPushAiState allowed it (the
+    /// caller's `stack::can_push`), then `m_time = 2.5` and SetActive(true) ([`crate::starget::STarget::begin`]):
+    /// [`Ctl::stack_push`] -- SIGNAL_2 to the state covered, the target on, CAiState::Signal(SIGNAL_0)'s own part (the
+    /// stack's clock zeroed, SetAiMode(1), func_00570F90(1.0), SetAiBit2(false), ClearGoal) and CAiSTarget::OnSignal(0):
+    /// SetAiMode(4). `on_top`: func_0054F6E0 for SetAiMode (the SEAL on top of something), the host's.
+    pub fn push_target(&mut self, c: &Consts, on_top: Option<bool>) -> Option<bool> {
+        if self.refused.is_some() {
+            return None;
+        }
+        let r = self.stack_push(c, crate::stack::TARGET, on_top);
+        if r == Some(true) {
+            self.starget = Some(crate::starget::STarget::begin());
+            self.stack_timer = 0.0;
+        }
+        r
+    }
+
+    /// CAiStateStack::Push (seal_aistate.cpp) of a state CanPushAiState allowed: SIGNAL_2 to the state covered (written
+    /// for the script), the new state on and SIGNAL_0 to it -- written for the follow and the target (lane ai22).
+    pub fn stack_push(&mut self, c: &Consts, state: i32, on_top: Option<bool>) -> Option<bool> {
+        use crate::stack;
+        let Some(st) = self.stack.clone() else {
+            self.refuse(format!("PushAiState({state}): the state stack is not computed"));
+            return None;
+        };
         // CAiStateStack::Push: SIGNAL_2 to the state covered
         match st.kinds.first().copied() {
             None => {}
@@ -716,24 +751,29 @@ impl Ctl {
                 return None;
             }
         }
-        if state != stack::FOLLOW {
+        if state != stack::FOLLOW && state != stack::TARGET {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
         let mut s2 = st;
         s2.kinds.insert(0, state);
         self.stack = Some(s2);
-        // SIGNAL_0's own part, then CAiSFollow::OnSignal(0)
+        // SIGNAL_0's own part, then the state's OnSignal(0)
         self.effects.push(Effect::StackSignal(0));
         // (lane ai20) CAiState::Signal's own part: SIGNAL_0 clears the goal
         self.own_signal_goal(0);
-        self.set_ai_mode(c, 1, None);
+        self.set_ai_mode(c, 1, on_top);
         if !self.speed_factor(c, 1.0) {
             self.refuse("func_00570F90: data_0066AD00 / data_00650020 not read".into());
             return None;
         }
-        self.set_ai_mode(c, 6, None);
-        self.effects.push(Effect::RouteEnd);
+        if state == stack::TARGET {
+            // CAiSTarget::OnSignal(0)
+            self.set_ai_mode(c, 4, on_top);
+        } else {
+            self.set_ai_mode(c, 6, None);
+            self.effects.push(Effect::RouteEnd);
+        }
         if let Some(st) = self.stack.as_mut() {
             st.update(false);
         }
@@ -887,6 +927,34 @@ impl Ctl {
         }
         self.script = Some(k);
         Some(true)
+    }
+
+    /// Lane ai22: CAiStateStack::Pop of the target state (its Tick answered done): CAiState::Signal(SIGNAL_1) --
+    /// func_005F6350(1)'s SetDebug(false), its own stack PopAll'd (empty: no plan is pushed live), func_005F6190 (m_54
+    /// Reset's -1: nothing), the own-stack part ([`Effect::StackSignal`]`(1)`, ClearGoal, SetAiBit2(false)) --,
+    /// CAiSTarget::OnSignal(1) (nothing); data_0044D630 = 26; then SIGNAL_3 to the state under it: refused -- the
+    /// script's (func_005F6350(3)'s restores from SIGNAL_2's saves, which this side does not keep, and CAiSScript::
+    /// OnSignal(3): SetAiMode(m_mode_saved), its anim resumed) is not written.
+    pub fn pop_target(&mut self) {
+        if !self.stack.as_ref().is_some_and(|s| s.kinds.first() == Some(&crate::stack::TARGET)) {
+            return self.refuse("CAiStateStack::Pop: the target state not on top".into());
+        }
+        self.debug = false;
+        self.effects.push(Effect::StackSignal(1));
+        self.own_signal_goal(1);
+        if let Some(st) = self.stack.as_mut() {
+            st.kinds.remove(0);
+        }
+        match self.stack.as_ref().and_then(|s| s.kinds.first().copied()) {
+            None => {
+                if let Some(st) = self.stack.as_mut() {
+                    st.update(false);
+                }
+            }
+            Some(t) => self.refuse(format!(
+                "CAiStateStack::Pop of the target: SIGNAL_3 to state {t} under it (func_005F6350(3)'s restores and its OnSignal(3) not written)"
+            )),
+        }
     }
 
     /// Lane aistate2: CAiStateStack::Pop (OVL2 0x5F7C40) of the script, the stack's only state, as CAiStateStack::Tick

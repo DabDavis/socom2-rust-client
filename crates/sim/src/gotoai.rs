@@ -381,3 +381,56 @@ pub fn mode1(
     let goal = creep_goal(c, f, body, i, mode, !alert_r, dt);
     finish(c, maps, f, body, al, i, mode, goal, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)
 }
+
+/// Lane ai22: CSealCtrlAi::PreTick's mode-4 frame for an enemy (the target state's: CAiSTarget::OnSignal(0)'s
+/// SetAiMode(4)): func_00556370 (`alert_tick`: alerted, `walk` false), then CSealCtrlAi::CreepTick(dT, walk) on the
+/// CONTROLLER's goal (`goal`: [`crate::aitask::Ctl::goal`] -- AttackTick's SetGoalDir(4) the writer live): none valid,
+/// StopThrottles(false); a goal point with `walk` -- func_0056A130's line walk (not written: refused) --; else
+/// CSealCtrl::CreepTick (`crate::ai::creep`), the goal's valid bits as it leaves them, and with none left SetAiMode(1)
+/// (answered: the caller's, its top test) and ClearGoal(kind); the ramp and PostTick's stance (`finish`). Returns the
+/// out and whether SetAiMode(1) was asked.
+#[allow(clippy::too_many_arguments)]
+pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, al: &AlertIn, i: &In, dt: f32) -> Result<(Out, bool), String> {
+    if let Some(l) = maps.location(body.pos) {
+        f.here = Some(l);
+    }
+    let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    let walk = !alert_r;
+    let mut mode1 = false;
+    let thg = if !goal.pos_valid && !goal.dir_valid {
+        // StopThrottles(false)
+        f.thr = [0.0; 4];
+        [0.0; 3]
+    } else {
+        if walk && goal.pos_valid && goal.kind != 6 {
+            return Err("CSealCtrlAi::CreepTick: a goal point with walk (func_0056A130's line walk, 7.5) not written".into());
+        }
+        let ci = crate::ai::CreepIn {
+            pos_valid: goal.pos_valid,
+            dir_valid: goal.dir_valid,
+            goal_pos: goal.pos,
+            goal_dir: goal.dir,
+            tolerance: goal.tolerance,
+            speed: f.speed,
+            pos: body.pos,
+            face: [-body.row2[0], -body.row2[2]],
+            thr: [f.thr[0], f.thr[1]],
+            walk,
+            mode: 4,
+            alert: i.aware,
+            look_mode: if i.look9 { 9 } else { 0 },
+            navy_seal: false,
+        };
+        let o = crate::ai::creep(c.ai, &ci, dt);
+        goal.pos_valid = o.pos_valid;
+        goal.dir_valid = o.dir_valid;
+        if !goal.pos_valid && !goal.dir_valid {
+            mode1 = true;
+            let k = goal.kind;
+            crate::goal::clear_goal(goal, k);
+        }
+        o.goal.unwrap_or(f.thg)
+    };
+    let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
+    Ok((out, mode1))
+}

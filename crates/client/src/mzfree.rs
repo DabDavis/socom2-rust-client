@@ -420,6 +420,68 @@ pub struct Hookup {
 }
 
 /// Lane ai8: what the follow reads of its master, the player (`Free::player_moved`), and each follower's state.
+/// Lane ai22: what the target state reads of its AI's own target and kit, the viewer's (its target lists).
+#[derive(Clone, Copy, Debug)]
+pub struct TargetView {
+    /// func_0060A850
+    pub valid: bool,
+    /// TargetHeld
+    pub held: bool,
+    /// GetTimeSinceLastSighting
+    pub since: f32,
+    /// the target's entity's m_posW
+    pub pos: Option<[f32; 3]>,
+    /// StayPut past the top (the target): a sniper rifle, or not a Navy SEAL in a region of kind 6
+    pub stay_put: bool,
+    /// m_718: `None` once func_00572240 may have written it (a round hit the AI: its take is not carried)
+    pub m718: Option<f32>,
+}
+
+struct TargetHost<'a> {
+    timer: f32,
+    v: TargetView,
+    maps: Option<&'a sim::aimap::AiMaps>,
+}
+
+impl sim::starget::Host for TargetHost<'_> {
+    fn stack_timer(&self) -> f32 {
+        self.timer
+    }
+    fn target_valid(&self) -> bool {
+        self.v.valid
+    }
+    fn target_held(&self) -> bool {
+        self.v.held
+    }
+    fn since_sighting(&self) -> f32 {
+        self.v.since
+    }
+    fn target_pos(&self) -> Option<[f32; 3]> {
+        self.v.pos
+    }
+    fn stay_put(&mut self) -> Result<bool, String> {
+        Ok(self.v.stay_put)
+    }
+    fn on_maps(&mut self, pos: [f32; 3]) -> Result<bool, String> {
+        Ok(self.maps.ok_or("the AI maps")?.location(pos).is_some())
+    }
+    fn m718(&self) -> Result<f32, String> {
+        self.v.m718.ok_or_else(|| "m_718: func_00572240's take (a round hit the AI) not carried".into())
+    }
+    fn push_plan(&mut self, hide: bool, _: [f32; 3]) -> Result<bool, String> {
+        Err(format!(
+            "step 0's plan: {} (func_005F0CD0's cell, CAiSPlan with the hide planner on the state's own stack) not live",
+            if hide { "func_005F0B30" } else { "func_005F0990" }
+        ))
+    }
+    fn drop_alert(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn path_free(&mut self) -> Result<bool, String> {
+        Err("step 1 (a plan's return) not live".into())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FollowFree {
     pub consts: Option<sim::followtick::Consts>,
@@ -627,7 +689,27 @@ impl Free {
     /// (PreTick's) reads GetAiAware and m_5c8 as the last Tick left them; then Tick's part runs (`Ctl::aware_tick`:
     /// the timer, DecayTick at the AI params' rate, Saturate01, m_5c8 += dT). An asleep or dozing AI is not ticked
     /// here, as in the game (its PreTick returns false: no Tick).
-    pub fn ai_tick(&mut self, z: &mut Zanim, maps: Option<&sim::aimap::AiMaps>, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, rand: &mut dyn FnMut() -> i32) {
+    /// Lane ai22: AttackTick's `PushAiState(AI_STATE_TARGET, 0)` on AI `i` once the caller's CanPushAiState allowed it
+    /// ([`sim::aitask::Ctl::push_target`], SetAiMode's top test from the body). Whether it was pushed; `Err` refused.
+    pub fn target_push(&mut self, i: usize) -> Result<bool, String> {
+        let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
+        let top = on_top_of(&self.follow, i);
+        let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
+        match k.push_target(&c, top) {
+            Some(p) => Ok(p),
+            None => Err(k.refused.clone().unwrap_or_default()),
+        }
+    }
+
+    pub fn ai_tick(
+        &mut self,
+        z: &mut Zanim,
+        maps: Option<&sim::aimap::AiMaps>,
+        dt: f32,
+        sense: &dyn Fn(usize) -> Result<(), String>,
+        target: &dyn Fn(usize) -> Result<TargetView, String>,
+        rand: &mut dyn FnMut() -> i32,
+    ) {
         let Some(c) = self.ai_consts else { return };
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
         self.follow.clock += dt;
@@ -776,6 +858,37 @@ impl Free {
                 Some(sim::stack::FOLLOW) => {
                     if let Err(e) = follow_tick(&mut self.follow, &self.seals, maps, i, dt) {
                         k.refused.get_or_insert(e);
+                    }
+                }
+                // lane ai22: the target state AttackTick pushed (CAiStateStack::Tick: its own stack empty -- no plan is pushed
+                // live -- so its Tick; running, the stack's clock and its step clock by dT; done, the pop)
+                Some(sim::stack::TARGET) => {
+                    let r = (|| -> Result<(), String> {
+                        let mut st = k.starget.ok_or("the target state's words (pushed before this side kept them)")?;
+                        let v = target(i)?;
+                        let mut h = TargetHost { timer: k.stack_timer, v, maps };
+                        if st.stack_tick(sim::starget::Sub::None, dt, &mut h)? {
+                            k.starget = None;
+                            k.pop_target();
+                        } else {
+                            k.starget = Some(st);
+                            k.stack_timer += dt;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSTarget: {e}"));
+                    }
+                    // the mode's frame (OnSignal(0)'s mode 4: CreepTick on the controller's goal; 1 once it is gone) on the
+                    // body's path words, as the script's GOTO frames
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt) {
+                            k.refused.get_or_insert(e);
+                        }
+                    } else if k.refused.is_none() && navy {
+                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame (the follow's) not written".into());
                     }
                 }
                 Some(t) => {
@@ -1313,6 +1426,14 @@ fn goto_frame(
             k.m_3fc = Some(g);
             r
         }
+        // lane ai22: mode 4 under the target state (CreepTick on the controller's goal)
+        4 if top == sim::stack::TARGET => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {
+            if m1 {
+                let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
+                k.set_ai_mode(c, 1, Some(ladder));
+            }
+            o
+        }),
         m => Err(format!("the AI's mode-{m} frame not written record-free")),
     };
     match r {
@@ -1585,10 +1706,15 @@ impl sim::aitask::Host for TaskHost<'_> {
     /// Lane aigoto: func_0054F6E0(seal, true, true, true) from the body the viewer ticks: its state or its top blend's
     /// on a ladder (5), anim type 46 or one of the three climb anim types current on top. No body: not computed.
     fn on_top(&mut self, s: usize) -> Option<bool> {
-        let b = self.follow.bodies.get(&s)?;
-        let ladder = self.follow.ai9.as_ref()?.ladder_anims;
-        Some(b.state == 5 || b.top_state == 5 || b.top_anim == 46 || ladder.contains(&b.top_anim))
+        on_top_of(self.follow, s)
     }
+}
+
+/// Lane aigoto: func_0054F6E0(seal, true, true, true) from the body the viewer ticks (TaskHost's, the target push's).
+fn on_top_of(follow: &FollowFree, s: usize) -> Option<bool> {
+    let b = follow.bodies.get(&s)?;
+    let ladder = follow.ai9.as_ref()?.ladder_anims;
+    Some(b.state == 5 || b.top_state == 5 || b.top_anim == 46 || ladder.contains(&b.top_anim))
 }
 
 impl MHost<'_> {
@@ -1698,11 +1824,11 @@ impl MHost<'_> {
 
 impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
-    pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>) {
+    pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, target: &dyn Fn(usize) -> Result<TargetView, String>) {
         if let Some(f) = self.free.as_mut() {
             f.ai_enabled = self.film.as_ref().is_none_or(|m| m.ai_enabled);
             let r = &mut self.ps.rand;
-            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, &mut || r.next());
+            f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, target, &mut || r.next());
         }
     }
 
