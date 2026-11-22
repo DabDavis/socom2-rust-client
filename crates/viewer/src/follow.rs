@@ -221,7 +221,9 @@ impl Scene {
                     live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0 });
                 }
                 {
-                    let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&k| (k, None)).collect());
+                    // (lane ai24) the pursuit's m_flags (CanAttack's) from its words
+                    let pf = k.spursue.map(|p| p.m.flags);
+                    let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&s| (s, if s == sim::stack::PURSUE { pf } else { None })).collect());
                     let body = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play);
                     let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
