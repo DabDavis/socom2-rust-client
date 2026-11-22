@@ -831,7 +831,9 @@ impl Free {
                     (false, _) => sim::snooze::SnTgt { id: i as u32, ty: 2, ai: false, alive: sl.alive, ..Default::default() },
                     (true, None) => return Err(format!("{}: an AI SEAL with no controller here", String::from_utf8_lossy(&sl.name))),
                     (true, Some(k)) => {
-                        if k.refused.is_some() && !k.asleep {
+                        // a refused controller's words are not the game's -- but a dozing one's pass reads only its
+                        // bits (asleep, dozing: SetSleeping's and SetSnoozing's, this side's) and its place
+                        if k.refused.is_some() && !k.asleep && !k.snoozing {
                             return Err(format!("{}: its controller refused (its bits, mode, group not the game's)", String::from_utf8_lossy(&sl.name)));
                         }
                         let awake = !k.asleep && !k.snoozing;

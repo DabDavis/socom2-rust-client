@@ -550,6 +550,12 @@ impl Scene {
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         self.sn4_dt = dt;
+        // lane ai9: the followers' bodies made once the walk runs free -- (lane aibody7) before the first frame's
+        // PreTickAll, as every SEAL is in the game (the player's first SensorPreTick perceives its teammates)
+        if !self.followers_tried && self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
+            self.followers_tried = true;
+            self.followers_setup();
+        }
         self.pview = Some((p.cam.as_ref().map(|c| c.0.matrix), p.player.zoom.range, p.player.zoom.scope() || p.player.zoom.binocs()));
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
@@ -837,11 +843,7 @@ impl Scene {
             {
                 f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
             }
-            // lane ai9: the followers' bodies made once the walk runs free, then as their AI reads them this frame
-            if !self.followers_tried && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
-                self.followers_tried = true;
-                self.followers_setup();
-            }
+            // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
             if let Some(r) = row2 {
                 self.followers_pre(p, [r[8], r[9], r[10]]);
             }
