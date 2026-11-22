@@ -352,6 +352,15 @@ impl Ammo {
         self.mags.on = self.mags_shown;
     }
 
+    /// (lane hud3) `Off`: the poly, the head and the four bitmaps off (the strings' own flags kept).
+    pub fn off(&mut self) {
+        self.poly_on = false;
+        self.head_on = false;
+        for b in &mut self.bitmaps {
+            b.on = false;
+        }
+    }
+
     /// `SetTrans`.
     pub fn set_trans(&mut self, trans: f32) {
         self.tris[0].set_trans(76.8 * trans);
@@ -535,12 +544,50 @@ impl Hud {
         self.fade_in = 0.0;
     }
 
+    /// (lane hud3) `CHUD::On` (single player, the owner the player) on the modelled parts: the stance
+    /// word, the counts (CAmmoDisplay::On: nothing for a dead player), m_messages, and m_messages3 only
+    /// for a living player (m_messages4 is not modelled; m_messages2, the subtitles, is no part of it).
+    pub fn on(&mut self, alive: bool, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>) {
+        if alive {
+            self.ammo.on(size);
+        }
+        self.pose.on = true;
+        if alive && let Some(q) = self.queues.get_mut(1) {
+            q.on = true;
+        }
+        if let Some(q) = self.queues.get_mut(0) {
+            q.on = true;
+        }
+    }
+
+    /// (lane hud3) `CHUD::Off` on the modelled parts: the stance word, the counts, m_messages and
+    /// m_messages3 off -- the mission cameras' PlayCamera and the pause menu call it (record hd4's
+    /// `[hd] N` callers); CHUD::Tick's own `On()` arm brings them back once the menu state is none.
+    pub fn off(&mut self) {
+        self.pose.on = false;
+        self.ammo.off();
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
+    /// (lane hud3) CHUD::Tick's `data_00408F08 && !owner->m_socom2_e1_4` arm (the owner alive last
+    /// Tick, not now): m_messages and m_messages3 off (off the network).
+    pub fn owner_died(&mut self) {
+        for i in [0, 1] {
+            if let Some(q) = self.queues.get_mut(i) {
+                q.on = false;
+            }
+        }
+    }
+
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
-        // On(): the stance on, the counts On
-        self.pose.on = true;
-        self.ammo.on(size);
+        // On(): the stance on, the counts On, m_messages and m_messages3 on
+        self.on(true, size);
         // (m_poseBitmap.Tick: C2D's empty inline -- the word is not ticked, the flag not taken)
         let _ = (o.desired_state, &o.stance_changed, translate);
         match o.kit {

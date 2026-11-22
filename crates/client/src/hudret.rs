@@ -206,3 +206,146 @@ impl Reticule {
         }
     }
 }
+
+/// (lane hud3) The kit's reticle state CZKit::TickReticule and CZKit::Recoil (seal_kit.cpp) keep -- what
+/// [`KitRet`] is read from: `m_retoffsetx/y`, `m_retsize`, `m_prev_retsize`, `m_retsizegoal`, `m_retmin`,
+/// `m_retmax` (`m_18`/`m_1c`, the sniper's drift, are not written here: [`Spread::ret`] takes them).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spread {
+    pub offset: [f32; 2],
+    pub retsize: f32,
+    pub prev_retsize: f32,
+    pub goal: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// What TickReticule reads off the mover (the worked turret `m_eb8`, else the SEAL): `m_velM`, `m_velR`,
+/// `m_60` (CSealCtrl::TickAimPitch's pitch rate), and off the SEAL its airborne bit and `m_1350`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    pub vel_m: [f32; 3],
+    pub vel_r: [f32; 3],
+    pub m_60: f32,
+    pub airborne: bool,
+    pub m_1350: [f32; 3],
+}
+
+fn sq(v: [f32; 3]) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+impl Spread {
+    /// The HUD's view of it (BitmapReticule::HudTick's reads), `pos` the kit's `m_18`/`m_1c`.
+    pub fn ret(&self, pos: [f32; 2]) -> KitRet {
+        KitRet { pos, offset: self.offset, retsize: self.retsize }
+    }
+
+    /// `CZKit::TickReticule(dT)` for the player's kit, `mods` the item's `TargetMods(GetStance(true))` and
+    /// `id_type` its GetIDType -- `None`: the selected item is no CZFTSWeapon (nothing changes).
+    pub fn tick(&mut self, mods: Option<(&ui::equip::TargetMods, u8)>, m: &Motion, dt: f32) {
+        let Some((mods, ty)) = mods else { return };
+        if matches!(ty, 151 | 121 | 190 | 201) {
+            self.min = 0.0;
+            self.max = 0.0;
+        } else {
+            self.min = mods.min;
+            self.max = mods.max;
+        }
+        if self.retsize < self.min {
+            self.retsize = self.min;
+        }
+        let rate = mods.knock_return * dt;
+        for o in &mut self.offset {
+            if *o > 0.0 {
+                *o -= rate;
+                if *o < 0.0 {
+                    *o = 0.0;
+                }
+            }
+            if *o < 0.0 {
+                *o += rate;
+                if *o > 0.0 {
+                    *o = 0.0;
+                }
+            }
+        }
+        let mut dilate = 1.0f32 / 65.0 * sq(m.vel_m) * mods.dilate_upon_movement_mult;
+        dilate += 30.0 * (5.29 * sq(m.vel_r));
+        dilate += 30.0 * (5.29 * (m.m_60 * m.m_60));
+        if m.airborne {
+            dilate += 1.0f32 / 65.0 * sq(m.m_1350);
+        }
+        let lim = self.min + (self.max - self.min);
+        if dilate > lim {
+            dilate = lim;
+        }
+        self.goal = if dilate < self.min {
+            self.min
+        } else if dilate > self.max {
+            self.max
+        } else {
+            dilate
+        };
+        let rate = mods.constrict * dt;
+        self.prev_retsize = self.retsize;
+        if self.retsize < self.goal {
+            self.retsize += mods.dilate_upon_movement;
+            if self.retsize > self.goal {
+                self.retsize = self.goal;
+            }
+        } else if self.retsize > self.goal {
+            self.retsize -= rate;
+            if self.retsize < self.goal {
+                self.retsize = self.goal;
+            }
+        }
+    }
+
+    /// `CZKit::Recoil(w)` for the player's kit (a mounted body -- `m_200` 4 or more -- keeps only the
+    /// rumble: `mounted`), `burst` `m_burst_count`. The knock's clamp is `knockmax` times the camera's scale
+    /// (`m_screenAspect[1]` by the aim point's and the eye's depths, GetZ) and `m_screenAspect[0]`: `lim`
+    /// gives those two scales; `None` leaves the offsets unclamped and answers false (refused: the caller
+    /// must not trust the offsets past a knock). The spread's dilation needs no camera.
+    pub fn recoil(&mut self, w: &ui::equip::Weapon, mods: &ui::equip::TargetMods, burst: i32, mounted: bool, lim: Option<(f32, f32)>) -> bool {
+        let n = burst.wrapping_add(1).wrapping_sub(w.acc_burst_min);
+        let mut b = 0.0f32;
+        if n > 0 {
+            let shots = if w.acc_burst_max < n { w.acc_burst_max as f32 } else { n as f32 };
+            b = shots * w.acc_slope;
+        }
+        if mounted {
+            return true;
+        }
+        let shot = mods.knock_count;
+        if burst == shot {
+            self.offset[1] -= mods.knock * mods.wiggle_report;
+        } else if shot < burst {
+            self.offset[1] -= mods.knock;
+        }
+        let ok = if let Some((scl, aspx)) = lim {
+            let (ylim, xlim) = (mods.knock_max * scl, mods.knock_max * aspx);
+            if self.offset[1] > ylim {
+                self.offset[1] = ylim;
+            } else if self.offset[1] < -ylim {
+                self.offset[1] = -ylim;
+            }
+            if self.offset[0] > xlim {
+                self.offset[0] = xlim;
+            } else if self.offset[0] < -xlim {
+                self.offset[0] = -xlim;
+            }
+            true
+        } else {
+            false
+        };
+        self.prev_retsize = self.retsize;
+        self.retsize += mods.dilate_upon_fire + mods.dilate_upon_fire * b;
+        if self.retsize < mods.min {
+            self.retsize = mods.min;
+        } else if self.retsize > mods.max {
+            self.retsize = mods.max;
+        }
+        ok
+    }
+}

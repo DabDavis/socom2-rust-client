@@ -61,6 +61,51 @@ pub struct Weapon {
     /// (lane pplayer8) `m_zoommode` (zwep_reader.cpp: `NumZoomModes`, 0 absent; each `ZoomMode<z>`,
     /// -1 absent): the weapon's zoom levels, the scope's states WEAPONDEF1.. (GetZoomRange).
     pub zoom_modes: Vec<f32>,
+    /// (lane hud3) `targetmods[3]` (zwep_reader.cpp: `Reticule_Modifiers`' STANCE_STAND, _CROUCH, _PRONE,
+    /// each starting from the stance before's; CZFTSWeapon::TargetMods(i) takes i > 2 as 0).
+    pub target_mods: [TargetMods; 3],
+    /// (lane hud3) `AccBurstCnt_Min` / `_Max` (0xFFFFFF absent) and `m_accuracy_slope` as the four setters
+    /// leave it (`(scalar max - min) / float(count max - min)`, 0 for a zero count; the constructor's 0 when
+    /// none is read) -- CZKit::Recoil's burst.
+    pub acc_burst_min: i32,
+    pub acc_burst_max: i32,
+    pub acc_slope: f32,
+}
+
+/// (lane hud3) `CTargetMods` as CZKit::TickReticule and Recoil read it (the constructor's defaults:
+/// zwep_ftsweapon.cpp -- all 0 but `m_target_dilateuponmovementmult` 1, `m_wiggle_report` 1, `m_socom2_6c`
+/// (KnockCount, func_003C5A90/5AB0) 3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetMods {
+    pub knock: f32,
+    pub knock_return: f32,
+    pub knock_max: f32,
+    pub dilate_upon_fire: f32,
+    pub dilate_upon_movement: f32,
+    pub dilate_upon_movement_mult: f32,
+    pub constrict: f32,
+    pub min: f32,
+    pub max: f32,
+    pub knock_count: i32,
+    pub wiggle_report: f32,
+}
+
+impl Default for TargetMods {
+    fn default() -> TargetMods {
+        TargetMods {
+            knock: 0.0,
+            knock_return: 0.0,
+            knock_max: 0.0,
+            dilate_upon_fire: 0.0,
+            dilate_upon_movement: 0.0,
+            dilate_upon_movement_mult: 1.0,
+            constrict: 0.0,
+            min: 0.0,
+            max: 0.0,
+            knock_count: 3,
+            wiggle_report: 1.0,
+        }
+    }
 }
 
 /// `CZWeapon::m_listWeapons`, in the file's order.
@@ -142,7 +187,69 @@ impl Weapons {
                     }
                     v[0]
                 };
+                // Reticule_Modifiers: three stances, each a copy of the one before, then its tags
+                let mut target_mods = [TargetMods::default(); 3];
+                if let Some(ret) = rdr::findtag(e, b"Reticule_Modifiers").and_then(|f| f.value()) {
+                    for st in 0..3 {
+                        if st > 0 {
+                            target_mods[st] = target_mods[st - 1];
+                        }
+                        let tag: &[u8] = [&b"STANCE_STAND"[..], b"STANCE_CROUCH", b"STANCE_PRONE"][st];
+                        let Some(sv) = rdr::findtag(ret, tag).and_then(|f| f.value()) else { continue };
+                        let m = &mut target_mods[st];
+                        for (t, f) in [
+                            (&b"ReticuleKnock"[..], &mut m.knock),
+                            (b"ReticuleKnockReturn", &mut m.knock_return),
+                            (b"ReticuleKnockMax", &mut m.knock_max),
+                            (b"TargetDilateUponFire", &mut m.dilate_upon_fire),
+                            (b"TargetDilateUponMovement", &mut m.dilate_upon_movement),
+                            (b"TargetDilateUponMovementMult", &mut m.dilate_upon_movement_mult),
+                            (b"TargetConstrict", &mut m.constrict),
+                            (b"TargetMin", &mut m.min),
+                            (b"TargetMax", &mut m.max),
+                            (b"KnockEntryStrength", &mut m.wiggle_report),
+                        ] {
+                            let mut v = [0.0f32];
+                            if rdr::find_real(sv, t, &mut v) {
+                                *f = v[0];
+                            }
+                        }
+                        let mut n = [0i32];
+                        if rdr::find_int(sv, b"KnockCount", &mut n) {
+                            m.knock_count = n[0];
+                        }
+                    }
+                }
+                // the accuracy's four setters, each recomputing the slope from the fields as they stand
+                let (mut bmin, mut bmax, mut smin, mut smax, mut slope) = (0xFFFFFFi32, 0xFFFFFFi32, 1.0f32, 1.0f32, 0.0f32);
+                let mut any = false;
+                let mut iv = [0i32];
+                if rdr::find_int(e, b"AccBurstCnt_Min", &mut iv) {
+                    bmin = iv[0];
+                    any = true;
+                }
+                if rdr::find_int(e, b"AccBurstCnt_Max", &mut iv) {
+                    bmax = iv[0];
+                    any = true;
+                }
+                let mut fv = [0.0f32];
+                if rdr::find_real(e, b"AccScalar_Min", &mut fv) {
+                    smin = fv[0];
+                    any = true;
+                }
+                if rdr::find_real(e, b"AccScalar_Max", &mut fv) {
+                    smax = fv[0];
+                    any = true;
+                }
+                if any {
+                    let count = bmax.wrapping_sub(bmin) as f32;
+                    slope = if count != 0.0 { (smax - smin) / count } else { 0.0 };
+                }
                 list.push(Weapon {
+                    target_mods,
+                    acc_burst_min: bmin,
+                    acc_burst_max: bmax,
+                    acc_slope: slope,
                     name: s(b"InternalName"),
                     display: s(b"DisplayName"),
                     description: s(b"Description"),
