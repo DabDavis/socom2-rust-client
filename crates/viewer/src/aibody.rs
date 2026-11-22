@@ -252,3 +252,12 @@ impl Scene {
         b.seals = seals;
     }
 }
+
+impl Bodies {
+    /// (lane ai13) An AI SEAL body's m_state as its last frame left it (its last phase's), by its world child; None
+    /// with no body or no phase.
+    pub(crate) fn state_of(&self, child: usize) -> Option<i32> {
+        let b = self.seals.iter().find(|s| s.child == child)?;
+        b.prev.phases.iter().rev().flatten().next().map(|p| p.st)
+    }
+}

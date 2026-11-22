@@ -12,7 +12,59 @@ pub(crate) struct Follower {
     pub refused: Option<String>,
 }
 
+/// Lane ai13: CollidePlayers' state across frames (`collide.rs`).
+#[derive(Default)]
+pub(crate) struct CollideState {
+    pub k: Option<crate::collide::CollideK>,
+    /// the SEALs at this frame's and the last frame's PreTickAll (SensorPreTick reads the last's list)
+    pub now: Option<Vec<crate::collide::Seen>>,
+    pub last: Option<Vec<crate::collide::Seen>>,
+    /// the player's m_check_player_collision as its last PreTick wrote it
+    pub player_check: bool,
+    /// the player's last collide this frame: its input, answer (None: skipped) and itself as a target then
+    pub player: Option<(sim::players::Me, Option<sim::players::Out>, crate::collide::Seen)>,
+    pub counts: crate::collide::Counts,
+    pub refused_said: std::collections::BTreeSet<&'static str>,
+}
+
 impl Scene {
+    /// (lane ai13) Every SEAL of the walk's census as the target lists see it now (the frame's PreTickAll): the
+    /// player, the followers (their bodies), the others (the census's place, their bodies' state; weight not
+    /// computed). Kept as this frame's; the last frame's moved to `last`.
+    pub(crate) fn collide_seen(&mut self, player: &mut sim::play::Player, child: usize) -> Option<Vec<crate::collide::Seen>> {
+        if self.collide.k.is_none() {
+            self.collide.k = crate::collide::CollideK::new(&self.ovl.zsealetc);
+            if self.collide.k.is_none() && self.collide.refused_said.insert("k") {
+                eprintln!("[ai13] CollidePlayers' tunings (OVL2 0x64FCC0-0x64FCD0, 0x650A08) not read: the collide not run");
+            }
+        }
+        let f = self.mz.as_ref()?.free.as_ref()?;
+        let mut v = vec![];
+        let mut fl = std::mem::take(&mut self.followers);
+        for (j, s) in f.seals.iter().enumerate() {
+            let id = j as u32 + 1;
+            let x = if s.player {
+                let o = player.collide_other(false);
+                let reach = crate::collide::reach(self.world.as_ref(), Some(child));
+                crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: false, alive: player.body.alive, reach }
+            } else if let Some(x) = fl.iter_mut().find(|x| x.idx == j && x.refused.is_none()) {
+                let o = x.play.player.collide_other(true);
+                let reach = crate::collide::reach(self.world.as_ref(), Some(x.play.child));
+                crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: true, alive: x.play.player.body.alive, reach }
+            } else {
+                let st = s.child.and_then(|c| self.ai_bodies.as_ref()?.state_of(c));
+                let Some(st) = st else { continue };
+                let reach = crate::collide::reach(self.world.as_ref(), s.child);
+                crate::collide::Seen { id, pos: s.pos, state: if s.alive { st } else { 8 }, weight: None, ai: true, alive: s.alive, reach }
+            };
+            v.push(x);
+        }
+        self.followers = fl;
+        self.collide.last = self.collide.now.take();
+        self.collide.now = Some(v.clone());
+        Some(v)
+    }
+
     /// The followers' tunings (OVL2) handed to the walk's AI and their bodies made (`followers_start`).
     pub(crate) fn followers_setup(&mut self) {
         let k = (|| {
@@ -177,7 +229,10 @@ impl Scene {
         if let Some(b) = self.ai_bodies.as_mut() {
             b.seals.retain(|s| !fl.iter().any(|x| x.play.child == s.child));
         }
-        for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
+        // (lane ai13) each follower's tick parked at CollidePlayers (step_with's hook), then the collides, then each
+        // finished (resume): every SEAL's entity_tick before any entity_preposttick
+        let mut parked = vec![];
+        for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
             let Some(o) = outs.get(&x.idx) else {
                 if let Some(Some(e)) = refused.get(x.idx) {
                     eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
@@ -189,11 +244,105 @@ impl Scene {
             if x.play.player.frames % 60 == 0 {
                 eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
             }
-            x.play.step(&pad, 1.0 / 60.0, w, &self.engine.assets, None);
+            x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+            if x.play.parked.is_some() {
+                parked.push(n);
+            }
+        }
+        // the targets: the player as its collide saw it (else now), the followers at their split, the others now
+        let k = self.collide.k;
+        let mut seen: Vec<crate::collide::Seen> = self.collide.now.clone().unwrap_or_default();
+        if let Some((_, _, ps)) = &self.collide.player {
+            if let Some(s) = seen.iter_mut().find(|s| s.id == ps.id) {
+                *s = *ps;
+            }
+        }
+        for &n in &parked {
+            let x = &mut fl[n];
+            let id = x.idx as u32 + 1;
+            let o = x.play.player.collide_other(true);
+            if let Some(s) = seen.iter_mut().find(|s| s.id == id) {
+                *s = crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: true, alive: x.play.player.body.alive, reach: s.reach };
+            }
+        }
+        let last = self.collide.last.clone();
+        let mut raises: Vec<(u32, u32)> = vec![];
+        // the player's own (its tick ran before the walk): its alerts, and its answer asked again on the followers
+        // as their Ticks left them
+        if let (Some((me, o, _)), Some(k)) = (self.collide.player.take(), k) {
+            if let Some(o) = &o {
+                self.collide.counts.calls += 1;
+                self.collide.counts.moved += o.moved as usize;
+                raises.extend(o.alerts.iter().copied());
+                let again = crate::collide::collide_one(&me, &seen, k.meet);
+                let bits = |v: [f32; 3]| v.map(f32::to_bits);
+                if !again.as_ref().is_ok_and(|a| bits(a.f44) == bits(o.f44) && a.alerts == o.alerts && a.alt_chars == o.alt_chars) {
+                    self.collide.counts.player_stale += 1;
+                    eprintln!("[ai13] the player's CollidePlayers read a follower's state or weight before its Tick: asked again {again:?}, taken {o:?}");
+                }
+            }
+        }
+        for &n in &parked {
+            let x = &mut fl[n];
+            let id = x.idx as u32 + 1;
+            let mut counts = std::mem::take(&mut self.collide.counts);
+            let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<(), &'static str> {
+                let Some(k) = k else { return Ok(()) };
+                // SensorPreTick's mark, off on a ladder (m_bit13, data_0066B1A8 0)
+                let check = crate::collide::sensor_check(id, last.as_deref(), k.sense_sq) && !pl.on_ladder(cx)?;
+                let me = pl.collide_me(cx, m, id, check, false)?;
+                let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
+                let call = me.state != 8 && check && crate::collide::moving(me.f44, k.stop_sq);
+                let o = if call { Some(crate::collide::collide_one(&me, &seen, k.meet)?) } else { None };
+                if let Some(o) = &o {
+                    counts.calls += 1;
+                    counts.moved += o.moved as usize;
+                    raises.extend(o.alerts.iter().copied());
+                }
+                pl.collide_apply(m, o.as_ref(), &others);
+                Ok(())
+            };
+            x.play.resume(w, &self.engine.assets, None, &mut hook);
+            self.collide.counts = counts;
             if let Some(e) = x.play.refused {
                 eprintln!("[ai9] {}: its body refused: {e}", x.name);
                 x.refused = Some(e.to_string());
             }
+        }
+        // the meetings' alerts (func_00558440 with 0x64FCC8, avoid 0) on the followers' alert records, in the order
+        // the collides raised them (the player's, then the followers' by their census place): read by the next AI frame
+        if !raises.is_empty()
+            && let Some(m) = self.mz.as_mut()
+            && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+            && let Some(ak) = f.follow.ai9.as_ref().map(|a| a.alert.clone())
+            && let Some(k) = k
+        {
+            let clock = f.follow.clock;
+            for (told, met) in raises {
+                let j = told as usize - 1;
+                let Some(fo) = f.follow.followers.get_mut(&j) else {
+                    self.collide.counts.enemy_told += 1;
+                    if self.collide.refused_said.insert("enemy") {
+                        eprintln!("[ai13] CollidePlayers told an enemy AI of a meeting: its alert record is not carried (its AI not run record-free)");
+                    }
+                    continue;
+                };
+                let Some(at) = seen.iter().find(|s| s.id == met) else { continue };
+                let Some(loc) = maps.location(at.pos) else {
+                    eprintln!("[ai13] func_00558440: the met SEAL's m_mapLocValid off the AI maps (not computed): the raise dropped");
+                    continue;
+                };
+                // the follow's AI mode is 6 (SetAiMode inside the follow)
+                match fo.alert.seal(Some(6), told, met, loc.word(), k.amount, false, None, clock, &ak) {
+                    Ok(_) => self.collide.counts.alerts += 1,
+                    Err(e) => eprintln!("[ai13] func_00558440 refused: {e}"),
+                }
+            }
+        }
+        if let Some(x) = fl.first()
+            && x.play.player.frames % 300 == 0
+        {
+            eprintln!("[ai13] frame {}: CollidePlayers {:?}", x.play.player.frames, self.collide.counts);
         }
         for x in fl.iter().filter(|x| x.refused.is_none()) {
             if let Some(ch) = self.chars.as_mut()

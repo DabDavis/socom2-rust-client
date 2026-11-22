@@ -45,6 +45,9 @@ pub struct Play {
     acc: f32,
     pub ticks: u64,
     pub refused: Option<&'static str>,
+    /// (lane ai13) a tick parked at CollidePlayers ([`Play::step_with`], [`Play::resume`]): its input, pad states,
+    /// state at the split and whether it was the frame's last
+    pub parked: Option<(Input, Vec<u8>, Box<sim::play::Mid>, bool)>,
     /// The follow camera's yaw behind the SEAL (eased).
     cam_yaw: Option<f32>,
     /// The game's VU0 programs (CQuat::Apply, the polygon tests).
@@ -191,7 +194,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -202,7 +205,7 @@ impl Play {
         let player = Player::created(&st, c)?;
         drop(st);
         drop(cx);
-        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None })
+        Ok(Play { setup, player, child, ai_drive: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -213,7 +216,18 @@ impl Play {
     /// CAMERA_PARAMS clip commands not applied) and SeeFarther's factor (lane pplayer10), `_AutoAim` on (the
     /// pause menu's option, the game's default: the assist (`sim::shoot::assist`) over the player's
     /// targets -- a STAND-IN, none seen: the AI's sense not computed), offline.
-    pub fn step(&mut self, pad: &Pad, dt: f32, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) {
+    /// (lane ai13) The step with CollidePlayers between each tick's halves (`collide`: the SEAL, its tick's
+    /// context and state at the split -- the scheduler's body_collide_tick, after every entity's Tick).
+    #[allow(clippy::type_complexity)]
+    pub fn step_with(
+        &mut self,
+        pad: &Pad,
+        dt: f32,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<[f32; 16]>,
+        collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<bool, &'static str>,
+    ) {
         if self.refused.is_some() {
             return;
         }
@@ -271,32 +285,77 @@ impl Play {
             if self.ticks == 1 && !self.player.look.lean {
                 self.player.first_tick_done();
             }
-            match self.player.tick(&st, &mut col, &mut self.vu0, &inp) {
-                Ok(o) => {
-                    self.ticks += 1;
-                    // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
-                    let lim = self.cam.as_ref().and_then(|(c, _, _)| {
-                        let m = self.player.node_matrix();
-                        client::hudret::knock_lim(&c.matrix, c.zoom.aspect, c.zoom.vid_aspect, self.player.aim.point, self.player.aim.firepos, [m[12], m[13], m[14]])
-                    });
-                    self.hud_lims.push(lim);
-                    self.hud_ticks.push((o.ret_in, o.recoils, 1.0 / 60.0));
-                }
-                Err(e) => {
-                    eprintln!("[play] tick {}: refused: {e}", self.ticks);
-                    self.refused = Some(e);
-                    return;
-                }
-            }
+            let r = match self.player.tick_first(&st, &mut col, &mut self.vu0, &inp) {
+                Ok(sim::play::Half::Done(o)) => Ok(o),
+                Ok(sim::play::Half::Mid(mut m)) => match collide(&mut self.player, st.cx, &mut m) {
+                    Ok(true) => {
+                        self.parked = Some((inp, state, m, last));
+                        return;
+                    }
+                    Ok(false) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
             drop(col);
             drop(st);
             drop(cx);
-            if last && self.defer_camera {
-                self.pending = Some(state);
-                break;
+            if !self.tick_end(r, state, last, world, assets, effects) {
+                return;
             }
-            self.tail(&mut state, world, assets, effects);
         }
+    }
+
+    /// (lane ai13) A tick parked at CollidePlayers by [`Play::step_with`]'s hook (Ok(true)) finished: `collide` run on
+    /// it (every SEAL's first half done), then the tick from entity_preposttick on and the tick's end.
+    #[allow(clippy::type_complexity)]
+    pub fn resume(
+        &mut self,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<[f32; 16]>,
+        collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<(), &'static str>,
+    ) {
+        let Some((inp, state, mut m, last)) = self.parked.take() else { return };
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        let r = match collide(&mut self.player, st.cx, &mut m) {
+            Ok(()) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+            Err(e) => Err(e),
+        };
+        drop(col);
+        drop(st);
+        drop(cx);
+        self.tick_end(r, state, last, world, assets, effects);
+    }
+
+    /// The tick's end: its account (or its refusal: false, the loop stops), then the camera's part (`tail`).
+    fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
+        match r {
+            Ok(o) => {
+                self.ticks += 1;
+                // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
+                let lim = self.cam.as_ref().and_then(|(c, _, _)| {
+                    let m = self.player.node_matrix();
+                    client::hudret::knock_lim(&c.matrix, c.zoom.aspect, c.zoom.vid_aspect, self.player.aim.point, self.player.aim.firepos, [m[12], m[13], m[14]])
+                });
+                self.hud_lims.push(lim);
+                self.hud_ticks.push((o.ret_in, o.recoils, 1.0 / 60.0));
+            }
+            Err(e) => {
+                eprintln!("[play] tick {}: refused: {e}", self.ticks);
+                self.refused = Some(e);
+                return false;
+            }
+        }
+        if last && self.defer_camera {
+            self.pending = Some(state);
+            return false;
+        }
+        self.tail(&mut state, world, assets, effects);
+        true
     }
 
     /// (lane pworld9) The deferred camera tick of the frame's last 60 Hz tick (`defer_camera`), after the frame's walk:

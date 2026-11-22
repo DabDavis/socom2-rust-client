@@ -191,6 +191,33 @@ pub struct Input {
 /// 11 (the `cameras` key read over the constructor's), the constructor's 300 with no key; `None` for a
 /// key shorter than the read. The game changes it after: the mission ZAnim's CAMERA_PARAMS commands
 /// (clip / clip_all) and SeeFarther (the scope's zoom) -- a caller that runs neither must say so.
+/// (lane ai13) A tick split at CollidePlayers (the scheduler's "body_collide_tick", between every SEAL's
+/// entity_tick -- ComputeNextPosition's motion `m_f44` set -- and any entity_preposttick): `Done` a tick
+/// that ends before it (the controllers off), `Mid` the tick's state there.
+pub enum Half {
+    Done(Frame),
+    Mid(Box<Mid>),
+}
+
+/// (lane ai13) The tick's state at CollidePlayers.
+pub struct Mid {
+    out: Frame,
+    f44: P,
+    feed: FireFeed,
+    g: record::Gate,
+    f50: f32,
+    next_quat: crate::body::Quat,
+    next_velw: P,
+    vel_r: P,
+    ibits: u32,
+    top: crate::blend::Blend,
+    wlin: Option<f32>,
+    /// m_altitude_characters as CollidePlayers left it (false when it did not run: SetCollisionBits)
+    pub alt_chars: bool,
+    /// no other SEAL's body box reaches this one's down probe (the caller's, with the collide)
+    pub chars_far: bool,
+}
+
 pub fn world_mid_plane(world: &gamez::world::World) -> Option<f32> {
     match &world.camera {
         Some(Ok(p)) => Some(f32::from_le_bytes(p[44..48].try_into().unwrap())),
@@ -434,6 +461,8 @@ pub struct Player {
     /// (lane pplayer10) A probe of the player's ticks hit a ladder's polygon (`Collide::ladder_hits`
     /// grew inside [`Player::tick`]): the held wall hit `m_1090` may then be a ladder's.
     pub ladder_met: bool,
+    /// (lane ai13) m_altitude_characters as the last CollidePlayers left it (func_0054F7E0 its only writer)
+    pub alt_chars: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -618,6 +647,18 @@ impl Player {
     /// answer false. Refused once one was met (the climb's tests -- HasClimbs, LadderNodeFree, the
     /// facing and the edge -- not written) or a ladder anim's name is not the set's.
     pub fn mounted_or_ladder(&self, cx: &Ctx) -> Result<bool, &'static str> {
+        if self.on_ladder(cx)? {
+            return Ok(true);
+        }
+        if self.ladder_met {
+            return Err("CanClimbLadder: a ladder's polygon met (m_1090 and the climb's tests not written)");
+        }
+        Ok(false)
+    }
+
+    /// func_0054F6E0(seal, true, true, true) (seal.cpp): the state or the top blend's state stateClimbLadder
+    /// (5), the anim 46 or one of the three ladder anims (data_003DEF40/50/60, by name) current.
+    pub fn on_ladder(&self, cx: &Ctx) -> Result<bool, &'static str> {
         let b = &self.body;
         let mut on = b.stack.state == 5 || b.stack.top().is_some_and(|t| t.state == 5) || b.is_current(cx, 46);
         // (`kit::var_types`' keys: InitializeAnimNames' statics by address)
@@ -625,13 +666,77 @@ impl Player {
             let t = cx.types.get(n).copied().filter(|&t| t >= 0).ok_or("a ladder anim's type (func_0054F6E0's data_003DEF40/50/60) not known")?;
             on |= b.is_current(cx, t);
         }
-        if on {
-            return Ok(true);
+        Ok(on)
+    }
+
+    /// (lane ai13) The player's m_check_player_collision as CSealCtrl::PreTick writes it (seal_control.cpp:
+    /// true but on a ladder -- func_0054F6E0(seal, 1, 1, 1) -- or with m_eb8); a PreTick that returned early
+    /// (paused, the controllers off) leaves the last one (`last`).
+    pub fn ctl_check_collision(&self, cx: &Ctx, ticked: bool, last: bool) -> Result<bool, &'static str> {
+        if !ticked {
+            return Ok(last);
         }
-        if self.ladder_met {
-            return Err("CanClimbLadder: a ladder's polygon met (m_1090 and the climb's tests not written)");
+        Ok(!(self.on_ladder(cx)? || self.gate.eb8))
+    }
+
+    /// (lane ai13) This SEAL as CollidePlayers reads it, at the split (`mid`): its motion m_f44, m_23c,
+    /// m_1350, life, m_check_player_collision (`check`, its controller's), states, top blend, anim 46,
+    /// m_wep_seq.Weight(), node place, m_curr_firepos.
+    pub fn collide_me(&mut self, cx: &Ctx, mid: &Mid, id: u32, check: bool, player: bool) -> Result<crate::players::Me, &'static str> {
+        let weight = self.body.wep_weight().unwrap_or(self.body.wep_w);
+        let b = &self.body;
+        let top = b.stack.top().ok_or("an empty stack")?;
+        Ok(crate::players::Me {
+            id,
+            f44: mid.f44,
+            t23c: b.m_23c,
+            m1350: b.fall.m_1350,
+            alive: b.alive,
+            check,
+            state: b.stack.state as i32,
+            top_state: top.state as i32,
+            cur46: b.is_current(cx, 46),
+            top_flags: top.flags as u32,
+            weight,
+            pos: self.pos,
+            firepos: b.firepos,
+            player,
+            ai: !player,
+        })
+    }
+
+    /// (lane ai13) This SEAL as another's CollidePlayers reads it (a target): its node's m_active (a made
+    /// SEAL's node is active), state, m_wep_seq.Weight(), node place, whether an AI drives it; no carry
+    /// (the free loop carries no one).
+    pub fn collide_other(&mut self, ai: bool) -> crate::players::Other {
+        let weight = self.body.wep_weight().unwrap_or(self.body.wep_w);
+        crate::players::Other { active: true, state: self.body.stack.state as i32, weight, pos: self.pos, ai, carries_me: false, carried_by_me: false }
+    }
+
+    /// (lane ai13) CollidePlayers' answer written back: m_f44 into the split tick, m_1350 into the body.
+    /// `o` None: the call skipped (body_collide_tick's gates) -- m_altitude_characters keeps its last value (only
+    /// func_0054F7E0 writes it). `others` every other SEAL's node place and its node tree's box's reach from it (the
+    /// longest corner: a vertical probe farther than that from the place, horizontally, cannot meet the box the
+    /// character walk culls by) -- `chars_far`.
+    pub fn collide_apply(&mut self, mid: &mut Mid, o: Option<&crate::players::Out>, others: &[(P, f32)]) {
+        if let Some(o) = o {
+            mid.f44 = o.f44;
+            self.body.fall.m_1350 = o.m1350;
+            self.alt_chars = o.alt_chars;
         }
-        Ok(false)
+        mid.alt_chars = self.alt_chars;
+        let f = mid.f44;
+        let step = (f[0] * f[0] + f[2] * f[2]).sqrt();
+        mid.chars_far = others.iter().all(|(q, r)| {
+            let (dx, dz) = (q[0] - self.pos[0], q[2] - self.pos[2]);
+            let reach = r + step;
+            !(dx * dx + dz * dz <= reach * reach)
+        });
+    }
+
+    /// (lane ai13) The motion at the split (m_f44 after ComputeNextPosition).
+    pub fn mid_f44(mid: &Mid) -> P {
+        mid.f44
     }
 
     /// (lane pplayer8) GetFirstPersonCamPos's test, `func_005A78D0 || func_005A77E0(seal, 1, 1, 1)`
@@ -835,6 +940,7 @@ impl Player {
             first_frame: None,
             zoom: Default::default(),
             ladder_met: false,
+            alt_chars: false,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -1010,6 +1116,7 @@ impl Player {
             first_frame: c.first_frame,
             zoom: Default::default(),
             ladder_met: false,
+            alt_chars: false,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
             // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
@@ -1053,10 +1160,35 @@ impl Player {
 
     /// One frame of the player (see the module's doc).
     pub fn tick(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
+        match self.tick_first(st, col, vu0, inp)? {
+            Half::Done(out) => Ok(out),
+            Half::Mid(m) => self.tick_second(st, col, vu0, inp, *m),
+        }
+    }
+
+    /// (lane ai13) The frame up to CollidePlayers (the scheduler's entity_tick): `Half::Done` a frame that
+    /// ended before it (whole), `Half::Mid` to be finished by [`Player::tick_second`] on the same input once
+    /// every SEAL's CollidePlayers ran.
+    pub fn tick_first(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Half> {
         let ladders = col.ladder_hits;
-        let out = self.tick_body(st, col, vu0, inp);
+        let out = self.tick_a(st, col, vu0, inp);
         self.ladder_met |= col.ladder_hits != ladders;
-        let mut out = out?;
+        match out? {
+            Half::Done(out) => Ok(Half::Done(self.tick_after(st, col, vu0, inp, out)?)),
+            m => Ok(m),
+        }
+    }
+
+    /// (lane ai13) The frame from CollidePlayers on (entity_preposttick and after).
+    pub fn tick_second(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
+        let ladders = col.ladder_hits;
+        let out = self.tick_b(st, col, vu0, inp, mid);
+        self.ladder_met |= col.ladder_hits != ladders;
+        self.tick_after(st, col, vu0, inp, out?)
+    }
+
+    fn tick_after(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, out: Frame) -> R<Frame> {
+        let mut out = out;
         // (lane pplayer4) the reticle cast here: CheckDIShoot from the camera's eye and matrix
         if let (true, Some(lim), None, Some(cam)) = (self.aim_on, st.aim_lim, &inp.aim_points, &inp.shoot) {
             out.shoot = Some(self.check_di_shoot(st, col, vu0, &lim, cam)?);
@@ -1120,7 +1252,7 @@ impl Player {
         shoot.check_di_shoot(col, vu0, mats, &mut self.aim, lim, &body, &input, linear, &mut assist)
     }
 
-    fn tick_body(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Frame> {
+    fn tick_a(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Half> {
         let cx = st.cx;
         let dt = inp.dt;
         let mut out = Frame::default();
@@ -1219,7 +1351,7 @@ impl Player {
             // PostPreTick runs for every entity (CEntity::PrePostTickAll): m_258's bit 0 set
             self.m258 = true;
             out.e = self.snap();
-            return Ok(out);
+            return Ok(Half::Done(out));
         }
         let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
             if let Some(d) = cx.draws.borrow_mut().take() {
@@ -1376,7 +1508,7 @@ impl Player {
         if !inp.switch {
             self.m258 = true;
             out.e = self.snap();
-            return Ok(out);
+            return Ok(Half::Done(out));
         }
         let s = &mut self.body;
         keep(&mut self.rand, &mut out);
@@ -1686,6 +1818,15 @@ impl Player {
         }
         out.f44 = f44;
         out.b = Some(self.snap());
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true })))
+    }
+
+    /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
+    /// collide left it.
+    fn tick_b(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
+        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far } = mid;
+        let cx = st.cx;
+        let dt = inp.dt;
         // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
         // the kit's Tick and the next PreTick read it)
         self.m258 = true;
@@ -1938,6 +2079,12 @@ impl Player {
         out.d = Some(self.snap());
         let s = &mut self.body;
         // PostTick: the batch, func_005B0420
+        // (lane ai13) m_altitude_characters (CollidePlayers met a prone or dead SEAL upright) puts the characters
+        // in the down probe (SetAltitudeCharacters, func_005B0840: the word's bit 17); the bodies' boxes are not in
+        // this side's world -- only a probe no SEAL stands near can do without them
+        if alt_chars && !chars_far {
+            return Err("the down probe with m_altitude_characters over a SEAL's body box (the bodies not in this side's collide world)");
+        }
         let at = inp.down.1.min(inp.down.0.len());
         let mut down: Vec<Set> = inp.down.0.clone();
         down.insert(at, Set { word0: 0x50001, tail, tip: tail, buf: 32, mask, ignore: Some(b"player".to_vec()), hits: vec![] });

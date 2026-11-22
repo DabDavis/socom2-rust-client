@@ -1,0 +1,174 @@
+//! Lane ai13: CollidePlayers live -- the scheduler's "body_collide_tick" (func_0054F570, seal.cpp) between every
+//! SEAL's entity_tick (ComputeNextPosition's motion `m_f44`) and any entity_preposttick, for the player and the
+//! followers (`sim::players::collide_players`, func_0054F7E0, held to the records' `[ai] C`/`D` lines by
+//! `tests/players_record.rs`). Each body's tick is split there (`sim::play::Player::tick_first` /
+//! `tick_second`; the followers' parked by `Play::step_with` and finished by `Play::resume` once all of them reached
+//! it). The meeting's alerts (func_00558440 with 0x64FCC8 and the avoid flag data_0066AAC0 -- OVL2 .bss with no
+//! writer: 0, as every collide raise of the meets has it) go on the followers' alert records after the frame.
+//!
+//! What the collide reads that this side computes otherwise, said:
+//! - the target list (`m_targets`): every other SEAL, its `m_distSq` as UpdateTargetList's `CTarget::Update` (the
+//!   node places at the frame's PreTickAll -- unchanged until PrePostTick: the places here). Its ORDER is the round
+//!   robin's sort (not run live): an answer is taken only when every order of the SEALs the gate passes gives it
+//!   (else refused, by name).
+//! - an enemy's m_wep_seq weight is not computed (its body's kit is not ticked): an answer is taken only when both
+//!   weights (0 and 1: under and over the 0.05 test) give it.
+//! - the player ticks before the walk and the followers after it (the viewer's frame), so the player's collide reads
+//!   each follower's state and weight as its LAST tick left them (the game: after its Tick this frame); the
+//!   followers' collides read the player's as its tick had them at its own collide. The player's answer is asked
+//!   again once the followers reached theirs: a difference is counted and said (`player_stale`).
+//! - the followers' m_check_player_collision is SensorPreTick's (seal_sensors.cpp: a living SEAL in the AI's target
+//!   list within data_00650A08 by `m_distSq` -- the list as the LAST frame's UpdateTargetList left it, ai_pre_tick
+//!   running before PreTickAll); m_bit13 (CTCreate's, vehicles only) and data_0066B1A8 (no writer) 0; off on a ladder.
+use sim::players::{Me, Other, Out, Target};
+
+/// The collide's tunings (OVL2 data): two AIs' share of their radii (0x64FCC0), the alert's amount (0x64FCC8),
+/// the motion under which the call is skipped, squared (0x64FCD0), SensorPreTick's reach, squared (0x650A08).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CollideK {
+    pub meet: f32,
+    pub amount: f32,
+    pub stop_sq: f32,
+    pub sense_sq: f32,
+}
+
+impl CollideK {
+    pub(crate) fn new(o: &overlay::Overlay) -> Option<CollideK> {
+        let w = |va: u32| o.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        Some(CollideK { meet: w(0x0064_FCC0)?, amount: w(0x0064_FCC8)?, stop_sq: w(0x0064_FCD0)?, sense_sq: w(0x0065_0A08)? })
+    }
+}
+
+/// A SEAL as another's CollidePlayers reads it: its entity id (its place in the walk's census + 1), node place,
+/// state, weight (`None`: not computed), whether an AI drives it, alive.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub state: i32,
+    pub weight: Option<f32>,
+    pub ai: bool,
+    pub alive: bool,
+    /// its node tree's box's longest corner from its place (infinite: no node)
+    pub reach: f32,
+}
+
+/// A SEAL's node tree's box's longest corner from its origin (the character walk culls by that box).
+pub(crate) fn reach(world: Option<&gamez::world::World>, child: Option<usize>) -> f32 {
+    let Some(n) = child.and_then(|c| world?.tree.children.get(c)) else { return f32::INFINITY };
+    let b = n.bbox();
+    let mut r = 0.0f32;
+    for x in [b[0], b[3]] {
+        for y in [b[1], b[4]] {
+            for z in [b[2], b[5]] {
+                r = r.max((x * x + y * y + z * z).sqrt());
+            }
+        }
+    }
+    if r.is_finite() { r } else { f32::INFINITY }
+}
+
+/// The collide's counts over the run.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Counts {
+    pub calls: usize,
+    pub moved: usize,
+    pub alerts: usize,
+    pub player_stale: usize,
+    pub enemy_told: usize,
+}
+
+fn dist_sq(me: [f32; 3], at: [f32; 3]) -> f32 {
+    let v = [at[0] - me[0], at[1] - me[1], at[2] - me[2]];
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+/// The gate's widest reach (dist_sq): both radii at their largest (prone 8, the weapon's 1.75), the player's reach.
+fn widest(me: &Me) -> f32 {
+    let reach = if me.player { me.firepos[0] * me.firepos[0] + me.firepos[2] * me.firepos[2] } else { 0.0 };
+    let r = 8.0 * 1.75 * 2.0;
+    2.5 * (r * r + reach)
+}
+
+/// func_0054F7E0 on `me` with the SEALs `seen` as its targets (itself left out), held to every target order and
+/// unknown weight that could change it.
+pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32) -> Result<Out, &'static str> {
+    let mut targets: Vec<(Target, Option<()>)> = vec![];
+    for s in seen.iter().filter(|s| s.id != me.id) {
+        let d = dist_sq(me.pos, s.pos);
+        let other = Other { active: true, state: s.state, weight: s.weight.unwrap_or(0.0), pos: s.pos, ai: s.ai, carries_me: false, carried_by_me: false };
+        targets.push((Target { id: s.id, ty: sim::tlist::ENT_TYPE_SEAL, dist_sq: d, seal: Some(other) }, s.weight.is_none().then_some(())));
+    }
+    let near: Vec<usize> = (0..targets.len()).filter(|&i| targets[i].0.dist_sq < widest(me)).collect();
+    let unknown: Vec<usize> = near.iter().copied().filter(|&i| targets[i].1.is_some()).collect();
+    if near.len() > 4 || unknown.len() > 3 {
+        return Err("CollidePlayers: more than four SEALs within reach (the orders and weights not all asked)");
+    }
+    let base: Vec<Target> = targets.into_iter().map(|t| t.0).collect();
+    let mut first: Option<Out> = None;
+    for wmask in 0..(1u32 << unknown.len()) {
+        let mut ts = base.clone();
+        for (b, &i) in unknown.iter().enumerate() {
+            if let Some(s) = ts[i].seal.as_mut() {
+                s.weight = if wmask >> b & 1 != 0 { 1.0 } else { 0.0 };
+            }
+        }
+        for perm in perms(&near) {
+            let mut t2 = ts.clone();
+            for (slot, &from) in near.iter().zip(&perm) {
+                t2[*slot] = ts[from].clone();
+            }
+            let o = sim::players::collide_players(me, &t2, meet)?;
+            let mut alerts = o.alerts.clone();
+            alerts.sort_unstable();
+            match &first {
+                None => first = Some(o),
+                Some(f) => {
+                    let mut fa = f.alerts.clone();
+                    fa.sort_unstable();
+                    let bits = |v: [f32; 3]| v.map(f32::to_bits);
+                    if bits(f.f44) != bits(o.f44) || bits(f.m1350) != bits(o.m1350) || f.moved != o.moved || f.alt_chars != o.alt_chars || fa != alerts {
+                        return Err(if wmask != 0 {
+                            "CollidePlayers: an enemy SEAL's weapon weight (m_wep_seq, its kit not ticked) changes the answer"
+                        } else {
+                            "CollidePlayers: two SEALs met at once (the target list's order, the round robin's sort, not computed live)"
+                        });
+                    }
+                }
+            }
+        }
+    }
+    first.ok_or("CollidePlayers: no answer")
+}
+
+/// Every order of `v`'s items (Heap's algorithm; `v` at most four long).
+fn perms(v: &[usize]) -> Vec<Vec<usize>> {
+    fn go(k: usize, a: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if k <= 1 {
+            out.push(a.clone());
+            return;
+        }
+        for i in 0..k {
+            go(k - 1, a, out);
+            if k % 2 == 0 { a.swap(i, k - 1) } else { a.swap(0, k - 1) }
+        }
+    }
+    let mut out = vec![];
+    let mut a = v.to_vec();
+    go(a.len(), &mut a, &mut out);
+    out
+}
+
+/// The followers' m_check_player_collision from SensorPreTick's target walk: a living SEAL within `sense_sq` of the
+/// AI by the list's `m_distSq` (`last`: the SEALs' places at the last frame's PreTickAll; None before there was one:
+/// the list not yet made -- false).
+pub(crate) fn sensor_check(me: u32, last: Option<&[Seen]>, sense_sq: f32) -> bool {
+    let Some(last) = last else { return false };
+    let Some(mine) = last.iter().find(|s| s.id == me) else { return false };
+    last.iter().filter(|s| s.id != me && s.alive).any(|s| dist_sq(mine.pos, s.pos) <= sense_sq)
+}
+
+/// body_collide_tick's gate before the call: the motion all but stopped (squared under 0x64FCD0) skips it.
+pub(crate) fn moving(f44: [f32; 3], stop_sq: f32) -> bool {
+    !(f44[0] * f44[0] + f44[1] * f44[1] + f44[2] * f44[2] < stop_sq)
+}

@@ -41,6 +41,7 @@
 
 mod aibody;
 mod chars;
+mod collide;
 mod combat;
 mod fe;
 mod follow;
@@ -115,6 +116,8 @@ struct Scene {
     /// lane ai9: the Navy SEALs following the player, their bodies driven by their controllers
     followers: Vec<follow::Follower>,
     followers_tried: bool,
+    /// lane ai13: CollidePlayers live (`collide.rs`)
+    collide: follow::CollideState,
     /// The sky's place computed (translate_sky) against [ms] V's: equal, differing.
     sky_check: (usize, usize),
     mz_rec: Vec<client::mzanim::RecFrame>,
@@ -188,6 +191,7 @@ impl Scene {
             combat: None,
             followers: Vec::new(),
             followers_tried: false,
+            collide: Default::default(),
             sky_check: (0, 0),
             mz_rec: vec![],
             mz_at: 0,
@@ -468,14 +472,41 @@ impl Scene {
 
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
-        let w = self.world.as_ref().unwrap();
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
         // (lane pworld8) the last tick's cross for the films' HudTick (CHUD::Tick after that frame: here before the walk)
         let cross = p.cross_rising;
         // (lane pworld9) the frame's last camera tick after the walk (the game's scheduler: the anims, then the camera)
         p.defer_camera = self.mz.as_ref().is_some_and(|m| m.free.is_some());
-        p.step(pad, dt, w, &self.engine.assets, effects);
+        // (lane ai13) the SEALs at the frame's PreTickAll (the target lists' places), then the player's ticks with
+        // CollidePlayers between their halves against the followers as their last tick left them
+        let seen = self.collide_seen(&mut p.player, p.child);
+        let k = self.collide.k;
+        let pid = seen.as_ref().and_then(|s| s.iter().find(|x| !x.ai)).map(|x| x.id);
+        let ticked = p.ctrl_switch;
+        let mut last_check = self.collide.player_check;
+        let mut pc = None;
+        let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<bool, &'static str> {
+            let (Some(k), Some(seen), Some(id)) = (k, seen.as_ref(), pid) else { return Ok(false) };
+            let check = pl.ctl_check_collision(cx, ticked, last_check)?;
+            last_check = check;
+            let me = pl.collide_me(cx, m, id, check, true)?;
+            let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
+            let call = me.state != 8 && check && collide::moving(me.f44, k.stop_sq);
+            let o = if call { Some(collide::collide_one(&me, seen, k.meet)?) } else { None };
+            pl.collide_apply(m, o.as_ref(), &others);
+            let mut at = pl.collide_other(false);
+            at.ai = false;
+            let reach = seen.iter().find(|s| s.id == id).map_or(f32::INFINITY, |s| s.reach);
+            pc = Some((me, o, collide::Seen { id, pos: at.pos, state: at.state, weight: Some(at.weight), ai: false, alive: pl.body.alive, reach }));
+            Ok(false)
+        };
+        let w = self.world.as_ref().unwrap();
+        p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        self.collide.player_check = last_check;
+        if let Some(x) = pc {
+            self.collide.player = Some(x);
+        }
         // (lane combat) the rounds the player's kit fired cast at the mission's SEALs; a death to the walk's valves
         if self.combat.is_none()
             && let (Some(f), Some(ch)) = (self.mz.as_ref().and_then(|m| m.free.as_ref()), self.chars.as_ref())
