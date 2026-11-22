@@ -66,7 +66,9 @@ pub(crate) struct Hearing {
     pub passes: u64,
 }
 
-/// CPnt3D::DistToVector(a, b, &dist): beyond either end the distance to it (0), else to the line (1).
+/// CPnt3D::DistToVector(a, b, &dist): beyond either end the distance to it (0), else to the line (1) -- the old bound's
+/// form, kept for its unit test (OnWeaponEvent takes `sim::ai::dist_to_vector`, the VU0 form).
+#[cfg(test)]
 fn dist_to_vector(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (bool, f32) {
     let sub = |x: [f32; 3], y: [f32; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
     let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
