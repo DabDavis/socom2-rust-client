@@ -44,6 +44,8 @@ impl Scene {
         // lane pworld6: PlayMPEG (objectives' films) computed -- the player alive at the start; the film itself not
         // played (the port's ends at once: the next walk is the next call)
         m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
+        // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
+        m.lens = Some(client::mzfree::Lens::default());
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -165,6 +167,9 @@ impl Scene {
         );
         if let Some(p) = &m.mpeg {
             eprintln!("[pw] PlayMPEG: {} pushed, {} done; films {:?} (not played: the port's end at once)", p.calls.0, p.calls.1, p.films);
+        }
+        if let Some(l) = &m.lens {
+            eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
         }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
     }
