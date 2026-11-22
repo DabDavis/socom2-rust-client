@@ -135,6 +135,8 @@ struct Scene {
     collide: follow::CollideState,
     /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
     tlive: Option<tlist::Live>,
+    /// (lane ai18) each placed AI's SEAL_AI_PARAMS trigger by name (`sim::mstart::made` over its making's draws)
+    ai_trig: std::collections::HashMap<Vec<u8>, Result<sim::airand::Trigger, String>>,
     /// lane sense5: the AI event pool and the AIs' hearing
     hear: hear::Hearing,
     /// lane sense4: the camera's m_mid_plane this frame (the world's plus SeeFarther's factor; None: not known)
@@ -221,6 +223,7 @@ impl Scene {
             ab: Default::default(),
             collide: Default::default(),
             tlive: None,
+            ai_trig: Default::default(),
             hear: Default::default(),
             sn4_far: None,
             sky_check: (0, 0),
@@ -1240,9 +1243,18 @@ impl Scene {
         let mut seals = vec![];
         let mut teams = vec![];
         let mut player = None;
+        let lk = sim::goal::LookConsts::new(&self.ovl.zsealetc);
         for o in &out {
             if let sim::mstart::Outcome::Placed(p) = o {
                 teams.push((p.teams, p.player));
+                // (lane ai18) SEAL_AI_PARAMS' CAiTrigger, rolled at the making (mstart_made's draws)
+                if !p.player {
+                    let t = match lk.as_ref() {
+                        Some(k) => sim::mstart::made(p, k, None).map_err(str::to_string).and_then(|m| m.trigger.ok_or_else(|| "no trigger".to_string())),
+                        None => Err("the look's constants (zsealetc)".to_string()),
+                    };
+                    self.ai_trig.insert(p.name.clone(), t);
+                }
             }
             match o {
                 sim::mstart::Outcome::Placed(p) if p.player && player.is_none() => {
