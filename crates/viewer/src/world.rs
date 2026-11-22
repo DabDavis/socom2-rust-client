@@ -36,6 +36,14 @@ impl Scene {
             Ok(c) => m.missioncams = c,
             Err(e) => eprintln!("[pw] missioncams.rdr: {e}"),
         }
+        // lane pworld6: CAMERA_PARAMS on the world's camera (CSaveLoad::Load's parameters): init_lens_fx's far plane is
+        // the particle sources' m_distance
+        if let Some(Ok(p)) = &world.camera {
+            m.campar = Some(client::camparams::CamPar::new(p));
+        }
+        // lane pworld6: PlayMPEG (objectives' films) computed -- the player alive at the start; the film itself not
+        // played (the port's ends at once: the next walk is the next call)
+        m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
         let ch = self.chars.as_ref();
         let free: Vec<client::mzfree::FreeSeal> = seals
             .iter()
@@ -65,6 +73,10 @@ impl Scene {
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
             eprintln!("[pw] the walk: {e}");
         }
+        // lane pworld6: the camera's parameters as the walk's CAMERA_PARAMS left them, for the frame's RenderWorld
+        if let Some(c) = &m.campar {
+            world.camera = Some(Ok(c.params()));
+        }
         // the anims' instances on the grid (as zanim_compute)
         for i in 0..world.tree.children.len() {
             let c = &world.tree.children[i];
@@ -91,6 +103,22 @@ impl Scene {
         let Some(m) = self.mz.as_ref() else { return };
         let Some(f) = m.free.as_ref() else { return };
         eprintln!("[pw] {} walks, {} commands computed; activations {:?}", f.walks, m.stats.computed, m.stats.activated);
+        if let Some(c) = &m.campar {
+            let p = &c.cam.p;
+            use pkt::camera::p as w;
+            eprintln!("[pw] CAMERA_PARAMS: {} begins, {} ticks; the camera's planes {} / {} / {}, fog {} - {}", c.begins, c.ticks, p[w::NEAR], p[w::MID], p[w::FAR], p[w::FOG_NEAR], p[w::FOG_FAR]);
+        }
+        let live = (0..m.ps.sources.len()).filter(|&s| m.ps.live_source(s)).count();
+        eprintln!(
+            "[pw] particles: {} sources made, {} live; Particle::Render's buffer at walk {}: {} elements",
+            m.ps.sources.len(),
+            live,
+            m.drawn.as_ref().map_or(0, |d| d.0),
+            m.drawn.as_ref().map_or(0, |d| d.1.len())
+        );
+        if let Some(p) = &m.mpeg {
+            eprintln!("[pw] PlayMPEG: {} pushed, {} done; films {:?} (not played: the port's end at once)", p.calls.0, p.calls.1, p.films);
+        }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
     }
 }

@@ -75,6 +75,43 @@ pub struct FreeSeal {
     pub child: Option<usize>,
 }
 
+/// Lane pworld6: `UIPlayMPEG` (zanim_menu.cpp, OVL1 0x27AB30), the mission's UI command 0x101 (objectives' insertion and
+/// in-game films): with a living player (`ftsGetPlayer()`'s `m_isAlive`, the byte 0xE1's bit 4) its function-local
+/// `alt` toggles -- the first call pushes the cinematic state with the film (CCinematicState::SetMovie) and answers
+/// false, the next answers true. The film's playing is the cinematic state's: on the port it ends at once
+/// (sceMpegIsEnd 1), so the next walk is the next call -- the real console plays the film first (not modelled, said).
+/// `alt` is a static the front end's films toggle too: a mission starts with it false (each front-end film's pair
+/// of calls leaves it so -- the records' first mission call waits).
+#[derive(Clone, Debug, Default)]
+pub struct Mpeg {
+    pub alt: bool,
+    /// the player's `m_isAlive` (`None`: no player -- ftsGetPlayer null, the toggle runs)
+    pub player_alive: Option<bool>,
+    /// the films pushed (the anim's argument name), in order
+    pub films: Vec<String>,
+    /// calls answered (false, true)
+    pub calls: (usize, usize),
+}
+
+impl Mpeg {
+    /// One call with the film's name `film`: its answer.
+    pub fn play(&mut self, film: Option<&[u8]>) -> bool {
+        if self.player_alive == Some(false) {
+            self.calls.1 += 1;
+            return true;
+        }
+        let was = self.alt;
+        self.alt = !was;
+        if !was {
+            self.films.push(film.map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default());
+            self.calls.0 += 1;
+        } else {
+            self.calls.1 += 1;
+        }
+        was
+    }
+}
+
 /// The walk's state with no record.
 #[derive(Clone, Debug, Default)]
 pub struct Free {
@@ -214,6 +251,10 @@ impl crate::mzanim::Mission {
                 self.ps.wind_known = false;
             }
             self.ps.rand = r;
+        }
+        // lane pworld6: the world camera's far plane after the walk (a recycled source's defaults read it)
+        if let Some(c) = &self.campar {
+            self.ps.far = Some(c.cam.p[pkt::camera::p::FAR]);
         }
         let f = self.free.as_mut().unwrap();
         match self.ps.render(campos, &mut |_| None) {
