@@ -47,6 +47,7 @@ mod fe;
 mod hear;
 mod follow;
 mod hud;
+mod lod;
 mod mission;
 mod pad;
 mod play;
@@ -118,6 +119,12 @@ struct Scene {
     /// lane ai9: the Navy SEALs following the player, their bodies driven by their controllers
     followers: Vec<follow::Follower>,
     followers_tried: bool,
+    /// (lane aibody) UpdateLODFlags live
+    lod: lod::LodLive,
+    /// (lane aibody) the enemies' drives this frame (lane ai15 fills it: census -> throttles, stance, fudges)
+    #[allow(dead_code)]
+    pub(crate) enemy_drive: std::collections::HashMap<usize, follow::Drive>,
+    ab: follow::AbCounts,
     /// lane ai13: CollidePlayers live (`collide.rs`)
     collide: follow::CollideState,
     /// lane sense4: the target lists live (`tlist.rs`; None: no free walk or the turrets not read)
@@ -199,6 +206,9 @@ impl Scene {
             combat: None,
             followers: Vec::new(),
             followers_tried: false,
+            lod: Default::default(),
+            enemy_drive: Default::default(),
+            ab: Default::default(),
             collide: Default::default(),
             tlive: None,
             hear: Default::default(),
@@ -493,6 +503,10 @@ impl Scene {
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
+        // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
+        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
+            self.lod_frame(p);
+        }
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
         p.target_sum_live = Some(self.player_target_sum(p));
         let k = self.collide.k;

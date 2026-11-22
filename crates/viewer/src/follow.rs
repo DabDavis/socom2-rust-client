@@ -10,7 +10,14 @@ pub(crate) struct Follower {
     pub name: String,
     pub play: crate::play::Play,
     pub refused: Option<String>,
+    /// (lane aibody) an AI SEAL the follow does not drive (an enemy): its throttles and stance its controller's
+    /// (`Scene::enemy_drive`, lane ai15's), zero while none is given (an idle enemy)
+    pub enemy: bool,
 }
+
+/// (lane aibody) What an enemy's controller hands its body for a frame (CSealCtrlAi::Tick's output, lane ai15's):
+/// the throttles, the stance asked, m_fudge_velM and m_fudge_velW -- `sim::play::Input::ai`.
+pub(crate) type Drive = ([f32; 4], Option<i32>, [f32; 3], [f32; 3]);
 
 /// Lane ai13: CollidePlayers' state across frames (`collide.rs`).
 #[derive(Default)]
@@ -161,6 +168,8 @@ impl Scene {
     /// the player's is, its kit as made, `Player::created` at its node's place, no aim (no camera casts for it).
     pub(crate) fn followers_start(&mut self, db: &str) {
         let Some(free) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else { return };
+        // (lane aibody) every AI SEAL a body to drive (AB_BODIES=0: the Navy SEALs alone, the enemies left to aibody.rs)
+        let enemies = std::env::var("AB_BODIES").map_or(true, |v| v != "0");
         // each Navy AI SEAL's world child: its own, else the made SEAL of that name
         let named = |n: &[u8]| -> Option<usize> {
             let ch = self.chars.as_ref()?;
@@ -171,20 +180,21 @@ impl Scene {
             .seals
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.player && s.team & 2 != 0)
+            .filter(|(_, s)| !s.player && (s.team & 2 != 0 || enemies))
             .filter_map(|(i, s)| Some((i, s.name.clone(), s.child.or_else(|| named(&s.name))?)))
             .collect();
         eprintln!("[ai9] {} Navy AI SEALs with a body to follow", cands.len());
         for (idx, name, child) in cands {
             let r = self.follower_make(db, child);
             let nm = String::from_utf8_lossy(&name).into_owned();
+            let enemy = free_team(self, idx) & 2 == 0;
             match r {
                 Ok(play) => {
-                    eprintln!("[ai9] {nm}: its body made to follow (census {idx}, child {child})");
+                    eprintln!("[ai9] {nm}: its body made {} (census {idx}, child {child})", if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" });
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None });
+                    self.followers.push(Follower { idx, name: nm, play, refused: None, enemy });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -233,7 +243,10 @@ impl Scene {
         let pos = [node[12], node[13], node[14]];
         let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: false, first_frame };
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
-        crate::play::Play::created(setup, c, child, vu0, None)
+        let mut p = crate::play::Play::created(setup, c, child, vu0, None)?;
+        // (lane aibody) CZSealBody's IsAi tests (SmoothXZThrottles, CanInterrupt)
+        p.player.body.ai = sim::machine::AiCtl(true);
+        Ok(p)
     }
 
     /// Before the AI's frame: each follower's body as the walk's AI reads it (its place, row 2, its states), the
@@ -288,6 +301,10 @@ impl Scene {
     pub(crate) fn followers_tick(&mut self) {
         let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
         let Some((outs, refused)) = outs else { return };
+        // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
+        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing)).collect());
+        let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
+        let mut drive = std::mem::take(&mut self.enemy_drive);
         let Some(w) = self.world.as_ref() else { return };
         let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
         let mut fl = std::mem::take(&mut self.followers);
@@ -298,16 +315,56 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
-            let Some(o) = outs.get(&x.idx) else {
-                if let Some(Some(e)) = refused.get(x.idx) {
-                    eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
-                    x.refused = Some(e.clone());
-                }
+            // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
+            if sleep.get(x.idx).copied().flatten() == Some(true) {
+                x.play.player.asleep_tick(1.0 / 60.0);
+                self.ab.asleep += 1;
                 continue;
-            };
-            x.play.ai_drive = Some((o.thr, o.stance, o.fudge_m, o.fudge_w));
-            if x.play.player.frames % 60 == 0 {
-                eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
+            }
+            // (lane aibody) UpdateLODFlags' flags on this SEAL (the player's PreTick, this frame)
+            match lod.get(&x.idx) {
+                Some(Ok(l)) => x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil)),
+                Some(Err(e)) => {
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e.clone());
+                    continue;
+                }
+                None => {}
+            }
+            if x.enemy {
+                let d = match drive.remove(&x.idx) {
+                    Some(d) => {
+                        self.ab.driven += 1;
+                        d
+                    }
+                    None => {
+                        // STAND-IN, said: CSealCtrlAi::Tick's throttles not given (lane ai15's) -- zero, an idle enemy
+                        self.ab.idle += 1;
+                        if let Some(Some(e)) = refused.get(x.idx) {
+                            self.ab.ctl_refused += 1;
+                            if self.ab.said.insert(x.idx) {
+                                eprintln!("[ab] {}: its controller refused ({e}): its body on zero throttles (STAND-IN)", x.name);
+                            }
+                        } else if self.ab.said.insert(x.idx) {
+                            eprintln!("[ab] {}: awake, its controller's throttles not given (CSealCtrlAi::Tick, lane ai15): zero (an idle enemy)", x.name);
+                        }
+                        ([0.0; 4], None, [0.0; 3], [0.0; 3])
+                    }
+                };
+                x.play.ai_drive = Some(d);
+                self.ab.ticked += 1;
+            } else {
+                let Some(o) = outs.get(&x.idx) else {
+                    if let Some(Some(e)) = refused.get(x.idx) {
+                        eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
+                        x.refused = Some(e.clone());
+                    }
+                    continue;
+                };
+                x.play.ai_drive = Some((o.thr, o.stance, o.fudge_m, o.fudge_w));
+                if x.play.player.frames % 60 == 0 {
+                    eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
+                }
             }
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             if x.play.parked.is_some() {
@@ -426,6 +483,13 @@ impl Scene {
             && x.play.player.frames % 300 == 0
         {
             eprintln!("[ai13] frame {}: CollidePlayers {:?}", x.play.player.frames, self.collide.counts);
+            let (a, l) = (&self.ab, &self.lod);
+            eprintln!(
+                "[ab] frame {}: AI bodies ticked {} (driven {}, idle {} -- of them controller refused {}), asleep {}; refused now {}; UpdateLODFlags {} calls, {} of {} targets drawn, control (none drawn) differs on {}{}",
+                x.play.player.frames, a.ticked, a.driven, a.idle, a.ctl_refused, a.asleep,
+                fl.iter().filter(|x| x.refused.is_some()).count(), l.calls, l.drawn, l.walked, l.ctl_differ,
+                l.refused.as_ref().map_or(String::new(), |r| format!("; refused: {r}"))
+            );
             if let Some(l) = self.tlive.as_ref() {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
             }
@@ -495,4 +559,20 @@ impl Scene {
             }
         }
     }
+}
+
+/// (lane aibody) a census SEAL's team mask as loaded
+fn free_team(s: &Scene, idx: usize) -> u32 {
+    s.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(idx)).map_or(0, |x| x.team)
+}
+
+/// (lane aibody) the AI bodies' counts (`[ab]`)
+#[derive(Default)]
+pub(crate) struct AbCounts {
+    pub ticked: usize,
+    pub driven: usize,
+    pub idle: usize,
+    pub ctl_refused: usize,
+    pub asleep: usize,
+    pub said: std::collections::BTreeSet<usize>,
 }

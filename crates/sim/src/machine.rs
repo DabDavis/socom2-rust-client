@@ -26,10 +26,24 @@ use std::collections::HashMap;
 
 type R<T> = Result<T, &'static str>;
 
+/// (lane aibody) Whether the SEAL's controller is an AI's (`m_control->IsAi()`): not a word of the record's `k`
+/// lines (a seed from one leaves it off), so two bodies compare equal whatever it holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AiCtl(pub bool);
+
+impl PartialEq for AiCtl {
+    fn eq(&self, _: &AiCtl) -> bool {
+        true
+    }
+}
+
 /// The body's machine state (`CZSealBody`'s fields the machine reads and writes) -- what the
 /// record's `k<phase>` line holds, plus the inputs the tick hands it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Body {
+    /// (lane aibody) the controller an AI's: SmoothXZThrottles leaves the throttles as they are, CanInterrupt
+    /// refuses the AI's five anims and PistolStand2Prone
+    pub ai: AiCtl,
     /// The blends, the interpolations and `m_state` (`stack.state`).
     pub stack: Stack,
     /// (lane pplayer9) `m_iszooming` (CanFire's test): the player's zoom's (`Player::zoom`), copied
@@ -493,6 +507,9 @@ pub struct Draws {
     pub taken: usize,
 }
 
+/// (lane aibody) a queued draw taken by a pick of any kind ([`Draws::any`])
+const ANY_KIND: i32 = i32::MIN + 1;
+
 impl Draws {
     /// Lane ai5: every weighted pick drawn from the game's stream `g` (no record to check against).
     pub fn from_stream(g: crate::ai::Lcg) -> Draws {
@@ -502,6 +519,11 @@ impl Draws {
     /// outcome not printed (nothing checked).
     pub fn values(kind: i32, v: &[i32]) -> Draws {
         Draws { queue: v.iter().map(|&r| (kind, r, i32::MIN)).collect(), ..Default::default() }
+    }
+    /// Lane aibody: the record's PickVariant draws (`[rand]` values at its call) of a phase, their kind and outcome
+    /// not printed (an AI SEAL's picks: no `Vb`/`V` bracket is traced for it) -- any kind takes the next.
+    pub fn any(v: &[i32]) -> Draws {
+        Draws { queue: v.iter().map(|&r| (ANY_KIND, r, i32::MIN)).collect(), ..Default::default() }
     }
     /// The weighted draws of the record's PickVariant calls of a phase.
     pub fn of(vs: &[crate::record::Variant], phase: usize) -> Draws {
@@ -526,7 +548,7 @@ impl Draws {
             .queue
             .pop_front()
             .ok_or("a weighted draw the port's PickVariant did not make")?;
-        if k != kind {
+        if k != kind && k != ANY_KIND {
             return Err("a weighted draw of another kind than the port's");
         }
         self.expect = e;
@@ -1681,6 +1703,13 @@ impl Body {
         if !rep.bit1 {
             return Ok(false);
         }
+        if rep.id == 17 && self.fall.carry {
+            return Ok(false);
+        }
+        // (lane aibody) an AI's controller: its anims 17, 19, 25, 99, 100 and PistolStand2Prone are not cut
+        if self.ai.0 && (matches!(rep.id, 17 | 19 | 25 | 99 | 100) || cx.types.get("PistolStand2Prone").is_some_and(|&t| t == rep.id as i32)) {
+            return Ok(false);
+        }
         let back = top.flags & flag::REVERSE != 0;
         let t = top.tfrac;
         // (the first anim, then its overlays: the last one's cut-in point)
@@ -1814,6 +1843,10 @@ impl Body {
     /// jump past 0.78 (side) or 0.9 (move) taken whole with the parts saved and both
     /// interpolations 0.2.
     fn smooth_xz(&mut self, cx: &Ctx, x: &mut f32, z: &mut f32) -> bool {
+        // (lane aibody) an AI's throttles are not eased (SOCOM II's exit: nothing written, false)
+        if self.ai.0 {
+            return false;
+        }
         let mut changed = false;
         let ease8 = |t: f32| {
             let mut p = 1.0 - t.abs();
