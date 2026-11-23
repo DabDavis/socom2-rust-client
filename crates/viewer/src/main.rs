@@ -622,7 +622,12 @@ impl Scene {
             Ok(false)
         };
         let w = self.world.as_ref().unwrap();
+        // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
+        p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
         p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
+            cb.set_player_health(h);
+        }
         self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
         if let Some(x) = pc {
@@ -2571,13 +2576,18 @@ fn main() {
     // or --bench's loop), not the headless DEPLOY frames
     // (lane pplayer8) `--fe-script SCRIPT --play [--bench N]`: the front end run headless to its DEPLOY, then
     // the record-free --play in DEPLOY's mission with DEPLOY's loadout (the player's: UiVehicles[0])
+    // (lane pplayer11) the menus' valves as the headless DEPLOY left them: the exit screen's after the mission
+    let deploy_valves: std::cell::RefCell<Vec<ui::exec::Valve>> = Default::default();
     let fe_deploy: Option<(String, Vec<ui::fe::Loadout>)> = (pos("--fe-script").is_some() && args.iter().any(|a| a == "--play")).then(|| {
         let out = pos("--out")
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
         let script = args.get(pos("--fe-script").unwrap() + 1).expect("--fe-script SCRIPT");
-        match fe::script(&iso_path, script, &out) {
+        match fe::script_valves(&iso_path, script, &out).map(|(o, v)| {
+            *deploy_valves.borrow_mut() = v;
+            o
+        }) {
             Ok(ui::fe::Outcome::Deploy { mission: Some(m), loadout }) => {
                 let map = String::from_utf8_lossy(&m).to_ascii_uppercase();
                 eprintln!("[fe] DEPLOY {map}: {} loadouts {:?}", loadout.len(), loadout.iter().map(|l| (l.index, l.weapons.iter().map(|w| w.0).collect::<Vec<_>>())).collect::<Vec<_>>());
@@ -2873,6 +2883,11 @@ fn main() {
         let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
         let mut shoot_frames = 0u32;
         let mut cam_frames = 0u32;
+        // (lane pplayer11) `PLAY_SHOT_EVERY=N`: a PNG every N frames into --out's directory; EndMission ends the run
+        // and the exit screen follows (`--exit-script`, the front end's script words; then the menus it switches to)
+        let shot_every: Option<u32> = std::env::var("PLAY_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&e| e > 0);
+        let shot_dir: Option<PathBuf> = pos("--out").and_then(|i| args.get(i + 1)).map(PathBuf::from).filter(|p| p.is_dir());
+        let mut exit_out = None;
         let (mut cycle, mut pop_frames) = (0u32, 0u32);
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
@@ -3056,19 +3071,39 @@ fn main() {
                     pad.down[12] = true;
                 }
                 // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
-                // the look's inversion, X twice (inverted and back), START closes it
-                if tap(1500) || tap(1580) {
+                // the look's inversion, X twice (inverted and back), START closes it. (lane pplayer11) up three
+                // lines before the close: the menu keeps its line between opens (m_sel), so the next cycle's
+                // downs went on to the abort line (v2's frame 5078)
+                if tap(1500) || tap(1597) {
                     pad.down[0] = true;
                 }
-                if tap(1520) || tap(1535) || tap(1550) {
+                if tap(1514) || tap(1527) || tap(1540) {
                     pad.down[5] = true;
                 }
-                if tap(1560) || tap(1570) {
+                if tap(1550) || tap(1558) {
                     pad.down[9] = true;
+                }
+                if tap(1563) || tap(1576) || tap(1589) {
+                    pad.down[4] = true;
                 }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
                 sim_s += t0.elapsed().as_secs_f64();
+                // (lane pplayer11) EndMission: the run's last frame, the exit screen after the loop
+                if let Some(e) = p.exit.take() {
+                    eprintln!("[play] EndMission at frame {k}: the exit screen");
+                    exit_out = Some(e);
+                    last = Some(s.frame_m(&m, &mut t));
+                    break;
+                }
+                if shot_every.is_some_and(|e| k % e == 0) {
+                    let (_, w, h, rgba) = s.frame_m(&m, &mut t);
+                    if let Some(d) = shot_dir.as_ref() {
+                        let f = d.join(format!("play_{k:05}.png"));
+                        save_png(&f, w, h, &rgba).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                    }
+                    continue;
+                }
                 if k + 1 == n {
                     last = Some(s.frame_m(&m, &mut t));
                 } else {
@@ -3116,6 +3151,21 @@ fn main() {
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
+            // (lane pplayer11) EndMission: as the full pad's
+            if let Some(e) = p.exit.take() {
+                eprintln!("[play] EndMission at frame {k}: the exit screen");
+                exit_out = Some(e);
+                last = Some(s.frame_m(&m, &mut t));
+                break;
+            }
+            if shot_every.is_some_and(|e| k % e == 0 && k + 1 != n) {
+                let (_, w, h, rgba) = s.frame_m(&m, &mut t);
+                if let Some(d) = shot_dir.as_ref() {
+                    let f = d.join(format!("play_{k:05}.png"));
+                    save_png(&f, w, h, &rgba).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                }
+                continue;
+            }
             // the window's path (no write-back or read-out, the GS thread waits for the GPU one frame
             // behind) on every frame but the last, whose picture is read out for --out;
             // `--sync-all` the old checking path on every frame
@@ -3184,6 +3234,27 @@ fn main() {
             }
             save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("--out {}: {e}", p.display()));
             eprintln!("[play] {}", p.display());
+        }
+        // (lane pplayer11) the exit screen headless: CExitState on the mission's numbers, its script, then the menus
+        // CloseAndSwitch names (the valves carried), a few seconds of them
+        if let Some((stats, career, success)) = exit_out {
+            let out = shot_dir.clone().unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
+            let script = pos("--exit-script").and_then(|i| args.get(i + 1)).map_or("wait 4 shot tap cross wait 4", |v| v.as_str());
+            let r = fe::FrontEnd::exit(&iso_path, &deploy_valves.borrow(), &stats, &career, success).and_then(|mut f| {
+                let o = fe::run_script(&mut f, script, &out, "_exit")?;
+                eprintln!("[fe] the exit screen ended: {o:?}");
+                if let ui::fe::Outcome::CloseAndSwitch(screen) = o {
+                    let valves = f.fe.z.valves.clone();
+                    let start = String::from_utf8_lossy(&screen).into_owned();
+                    let mut m = fe::FrontEnd::new_with(&iso_path, false, &start, &mut |x| fe::carry_valves(x, &valves))?;
+                    let o = fe::run_script(&mut m, "wait 3", &out, "_menu")?;
+                    eprintln!("[fe] the menus again on {start}: {o:?}, screen {}", m.screen_name());
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                eprintln!("[fe] the exit screen: {e}");
+            }
         }
         return;
     }

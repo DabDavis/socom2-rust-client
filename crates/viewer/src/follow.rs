@@ -1114,6 +1114,8 @@ impl Scene {
                     eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
                 }
             }
+            // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
+            x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             if x.play.parked.is_some() {
                 parked.push(n);
@@ -1191,6 +1193,9 @@ impl Scene {
                 Ok(())
             };
             x.play.resume(w, &self.engine.assets, None, &mut hook);
+            if let (Some(cb), Some(h)) = (self.combat.as_mut(), x.play.player.body.fall_health) {
+                cb.set_victim_health(x.idx, h);
+            }
             self.collide.counts = counts;
             if let Some(e) = x.play.refused {
                 eprintln!("[ai9] {}: its body refused: {e}", x.name);
@@ -1480,7 +1485,7 @@ impl Scene {
 fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
     let player = &play.player;
     // GetMaxZMotion for the player's state (the move blends' fastest second speed: AnimSet::SetMaxMotion);
-    // prone and the rest are the body's (not read: None)
+    // prone the body's, the ladder not read (None), any other state 0
     let st = player.body.stack.state as i32;
     let su = &play.setup;
     let mb = su.move_blends();
@@ -1501,7 +1506,10 @@ fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
         0 => Some(max1(0)),
         1 => Some(max1(4)),
         2 => prone(),
-        _ => None,
+        // (lane pplayer11) GetMaxZMotion's default (the air of a jump or a dive, 6; the peek; the hang; dead): 0; the
+        // ladder's m_ladder_updn not read
+        5 => None,
+        _ => Some(0.0),
     };
     (st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd)
 }

@@ -473,6 +473,9 @@ pub struct Player {
     pub root_prev_y: f32,
     /// A negative control's switch: func_0059B870's follow of the root skipped (m_alt not moved).
     pub ctl_no_root_follow: bool,
+    /// (lane pplayer11) The dive control: func_00584B00 answered false (a hard press running goes prone
+    /// as a still SEAL's would).
+    pub ctl_no_dive: bool,
     /// (lane pplayer3) The aim runs (WeaponsTick's UpdateAimDir and AimWeapon, the camera's
     /// SetAimPointW, PitchAnim reading it): set when the seed's aim is known (the record's `A` lines
     /// at the seed: the aim starts as the allocator left it) or for a live run.
@@ -1010,6 +1013,7 @@ impl Player {
             rand: crate::ai::Lcg::srand(1),
             root_prev_y,
             ctl_no_root_follow: false,
+            ctl_no_dive: false,
             aim_on,
             ctl_no_tilt: false,
             ctl_ppt: 0,
@@ -1187,6 +1191,7 @@ impl Player {
             rand: crate::ai::Lcg::srand(1),
             root_prev_y,
             ctl_no_root_follow: false,
+            ctl_no_dive: false,
             aim_on: c.aim_on,
             ctl_no_tilt: false,
             ctl_ppt: 0,
@@ -1497,6 +1502,28 @@ impl Player {
         let s = &mut self.body;
         s.iszooming = self.zoom.iszooming;
         s.m_2e0 = dt;
+        let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
+            if let Some(d) = cx.draws.borrow_mut().take() {
+                if let Some(l) = d.live {
+                    *rand = l;
+                }
+                if d.made != d.same || !d.queue.is_empty() {
+                    out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));
+                }
+            }
+        };
+        let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
+            Some(match &inp.draws {
+                Some(d) => d[p].clone(),
+                None => {
+                    let mut d = crate::machine::Draws::default();
+                    d.live = Some(*rand);
+                    d
+                }
+            })
+        };
+        // (lane pplayer11) PreTick's draws from its start: the stance button's dive pushes its anims there
+        *cx.draws.borrow_mut() = draws(0, &mut self.rand);
         // the stance button (the controller's PreTick)
         let sb = crate::stance::Body {
             desired: s.desired_state,
@@ -1510,7 +1537,28 @@ impl Player {
                 s.desired_state = st;
             }
         } else if inp.ticks {
-            s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
+            // (lane pplayer11) a hard press running: func_00584B00 asked and the dive (func_0057E540) taken on
+            // the body -- m_velW the last tick's, m_root's height the last pose's
+            let root_y = self.ps.parts.id("skel_root").and_then(|i| self.ps.parts.part(i)).map(|p| p.pos[1]);
+            let vel_w = self.vel_w;
+            let no_dive = self.ctl_no_dive;
+            let mut dive = || -> Result<bool, &'static str> {
+                if no_dive || !s.dive_may(cx)? {
+                    return Ok(false);
+                }
+                s.fall.vel_w = vel_w;
+                s.dive(cx, root_y.ok_or("the dive's m_fac: no posed root")?)?;
+                Ok(true)
+            };
+            let d = crate::stance::tick_dive(
+                &mut self.btn,
+                &sb,
+                g.menustate != 0,
+                inp.state.get(6).copied().unwrap_or(0),
+                inp.held,
+                &mut dive,
+            )?;
+            s.desired_state = d;
         }
         out.desired_state = s.desired_state;
         // lane pplayer2: the controller's jump (CSealCtrl::PreTick, seal_control.cpp): with jump and
@@ -1538,32 +1586,12 @@ impl Player {
         }
         out.m_alt = s.fall.m_alt;
         if !inp.ticks {
+            cx.draws.borrow_mut().take();
             // PostPreTick runs for every entity (CEntity::PrePostTickAll): m_258's bit 0 set
             self.m258 = true;
             out.e = self.snap();
             return Ok(Half::Done(out));
         }
-        let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
-            if let Some(d) = cx.draws.borrow_mut().take() {
-                if let Some(l) = d.live {
-                    *rand = l;
-                }
-                if d.made != d.same || !d.queue.is_empty() {
-                    out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));
-                }
-            }
-        };
-        let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
-            Some(match &inp.draws {
-                Some(d) => d[p].clone(),
-                None => {
-                    let mut d = crate::machine::Draws::default();
-                    d.live = Some(*rand);
-                    d
-                }
-            })
-        };
-        *cx.draws.borrow_mut() = draws(0, &mut self.rand);
         // lane pplayer2: the controller's PreTick on the kit (mrun's order): the hot swaps inside
         // `m_menustate != 1`, the reload asked, the trigger by the Fire button, the weapon state
         let feed = inp.fire.unwrap_or_default();

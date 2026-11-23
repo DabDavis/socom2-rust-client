@@ -49,6 +49,22 @@ fn can_prone(b: &Body) -> bool {
 /// press while moving at 30 or more (`func_00584B00`'s weapon and 0x589900 tests, the dive), a
 /// desired state the top blend cannot answer.
 pub fn tick(btn: &mut Button, b: &Body, menu: bool, state6: u8, held: f32) -> Result<i32, &'static str> {
+    tick_dive(btn, b, menu, state6, held, &mut || {
+        Err("a hard press moving: func_00584B00's weapon change and 0x589900 tests, the dive")
+    })
+}
+
+/// [`tick`] with the dive handed to the caller (lane pplayer11): a hard press in stand or crouch asks
+/// `dive` -- func_00584B00 and, when it answers, func_0057E540 on the body -- and goes prone when it
+/// dived (`m_desiredState = stateProne`); else on as a still SEAL's press.
+pub fn tick_dive(
+    btn: &mut Button,
+    b: &Body,
+    menu: bool,
+    state6: u8,
+    held: f32,
+    dive: &mut dyn FnMut() -> Result<bool, &'static str>,
+) -> Result<i32, &'static str> {
     if menu {
         return Ok(b.desired);
     }
@@ -89,10 +105,10 @@ pub fn tick(btn: &mut Button, b: &Body, menu: bool, state6: u8, held: f32) -> Re
         } else {
             let v = b.vel_m;
             let fast = !(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 900.0);
-            if (st == STAND || st == CROUCH) && fast {
-                return Err("a hard press moving: func_00584B00's weapon change and 0x589900 tests, the dive");
-            }
-            desired = if can_stance(b) && can_prone(b) {
+            // (func_00584B00's speed test answers false under 30: the dive not asked then)
+            desired = if (st == STAND || st == CROUCH) && fast && dive()? {
+                PRONE
+            } else if can_stance(b) && can_prone(b) {
                 match st {
                     PRONE => STAND,
                     _ => PRONE,

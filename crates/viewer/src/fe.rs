@@ -162,8 +162,21 @@ pub fn carry_valves(fe: &mut Frontend, valves: &[ui::exec::Valve]) {
 /// the port's fe.pad). Every PNG goes to `out` (`fe_NNNNN_<screen>.png`); one more at the end.
 /// The outcome the run ended in (DEPLOY: the caller hands off to the map).
 pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<Outcome, String> {
-    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    script_valves(iso, script, out).map(|r| r.0)
+}
+
+/// (lane pplayer11) [`script`] and the menus' valves as it ended (theGame's: the exit screen after the
+/// mission reads them).
+pub fn script_valves(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Result<(Outcome, Vec<ui::exec::Valve>), String> {
     let mut s = FrontEnd::new(iso)?;
+    let o = run_script(&mut s, script, out, "")?;
+    Ok((o, s.fe.z.valves.clone()))
+}
+
+/// (lane pplayer11) [`script`] on a front end already made -- the exit screen after a headless mission
+/// (`--exit-script`), the menus it switches to.
+pub fn run_script(s: &mut FrontEnd, script: &str, out: &std::path::Path, tag: &str) -> Result<Outcome, String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     // the frames between shots go unrasterised (each frame clears and draws its buffer whole, and
     // the menus sample no buffer they drew: the textures' transfers are what carries over); a shot
     // draws the frame again with the rasteriser on
@@ -182,7 +195,7 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
             eprintln!("[fe] debug: refused {:?}; the fader {}; {} menu nodes", s.fe.z.refused, s.fe.s.fader_trans, s.fe.s.menu.nodes.len());
         }
         let (r, rgb) = s.picture().ok_or("no display")?;
-        let p = out.join(format!("fe_{frame:05}_{}.png", s.screen_name()));
+        let p = out.join(format!("fe{tag}_{frame:05}_{}.png", s.screen_name()));
         let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         crate::save_png(&p, r.w, r.h, &rgba)?;
         eprintln!("[fe] {:7.2} s: wrote {}", s.t, p.display());
@@ -208,13 +221,13 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
         match w {
             "wait" => {
                 let secs: f32 = words.next().and_then(|x| x.parse().ok()).ok_or("wait SECONDS")?;
-                frames((secs / dt).round() as u32, None, &mut s);
+                frames((secs / dt).round() as u32, None, s);
             }
             "tap" => {
                 let b = words.next().and_then(button).ok_or("tap BUTTON")?;
-                frames(13, Some(b), &mut s);
+                frames(13, Some(b), s);
             }
-            "shot" => save(&mut s, frame)?,
+            "shot" => save(s, frame)?,
             x => return Err(format!("the script's {x:?}?")),
         }
         match &s.outcome {
@@ -229,7 +242,7 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
             }
         }
     }
-    save(&mut s, frame)?;
+    save(s, frame)?;
     Ok(s.outcome.clone())
 }
 
