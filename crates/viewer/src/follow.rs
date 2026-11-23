@@ -696,7 +696,7 @@ impl Scene {
             f.follow.mtw.insert(fl.idx, sim::play::build_mtw_world(&m));
             f.follow.bodies.insert(
                 fl.idx,
-                sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1 },
+                sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
             );
             occ.extend(maps.location(p.pos));
         }

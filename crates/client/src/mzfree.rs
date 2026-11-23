@@ -745,8 +745,9 @@ impl sim::pursue::Host for PursueHost<'_> {
     fn path_free(&mut self) -> Result<bool, String> {
         Ok(sim::gotoai::path_free(&self.fo()?.path))
     }
+    /// (lane aibody12) the body's m_desiredStance as its last tick left it (the viewer's follow body)
     fn desired_stance(&self) -> Result<i32, String> {
-        Err("the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
+        self.follow.bodies.get(&self.i).and_then(|b| b.desired_stance).ok_or_else(|| "the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
     }
     // (lane ai25) steps 5-7's reads that are carried; the look (m_look_*), m_mapLocValid, the path's search limit
     // and status and func_0060A5B0's write are the trait's refusals

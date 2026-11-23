@@ -143,6 +143,8 @@ pub struct Body {
     pub state: i32,
     pub top_state: i32,
     pub top_anim: i32,
+    /// (lane aibody12) m_desiredStance (the peek side) as the body's last tick left it; None where the host has none
+    pub desired_stance: Option<i32>,
 }
 
 pub struct Master {
