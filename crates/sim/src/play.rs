@@ -1336,6 +1336,18 @@ impl Player {
         self.pos = pos;
     }
 
+    /// (lane pplayer12) `CZSealBody::TeleportTo(pos, NULL)` (seal.cpp): as [`Player::teleport_to`] but the turn
+    /// kept -- CEntity::TeleportTo(pos, quat) with no quat leaves m_quat / m_next_quat and the node's rows. The
+    /// harness's lift (the port's PLAT_SIM_LIFT, NOT the game) calls it with the place raised.
+    pub fn teleport_pos(&mut self, pos: P) {
+        self.body.fall.m_alt = pos[1];
+        self.alt = Ground { pos, norm: [0.0, 1.0, 0.0], flags: 0, region: u32::MAX };
+        self.vel_w = [0.0; 3];
+        self.body.fall.vel_w = [0.0; 3];
+        self.body.vel_m = [0.0; 3];
+        self.pos = pos;
+    }
+
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
     pub fn node_matrix(&self) -> [f32; 16] {
         let mut m = gamez::chars::IDENTITY;

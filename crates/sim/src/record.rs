@@ -327,6 +327,14 @@ pub struct CamTrace {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     pub n: usize,
+    /// (lane pplayer12) The harness's lift at this frame's start (`[sim] L <frame> <H> <y>`: the port's
+    /// PLAT_SIM_LIFT, NOT the game -- CZSealBody::TeleportTo(pos + H up, NULL)).
+    pub lift: Option<f32>,
+    /// (lane pplayer12) The plain `rand()` draws HandleLanding made this frame (`[rand] <ra> <value>` outside a
+    /// PickVariant bracket, the caller within the `Y HandleLanding` address's function).
+    pub landing_rand: Vec<i32>,
+    /// (lane pplayer12) The player's health at the frame's end when it changed (`[sim] Hp`).
+    pub hp: Option<Hp>,
     pub field: u32,
     pub dt: f32,
     pub frame_number: u32,
@@ -1082,6 +1090,8 @@ pub struct Record {
     /// Lane S8: the record brackets PickVariant (`Vb`/`V` lines) and traces rand (`[rand]`).
     pub variant_lines: bool,
     pub rand_lines: bool,
+    /// (lane pplayer12) `[sim] Y HandleLanding <address>`: the port build's HandleLanding.
+    pub handle_landing: Option<u32>,
 }
 
 fn f3(t: &[&str]) -> Option<[f32; 3]> {
@@ -1333,6 +1343,17 @@ fn phase(t: &[&str]) -> Option<Phase> {
     })
 }
 
+/// (lane pplayer12) `[sim] Hp <m_health> <m_ffc 0..5> <m_isAlive> <m_lastkiller_id> <m_fc0> max <m_1014 0..5>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hp {
+    pub health: f32,
+    pub ffc: [f32; 6],
+    pub alive: bool,
+    pub killer: u32,
+    pub kind: i32,
+    pub max: [f32; 6],
+}
+
 /// The `[sim]` lines of a run.log, frame by frame (lines before the first `F` other than `K` are
 /// ignored; a frame cut short by the run's end is kept as far as it got).
 pub fn parse(log: &str) -> Record {
@@ -1348,6 +1369,13 @@ pub fn parse(log: &str) -> Record {
                 && !rest.starts_with("seed ")
             {
                 d.push(v);
+            } else if let (Some(at), Some(f)) = (r.handle_landing, r.frames.last_mut())
+                && let Some((ra, v)) = rest.split_once(' ')
+                && let (Ok(ra), Ok(v)) = (u32::from_str_radix(ra, 16), v.parse::<i32>())
+                && ra.wrapping_sub(at) < 0x400
+            {
+                // (HandleLanding is 0x313 bytes in the port's -O0 build; the next function is LandingsOpen, no draw)
+                f.landing_rand.push(v);
             }
             continue;
         }
@@ -1415,6 +1443,28 @@ pub fn parse(log: &str) -> Record {
             "O" => {
                 if let (Some(f), Some(h), Some(b)) = (r.frames.last_mut(), t.first().and_then(|x| hexf(x)), t.get(1)) {
                     f.options = Some((h, *b == "1"));
+                }
+            }
+            "Y" if t.first() == Some(&"HandleLanding") => {
+                r.handle_landing = t.get(1).and_then(|x| u32::from_str_radix(x, 16).ok());
+            }
+            "Hp" => {
+                let h = |i: usize| t.get(i).and_then(|x| hexf(x)).unwrap_or(f32::NAN);
+                if let Some(f) = r.frames.last_mut() {
+                    f.hp = Some(Hp {
+                        health: h(0),
+                        ffc: std::array::from_fn(|i| h(1 + i)),
+                        alive: t.get(7) == Some(&"1"),
+                        killer: t.get(8).and_then(|x| x.parse().ok()).unwrap_or(0),
+                        kind: t.get(9).and_then(|x| x.parse().ok()).unwrap_or(0),
+                        max: std::array::from_fn(|i| h(11 + i)),
+                    });
+                }
+            }
+            "L" => {
+                // at the start of the frame named (before its F line's tick: the F line precedes it)
+                if let (Some(f), Some(h)) = (r.frames.last_mut(), t.get(1).and_then(|x| x.parse::<f32>().ok())) {
+                    f.lift = Some(h);
                 }
             }
             "F" => {

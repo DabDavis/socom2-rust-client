@@ -76,6 +76,9 @@ pub struct Body {
     pub walk_top: Option<i32>,
     /// (lane aibody19) the walk's pushes taken (func_00588BC0 asked) and skipped (the anim already the top's)
     pub walk_pushed: (u32, u32),
+    /// (lane pplayer12) A landing killed the SEAL (HandleFallingDamage's death with a share above 0): the caller's
+    /// func_00547AA0 (the kill credited to the player) and func_00547A90 (the kind 253); cleared by the caller.
+    pub fall_death: bool,
     pub f60: f32,
     pub f64: f32,
     pub f68: f32,
@@ -533,6 +536,8 @@ pub struct Draws {
     /// Lane pplayer: past the queue, the draws from this stream (the game's `rand()`: newlib's LCG,
     /// `crate::ai::Lcg`) -- a live run's PickVariant, nothing to check against.
     pub live: Option<crate::ai::Lcg>,
+    /// (lane pplayer12) The record's plain `rand()` draws of the phase ([`Draws::raw`]).
+    pub raw: std::collections::VecDeque<i32>,
     /// (lane combat3) draws taken (queue and stream).
     pub taken: usize,
 }
@@ -565,6 +570,15 @@ impl Draws {
                 .collect(),
             ..Default::default()
         }
+    }
+    /// (lane pplayer12) A plain `rand()` of the body's tick (HandleLanding's hard pick): the record's (`raw`,
+    /// in order), else the live stream's.
+    pub fn raw(&mut self) -> R<i32> {
+        self.taken += 1;
+        if let Some(v) = self.raw.pop_front() {
+            return Ok(v);
+        }
+        self.live.as_mut().map(|l| l.rand()).ok_or("a plain rand() of the body's tick the record shows no draw for")
     }
     fn take(&mut self, kind: i32) -> R<i32> {
         self.taken += 1;
@@ -1104,21 +1118,82 @@ impl Body {
     }
 
     /// `HandleLanding(speed)` (OVL2 0x5AF590), the landings being open (theMission+0x108 <= 0: taken
-    /// as open -- the record's stack after Tick shows it): the damage's grade by the landing speeds
-    /// (none in states 8 and 10; the damage `falling_damage`s, a fatal one refused), over the hard fall rate anim 11 (a hard one's
-    /// rand() pick refused), else a moving landing keeps the anims with the interpolation at 0.4, a
-    /// still one anim 10; pushed over the blends cleared to the base; the state 0.
+    /// as open -- the record's stack after Tick shows it): the damage `falling_damage`s (a SEAL dead after
+    /// it graded hurt); over the hard fall rate anim 11 for none or a light one, a hard one's rand() pick of
+    /// 0x3DEE00 / 0x3DEDF0 (lane pplayer12: [`Draws::raw`]), a hurt one 0x3DEEE8 in state 8; else a moving
+    /// landing keeps the anims with the interpolation at 0.4, a still one anim 10; pushed over the blends
+    /// cleared to the base (no carry); the state 0 -- for state 8 also the held part let go (func_005781C0),
+    /// a weapon change cut (func_005A5DA0), the ladder and the climb let go and unstunned: what of them this
+    /// side keeps (a held part, a change on top, a ladder refused, as `die`'s).
     fn handle_landing(&mut self, cx: &Ctx, speed: f32) -> R<()> {
-        let sev = self.falling_damage(speed)?;
-        if sev >= 2 && speed > self.fall.land_hard_fall_rate {
-            return Err("a hard landing's anim (HandleLanding's rand() pick of 0x3DEE00 / 0x3DEDF0, or the hurt one): not written");
+        let mut sev = self.falling_damage(speed)?;
+        if !self.alive {
+            sev = 3;
         }
-        self.landing_anim(cx, speed)
+        let mut state = 0;
+        let anim = if speed > self.fall.land_hard_fall_rate {
+            match sev {
+                0 | 1 => 11,
+                2 => {
+                    let r = cx.draws.borrow_mut().as_mut().ok_or("HandleLanding's rand() without a stream")?.raw()?;
+                    if 4.656_613e-10f32 * (r as f32) > 0.5 { cx.t("EE00") } else { cx.t("EDF0") }
+                }
+                _ => {
+                    state = 8;
+                    cx.t("EEE8")
+                }
+            }
+        } else {
+            let v = self.fall.vel_w;
+            if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0
+                && self.m_244 * self.m_244 + self.m_240 * self.m_240 > cx.slack * cx.slack
+            {
+                self.stack.interp1 = 0.4;
+                self.stack.interp2 = 0.4;
+                self.prevx = self.m_244;
+                self.prevz = self.m_240;
+                -1
+            } else {
+                10
+            }
+        };
+        if anim == -2 {
+            return Err("a landing anim type (0x3DEE00 / 0x3DEDF0 / 0x3DEEE8) not among InitializeAnimNames'");
+        }
+        if state == 8 && (self.stack.state == 5 || self.stack.state == 4) {
+            return Err("a hurt landing on a ladder or a hang (LeaveLadder, func_005B14E0): not written");
+        }
+        if !self.fall.carry && anim > -1 {
+            self.clear_to_base(cx, false)?;
+            self.push(cx, anim, state, false)?;
+            self.bit_21c_2 = false;
+        }
+        if state == 8 {
+            // func_005781C0 and func_005A5DA0 read the stack the push leaves
+            if self.top()?.m_20 {
+                return Err("a hurt landing's held part (func_005781C0): not written");
+            }
+            for t in [53, 54, 55, cx.t("F0E0"), cx.t("F0E8")] {
+                if self.is_current(cx, t) {
+                    return Err("a hurt landing during a weapon change (func_005A5DA0's cut): not written");
+                }
+            }
+            if self.ov.is_some() || self.overlay {
+                return Err("a hurt landing under the blend overlay (func_005A5DA0's cut): not written");
+            }
+            self.stunned = false;
+        }
+        self.stack.state = 0;
+        Ok(())
     }
 
-    /// `HandleFallingDamage(speed)` (lane pplayer11, for func_00580360): the grade by the landing
-    /// speeds (none in states 8 and 10); any damage refused (the adrenaline, the six values, the
-    /// health) -- a graded-none landing changes nothing the sim keeps (its sound not played here).
+    /// `HandleFallingDamage(speed)` (OVL2 0x5AC1F0; lane pplayer11, for func_00580360 and HandleLanding): the grade
+    /// by the landing speeds (none in states 8 and 10); the six values cut by the share past the first speed and
+    /// UpdateHealth(3, DEATH_FALLING) for every grade -- a death there CEntity::OnDeath's `m_isAlive` cleared at once
+    /// (HandleLanding reads it) and, the share above 0, `fall_death` set: func_00547AA0's credit to the player
+    /// (lastkiller, HandleKiller) and func_00547A90's kind 253 are the caller's. The sounds and AdrenalineIncr are not
+    /// this side's. Without the SEAL's health (`fall_health` None: the record-fed callers) a graded-none landing
+    /// passes, any other is refused.
     fn falling_damage(&mut self, speed: f32) -> R<i32> {
         let ls = self.fall.land_speed;
         let st = self.stack.state;
@@ -1139,50 +1214,27 @@ impl Body {
         } else {
             3
         };
-        if sev == 0 {
-            return Ok(0);
-        }
-        // (the sound at the SEAL and AdrenalineIncr's 0.33 / 0.66: the heartbeat's and the rumble's, not this
-        // side's) the six values cut by the share past the first speed, UpdateHealth(3, DEATH_FALLING)
-        let h = self.fall_health.as_mut().ok_or("a landing's damage (HandleFallingDamage) without the SEAL's health")?;
+        let Some(h) = self.fall_health.as_mut() else {
+            if sev == 0 {
+                return Ok(0);
+            }
+            return Err("a landing's damage (HandleFallingDamage) without the SEAL's health");
+        };
+        let alive = h.alive;
         for i in 0..6 {
             h.ffc[i] -= h.max[i] * frac;
             if h.ffc[i] < 0.0 {
                 h.ffc[i] = 0.0;
             }
         }
-        let alive = h.alive;
         crate::damage::update_health(h, 3, crate::damage::DeathType::Falling);
         if alive && !h.alive {
-            return Err("a landing that kills (func_00547AA0's credit, the fall's death anim): not written");
+            self.alive = false;
+            if frac > 0.0 {
+                self.fall_death = true;
+            }
         }
         Ok(sev)
-    }
-
-    fn landing_anim(&mut self, cx: &Ctx, speed: f32) -> R<()> {
-        let anim = if speed > self.fall.land_hard_fall_rate {
-            11
-        } else {
-            let v = self.fall.vel_w;
-            if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 400.0
-                && self.m_244 * self.m_244 + self.m_240 * self.m_240 > cx.slack * cx.slack
-            {
-                self.stack.interp1 = 0.4;
-                self.stack.interp2 = 0.4;
-                self.prevx = self.m_244;
-                self.prevz = self.m_240;
-                -1
-            } else {
-                10
-            }
-        };
-        if !self.fall.carry && anim > -1 {
-            self.clear_to_base(cx, false)?;
-            self.push(cx, anim, 0, false)?;
-            self.bit_21c_2 = false;
-        }
-        self.stack.state = 0;
-        Ok(())
     }
 
     /// `func_00589900`: whether the SEAL may go on (offline: the network's bit clear).
@@ -1270,7 +1322,8 @@ impl Body {
         if self.is_current(cx, cx.t("EF50")) {
             self.stack.state = 5;
         } else if self.is_current(cx, cx.t("EEF0")) || self.is_current(cx, cx.t("EEE8")) {
-            return Err("the root made inactive (0x3DEEF0/0x3DEEE8's push): not written");
+            // (lane pplayer12) m_root->SetActive(false): the parts' (SmoothAnims skips it)
+            self.stack.log.0.push(crate::blend::PartEv::RootInactive);
         } else {
             let cb = [(53, 0.72), (54, 0.82), (55, 0.62)];
             for (t, at) in cb {
@@ -1356,6 +1409,21 @@ impl Body {
             cx.t("EF60"),
             cx.t("EF50"),
         ];
+        if anim == cx.t("EEE8") && !self.alive {
+            // (lane pplayer12) the hurt landing's end on a dead SEAL: popped down to one blend (twelve at most), that
+            // one's control cleared and the stance asked prone; BodySetState(8)
+            let mut n = 12;
+            while self.count() > 1 && n > 0 {
+                self.pop(cx)?;
+                n -= 1;
+            }
+            if n > 0 {
+                self.top_mut()?.ctrl = 0;
+                self.desired_stance = 2;
+            }
+            self.stack.state = 8;
+            return Ok(true);
+        }
         if special.contains(&anim) {
             return Err("the pop of a climb's, ladder's, fall's or the 180's blend: not written");
         }
@@ -1960,7 +2028,14 @@ impl Body {
         if top.m_20 {
             return Err("a climb blend's end (func_005781C0): not written");
         }
-        for n in ["EF40", "EED0", "EED8", "EEE8", "EEF0", "EF08", "F108", "F110", "F0E0", "F0E8"] {
+        // (lane pplayer12) EitherBlend1 (0x3DEEE8 / 0x3DEEF0) of a local SEAL: held while stunned or in the air, else on
+        // to the callbacks (the caller pops: PopBlend's chain)
+        if self.is_current(cx, cx.t("EEE8")) || self.is_current(cx, cx.t("EEF0")) {
+            if self.stunned || self.airborne {
+                return Ok(false);
+            }
+        }
+        for n in ["EF40", "EED0", "EED8", "EEF0", "EF08", "F108", "F110", "F0E0", "F0E8"] {
             if self.is_current(cx, cx.t(n)) {
                 return Err("CheckAnim's end of a fall's, climb's, death's or item's blend: not written");
             }

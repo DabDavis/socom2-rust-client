@@ -81,6 +81,8 @@ pub struct Play {
     /// (lane pplayer10) The pause menu (`sim::pause`: CZPauseTest -- START opens it, the world stops)
     /// and the options its lines toggle (from the image's: the DEPLOY path stores none).
     pub pause: sim::pause::Pause,
+    /// (lane pplayer12) the pause menu's drawn state (`client::hudpause`: the bar, the pulse)
+    pub pause_draw: client::hudpause::PauseDraw,
     /// (lane hud4) Each tick's reticle reads since the HUD last took them (`Frame::ret_in`, `recoils`, dT).
     pub hud_ticks: Vec<(Option<sim::play::RetIn>, Vec<i32>, f32)>,
     /// (lane hud6) each of those ticks' Recoil clamp scales (`client::hudret::knock_lim`: the world camera as the
@@ -236,7 +238,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -250,7 +252,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -315,7 +317,7 @@ impl Play {
                 if let Some(c) = self.cam.as_mut() {
                     c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, 1.0 / 60.0);
                 }
-                Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
+                Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
                 Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, &mut state);
                 continue;
             }
@@ -469,7 +471,7 @@ impl Play {
             // the game's scheduler runs the anims before the camera; the earlier ticks' before it
             let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
-            Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
+            Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
             Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state);
             let Some(m) = m else { return };
             self.last_cam = Some(m);
@@ -521,11 +523,23 @@ impl Play {
 
     /// (lane pplayer10) The pause menu's HUD tick on the frame's pad state (the controller's input on:
     /// no mission film or other switch this side runs turns it off); a line it cannot do refuses the play.
-    fn pause_tick(pause: &mut sim::pause::Pause, opts: &mut sim::pause::Options, menu: &mut i32, cam: Option<&mut sim::camera::Camera>, refused: &mut Option<&'static str>, ticks: u64, state: &mut [u8]) {
+    #[allow(clippy::too_many_arguments)]
+    fn pause_tick(pause: &mut sim::pause::Pause, draw: &mut client::hudpause::PauseDraw, opts: &mut sim::pause::Options, menu: &mut i32, cam: Option<&mut sim::camera::Camera>, refused: &mut Option<&'static str>, ticks: u64, state: &mut [u8]) {
         let before = (pause.open, pause.sel, *opts);
+        // (lane pplayer12) the drawn part: OpenPauseMenu's bar at the first line, then HudTick's slide and pulse (the
+        // slide on the line selected before the input)
+        let (was_open, sel_before) = (pause.open, pause.sel.max(0) as usize);
         if let Err(e) = pause.hud_tick(state, true, menu, cam, opts, 1.0 / 60.0) {
             eprintln!("[play] tick {ticks}: the pause menu refused: {e}");
             *refused = Some(e);
+        }
+        if pause.open && !was_open {
+            if draw.line_y.iter().all(Option::is_none) {
+                draw.init(&client::hudpause::SELECTABLE);
+            }
+            draw.open();
+        } else if pause.open {
+            draw.tick(sel_before, pause.sel.max(0) as usize, pause.panel, 1.0 / 60.0);
         }
         if before != (pause.open, pause.sel, *opts) {
             eprintln!("[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})", if pause.open { "open" } else { "closed" }, pause.sel, opts);

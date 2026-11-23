@@ -127,6 +127,8 @@ pub struct Combat {
     pub player_dead: bool,
     /// (lane combat5) the player's death to fall (UpdateHealth's death location), and its death camera
     pub player_death: Option<usize>,
+    /// (lane pplayer12) func_00547A90's kind (`m_fc0`): 253 for a fall's death.
+    pub fell_kind: Option<i32>,
     pub killer: Option<u32>,
     /// (lane ai30) the killer's SEAL index (the round's owner) and the SEAL the death camera follows (None: the player).
     pub killer_idx: Option<usize>,
@@ -218,6 +220,7 @@ impl Combat {
             player_flinches: vec![],
             player_dead: false,
             player_death: None,
+            fell_kind: None,
             killer: None,
             death_cam: None,
             killer_idx: None,
@@ -628,6 +631,35 @@ impl Combat {
                 }
             }
         }
+    }
+
+    /// (lane pplayer12) The player killed by a landing (`Body::fall_death`, HandleFallingDamage's death): func_00547AA0's
+    /// credit to the player itself (m_lastkiller_id the player's id 2; HandleKiller: `this == k`, the suicide's
+    /// func_00545C90 -- `SealStats::killed`'s own arm), func_00547A90's kind 253 (offline func_00547860 tells nothing);
+    /// then as a shot's death: the player's valve shut (`Mission::kill`), the death camera started. No death anim:
+    /// UpdateHealth plays none for a fall, HandleLanding pushed 0x3DEEE8 itself.
+    pub fn player_fell_dead(&mut self, mz: &mut client::mzanim::Mission) {
+        let Some(i) = self.player else {
+            self.refuse("a fatal landing with no player victim");
+            return;
+        };
+        if self.player_dead {
+            return;
+        }
+        if let Some(Some((v, _))) = self.victims.get(i) {
+            self.stats.seals[i].health = v.health.health;
+            self.stats.seals[i].alive = v.health.alive;
+        }
+        self.stats.killed(i, Some(i), false, false, sim::sealstats::Tally::None);
+        eprintln!("[combat] the player killed by its landing (func_00547AA0: its own credit, func_00547A90: kind 253)");
+        self.player_dead = true;
+        mz.kill(i);
+        let mut dc = sim::deathcam::DeathCam::default();
+        dc.start();
+        self.death_cam = Some(dc);
+        self.killer = Some(2);
+        self.killer_idx = Some(i);
+        self.fell_kind = Some(253);
     }
 
     pub fn status(&self) -> String {
