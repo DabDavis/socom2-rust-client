@@ -17,6 +17,8 @@ thread_local! {
     static NO_TILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The air control: func_0059B870's root follow skipped.
     static NO_FOLLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The dive control (lane pplayer11): func_00584B00 answered false.
+    static NO_DIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// PostPreTick's crosswise controls (`Player::ctl_ppt`).
     static CTL_PPT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// The reticle cast here (lane pplayer4): CheckDIShoot from the record's Ac line, not its Ap
@@ -347,6 +349,15 @@ fn play_records() {
             println!("the reticle cast here (created) on {dir}: {cs} of {cn} frames' SetAimPointW calls equal");
             CAST.with(|c| c.set(0));
         }
+        // lane pplayer11's dive control: func_00584B00 answered false on a record that dives (the hard press
+        // running goes prone as a still SEAL's) -- the run must differ
+        if dir.contains("p11-dive") {
+            NO_DIVE.with(|c| c.set(true));
+            let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+            NO_DIVE.with(|c| c.set(false));
+            println!("dive control (func_00584B00 false) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+            assert!(!ok, "the dive control's run agreed with the record");
+        }
         // (lane pplayer7) from the creation: the negative control -- CZKit::FirstFrame's take-over not
         // run (the first PreTick's three weighted picks become two): the run must differ; the other
         // controls are the seeded run's (PLAY_START unset)
@@ -576,6 +587,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         (None, None) => Player::seed(rec, at, st, gear).unwrap_or_else(|| panic!("{dir}: the seed frame {} lacks a group", rec.frames[at].n)),
     };
     p.ctl_no_root_follow = NO_FOLLOW.with(|c| c.get());
+    p.ctl_no_dive = NO_DIVE.with(|c| c.get());
     p.ctl_no_tilt = NO_TILT.with(|c| c.get());
     p.ctl_no_ground_keep = NO_GROUND.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
