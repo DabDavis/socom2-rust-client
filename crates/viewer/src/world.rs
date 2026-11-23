@@ -23,7 +23,9 @@ impl Scene {
             return false;
         };
         let Some(world) = self.world.as_mut() else { return false };
-        let mut m = client::mzanim::Mission::new(&mz, &cz, &[], &mut world.tree, &mut self.engine.assets);
+        // (lane loop2) a replay's valves (CMission::ReOpen_Load's: `Scene::replay_state`), else none
+        let carried = self.replay.as_ref().map_or(vec![], |r| r.valves.clone());
+        let mut m = client::mzanim::Mission::new_typed(&mz, &cz, &carried, &mut world.tree, &mut self.engine.assets);
         m.set_image(&self.ovl.ftscore);
         m.set_aimaps(maps.clone());
         // lane pworld5: the world's altitude probe (CGrid::GetAltitude over a second LoadWorld): CAMERA_INDOORS from the
