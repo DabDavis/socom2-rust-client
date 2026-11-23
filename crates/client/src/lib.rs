@@ -17,6 +17,7 @@ pub mod hudcompass;
 pub mod huddeath;
 pub mod hudpopup;
 pub mod hudmsg;
+pub mod hudpause;
 pub mod hudret;
 pub mod hudteam;
 pub mod gsdiff;
