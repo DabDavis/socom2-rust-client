@@ -582,6 +582,23 @@ impl Play {
 
     /// (lane loop) Whether this frame's camera tick runs the tether (GetTetherCamPoints: the death camera's
     /// SetDeathState and UpdateDeathCamState are its): not while first person stays up (no camera: yes).
+    /// (lane loop) CZSealBody::OnDeath for the local player, its parts this side keeps: CEntity::OnDeath's m_isAlive
+    /// cleared; m_iszooming cleared, SetCurZoomState(0) (which sets it again: the player), appCamera->SetZoom(1). Not
+    /// modelled (said): the kit's lens effects / NVG / binoculars, SeeFarther(false), SetLensFx(1), the heartbeats, the
+    /// rumble, the weapon timer, the headset, the unit's DEATH message and the cry (CSealCtrl::OnDeath), RefreshTeamValves.
+    pub fn on_death(&mut self) {
+        self.player.body.alive = false;
+        self.player.zoom.iszooming = false;
+        self.player.zoom.set_none(true);
+        if let Some(c) = self.cam.as_mut() {
+            c.0.zoom.aspect = c.0.zoom.vid_aspect;
+        }
+    }
+
+    pub fn cam_dbg(&self) -> String {
+        self.cam.as_ref().map_or("no camera".into(), |c| format!("mode {} last {} view {} save {} zoom {:?} alive {}", c.0.mode, c.0.last_mode, c.0.ctrl_view, c.0.save_view, c.0.zoom, self.player.body.alive))
+    }
+
     pub fn death_cam_runs(&self) -> bool {
         self.cam.as_ref().is_none_or(|c| c.0.mode_after_fts() == sim::camera::MODE_TETHER)
     }

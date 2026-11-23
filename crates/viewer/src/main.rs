@@ -745,6 +745,11 @@ impl Scene {
         // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
         let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
+            if cb.player_dead && p.player.body.alive {
+                p.on_death();
+                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+            }
             if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
                 let cx = p.setup.ctx();
                 let b = &mut p.player.body;
@@ -804,7 +809,7 @@ impl Scene {
                 }
                 Some(sim::endfade::Ev::EndMission) => {
                     eprintln!(
-                        "[combat] the end fade: EndMission -- refused: the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar, `FE_EXIT=1 FE_START=dlgExitState.rdr`) -- its ExitOnStart's SetCareerStatsUIVars and func_001F21B0's Stat* read the SEALs' mission counters and the career (CCareerStats::AddMission's ratings): not kept here"
+                        "[combat] the end fade: EndMission -- the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar)"
                     );
                     p.end_mission = true;
                     // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
@@ -823,7 +828,7 @@ impl Scene {
             // SetDeathState(1), comes up once CameraZoom's dead arm has turned the view back)
             let dc_runs = p.death_cam_runs();
             if !dc_runs && cb.death_cam.as_ref().is_some_and(|d| d.state == 1) {
-                eprintln!("[combat] the death camera: held, first person still up");
+                eprintln!("[combat] the death camera: held, first person still up ({})", p.cam_dbg());
             }
             if let (Some(dc), Some(k), true) = (cb.death_cam.as_mut(), death_k, dc_runs) {
                 // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'

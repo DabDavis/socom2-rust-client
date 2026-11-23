@@ -593,7 +593,7 @@ impl Combat {
                             self.death_cam = Some(dc);
                             self.killer = o.killed_by;
                             self.killer_idx = own;
-                            self.refuse("the player's death: the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
+                            self.refuse("the player's death: OnDeath's local-player arm past main.rs's (the lens effects, heartbeats, rumble, headset, unit message, cry): not written");
                             continue;
                         }
                         if alive && !v.health.alive {

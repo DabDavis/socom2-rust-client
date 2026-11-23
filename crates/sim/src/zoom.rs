@@ -113,6 +113,21 @@ impl Zoom {
         self.state == 4
     }
 
+    /// (lane loop) `SetCurZoomState(ZOOMSTATE_3RDPERSON)` (no item read: state 0's arm), as CZSealBody::OnDeath's
+    /// local-player arm calls it.
+    pub fn set_none(&mut self, is_player: bool) {
+        if self.state == 0 {
+            return;
+        }
+        self.prev = self.state;
+        self.state = 0;
+        self.echo = true;
+        if is_player {
+            self.iszooming = true;
+        }
+        self.range = 1.0;
+    }
+
     /// `SetCurZoomState(zs)`.
     pub fn set(&mut self, zs: i8, i: &In) {
         if zs == self.state {
