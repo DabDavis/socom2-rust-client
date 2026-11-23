@@ -97,6 +97,9 @@ pub struct Play {
     /// (lane pworld9) The frame's last tick's camera deferred until after the frame's walk (`finish`): set while the
     /// mission's walk runs with no record; the pad state of that tick.
     pub defer_camera: bool,
+    /// (lane ai30) the death camera's look this frame (main.rs's combat step: UpdateDeathCamState, its Follow and the
+    /// look's turns), for the camera's GetDeadCamPoints: taken by the camera's tick.
+    pub dead_view: Option<DeadView>,
     pending: Option<Vec<u8>>,
 }
 
@@ -205,7 +208,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -219,7 +222,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -409,7 +412,7 @@ impl Play {
             // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
             // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
             // the game's scheduler runs the anims before the camera; the earlier ticks' before it
-            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
+            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
             Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
             Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state);
@@ -532,10 +535,11 @@ impl Play {
         self.last_cam
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn camera_tick(
         slot: &mut Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
         pl: &mut Player,
+        dead: &mut Option<DeadView>,
         cx: &sim::machine::Ctx,
         world: &gamez::world::World,
         assets: &gamez::world::Assets,
@@ -579,7 +583,14 @@ impl Play {
         let mut col = sim::collide::Collide::new(world, assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };
         let mut tr = sim::camera::Trace::default();
-        match cam.tick(a, &f, &mut w, effects, dt, dt, &mut tr) {
+        // (lane ai30) the death camera: GetDeadCamPoints' part main.rs's combat step ran this frame (the SEAL now
+        // followed: another's node, or the player's own)
+        let f_player = f.clone();
+        let mut step = || -> Result<sim::camera::DeadLook, &'static str> {
+            let d = dead.take().ok_or("the death camera: no UpdateDeathCamState this frame (the combat step's)")?;
+            Ok(sim::camera::DeadLook { followed: d.other.unwrap_or_else(|| f_player.clone()), refollowed: d.refollowed, euler: d.euler })
+        };
+        match cam.tick_dead(a, &f, &mut w, effects, dt, dt, &mut tr, Some(&mut step)) {
             Ok(m) => {
                 if let Some(p) = tr.aim_pitch {
                     pl.ctrl.aim_pitch = p;
@@ -620,4 +631,13 @@ impl Play {
         let pitch = -(15.0f32 / 70.0).atan().to_degrees();
         Fly { eye, yaw: y, pitch }
     }
+}
+
+/// (lane ai30) GetDeadCamPoints' part for the camera's tick: the SEAL followed when not the player (`None`: the
+/// player's own), whether UpdateDeathCamState's Follow ran, SetRotate's euler (DeltaAim, DeltaRot, 0).
+#[derive(Clone, Debug)]
+pub struct DeadView {
+    pub other: Option<sim::camera::Followed>,
+    pub refollowed: bool,
+    pub euler: [f32; 3],
 }
