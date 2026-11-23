@@ -1300,6 +1300,12 @@ impl Scene {
             {
                 eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
             }
+            // (lane aibody20) AB20_TRACE=NAME: the body's machine after each frame (item, set, the stack's types and states)
+            if std::env::var("AB20_TRACE").is_ok_and(|n| n == x.name) {
+                let b = &x.play.player.body;
+                let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
+                eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
+            }
             // (lane aibody20) a walk's BindAnimSet: the set the frame's Ctx bound is the body's from here on
             if let Some(set) = x.play.player.body.bound_set.take() {
                 x.play.setup.set = set;
