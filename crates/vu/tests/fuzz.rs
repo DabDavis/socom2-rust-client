@@ -464,7 +464,11 @@ fn tracked_runs_commit_only_what_they_read() {
                         4 => gs.mac ^= 1 << rng.below(8),
                         _ => gs.clip ^= 1 << rng.below(24),
                     },
-                    _ => gm[rng.below(4096) as usize] ^= 1 << rng.below(32),
+                    // most where the programs' VIs point (quadwords below ~80), some anywhere
+                    _ => {
+                        let i = if rng.chance(80) { rng.below(320) } else { rng.below(4096) };
+                        gm[i as usize] ^= 1 << rng.below(32)
+                    }
                 }
             }
         }
@@ -519,11 +523,15 @@ fn tracked_runs_commit_only_what_they_read() {
                     wrong += 1;
                     if first.len() < 4 {
                         first.push(format!(
-                            "program {k}: results equal {}, state equal {}, mem equal {}; reads {:?}",
+                            "program {k}: results equal {}, state equal {}, mem equal {}; reads {:?}; state words differ {:?} (committed, true, guess, start)",
                             res.iter().all(|(a, b)| a == b),
                             cs == t.state,
                             cm == t.mem,
-                            trk.r
+                            trk.r,
+                            (0..STATE_WORDS)
+                                .filter(|&i| cs.to_words()[i] != t.state.to_words()[i])
+                                .map(|i| (i, cs.to_words()[i], t.state.to_words()[i], gs.to_words()[i], st.to_words()[i]))
+                                .collect::<Vec<_>>()
                         ));
                     }
                 }

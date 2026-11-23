@@ -110,6 +110,10 @@ fn pair(o: &Op, ev: u8) -> (RegSet, RegSet, RegSet, RegSet) {
     if o.lname == L_MFP {
         r.m |= R_P;
     }
+    // ELENG/ERLENG read x, y and z whatever the word's dest field says (the hazard list goes by the field)
+    if matches!(o.lname, L_ELENG | L_ERLENG) {
+        r.vf |= vf_lanes(o.ls, 0xE);
+    }
     if o.wlvf_mask != 0 {
         w.vf |= vf_lanes(o.wlvf, o.wlvf_mask);
     }

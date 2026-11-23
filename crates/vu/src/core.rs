@@ -2788,7 +2788,6 @@ impl Vu1 {
                                 before: 0,
                                 pend: ([0; 4], false),
                                 saved: [0; 4],
-                                trk: trk.as_deref_mut(),
                             };
                             let mut id = id;
                             loop {
@@ -2802,10 +2801,14 @@ impl Vu1 {
                                 cx.before = 0;
                                 cx.pend = ([0; 4], false);
                                 cx.saved = [0; 4];
-                                if let Some(k) = cx.trk.as_deref_mut() {
-                                    k.fold(&plan.sum);
-                                }
-                                let target = tc::run(&tis[plan.moff as usize..(plan.moff + plan.mlen) as usize], &mut cx);
+                                let tis = &tis[plan.moff as usize..(plan.moff + plan.mlen) as usize];
+                                let target = match trk.as_deref_mut() {
+                                    None => tc::run(tis, &mut cx),
+                                    Some(k) => {
+                                        k.fold(&plan.sum);
+                                        tc::run_tracked(tis, &mut cx, k)
+                                    }
+                                };
                                 let r = &mut *cx.r;
                                 r.t = t0 + plan.dt;
                                 r.cycle = c0 + plan.dcycle;
