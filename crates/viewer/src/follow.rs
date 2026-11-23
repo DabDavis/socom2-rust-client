@@ -576,7 +576,10 @@ impl Scene {
                     }
                     match sim::sreload::choose_weapon_hint(&items, 1) {
                         Some(b) if b as i32 != kit.selected => {
-                            Err(format!("ChooseWeapon: item {b} over the one in hand -- SetCurItemByIndex and func_00565D30 (the AI's look at its weapon's change) not written"))
+                            // (lane aibody17) the change itself is written (`tlist::ai_change_item`, AttackTick's), but
+                            // func_00565D30 after it draws on the game's stream (RollTime x2 at least, the target valid) and
+                            // this choice is queued past the sensing pass: its draws would land out of the game's order
+                            Err(format!("ChooseWeapon: item {b} over the one in hand -- func_00565D30's draws at SetTarget (inside the sensing pass) not placed: the choice is queued after it"))
                         }
                         Some(_) => {
                             kit.set_trigger(false);
@@ -1367,7 +1370,7 @@ impl Scene {
                     x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.set_targets, l.unapplied,
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value))).collect::<Vec<_>>())
                 );
-                eprintln!("[ab16] frame {}: the Navy's SetTarget by ShareTarget/SensorTick {:?} (ChooseWeapon kept {}, none {})", x.play.player.frames, l.navy_set, l.choose_counts[0], l.choose_counts[1]);
+                eprintln!("[ab16] frame {}: the Navy's SetTarget by ShareTarget/SensorTick {:?} (ChooseWeapon took {} -- of them changed {} -- none {})", x.play.player.frames, l.navy_set, l.choose_counts[0], l.choose_counts[2], l.choose_counts[1]);
                 // (lane aibody7) the player's own sightings
                 let ps = &l.player;
                 eprintln!(
