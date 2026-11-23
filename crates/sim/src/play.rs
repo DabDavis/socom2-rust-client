@@ -695,6 +695,12 @@ impl Env for PlayEnv<'_, '_> {
     }
 }
 
+/// (lane aibody19) CTPlay::Tick's state 1: func_00588BC0 asked unless the anim is the top blend's m_animType already (a
+/// CQB anim is the caller's) -- held to rec25a by `tests/animate_order_record.rs`
+pub fn walk_push_asked(top: i32, anim: i32) -> bool {
+    anim != -1 && anim != top
+}
+
 impl Player {
     /// (lane pplayer10) GetThirdPersonCamPos's `func_0054F6E0(player, true, true, true) ||
     /// player->CanClimbLadder()` (camera.cpp): on a ladder -- the state or the top blend's state
@@ -1456,7 +1462,7 @@ impl Player {
         }
         for (anim, stance) in std::mem::take(&mut s.walk_anims) {
             let top = s.stack.top().ok_or("ai::ANIMATE: func_00555170's top blend none (the game reads through it)")?.anim_type as i32;
-            if anim == top {
+            if !walk_push_asked(top, anim) {
                 s.walk_pushed.1 += 1;
                 continue;
             }
