@@ -1032,10 +1032,43 @@ impl Scene {
         // PreTick, the walk run, the Tick on what it left (m51bs's otc_init: the controllers off, the menu state 5)
         let split = self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("PP18_WALK_AFTER").map_or(true, |v| v != "1");
         p.split_pre = split;
+        // (lane pplayer19) PickVariant's rand() is the game's one stream: the player's draws taken from the world's
+        // (the walk's and the AIs') at its place in the frame, not a stream of its own (PP19_OWN_RAND=1: the old own stream)
+        let shared_rand = std::env::var("PP19_OWN_RAND").map_or(true, |v| v != "1");
+        let rand_in = |p: &mut play::Play, mz: &Option<client::mzanim::Mission>| {
+            if shared_rand && let Some(m) = mz.as_ref() {
+                p.player.rand = sim::ai::Lcg(m.ps.rand.state);
+            }
+        };
+        let rand_out = |p: &play::Play, mz: &mut Option<client::mzanim::Mission>, at: &str| {
+            if shared_rand && let Some(m) = mz.as_mut() {
+                let mut n = 0u64;
+                let mut g = sim::ai::Lcg(m.ps.rand.state);
+                let mut v = vec![];
+                while g.0 != p.player.rand.0 && n < 4096 {
+                    v.push(g.rand());
+                    n += 1;
+                }
+                if std::env::var("PP19_RAND_LOG").is_ok_and(|v| v == "1") && n > 0 {
+                    eprintln!("[pp19] frame {}: the player's {at} drew {v:?} after {} draws", play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed), m.ps.rand.draws);
+                }
+                m.ps.rand.state = p.player.rand.0;
+                m.ps.rand.draws += n;
+            }
+        };
+        if std::env::var("PP19_TASKS").is_ok_and(|v| v.parse::<u64>().ok() == Some(play::PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed)))
+            && let Some(m) = self.mz.as_ref()
+        {
+            let mut t: Vec<String> = m.z.task_names().into_iter().collect();
+            t.sort();
+            eprintln!("[pp19] tasks {t:?} effects {:?}", m.camera_effects());
+        }
+        rand_in(p, &self.mz);
         {
             let mut hook = make_hook!();
             p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
         }
+        rand_out(p, &mut self.mz, "PreTick");
         p.split_pre = false;
         let walked = p.parked_pre.is_some();
         if walked {
@@ -1044,7 +1077,9 @@ impl Scene {
             }
             let w = self.world.as_ref().unwrap();
             let mut hook = make_hook!();
+            rand_in(p, &self.mz);
             p.resume_pre(w, &self.engine.assets, effects, &mut hook);
+            rand_out(p, &mut self.mz, "Tick");
             // the window's further ticks of this frame (no record's dT): unsplit, as before
             if p.tick_dt.is_none() && p.parked.is_none() {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
@@ -1312,6 +1347,10 @@ impl Scene {
         self.death_cam_step(p, dt);
         // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
         {
+            // (lane pplayer19) camera_jiggle's node as THIS frame's walk left it (the scheduler's CZAnim 3.0 before the
+            // camera's 12.0) -- the frame start's was the last walk's: the camera's sway a frame behind the record's Ac
+            // matrix (PP19_FX_BEFORE=1, the control)
+            let effects = if std::env::var("PP19_FX_BEFORE").is_ok_and(|v| v == "1") { effects } else { self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects()) };
             let w = self.world.as_ref().unwrap();
             p.finish(w, &self.engine.assets, effects);
         }
@@ -3208,6 +3247,7 @@ fn main() {
             // compared at the end
             let padrec = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(|d| padrec::PadRec::read(std::path::Path::new(d)).unwrap_or_else(|e| panic!("[padrec] {e}")));
             let mut rec_hits: Vec<padrec::Hit> = vec![];
+            let mut rec_cast_parted = 0u32;
             let mut rec_parted = 0u32;
             let mut rec_ran = 0u32;
             let mut ms_agreed = true;
@@ -3514,6 +3554,18 @@ fn main() {
                     pad = rp;
                     frame_dt = r.frames[k as usize].dt;
                     p.tick_dt = Some(frame_dt);
+                    // (lane pplayer19) the record's CheckDIShoot camera this frame: compared, or fed (PADREC_AIM=1)
+                    p.rec_cam = match r.frames[k as usize].cam {
+                        Some(sim::record::ShootLine::Enter { from, mat, mid, auto_aim, reticule, .. }) => Some((from, mat, mid, auto_aim, reticule)),
+                        _ => None,
+                    };
+                    p.rec_feed = std::env::var("PADREC_AIM").is_ok_and(|v| v == "1");
+                    p.cast_seen = None;
+                    p.rec_draws = std::env::var("PADREC_DRAWS").map_or(true, |v| v != "0").then(|| {
+                        let v = &r.frames[k as usize].variants;
+                        [sim::machine::Draws::of(v, 0), sim::machine::Draws::of(v, 1)]
+                    });
+                    play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
                 if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
@@ -3528,11 +3580,37 @@ fn main() {
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    // (lane pplayer19) the cast's camera and its SetAimPointW points against the record's Ac / Ap lines
+                    {
+                        let f = &r.frames[k as usize];
+                        let ours = p.cast_seen.take();
+                        let b3 = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        let (rc, oc) = (p.rec_cam, ours.as_ref());
+                        let rpts: Vec<Option<[f32; 3]>> = f.aps.iter().map(|a| a.0).collect();
+                        let parts: [(&str, bool); 4] = [
+                            ("cast made", rc.is_some() != oc.is_some()),
+                            ("eye", matches!((rc, oc), (Some(a), Some(b)) if b3(&a.0) != b3(&b.0))),
+                            ("matrix", matches!((rc, oc), (Some(a), Some(b)) if b3(&a.1) != b3(&b.1))),
+                            ("points", oc.is_some_and(|o| o.3.iter().map(|x| x.map(|v| b3(&v))).ne(rpts.iter().map(|x| x.map(|v| b3(&v)))))),
+                        ];
+                        let log = std::env::var("PADREC_CAST_LOG").is_ok_and(|v| v == "1");
+                        for (i, (n, d)) in parts.iter().enumerate() {
+                            if *d && (log || rec_cast_parted & (1 << i) == 0) {
+                                rec_cast_parted |= 1 << i;
+                                eprintln!("[padrec] frame {k}: the cast's {n} parts from the record's: ours {:?} rec cam {:?} pts {:?}", oc.map(|o| (o.0, o.1, o.2, &o.3)), rc.map(|c| (c.0, c.1, c.2)), rpts);
+                            }
+                        }
+                    }
                     // (lane pplayer18) its velW, quat and PreTick throttles the same, each part's first frame said
                     {
                         let f = &r.frames[k as usize];
                         let ours_thr = p.player.ctrl.throttle.map(f32::to_bits);
-                        let parts: [(&str, bool); 3] = [
+                        let our_top = p.player.body.stack.top().map(|t| (t.anim_type as i32, t.tfrac.to_bits()));
+                        if std::env::var("PADREC_TOP_LOG").is_ok_and(|v| v == "1") {
+                            eprintln!("[padrec] frame {k}: top ours {:?} rec {:?} blends {:?}", our_top.map(|t| (t.0, f32::from_bits(t.1))), f.top.map(|t| (t.0, f32::from_bits(t.1))), p.player.body.stack.blends.iter().map(|b| (b.anim_type, b.tfrac, b.m_20)).collect::<Vec<_>>());
+                        }
+                        let parts: [(&str, bool); 4] = [
+                            ("top blend", f.top.is_some_and(|t| Some(t) != our_top)),
                             ("velW", f.vel.is_some_and(|v| v != p.player.vel_w.map(f32::to_bits))),
                             ("quat", f.quat.is_some_and(|q| q != p.player.quat.0.map(f32::to_bits))),
                             ("thr", f.thr.is_some_and(|t| t != ours_thr)),
@@ -3540,7 +3618,7 @@ fn main() {
                         for (i, (n, d)) in parts.iter().enumerate() {
                             if *d && rec_parted & (1 << i) == 0 {
                                 rec_parted |= 1 << i;
-                                eprintln!("[padrec] frame {k}: the player's {n} parts from the record's (thr ours {:?} rec {:?}; velW ours {:?})", p.player.ctrl.throttle, f.thr.map(|t| t.map(f32::from_bits)), p.player.vel_w);
+                                eprintln!("[padrec] frame {k}: the player's {n} parts from the record's (thr ours {:?} rec {:?}; velW ours {:?}; top ours {:?} rec {:?})", p.player.ctrl.throttle, f.thr.map(|t| t.map(f32::from_bits)), p.player.vel_w, our_top.map(|t| (t.0, f32::from_bits(t.1))), f.top.map(|t| (t.0, f32::from_bits(t.1))));
                             }
                         }
                     }
