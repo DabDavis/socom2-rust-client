@@ -756,6 +756,12 @@ impl Scene {
                         "[combat] the end fade: EndMission -- refused: the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar, `FE_EXIT=1 FE_START=dlgExitState.rdr`) -- its ExitOnStart's SetCareerStatsUIVars and func_001F21B0's Stat* read the SEALs' mission counters and the career (CCareerStats::AddMission's ratings): not kept here"
                     );
                     p.end_mission = true;
+                    // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
+                    let db = self.maps[self.map].clone();
+                    match exit_numbers(&mut self.files, &db, cb, mz) {
+                        Ok(e) => p.exit = Some(e),
+                        Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
+                    }
                 }
                 None => {}
             }
@@ -3227,6 +3233,55 @@ fn main() {
     window::run(iso_path, map, grey, texmgr, (front_end && play.is_none()) || fe_play, play, play_mission);
 }
 
+/// (lane ai31) CExitState::Init's numbers: hudobjectives.rdr's HUD_OBJECTIVES (CMission's LoadObjectiveCams) (each NAMEd one: VALVE, DISPLAY_VALVE,
+/// ISSECONDARY, ISBONUS) counted on the mission's valves (func_001F38F0: a valve not made reads 0, as Set's Create
+/// makes it), then func_001F21B0 on the live counters (`Combat::stats`), the mission's clock (m_timer), a single-player
+/// game (m_18: 3 at the exit offline -- record ai31-die-1's `[st] X`: so the career is not taken up and the overall
+/// rating not raised to 60) and the scoring_alarm valve; the career a new game's (zero: the front end's own is not carried).
+/// Success: `mission_complete` set.
+fn exit_numbers(
+    files: &mut gamez::files::Files,
+    db: &str,
+    cb: &combat::Combat,
+    mz: &client::mzanim::Mission,
+) -> Result<(sim::sealstats::ExitOut, sim::sealstats::Career, bool), String> {
+    use gamez::rdr;
+    let db = db.to_ascii_lowercase();
+    let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
+    let z = files
+        .open(&format!("{dir}/{db}/readerm.zar"))
+        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+        .ok_or("the mission's readerm.zar")?;
+    // (ZAnimLoad's neighbour in CMission's open: zrdr_read("hudobjectives.rdr") -> LoadObjectiveCams)
+    let mission = z.root.find(b"hudobjectives.rdr").and_then(|k| z.fetch(k)).and_then(rdr::create).ok_or("hudobjectives.rdr")?;
+    let valve = |n: Option<&[u8]>| n.map(|n| mz.z.valve_by_name(n).map_or(0, |v| mz.z.valves[v].value));
+    let mut objs = vec![];
+    if let Some(list) = rdr::findtag(&mission, b"HUD_OBJECTIVES").and_then(|f| f.value()) {
+        for it in list.items() {
+            if rdr::find_string(it, b"NAME").flatten().is_none() {
+                continue;
+            }
+            let s = |t: &[u8]| rdr::find_string(it, t).flatten();
+            objs.push(sim::sealstats::Objective {
+                complete: valve(s(b"VALVE")).is_some_and(|v| v != 0),
+                display_on: valve(s(b"DISPLAY_VALVE")).is_none_or(|v| v != 0),
+                secondary: rdr::findtag(it, b"ISSECONDARY").is_some(),
+                bonus: rdr::findtag(it, b"ISBONUS").is_some(),
+            });
+        }
+    }
+    let clock = mz.free.as_ref().map(|f| f.follow.clock).ok_or("the mission's clock (the free walk)")?;
+    let alarm = mz.z.valve_by_name(b"scoring_alarm").map(|v| mz.z.valves[v].value);
+    let mut career = sim::sealstats::Career::default();
+    let out = sim::sealstats::exit_stats(
+        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18: 3, alarm },
+        &mut career,
+    );
+    let success = mz.z.valve_by_name(b"mission_complete").is_some_and(|v| mz.z.valves[v].value != 0);
+    eprintln!("[combat] the exit screen's numbers: {} objectives, {:?}; the career {:?}", objs.len(), out.vars, career.words());
+    Ok((out, career, success))
+}
+
 /// (lane pplayer2) The kit's weapons: zweapon.rdr's list, the max range by WorldScaled (OVL1 0x3DFE10).
 fn kit_weapons(ovl: &overlay::Overlays, wl: &ui::equip::Weapons) -> Vec<sim::kit::KitWeapon> {
     let scale = ovl.ftscore.at(0x3DFE10, 4).map_or(1.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
@@ -3325,6 +3380,10 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         play: Option<play::Play>,
         /// The window's title as last set (the play's line changes it: lane pplayer5).
         last_title: String,
+        /// (lane ai31) The menus' valves at DEPLOY (theGame's valves outlive the front end: the exit screen reads
+        /// CurrentMission ...), and DEPLOY's map and loadout (ReplayMission's)
+        fe_valves: Vec<ui::exec::Valve>,
+        deployed: Option<(String, Vec<ui::fe::Loadout>)>,
     }
 
     impl App {
@@ -3434,6 +3493,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 ui::fe::Outcome::Deploy { mission, loadout } => {
                     let map = mission.map(|m| String::from_utf8_lossy(&m).into_owned()).unwrap_or_else(|| self.map.clone());
                     eprintln!("[fe] DEPLOY: {map}");
+                    self.fe_valves = self.fe.as_ref().unwrap().fe.z.valves.clone();
+                    self.deployed = Some((map.clone(), loadout.clone()));
                     self.fe = None;
                     let s = self.scene.as_mut().unwrap();
                     // as the headless DEPLOY: LoadThreadEntry's doSetupBuffers reads no dyntex.rdr
@@ -3454,6 +3515,38 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     s.from_menus = false;
                     let t = self.title();
                     self.window.as_ref().unwrap().set_title(&t);
+                }
+                // (lane ai31) the exit screen's ways out: the menus again on CloseAndSwitch's screen (the valves carried),
+                // or ReplayMission's mission again with DEPLOY's loadout
+                ui::fe::Outcome::CloseAndSwitch(screen) => {
+                    let valves = self.fe.as_ref().unwrap().fe.z.valves.clone();
+                    let start = String::from_utf8_lossy(&screen).into_owned();
+                    eprintln!("[fe] CloseAndSwitch: the menus on {start}");
+                    match fe::FrontEnd::new_with(&self.iso, false, &start, &mut |f| fe::carry_valves(f, &valves)) {
+                        Ok(f) => self.fe = Some(f),
+                        Err(e) => {
+                            eprintln!("[fe] the menus: {e}");
+                            self.fe = None;
+                        }
+                    }
+                }
+                ui::fe::Outcome::Replay if self.deployed.is_some() && self.play_seed.is_some() => {
+                    self.fe_valves = self.fe.as_ref().unwrap().fe.z.valves.clone();
+                    self.fe = None;
+                    let (map, loadout) = self.deployed.clone().unwrap();
+                    eprintln!("[fe] ReplayMission: {map}");
+                    let s = self.scene.as_mut().unwrap();
+                    s.from_menus = true;
+                    match s.load(&map) {
+                        Ok(c) => self.cam = c,
+                        Err(e) => eprintln!("{map}: {e}"),
+                    }
+                    s.deploy_loadout = loadout;
+                    match s.start_play(self.play_seed.as_ref().unwrap(), self.play_mission) {
+                        Ok(p) => self.play = Some(p),
+                        Err(e) => eprintln!("[play] not started: {e}"),
+                    }
+                    s.from_menus = false;
                 }
                 o => {
                     eprintln!("[fe] the front end ended: {o:?}");
@@ -3484,6 +3577,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 let held = &self.held;
                 let pad = play::Pad::from_keys(&|k| held.contains(&k), &self.gamepad);
                 let m = scene.play_frame(&mut p, &pad, dt);
+                // (lane ai31) EndMission: CExitState -- the stats screen on the mission's numbers
+                if let Some((stats, career, success)) = p.exit.take() {
+                    eprintln!("[play] EndMission: the exit screen");
+                    match fe::FrontEnd::exit(&self.iso, &self.fe_valves, &stats, &career, success) {
+                        Ok(f) => {
+                            self.fe = Some(f);
+                            self.window.as_ref().unwrap().request_redraw();
+                            return;
+                        }
+                        Err(e) => eprintln!("[play] the exit screen: {e}"),
+                    }
+                }
                 self.play = Some(p);
                 scene.frame_only_m(&m, &mut self.times);
                 let t = self.title();
@@ -3884,6 +3989,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             play_mission,
             play: None,
             last_title: String::new(),
+            fe_valves: vec![],
+            deployed: None,
         };
         el.run_app(&mut app).expect("the event loop");
     }
