@@ -94,6 +94,9 @@ pub struct Consts {
     pub speed_lo: Option<f32>,
     /// lane aistate3: data_0064FC68 (0.1, a world unit in cells: ai::STATE's follow offset)
     pub cell: f32,
+    /// (lane aibody16) the look's constants (`sim::scan::Consts::look`): ai::LOOKAT's look and its End's ClearLook(3) on
+    /// the carried words; `None`: those refuse as before
+    pub look: Option<crate::goal::LookConsts>,
 }
 
 /// Negative controls: each leaves one rule out, so a test holding the commands to a record can show it parts.
@@ -132,6 +135,7 @@ impl Consts {
         Some(Consts {
             glance: f32::from_le_bytes(b.try_into().ok()?),
             cqb: None,
+            look: None,
             neg: Neg::default(),
             script_waits: crate::script::waits(zsealetc),
             courage: (|| {
@@ -2495,7 +2499,7 @@ fn begin2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(),
     }
 }
 
-fn end2(ty: u16, block: &mut [u8], _c: &Consts, h: &mut dyn Host) -> Result<(), String> {
+fn end2(ty: u16, block: &mut [u8], c: &Consts, h: &mut dyn Host) -> Result<(), String> {
     let seal = h.arg_seal(rd32(block, 4) as i32);
     match ty {
         GOTO => {
@@ -2530,8 +2534,29 @@ fn end2(ty: u16, block: &mut [u8], _c: &Consts, h: &mut dyn Host) -> Result<(), 
                 && block[0x18] & 0x10 != 0
                 && let Some(ai) = h.ctl(s)
             {
-                ai.effects.push(Effect::LookClear);
-                ai.refuse("ai::LOOKAT's End: ClearLook(3) (the look: not run here)".into());
+                // (lane aibody16) CSealCtrl::ClearLook(AIL_EVENT) (seal_look.cpp 0x600D40): only a look of mode 3 is
+                // dropped -- the defaults back, SetDefaultLookParams(AIL_NORMAL, changed)'s draws from the game's stream on
+                // the carried words; another mode: nothing
+                match ai.look_mode {
+                    Some(3) => match (c.look, ai.look.is_some()) {
+                        (Some(k), true) => {
+                            let mut look = ai.look.take().unwrap();
+                            let r = crate::goal::look_call(&mut look, &k, 3, &crate::goal::LookOp::Clear, &mut crate::goal::LiveDraws { rand: &mut || h.rand(), used: 0 });
+                            let ai = h.ctl(s).unwrap();
+                            ai.look_mode = Some(look.mode as u8);
+                            ai.look = Some(look);
+                            if let Err(e) = r {
+                                ai.refuse(format!("ai::LOOKAT's End: ClearLook(3): {e}"));
+                            }
+                        }
+                        _ => {
+                            ai.effects.push(Effect::LookClear);
+                            ai.refuse("ai::LOOKAT's End: ClearLook(3) -- the look's words not carried (SetDefaultLookParams' draws)".into());
+                        }
+                    },
+                    Some(_) => {}
+                    None => ai.refuse("ai::LOOKAT's End: ClearLook(3): the look mode not known".into()),
+                }
             }
         }
         STANCE => {
@@ -2669,7 +2694,37 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                         }
                         _ => false,
                     };
-                    if ok {
+                    // (lane aibody16) a direction's look on the carried words: SetLookDirW(AIL_EVENT, dir) (its
+                    // SetDefaultLookParams draws from the game's stream), SetLookRate, SetLookFlags, SetLookTimer
+                    if ok && kind == 3 && !c.neg.lookat_mode_ignored && c.look.is_some() && h.ctl(s).is_some_and(|a| a.look.is_some()) {
+                        let k = c.look.unwrap();
+                        let timer = if looking & 1 == 0 { 3.0 } else { rdf(block, 0x10) };
+                        let rate = rdf(block, 0x14);
+                        use crate::goal::LookOp;
+                        let r = (|| -> Result<bool, String> {
+                            let ops = [LookOp::DirMap { dir: dir as u32 }, LookOp::Rate(rate), LookOp::Flags(flags as u32), LookOp::Timer(timer)];
+                            let mut first = None;
+                            for op in ops {
+                                if first == Some(false) {
+                                    break;
+                                }
+                                let mut look = h.ctl(s).unwrap().look.take().unwrap();
+                                let mut d = crate::goal::LiveDraws { rand: &mut || h.rand(), used: 0 };
+                                let r = crate::goal::look_call(&mut look, &k, 3, &op, &mut d);
+                                let ai = h.ctl(s).unwrap();
+                                ai.look_mode = Some(look.mode as u8);
+                                ai.look = Some(look);
+                                let r = r?;
+                                first.get_or_insert(r);
+                            }
+                            Ok(first.unwrap_or(false))
+                        })();
+                        match r {
+                            Ok(true) => block[0x18] |= 0x40,
+                            Ok(false) => {}
+                            Err(e) => h.ctl(s).unwrap().refuse(format!("ai::LOOKAT: SetLookDirW(AIL_EVENT): {e}")),
+                        }
+                    } else if ok {
                         let timer = if looking & 1 == 0 { 3.0 } else { rdf(block, 0x10) };
                         let rate = rdf(block, 0x14);
                         block[0x18] |= 0x40;
@@ -3076,7 +3131,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), flee: None, under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
+        Consts { glance: 0.0, cqb: None, look: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), flee: None, under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
     }
 
     #[test]
