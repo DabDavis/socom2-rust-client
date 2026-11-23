@@ -1163,7 +1163,6 @@ impl Scene {
             if let Some(ch) = self.chars.as_mut()
                 && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == x.play.child)
             {
-                self.pipe.settle();
                 x.play.pose(&mut s.0.seal);
                 if let Some(w) = self.world.as_mut() {
                     w.tree.children[x.play.child] = s.0.seal.node.clone();

@@ -659,7 +659,10 @@ impl Pipeline {
         if self.worker.is_some() {
             return;
         }
-        let gs = AssertSend(std::mem::replace(&mut self.gs, Gs::new()));
+        let mut stand_in = Gs::new();
+        // (read by callers between their calls: the stand-in answers as the GS would)
+        stand_in.rasterize = self.gs.rasterize;
+        let gs = AssertSend(std::mem::replace(&mut self.gs, stand_in));
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let state: Arc<(Mutex<(u64, f64)>, Condvar)> = Default::default();
         let st2 = state.clone();
@@ -765,14 +768,33 @@ impl Pipeline {
     /// kicks with their FIFO texture commands at their markers. The front end's frame
     /// (`CMenuState::Tick`) puts its own around it: [`Pipeline::fifo_load_phase0`] before, the
     /// 2D walks ([`Pipeline::feed_vif`], [`Pipeline::feed_path3`]) and [`Pipeline::swap`].
+    ///
+    /// In a threaded pipeline ([`Pipeline::set_threaded`]) these calls queue to the GS thread as
+    /// `world_frame` does, the frame ending at [`Pipeline::swap`]'s flip: RenderWorld waits until
+    /// the GS has finished all but the last frame sent (one frame in flight at most).
     pub fn render_world(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {
-        self.settle();
+        if self.queued() {
+            let w = self.worker.as_ref().unwrap();
+            w.wait_done(w.frames.saturating_sub(1));
+        }
         self.render_world_on(world, assets, matrix, hfov, regions)
+    }
+
+    /// The GS side of a mission call: in a threaded pipeline the GS thread started (if it is not
+    /// running) and true -- the call queues to it; else the GS settled here.
+    fn queued(&mut self) -> bool {
+        if self.threaded {
+            self.start_worker();
+            true
+        } else {
+            self.settle();
+            false
+        }
     }
 
     /// `thePipe.FIFO_Load(TexPhase[0] buffer)`: its packet through VIF1, the chain on PATH3.
     pub fn fifo_load_phase0(&mut self, assets: &Assets) -> FrameStats {
-        self.settle();
+        self.queued();
         let mut st = FrameStats::default();
         if let Some(b) = self.textures.phase_buf(0, 0) {
             self.fifo(TexCmd::Load(b), assets, &mut st, true);
@@ -783,7 +805,7 @@ impl Pipeline {
     /// FIFO_Load / FIFO_Signal of a phase's buffer (TexPhase[p][i]) outside RenderWorld: the
     /// HUD's (CCoreState::Tick).
     pub fn fifo_phase(&mut self, assets: &Assets, p: usize, i: usize, load: bool) -> FrameStats {
-        self.settle();
+        self.queued();
         let mut st = FrameStats::default();
         if let Some(b) = self.textures.phase_buf(p, i) {
             self.fifo(if load { TexCmd::Load(b) } else { TexCmd::Signal(b) }, assets, &mut st, true);
@@ -806,7 +828,7 @@ impl Pipeline {
 
     /// Words into VIF1 (a 2D kick's DMA tags' upper halves and their quadwords), on this thread.
     pub fn feed_vif(&mut self, words: &[u32]) -> FrameStats {
-        self.settle();
+        self.queued();
         let mut st = FrameStats::default();
         st.vif_words = words.len() as u64;
         self.feed(words, &mut st);
@@ -815,16 +837,22 @@ impl Pipeline {
 
     /// A load's GIF quadwords on PATH3 (`sceDmaSend` on the GIF channel), on this thread.
     pub fn feed_path3(&mut self, q: Vec<[u32; 4]>) {
-        self.settle();
+        self.queued();
         self.path3(q);
     }
 
     /// `zVid_Swap(flip, restore)`: the privileged registers and the restore's packets.
     pub fn swap(&mut self, flip: bool, restore: bool) {
-        self.settle();
+        let q = self.queued();
         let w = self.zvid.swap(flip, restore);
         let mut st = FrameStats::default();
         self.feed(&w, &mut st);
+        // a flip ends a threaded frame (the GS's time with it)
+        if q && flip {
+            let w = self.worker.as_mut().unwrap();
+            let _ = w.tx.send(Msg::EndFrame);
+            w.frames += 1;
+        }
     }
 
     fn render_world_on(&mut self, world: &World, assets: &Assets, matrix: &[f32; 16], hfov: f32, regions: u32) -> FrameStats {

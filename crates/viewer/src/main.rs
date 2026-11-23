@@ -839,7 +839,6 @@ impl Scene {
         if let Some(ch) = self.chars.as_mut()
             && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == p.child)
         {
-            self.pipe.settle();
             p.pose(&mut s.0.seal);
             w.tree.children[p.child] = s.0.seal.node.clone();
             for (k, m) in s.0.seal.palette().into_iter().enumerate() {
@@ -1037,7 +1036,6 @@ impl Scene {
                     self.pipe.fifo_phase(a, 14, 0, false);
                 }
             }
-            self.pipe.settle();
             let mut words: Vec<Vec<u32>> = vec![];
             let d = {
                 let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
