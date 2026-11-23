@@ -1094,6 +1094,15 @@ impl Ctl {
     /// ClearGoal), CAiSSuspended::OnSignal(0): StopThrottles(false) ([`Effect::StopThrottles`]), the node's m_active, its
     /// world matrix (`mtw`, the host's), the target-list bits kept; no script response (the base's 0); func_005F7470's
     /// words; then SetSnoozing's SetFlags(3, 0) and m_active. `None` refused.
+    /// Lane aibody25: CSealCtrlAi::PreTick's suspended arm (seal_ai.cpp 0x56DE10) returns early -- StateTick, the slices
+    /// widened (ai_slice0/1/4: not carried, their readers refuse), m_1060_bit11 (no ground probe), the answer
+    /// `!aiEnabled && data_0064FF90 (1) && the node's m_active` (the suspended state's first Tick turned the node off:
+    /// false) -- for an AI under AI_STATE_SUSPENDED that is awake or while the AI is switched off (a film's
+    /// SetAiEnabled(false)): no EventTick, no sensing, no states' frame, the body held as a dozing one's.
+    pub fn pretick_held(&self, ai_enabled: bool) -> bool {
+        self.refused.is_none() && self.stack.as_ref().is_some_and(|s| s.is(crate::stack::SUSPENDED)) && (!(self.asleep || self.snoozing) || !ai_enabled)
+    }
+
     pub fn push_suspended(&mut self, c: &Consts, on_top: Option<bool>, bits: Option<(i32, Option<bool>)>, mtw: Option<[f32; 16]>) -> Option<bool> {
         use crate::stack;
         if self.refused.is_some() {

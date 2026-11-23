@@ -169,7 +169,7 @@ impl Scene {
             let awake: Vec<usize> = (0..f.seals.len())
                 // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
                 // computed, its controller is not refused)
-                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none()))
+                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none() && !k.pretick_held(f.ai_enabled)))
                 .collect();
             // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
             // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
@@ -291,7 +291,8 @@ impl Scene {
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
             for j in 0..f.seals.len() {
                 if !awake.contains(&j) {
-                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing)) {
+                    // (lane aibody25) PreTick's suspended arm returns before EventTick
+                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
                         event_tick!(j);
                     }
                     continue;
@@ -978,7 +979,7 @@ impl Scene {
                 .collect()
         });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
-        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing)).collect());
+        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect());
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each

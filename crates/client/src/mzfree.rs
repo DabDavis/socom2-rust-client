@@ -1790,9 +1790,14 @@ impl Free {
             // lane aibody9: PreTick's first test -- AiStateIs(AI_STATE_SUSPENDED): StateTick (the suspended state's Tick)
             // before the doze's early return
             if k.stack.as_ref().is_some_and(|s| s.is(sim::stack::SUSPENDED)) {
+                let held = k.pretick_held(self.ai_enabled);
                 k.suspended_tick(dt);
-                if !(k.asleep || k.snoozing) {
-                    k.refused.get_or_insert("CSealCtrlAi::PreTick: a suspended AI awake (its slices' widening and early return) not written".into());
+                // (lane aibody25) awake, or the AI switched off: PreTick's early return (`Ctl::pretick_held`)
+                if held && k.refused.is_none() {
+                    if !navy {
+                        self.follow.outs.remove(&i);
+                    }
+                    continue;
                 }
             }
             if k.asleep || k.snoozing {
@@ -3712,7 +3717,9 @@ impl crate::mzanim::Mission {
             // (lane pplayer18) a film's SetAiEnabled (PlayCamera: false; CleanupCamera: true) on every AI SEAL
             // OPT-IN (PP18_AI_ENABLE=1): pushed, 26 of m51's controllers refuse at the pop (func_005F6350(3): the script's
             // stance saves) and 9 at their next PreTick (a suspended AI awake: not written) -- the AI's side to write first
-            if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").is_ok_and(|v| v == "1") {
+            // (lane aibody25) ON by default: the release's saves (`stance_bits`) and PreTick's suspended arm
+            // (`Ctl::pretick_held`) written; PP18_AI_ENABLE=0 the old (no freeze) as the control
+            if en != f.ai_enabled && !std::env::var("PP18_AI_ENABLE").is_ok_and(|v| v == "0") {
                 let r = &mut self.ps.rand;
                 f.set_ai_enabled(en, &mut || r.next());
             }
