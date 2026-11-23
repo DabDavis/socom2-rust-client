@@ -64,6 +64,8 @@ pub(crate) struct Hearing {
     pub helpme_time: Option<f32>,
     pub helpmes: u64,
     pub passes: u64,
+    /// (lane aibody11) func_00572240's takes from OnWeaponEvent: (census, the shooter's id, the round's distance)
+    pub alerts: Vec<(usize, u32, f32)>,
 }
 
 /// CPnt3D::DistToVector(a, b, &dist): beyond either end the distance to it (0), else to the line (1) -- the old bound's
@@ -162,6 +164,14 @@ impl crate::Scene {
             // (lane aibody10) each round's HandleIntersections: its impacts' noises, then MakeWeaponEventCallbacks(1) --
             // every SEAL's OnWeaponEvent in entity order (CSealCtrlAi's; the player's CSealCtrl does nothing)
             let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
+            // (lane aibody11) a shooter's GetTargetPosW: its spinehi through its node, the body as last posed
+            let mut spot_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            let bodies = &self.collide.bodies;
+            let mut spot = |c: usize| -> Result<[f32; 3], String> {
+                let vu0 = spot_vu0.as_mut().ok_or("the VU0 microcode")?;
+                let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
+                Ok(b.part_w(vu0, "spinehi")?.0)
+            };
             let player = live.ins.iter().position(|s| s.player);
             let mut pi = 0;
             for (ni, n) in noises.iter().enumerate() {
@@ -169,13 +179,13 @@ impl crate::Scene {
                     continue;
                 }
                 while pi < passes.len() && passes.get(pi + 1).is_some_and(|q| q.3 <= ni) {
-                    on_weapon_event(&mut h, f, live, &teams, player, clock, passes[pi])?;
+                    on_weapon_event(&mut h, f, live, &mut spot, &teams, player, clock, passes[pi])?;
                     pi += 1;
                 }
                 h.pool.create(ev(n, 0.1));
             }
             while pi < passes.len() {
-                on_weapon_event(&mut h, f, live, &teams, player, clock, passes[pi])?;
+                on_weapon_event(&mut h, f, live, &mut spot, &teams, player, clock, passes[pi])?;
                 pi += 1;
             }
             for (c, ty, dur, pos) in std::mem::take(&mut live.ai_events) {
@@ -368,18 +378,21 @@ impl crate::Scene {
 /// the PLAYER's round, the player's CSealCtrl::CreateAiEvent(AIE_HELPME, 0.5, 1500, false, the player's m_posW, the
 /// AI's id) -- its rate (GetEventRate: 5 s) on the player's m_event_time[9]; within its thip_range the alert
 /// (func_00572240 with 2 * (1 - d / thip) unless a grenade's or an explosive's -- the rounds here are bullets) and
-/// the shooter's target flagged 0x400: REFUSED, said -- m_underfire, m_724/m_730, ScaleRange and the group's Abort
-/// are not carried on the live controller (CAiSShotAt's push, `sim::shotat`, is not live).
+/// the shooter's target flagged 0x400 (lane aibody11: `Ctl::take_alert` -- m_underfire, m_724 the shooter's
+/// GetTargetPosW (spinehi through its node, the body as last posed), m_730, ScaleRange; the group's Abort refused; the
+/// SHOTAT push it leads to refuses in CSealCtrlAi::Tick, `Ctl::aware_tick`).
 fn on_weapon_event(
     h: &mut Hearing,
     f: &mut client::mzfree::Free,
-    live: &crate::tlist::Live,
+    live: &mut crate::tlist::Live,
+    spot: &mut dyn FnMut(usize) -> Result<[f32; 3], String>,
     teams: &[u32],
     player: Option<usize>,
     clock: f32,
     (shooter, from, to, _): (u32, [f32; 3], [f32; 3], usize),
 ) -> Result<(), String> {
     let st = live.census_of(shooter).and_then(|c| teams.get(c)).copied();
+    let k = f.ai_consts;
     for (j, c) in f.ctls.iter_mut().enumerate() {
         let Some(c) = c.as_mut() else { continue };
         if c.asleep || c.snoozing || !live.ins[j].alive {
@@ -419,10 +432,26 @@ fn on_weapon_event(
             }
         }
         if d < thip {
-            c.refused.get_or_insert(format!(
-                "OnWeaponEvent: a round passes {d:.1} from it, within its thip_range {thip}: func_00572240's alert (m_underfire, CAiSShotAt) not carried live"
-            ));
-            h.lost.entry(j).or_insert_with(|| "OnWeaponEvent's alert (func_00572240) not carried live".into());
+            // (lane aibody11) func_00572240(this, shooter, data_0064FDE0 * (1 - d / thip)) -- the rounds here are bullets
+            // (no grenade's or explosive's) -- then the shooter's entry in the AI's target list flagged 0x400
+            let r = (|| -> Result<(), String> {
+                let k = k.ok_or("func_00572240: the AI's constants not read")?;
+                let (_, _, scale) = k.under.ok_or("OnWeaponEvent: data_0064FDE0 not read")?;
+                let pos = spot(live.census_of(shooter).ok_or("GetTargetPosW: the shooter not in the census")?)?;
+                c.take_alert(&k, shooter, pos, scale * (1.0 - d / thip))
+            })();
+            match r {
+                Ok(()) => {
+                    h.alerts.push((j, shooter, d));
+                    if let Some(t) = live.lists.targets.get_mut(&live.seal_id(j)).and_then(|v| v.iter_mut().find(|t| t.id == shooter)) {
+                        t.flags |= 0x400;
+                    }
+                }
+                Err(e) => {
+                    c.refused.get_or_insert(format!("OnWeaponEvent (a round {d:.1} away, thip_range {thip}): {e}"));
+                    h.lost.entry(j).or_insert_with(|| format!("OnWeaponEvent's alert: {e}"));
+                }
+            }
         }
         h.passes += 1;
     }

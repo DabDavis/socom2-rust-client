@@ -1130,6 +1130,21 @@ impl Scene {
                 for (k, v) in &h.lost {
                     eprintln!("[ab5]   census {k} hearing refused: {v}");
                 }
+                // (lane aibody11) func_00572240's takes (census, shooter, distance) and each AI's m_underfire / m_courage
+                if !h.alerts.is_empty() {
+                    eprintln!(
+                        "[ab11] frame {}: under fire {} (last {:?}); m_underfire {:?}",
+                        x.play.player.frames,
+                        h.alerts.len(),
+                        &h.alerts[h.alerts.len().saturating_sub(6)..],
+                        self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f
+                            .ctls
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(j, k)| k.as_ref().filter(|k| k.underfire.value != 0.0).map(|k| (j, k.underfire.value, k.courage.map(|c| c.value))))
+                            .collect::<Vec<_>>())
+                    );
+                }
                 if let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) {
                     for (j, k) in f.ctls.iter().enumerate() {
                         if let Some(r) = k.as_ref().filter(|k| !k.asleep).and_then(|k| k.refused.as_ref()) {

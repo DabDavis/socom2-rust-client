@@ -74,6 +74,9 @@ pub struct Consts {
     /// lane aistate: data_0064FE48 (the fixed courage, 42: SetRange6F4 / func_00570D60 leave a courage of it alone) and
     /// data_00650030 (m_courage's DecayTick rate)
     pub courage: Option<(f32, f32)>,
+    /// lane aibody11: func_00572240's and Tick's under-fire data (data_0064FDD8, data_0064FDF0, data_0064FE48,
+    /// data_00650058) and data_0064FDE8 (Tick's SHOTAT push: m_underfire past it), data_0064FDE0 (OnWeaponEvent's scale)
+    pub under: Option<(crate::shotat::UnderK, f32, f32)>,
     /// lane aistate2: data_0064FE60, the difficulty table (`float [8][8]`, by data_0066AFD8: column 0 the follow's,
     /// 1, 3 target_delay's scale, 4 visual_sens's, 5 SetAiAware's -1 delay, 7 the view range's)
     pub difficulty_table: Option<[[f32; 8]; 8]>,
@@ -131,6 +134,10 @@ impl Consts {
             courage: (|| {
                 let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
                 Some((f(0x0064_FE48)?, f(0x0065_0030)?))
+            })(),
+            under: (|| {
+                let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                Some((crate::shotat::UnderK::new(zsealetc)?, f(0x0064_FDE8)?, f(0x0064_FDE0)?))
             })(),
             difficulty_table: (|| {
                 let b = zsealetc.at(0x0064_FE60, 256)?;
@@ -394,6 +401,11 @@ pub struct Ctl {
     pub view: Option<crate::sense::View>,
     /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
     pub courage: Option<crate::aware::Decay>,
+    /// lane aibody11: m_underfire (the CAiDecay at 0x718: the constructor's and InitAiBrain's zeros), m_724 (the last
+    /// alert's GetTargetPosW) and m_730 (its id; None the invalid id) -- func_00572240's words
+    pub underfire: crate::aware::Decay,
+    pub m724: [f32; 3],
+    pub m730: Option<u32>,
     /// lane aistate2: the body's anim set moved off the one it was made with (m_530, func_0058C600's bind) -- an
     /// ai::SETANIMSET's func_0058C4B0 ran on it (it may rewrite m_530 too, seal_tasks.cpp's keep): the script's pop
     /// then rebinds a set this side does not know, and refuses
@@ -534,6 +546,9 @@ impl Default for Ctl {
             aware: Default::default(),
             ai_params: None,
             courage: None,
+            underfire: Default::default(),
+            m724: [0.0; 3],
+            m730: None,
             animset_moved: false,
             m_768: 1.0,
             speed: 1.0,
@@ -615,6 +630,27 @@ impl Ctl {
         Ok(self.goal.kind > 4)
     }
 
+    /// Lane aibody11: func_00572240 (OVL2 0x572240) with an alert entity: the amount (0: data_0064FDD8) added to
+    /// m_underfire's value, m_724 the alert's GetTargetPosW (`pos`, the caller's), m_730 its id, ScaleRange(data_0064FDF0)
+    /// on m_courage unless it holds the fixed courage, then the group's Abort (GetGroup: an AI in a group -- CAiGroup::Abort
+    /// is not written, refused; InGroup not known, refused).
+    pub fn take_alert(&mut self, c: &Consts, id: u32, pos: [f32; 3], amount: f32) -> Result<(), String> {
+        let (uk, _, _) = c.under.ok_or("func_00572240: the under-fire data not read")?;
+        let k = self.courage.as_mut().ok_or("func_00572240's ScaleRange: m_courage not set up (InitAiBrain)")?;
+        // `shotat::take` (held to the records' Uf lines by aiattack_record) on the controller's words
+        let mut u = crate::shotat::UnderFire { underfire: self.underfire, pos: self.m724, shooter: self.m730, courage: k.value };
+        crate::shotat::take(&mut u, &uk, Some((id, pos)), amount);
+        self.underfire = u.underfire;
+        self.m724 = u.pos;
+        self.m730 = u.shooter;
+        k.value = u.courage;
+        match self.group {
+            Some(false) => Ok(()),
+            Some(true) => Err("func_00572240: the AI's group's Abort (CAiGroup::Abort) not written".into()),
+            None => Err("func_00572240: InGroup not known (GetGroup's Abort)".into()),
+        }
+    }
+
     /// Lane aistate: CSealCtrlAi::Tick's alertness part (after PreTick's StateTick read the band): m_awareTimer's
     /// SetAiAware(m_awarePending, 0, 0) when it runs out, DecayTick(&m_aware, m_aiParams.aware_decay, dT),
     /// Saturate01, and at the Tick's end `m_5c8 += dT`. `who`: SetAiAware's guards (asleep with bit 15, alive).
@@ -622,10 +658,22 @@ impl Ctl {
         let Some(p) = self.ai_params else {
             return Err("CSealCtrlAi::Tick: m_aiParams not read (the entry's and type's ai_params)".into());
         };
+        // (lane aibody11) after func_00561B90: m_underfire past data_0064FDE8 and SHOTAT not on top -- PushAiState(SHOTAT, 0)
+        // (its m_5c m_724, the order sound 13), or, refused, SetAiAware(DIRECTION, m_724) and the words cleared
+        let (uk, push_at, _) = c.under.ok_or("CSealCtrlAi::Tick: the under-fire data (data_0064FDD8..) not read")?;
+        if !(self.underfire.value <= push_at) && self.stack.as_ref().is_none_or(|st| st.top() != 19) {
+            return Err(format!(
+                "CSealCtrlAi::Tick: m_underfire {} past data_0064FDE8 ({push_at}): PushAiState(AI_STATE_SHOTAT) on the live controller (sim::shotat's state, its Host) not written",
+                self.underfire.value
+            ));
+        }
         self.aware.tick(who, p.aware_decay, dt, navyseal);
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
         }
+        // (lane aibody11) DecayTick(&m_underfire, data_00650058, dT) -- m_visrange, m_audiofactor, m_dicipline and
+        // m_targetThreat's between it and m_courage's are other words
+        self.underfire.tick(uk.rate, dt);
         // AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0): a change sets the valve and takes the
         // band's weapon kind -- band 0 func_005604C0 (func_005605A0(m_weapon_kind): the kind kept), band 1
         // func_005604D0(4) (suspicious), bands 2-4 func_005604D0(5) (ready); CSndInstance::AwarenessUpgrade on a rise is
@@ -2828,7 +2876,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
     }
 
     #[test]
@@ -2952,6 +3000,25 @@ mod ai6_tests {
         k.weapon_kind_kept = Some(4);
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!((k.alert_band, k.weapon), (0, 3));
+    }
+
+    /// Lane aibody11: func_00572240 on the controller (m_underfire, m_724/m_730, ScaleRange, the group's Abort refused)
+    /// and CSealCtrlAi::Tick's under-fire part: DecayTick(-0.15) below data_0064FDE8, the SHOTAT push refused past it.
+    #[test]
+    fn under_fire_take_and_tick() {
+        let c = consts();
+        let who = crate::aware::Who { asleep15: false, alive: true };
+        let mut k = Ctl { group: None, ..Default::default() };
+        k.init_params(&c, gamez::chars::AiParams { aware_decay: -0.25, courage: 0.3, ..Default::default() });
+        assert!(k.take_alert(&c, 2, [1.0, 2.0, 3.0], 1.0).is_err_and(|e| e.contains("InGroup")));
+        let mut k = Ctl { group: Some(false), ..Default::default() };
+        k.init_params(&c, gamez::chars::AiParams { aware_decay: -0.25, courage: 0.3, ..Default::default() });
+        k.take_alert(&c, 2, [1.0, 2.0, 3.0], 1.0).unwrap();
+        assert_eq!((k.underfire.value, k.m724, k.m730, k.courage.unwrap().value), (1.0, [1.0, 2.0, 3.0], Some(2), 0.3 * 0.9));
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!(k.underfire.value, 1.0 + 0.015 * (0.0 - 1.0));
+        k.take_alert(&c, 2, [1.0, 2.0, 3.0], 0.0).unwrap();
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("SHOTAT")));
     }
 
     /// Lane aigoto2: a host of one AI SEAL with stance words (m_stance, m_stance_asked, m_aibit2) and a stream.
