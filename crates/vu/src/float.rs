@@ -405,26 +405,62 @@ pub mod hw {
         f4([super::clamp(u), 0, 0, 0])
     }
 
+    /// (lane vujit4) Whether any lane of the operands has exponent 255 (`f4` would clamp it): one test for
+    /// all of an op's operands, the common case none.
+    #[inline(always)]
+    fn any_big<const N: usize>(us: [[u32; 4]; N]) -> bool {
+        // SAFETY: SSE2 integer ops on 16 plain bytes
+        unsafe {
+            let mut m = _mm_setzero_si128();
+            for u in us {
+                let u = std::mem::transmute::<[u32; 4], __m128i>(u);
+                let mag = _mm_and_si128(u, _mm_set1_epi32(0x7FFF_FFFF));
+                m = _mm_or_si128(m, _mm_cmpgt_epi32(mag, _mm_set1_epi32(FMAX as i32)));
+            }
+            _mm_movemask_epi8(m) != 0
+        }
+    }
+    #[inline(always)]
+    fn raw(u: [u32; 4]) -> __m128 {
+        // SAFETY: 16 plain bytes either way
+        unsafe { std::mem::transmute::<[u32; 4], __m128>(u) }
+    }
+
     #[inline(always)]
     pub fn add4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        if !any_big([a, b]) {
+            return out(op!("addps", raw(a), raw(b)));
+        }
         out(op!("addps", f4(a), f4(b)))
     }
     #[inline(always)]
     pub fn sub4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        if !any_big([a, b]) {
+            return out(op!("subps", raw(a), raw(b)));
+        }
         out(op!("subps", f4(a), f4(b)))
     }
     #[inline(always)]
     pub fn mul4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        if !any_big([a, b]) {
+            return out(op!("mulps", raw(a), raw(b)));
+        }
         out(op!("mulps", f4(a), f4(b)))
     }
     /// `f_add(acc, f_mul(a, b))` lane by lane (the product, never exponent 255 toward zero, is
     /// clamped as `F()` would leave it: unchanged).
     #[inline(always)]
     pub fn madd4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        if !any_big([acc, a, b]) {
+            return out(op!("addps", raw(acc), op!("mulps", raw(a), raw(b))));
+        }
         out(op!("addps", f4(acc), op!("mulps", f4(a), f4(b))))
     }
     #[inline(always)]
     pub fn msub4(acc: [u32; 4], a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+        if !any_big([acc, a, b]) {
+            return out(op!("subps", raw(acc), op!("mulps", raw(a), raw(b))));
+        }
         out(op!("subps", f4(acc), op!("mulps", f4(a), f4(b))))
     }
     #[inline(always)]

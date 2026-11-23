@@ -89,11 +89,28 @@ fn uwrite<const MAC: bool, const W: u8>(cx: &mut Ctx, t: &Ti, out: [u32; 4]) {
         };
         cx.r.nmac += 1;
     }
-    if W == UW_ACC {
+    if W == UW_ACCF {
+        cx.st.acc = out;
+    } else if W == UW_VFF {
+        cx.st.vf[t.m.g as usize & 31] = out;
+    } else if W == UW_ACC {
         cx.st.acc = sel4(&t.lanes, out, cx.st.acc);
     } else if W == UW_VF {
         let k = t.m.g as usize & 31;
         cx.st.vf[k] = sel4(&t.lanes, out, cx.st.vf[k]);
+    }
+}
+
+/// (lane vujit4) `UW_ACC` / `UW_VF` with every lane in the dest (xyzw): the result stored whole, no select.
+const UW_ACCF: u8 = 3;
+const UW_VFF: u8 = 4;
+/// The write kind with the dest's lanes folded in (an undeferred write of all four: the `F` forms).
+#[inline]
+fn full_w(w: u8, e: u8, def: bool) -> u8 {
+    match (w, e & 15, def) {
+        (UW_ACC, 15, false) => UW_ACCF,
+        (UW_VF, 15, false) => UW_VFF,
+        _ => w,
     }
 }
 
@@ -148,6 +165,28 @@ fn ucvt<const CV: u8, const W: u8, const DEF: bool>(cx: &mut Ctx, t: &Ti) {
     }
 }
 
+/// (lane vujit4) M_UOUTER: OPMULA (`MSUB` false) / OPMSUB, `exec`'s outer arm -- x, y, z of the dest (w left 0), the
+/// scalar hardware ops, MAC as every FMAC op's.
+fn outer<const MSUB: bool, const W: u8, const DEF: bool>(cx: &mut Ctx, t: &Ti) {
+    const IDX: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+    let a = cx.st.vf[t.m.a as usize & 31];
+    let b = cx.st.vf[t.m.b as usize & 31];
+    let acc = cx.st.acc;
+    let d = t.m.e as u32;
+    let mut out = [0u32; 4];
+    for c in 0..3 {
+        if d & (8 >> c) != 0 {
+            let p = fh::mul(a[IDX[c][0]], b[IDX[c][1]]);
+            out[c] = if MSUB { fh::sub(acc[c], p) } else { p };
+        }
+    }
+    if DEF {
+        cx.pend = (out, true);
+    } else {
+        uwrite::<true, W>(cx, t, out);
+    }
+}
+
 fn uwrite_pend<const W: u8>(cx: &mut Ctx, t: &Ti) {
     let (out, mac) = cx.pend;
     if mac {
@@ -182,6 +221,17 @@ fn hist(cx: &mut Ctx, t: &Ti) {
 fn lq(cx: &mut Ctx, t: &Ti) {
     let v = m4(cx.mem, qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm));
     vfw(cx, t, t.m.b as usize, v);
+}
+/// (lane vujit4) `lq` / `sq` with every lane in the dest: the quadword moved whole.
+fn lq_f(cx: &mut Ctx, t: &Ti) {
+    let v = m4(cx.mem, qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm));
+    cx.st.vf[t.m.b as usize & 31] = v;
+}
+fn sq_f(cx: &mut Ctx, t: &Ti) {
+    let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    let v = cx.st.vf[t.m.b as usize & 31];
+    let q: &mut [u32; 4] = (&mut cx.mem[a..a + 4]).try_into().unwrap();
+    *q = v;
 }
 fn sq(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
@@ -358,6 +408,8 @@ macro_rules! pick_w {
             (UW_ACC, true) => $f::<$($c,)* UW_ACC, true> as H,
             (UW_VF, false) => $f::<$($c,)* UW_VF, false> as H,
             (UW_VF, true) => $f::<$($c,)* UW_VF, true> as H,
+            (UW_ACCF, _) => $f::<$($c,)* UW_ACCF, false> as H,
+            (UW_VFF, _) => $f::<$($c,)* UW_VFF, false> as H,
             (_, false) => $f::<$($c,)* UW_NONE, false> as H,
             (_, true) => $f::<$($c,)* UW_NONE, true> as H,
         }
@@ -386,18 +438,21 @@ macro_rules! save {
 fn handler(m: &Mop) -> H {
     let def = m.imm != 0;
     let s = m.g != 0; // a VI-writing Mop keeps its old value for the branch
+    let fw = full_w(m.f, m.e, def);
     match m.kind {
         M_PAIR => pair,
         M_EVQ => evq,
         M_EVP => evp,
         M_HIST => hist,
-        M_UADD => pick_up!(OP_ADD, m.c, m.f, def),
-        M_USUB => pick_up!(OP_SUB, m.c, m.f, def),
-        M_UMUL => pick_up!(OP_MUL, m.c, m.f, def),
-        M_UMADD => pick_up!(OP_MADD, m.c, m.f, def),
-        M_UMSUB => pick_up!(OP_MSUB, m.c, m.f, def),
-        M_UMAX => pick_up!(OP_MAX, m.c, m.f, def),
-        M_UMINI => pick_up!(OP_MINI, m.c, m.f, def),
+        M_UADD => pick_up!(OP_ADD, m.c, fw, def),
+        M_USUB => pick_up!(OP_SUB, m.c, fw, def),
+        M_UMUL => pick_up!(OP_MUL, m.c, fw, def),
+        M_UMADD => pick_up!(OP_MADD, m.c, fw, def),
+        M_UMSUB => pick_up!(OP_MSUB, m.c, fw, def),
+        M_UMAX => pick_up!(OP_MAX, m.c, fw, def),
+        M_UMINI => pick_up!(OP_MINI, m.c, fw, def),
+        M_LQ if m.e & 15 == 15 => lq_f,
+        M_SQ if m.e & 15 == 15 => sq_f,
         M_LQ => lq,
         M_SQ => sq,
         M_LQI => save!(lqi, s),
@@ -419,12 +474,16 @@ fn handler(m: &Mop) -> H {
         M_XGKICK => xgkick,
         M_DIV => div,
         M_LOI => loi,
+        M_UOUTER if m.c == U_OPMULA => pick_w!(outer, false; fw, def),
+        M_UOUTER => pick_w!(outer, true; fw, def),
         M_UCVT => match m.b {
-            U_ABS => pick_w!(ucvt, U_ABS; m.f, def),
-            U_FTOI => pick_w!(ucvt, U_FTOI; m.f, def),
-            _ => pick_w!(ucvt, U_ITOF; m.f, def),
+            U_ABS => pick_w!(ucvt, U_ABS; fw, def),
+            U_FTOI => pick_w!(ucvt, U_FTOI; fw, def),
+            _ => pick_w!(ucvt, U_ITOF; fw, def),
         },
-        M_UWRITE => match m.f {
+        M_UWRITE => match full_w(m.f, m.e, false) {
+            UW_ACCF => uwrite_pend::<UW_ACCF>,
+            UW_VFF => uwrite_pend::<UW_VFF>,
             UW_ACC => uwrite_pend::<UW_ACC>,
             UW_VF => uwrite_pend::<UW_VF>,
             _ => uwrite_pend::<UW_NONE>,
