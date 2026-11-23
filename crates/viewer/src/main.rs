@@ -3208,6 +3208,7 @@ fn main() {
             // compared at the end
             let padrec = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(|d| padrec::PadRec::read(std::path::Path::new(d)).unwrap_or_else(|e| panic!("[padrec] {e}")));
             let mut rec_hits: Vec<padrec::Hit> = vec![];
+            let mut rec_parted = 0u32;
             let mut rec_ran = 0u32;
             let mut ms_agreed = true;
             let mut pos_parted = false;
@@ -3527,6 +3528,22 @@ fn main() {
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    // (lane pplayer18) its velW, quat and PreTick throttles the same, each part's first frame said
+                    {
+                        let f = &r.frames[k as usize];
+                        let ours_thr = p.player.ctrl.throttle.map(f32::to_bits);
+                        let parts: [(&str, bool); 3] = [
+                            ("velW", f.vel.is_some_and(|v| v != p.player.vel_w.map(f32::to_bits))),
+                            ("quat", f.quat.is_some_and(|q| q != p.player.quat.0.map(f32::to_bits))),
+                            ("thr", f.thr.is_some_and(|t| t != ours_thr)),
+                        ];
+                        for (i, (n, d)) in parts.iter().enumerate() {
+                            if *d && rec_parted & (1 << i) == 0 {
+                                rec_parted |= 1 << i;
+                                eprintln!("[padrec] frame {k}: the player's {n} parts from the record's (thr ours {:?} rec {:?}; velW ours {:?})", p.player.ctrl.throttle, f.thr.map(|t| t.map(f32::from_bits)), p.player.vel_w);
+                            }
+                        }
+                    }
                     // the player's place against the record's (its bits): the first frame they part said
                     if !pos_parted
                         && let Some(rp) = r.frames[k as usize].pos

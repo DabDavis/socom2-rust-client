@@ -14,6 +14,10 @@ pub struct Frame {
     pub ms: Option<i32>,
     /// the player's place after the frame (`[sim] S <the player's id>`: its bits)
     pub pos: Option<[u32; 3]>,
+    /// (lane pplayer18) its velW and quat from the same line, and the throttles after its PreTick (`[sim] a .. thr`)
+    pub vel: Option<[u32; 3]>,
+    pub quat: Option<[u32; 4]>,
+    pub thr: Option<[u32; 4]>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -24,6 +28,7 @@ pub struct PadRec {
     /// zVid.frameNumber at the first frame (the AIs' EventTick parity: `SOCOM_FRAME0`)
     pub frame0: u32,
     pub hits: Vec<Hit>,
+    pending_thr: Option<[u32; 4]>,
 }
 
 fn hexf(s: &str) -> Option<f32> {
@@ -34,7 +39,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![] };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], pending_thr: None };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -68,7 +73,7 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take() });
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
                 let t: Vec<&str> = x.split_whitespace().collect();
@@ -78,6 +83,17 @@ impl PadRec {
                 {
                     let g = |k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
                     f.pos = (|| Some([g(1)?, g(2)?, g(3)?]))();
+                    let at = |w: &str| t.iter().position(|x| *x == w);
+                    let h = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
+                    f.vel = at("velW").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?]));
+                    f.quat = at("quat").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?, h(i, 4)?]));
+                }
+            } else if let Some(x) = l.strip_prefix("[sim] a ") {
+                // (the player's: the frame's first a line, the I line after it)
+                let t: Vec<&str> = x.split_whitespace().collect();
+                if let Some(i) = t.iter().position(|w| *w == "thr") {
+                    let h = |k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
+                    pr.pending_thr = (|| Some([h(1)?, h(2)?, h(3)?, h(4)?]))();
                 }
             } else if let Some(x) = l.strip_prefix("[cb] H ") {
                 let t: Vec<&str> = x.split_whitespace().collect();

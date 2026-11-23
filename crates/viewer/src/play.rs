@@ -494,6 +494,17 @@ impl Play {
     fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
         match r {
             Ok(o) => {
+                // (lane pplayer18) PP18_SNAP=FROM:TO: the tick's a / b snapshots and the top's tfrac (hex), a DEBUG print
+                if let Some((f0, f1)) = std::env::var("PP18_SNAP").ok().and_then(|v| {
+                    let (a, b) = v.split_once(':')?;
+                    Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+                }) && (f0..=f1).contains(&self.ticks)
+                {
+                    let hx = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
+                    let sn = |s: &Option<sim::play::Snap>| s.as_ref().map(|s| format!("velM {} velW {} sthr {}", hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)));
+                    let top = self.player.body.stack.top().map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
+                    eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), top, self.tick_dt.unwrap_or(0.0).to_bits());
+                }
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
                 if let Some(d) = o.down_chars.clone() {
