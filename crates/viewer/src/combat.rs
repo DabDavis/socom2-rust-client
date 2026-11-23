@@ -733,7 +733,10 @@ impl Combat {
             }
         }
         if unknown > 0 {
-            self.refuse("the AI's sighting of the player (lane aibody2's seen flags: not landed): no AI attack");
+            // (lane aibody24) the sightings are computed (lane aibody3's ray frame: pplayer16's window run has Road3 see the
+            // player at frame 26 and fire from 36); None is an AI whose sightings stopped -- `Live::sight_lost`, its
+            // controller or a sighting input refused (said once by [ab5]/[sn4]) -- and only that AI's attack is not run
+            self.refuse("an AI's sightings of the player stopped (Live::sight_lost: its controller or a sighting input refused, [ab5]/[sn4]): its attack not run");
         }
     }
 

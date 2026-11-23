@@ -485,12 +485,16 @@ impl Scene {
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
                 let group = k.group;
-                let params = s.ai_params;
+                // (lane aibody24) the AI's m_aiParams as InitAiBrain leaves them (the difficulty's columns: visual_sens x
+                // column 4 -- 0.95 on m51, the records' sens 0x1.e66666p-2 = 0.475 grouped -- visual_range x column 7; a
+                // Navy SEAL's 1.25 + 0.1 x difficulty): the controller's, not the seal's merged ones. AB24_RAWSENS=1 the
+                // control (the merged params, 0.5: differs from every record's enemy sens)
+                let params = if std::env::var_os("AB24_RAWSENS").is_some() { s.ai_params } else { k.view.and(k.ai_params) };
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let world = self.world.as_ref();
                 let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
                     let (vision, cs) = sightk.ok_or("SensorTick's constants or the mission's vision not read")?;
-                    let p = params.ok_or("the AI's m_aiParams not read")?;
+                    let p = params.ok_or("the AI's m_aiParams (InitAiBrain's, the difficulty table) not read")?;
                     let grouped = group.ok_or("InGroup not known (visual_sens halved in a group)")?;
                     let tb = body(t).ok_or("the target's body not posed")?;
                     let maps = maps.ok_or("no AI maps")?;
