@@ -151,10 +151,8 @@ impl Scene {
             }
             f.scan_side = self.ovl.zsealetc.at(0x0065_0DD0, 4).map_or(f32::NAN, |b| f32::from_le_bytes(b.try_into().unwrap()));
             for (i, s) in f.seals.iter().enumerate() {
-                // (a Navy SEAL's look is its follow's: not carried here)
-                if s.team & 2 != 0 {
-                    continue;
-                }
+                // (lane aibody18) a Navy SEAL's too: InitAiBrain runs for team 2 as for any AI (its follow's SetHideLook,
+                // PreTick's target look, EventTick's look and ScanTick write the same words)
                 if let (Some(Some(k)), Some(Ok(l))) = (f.ctls.get_mut(i), self.ai_brain.get(&s.name)) {
                     k.look = Some(*l);
                     k.look_mode = Some(l.mode as u8);

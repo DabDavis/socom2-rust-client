@@ -331,6 +331,20 @@ pub fn hide_look(m6c: u32, look_mode: i32, team: u32, master_ai: bool) -> Result
     Err("SetHideLook toward an AI master's hold (its state not traced)")
 }
 
+/// Lane aibody18: SetHideLook's write on a player master's follower, on the controller's carried look words
+/// (`crate::goal::Look`): `SetLookDirW(AIL_NORMAL, dir)` -- the map direction func_00559580 gave -- (its
+/// SetDefaultLookParams draws when the look's kind changes, on `d`), then on true `ModifyLookFlags(5, 0)`. The
+/// caller asks LookAllowed(AIL_NORMAL) first (`AIL_NORMAL >= look.mode`) and sets the follow's m_6c bit 1 on true.
+/// Held by tests/follow_look_record.rs (each Navy SEAL's `l D 0` + `l M -2 5 0` pair of the meets).
+pub fn hide_look_set(l: &mut crate::goal::Look, k: &crate::goal::LookConsts, dir: u32, d: &mut dyn crate::goal::DrawSrc) -> Result<bool, &'static str> {
+    use crate::goal::LookOp;
+    let set = crate::goal::look_call(l, k, AIL_NORMAL, &LookOp::DirMap { dir }, d)?;
+    if set {
+        crate::goal::look_call(l, k, -1, &LookOp::Modify { set: 5, clear: 0 }, d)?;
+    }
+    Ok(set)
+}
+
 /// `CSealCtrlAi::CreepTick`'s entry: with neither goal valid the throttles are stopped (StopThrottles(false):
 /// the goals and the throttles 0) and nothing else runs.
 pub fn creep_stops(goal_pos_valid: bool, goal_dir_valid: bool) -> bool {

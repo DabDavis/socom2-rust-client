@@ -745,8 +745,9 @@ impl Scene {
                 Ok(mut play) => {
                     eprintln!("[ai9] {nm}: its body made {} (census {idx}, child {child})", if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" });
                     // (lane ai28) an enemy's m_look as CZSealBody's constructor makes it (CLook::CLook: straight ahead, done)
-                    // -- its controller's ScanTick writes it from here on (a Navy SEAL's look stays the follow's)
-                    if enemy && std::env::var_os("AI28_NOLOOK").is_none() {
+                    // -- its controller's ScanTick writes it from here on (lane aibody18: a Navy SEAL's too -- its controller
+                    // is CSealCtrlAi, its Tick's ScanTick the same)
+                    if std::env::var_os("AI28_NOLOOK").is_none() {
                         play.player.ai_look = Some(sim::pose::LookState::new());
                     }
                     if let Some(b) = self.ai_bodies.as_mut() {
@@ -1389,8 +1390,8 @@ impl Scene {
                 // the AIs whose hearing is refused
                 let h = &self.hear;
                 eprintln!(
-                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, player footstep exact {} bounded {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
-                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.foot_exact, h.foot_bound, h.passes, h.helpmes,
+                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {} (their looks {}), player footstep exact {} bounded {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
+                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.event_looks, h.foot_exact, h.foot_bound, h.passes, h.helpmes,
                     &h.reacted[h.reacted.len().saturating_sub(12)..], h.lost.len(),
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value))).collect::<Vec<_>>())
                 );
@@ -1455,7 +1456,7 @@ impl Scene {
         let Some(f) = m.free.as_mut() else { return };
         let Some(sk) = f.scan else { return };
         let dt = 1.0f32 / 60.0;
-        for x in fl.iter_mut().filter(|x| x.refused.is_none() && x.enemy) {
+        for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
             let i = x.idx;
             let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
             if k.refused.is_some() || k.asleep || k.snoozing || k.look.is_none() || !x.play.player.body.alive {

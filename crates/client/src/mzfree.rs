@@ -1789,7 +1789,8 @@ impl Free {
             // (lane ai28) carried: PreTick's look at its own target (CAiTarget::Tick's answer as the view has it): lost
             // unless valid and held or seen within 5 s; else SetLookPosW(7) at the entity's place while held or seen within
             // 2 s, its last known place after; lost, ClearLook(7). Its draws on the game's stream.
-            if !navy {
+            // (lane aibody18) a Navy SEAL's too: its look words carried from InitAiBrain (team 2 as any AI)
+            {
                 match (k.look.is_some(), self.scan.as_ref(), self.views.get(i)) {
                     (true, Some(sk), Some(Ok(v))) => {
                         let at = self.follow.bodies.get(&i).map(|b| b.pos);
@@ -1890,12 +1891,13 @@ impl Free {
                         Some((a, k.follow_cells)),
                         dt,
                         rand,
+                        k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)),
                     ) {
                         k.refused.get_or_insert(e);
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand) {
+                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look))) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -2679,6 +2681,7 @@ fn follow_frame(
     ai_master: Option<(AiMaster, Option<[i32; 2]>)>,
     dt: f32,
     rand: &mut dyn FnMut() -> i32,
+    look: Option<(&mut sim::goal::Look, &sim::goal::LookConsts)>,
 ) -> Result<(), String> {
     let maps = maps.ok_or("the follow: no AI maps")?;
     let fc = f.consts.clone().ok_or("the follow's tunings (OVL2) not read")?;
@@ -2805,7 +2808,7 @@ fn follow_frame(
         None => &mut f.snake,
         Some((a, _)) => &mut f.ai_masters.get_mut(&a.idx).ok_or("the AI master's words not made")?.snake,
     };
-    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt);
+    let r = sim::followai::frame(&c, maps, fo, snake, body, &m, seals[i].team, &occupied, &al, rand, dt, look);
     match r {
         Ok(o) => {
             f.outs.insert(i, o);

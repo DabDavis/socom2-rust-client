@@ -63,6 +63,8 @@ pub(crate) struct Hearing {
     pub taken: std::collections::BTreeMap<u8, u64>,
     pub awares: u64,
     pub owns: u64,
+    /// (lane aibody18) EventTick's SetLookPosW(5) on a carried look
+    pub event_looks: u64,
     /// (lane aibody5) HandleEvent's draws this frame
     pub drew: u32,
     /// (lane aibody14) this frame's walks' inputs as the pool's part left them: zVid.frameNumber, dT, func_005750D0(6)
@@ -344,6 +346,8 @@ pub(crate) fn hear_ai(
                 (id, r)
             })
             .collect();
+        // EventTick's `held`: func_0060A850(m_67c) and m_6a8's 0x200
+        let held = gone.is_some_and(|g| g.0);
         let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0, comrades };
         let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
         let mut unwritten: Option<String> = None;
@@ -436,11 +440,34 @@ pub(crate) fn hear_ai(
                 break;
             }
         }
-        // EventTick's look: awake, the target not held, the own event lasting -- SetLookPosW(5) (a follower's look
-        // is its follow frame's: refused; a terrorist's look is not followed here)
+        // EventTick's look: awake, the target not held, the own event lasting (not Expired) -- SetLookPosW(5) at the
+        // own event's place. (lane aibody18) On the carried look words (any AI's, the Navy's included: InitAiBrain's
+        // look carried for team 2), its SetDefaultLookParams draws on the pass's stream; an AI whose look is not
+        // carried keeps no look (a Navy SEAL's is refused: its follow reads the look mode)
         let own = h.own[&j];
-        if awake && navy && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
-            h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)) over the follow's look".into());
+        if awake && !held && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
+            match (c.look.is_some(), f.scan.as_ref()) {
+                (true, Some(sk)) => {
+                    let op = sim::goal::LookOp::Pos { pos: own.2, at: ai.pos };
+                    let rand = &mut *w.rand;
+                    let mut rd = || rand.next();
+                    match c.look_call(&sk.look, 5, &op, &mut rd) {
+                        Ok(_) => {
+                            h.event_looks += 1;
+                            c.look_mode = c.look.map(|l| l.mode as u8);
+                        }
+                        Err(e) => {
+                            c.look = None;
+                            c.look_mode = None;
+                            h.lost.insert(j, format!("hearing: EventTick's SetLookPosW(5): {e}"));
+                        }
+                    }
+                }
+                _ if navy => {
+                    h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)): the look words not carried".into());
+                }
+                _ => {}
+            }
         }
     }
 

@@ -207,6 +207,10 @@ struct Ops<'a, 'w> {
     /// lane aigoto2: the follower a Navy SEAL (GetDefaultRouteType: PATH_DEFAULT; an enemy's the basic planner,
     /// m_restrained the constructor's false)
     navy: bool,
+    /// lane aibody18: the controller's carried look words and the look's constants (`None`: not carried -- the look
+    /// mode taken as the creation's 0 and nothing written, as before), and the game's stream for their draws
+    ctl_look: Option<(&'a mut crate::goal::Look, &'a crate::goal::LookConsts)>,
+    rand: &'a mut dyn FnMut() -> i32,
 }
 
 impl followtick::PathOps for Ops<'_, '_> {
@@ -299,11 +303,23 @@ impl followtick::PathOps for Ops<'_, '_> {
                 None => Err("SetHideLook: the AI master's top state not known"),
             };
         }
+        // (lane aibody18) LookAllowed(AIL_NORMAL) on the carried look mode: a look of a higher mode holds -- nothing set
+        if let Some((l, _)) = self.ctl_look.as_ref()
+            && !(crate::follow::AIL_NORMAL >= l.mode as i32)
+        {
+            return Ok(false);
+        }
         let unit = self.unit.ok_or("SetHideLook: the follower's squad (GetMyLookDir) not given")?;
         let d = crate::hide::my_look_dir(&unit, fdir);
         match crate::hide::best_dir(self.w.maps, self.here, Some(d), 0x40000, 10, self.hide.order, self.hide.slack)? {
             Some((dir, _, _)) => {
                 *self.look = Some(dir);
+                // (lane aibody18) SetLookDirW(AIL_NORMAL, dir) and ModifyLookFlags(5, 0) on the carried words, the
+                // SetDefaultLookParams draws on the game's stream (`follow::hide_look_set`, tests/follow_look_record.rs)
+                if let Some((l, k)) = self.ctl_look.as_mut() {
+                    let mut ld = crate::goal::LiveDraws { rand: &mut *self.rand, used: 0 };
+                    return crate::follow::hide_look_set(l, k, dir, &mut ld);
+                }
                 Ok(true)
             }
             None => Err("SetHideLook: func_00559580 on no map (the direction 0 answered)"),
@@ -617,6 +633,7 @@ pub fn frame(
     al: &AlertIn,
     rand: &mut dyn FnMut() -> i32,
     dt: f32,
+    ctl_look: Option<(&mut crate::goal::Look, &crate::goal::LookConsts)>,
 ) -> Result<Out, String> {
     // lane aigoto2: CheckMaster's flag 8 -- a Navy SEAL behind an AI master asks ClosingIn(m_master) (not written);
     // anyone else clears it (SetFlag(8, false)), as behind the player
@@ -933,10 +950,12 @@ pub fn frame(
                 alert_level: f.alert.level,
                 master_hold: (!m.player).then_some(m.hold),
                 navy: f.navy,
+                ctl_look,
+                rand: &mut *rand,
             };
             // HideCheck, then StanceCheck(ai, close || near, hide), then the steps
             let hide = followtick::hide_check(&mut f.st, &si, &mut ops).map_err(|e| format!("CAiSFollow::Tick: {e}"))?;
-            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, hide, rand) {
+            if let Some((s, d)) = followtick::stance_check(&st_in, close || near, hide, &mut *ops.rand) {
                 f.asked = s;
                 f.m280 = d;
             }
