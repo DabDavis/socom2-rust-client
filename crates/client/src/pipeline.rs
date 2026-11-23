@@ -917,6 +917,8 @@ impl Pipeline {
                 .spawn(move || {
                     let vv = vv;
                     let (mut vif, mut vu) = vv.0;
+                    // (lane vujit4) on this thread micro memory changes only by VIF1's MPGs (load_micro)
+                    vu.set_micro_trusted(true);
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
                     let mut prof = VuProf::new();
                     // VU1_DUMP=path (with VU1_REPORT): micro memory and each pair's executions (the coverage
@@ -960,6 +962,7 @@ impl Pipeline {
                             }
                         }
                     }
+                    vu.set_micro_trusted(false);
                     AssertSend((vif, vu))
                 })
                 .expect("the VU1 thread");

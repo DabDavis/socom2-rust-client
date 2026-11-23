@@ -165,6 +165,28 @@ fn ucvt<const CV: u8, const W: u8, const DEF: bool>(cx: &mut Ctx, t: &Ti) {
     }
 }
 
+/// (lane vujit4) M_UOUTER: OPMULA (`MSUB` false) / OPMSUB, `exec`'s outer arm -- x, y, z of the dest (w left 0), the
+/// scalar hardware ops, MAC as every FMAC op's.
+fn outer<const MSUB: bool, const W: u8, const DEF: bool>(cx: &mut Ctx, t: &Ti) {
+    const IDX: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+    let a = cx.st.vf[t.m.a as usize & 31];
+    let b = cx.st.vf[t.m.b as usize & 31];
+    let acc = cx.st.acc;
+    let d = t.m.e as u32;
+    let mut out = [0u32; 4];
+    for c in 0..3 {
+        if d & (8 >> c) != 0 {
+            let p = fh::mul(a[IDX[c][0]], b[IDX[c][1]]);
+            out[c] = if MSUB { fh::sub(acc[c], p) } else { p };
+        }
+    }
+    if DEF {
+        cx.pend = (out, true);
+    } else {
+        uwrite::<true, W>(cx, t, out);
+    }
+}
+
 fn uwrite_pend<const W: u8>(cx: &mut Ctx, t: &Ti) {
     let (out, mac) = cx.pend;
     if mac {
@@ -452,6 +474,8 @@ fn handler(m: &Mop) -> H {
         M_XGKICK => xgkick,
         M_DIV => div,
         M_LOI => loi,
+        M_UOUTER if m.c == U_OPMULA => pick_w!(outer, false; fw, def),
+        M_UOUTER => pick_w!(outer, true; fw, def),
         M_UCVT => match m.b {
             U_ABS => pick_w!(ucvt, U_ABS; fw, def),
             U_FTOI => pick_w!(ucvt, U_FTOI; fw, def),

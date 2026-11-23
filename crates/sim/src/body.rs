@@ -229,6 +229,8 @@ impl Vu0 {
                 _ => break,
             }
         }
+        // (lane vujit4) nothing here writes micro memory after this but through load_micro
+        vu.set_micro_trusted(true);
         (loaded > 0).then_some(Vu0 { vu })
     }
 
