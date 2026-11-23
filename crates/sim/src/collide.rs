@@ -241,6 +241,9 @@ pub struct Collide<'w> {
     /// over every query this collision answered -- the held wall hit `m_1090` CanClimbLadder reads is
     /// one of the SEAL's hits, so with none here it is no ladder's.
     pub ladder_hits: usize,
+    /// (lane aibody23) the asking SEAL's own world child: its sets' `m_Node` (SealGetAltitude's
+    /// `di->m_Node = seal->GetNode()`, the wall and step probes' the same) -- never met by its own walks
+    pub own: Option<usize>,
 }
 
 impl<'w> Collide<'w> {
@@ -271,6 +274,7 @@ impl<'w> Collide<'w> {
             chars: vec![],
             char_seen: HashSet::new(),
             ladder_hits: 0,
+            own: None,
         }
     }
 
@@ -722,6 +726,9 @@ impl<'w> Collide<'w> {
         self.stack = vec![m::IDENTITY];
         self.char_seen.clear();
         for (c, a) in self.walk() {
+            if self.own == Some(a) && a != c {
+                continue;
+            }
             let root = &self.world.tree.children[a];
             if a == c {
                 self.in_world = false;
@@ -945,6 +952,9 @@ impl<'w> Collide<'w> {
                 let c = self.cell_at(x, z);
                 let list: Vec<usize> = self.atoms(c).collect();
                 for a in list {
+                    if self.own == Some(a) && a != c {
+                        continue;
+                    }
                     let ent = &self.world.tree.children[a];
                     if ent.flags() & F_ACTIVE == 0 || !seen.insert(a) {
                         continue;

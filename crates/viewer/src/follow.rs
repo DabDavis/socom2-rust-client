@@ -1280,6 +1280,18 @@ impl Scene {
                                 fol.get(&x.idx).map_or("", |s| s.as_str())
                             );
                         }
+                        // (lane aibody23) AB_TRACE=NAME[:FROM-TO]: a named body's every frame (the place, the velocity, the
+                        // ground, the throttles) -- a harness trace
+                        if let Ok(t) = std::env::var("AB_TRACE") {
+                            let mut it = t.splitn(2, ':');
+                            let nm = it.next().unwrap_or("");
+                            let (lo, hi) = it.next().and_then(|r| r.split_once('-')).map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
+                            let fr = x.play.player.frames;
+                            if x.name == nm && fr >= lo && fr <= hi {
+                                let p = &x.play.player;
+                                eprintln!("[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}", x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1);
+                            }
+                        }
                         d
                     }
                     None => {
