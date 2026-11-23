@@ -197,6 +197,11 @@ impl Consts {
 /// them; each one refuses the controller until something runs it).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    /// (lane aibody25) CAiSScript::OnSignal(2)'s `m_78 = m_animset; BindAnimSet(m_530, false)` (AiBit6 clear: CTMacro
+    /// not run) -- the host's: the body's set kept aside and its m_530 bound
+    ScriptSetAside,
+    /// (lane aibody25) CAiSScript::OnSignal(3)'s `if (m_78) BindAnimSet(m_78, false)` on a live SEAL, m_78 0
+    ScriptSetBack,
     /// CAiState::Signal(&m_stateStack, sig) (SetSleeping's 5 and 6): lane ai6 -- its own-stack part on a state
     /// on top (OVL2 0x5F6FA0: the SEAL's m_signalled -- and, squad mode 2, its leader's --, SetTrigger(false)
     /// twice, SetDesiredStance(2, 0, true): the body's m_desiredStance 2, the stance timer 0); the top state's
@@ -499,6 +504,8 @@ pub struct Ctl {
     pub take_plan: Option<TakePlan>,
     /// lane aibody9: CAiSSuspended's words while it is on the stack ([`Ctl::push_suspended`])
     pub suspended: Option<Suspended>,
+    /// (lane aibody25) the suspended states under the top one (a film's SetAiEnabled(false) over a doze's), innermost last
+    pub suspended_under: Vec<Suspended>,
     /// lane aibody9: the follow's func_005F6350(2) saves while a state covers it (the suspended state's push)
     pub follow_covered: Option<Covered>,
     /// lane aibody9: the entity's node active, m_update_targetlist and m_include_in_targetlist as the suspended state
@@ -618,6 +625,7 @@ impl Default for Ctl {
             stack_timer: 0.0,
             take_plan: None,
             suspended: None,
+            suspended_under: vec![],
             follow_covered: None,
             node_active: true,
             update_targetlist: true,
@@ -994,8 +1002,7 @@ impl Ctl {
                 };
                 let bit3 = k.bit3;
                 if self.animset_moved {
-                    self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
-                    return None;
+                    self.effects.push(Effect::ScriptSetAside);
                 }
                 let anim = k.anim;
                 // lane aigoto2: func_005F6350(2)'s saves (the stance and bit 2 the caller's, from the host) and the
@@ -1094,6 +1101,15 @@ impl Ctl {
     /// ClearGoal), CAiSSuspended::OnSignal(0): StopThrottles(false) ([`Effect::StopThrottles`]), the node's m_active, its
     /// world matrix (`mtw`, the host's), the target-list bits kept; no script response (the base's 0); func_005F7470's
     /// words; then SetSnoozing's SetFlags(3, 0) and m_active. `None` refused.
+    /// Lane aibody25: CSealCtrlAi::PreTick's suspended arm (seal_ai.cpp 0x56DE10) returns early -- StateTick, the slices
+    /// widened (ai_slice0/1/4: not carried, their readers refuse), m_1060_bit11 (no ground probe), the answer
+    /// `!aiEnabled && data_0064FF90 (1) && the node's m_active` (the suspended state's first Tick turned the node off:
+    /// false) -- for an AI under AI_STATE_SUSPENDED that is awake or while the AI is switched off (a film's
+    /// SetAiEnabled(false)): no EventTick, no sensing, no states' frame, the body held as a dozing one's.
+    pub fn pretick_held(&self, ai_enabled: bool) -> bool {
+        self.refused.is_none() && self.stack.as_ref().is_some_and(|s| s.is(crate::stack::SUSPENDED)) && (!(self.asleep || self.snoozing) || !ai_enabled)
+    }
+
     pub fn push_suspended(&mut self, c: &Consts, on_top: Option<bool>, bits: Option<(i32, Option<bool>)>, mtw: Option<[f32; 16]>) -> Option<bool> {
         use crate::stack;
         if self.refused.is_some() {
@@ -1116,8 +1132,7 @@ impl Ctl {
                 };
                 let bit3 = k.bit3;
                 if self.animset_moved {
-                    self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
-                    return None;
+                    self.effects.push(Effect::ScriptSetAside);
                 }
                 let anim = k.anim;
                 let cov = Covered { stance, bit2, mode: self.mode, speed: self.speed };
@@ -1139,6 +1154,16 @@ impl Ctl {
                 // CAiSFollow::OnSignal(2): SetAiMode(1) -- AiStateIs(AI_STATE_FOLLOW) still: 6
                 self.set_ai_mode(c, 1, on_top);
                 self.effects.push(Effect::FollowSignal(2));
+            }
+            // (lane aibody25) a suspended state covered: its OnSignal(2) does nothing; CAiState::Signal's own part
+            Some(stack::SUSPENDED) => {
+                let Some(under) = self.suspended.take() else {
+                    self.refuse("CAiSSuspended::OnSignal(2): the covered suspended state's words not kept".into());
+                    return None;
+                };
+                self.suspended_under.push(under);
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
             }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Push(18): SIGNAL_2 to state {t} (its OnSignal not written)"));
@@ -1240,6 +1265,9 @@ impl Ctl {
             return None;
         };
         self.effects.push(Effect::Teleport(m));
+        // (lane aibody25) with flags 0x10 (SetAiEnabled's) OnSignal(1) binds the set SIGNAL_0 saved (m_animset at the
+        // push: after the covered script's own bind of m_530) -- the set the held body still has (a held body runs no
+        // script, binds nothing): BindAnimSet's same-set no-op, not written as a call
         self.node_active = s.node_active;
         self.update_targetlist = s.update;
         self.include_in_targetlist = s.include;
@@ -1279,8 +1307,7 @@ impl Ctl {
                         return None;
                     }
                     if self.animset_moved {
-                        self.refuse("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
-                        return None;
+                        self.effects.push(Effect::ScriptSetBack);
                     }
                     k.covered
                 };
@@ -1317,6 +1344,18 @@ impl Ctl {
                     self.effects.push(Effect::AnimResume(a));
                 }
                 self.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
+            }
+            // (lane aibody25) a suspended state under it: CAiSSuspended::OnSignal(3)'s SetBit0(true) (its next Tick runs its
+            // first-frame part again), CAiState::Signal's own part
+            Some(stack::SUSPENDED) => {
+                let Some(mut under) = self.suspended_under.pop() else {
+                    self.refuse("CAiSSuspended::OnSignal(3): the covered suspended state's words not kept".into());
+                    return None;
+                };
+                under.bit0 = true;
+                self.suspended = Some(under);
+                self.effects.push(Effect::StackSignal(3));
+                self.own_signal_goal(3);
             }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Pop of the suspended state: SIGNAL_3 to state {t} (its OnSignal(3) not written)"));
@@ -1517,7 +1556,7 @@ impl Ctl {
                         return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                     }
                     if self.animset_moved {
-                        return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
+                        self.effects.push(Effect::ScriptSetBack);
                     }
                     let cov = k.covered.ok_or("func_005F6350(3): the covered state's saves not kept")?;
                     let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
@@ -3026,7 +3065,7 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
                     return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                 }
                 if ai.animset_moved {
-                    return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
+                    ai.effects.push(Effect::ScriptSetBack);
                 }
                 k.covered.ok_or("func_005F6350(3): the covered state's saves not kept")?
             };

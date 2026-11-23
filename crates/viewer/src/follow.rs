@@ -10,6 +10,8 @@ pub(crate) struct Follower {
     pub name: String,
     pub play: crate::play::Play,
     pub refused: Option<String>,
+    /// (lane aibody25) CAiSScript's m_78: the set its OnSignal(2) kept aside
+    pub script_m78: Option<usize>,
     /// (lane aibody) an AI SEAL the follow does not drive (an enemy): its throttles and stance its controller's
     /// (`Scene::enemy_drive`, lane ai15's), zero while none is given (an idle enemy)
     pub enemy: bool,
@@ -169,7 +171,7 @@ impl Scene {
             let awake: Vec<usize> = (0..f.seals.len())
                 // (lane aibody9) a dozing AI's PreTick returns before SensorPreTick too (now that the doze's push is
                 // computed, its controller is not refused)
-                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none()))
+                .filter(|&j| matches!(f.ctls.get(j), Some(Some(k)) if !k.asleep && !k.snoozing && k.refused.is_none() && !k.pretick_held(f.ai_enabled)))
                 .collect();
             // (lane aibody5) an awake AI whose controller is refused senses nothing more here: said once, as its sightings' loss
             // (lane ai18's "Road3 stops checking the player after frame 3" was this: its controller refused by the walk)
@@ -291,7 +293,8 @@ impl Scene {
             // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
             for j in 0..f.seals.len() {
                 if !awake.contains(&j) {
-                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing)) {
+                    // (lane aibody25) PreTick's suspended arm returns before EventTick
+                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
                         event_tick!(j);
                     }
                     continue;
@@ -791,7 +794,7 @@ impl Scene {
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None, enemy, take_sets: None });
+                    self.followers.push(Follower { idx, name: nm, play, refused: None, script_m78: None, enemy, take_sets: None });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -978,7 +981,8 @@ impl Scene {
                 .collect()
         });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
-        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing)).collect());
+        let held: Vec<bool> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled))).collect());
+        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect());
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
@@ -1052,6 +1056,16 @@ impl Scene {
                     // (lane aibody20) CTSetAnimSet::Tick's func_0058C4B0 on the body, in the walk's slot
                     sim::aitask::Effect::AnimSet { set: Some(n), keep } => {
                         walk_anims.entry(j).or_default().push(Err((n.clone(), *keep)));
+                        false
+                    }
+                    // (lane aibody25) CAiSScript::OnSignal(2)/(3)'s own binds (m_530 with the set kept aside; m_78 back):
+                    // an empty name in the walk's slot, `keep` true for the aside
+                    sim::aitask::Effect::ScriptSetAside => {
+                        walk_anims.entry(j).or_default().push(Err((vec![], true)));
+                        false
+                    }
+                    sim::aitask::Effect::ScriptSetBack => {
+                        walk_anims.entry(j).or_default().push(Err((vec![], false)));
                         false
                     }
                     _ => true,
@@ -1215,10 +1229,32 @@ impl Scene {
                 self.ab.stances += 1;
             }
             // (lane aibody19) the walk's ANIMATE on this body: pushed in its frame after PreTick (`walk_anims_run`)
-            let wa = walk_anims.remove(&x.idx).unwrap_or_default();
+            let mut wa = walk_anims.remove(&x.idx).unwrap_or_default();
             let wt = top_reads.remove(&x.idx);
+            // (lane aibody25) the script's own binds on a held body (the film's SetAiEnabled pushes and pops the suspended
+            // state while PreTick returns early): BindAnimSet of the set already bound does nothing (bind_anim_set's first
+            // test) -- taken here; another set on a held body is refused below as before
+            if sleep.get(x.idx).copied().flatten() == Some(true) {
+                let cur = x.play.setup.set;
+                let set530 = x.play.player.body.set_530;
+                wa.retain(|w| match w {
+                    Err((n, aside)) if n.is_empty() => {
+                        let to = if *aside {
+                            x.script_m78 = Some(cur);
+                            set530
+                        } else {
+                            x.script_m78.take()
+                        };
+                        to != Some(cur) && to.is_some() || (*aside && to.is_none())
+                    }
+                    _ => true,
+                });
+            }
             if !wa.is_empty() || wt.is_some() {
-                if sleep.get(x.idx).copied().flatten() == Some(true) {
+                // (lane aibody25) a body held by the suspended state's PreTick arm (the film's freeze): func_00571150 pushes
+                // at the walk's call, not in the body's Tick (which returns at m_doPostTick) -- pushed now, not ticked
+                let held_now = held.get(x.idx).copied().unwrap_or(false);
+                if sleep.get(x.idx).copied().flatten() == Some(true) && !held_now {
                     let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
                     eprintln!("[ab] {}: its body refused: {e}", x.name);
                     x.refused = Some(e);
@@ -1230,6 +1266,29 @@ impl Scene {
                         Ok((a, st)) => {
                             eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
                             ops.push(sim::machine::WalkOp::Anim(*a, *st));
+                        }
+                        // (lane aibody25) the script's own binds: m_78 = m_animset, BindAnimSet(m_530); later BindAnimSet(m_78)
+                        Err((n, aside)) if n.is_empty() => {
+                            let b = &x.play.player.body;
+                            let to = if *aside {
+                                x.script_m78 = Some(x.play.setup.set);
+                                b.set_530
+                            } else if b.alive {
+                                x.script_m78.take()
+                            } else {
+                                x.script_m78 = None;
+                                None
+                            };
+                            match to {
+                                Some(set) => {
+                                    eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}", x.name, x.play.player.frames, if *aside { 2 } else { 3 });
+                                    ops.push(sim::machine::WalkOp::Bind(set, false));
+                                }
+                                None if *aside => {
+                                    x.refused.get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
+                                }
+                                None => {}
+                            }
                         }
                         Err((n, keep)) => match x.play.setup.sets.find(n) {
                             Some(set) => {
@@ -1244,6 +1303,16 @@ impl Scene {
                 }
                 x.play.player.body.walk_anims = ops;
                 x.play.player.body.walk_top = wt;
+                if held_now && sleep.get(x.idx).copied().flatten() == Some(true) {
+                    let cx = x.play.setup.ctx();
+                    if let Err(e) = sim::play::Player::walk_anims_run(&mut x.play.player.body, &cx) {
+                        let e = format!("ai::ANIMATE on a held body: {e}");
+                        eprintln!("[ab] {}: its body refused: {e}", x.name);
+                        x.refused = Some(e);
+                        continue;
+                    }
+                    eprintln!("[ab25] {} frame {}: the walk's ops pushed on a held body", x.name, x.play.player.frames);
+                }
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
@@ -1301,6 +1370,9 @@ impl Scene {
                     None => {
                         // STAND-IN, said: CSealCtrlAi::Tick's throttles not given (lane ai15's) -- zero, an idle enemy
                         self.ab.idle += 1;
+                        let e = self.ab.idle_by.entry(x.name.clone()).or_default();
+                        e.0 += 1;
+                        e.1 = x.play.player.frames;
                         if let Some(Some(e)) = refused.get(x.idx) {
                             self.ab.ctl_refused += 1;
                             if self.ab.said.insert(x.idx) {
@@ -1508,6 +1580,7 @@ impl Scene {
                 fl.iter().filter(|x| x.refused.is_some()).count(), l.calls, l.drawn, l.walked, l.ctl_differ,
                 l.refused.as_ref().map_or(String::new(), |r| format!("; refused: {r}"))
             );
+            eprintln!("[ab25] frame {}: the idle frames by body (count, last): {:?}", x.play.player.frames, a.idle_by);
             if let Some(l) = self.tlive.as_ref() {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
                 eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
@@ -1768,6 +1841,8 @@ pub(crate) struct AbCounts {
     pub ticked: usize,
     pub driven: usize,
     pub idle: usize,
+    /// (lane aibody25) the idle frames by body name, and the last frame each was idle
+    pub idle_by: std::collections::BTreeMap<String, (usize, usize)>,
     pub ctl_refused: usize,
     pub asleep: usize,
     /// (lane aistate3) func_0057D710 made on the bodies (ai::SETANIMSET's weapon kind)

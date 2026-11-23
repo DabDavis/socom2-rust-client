@@ -1610,7 +1610,7 @@ impl Free {
         let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
         let top = on_top_of(&self.follow, i);
         // (lane ai23) func_005F6350(2)'s saves: the controller's m_stance and m_aibit2 as the mover keeps them
-        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+        let bits = stance_bits(&self.follow, i);
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_target(&c, top) {
             Some(p) => {
@@ -1652,7 +1652,7 @@ impl Free {
         if navy && std::env::var_os("AB24_NAVY_PURSUE_OLD").is_some() {
             return Err("PURSUE on a Navy SEAL: Bit16OnlyT (m_aibit16, the player's orders) not carried".into());
         }
-        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+        let bits = stance_bits(&self.follow, i);
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_pursue(&c, top, navy, navy) {
             Some(p) => {
@@ -1687,7 +1687,7 @@ impl Free {
     pub fn reload_push(&mut self, i: usize) -> Result<bool, String> {
         let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
         let top = on_top_of(&self.follow, i);
-        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+        let bits = stance_bits(&self.follow, i);
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_reload(&c, top) {
             Some(p) => {
@@ -1790,9 +1790,14 @@ impl Free {
             // lane aibody9: PreTick's first test -- AiStateIs(AI_STATE_SUSPENDED): StateTick (the suspended state's Tick)
             // before the doze's early return
             if k.stack.as_ref().is_some_and(|s| s.is(sim::stack::SUSPENDED)) {
+                let held = k.pretick_held(self.ai_enabled);
                 k.suspended_tick(dt);
-                if !(k.asleep || k.snoozing) {
-                    k.refused.get_or_insert("CSealCtrlAi::PreTick: a suspended AI awake (its slices' widening and early return) not written".into());
+                // (lane aibody25) awake, or the AI switched off: PreTick's early return (`Ctl::pretick_held`)
+                if held && k.refused.is_none() {
+                    if !navy {
+                        self.follow.outs.remove(&i);
+                    }
+                    continue;
                 }
             }
             if k.asleep || k.snoozing {
@@ -2423,7 +2428,7 @@ impl Free {
                     if pushed {
                         // (lane aibody15) the covered state's saves (func_005F6350(2): m_stance and m_aibit2 as the mover keeps
                         // them), as reload_push's
-                        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+                        let bits = stance_bits(&self.follow, i);
                         let cv = if let Some(cv) = k.tp_covered.as_mut().filter(|cv| cv.stance.is_none()) {
                             Some(cv)
                         } else if let Some(cv) = k.rush_covered.as_mut().filter(|cv| cv.stance.is_none()) {
@@ -2598,7 +2603,7 @@ impl Free {
                     // ai::snooze_count is read by nothing here. The host's parts after, in order (`suspend_effects`).
                     let top = on_top_of(&self.follow, i);
                     if on {
-                        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+                        let bits = stance_bits(&self.follow, i);
                         let mtw = self.follow.mtw.get(&i).copied();
                         let _ = k.push_suspended(c, top, bits, mtw);
                     } else {
@@ -2621,7 +2626,7 @@ impl Free {
         let Some(c) = self.ai_consts else { return };
         for i in 0..self.ctls.len() {
             let top = on_top_of(&self.follow, i);
-            let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+            let bits = stance_bits(&self.follow, i);
             let mtw = self.follow.mtw.get(&i).copied();
             let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else { continue };
             if on {
@@ -3575,6 +3580,23 @@ fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usi
     }
 }
 
+/// func_005F6350(2)'s saves: the controller's m_stance and m_aibit2 as they stand. A mover keeps both (`Follower`); a
+/// controller with no mover words (lane aibody25) has had no writer of either but the game's own: m_stance is
+/// PostTick's / OnStateChange's GetStanceFromState(the body's m_state, m_stance) -- stand 0, crouch 1, prone 2 (OVL2
+/// 0x5FC910), any other state keeping the last value (refused: not carried) -- and m_aibit2 the constructor's false (its
+/// setters -- the pursuit's step 1, the target's, the follow's -- write through a mover here, or refuse). cb-shoot-3's
+/// frame-0 `p` lines: every AI `stn 0`, bit 2 clear.
+fn stance_bits(follow: &FollowFree, i: usize) -> Option<(i32, Option<bool>)> {
+    if let Some(f) = follow.followers.get(&i) {
+        return Some((f.stance, f.bit2));
+    }
+    if std::env::var_os("AB25_STANCE_OLD").is_some() {
+        return None;
+    }
+    let b = follow.bodies.get(&i)?;
+    matches!(b.state, 0..=2).then_some((b.state, Some(false)))
+}
+
 fn on_top_of(follow: &FollowFree, s: usize) -> Option<bool> {
     let b = follow.bodies.get(&s)?;
     let ladder = follow.ai9.as_ref()?.ladder_anims;
@@ -3695,6 +3717,11 @@ impl crate::mzanim::Mission {
             // (lane pplayer18) a film's SetAiEnabled (PlayCamera: false; CleanupCamera: true) on every AI SEAL
             // OPT-IN (PP18_AI_ENABLE=1): pushed, 26 of m51's controllers refuse at the pop (func_005F6350(3): the script's
             // stance saves) and 9 at their next PreTick (a suspended AI awake: not written) -- the AI's side to write first
+            // (lane aibody25) the release's saves (`stance_bits`), PreTick's suspended arm (`Ctl::pretick_held`), the
+            // script's own binds and a suspension over a doze written: cb-shoot-3's Road1 holds to the record ~2 units to
+            // frame 900 (6-13 without). Still OPT-IN: on the full-pad s37 bench bravo2 meets FollowRouteBack past its
+            // path's last point (func_0056C080, the alert tick's step 3) at ~513 after the second freeze, and its refused
+            // body stops every enemy's sightings of it (4 rounds, no fight) -- the next piece before the default flips
             if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").is_ok_and(|v| v == "1") {
                 let r = &mut self.ps.rand;
                 f.set_ai_enabled(en, &mut || r.next());
