@@ -2917,9 +2917,24 @@ fn main() {
                     // (lane aibody4) `AB_PAD_TARGET=NAME`: that census SEAL only (an awake enemy: the nearest may be asleep)
                     .filter(|(i, _)| std::env::var("AB_PAD_TARGET").map_or(true, |n| f.seals[*i].name == n.as_bytes()))
                     .filter_map(|(_, c)| w.tree.children.get(c).map(|n| n.matrix()))
-                    .map(|n| (n[12] - from[0], n[14] - from[2]))
+                    .map(|n| (n[12] - from[0], n[14] - from[2], n[13]))
                     .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
-                if let Some((tx, tz)) = near {
+                if let Some((tx, tz, ty)) = near {
+                    // (lane aibody13) `AB_PAD_PITCH=H`: the right stick's y steers the camera's look onto the target's node
+                    // plus H units up (a debug harness switch: the yaw alone sent every cover round into the rise in front)
+                    if let (Ok(h), Some(c)) = (std::env::var("AB_PAD_PITCH").map(|v| v.parse::<f32>().unwrap_or(15.0)), p.cam.as_ref()) {
+                        let cm = c.0.matrix;
+                        let (dx, dy, dz) = (tx + from[0] - cm[12], ty + h - cm[13], tz + from[2] - cm[14]);
+                        let want = dy.atan2((dx * dx + dz * dz).sqrt()).to_degrees();
+                        let have = (-cm[9]).atan2((cm[8] * cm[8] + cm[10] * cm[10]).sqrt()).to_degrees();
+                        let perr = want - have;
+                        let pdev = if perr.abs() < 0.5 { 0.0 } else { (perr.abs() * 12.0).clamp(40.0, 110.0) * perr.signum() };
+                        let sign: f32 = std::env::var("AB_PAD_PITCH_SIGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                        pad.raw[3] = (128.0 - sign * pdev) as u8;
+                        if shoot_frames % 60 == 0 {
+                            eprintln!("[ab13] pad pitch: want {want:.1} have {have:.1} (target y {ty:.0}, the camera's y {:.0})", cm[13]);
+                        }
+                    }
                     let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
                     let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
                     // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
@@ -2954,10 +2969,11 @@ fn main() {
             }
             if (hold || shoot_pad) && k % 300 == 0 {
                 eprintln!(
-                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}",
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger)",
                     s.ab.reloads,
                     s.ab.reloads_not,
-                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done)
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
+                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>()
                 );
             }
             if full && !popup_up {
