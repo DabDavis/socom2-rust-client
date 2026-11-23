@@ -326,6 +326,9 @@ struct SpecExp {
     why: std::collections::BTreeMap<String, u64>,
     by_frame: bool,
     frame_mark: bool,
+    first_fail: Option<usize>,
+    pairs_ok: u64,
+    launch_ok: u64,
     /// per chain head pc: tried, committed and equal, committed and NOT equal, then the refusals (untracked,
     /// VF, VI, misc, memory read; ambiguous, unlisted write); launches, pairs committed
     by: std::collections::HashMap<u32, [u64; 12]>,
@@ -349,6 +352,9 @@ impl VuProf {
                 why: Default::default(),
                 by_frame: std::env::var("VU1_SPEC").is_ok_and(|v| v == "frame"),
                 frame_mark: false,
+                first_fail: None,
+                pairs_ok: 0,
+                launch_ok: 0,
                 by: Default::default(),
             })
         });
@@ -398,6 +404,10 @@ impl VuProf {
             }
             sp.by.clear();
             eprintln!("[vu1]   refused on: {:?}", sp.why);
+            if sp.by_frame {
+                eprintln!("[vu1]   frame mode: launches before the first refusal {} pairs {}", sp.launch_ok, sp.pairs_ok);
+                (sp.launch_ok, sp.pairs_ok) = (0, 0);
+            }
             sp.why.clear();
         }
         self.by.clear();
@@ -488,6 +498,7 @@ impl SpecExp {
             self.dead = false;
             self.trk.reset();
             self.head_pc = pc;
+            self.first_fail = None;
             // the guess: the chain before's start, with what VIF1 wrote since it ended
             let Some((ps, pm, pa)) = self.prev.as_ref() else {
                 self.prev = Some((vu.state, vu.mem.clone(), vu.mem.clone()));
@@ -531,6 +542,27 @@ impl SpecExp {
         }
         self.vu.model = vu.model;
         self.vu.step_limit = vu::core::MAX_STEPS;
+        if self.by_frame {
+            // each launch checked against the truth at its own start: the frame's launches commit in order up
+            // to the first refused (pairs before it counted)
+            if self.first_fail.is_none() {
+                let g = (self.vu.state, self.vu.mem.clone());
+                let mut t1 = vu::Track::new();
+                let r = self.vu.run_tracked(pc, &mut t1);
+                let ok = r.as_ref().is_ok_and(|r| !r.runaway)
+                    && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
+                if ok {
+                    self.pairs_ok += r.map(|r| r.steps as u64).unwrap_or(0);
+                    self.launch_ok += 1;
+                } else {
+                    let v = t1.valid(&g.0, &g.1, &vu.state, &vu.mem);
+                    *self.why.entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100)).or_default() += 1;
+                    self.first_fail = Some(self.spec_res.len());
+                }
+            }
+            self.spec_res.push(RunResult { end_pc: 0, kicks: Vec::new(), cycle: 0, t: 0, steps: 0, runaway: false });
+            return;
+        }
         match self.vu.run_tracked(pc, &mut self.trk) {
             Ok(r) if !r.runaway => self.spec_res.push(r),
             r => {
