@@ -54,6 +54,12 @@ impl Combat {
     pub fn health_of(&self, i: usize) -> Option<(f32, bool)> {
         self.victims.get(i)?.as_ref().map(|(v, _)| (v.health.health, v.health.alive))
     }
+
+    /// (lane ai30) a free-walk SEAL's world child as the victims hold it (the made SEAL of its name: FreeSeal's own
+    /// `child` is the census's, never filled before the bodies)
+    pub fn child_of(&self, i: usize) -> Option<usize> {
+        self.victims.get(i)?.as_ref().map(|&(_, c)| c)
+    }
 }
 
 pub struct Combat {
@@ -494,7 +500,7 @@ impl Combat {
                             self.player_dead = true;
                             mz.kill(i);
                             // (lane combat5) the fall and the death camera's state machine (held by fall_record and
-                            // deathcam_record on cb-die-1); the death camera's view and OnDeath's local-player arm refused
+                            // deathcam_record on cb-die-1; the view: main.rs's GetDeadCamPoints, lane ai30); OnDeath's local-player arm refused
                             match o.update.and_then(|u| u.anim) {
                                 Some(damage::Anim::Death(w)) => self.player_death = Some(w),
                                 a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
@@ -504,7 +510,7 @@ impl Combat {
                             self.death_cam = Some(dc);
                             self.killer = o.killed_by;
                             self.killer_idx = own;
-                            self.refuse("the player's death: the death camera's view (the tether on the killer, GetDeadCamPoints), the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
+                            self.refuse("the player's death: the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
                             continue;
                         }
                         if alive && !v.health.alive {

@@ -739,6 +739,8 @@ impl Scene {
                     Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
                 }
             }
+            // the killer's world child: the victims' (FreeSeal's `child` is never filled)
+            let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
             if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
                 // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
                 // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
@@ -761,10 +763,17 @@ impl Scene {
                     // the identity (an AI's m_fwdlook: RotateHead's callers are the player's), its pitch held once dead
                     let other = match cb.dc_follow {
                         None => None,
-                        Some(idx) => {
-                            let child = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(idx)).and_then(|s| s.child).ok_or("the death camera: the killer's node")?;
+                        Some(_) => {
+                            let child = killer_child.ok_or("the death camera: the killer's node")?;
                             let world = self.world.as_ref().ok_or("the death camera: no world")?;
-                            let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).ok_or("the death camera: the killer's body (its skeleton root)")?;
+                            // its body: aibody's posed SEALs, else a follower's (a driven enemy's own Play: its player's
+                            // parts, as the camera reads the player's)
+                            let follower = || {
+                                let pl = &self.followers.iter().find(|f| f.play.child == child)?.play.player;
+                                let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
+                                Some((root, !pl.body.alive))
+                            };
+                            let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).or_else(follower).ok_or("the death camera: the killer's body (its skeleton root)")?;
                             let node = world.tree.children[child].matrix();
                             let pos = [node[12], node[13], node[14]];
                             let st = if dead { 8 } else { 0 };
