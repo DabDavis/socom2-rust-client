@@ -1336,6 +1336,13 @@ fn plan_frame(
     }
     let here = fo.here.ok_or("the plan's frame: the SEAL's m_mapLocValid never found")?;
     let mut plan = k.splan.take().ok_or("the plan's frame without a plan")?;
+    // (lane aibody15) CAiStateStack::Tick: a state told to end (SetActive(false): the shot-at state's Virtual14) is DONE
+    // without its Tick, then popped
+    if !plan.active {
+        plan.leave(&w)?;
+        k.debug = false;
+        return Ok(sim::starget::Sub::Finished);
+    }
     sim::aipath::tick_planner(&kc.plan, &w, &mut plan.path).map_err(|e| format!("the plan's planner: {e}"))?;
     let r = {
         let mut h = PlanHost { fo, k, c, top };
@@ -2239,14 +2246,16 @@ impl Free {
                                 fx: vec![],
                                 full_auto,
                             };
-                            // the stamp byte (m_stamp.m_8): the alert record's, not carried -- read only under a sub-state
-                            let (pop, ended) = st.stack_tick(sub, 0, dt, &mut h)?;
+                            // the stamp byte (m_stamp.m_8, the controller's 0x32C): the alert record's level, carried on the
+                            // follower's words (lane ai11's CAlertLevel)
+                            let stamp8 = h.fo.alert.level;
+                            let (pop, ended) = st.stack_tick(sub, stamp8, dt, &mut h)?;
                             (pop, h.pushed.take(), ended, std::mem::take(&mut h.fx))
                         };
-                        if sub == sim::shotat::Sub::Running {
-                            return Err("CAiSShotAt::Virtual14 under its hide plan: m_stamp.m_8 (the alert record's byte) not carried".into());
+                        // Virtual14 told the hide plan to end (SetActive(false) on the sub-state): its next frame pops it
+                        if ended && let Some(p) = k.splan.as_mut() {
+                            p.active = false;
                         }
-                        let _ = ended;
                         if std::env::var("AB15_TRACE").is_ok() {
                             eprintln!("[ab15] seal {i} t {:.3}: shot-at step {before} -> {} (time {}), sub {sub:?}, plan pushed {}, pop {pop}, fx {fx:?}", self.follow.clock, st.phase, st.time, pushed.is_some());
                         }

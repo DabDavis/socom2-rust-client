@@ -194,6 +194,21 @@ impl Scene {
     /// (a body refused before -- the AI's frame not computed -- falls from where it was held). The ClearToBase pops'
     /// weighted script picks draw the mission's stream (`draw`).
     pub(crate) fn ai_body_die(&mut self, name: &[u8], anim: i32, draw: &mut dyn FnMut() -> i32) -> Result<(), String> {
+        // (lane aibody15) a driven body (a follower: an enemy or a Navy AI on `--play`) falls on its own machine
+        if let Some(x) = self.followers.iter_mut().find(|x| x.name.as_bytes() == name) {
+            let cx = x.play.setup.ctx();
+            let b = &mut x.play.player.body;
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            let dry = b.clone().die(&cx, anim);
+            let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+            let r = dry.and_then(|_| {
+                let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+                *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                b.die(&cx, anim)
+            });
+            *cx.draws.borrow_mut() = None;
+            return r.map_err(|e| e.to_string());
+        }
         let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
         let motion = ch.cast.motion.clone().ok_or("no motion")?;
         let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
@@ -226,6 +241,29 @@ impl Scene {
     /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
     /// `sim/tests/fall_record.rs` (the player's flinches in cb-shoot-3/1). Ok(the anim pushed, or none).
     pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, draw: &mut dyn FnMut() -> i32) -> Result<Option<i32>, String> {
+        // (lane aibody15) a driven body (a follower) flinches on its own machine, as the player's
+        if let Some(x) = self.followers.iter_mut().find(|x| x.name.as_bytes() == name) {
+            let cx = x.play.setup.ctx();
+            let b = &mut x.play.player.body;
+            if !b.alive {
+                return Err("a flinch on a body already fallen".into());
+            }
+            let st = b.damage_stance(&cx).map_err(|e| e.to_string())?;
+            let anim = da.pick_damage(where_, st, draw);
+            if anim == -1 {
+                return Ok(None);
+            }
+            *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+            let dry = b.clone().flinch(&cx, anim);
+            let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+            let r = dry.and_then(|_| {
+                let v: Vec<i32> = (0..n).map(|_| draw()).collect();
+                *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                b.flinch(&cx, anim)
+            });
+            *cx.draws.borrow_mut() = None;
+            return r.map(|p| p.then_some(anim)).map_err(|e| e.to_string());
+        }
         let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
         let motion = ch.cast.motion.clone().ok_or("no motion")?;
         let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
