@@ -1941,6 +1941,8 @@ const M_JALR: u8 = 54;
 // f and g the VI history entries (most recent first) whose older value each VI read takes
 // (`branch_vi_delay`, settled when planned: the block's history is its own), 255 none
 const M_IB: u8 = 55;
+/// (lane vujit4) OPMULA / OPMSUB (`c`: the op): the cross product's lanes x, y, z of the dest, as `exec`'s outer arm.
+const M_UOUTER: u8 = 56;
 
 /// A lower Mop that writes a VI (its `viw!`).
 fn writes_vi(kind: u8) -> bool {
@@ -2004,6 +2006,7 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
         UH_MSUB => Some(Some(M_UMSUB)),
         UH_MAX => Some(Some(M_UMAX)),
         UH_MINI => Some(Some(M_UMINI)),
+        UH_OUTER => Some(Some(M_UOUTER)),
         _ => None,
     };
     let (is_, it, id_) = (o.ls & 15, o.lt & 15, o.ldd & 15);
@@ -2090,6 +2093,8 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
             }),
             0,
         )),
+        // (lane vujit4) exec's arm does nothing: the wait is the plan's stall
+        L_WAITQ | L_WAITP => Some((None, 0)),
         _ if o.ibit => Some((None, 0)),
         _ => None,
     };
@@ -2108,7 +2113,20 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     // result is made first and written after the lower op's (`M_UWRITE`)
     let defer = um.is_some() && lvf != 0 && (lvf == o.ufs || lvf == o.uft);
     let upper = um.map(|kind| {
-        if kind == M_UCVT {
+        if kind == M_UOUTER {
+            Mop {
+                kind,
+                a: o.ufs,
+                b: o.uft,
+                c: o.uop,
+                e: o.ud,
+                f: o.uwhere,
+                g: o.ureg,
+                cyc: pp.cyc,
+                imm: defer as i32,
+                ..Default::default()
+            }
+        } else if kind == M_UCVT {
             Mop {
                 kind,
                 a: o.ufs,
@@ -2283,6 +2301,8 @@ struct Plans {
     by_pc: Vec<Vec<u32>>,
     /// Dropped, to be cleared at the next run (`load_micro` comes a word at a time).
     stale: bool,
+    /// (lane vujit4) [`Vu1::set_micro_trusted`]: `run` moves only when the plans are cleared.
+    trusted: bool,
     /// Block starts that cannot be planned (a slow pair, a branch in a delay slot, an E bit on a
     /// branch, its delay slot or before a branch, a block past BLOCK_MAX): run by steps.
     unplannable: Vec<bool>,
@@ -2300,6 +2320,7 @@ impl Plans {
             tis: Vec::new(),
             by_pc: vec![Vec::new(); MICROP],
             stale: false,
+            trusted: false,
             unplannable: vec![false; MICROP],
         }
     }
@@ -2307,8 +2328,12 @@ impl Plans {
     /// Ready for a run with VF latency `lat` (and the planted fault or not): cleared if dropped or
     /// planned for another.
     fn ready_for(&mut self, lat: i32, fault: bool) {
-        self.run = self.run.wrapping_add(1).max(1);
+        // (trusted: a plan checked once stays checked until the plans are cleared, which moves `run`)
+        if !self.trusted || self.run == 0 {
+            self.run = self.run.wrapping_add(1).max(1);
+        }
         if self.stale || self.lat != lat || self.fault != fault {
+            self.run = self.run.wrapping_add(1).max(1);
             self.clear();
             self.stale = false;
             self.lat = lat;
@@ -2535,10 +2560,21 @@ impl Vu1 {
     pub fn load_micro(&mut self, byte_addr: u32, words: &[u32]) {
         for (k, &w) in words.iter().enumerate() {
             let a = ((byte_addr as usize / 4) + k) & (MICROP * 2 - 1);
+            // (lane vujit4) the same word again changes nothing: the decode and the plans stay
+            if self.micro[a] == w {
+                continue;
+            }
             self.micro[a] = w;
             self.dec[a / 2].valid = false;
+            self.plans.stale = true;
         }
-        self.plans.stale = true;
+    }
+
+    /// (lane vujit4) The caller's promise that micro memory changes only through [`Vu1::load_micro`] or with
+    /// [`Vu1::code_changed`] after it: a run then does not check its plans' pairs against the words again (each
+    /// run otherwise does, once per block: for a launch of a few pairs, as much as running them).
+    pub fn set_micro_trusted(&mut self, on: bool) {
+        self.plans.trusted = on;
     }
 
     /// The decoded pairs dropped (they are also checked against their words at every step), e.g.

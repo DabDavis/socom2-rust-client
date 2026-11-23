@@ -62,6 +62,11 @@ pub(crate) struct Live {
     /// (lane aibody4) EnemyCallout's first call for (the caller's team, the target): the squad told (Notify(0) ->
     /// ShareTarget) -- the callers this frame, read by the hearing (the sighting sound's AIE_VOICE event) and the squad
     pub told: Vec<(usize, u32, usize)>,
+    /// (lane aibody16) a Navy SEAL's SetTarget's ChooseWeapon (seal_ai.cpp 0x566540: the hint by the target's range, mode
+    /// 1) queued -- (census, CTarget::GetRange) -- for the caller to run on the AI's body's kit after the pass
+    pub navy_choose: Vec<(usize, f32)>,
+    /// (lane aibody16) the Navy SetTargets made (census, target census), for the bench
+    pub navy_set: Vec<(usize, usize)>,
     /// (lane aibody8) each target's m_UnitsSeenBy (by census place): the squads' bits EnemyCallout set
     pub seen_by: std::collections::BTreeMap<usize, u32>,
     /// (lane aibody8) the voice events EnemyCallout made this frame (func_0055FEE0: the caller, its m_posW) -- the next
@@ -858,14 +863,15 @@ impl Live {
             self.let_go(census, i, play, 2)?;
             return Ok(false);
         }
-        if i.navy {
-            return Err("a Navy SEAL's hold-fire (m_aibit16/17: the player's orders) not carried".into());
-        }
+        // (lane aibody16) a Navy SEAL's hold-fire: m_aibit16 set, 17 clear -- InitAiBrain's, CreateSinglePlayerUnits'
+        // order 6 and the default fireteam_command 4 (every SP mission's); the player's orders that rewrite them are not
+        // run here (see `set_target_flags`); SetTarget's own clear of bit 17 leaves it clear. An enemy's: both 0.
+        let bits = if i.navy { 2 | 1u32 << 16 } else { 0 };
         let st = ctl.stack.as_ref().ok_or("the AI's state stack")?;
         let top = st.top();
         let script = ctl.script.as_ref().map(|s| (s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32));
-        let p = sim::ai::Group { state: top, bits: 0, aware: [ctl.aware.decay.value, 0.0], ..Default::default() };
-        let ai = sim::airand::AttackIn { dt: i.dt, b: true, ss: 2, navy: false, clock: i.clock, tg, ..Default::default() };
+        let p = sim::ai::Group { state: top, bits, aware: [ctl.aware.decay.value, 0.0], ..Default::default() };
+        let ai = sim::airand::AttackIn { dt: i.dt, b: true, ss: 2, navy: i.navy, clock: i.clock, tg, ..Default::default() };
         let kinds: Vec<i32> = states.iter().map(|s| s.0).collect();
         let gi = sim::airand::GateIn { p: &p, stack: &kinds, script, region6: {
             let maps = i.maps.ok_or("the AI maps")?;
@@ -1324,20 +1330,22 @@ impl Live {
     /// 0x80), PlayAiSound(snd, 1.0, AIE_UNKNOWN): the chance 1 draws nothing, PlayAt queues the sound (not modelled:
     /// noted), func_0055FEE0 makes the AIE_VOICE event (CreateAiEvent: data_00650380 s, GetEventRange(0) = 200, not
     /// visible, at m_posW, userdata AIE_UNKNOWN 0, no sooner than the kind's rate 0 after the last: `now - last > 0`) --
-    /// handed to the next frame's hearing ([`Live::voices`]). Refused: a Navy squad (Alpha's walk of 2 and 3, the
-    /// pointing and the Navy's SetTarget not live), a top state whose flags are not kept.
+    /// handed to the next frame's hearing ([`Live::voices`]). (lane aibody16) A Navy squad's Notify goes to Alpha's
+    /// DistributeNotify ([`notify_units`]); its pointing is inert ([`Live::player_notify`]). Refused: a top state whose
+    /// flags are not kept.
     fn enemy_callout(&mut self, census: usize, j: usize, flags: u32, side: &mut Side) -> Result<(), String> {
         let unit = sim::aitask::sp_unit_of(side.team);
-        if unit <= 3 {
-            return Err(format!("EnemyCallout: Navy squad {unit}'s Notify (Alpha's DistributeNotify, the pointing) not live"));
-        }
-        let bit = 1u32 << (unit & 31);
+        // m_5c: 1 << number, and AddSubUnit ORs Alpha's (2) into squads 2 and 3
+        let bit = (1u32 << (unit & 31)) | if unit == 2 || unit == 3 { 2 } else { 0 };
         let seen = self.seen_by.entry(j).or_default();
         if *seen & bit != 0 {
             return Ok(());
         }
         *seen |= bit;
-        self.share_target(census, j, unit, flags, side.clock)?;
+        // (lane aibody16) Notify(0): the top's DistributeNotify (Alpha's for squads 1-3), each squad's ShareTarget
+        for u in notify_units(unit) {
+            self.share_target(census, j, u, flags, side.clock)?;
+        }
         self.told.push((census, unit, j));
         match side.top {
             None => return Err("EnemyCallout's func_00559000: the AI's state stack not known".into()),
@@ -1408,22 +1416,27 @@ impl Live {
         if self.own.get(&census).is_some_and(|o| o.t.ent == tid) {
             return Ok(());
         }
-        if side.navy {
-            return Err("SetTarget: a Navy SEAL's ChooseWeapon (the hint by the target's range) not live".into());
-        }
         let flags = self.slots.get(&(census, j)).map_or(0, |s| s.flags);
         self.set_target_flags(census, j, vec, flags, side.clock)?;
         self.set_targets.push((frame, census, j));
         Ok(())
     }
 
-    /// CSealCtrlAi::SetTarget on a target not the AI's own (an enemy's: the Navy's ChooseWeapon is the caller's to
-    /// refuse) with the entry's flags as they stand.
+    /// CSealCtrlAi::SetTarget on a target not the AI's own with the entry's flags as they stand. (lane aibody16) A Navy
+    /// SEAL's: after the copy (m_aibit17 cleared) ChooseWeapon(CAiWepHint(range)) with m_mode 1 -- m_aibit16 set and 17
+    /// clear: InitAiBrain's (true, false), CreateSinglePlayerUnits' order 6 to Alpha (16 = cmd == 6) and every SP
+    /// mission's fireteam_command the default 4 (no mission.rdr sets one: all twelve read); their other writers -- the
+    /// player's orders 3/6/14/20 (OnCommand), the breach's push -- are not run here (no command menu). The range is
+    /// CTarget::GetRange (sqrt of the entry's m_distSq); the choice is queued ([`Live::navy_choose`]) for the body's kit.
     fn set_target_flags(&mut self, census: usize, j: usize, vec: [f32; 3], flags: u32, clock: f32) -> Result<(), String> {
         let tid = self.seal_id(j);
-        if self.ins.get(census).is_some_and(|s| s.team & 2 != 0) {
-            return Err("SetTarget: a Navy SEAL's ChooseWeapon (the hint by the target's range) not live".into());
-        }
+        let navy = self.ins.get(census).is_some_and(|s| s.team & 2 != 0);
+        let range = if navy {
+            let list = self.last.as_ref().and_then(|l| l.get(&self.seal_id(census))).ok_or("a Navy SEAL's SetTarget: its target list not known (GetRange)")?;
+            Some(list.iter().find(|t| t.id == tid).ok_or("a Navy SEAL's SetTarget: the target not on its list (GetRange)")?.dist_sq.sqrt())
+        } else {
+            None
+        };
         let tpos = self.ins.get(j).map_or([0.0; 3], |x| x.pos);
         let own = self.own.entry(census).or_default();
         let _ = own.aim.set(Some((tid, flags)));
@@ -1432,11 +1445,35 @@ impl Live {
         if changed {
             own.n40 = None;
         }
-        if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
+        if let Some(r) = range {
+            self.navy_choose.push((census, r));
+            self.navy_set.push((census, j));
+        } else if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
             self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
         }
         Ok(())
     }
+
+    /// (lane aibody16) CSealCtrl::OnSetTargetVisible's Notify(0) for the player's take of an enemy (`j`): CSealUnit::Notify
+    /// (seal_unit.cpp 0x5ED7B0) -> the top's DistributeNotify -> each squad's PrivateNotify(0) -> ShareTarget(player, e,
+    /// false, 0) in [`notify_units`]' order. The player has no AI (GetSealCtrlAi 0: ShareTarget skips it, its place
+    /// never counted), so PrivateNotify's idx stays -1 and the pointing is not reached. The pointing is inert besides:
+    /// it writes the squad's UnitPointData and m_point_ticks, read only through GetMyPointOutAnimStart/TurnDir, both
+    /// gated on m_unit_in_point -- which the matched r0001 code only ever clears (the constructor, CSealUnit::Tick).
+    pub(crate) fn player_notify(&mut self, me: usize, j: usize, clock: f32) -> Result<(), String> {
+        let team = self.ins.get(me).ok_or("the player not in the census")?.team;
+        for u in notify_units(sim::aitask::sp_unit_of(team)) {
+            self.share_target(me, j, u, 0, clock)?;
+        }
+        Ok(())
+    }
+}
+
+/// (lane aibody16) The squads a CSealUnit::Notify(0/3/4) reaches, in order: the top's DistributeNotify walks its
+/// sub-units (each recursively) before its own PrivateNotify -- CreateSinglePlayerUnits puts squads 2 and 3 under Alpha
+/// (1), so any of 1-3 gives 2, 3, 1; every other squad has neither parent nor sub-units.
+pub(crate) fn notify_units(unit: u32) -> Vec<u32> {
+    if (1..=3).contains(&unit) { vec![2, 3, 1] } else { vec![unit] }
 }
 
 /// (lane ai21) func_0060FA90 on a follower's body: `SetAimPointW(point, NULL, false)` ([`sim::play::Player::ai_aim_at`]);

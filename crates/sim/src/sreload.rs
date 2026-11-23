@@ -165,26 +165,49 @@ impl SReload {
 /// scores kept. `items` each index's (id, max fire mode, the accuracy at the range, ItemHasAmmo); None a slot with no
 /// weapon. The index chosen, or None (ChooseWeapon's false).
 pub fn choose_weapon(items: &[Option<(u8, i32, f32, bool)>]) -> Option<usize> {
+    let v: Vec<_> = items.iter().map(|x| x.map(|(a, b, c, d)| (a, b, c, d, 0.0))).collect();
+    choose_weapon_hint(&v, 0)
+}
+
+/// (lane aibody16) ChooseWeapon over a range hint (`CAiWepHint(float range)`: m_2 2, auto 1, burst 1, bit 8) with its
+/// m_mode -- AttackTick's 0, a Navy SEAL's SetTarget 1 under m_aibit16 without 17 (seal_ai.cpp 0x566540). HintScore in
+/// ChooseWeapon's order, each only while the score is above 0: m_mode (mode 1: 0.2 off a weapon whose sound radius,
+/// func_00563BC0's m_soundradius, is not under 100), m_auto (0.2 off without full auto), m_burst (0.2 off without a
+/// burst), then m_2 (non-zero) docking by m_mode again with `good` false (mode 1: 0.2 off every weapon). `items` each
+/// index's (id, max fire mode, the accuracy at the range, ItemHasAmmo, m_soundradius).
+pub fn choose_weapon_hint(items: &[Option<(u8, i32, f32, bool, f32)>], mode: u32) -> Option<usize> {
+    let hint = |score: &mut f32, mode: u32, good: bool| match mode {
+        1 => *score -= if good { 0.0 } else { 0.2 },
+        2 => *score -= if good { 1.0 } else { 0.0 },
+        3 => *score -= if good { 0.0 } else { 1.0 },
+        _ => {}
+    };
     let mut top = -1.0f32;
     let mut best = None;
     for (i, it) in items.iter().enumerate() {
         if !(top < 1.0) {
             break;
         }
-        let Some((id, max_mode, acc, ammo)) = *it else { continue };
+        let Some((id, max_mode, acc, ammo, sound)) = *it else { continue };
         if !ammo || matches!(id, 151..=153 | 121..=128 | 142 | 143 | 171..=179) {
             continue;
         }
         let mut score = acc;
-        // m_mode 0: none; m_auto 1 (HintScore mode 1: 0.2 off a weapon without full auto)
-        if !(score <= 0.0) && max_mode < 3 {
-            score -= 0.2;
+        if !(score <= 0.0) && mode != 0 {
+            hint(&mut score, mode, sound < 100.0);
+        }
+        // m_auto 1
+        if !(score <= 0.0) {
+            hint(&mut score, 1, max_mode >= 3);
         }
         // m_burst 1
-        if !(score <= 0.0) && max_mode < 2 {
-            score -= 0.2;
+        if !(score <= 0.0) {
+            hint(&mut score, 1, max_mode >= 2);
         }
-        // m_2 2 passes m_mode (0): nothing
+        // m_2 2: HintScore(score, m_mode, false)
+        if !(score <= 0.0) {
+            hint(&mut score, mode, false);
+        }
         score = score.clamp(0.0, 1.0);
         if !(score <= top) {
             top = score;
@@ -197,6 +220,21 @@ pub fn choose_weapon(items: &[Option<(u8, i32, f32, bool)>]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (lane aibody16) the Navy hint's mode 1 against AttackTick's mode 0 (the control): a quiet weapon (sound radius
+    /// under 100) loses only the m_2 dock (0.2), a loud one 0.4 -- so at equal accuracy the quiet one wins under mode 1
+    /// and the first under mode 0.
+    #[test]
+    fn hint_mode_1() {
+        let items = [Some((62u8, 3, 1.0f32, true, 400.0f32)), Some((16u8, 3, 1.0f32, true, 50.0f32))];
+        assert_eq!(choose_weapon_hint(&items, 0), Some(0));
+        assert_eq!(choose_weapon_hint(&items, 1), Some(1));
+        // a thrown item and an empty one never taken
+        let items = [Some((121u8, 3, 1.0f32, true, 0.0f32)), Some((16u8, 1, 0.5f32, false, 0.0f32)), Some((62u8, 1, 0.5f32, true, 400.0f32))];
+        // 62: 0.5 - 0.2 (loud) - 0.2 (no auto) - 0.2 (no burst: the score under 0, m_2 skipped) held to 0, still over -1
+        assert_eq!(choose_weapon_hint(&items, 1), Some(2));
+        assert_eq!(choose_weapon(&[Some((62, 3, 0.7, true))]), Some(0));
+    }
 
     struct H {
         draws: Vec<i32>,

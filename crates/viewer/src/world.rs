@@ -124,12 +124,31 @@ impl Scene {
                     c
                 }
             };
+            // (lane aibody16) the CQB anim types (AnimTypes' CQB, PistolCQB and the victim's falls: the kit's type table,
+            // registered at run time) -- ai::ANIMATE's test of the played anim's kind
+            let types = (|| {
+                let builtin = client::seals::anim_type_names(&self.ovl)?;
+                let motion = self.chars.as_ref()?.cast.motion.as_ref()?;
+                let mut sets = gamez::animset::AnimSets::load(&mut self.files, &builtin, motion)?;
+                sim::kit::item_variants(&mut sets, &self.ovl.zsealetc).ok()
+            })();
+            let c = match &types {
+                Some(t) => c.with_types(t),
+                None => {
+                    eprintln!("[as] the anim type table not read: the CQB anim types unknown (ai::ANIMATE refuses)");
+                    c
+                }
+            };
             f.set_ai(c.with_difficulty(diff));
             // (lane aibody15) the shot-at state's data (data_0064FDE8, data_0064FF60)
             f.shotat_k = sim::shotat::Consts::new(&self.ovl.zsealetc);
             // (lane ai28) the AIs' looks carried from InitAiBrain's ClearLook (`mstart::made`'s brain look: the words the
             // constructors leave to the heap -- the pad and m_look_data_mdir -- taken as 0; ClearLook writes the flags)
             f.scan = sim::scan::Consts::new(&self.ovl.zsealetc);
+            // (lane aibody16) the look's constants for the walk's ai::LOOKAT (its look and its End's ClearLook(3))
+            if let (Some(c), Some(sc)) = (f.ai_consts.as_mut(), f.scan) {
+                c.look = Some(sc.look);
+            }
             f.scan_side = self.ovl.zsealetc.at(0x0065_0DD0, 4).map_or(f32::NAN, |b| f32::from_le_bytes(b.try_into().unwrap()));
             for (i, s) in f.seals.iter().enumerate() {
                 // (a Navy SEAL's look is its follow's: not carried here)
