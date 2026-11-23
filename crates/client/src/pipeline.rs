@@ -303,12 +303,27 @@ struct VuProf {
     feed_ns: u64,
     cur: Option<(u64, std::time::Instant)>,
     by: std::collections::HashMap<u64, [u64; 5]>,
+    /// VU1_SPEC=1: each launch also run from the launch before it's starting registers and memory (with the
+    /// VIF1 writes between) -- whether it would have given the same output a launch early. Per program: tried,
+    /// equal.
+    spec: Option<Box<SpecExp>>,
+}
+
+struct SpecExp {
+    vu: Vu1,
+    prev: Option<(vu::VuState, Vec<u32>, Vec<u32>)>,
+    before: Option<(vu::VuState, Vec<u32>)>,
+    pending: Option<(RunResult, vu::VuState, Vec<u32>)>,
+    by: std::collections::HashMap<u32, [u64; 4]>,
 }
 
 impl VuProf {
     fn new() -> Option<Self> {
         let every = std::env::var("VU1_REPORT").ok()?.parse().ok()?;
-        Some(VuProf { every, ..Default::default() })
+        let spec = std::env::var_os("VU1_SPEC").map(|_| {
+            Box::new(SpecExp { vu: Vu1::new(), prev: None, before: None, pending: None, by: Default::default() })
+        });
+        Some(VuProf { every, spec, ..Default::default() })
     }
     fn end_frame(&mut self) {
         self.frames += 1;
@@ -340,6 +355,17 @@ impl VuProf {
                 c[4] as f64 / n
             );
         }
+        if let Some(sp) = self.spec.as_mut() {
+            let mut v: Vec<_> = sp.by.iter().collect();
+            v.sort();
+            for (pc, c) in v {
+                eprintln!(
+                    "[vu1]   spec pc {pc:4}: tried {} same {} (kicks differ {}, registers differ {})",
+                    c[0], c[1], c[2], c[3]
+                );
+            }
+            sp.by.clear();
+        }
         self.by.clear();
         self.feed_ns = 0;
     }
@@ -350,6 +376,30 @@ impl VifHost for ToGs<'_> {
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
             let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+            if let Some(sp) = p.spec.as_mut() {
+                sp.before = Some((vu.state, vu.mem.clone()));
+                if let Some((ps, pm, pa)) = sp.prev.as_ref() {
+                    if sp.vu.micro != vu.micro {
+                        sp.vu.micro.copy_from_slice(&vu.micro);
+                        sp.vu.code_changed();
+                    }
+                    // the launch before's start, with what VIF1 wrote since it ended
+                    let mut m = pm.clone();
+                    for (i, w) in m.iter_mut().enumerate() {
+                        if vu.mem[i] != pa[i] {
+                            *w = vu.mem[i];
+                        }
+                    }
+                    let mut st = *ps;
+                    st.top = vu.state.top;
+                    st.itop = vu.state.itop;
+                    st.tpc = vu.state.tpc;
+                    sp.vu.state = st;
+                    sp.vu.mem.copy_from_slice(&m);
+                    sp.vu.model = vu.model;
+                    sp.pending = sp.vu.run(pc).ok().map(|r| (r, sp.vu.state, sp.vu.mem.clone()));
+                }
+            }
             p.cur = Some((((pc as u64) << 32) | k as u64, std::time::Instant::now()));
         }
     }
@@ -363,6 +413,25 @@ impl VifHost for ToGs<'_> {
             e[2] += t0.elapsed().as_nanos() as u64;
             e[3] += r.kicks.len() as u64;
             e[4] += r.kicks.iter().map(|k| k.data.len() as u64).sum::<u64>();
+        }
+        if let Some(sp) = self.prof.as_mut().and_then(|p| p.spec.as_mut())
+            && let Ok(r) = r.as_ref()
+        {
+            let pc = _vu.state.tpc; // keyed by where it ended (the start is not kept here)
+            if let Some((sr, ss, sm)) = sp.pending.take() {
+                let e = sp.by.entry(pc).or_default();
+                e[0] += 1;
+                let kd = sr.kicks != r.kicks;
+                let rd = ss != _vu.state;
+                if !kd && !rd && sm == _vu.mem && sr.cycle == r.cycle && sr.t == r.t {
+                    e[1] += 1;
+                }
+                e[2] += kd as u64;
+                e[3] += rd as u64;
+            }
+            if let Some((bs, bm)) = sp.before.take() {
+                sp.prev = Some((bs, bm, _vu.mem.clone()));
+            }
         }
         self.st.launches += 1;
         let r = match r {
@@ -850,6 +919,12 @@ impl Pipeline {
                     let (mut vif, mut vu) = vv.0;
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
                     let mut prof = VuProf::new();
+                    // VU1_DUMP=path (with VU1_REPORT): micro memory and each pair's executions (the coverage
+                    // run: block by block, not compiled) written at each report
+                    let dump = std::env::var("VU1_DUMP").ok().filter(|_| prof.is_some());
+                    if dump.is_some() {
+                        vu.coverage = Some(vec![0; 2048]);
+                    }
                     for m in vrx {
                         match m {
                             VMsg::Words(w) => {
@@ -872,6 +947,14 @@ impl Pipeline {
                             VMsg::Fwd(m) => {
                                 if let (Some(p), Msg::EndFrame) = (prof.as_mut(), &m) {
                                     p.end_frame();
+                                    if let (Some(d), Some(c)) = (&dump, vu.coverage.as_ref())
+                                        && p.frames % p.every == 0
+                                    {
+                                        let mb: Vec<u8> = vu.micro.iter().flat_map(|w| w.to_le_bytes()).collect();
+                                        let cb: Vec<u8> = c.iter().flat_map(|w| w.to_le_bytes()).collect();
+                                        let _ = std::fs::write(format!("{d}.{}.micro", p.frames), mb);
+                                        let _ = std::fs::write(format!("{d}.{}.cov", p.frames), cb);
+                                    }
                                 }
                                 let _ = gtx.send(m);
                             }
