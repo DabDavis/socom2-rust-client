@@ -1467,8 +1467,12 @@ impl Free {
                     }
                 }
             }
-            if let Err(e) = sense(i) {
-                self.aware_lost.entry(i).or_insert(e);
+            if let Err(e) = sense(i)
+                && !self.aware_lost.contains_key(&i)
+            {
+                // (lane aibody12) said once: why this AI's alertness stops being ours
+                eprintln!("[ab12] seal {i}: its alertness lost (from now its frame refuses where it reads it): {e}");
+                self.aware_lost.insert(i, e);
             }
             let aware = self.aware_lost.get(&i).is_none().then(|| k.aware_band());
             let top = k.stack.as_ref().and_then(|s| s.kinds.first().copied());
