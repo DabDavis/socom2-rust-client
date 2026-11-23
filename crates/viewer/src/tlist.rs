@@ -547,12 +547,11 @@ impl Live {
         let (mut most, mut sum_e, mut ne, mut least, mut sum_f, mut nf) = (0.0f32, 0.0f32, 0i32, 0.0f32, 0.0f32, 0i32);
         let mut threat_why: Option<String> = None;
         for tg in &list {
-            // (an entry with no entity is skipped: `if (!te) continue`)
-            if tg.id == 0 {
-                continue;
-            }
             let Some(j) = self.census_of(tg.id) else {
-                threat_why.get_or_insert_with(|| format!("a target list entry ({}) not a census SEAL (SensorPerceivable, its worth)", tg.id));
+                // a turret: SensorPerceivable's TurretSensed (its flags' bit 2 and not 0x10) -- not sensed, no worth
+                if self.turrets.get(tg.id as usize).is_some_and(|t| t.sensed) {
+                    threat_why.get_or_insert_with(|| format!("a sensed turret ({}) on the list: its worth (func_0060B7F0 on a turret) not written", tg.id));
+                }
                 continue;
             };
             let Some(s) = self.ins.get(j) else { continue };
