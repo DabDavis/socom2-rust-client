@@ -108,9 +108,28 @@ pub fn line_visibility(maps: &AiMaps, from: [f32; 3], to: [f32; 3], flags: u32) 
     if flags & 1 == 0 {
         return Err("ComputeLineVisibility without flag 1 (_VisSeeLineCallback: the doors' state)");
     }
+    Ok(line_visibility_file_doors(maps, from, to, flags))
+}
+
+/// (lane aibody23) `CAiMaps::ComputeLineVisibility(from, to, flags)` with either callback: without flag 1
+/// `_VisSeeLineCallback` first makes an opaque cell (soil 0, 8, 10), or a door / type-7 action shut (state 0), take the
+/// line whole -- the doors' state the FILE's (`_reset_cell`'s 0): a door opened at run time is the caller's to refuse.
+pub fn line_visibility_file_doors(maps: &AiMaps, from: [f32; 3], to: [f32; 3], flags: u32) -> f32 {
     let (y0, y1) = (from[1], to[1]);
     let mut vis = 0.0f32;
     let ok = walk_line(maps, from, to, 0.2, &mut |s| {
+        if flags & 1 == 0 {
+            let sl = soil(s.cell);
+            if matches!(sl, 0 | 8 | SOIL_NOALT) {
+                vis = 1.0;
+            } else if s.cell & 0x80 != 0
+                && let Some(a) = s.map.action(s.loc)
+                && (a.kind == 1 || a.kind == 7)
+                && a.state == 0
+            {
+                vis = 1.0;
+            }
+        }
         let y = y0 * (1.0 - s.t) + y1 * s.t;
         let alt = s.map.altitude(s.cell);
         if alt > y && !badalt(s.cell) && soil(s.cell) != SOIL_NOALT {
@@ -129,9 +148,21 @@ pub fn line_visibility(maps: &AiMaps, from: [f32; 3], to: [f32; 3], flags: u32) 
         vis < 1.0
     });
     if !ok {
-        return Ok(0.0);
+        return 0.0;
     }
-    Ok(1.0 - vis.clamp(0.0, 1.0))
+    1.0 - vis.clamp(0.0, 1.0)
+}
+
+/// (lane aibody23) `CAiMaps::ComputeLineVisibility(from cell, to, flags, height)`: from the cell's centre raised by
+/// `height` (GetCellCenter; a cell with none is fully visible, 1).
+pub fn line_visibility_from_cell(maps: &AiMaps, from: Loc, to: [f32; 3], flags: u32, height: f32) -> f32 {
+    match maps.cell_center(from) {
+        Some(mut p) => {
+            p[1] += height;
+            line_visibility_file_doors(maps, p, to, flags)
+        }
+        None => 1.0,
+    }
 }
 
 /// What `CAiMaps::CanSeePoint` leaves to its Chance.

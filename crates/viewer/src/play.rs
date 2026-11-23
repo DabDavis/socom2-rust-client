@@ -302,6 +302,8 @@ impl Play {
             let st = self.setup.statics(&cx);
             let mut col = sim::collide::Collide::new(world, assets);
             col.materials = Some(&self.setup.mats);
+            // (lane aibody23) the SEAL's own node, every probe's m_Node
+            col.own = Some(self.child);
             let state: Vec<u8> = (0..16)
                 .map(|i| match (self.prev[i], pad.down[i]) {
                     (false, true) => 1,
@@ -413,6 +415,7 @@ impl Play {
         let st = self.setup.statics(&cx);
         let mut col = sim::collide::Collide::new(world, assets);
         col.materials = Some(&self.setup.mats);
+        col.own = Some(self.child);
         let r = match collide(&mut self.player, st.cx, &mut m) {
             Ok(()) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
             Err(e) => Err(e),

@@ -243,6 +243,27 @@ impl Scene {
             };
             // (lane aibody15) each body's m_1458 (HandleEvent's comrade's shot)
             let haim = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).map(|s| s.aim);
+            // (lane aibody23) HandleEvent's visible event: the AI's view cone as the sightings' cone test makes it (this
+            // frame's UpdateViewCone: its head, its look, the node), on a VU0 of its own
+            let mut cone_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            let mut hcone = |i: usize, view: &sim::sense::View| -> Result<sim::sense::Cone, String> {
+                let vu0 = cone_vu0.as_mut().ok_or("the VU0 microcode")?;
+                let me = bodies.iter().find(|b| b.id == i as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("the AI's body not posed (its head)")?;
+                let look = me.look.ok_or("the AI's look turning (m_look: ScanTick's, not live)")?;
+                let (head, m) = me.part_w(vu0, "head")?;
+                Ok(sim::sense::view_cone_ai(head, sim::throw::rotate(&m, look), &m, view.visrange, view.fovtan))
+            };
+            // (lane aibody23) func_00558AE0's HasSniperRifle: the AI body's kit (as the target state's StayPut reads it) at
+            // the pass's start (the pass's own work on a body -- its sightings' reactions -- does not change its kit)
+            let snipers: Vec<Option<bool>> = (0..f.seals.len())
+                .map(|i| {
+                    self.followers.iter().find(|x| x.idx == i && x.refused.is_none()).map(|b| {
+                        let kit = &b.play.player.body.kit;
+                        kit.cur().is_some_and(|w| sim::zoom::id_type(w.id) == 101) && kit.cur_item_has_ammo()
+                    })
+                })
+                .collect();
+            let hsniper = |i: usize| snipers.get(i).copied().flatten();
             // (lane aibody14) the AI's EventTick on a copy of its controller (its alertness the pass's), the pass's rand
             macro_rules! event_tick {
                 ($j:expr) => {
@@ -253,7 +274,7 @@ impl Scene {
                         }
                         let mut rb = rnd.borrow_mut();
                         match (rb.as_mut(), self.aimaps.as_ref()) {
-                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot, &haim),
+                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot, &haim, &mut hcone, &hsniper),
                             _ => {
                                 self.hear.lost.entry($j).or_insert_with(|| "hearing: the game's rand or the AI maps not read".into());
                             }
@@ -1258,6 +1279,18 @@ impl Scene {
                                 d.1,
                                 fol.get(&x.idx).map_or("", |s| s.as_str())
                             );
+                        }
+                        // (lane aibody23) AB_TRACE=NAME[:FROM-TO]: a named body's every frame (the place, the velocity, the
+                        // ground, the throttles) -- a harness trace
+                        if let Ok(t) = std::env::var("AB_TRACE") {
+                            let mut it = t.splitn(2, ':');
+                            let nm = it.next().unwrap_or("");
+                            let (lo, hi) = it.next().and_then(|r| r.split_once('-')).map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
+                            let fr = x.play.player.frames;
+                            if x.name == nm && fr >= lo && fr <= hi {
+                                let p = &x.play.player;
+                                eprintln!("[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}", x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1);
+                            }
                         }
                         d
                     }
