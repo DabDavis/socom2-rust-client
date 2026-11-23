@@ -18,6 +18,8 @@ pub struct Frame {
     pub vel: Option<[u32; 3]>,
     pub quat: Option<[u32; 4]>,
     pub thr: Option<[u32; 4]>,
+    /// (lane pplayer18) PADREC_SEAL=ID (the record's id: census + 2): that SEAL's place and quat after the frame
+    pub other: Option<([u32; 3], [u32; 4])>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -73,10 +75,18 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take() });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None });
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
                 let t: Vec<&str> = x.split_whitespace().collect();
+                let other = std::env::var("PADREC_SEAL").ok();
+                if other.as_deref().is_some_and(|o| t.first() == Some(&o))
+                    && let Some(f) = pr.frames.last_mut()
+                {
+                    let at = |w: &str| t.iter().position(|x| *x == w);
+                    let h = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
+                    f.other = (|| Some(([h(at("pos")?, 1)?, h(at("pos")?, 2)?, h(at("pos")?, 3)?], [h(at("quat")?, 1)?, h(at("quat")?, 2)?, h(at("quat")?, 3)?, h(at("quat")?, 4)?])))();
+                }
                 if t.first() == Some(&"2")
                     && let Some(i) = t.iter().position(|w| *w == "pos")
                     && let Some(f) = pr.frames.last_mut()

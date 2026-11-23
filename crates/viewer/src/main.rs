@@ -3544,6 +3544,29 @@ fn main() {
                             }
                         }
                     }
+                    // (lane pplayer18) PADREC_SEAL=ID: that SEAL's (census ID - 2, the driven follower's body) place and quat
+                    // against the record's S line; the first frame each parts said, with both
+                    if let (Some((rp, rq)), Ok(id)) = (r.frames[k as usize].other, std::env::var("PADREC_SEAL").map(|v| v.parse::<usize>().unwrap_or(0))) {
+                        let ours = s.followers.iter().find(|x| x.idx + 2 == id).map(|x| (x.play.player.pos, x.play.player.quat.0));
+                        let f32s = |v: &[u32]| v.iter().map(|b| f32::from_bits(*b)).collect::<Vec<_>>();
+                        match ours {
+                            None if rec_parted & 8 == 0 => {
+                                rec_parted |= 8;
+                                eprintln!("[padrec] frame {k}: SEAL {id} not a driven follower here");
+                            }
+                            Some((op, oq)) => {
+                                if rec_parted & 16 == 0 && op.map(f32::to_bits) != rp {
+                                    rec_parted |= 16;
+                                    eprintln!("[padrec] frame {k}: SEAL {id}'s place parts: ours {op:?} rec {:?}", f32s(&rp));
+                                }
+                                if rec_parted & 32 == 0 && oq.map(f32::to_bits) != rq {
+                                    rec_parted |= 32;
+                                    eprintln!("[padrec] frame {k}: SEAL {id}'s quat parts: ours {oq:?} rec {:?}", f32s(&rq));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     // the player's place against the record's (its bits): the first frame they part said
                     if !pos_parted
                         && let Some(rp) = r.frames[k as usize].pos
