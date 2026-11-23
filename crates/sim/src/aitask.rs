@@ -1032,7 +1032,9 @@ impl Ctl {
             // SetAiMode(1) -- AiStateIs(FOLLOW) still: 6 --, the host's path flag, SetDoAiMapCollide(true) and SetAiBit2's
             // part ([`Effect::FollowSignal`]`(2)`, the caller's to apply at once); its m_master = 0 makes the next
             // CheckMaster's UpdatePhase(0), which OnSignal(3)'s own UpdatePhase(0) has done before it
-            Some(stack::FOLLOW) if state == stack::SHOTAT => {
+            // (lane aibody19) CAiSFollow::OnSignal(2) reads nothing of the state pushed (seal_aifollow.cpp): any push
+            // covers the follow so (a state whose own SIGNAL_0 is not written still refuses below)
+            Some(stack::FOLLOW) => {
                 self.follow_covered = Some(Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed });
                 self.effects.push(Effect::StackSignal(2));
                 self.own_signal_goal(2);
