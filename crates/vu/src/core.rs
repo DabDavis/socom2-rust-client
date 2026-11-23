@@ -14,6 +14,8 @@ use crate::float::hw as fh;
 use crate::tables::*;
 
 mod tc;
+mod track;
+pub use track::{R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, RegSet, Refusal, Track};
 
 /// Data memory, in quadwords.
 pub const MEMQ: usize = 1024;
@@ -806,6 +808,14 @@ pub struct Vu1 {
     /// If set, each instruction pair's executions are counted here (2048 entries): coverage.
     pub coverage: Option<Vec<u64>>,
     r: Timing,
+    /// (lane vujit5) `r.ready` written since it was last zeroed (a run stepped pairs): a run through the
+    /// compiled blocks alone never writes it, so the next launch's reset leaves its 1 KB alone
+    ready_dirty: bool,
+    /// (lane vujit5) the run loop's guard, [`MAX_STEPS`] by default: a run ahead of its turn from a guess
+    /// may loop where the true one does not, and is stopped sooner (runaway)
+    pub step_limit: u32,
+    /// (lane vujit5) if set, VIF1's UNPACK writes into data memory are listed here (quadword, lanes x bit 0)
+    pub wlog: Option<Vec<(u16, u8)>>,
     dec: Vec<Op>,
     plans: Plans,
 }
@@ -858,6 +868,20 @@ impl Timing {
             }
         }
         ev
+    }
+
+    /// (lane vujit5) The instance [`Timing::flag_get`] reads (its push count), or -1: the launch's start value.
+    fn flag_src(&self, mac: bool) -> isize {
+        let (f, n) = if mac { (&self.mac, self.nmac) } else { (&self.clip, self.nclip) };
+        let (mut best, mut src) = (-1, -1isize);
+        for k in n.saturating_sub(NFLAG)..n {
+            let e = f[k & (NFLAG - 1)];
+            if e.vis <= self.cycle && e.vis >= best {
+                best = e.vis;
+                src = k as isize;
+            }
+        }
+        src
     }
 
     fn flag_get(&self, mac: bool) -> u32 {
@@ -2202,7 +2226,8 @@ struct Sig {
 
 impl PartialEq for Sig {
     fn eq(&self, o: &Sig) -> bool {
-        self.qp == o.qp && self.pp == o.pp && self.n == o.n && self.e[..self.n as usize] == o.e[..o.n as usize]
+        // (lane vujit5) by hand: the slice compare was a memcmp call even for the empty Sig of every launch's start
+        self.qp == o.qp && self.pp == o.pp && self.n == o.n && (0..self.n as usize).all(|k| self.e[k] == o.e[k])
     }
 }
 
@@ -2284,6 +2309,8 @@ struct Plan {
     ends: bool,
     /// The plans run next, by start pc (plan index + 1; 0: none): their `sig` is this `exit`.
     succ: [(u16, u32); 2],
+    /// (lane vujit5) its registers read and written, for a tracked run
+    sum: track::RegSum,
 }
 
 /// The plans, kept across launches: dropped when the code changes (`load_micro`,
@@ -2306,6 +2333,8 @@ struct Plans {
     /// Block starts that cannot be planned (a slow pair, a branch in a delay slot, an E bit on a
     /// branch, its delay slot or before a branch, a block past BLOCK_MAX): run by steps.
     unplannable: Vec<bool>,
+    /// (lane vujit5) by start pc, the plan (index + 1; 0: none yet) entered with the empty Sig
+    entry: Vec<u32>,
 }
 
 impl Plans {
@@ -2322,6 +2351,7 @@ impl Plans {
             stale: false,
             trusted: false,
             unplannable: vec![false; MICROP],
+            entry: vec![0; MICROP],
         }
     }
 
@@ -2350,6 +2380,7 @@ impl Plans {
             for v in &mut self.by_pc {
                 v.clear();
             }
+            self.entry.fill(0);
         }
         self.unplannable.iter_mut().for_each(|u| *u = false);
     }
@@ -2522,6 +2553,7 @@ impl Plans {
         let mlen = self.mops.len() as u32 - moff;
         self.tis.truncate(moff as usize);
         tc::compile(&self.mops[moff as usize..], &mut self.tis);
+        let sum = track::block(dec, start, &self.pool[off as usize..off as usize + len]);
         let id = self.plans.len() as u32;
         self.plans.push(Plan {
             start: start as u16,
@@ -2536,6 +2568,7 @@ impl Plans {
             dcycle: r.cycle,
             ends,
             succ: [(0, 0); 2],
+            sum,
         });
         self.by_pc[start].push(id);
         Some(id)
@@ -2551,6 +2584,9 @@ impl Vu1 {
             model: Model::default(),
             coverage: None,
             r: Timing::default(),
+            ready_dirty: false,
+            step_limit: MAX_STEPS,
+            wlog: None,
             dec: vec![Op::default(); MICROP],
             plans: Plans::new(),
         }
@@ -2577,6 +2613,11 @@ impl Vu1 {
         self.plans.trusted = on;
     }
 
+    /// Whether [`Vu1::set_micro_trusted`] is on.
+    pub fn plans_trusted(&self) -> bool {
+        self.plans.trusted
+    }
+
     /// The decoded pairs dropped (they are also checked against their words at every step), e.g.
     /// after `micro` was written directly.
     pub fn code_changed(&mut self) {
@@ -2595,9 +2636,20 @@ impl Vu1 {
     /// afresh, Q/P/MAC/clip carried in from the registers. `tpc` is left at the pc it stopped at.
     pub fn run(&mut self, pc: u32) -> Result<RunResult, VuError> {
         if self.model.round_nearest {
-            self.run_as::<true>(pc)
+            self.run_as::<true>(pc, None)
         } else {
-            self.run_as::<false>(pc)
+            self.run_as::<false>(pc, None)
+        }
+    }
+
+    /// (lane vujit5) [`Vu1::run`] with its read and write sets added to `trk` ([`Track`]): data memory by
+    /// the word, registers by the blocks run. A run that leaves the compiled blocks (a pair stepped, the
+    /// coverage or the planted rounding) clears `trk.ok`.
+    pub fn run_tracked(&mut self, pc: u32, trk: &mut Track) -> Result<RunResult, VuError> {
+        if self.model.round_nearest {
+            self.run_as::<true>(pc, Some(trk))
+        } else {
+            self.run_as::<false>(pc, Some(trk))
         }
     }
 
@@ -2606,7 +2658,7 @@ impl Vu1 {
     /// (the step's own timing, every pair the port's loop). Between the two the timing changes
     /// form: in blocks it is a [`Sig`] (the ready array then holds no time ahead of the clock),
     /// by pairs the ready array itself.
-    fn run_as<const NEAR: bool>(&mut self, pc: u32) -> Result<RunResult, VuError> {
+    fn run_as<const NEAR: bool>(&mut self, pc: u32, mut trk: Option<&mut Track>) -> Result<RunResult, VuError> {
         // the port's MXCSR for the run (the arithmetic is the host unit's, `float::hw`); the
         // planted round-to-nearest control keeps the host's own and the software forms
         let _rtz = (!NEAR).then(fh::Rtz::new);
@@ -2617,21 +2669,39 @@ impl Vu1 {
             model,
             coverage,
             r,
+            ready_dirty,
+            step_limit,
             dec,
             plans,
+            ..
         } = self;
+        let max_steps = *step_limit;
         let mem: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().expect("data memory is 4096 words");
         let micro: &[u32; MICROP * 2] = micro.as_slice().try_into().expect("micro memory is 4096 words");
         let dec: &mut [Op; MICROP] = dec.as_mut_slice().try_into().expect("the decode cache");
         let model = *model;
         plans.ready_for(model.vf_latency, model.plan_fault);
-        *r = Timing {
-            q_next: state.q,
-            p_next: state.p,
-            mac0: state.mac,
-            clip0: state.clip,
-            ..Default::default()
-        };
+        if *ready_dirty {
+            r.ready = [0; 256];
+            *ready_dirty = false;
+        }
+        // the rest afresh (the flag instances and the VI history are read only below their counts)
+        r.cycle = 0;
+        r.t = 0;
+        r.qp = 0;
+        r.pp = 0;
+        r.q_next = state.q;
+        r.p_next = state.p;
+        r.nmac = 0;
+        r.nclip = 0;
+        r.mac0 = state.mac;
+        r.clip0 = state.clip;
+        r.hhead = 0;
+        r.hbase = 0;
+        r.was_branch = false;
+        if let Some(k) = trk.as_deref_mut() {
+            k.launch_start();
+        }
         let mut kicks = Vec::new();
         let mut pc = (pc as usize & (MICROP - 1)) as i32;
         let mut steps = 0u32;
@@ -2658,7 +2728,18 @@ impl Vu1 {
                             Some(from) => plans.plans[from as usize].exit,
                             None => sig.unwrap(),
                         };
-                        let id = plans.get(p, &s, dec, micro);
+                        // (lane vujit5) the plans entered with no timing ahead (every launch's first) by pc
+                        let empty = s.n == 0 && s.qp == 0 && s.pp == 0;
+                        let id = match plans.entry[p] {
+                            e if empty && e != 0 => Some(e - 1),
+                            _ => {
+                                let id = plans.get(p, &s, dec, micro);
+                                if let (true, Some(id)) = (empty, id) {
+                                    plans.entry[p] = id + 1;
+                                }
+                                id
+                            }
+                        };
                         if let (Some(from), Some(id)) = (prev, id) {
                             let succ = &mut plans.plans[from as usize].succ;
                             let slot = if succ[0].1 == 0 { 0 } else { 1 };
@@ -2690,7 +2771,7 @@ impl Vu1 {
                             sig = Some(plans.plans[from as usize].exit);
                         }
                         plans.clear();
-                    } else if steps as usize + len <= MAX_STEPS as usize {
+                    } else if steps as usize + len <= max_steps as usize {
                         if coverage.is_none() && !NEAR {
                             // the compiled blocks, chained: while the next block's plan is the one
                             // cached for this exit and already checked in this run, it runs here
@@ -2720,7 +2801,14 @@ impl Vu1 {
                                 cx.before = 0;
                                 cx.pend = ([0; 4], false);
                                 cx.saved = [0; 4];
-                                let target = tc::run(&tis[plan.moff as usize..(plan.moff + plan.mlen) as usize], &mut cx);
+                                let tis = &tis[plan.moff as usize..(plan.moff + plan.mlen) as usize];
+                                let target = match trk.as_deref_mut() {
+                                    None => tc::run(tis, &mut cx),
+                                    Some(k) => {
+                                        k.fold(&plan.sum);
+                                        tc::run_tracked(tis, &mut cx, k)
+                                    }
+                                };
                                 let r = &mut *cx.r;
                                 r.t = t0 + plan.dt;
                                 r.cycle = c0 + plan.dcycle;
@@ -2740,7 +2828,7 @@ impl Vu1 {
                                 match next {
                                     Some(n)
                                         if all[n as usize].checked == *run
-                                            && steps as usize + all[n as usize].len as usize <= MAX_STEPS as usize =>
+                                            && steps as usize + all[n as usize].len as usize <= max_steps as usize =>
                                     {
                                         id = n
                                     }
@@ -2750,6 +2838,9 @@ impl Vu1 {
                         }
                         plan.checked = *run;
                         steps += len as u32;
+                        if let Some(k) = trk.as_deref_mut() {
+                            k.ok = false;
+                        }
                         let (c0, t0) = (r.cycle, r.t);
                         let pairs = &pool[plan.off as usize..plan.off as usize + len];
                         let target = match coverage {
@@ -2782,6 +2873,10 @@ impl Vu1 {
             }
 
             // ---- by pairs, the port's loop, to the next block start ----
+            *ready_dirty = true;
+            if let Some(k) = trk.as_deref_mut() {
+                k.ok = false;
+            }
             let (mut branch_to, mut in_delay_next, mut end_after) = (-1i32, false, false);
             loop {
                 let p = pc as usize & (MICROP - 1);
@@ -2790,7 +2885,7 @@ impl Vu1 {
                 let mut nxt = pc + 1;
                 let in_delay = in_delay_next;
                 steps += 1;
-                if steps > MAX_STEPS {
+                if steps > max_steps {
                     runaway = true;
                     break 'run;
                 }
@@ -2835,12 +2930,15 @@ impl Vu1 {
             }
         }
         state.tpc = pc as u32;
+        if let Some(k) = trk.as_deref_mut() {
+            k.launch_end(r.nclip);
+        }
         Ok(RunResult {
             end_pc: pc as u32,
             kicks,
             cycle: r.cycle as u32,
             t: r.t as u32,
-            steps: steps.min(MAX_STEPS),
+            steps: steps.min(max_steps),
             runaway,
         })
     }
