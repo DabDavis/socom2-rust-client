@@ -1459,7 +1459,8 @@ impl Scene {
     /// (the flush precedes the post kicks). The colours kicked are the last tick's (lane M13: rec21v's 6792).
     /// NOT bit-held: no record carries a live ring next to this side's frame; PP20_NO_POST=1 the control (none drawn).
     fn live_post(&mut self) {
-        if std::env::var("PP20_NO_POST").is_ok_and(|v| v == "1") || !self.pipe.gs.rasterize {
+        // (the GPU back end draws the passes too: its frame buffer as a texture, `tex_from_buffers`)
+        if std::env::var("PP20_NO_POST").is_ok_and(|v| v == "1") {
             return;
         }
         let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) else { return };
