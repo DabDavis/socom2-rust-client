@@ -125,6 +125,9 @@ pub const MODE_FP: u8 = 3;
 /// The camera's state across frames.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Camera {
+    /// (lane ai30) `m_cam_death_state != 0` as the tick last left it: the clip chords then meet characters
+    /// (ClipChord's and ClipCameraChord's `flag`).
+    pub death_on: bool,
     /// `zdb::CCamera`'s matrix (the last SetMatrix).
     pub matrix: M44,
     /// `m_wPos` (LookAt's eye).
@@ -250,6 +253,46 @@ pub struct Trace {
     pub aim_pitch: Option<f32>,
     pub aim: P,
     pub eye: P,
+    /// (lane ai30) GetDeadCamPoints' outputs: the point (turned, in the followed SEAL's space) and the rotation.
+    pub dead: Option<(P, M44)>,
+}
+
+/// (lane ai30) What GetDeadCamPoints hands back to the tether: run by the caller inside the tick, AFTER
+/// GetThirdPersonCamPos (UpdateDeathCamState, its Follow -- the SEAL now followed --, the look's turns).
+#[derive(Clone, Debug)]
+pub struct DeadLook {
+    /// The SEAL followed after UpdateDeathCamState (`m_entity` / `m_bc`): its node carries the point and the look.
+    pub followed: Followed,
+    /// Whether UpdateDeathCamState called Follow (m_45 cleared: the ease stops).
+    pub refollowed: bool,
+    /// The euler SetRotate takes: (DeltaAim, DeltaRot, 0).
+    pub euler: P,
+}
+
+/// `CMatrix::SetRotate(e)` (zmath_matrix.cpp): the rotation part, row by row, the rest the unit's (the tick's
+/// local `rot`: TransformVectors reads the 3x3 alone).
+pub fn set_rotate(e: P) -> M44 {
+    let (sx, cx) = (e[0].sin(), e[0].cos());
+    let (sy, cy) = (e[1].sin(), e[1].cos());
+    let (sz, cz) = (e[2].sin(), e[2].cos());
+    [
+        cz * cy + sz * (sy * sx),
+        sz * cx,
+        -cz * sy + cy * sz * sx,
+        0.0,
+        -(cy * sz) + cz * (sy * sx),
+        cz * cx,
+        sz * sy + sx * (cz * cy),
+        0.0,
+        cx * sy,
+        -sx,
+        cx * cy,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
 }
 
 fn sub(a: P, b: P) -> P {
@@ -347,6 +390,7 @@ impl Camera {
     /// the rate 0.03, no ease, every region), its matrix the unit.
     pub fn new(peek_decay: f32, kind_rule: KindRule) -> Camera {
         Camera {
+            death_on: false,
             matrix: UNIT,
             w_pos: [0.0; 3],
             peek_cur: 0.0,
@@ -511,7 +555,7 @@ impl Camera {
                 let b = transform(&f.node, c1);
                 tr.clip_chord = Some((a, b));
                 // ClipChord: the camera flag cleared, characters met (no death camera)
-                let hits = w.intersects(a, b, true, false);
+                let hits = w.intersects(a, b, !self.death_on, false);
                 if let Some(hit) = self.nearest_cam(&hits, a, a) {
                     let d = sub(b, hit.pos);
                     z += (d[0] * d[0] + d[2] * d[2]).sqrt();
@@ -535,7 +579,7 @@ impl Camera {
         let camera_flag = self.peek_cur == 0.0;
         self.tether_hits = false;
         tr.chord = Some((p0, p1));
-        let hits = w.intersects(p0, p1, true, camera_flag);
+        let hits = w.intersects(p0, p1, !self.death_on, camera_flag);
         let di = self.nearest_cam(&hits, p0, p0);
         if self.short_timer > 0.0 {
             self.short_timer -= dt;
@@ -586,7 +630,7 @@ impl Camera {
         let up = add(pout, upv);
         let mask = self.see_regions | 1;
         tr.feelers = Some((pout, [pr, pl, up, down], mask));
-        let sets = w.feelers(pout, [pr, pl, up, down], mask, true, camera_flag);
+        let sets = w.feelers(pout, [pr, pl, up, down], mask, !self.death_on, camera_flag);
         // GetNearestIntersect: nearest each set's tail (the out point the feelers left from)
         let tail = pout;
         let near = |hs: &Vec<CamHit>| -> Option<P> {
@@ -992,8 +1036,31 @@ impl Camera {
     /// `*T0_COUNT * zSys.timerScale`, the hardware timer's seconds the game reads), APTeatherCam, the
     /// effects node's local matrix on top, SetMatrix. Returns the matrix (and sets it).
     pub fn tick(&mut self, vu0: &mut Vu0, f: &Followed, w: &mut dyn CamWorld, effects: Option<&M44>, dt: f32, t0_dt: f32, tr: &mut Trace) -> Result<M44, &'static str> {
-        if (f.top_state == 8 || f.state == 8) && f.is_player {
-            return Err("the death camera (the player's state 8): not written");
+        self.tick_dead(vu0, f, w, effects, dt, t0_dt, tr, None)
+    }
+
+    /// (lane ai30) [`Camera::tick`] with the death camera: `dead` is GetDeadCamPoints' part the caller runs
+    /// (UpdateDeathCamState with its Follow, the look's turns) once the player is down (the top blend's or the
+    /// SEAL's state 8: SetDeathState(1)) or the death camera is on (`death_on`); `None` refuses then. `f` is the SEAL
+    /// the camera follows as the tick starts (the peek, GetThirdPersonCamPos); [`DeadLook::followed`] the one after.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_dead(
+        &mut self,
+        vu0: &mut Vu0,
+        f: &Followed,
+        w: &mut dyn CamWorld,
+        effects: Option<&M44>,
+        dt: f32,
+        t0_dt: f32,
+        tr: &mut Trace,
+        dead: Option<&mut dyn FnMut() -> Result<DeadLook, &'static str>>,
+    ) -> Result<M44, &'static str> {
+        let dying = self.death_on || ((f.top_state == 8 || f.state == 8) && f.is_player);
+        if dying && dead.is_none() {
+            return Err("the death camera (the player's state 8): no GetDeadCamPoints given");
+        }
+        if dying && self.mode != MODE_TETHER {
+            return Err("the death camera in a mode but the tether: not written");
         }
         let goal = if f.state == 8 || f.state == 2 {
             0.0
@@ -1042,14 +1109,38 @@ impl Camera {
         self.preset_matrix_unknown = false;
         // APTeatherCam
         let (mut pos, off, tether) = self.third_person(vu0, f, w, tr)?;
-        // GetTetherCamPoints (no death camera): the SEAL's state 8 turns the view
-        let mut turn = 0.0f32;
-        if f.state == 8 {
-            turn = -2.5132742 * dt;
-        }
-        turn = wrap_pi(turn);
-        let rot = rot_y(&UNIT, turn);
-        pos = rotate(&rot, pos);
+        // GetTetherCamPoints: the player down starts the death camera (GetDeadCamPoints: its point turned by
+        // DeltaAim/DeltaRot, the SEAL now followed carrying it), else the SEAL's state 8 turns the view
+        let owned: Followed;
+        let mut dead_rot: Option<M44> = None;
+        let f = if dying {
+            self.death_on = true;
+            let d = (dead.unwrap())()?;
+            let rot = set_rotate(d.euler);
+            pos = rotate(&rot, pos);
+            tr.dead = Some((pos, rot));
+            if d.refollowed {
+                self.ease_on = false;
+            }
+            dead_rot = Some(rot);
+            owned = d.followed;
+            &owned
+        } else {
+            f
+        };
+        let rot = match dead_rot {
+            Some(r) => r,
+            None => {
+                let mut turn = 0.0f32;
+                if f.state == 8 {
+                    turn = -2.5132742 * dt;
+                }
+                turn = wrap_pi(turn);
+                let rot = rot_y(&UNIT, turn);
+                pos = rotate(&rot, pos);
+                rot
+            }
+        };
         pos = transform(&f.node, pos);
         let mut look = Self::fwdlook(vu0, f, [0.0, 0.0, -1000.0])?;
         look = rotate(&rot, look);

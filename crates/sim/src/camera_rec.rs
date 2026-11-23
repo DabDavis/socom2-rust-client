@@ -47,6 +47,42 @@ pub struct Fr {
     /// an A line after every camera probe of a frame the camera did not tick (CZHudMissionCams::HudTick's
     /// UpdateCameraRegions, the mission's camera placing it)
     pub hud_alt: Option<DiLine>,
+    /// (lane ai30) the death camera's lines (cb-die-1 and later combat records): `[cb] Dc` raw (the entry and
+    /// return), GetDeadCamPoints' outputs (`[cb] Dp`: the point, the aim point, the rotation, the answer), the other
+    /// SEALs' `[ai] N e` (pos, quat, st, top state, aim) and `Pd` roots, and `[cb] h` alive words by SEAL id.
+    pub dc: Vec<String>,
+    pub dp: Option<(P, P, [f32; 16], u8)>,
+    pub others: HashMap<u32, Other>,
+    pub alive: Vec<(u32, bool)>,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Other {
+    pub pos: P,
+    pub quat: [f32; 4],
+    pub st: i32,
+    pub top_state: i32,
+    pub aim_pitch: f32,
+    pub root: Option<P>,
+}
+
+fn e_fields(t: &[&str]) -> Option<(P, [f32; 4], i32, i32, f32)> {
+    let at = |k: &str| t.iter().position(|x| *x == k);
+    let h = |i: usize| hexf(t.get(i)?);
+    let p = at("pos")?;
+    let q = at("quat")?;
+    Some((
+        [h(p + 1)?, h(p + 2)?, h(p + 3)?],
+        [h(q + 1)?, h(q + 2)?, h(q + 3)?, h(q + 4)?],
+        t.get(at("st")? + 1)?.parse().ok()?,
+        t.get(at("top")? + 2)?.parse().ok()?,
+        h(at("aim")? + 1)?,
+    ))
+}
+
+fn pd_root(t: &[&str]) -> Option<P> {
+    let k = t.windows(2).position(|w| w[0] == "p" && w[1] == "0")?;
+    Some([hexf(t.get(k + 3)?)?, hexf(t.get(k + 4)?)?, hexf(t.get(k + 5)?)?])
 }
 
 pub fn frames(log: &str) -> Vec<Fr> {
@@ -70,6 +106,33 @@ pub fn frames_with(log: &str, untagged: bool) -> Vec<Fr> {
             continue;
         }
         let Some(f) = v.last_mut() else { continue };
+        if line.starts_with("[cb] Dc ") {
+            f.dc.push(line.to_string());
+            continue;
+        } else if let Some(r) = line.strip_prefix("[cb] Dp ") {
+            let t: Vec<&str> = r.split(' ').collect();
+            let h = |i: usize| hexf(t[i]).unwrap();
+            f.dp = Some(([h(0), h(1), h(2)], [h(3), h(4), h(5)], std::array::from_fn(|k| h(7 + k)), t[24].parse().unwrap()));
+            continue;
+        } else if let Some(r) = line.strip_prefix("[cb] h ") {
+            let t: Vec<&str> = r.split(' ').collect();
+            if let (Ok(id), Some(a)) = (t[0].parse::<u32>(), t.iter().position(|x| *x == "alive")) {
+                f.alive.push((id, t[a + 1] == "1"));
+            }
+            continue;
+        } else if let Some(r) = line.strip_prefix("[ai] ") {
+            let t: Vec<&str> = r.split(' ').collect();
+            let Ok(id) = t[0].parse::<u32>() else { continue };
+            if t.get(1) == Some(&"e") {
+                if let Some((pos, quat, st, top_state, aim_pitch)) = e_fields(&t) {
+                    let o = f.others.entry(id).or_default();
+                    (o.pos, o.quat, o.st, o.top_state, o.aim_pitch) = (pos, quat, st, top_state, aim_pitch);
+                }
+            } else if t.get(1) == Some(&"Pd") {
+                f.others.entry(id).or_default().root = pd_root(&t);
+            }
+            continue;
+        }
         if let Some(r) = line.strip_prefix("[sim] e ") {
             let t: Vec<&str> = r.split(' ').collect();
             let at = |k: &str| t.iter().position(|x| *x == k).unwrap();
@@ -119,6 +182,17 @@ pub struct Fed<'a> {
     regions: &'a HashMap<(Vec<u8>, usize), u32>,
     first: Option<String>,
     asked: usize,
+}
+
+impl<'a> Fed<'a> {
+    /// (lane ai30) the camera's probes of a frame, fed back as asked.
+    pub fn new(lines: &'a [DiLine], alt: Option<&'a DiLine>, regions: &'a HashMap<(Vec<u8>, usize), u32>) -> Fed<'a> {
+        Fed { lines: lines.iter().collect(), alt, regions, first: None, asked: 0 }
+    }
+    /// The first probe that differed, and how many are left unasked.
+    pub fn first(&self) -> (Option<&String>, usize) {
+        (self.first.as_ref(), self.lines.len())
+    }
 }
 
 impl Fed<'_> {

@@ -122,6 +122,12 @@ impl DeathCam {
         self.rumble_timer = rumble * self.fade_out;
     }
 
+    /// Follow's last two stores (camera.cpp): the death camera's turns put back (DeltaRot, DeltaAim).
+    fn followed(&mut self) {
+        self.delta_rot = 0.0;
+        self.delta_aim = 0.0;
+    }
+
     /// UpdateDeathCamState offline.
     pub fn update(&mut self, k: &DeathK, i: &DcIn, dt: f32) -> Result<Vec<Ev>, &'static str> {
         let mut ev = vec![];
@@ -164,6 +170,7 @@ impl DeathCam {
                                     self.timer = 3.0 + self.fade_in;
                                     self.state = 4;
                                     ev.push(Ev::Follow { id: killer, part: None });
+                                    self.followed();
                                 }
                                 _ => {}
                             }
@@ -182,6 +189,7 @@ impl DeathCam {
                             self.state = 6;
                             if let Some(id) = self.killed {
                                 ev.push(Ev::Follow { id, part: Some("spinelo") });
+                                self.followed();
                             } else {
                                 return Err("the death camera: Follow of no killed SEAL");
                             }
@@ -258,10 +266,10 @@ impl DeathCam {
         Ok(ev)
     }
 
-    /// WRITTEN, NOT HELD (the record's `[cb] Dp` lines show Follow putting the turns back and the pitch's clamp by
-    /// the followed SEAL's m_netlife: neither is written here). GetDeadCamPoints offline (after `update`): the turn of the look by state (6 a slow spin; 2 and 4 none;
-    /// 3 and 7 refused), wrapped, the pitch held to -1..1 (-1..-0.2 for a SEAL not at net life 1: `pitch_low`),
-    /// and the rotation (SetRotate's euler: DeltaAim about x, DeltaRot about y) for the caller to apply.
+    /// GetDeadCamPoints offline (after `update`, whose Follow put the turns back): the turn of the look by state (6 a
+    /// slow spin; 2 and 4 none; 3 and 7 refused), wrapped, the pitch held to -1..1 (-1..-0.2 when the SEAL now
+    /// followed is not at net life 1 -- `pitch_low`: OnDeath sets NETLIFE_DOWN, PostMortemPreTick DEAD), and the
+    /// euler SetRotate takes (DeltaAim about x, DeltaRot about y). Held by `deathview_record` (cb-die-1's `[cb] Dp`).
     pub fn look(&mut self, dt: f32, pitch_low: bool) -> Result<[f32; 3], &'static str> {
         match self.state {
             6 => self.delta_rot += 0.8725 * dt,
