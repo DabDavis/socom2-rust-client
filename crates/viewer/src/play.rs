@@ -186,7 +186,9 @@ impl Pad {
                 _ => 128,
             }
         };
-        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), 128];
+        // (lane pplayer18) F / V the right stick's y (the pitch: controller.rdr's look axis, raw[3] -- the keyboard had none,
+        // so a window run's rounds went into the ground): F the stick up (0), V down (255)
+        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), axis(held(K::KeyF), held(K::KeyV))];
         let (light, hard) = (held(K::KeyC), held(K::KeyZ));
         d[btn::TRIANGLE] = light || hard;
         d[btn::R1] = held(K::Space);
@@ -630,6 +632,17 @@ impl Play {
     /// (lane pworld8) func_00592CA0 on the player's pad (CleanupCamera): CPad::Flush(false) -- every button KEY_UP and
     /// `m_held` cleared, the sticks' `m_210`/`m_220` cleared and CPad::Tick(1/30) on the pad as it reads now (`raw`)
     /// -- then the buttons 9, 8, 6, 7 set KEY_UP (already). `m_click` (-3 each) has no consumer here.
+    /// (lane pplayer18) CSealCtrl::StopRumbler on the player's pad (PlayCamera, hud_missioncams.cpp): CPad::Tick(0) on
+    /// the pad as it reads now, then CInput::Flush -- every button KEY_UP (the next tick's states from up: a release
+    /// across it is not seen). CPad::Flush's stick fields are not modelled here (the controllers are off while the
+    /// film plays; its CleanupCamera's flush follows).
+    pub fn stop_rumbler(&mut self, raw: [u8; 4]) {
+        self.player.pad.tick(raw, 0.0);
+        self.prev = [false; 16];
+        // (the frame's CHUD::Tick after it reads the flushed pad: no cross rising)
+        self.cross_rising = false;
+    }
+
     pub fn pad_flush(&mut self, raw: [u8; 4]) {
         self.prev = [false; 16];
         self.player.pad.tick(raw, 1.0 / 30.0);

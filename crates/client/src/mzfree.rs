@@ -4044,6 +4044,9 @@ pub struct Film {
     pub cam_hold: Vec<bool>,
     /// func_00592CA0 due on the player's pad
     pub pad_flush: bool,
+    /// (lane pplayer18) PlayCamera's StopRumbler on the owner's controller (hud_missioncams.cpp): the pad ticked at dT 0,
+    /// then CInput::Flush (every button KEY_UP) -- the caller's
+    pub stop_rumbler: bool,
     /// PlayCamera's films played (the anim's name), skips, clean-ups, refusals by the game's rule
     pub played: Vec<String>,
     pub skips: usize,
@@ -4071,6 +4074,7 @@ impl Default for Film {
             pause_for_frame: 0,
             cam_hold: vec![],
             pad_flush: false,
+            stop_rumbler: false,
             played: vec![],
             skips: 0,
             cleanups: 0,
@@ -4140,6 +4144,7 @@ impl Film {
         self.cam_hold.push(true);
         self.last_menu = self.menu;
         self.menu = 5;
+        self.stop_rumbler = true;
     }
 
     /// HudTick while a camera plays (`running`: its anim still on the scheduler): `Some(true)` the anim to be stopped

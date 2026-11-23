@@ -904,6 +904,12 @@ impl Scene {
         }
         // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
         // the camera's hold, the pad's flush
+        self.film_back(p, pad);
+    }
+
+    /// (lane pworld8) What a film left (the walk's, or its HudTick's): the menu state, the controllers' switch, the
+    /// camera's dynamics, the camera's hold, the pad's flush.
+    fn film_back(&mut self, p: &mut play::Play, pad: &play::Pad) {
         if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
             p.player.gate.menustate = f.menu;
             p.ctrl_switch = f.ctrl_switch;
@@ -916,6 +922,10 @@ impl Scene {
                         p.refused.get_or_insert(e);
                     }
                 }
+            }
+            // (lane pplayer18) PlayCamera's StopRumbler (the pad at dT 0, CInput::Flush)
+            if std::mem::take(&mut f.stop_rumbler) {
+                p.stop_rumbler(pad.raw);
             }
             if std::mem::take(&mut f.pad_flush) {
                 p.pad_flush(pad.raw);
@@ -1304,6 +1314,22 @@ impl Scene {
         {
             let w = self.world.as_ref().unwrap();
             p.finish(w, &self.engine.assets, effects);
+        }
+        // (lane pplayer18) CHUD::Tick after the frame's scheduler: the film's HudTick (CZHudMissionCams: the cross's skip,
+        // CleanupCamera) on this frame's cross, so the next frame's PreTick reads what it left (`Mission::film_hud_tick`;
+        // PP18_HUD_IN_WALK=1 the old place, inside the next walk)
+        if std::env::var("PP18_HUD_IN_WALK").map_or(true, |v| v != "1") && !p.paused() {
+            let ran = self.mz.as_mut().is_some_and(|m| {
+                if let Some(f) = m.film.as_mut() {
+                    f.cross_rising = p.cross_rising;
+                    f.input_enabled = p.player.gate.input_enabled;
+                    f.menu = p.player.gate.menustate;
+                }
+                m.film_hud_tick()
+            });
+            if ran {
+                self.film_back(p, pad);
+            }
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
         let cam = p.game_camera().unwrap_or_else(|| p.camera().matrix());

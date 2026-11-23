@@ -3329,6 +3329,9 @@ pub struct Mission {
     /// empty: HUD_TRIGGER_MISSION_CAM fed) and the HUD's camera playing (its anim's name).
     pub missioncams: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub hud_cam: Option<Vec<u8>>,
+    /// (lane pplayer18) the free walk's film HudTick already run for this frame ([`Mission::film_hud_tick`]: CHUD::Tick
+    /// after the last frame's scheduler, so before this frame's entity_pre_tick) and the skip's stop it asked
+    pub film_hud: Option<Option<Vec<u8>>>,
     pub hud_pause: u8,
     /// Lane M17: LIGHT's light maps made (`MHost::light_maps`).
     pub light_maps: std::collections::BTreeSet<(usize, u8)>,
@@ -3519,6 +3522,7 @@ impl Mission {
             cam_inside: false,
             missioncams: vec![],
             hud_cam: None,
+            film_hud: None,
             hud_pause: 0,
             light_maps: Default::default(),
             seed: {
@@ -3611,6 +3615,39 @@ impl Mission {
     /// One scheduler walk against the record's: the game's activations and valves first (as the
     /// record shows them), every task ticked at the walk's dT, the lines compared. `Err` at the
     /// first divergence.
+    /// (lane pplayer18) CZHudMissionCams::HudTick on the free walk's film (`mzfree::Film::hud_tick`): CHUD::Tick runs
+    /// after the frame's scheduler (st_core.cpp: no task of it), so the film's skip and its CleanupCamera (the
+    /// controllers on, the menu state back, the camera released) are in place before the next frame's
+    /// entity_pre_tick reads them. The caller runs it at the frame's end (or before the next frame's ticks) with the
+    /// film's inputs set; the walk's [`Mission::tick`] then stops the skipped anim. Whether it ran.
+    pub fn film_hud_tick(&mut self) -> bool {
+        if !(self.free.is_some() && self.film.is_some() && self.hud_cam.is_some()) || self.film_hud.is_some() {
+            return false;
+        }
+        let stop = self.film_hud_tick_now();
+        self.film_hud = Some(stop);
+        true
+    }
+
+    fn film_hud_tick_now(&mut self) -> Option<Vec<u8>> {
+        let (Some(f), Some(n)) = (self.film.as_mut(), self.hud_cam.clone()) else { return None };
+        let running = !self.z.task_anims(&String::from_utf8_lossy(&n)).is_empty();
+        match f.hud_tick(running) {
+            Some(true) => return Some(n),
+            Some(false) => {
+                self.hud_cam = None;
+                self.istats.mcam_cleared += 1;
+                // CleanupCamera's ReleaseLensFx(1) (lane pworld9: its lens anims, colours and tints before this walk:
+                // `LensFx::release`)
+                if let Some(fr) = self.free.as_mut() {
+                    fr.lensfx.release = true;
+                }
+            }
+            None => {}
+        }
+        None
+    }
+
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
         // lane pworld10: a walk in the record means the game was not paused -- a pop-up up was closed by the HUD's tick
         // before it (hudTickScorePopup on the record's pad: the close fed by the walk's presence)
@@ -3752,7 +3789,9 @@ impl Mission {
         }
         // lane pworld8: the free walk's HudTick (mzfree::Film) -- the skip's stop made once the host is up
         let mut film_stop: Option<Vec<u8>> = None;
-        if self.free.is_some()
+        if let Some(stop) = self.film_hud.take() {
+            film_stop = stop;
+        } else if self.free.is_some()
             && let (Some(f), Some(n)) = (self.film.as_mut(), self.hud_cam.clone())
         {
             let running = !self.z.task_anims(&String::from_utf8_lossy(&n)).is_empty();
