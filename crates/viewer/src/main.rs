@@ -752,12 +752,22 @@ impl Scene {
             // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
             // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
             let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
-            let i = sim::deathcam::DcIn { bc, bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+            // (lane pplayer16) the followed SEAL's m_state (the player's own, or 8 for a dead killer -- the stick test asks
+            // 8 alone), the camera's player controller's throttles, the killed player's m_fwdlook
+            let bc_state = if bc == Some(2) {
+                p.player.body.stack.state
+            } else {
+                let dead = killer_child.and_then(|c| self.ai_bodies.as_ref().and_then(|b| b.camera_read(c))).is_some_and(|x| x.1);
+                if dead { 8 } else { 0 }
+            };
+            let stick = [p.player.ctrl.throttle[2], p.player.ctrl.throttle[3]];
+            let i = sim::deathcam::DcIn { bc, bc_state, last_hit_by: cb.killer, controller: true, stick, fwdlook_x: p.player.fwdlook_x() };
             let mut refollowed = false;
+            let mut head_turns = vec![];
             let r = dc.update(&k, &i, dt).and_then(|evs| {
                 for e in evs {
                     match e {
-                        sim::deathcam::Ev::HeadTurn(_) => {}
+                        sim::deathcam::Ev::HeadTurn(r) => head_turns.push(r),
                         sim::deathcam::Ev::Follow { id, .. } => {
                             refollowed = true;
                             cb.dc_follow = if Some(id) == cb.killer && id != 2 { Some(cb.killer_idx.ok_or("the death camera: Follow of a killer whose SEAL is not known")?) } else { None };
@@ -812,8 +822,8 @@ impl Scene {
                     }
                 };
                 let low = other.as_ref().is_none_or(|o| !o.alive);
-                let euler = dc.look(dt, low)?;
-                p.dead_view = Some(play::DeadView { other, refollowed, euler });
+                let euler = dc.look(dt, low, stick)?;
+                p.dead_view = Some(play::DeadView { other, refollowed, euler, head_turns });
                 Ok(())
             });
             if let Err(e) = r {
@@ -1040,6 +1050,15 @@ impl Scene {
                         "[combat] the end fade: EndMission -- the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar)"
                     );
                     p.end_mission = true;
+                    // (lane pplayer16) EndMission's _OnMissionComplete: the player controller's OnMissionEnd (its input
+                    // off) and ResetDeathCam (the camera's death state and saved tether; the state machine's words)
+                    p.player.player_controls(true);
+                    if let Some(d) = cb.death_cam.as_mut() {
+                        d.reset_death_cam();
+                    }
+                    if let Some(c) = p.cam.as_mut() {
+                        c.0.reset_death_cam();
+                    }
                     // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
                     // (lane loop) the mission's db name (computed_start's: `--mission` leaves a path in self.maps)
                     let db = self.hud.db.clone().unwrap_or_else(|| self.maps[self.map].clone());

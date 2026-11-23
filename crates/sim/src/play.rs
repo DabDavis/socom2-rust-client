@@ -230,6 +230,8 @@ pub struct Mid {
     /// SEAL's SetPosition: hitbox_record's early rays) -- this SEAL's own left out (its set's m_Node marks the
     /// set done for its whole tree). The caller's, when `alt_chars` and not `chars_far`; None refuses then.
     pub chars: Option<Vec<gamez::node::Node>>,
+    /// (lane pplayer16) the body dead at PreTick: its Tick returned early (m_f40 0), PrePostTick returns at once
+    pub dead: bool,
 }
 
 pub fn world_mid_plane(world: &gamez::world::World) -> Option<f32> {
@@ -507,6 +509,14 @@ pub struct Player {
     /// A negative control's switch (lane pplayer6): the controller's PreTick run while the body does
     /// not tick (the pause's early return not taken).
     pub ctl_pause_ctrl: bool,
+    /// (lane pplayer16) ComputeNextPosition's words as its last run left them (m_f44, f50, m_next_quat, m_next_velw,
+    /// m_velR, m_wep_seq's linear weight): what PostPreTick reads on a frame the dead body's Tick returns early.
+    pub cnp_last: Option<(P, f32, Quat, P, P, Option<f32>)>,
+    /// (lane pplayer16) func_005483D0's gunner place as its last run left it (the `d` line's: held while dead).
+    pub gunner_last: Option<P>,
+    /// (lane pplayer16) A negative control's switch: the dead body ticked as a living one (PreTick's post-mortem arm,
+    /// Tick's early return and PrePostTick's m_f40 test not taken).
+    pub ctl_dead_ticks: bool,
     /// (lane pplayer7) CZKit::FirstFrame still to run (the first PreTick's kit PreTick, a created
     /// player): ChangeItemModel(now)'s func_0057D5E0 hand -- 1 the rifle's, 2 the pistol's.
     pub first_frame: Option<i32>,
@@ -1013,6 +1023,9 @@ impl Player {
             gate: e.gate.clone().or(a.gate.clone()).or_else(|| ai.then(constructed_gate))?,
             gate_computed: false,
             ctl_pause_ctrl: false,
+            cnp_last: None,
+            gunner_last: None,
+            ctl_dead_ticks: false,
             cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
@@ -1177,6 +1190,9 @@ impl Player {
             gate: constructed_gate(),
             gate_computed: true,
             ctl_pause_ctrl: false,
+            cnp_last: None,
+            gunner_last: None,
+            ctl_dead_ticks: false,
             cut: constructed_cut(),
             // the wall step's and the foot pin's state as the constructor leaves it: no aim or fire
             // point (UpdateAimParams' first run sets them), m_interp1 0, the weapon-up's weights 0
@@ -1500,6 +1516,44 @@ impl Player {
         Ok(())
     }
 
+    /// What ThrottlesPreTick and TickAimPitch read of the body (`options`: the frame's `[sim] O`).
+    fn ctrl_gate(&self, options: Option<(f32, bool)>) -> crate::ctrl::Gate {
+        let g = &self.gate;
+        crate::ctrl::Gate {
+            menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
+            zoom: g.zoom,
+            binocs: g.binocs,
+            scope: g.scope,
+            prone: self.body.stack.state == 2,
+            tilt: Some({
+                let mut m = gamez::chars::IDENTITY;
+                gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
+                ([-m[8], -m[9], -m[10]], if self.ctl_no_tilt { [0.0, 1.0, 0.0] } else { self.m_1344 })
+            }),
+            pitch_factor: options.map(|o| o.0),
+            eb8: g.eb8,
+            zoomval: g.zoomval,
+            // the bob reads the zoom state as the last tick left it (sim::zoom steps it after)
+            bob: Some((options.map(|o| o.1 && !g.eb8), self.zoom.state as i32, self.body.stack.state)),
+            // (lane pplayer16) m_netlife: the constructor's NETLIFE_UP until a death -- SetHealth's OnDeath sets
+            // NETLIFE_DOWN (seal.cpp: m_netlife = 2) as it clears m_isAlive; offline nothing else writes it before
+            // PostMortemPreTick's respawn (DEAD, the same clamp)
+            netlife_up: Some(self.body.alive),
+        }
+    }
+
+    /// (lane pplayer16) The death camera's head turn (UpdateDeathCamState's func_00594600: CSealCtrl::TickAimPitch(dT,
+    /// rate) on the killed SEAL's controller, camera.cpp -- RotateHead to the new pitch, SetThrottle(3, step), m_60).
+    pub fn dead_head_turn(&mut self, aim: &crate::ctrl::AimLimits, dt: f32, rate: f32) -> R<()> {
+        let gate = self.ctrl_gate(None);
+        self.ctrl.tick_aim_pitch_rate(dt, rate, &gate, aim)
+    }
+
+    /// (lane pplayer16) `m_fwdlook.vec.x` as RotateHead left it (CQuat::MakeXRot: sin of half the pitch; 0 the identity).
+    pub fn fwdlook_x(&self) -> f32 {
+        if self.ctrl.aim_pitch != 0.0 { (0.5 * self.ctrl.aim_pitch).sin() } else { 0.0 }
+    }
+
     fn tick_a(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Half> {
         let cx = st.cx;
         let dt = inp.dt;
@@ -1519,25 +1573,7 @@ impl Player {
             return Err("the zoom buttons on a seeded player (its zoom state not traced in the seed): not written");
         }
         let g = self.gate.clone();
-        let gate = crate::ctrl::Gate {
-            menu_up: (g.menustate > 1 && g.menustate < 6) || !g.input_enabled,
-            zoom: g.zoom,
-            binocs: g.binocs,
-            scope: g.scope,
-            prone: self.body.stack.state == 2,
-            tilt: Some({
-                let mut m = gamez::chars::IDENTITY;
-                gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
-                ([-m[8], -m[9], -m[10]], if self.ctl_no_tilt { [0.0, 1.0, 0.0] } else { self.m_1344 })
-            }),
-            pitch_factor: inp.options.map(|o| o.0),
-            eb8: g.eb8,
-            zoomval: g.zoomval,
-            // the bob reads the zoom state as the last tick left it (sim::zoom steps it after)
-            bob: Some((inp.options.map(|o| o.1 && !g.eb8), self.zoom.state as i32, self.body.stack.state)),
-            // m_netlife: the constructor's NETLIFE_UP until a death (offline nothing else writes it)
-            netlife_up: self.body.alive.then_some(true),
-        };
+        let gate = self.ctrl_gate(inp.options);
         // (lane pplayer6) CSealCtrl::PreTick returns at once while the game is paused (data_0043668C's
         // 1 or 2) or the controllers are off (data_003DF1B0) -- the body's m_doPostTick false
         // (`Input::ticks`): the throttles, the stance button and the jump not run, m_throttle kept
@@ -1556,6 +1592,16 @@ impl Player {
         }
         let thr = self.ctrl.throttle;
         out.thr = thr;
+        // (lane pplayer16) CZSealBody::PreTick (seal.cpp): the body dead (m_state stateDead) runs the controller's
+        // PostMortemPreTick -- ThrottlesPreTick alone offline (above) and the action button, read online only --,
+        // TickRumbler and its own PostMortemPreTick (offline the death pending's kit drop, func_005A0040, and the
+        // net life DEAD: not this side's) and returns: no stance button, jump, kit buttons, UpdateStance, base step,
+        // WeaponsTick nor throttle cuts (m_23c / m_240 / m_244 kept). The top blend dead (SealTop's state 8, the
+        // body not yet) skips UpdateStance, func_0057D810 and WeaponsTick alone.
+        let body_dead = self.body.stack.state == 8 && !self.ctl_dead_ticks;
+        if body_dead && !inp.ticks {
+            return Err("a paused frame with the body dead (PostMortemPreTick on a frame the scheduler skips): not written");
+        }
         let s = &mut self.body;
         s.iszooming = self.zoom.iszooming;
         s.m_2e0 = dt;
@@ -1589,7 +1635,8 @@ impl Player {
             waterdepth: s.waterdepth,
             vel_m: s.vel_m,
         };
-        if let Some((_, st, _, _)) = inp.ai {
+        if body_dead {
+        } else if let Some((_, st, _, _)) = inp.ai {
             if let Some(st) = st {
                 s.desired_state = st;
             }
@@ -1627,7 +1674,7 @@ impl Player {
             let b = st.layout.buttons[f];
             if b == crate::ctrl::BUTTON_NONE { 0 } else { inp.state.get(b as usize).copied().unwrap_or(0) }
         };
-        if inp.ticks && g.menustate != 1 {
+        if inp.ticks && g.menustate != 1 && !body_dead {
             let sel = inp.action_selection;
             let sel_ok = sel & 0x2000 == 0 && sel & 0x20000 == 0 && sel & 0x80 == 0;
             if st.layout.buttons[5] == st.layout.buttons[0] {
@@ -1658,7 +1705,7 @@ impl Player {
         // swap, zoom, reload button, SetTrigger by the Fire button nor the weapon state's button machine; the AI's
         // trigger and weapon state are its AttackTick's (SetTrigger, SetWeaponState). Run here they let the AI's
         // trigger go every frame (an empty pad), so the kit's Tick never fired what WillFireWeapon granted.
-        if s.kit.on && inp.ai.is_none() {
+        if s.kit.on && inp.ai.is_none() && !body_dead {
             let zoomed = g.zoom > 1.01 || g.scope || g.binocs;
             if g.menustate != 1 {
                 s.hot_swap(cx, &inp.state, zoomed)?;
@@ -1717,7 +1764,8 @@ impl Player {
             .and_then(|i| self.ps.parts.part_in_space(vu0, i, None).ok())
             .map(|x| x.0);
         // PreTick: UpdateStance, the peek's step, WeaponsTick, the throttle cuts
-        {
+        let top_dead = s.stack.top().is_some_and(|t| t.state == 8);
+        if !body_dead && !top_dead {
             let inner = PlayEnv {
                 col: &mut *col,
                 vu0: &mut *vu0,
@@ -1745,8 +1793,10 @@ impl Player {
             s.update_stance(cx, &mut env)?;
             env.ps.sync(&s.stack.log)?;
         }
-        s.peek_step(cx)?;
-        if s.weapons_tick(dt, may)? {
+        if !body_dead && !top_dead {
+            s.peek_step(cx)?;
+        }
+        if !body_dead && !top_dead && s.weapons_tick(dt, may)? {
             // (lane pplayer3) WeaponsTick's tail: UpdateAimDir(false), AimWeapon, then the kit's PreTick
             if let (true, Some(lim)) = (self.aim_on, st.aim_lim) {
                 let b = crate::aim::Body {
@@ -1773,7 +1823,7 @@ impl Player {
             }
             s.kit_pre_tick(cx)?;
         }
-        if s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
+        if !body_dead && s.kit.wep.is_some() && !(self.cut.m_f7c <= 4.0) {
             return Err("PreTick's m_f7c past 4: not written");
         }
         let top = s.stack.top().ok_or("an empty stack")?;
@@ -1785,8 +1835,10 @@ impl Player {
         c.blend_ef08 = s.is_current(cx, cx.t("EF08"));
         c.buddy_carry_pickup = s.is_current(cx, cx.t("BuddyCarryPickup"));
         c.buddy_carried_pickup = s.is_current(cx, cx.t("BuddyCarriedPickup"));
-        let cuts = crate::body::pre_tick_cuts(thr, &c, s.stack.state, top.state as i32, g.eb8)?;
-        [s.m_23c, s.m_240, s.m_244] = cuts;
+        if !body_dead {
+            let cuts = crate::body::pre_tick_cuts(thr, &c, s.stack.state, top.state as i32, g.eb8)?;
+            [s.m_23c, s.m_240, s.m_244] = cuts;
+        }
         out.a = Some(self.snap());
         // (lane aibody19) the scheduler's anims (CZAnim at priority 3.0: after entity_pre_tick 1.0 and weapon_pre_tick,
         // before CAiEventTick 4.5 and entity_tick 4.6 -- st_core.cpp's AddTask list) between this body's PreTick and Tick
@@ -1798,6 +1850,22 @@ impl Player {
         }
         let s = &mut self.body;
         keep(&mut self.rand, &mut out);
+        if body_dead {
+            // (lane pplayer16) CZSealBody::Tick for the body dead: m_f40 cleared, the weapon-up's time run down, the
+            // controller's Tick, the explosion's shake -- then `m_state == stateDead` returns: no anim step,
+            // Tick_0, interpolation's run-down nor ComputeNextPosition (p12-lift-1 from 1355: no Pq / Pr / Aq line,
+            // the pose and m_interp1 held). m_f40 stays 0, so PrePostTick returns at once (`Mid::dead`)
+            let (f44, f50, next_quat, next_velw, vel_r, wlin) = self.cnp_last.clone().ok_or("the body dead before any ComputeNextPosition (m_f44 unknown)")?;
+            let ibits = ib_bits(s, cx)?;
+            let top = s.stack.top().ok_or("an empty stack")?.clone();
+            out.next_quat = next_quat.0;
+            out.next_velw = next_velw;
+            out.vel_r = vel_r;
+            out.f44 = f44;
+            out.interp1_cnp = s.stack.interp1;
+            out.b = Some(self.snap());
+            return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, dead: true })));
+        }
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
         // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0 (the
         // jump the controller asked taken there)
@@ -2148,13 +2216,14 @@ impl Player {
         }
         out.f44 = f44;
         out.b = Some(self.snap());
-        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None })))
+        self.cnp_last = Some((f44, f50, next_quat, next_velw, vel_r, wlin));
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, dead: false })))
     }
 
     /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
     /// collide left it.
     fn tick_b(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, mid: Mid) -> R<Frame> {
-        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars } = mid;
+        let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, dead } = mid;
         let cx = st.cx;
         let dt = inp.dt;
         out.foot = ([out.thr[0], out.thr[1]], self.vel_w, (self.alt.flags != 0).then(|| st.mats.ex(((self.alt.flags >> 10) & 0xFF) as usize).stealth_factor));
@@ -2216,6 +2285,18 @@ impl Player {
         let ign: Vec<*const gamez::node::Node> = all.iter().map(|_| std::ptr::null()).collect();
         col.batch(vu0, &mut all, &ign);
         let sets: Vec<Set> = all.drain(at..at + mine).collect();
+        if dead {
+            // (lane pplayer16) PrePostTick: `if (!m_f40) return` -- no step, ground probe queued, tilt, UpdateAimParams
+            // nor kit Tick; PostTick: no batch of this body's, func_005B0420 with m_down_di -1 (its last answer's)
+            // only SetLanded(false). The node, m_velW and m_last_altitude as they were
+            // (PostPreTick's probes were asked: their answers are the step's, which does not run)
+            let _ = (sets, f50, next_velw, feed, g, wlin, alt_chars, chars_far, chars);
+            out.gunner = self.gunner_last.ok_or("the body dead before any step (the gunner's place unknown)")?;
+            out.d = Some(self.snap());
+            out.m_alt = self.body.fall.m_alt;
+            out.e = self.snap();
+            return Ok(out);
+        }
         // PrePostTick: func_005483D0's step
         let posw_y = self.pos[1];
         let si = crate::step::StepIn {
@@ -2291,6 +2372,7 @@ impl Player {
         };
         let gunner = [gxz[0], gy, gxz[1]];
         out.gunner = gunner;
+        self.gunner_last = Some(gunner);
         self.pos = gunner;
         self.quat = Quat(so.next_quat);
         ps.quat = Some(self.quat);

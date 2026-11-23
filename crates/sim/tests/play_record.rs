@@ -49,6 +49,13 @@ thread_local! {
     static HDK: std::cell::RefCell<std::collections::HashMap<u32, Vec<(f32, sim::play::RetIn, i32)>>> = std::cell::RefCell::new(Default::default());
     /// (lane hud4) The ret comparison's controls' counts (equal frames under each): GetStance(false), m_60 0.
     static HDK_CTL: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// (lane pplayer16) The death camera's statics and the record's `[cb] Dc` / `[cb] Dp` lines by frame (camera_rec's).
+    static DEATHK: std::cell::Cell<Option<sim::deathcam::DeathK>> = const { std::cell::Cell::new(None) };
+    static DEADREC: std::cell::RefCell<std::collections::HashMap<usize, (Vec<String>, Option<([f32; 3], [f32; 3], [f32; 16], u8)>)>> = std::cell::RefCell::new(Default::default());
+    /// (lane pplayer16) The head-turn control: UpdateDeathCamState's func_00594600 (TickAimPitch on the player) not run.
+    static NO_HEADTURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (lane pplayer16) The dead-tick control: the dead body ticked as a living one (`Player::ctl_dead_ticks`).
+    static DEAD_TICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CAMSET: std::cell::RefCell<Option<(f32, Option<[([f32; 3], [f32; 3]); 5]>, sim::body::Vu0, sim::body::Vu0)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -324,6 +331,12 @@ fn play_records() {
             println!("{dir}: no PN line -- the parts named from the creation ({})", rec.parts.len());
         }
         HDK.with(|h| *h.borrow_mut() = hd_k(&String::from_utf8_lossy(&log)));
+        // (lane pplayer16) the death camera's lines (UpdateDeathCamState before / after, GetDeadCamPoints' outputs)
+        DEADREC.with(|d| {
+            let text = String::from_utf8_lossy(&log);
+            let kept: String = text.lines().filter(|l| l.starts_with("[sim] F ") || l.starts_with("[cb] D")).flat_map(|l| [l, "\n"]).collect();
+            *d.borrow_mut() = sim::camera_rec::frames(&kept).into_iter().filter(|f| !f.dc.is_empty() || f.dp.is_some()).map(|f| (f.n, (f.dc, f.dp))).collect();
+        });
         drop(log);
         let mut setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
         setup.kit_weapons = kit_weapons.clone();
@@ -345,6 +358,7 @@ fn play_records() {
             let v = || sim::body::Vu0::new(&ovl.ftscore).expect("the VU0 microcode");
             CAMSET.with(|x| *x.borrow_mut() = Some((peek, presets, v(), v())));
             SEE.with(|x| x.set(sim::camera::SeeFactors::load(&mut files, &ovl, "m51")));
+            DEATHK.with(|x| x.set(sim::deathcam::DeathK::read(&|a| ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())))));
             MID.with(|x| x.set(sim::play::world_mid_plane(&world)));
         }
         let mats = &setup.mats;
@@ -371,6 +385,17 @@ fn play_records() {
             NO_DIVE.with(|c| c.set(false));
             println!("dive control (func_00584B00 false) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
             assert!(!ok, "the dive control's run agreed with the record");
+        }
+        // (lane pplayer16) the after-death controls on a record whose player dies (its death camera's lines): the death
+        // camera's head turn not run (func_00594600), the dead body ticked as a living one -- each run must differ
+        if DEADREC.with(|d| !d.borrow().is_empty()) && CREATED.with(|c| c.borrow().is_some()) {
+            for (cell, what) in [(&NO_HEADTURN, "the death camera's head turn not run"), (&DEAD_TICKS, "the dead body ticked as a living one")] {
+                cell.with(|c| c.set(true));
+                let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
+                cell.with(|c| c.set(false));
+                println!("after-death control ({what}) on {dir}: the run {}", if ok { "AGREES" } else { "differs, as it must" });
+                assert!(!ok, "the after-death control's run agreed with the record: {what}");
+            }
         }
         // (lane pplayer7) from the creation: the negative control -- CZKit::FirstFrame's take-over not
         // run (the first PreTick's three weighted picks become two): the run must differ; the other
@@ -573,6 +598,39 @@ fn companions(f: &record::Frame, seen: usize, ty: u32) -> (Vec<sim::collide::Set
     (out, at)
 }
 
+/// (lane pplayer16) The death camera's fields a `[cb] Dc` line prints that are written by the time they are read (the
+/// flash's three once a flash set them): state, time, timer, flash counter, the rumble's eight, allow / auto, killed,
+/// killer -- as bits.
+fn dc_fields(c: &sim::deathcam::DeathCam) -> Vec<u32> {
+    let mut v = vec![c.state as u32, c.time.to_bits(), c.timer.to_bits(), c.flashcounter as u32];
+    if c.flashcounter > 0 || c.state > 2 {
+        v.extend([c.fade_out, c.faded, c.fade_in].map(f32::to_bits));
+    }
+    v.extend([c.next_rumble_time, c.next_rumble_time_scaler].map(f32::to_bits));
+    v.push(c.rumble_counter as u32);
+    v.extend([c.rumble_timer, c.rumble_time, c.rumble_time_scaler, c.rumble_power, c.rumble_power_scaler].map(f32::to_bits));
+    v.extend([c.allow_control as u32, c.auto as u32, c.killed.map_or(u32::MAX, |x| x), c.killer.map_or(u32::MAX, |x| x)]);
+    v
+}
+
+/// The same fields off the record's line (deathview_record's parse).
+fn dc_line(l: &str) -> Vec<u32> {
+    let t: Vec<&str> = l.split_whitespace().collect();
+    let at = |tag: &str| t.iter().position(|x| *x == tag).unwrap() + 1;
+    let h = |i: usize| sim::record::hexf(t[i]).unwrap().to_bits();
+    let i = |i: usize| t[i].parse::<i32>().unwrap() as u32;
+    let (fd, rb) = (at("fd"), at("rb"));
+    let st = i(at("st"));
+    let fc = i(at("fc"));
+    let mut v = vec![st, h(at("t")), h(at("tm")), fc];
+    if fc > 0 || st > 2 {
+        v.extend([h(fd), h(fd + 1), h(fd + 2)]);
+    }
+    v.extend([h(rb), h(rb + 1), i(rb + 2), h(rb + 3), h(rb + 4), h(rb + 5), h(rb + 6), h(rb + 7)]);
+    v.extend([i(at("al")), i(at("au")), i(at("kd")), i(at("kr"))]);
+    v
+}
+
 fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide::Collide, vu0: &mut sim::body::Vu0, limit: usize, place: Option<([f32; 3], [f32; 4])>, gear: Gear) -> bool {
     // the seed: the mission's start (sim::play::mission_start, the first frame the machine ticks),
     // placed where LoadVehicles puts the player (sim::mstart) -- or the record's own frame
@@ -606,6 +664,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     p.ctl_no_ground_keep = NO_GROUND.with(|c| c.get());
     p.ctl_ppt = CTL_PPT.with(|c| c.get());
     p.ctl_pause_ctrl = PAUSE_CTRL.with(|c| c.get());
+    p.ctl_dead_ticks = DEAD_TICKS.with(|c| c.get());
     CROSS_N.with(|c| c.set((0, 0)));
     // (lane pplayer9) the game camera from the creation (CAppCamera's constructor, AttachTo's third view)
     let mut camset = CAMSET.with(|c| c.borrow_mut().take());
@@ -617,9 +676,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         c
     });
     let mut cam_refused: Option<(usize, &'static str)> = None;
+    // (lane pplayer16) the death camera (SetDeathState(1) inside GetTetherCamPoints once the player is down)
+    let mut death_cam: Option<sim::deathcam::DeathCam> = None;
+    // (lane pplayer16) CMission's fade to the mission's end (the death camera's FadeToEndMission; its task's tick at the
+    // frame's start, ahead of the entities): EndMission's OnMissionEnd (the controller's input off) and ResetDeathCam
+    let mut end_fade = sim::endfade::EndFade::default();
     let mut cam_after: Option<sim::camera::Camera> = None;
     let mut cam_prev_mat: Option<[f32; 16]> = None;
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid", "hd.ret", "hd.recoil", "hp"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid", "hd.ret", "hd.recoil", "hp", "cam.dc", "cam.dp"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -638,6 +702,16 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             break;
         }
         let Some(pad) = &f.pad else { break };
+        if let Some(sim::endfade::Ev::EndMission) = end_fade.tick(f.dt) {
+            println!("frame {n0}: EndMission (the end fade's task): OnMissionEnd, ResetDeathCam");
+            p.gate.input_enabled = false;
+            if let Some(d) = death_cam.as_mut() {
+                d.reset_death_cam();
+            }
+            if let Some(c) = cam.as_mut() {
+                c.reset_death_cam();
+            }
+        }
         let ac = f.shoot.iter().find_map(|l| match l {
             record::ShootLine::Enter { from, mat, mid, net, auto_aim, reticule, .. } => Some((*from, *mat, *mid, *net, *auto_aim, *reticule)),
             _ => None,
@@ -1094,7 +1168,66 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                         .collect();
                     let mut w = Probes { w: sim::camera::CollideWorld { col: &mut *col, vu0: vb }, lines, first: None };
                     let mut tr = sim::camera::Trace::default();
-                    let got = c.tick(va, &fl, &mut w, None, f.dt, f.dt, &mut tr);
+                    // (lane pplayer16) GetDeadCamPoints' part: UpdateDeathCamState on the player (the camera's m_bc, id 2;
+                    // its m_lastHitBy the landing's own credit, func_00547AA0: 2), its head turn (func_00594600:
+                    // TickAimPitch on the player's controller, RotateHead -- before the look reads m_fwdlook), then the
+                    // look's turns; the SEAL followed is the player throughout (Follow(killer 2), Follow(2, spinelo))
+                    let got = {
+                        let (dc, dk, fl0, dt, ef) = (&mut death_cam, DEATHK.with(|x| x.get()), fl.clone(), f.dt, &mut end_fade);
+                        let pl = &mut p;
+                        let mut step = || -> Result<sim::camera::DeadLook, &'static str> {
+                            let k = dk.ok_or("the death camera's statics (OVL1)")?;
+                            let c = dc.get_or_insert_with(|| {
+                                let mut d = sim::deathcam::DeathCam::reset();
+                                d.start();
+                                d
+                            });
+                            // GetTetherCamPoints' SetDeathState(1) after a ResetDeathCam (EndMission's)
+                            if c.state == 0 {
+                                if !(fl0.top_state == 8 || fl0.state == 8) {
+                                    return Err("the death camera reset with the player not in state 8");
+                                }
+                                c.start();
+                            }
+                            let i = sim::deathcam::DcIn {
+                                bc: Some(2),
+                                bc_state: pl.body.stack.state,
+                                last_hit_by: Some(2),
+                                controller: true,
+                                stick: [pl.ctrl.throttle[2], pl.ctrl.throttle[3]],
+                                fwdlook_x: pl.fwdlook_x(),
+                            };
+                            let mut refollowed = false;
+                            for e in c.update(&k, &i, dt)? {
+                                match e {
+                                    sim::deathcam::Ev::Follow { id: 2, .. } => refollowed = true,
+                                    sim::deathcam::Ev::Follow { .. } => return Err("the death camera: Follow of another SEAL"),
+                                    sim::deathcam::Ev::FadeToEndMission(t) => ef.start(t, 0),
+                                    sim::deathcam::Ev::HeadTurn(r) if !NO_HEADTURN.with(|x| x.get()) => pl.dead_head_turn(&st.aim, dt, r)?,
+                                    _ => {}
+                                }
+                            }
+                            let euler = c.look(dt, !pl.body.alive, [pl.ctrl.throttle[2], pl.ctrl.throttle[3]])?;
+                            let mut followed = fl0.clone();
+                            followed.aim_pitch = pl.ctrl.aim_pitch;
+                            Ok(sim::camera::DeadLook { followed, refollowed, euler })
+                        };
+                        c.tick_dead(va, &fl, &mut w, None, f.dt, f.dt, &mut tr, Some(&mut step))
+                    };
+                    // (lane pplayer16) the death camera against the record's UpdateDeathCamState (`[cb] Dc a`) and
+                    // GetDeadCamPoints' outputs (`[cb] Dp`: the turned point and the rotation)
+                    let rec_dead = DEADREC.with(|d| d.borrow().get(&n0).cloned());
+                    if let (Ok(_), Some((dcl, dp))) = (&got, rec_dead.as_ref()) {
+                        if let (Some(a), Some(c)) = (dcl.iter().find(|l| l.starts_with("[cb] Dc a ")), death_cam.as_ref()) {
+                            let mine = dc_fields(c);
+                            let theirs = dc_line(a);
+                            cmp[43].check(n, mine == theirs, || format!("{theirs:?} the port's {mine:?}"));
+                        }
+                        if let Some((rp, _, rrot, _)) = dp {
+                            let ok = tr.dead.as_ref().is_some_and(|(pt, rot)| bits(pt) == bits(rp) && (0..16).all(|i| rot[i].to_bits() == rrot[i].to_bits() || (rot[i] == 0.0 && rrot[i] == 0.0)));
+                            cmp[44].check(n, ok, || format!("{:?} the port's {rp:?} {rrot:?}", tr.dead));
+                        }
+                    }
                     let d = w.first.clone().or_else(|| (!w.lines.is_empty()).then(|| format!("{} probes the record's not asked", w.lines.len())));
                     if ac.is_some() {
                         cmp[38].check(n, d.is_none(), || d.unwrap_or_default());

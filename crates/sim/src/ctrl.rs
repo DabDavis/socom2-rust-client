@@ -388,6 +388,11 @@ impl Ctrl {
         self.tick_aim_pitch(dt, pitch, g, aim)
     }
 
+    /// (lane pplayer16) `TickAimPitch(dT, throttle)` called from outside ThrottlesPreTick (the death camera's head turn).
+    pub fn tick_aim_pitch_rate(&mut self, dt: f32, throttle: f32, g: &Gate, aim: &AimLimits) -> Result<(), &'static str> {
+        self.tick_aim_pitch(dt, throttle, g, aim)
+    }
+
     /// `TickAimPitch` for a zero pitch throttle: the limits (the latch pins both at the initial
     /// pitch), the throttle's step zero, an aim outside them eased back at 0.5 a second.
     fn tick_aim_pitch(&mut self, dt: f32, throttle: f32, g: &Gate, aim: &AimLimits) -> Result<(), &'static str> {
