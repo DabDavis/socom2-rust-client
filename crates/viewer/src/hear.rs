@@ -342,7 +342,13 @@ impl crate::Scene {
                             }
                             Ok(())
                         }
-                        Fx::Take(_) => Err("func_00572240 (m_underfire's alert) not live".into()),
+                        // (lane aibody12) HandleEvent's AIE_WEPHIT seen: func_00572240(this, the event's owner, 0) --
+                        // data_0064FDD8 added to m_underfire, m_724 the owner's GetTargetPosW (spinehi), m_730, ScaleRange
+                        Fx::Take(o) => (|| -> Result<(), String> {
+                            let oc = live.census_of(o).ok_or("func_00572240: the event's owner not in the census")?;
+                            let pos = spot(oc)?;
+                            c.take_alert(&consts, o, pos, 0.0)
+                        })(),
                     };
                     if let Err(why) = e {
                         h.lost.insert(j, format!("hearing: {why}"));
