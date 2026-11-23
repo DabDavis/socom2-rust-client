@@ -359,6 +359,47 @@ numbers here are load noise (4.0-6.5 fps for either build, the identical simulat
 moving 20 -> 32 with it). Next: the mission frame on the GS thread (render_world + the HUD + swap
 queued as `world_frame` does: the frame would cost max(VU, GS) as in the viewer), then the sim.
 
+**Lane vujit2: `--play` in three threads.** The mission's frame now runs as the viewer's does, and
+past it: in a threaded pipeline `render_world`, the HUD's FIFO phases, `ztest_on_write`, `feed_vif`,
+`feed_path3` and `swap` queue to the GS thread instead of settling (the frame ends at `swap`'s flip;
+RenderWorld waits for all but the last frame sent), and `--play` puts **VIF1/VU1 on a thread of
+their own** between the two (`Pipeline::set_vu_threaded`; `VIEW_VU_THREAD=0` off, `=1` on for the
+map viewer): the main thread runs the simulation and builds the packets, the VU1 thread runs
+VIF1/VU1 and hands each XGKICK, texture load and frame end to the GS thread in the one thread's
+order. Then what the profile (gdb sampled in a loop, per thread) found on each, each held equal by
+a test of its own: the main thread -- the AI bodies' motion archive cloned and dropped every frame
+(~8%), `Setup::move_blends` walking the archive for every body's context every frame (~5%, now
+made once per set), the HUD's fonts cloned per call, VIF1's UNPACK decoded per word (now a loop
+chosen once per code: `vif.rs`'s `unpack_fast_is_the_loop`, 20,000 random unpacks); the GS thread --
+IMAGE transfers stored pixel by pixel (~30%; now by row runs inside a block, `gs/tests/image_rows.rs`:
+3,000 random transfers in 22,050 pieces, every format, the 2048 wrap), the GPU back end's write-backs
+and merges reading back all 512 rows of a buffer (now the rows they use) and storing pixel by pixel
+(now by row runs), a block list cloned per kick, and **one draw call per triangle** (a context whose
+uniform is the last one's now shares it: 2.54 M kicks in 6.9 M -> 0.25 M draw calls over 300 frames).
+The GS thread is now the bound (the main thread waits on it ~60% of the time): per frame it writes
+back the 640x448 depth buffer and a 256x256 CT16 target that a texture then reads (`GS_DEBUG=1`),
+each a GPU read-back -- a write-back is not optional (the GPU's float colour is not memory's).
+
+Measured (interleaved, `--play` M51 `SOCOM_SEED=37`; the box shared, its load noted): against master
+718cc97 at load 3-6, `--bench 900 --full-pad --skip-cam` 7.4 -> 14.6 and 8.4 -> 12.4 fps, `--bench
+600` 6.8 -> 13.6 (the GS thread and the main thread's fixes; before the VU1 thread and the GPU
+fixes); against master a274665 with everything, at load 6-31: `--full-pad` 5.8 -> 9.2 and 4.6 ->
+11.4, `--bench 600` 4.1 -> 7.8 and 2.7 -> 6.2 -- about 2x, more the busier the box (the work is
+spread over three cores). The simulation's own figure moves with the load (15-60 ms) for either
+build. The map viewer gains from the GS thread's fixes (`identity.sh bench` a274665 -> this, load
+25-30; frames/s, GS ms): MP2 inside 28-30 -> 30 (26-28 -> 19), M51 inside 28 -> 38-39 (28 -> 16-19),
+MP1 inside 18-20 -> 22 (34-39 -> 24), MP2 / M51 / MP1 default 26-28 / 36-38 / 46-47 -> 32-34 / 53 /
+70 (GS 28-29 / 23 / 18 -> 18-21 / 13-14 / 10-11); `VIEW_VU_THREAD=1` adds 1-3 frames/s on the
+inside views (MP1 21 -> 24), none on the others. Held: every run the same final position and last-frame PNG as master's build (`--bench 600`:
+(938.39, -145.59, 859.50), md5 15e1b0b6...; `--full-pad --skip-cam --bench 900` with the HUD:
+(973.02, -140.82, 1113.65), md5 e0dea47f...), `identity.sh check` 103/103 (and with
+`VIEW_VU_THREAD=1`), `tests/threaded.rs` with the mission frame and the VU1 thread over all 34 maps
+(102 frames, GS and VU1 memory: 0 differ), the sim's record tests that read `Setup` and the follow
+(ai_brain, aibody_record, play_record, follow_tick, plan_record, ladder_disc: pass). **Next**: the GS thread -- the depth write-back each frame (keep the
+depth on the GPU while nothing on the CPU reads it: what reads it must be found first), the IMAGE
+transfers again (the world buffer reloaded whole every frame), the GPU back end's per-kick
+bookkeeping; a 30 fps `--play` needs the GS thread under 33 ms on this box.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
