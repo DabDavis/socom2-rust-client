@@ -606,7 +606,12 @@ impl Scene {
             Ok(false)
         };
         let w = self.world.as_ref().unwrap();
+        // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
+        p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
         p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
+            cb.set_player_health(h);
+        }
         self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
         if let Some(x) = pc {

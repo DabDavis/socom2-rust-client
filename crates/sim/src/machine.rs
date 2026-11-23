@@ -62,6 +62,9 @@ pub struct Body {
     pub last_foot: i16,
     pub curblend: i16,
     pub bit_21c_2: bool,
+    /// (lane pplayer11) The SEAL's health for HandleFallingDamage (`m_ffc`, `m_1014`, `m_health`, `m_isAlive`):
+    /// the caller's copy in before the tick and out after (None: a hurting landing refused).
+    pub fall_health: Option<crate::damage::Health>,
     pub f60: f32,
     pub f64: f32,
     pub f68: f32,
@@ -1075,13 +1078,32 @@ impl Body {
 
     /// `HandleLanding(speed)` (OVL2 0x5AF590), the landings being open (theMission+0x108 <= 0: taken
     /// as open -- the record's stack after Tick shows it): the damage's grade by the landing speeds
-    /// (none in states 8 and 10; any damage refused), over the hard fall rate anim 11 (a hard one's
+    /// (none in states 8 and 10; the damage `falling_damage`s, a fatal one refused), over the hard fall rate anim 11 (a hard one's
     /// rand() pick refused), else a moving landing keeps the anims with the interpolation at 0.4, a
     /// still one anim 10; pushed over the blends cleared to the base; the state 0.
     fn handle_landing(&mut self, cx: &Ctx, speed: f32) -> R<()> {
+        let sev = self.falling_damage(speed)?;
+        if sev >= 2 && speed > self.fall.land_hard_fall_rate {
+            return Err("a hard landing's anim (HandleLanding's rand() pick of 0x3DEE00 / 0x3DEDF0, or the hurt one): not written");
+        }
+        self.landing_anim(cx, speed)
+    }
+
+    /// `HandleFallingDamage(speed)` (lane pplayer11, for func_00580360): the grade by the landing
+    /// speeds (none in states 8 and 10); any damage refused (the adrenaline, the six values, the
+    /// health) -- a graded-none landing changes nothing the sim keeps (its sound not played here).
+    fn falling_damage(&mut self, speed: f32) -> R<i32> {
         let ls = self.fall.land_speed;
         let st = self.stack.state;
-        let sev = if st == 8 || st == 10 || speed <= ls[0] {
+        let none = st == 8 || st == 10;
+        let frac = if none || speed <= ls[0] {
+            0.0
+        } else if speed >= ls[2] {
+            1.0
+        } else {
+            (speed - ls[0]) / (ls[2] - ls[0])
+        };
+        let sev = if none || speed <= ls[0] {
             0
         } else if speed <= ls[1] {
             1
@@ -1090,22 +1112,24 @@ impl Body {
         } else {
             3
         };
-        if sev != 0 {
-            return Err("a landing's damage (HandleFallingDamage: health, adrenaline): not written");
+        if sev == 0 {
+            return Ok(0);
         }
-        self.landing_anim(cx, speed)
-    }
-
-    /// `HandleFallingDamage(speed)` (lane pplayer11, for func_00580360): the grade by the landing
-    /// speeds (none in states 8 and 10); any damage refused (the adrenaline, the six values, the
-    /// health) -- a graded-none landing changes nothing the sim keeps (its sound not played here).
-    fn falling_damage(&mut self, speed: f32) -> R<()> {
-        let ls = self.fall.land_speed;
-        let st = self.stack.state;
-        if !(st == 8 || st == 10 || speed <= ls[0]) {
-            return Err("a landing's damage (HandleFallingDamage: health, adrenaline): not written");
+        // (the sound at the SEAL and AdrenalineIncr's 0.33 / 0.66: the heartbeat's and the rumble's, not this
+        // side's) the six values cut by the share past the first speed, UpdateHealth(3, DEATH_FALLING)
+        let h = self.fall_health.as_mut().ok_or("a landing's damage (HandleFallingDamage) without the SEAL's health")?;
+        for i in 0..6 {
+            h.ffc[i] -= h.max[i] * frac;
+            if h.ffc[i] < 0.0 {
+                h.ffc[i] = 0.0;
+            }
         }
-        Ok(())
+        let alive = h.alive;
+        crate::damage::update_health(h, 3, crate::damage::DeathType::Falling);
+        if alive && !h.alive {
+            return Err("a landing that kills (func_00547AA0's credit, the fall's death anim): not written");
+        }
+        Ok(sev)
     }
 
     fn landing_anim(&mut self, cx: &Ctx, speed: f32) -> R<()> {

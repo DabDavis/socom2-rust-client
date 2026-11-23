@@ -55,6 +55,16 @@ impl Combat {
         self.victims.get(i)?.as_ref().map(|(v, _)| (v.health.health, v.health.alive))
     }
 
+    /// (lane pplayer11) the player's health (its victim's), for the body's HandleFallingDamage, and back after the tick
+    pub fn player_health(&self) -> Option<damage::Health> {
+        self.victims.get(self.player?)?.as_ref().map(|(v, _)| v.health)
+    }
+    pub fn set_player_health(&mut self, h: damage::Health) {
+        if let Some(Some((v, _))) = self.player.and_then(|i| self.victims.get_mut(i)) {
+            v.health = h;
+        }
+    }
+
     /// (lane ai30) a free-walk SEAL's world child as the victims hold it (the made SEAL of its name: FreeSeal's own
     /// `child` is the census's, never filled before the bodies)
     pub fn child_of(&self, i: usize) -> Option<usize> {
