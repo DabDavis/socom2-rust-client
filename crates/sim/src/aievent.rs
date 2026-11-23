@@ -214,6 +214,18 @@ impl Pool {
         }
     }
 
+    /// (lane pplayer15) The pool as a frame's EventTicks (entity_pre_tick, 1.0) meet it, before the events the last
+    /// frame made are created: the last frame's "CAiEventTick" (4.5, ITS dT -- `prev_dt`, None on the first frame) ran
+    /// after its EventTicks and before everything it made (entity_tick 4.6: CZKit::Fire's AIE_WEPFIRE, the AIs'
+    /// voices; weapon_post_tick 8.0: the impacts and OnWeaponEvent's calls), so those are met at their full duration.
+    /// The caller creates them after this, in the last frame's order. Held by `tests/hear_age_record.rs` (sense's
+    /// `[sn] Q` lists, every frame equal; the order before -- the impacts aged by this frame's dT -- differs).
+    pub fn frame_start(&mut self, prev_dt: Option<f32>) {
+        if let Some(dt) = prev_dt {
+            self.tick(dt);
+        }
+    }
+
     /// The "CAiEventTick" task (4.5): every running event's Tick(dT) (`m_duration -= dT`, done at <= 0), the done
     /// ones removed in order (remove_if).
     pub fn tick(&mut self, dt: f32) {

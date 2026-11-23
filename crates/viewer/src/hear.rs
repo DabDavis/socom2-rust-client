@@ -33,6 +33,8 @@ use sim::handle::{self, Fx};
 #[derive(Default)]
 pub(crate) struct Hearing {
     pub pool: Pool,
+    /// (lane pplayer15) the last heard frame's dT: its CAiEventTick's (`Pool::frame_start`)
+    pub prev_dt: Option<f32>,
     pub k: Option<aievent::Consts>,
     /// by census place: the AIs whose hearing stopped being computable (sticky), why
     pub lost: std::collections::BTreeMap<usize, String>,
@@ -176,7 +178,18 @@ impl crate::Scene {
                 visible: false,
                 userdata: Some(0),
             };
-            // weapon_pre_tick's impacts, the event task's ageing, entity_tick's fire
+            // (lane pplayer15) every noise here the LAST frame made (this runs at its frame's start, the EventTicks'
+            // place): its CAiEventTick (4.5, its dT) ran first -- `Pool::frame_start` --, then entity_tick's fires and
+            // voices (4.6) and weapon_post_tick's impacts and OnWeaponEvent calls (8.0), all met at full duration
+            // (tests/hear_age_record.rs on sense's Q lists). `HEAR_AGE_LATE=1`, the control (NOT the game): the order
+            // before -- the impacts, the ageing by this frame's dT, the fires
+            let late = std::env::var_os("HEAR_AGE_LATE").is_some();
+            if !late {
+                h.pool.frame_start(h.prev_dt);
+                for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
+                    h.pool.create(ev(n, 0.1));
+                }
+            }
             // (lane aibody10) each round's HandleIntersections: its impacts' noises, then MakeWeaponEventCallbacks(1) --
             // every SEAL's OnWeaponEvent in entity order (CSealCtrlAi's; the player's CSealCtrl does nothing)
             let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
@@ -215,11 +228,15 @@ impl crate::Scene {
                     h.voices += 1;
                 }
             }
-            h.pool.tick(dt);
+            if late {
+                h.pool.tick(dt);
+            }
             let live_ids: std::collections::HashSet<u32> = h.pool.inuse.iter().map(|e| e.id).collect();
             h.seen.retain(|(id, _)| live_ids.contains(id));
-            for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
-                h.pool.create(ev(n, 0.1));
+            if late {
+                for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
+                    h.pool.create(ev(n, 0.1));
+                }
             }
             let consts = f.ai_consts.ok_or("the AI's constants not read")?;
             let row6 = consts.difficulty_table.map(|t| t[consts.difficulty as usize][6]).ok_or("func_005750D0(6): the difficulty table not read")?;
@@ -248,6 +265,7 @@ impl crate::Scene {
                 }
             }
             h.cur = Some((fnum, dt, row6));
+            h.prev_dt = Some(dt);
             Ok(())
         })();
         if let Err(e) = r
