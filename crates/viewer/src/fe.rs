@@ -32,14 +32,27 @@ pub struct FrontEnd {
 impl FrontEnd {
     /// The front end over the disc at `iso`, the first screen loaded (CMenuState::Init's frame).
     pub fn new(iso: &std::path::Path) -> Result<FrontEnd, String> {
+        let start = std::env::var("FE_START").unwrap_or_else(|_| "dlgIntroScreen.rdr".into());
+        Self::new_with(iso, std::env::var_os("FE_EXIT").is_some(), &start, &mut |_| {})
+    }
+
+    /// (lane ai31) The front end on `start`: the stats screen's (`exit`: CExitState::Init's archives, anims and table)
+    /// or the menus'; `setup` gives it what the caller carries (the valves, the stats) before the first load.
+    pub fn new_with(iso: &std::path::Path, exit: bool, start: &str, setup: &mut dyn FnMut(&mut Frontend)) -> Result<FrontEnd, String> {
         let open = || iso::Iso::open(iso).ok().map(gamez::files::Files::new);
         let mut disc = iso::Iso::open(iso).map_err(|e| format!("the disc at {}: {e}", iso.display()))?;
         let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
         let mut pipe = Pipeline::new(&ovl)?;
         pipe.gs.rasterize = true;
-        let front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl)?;
+        let mut front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl)?;
+        if exit {
+            // (CExitState::Init's GetStringTables()->Load("UIX"): the stats screen's labels)
+            let mut f = iso::Iso::open(iso).map(gamez::files::Files::new).map_err(|e| e.to_string())?;
+            front.tables.load(&mut f, "UIX", 0);
+        }
         // (lane ai31) FE_EXIT=1: the stats screen's front end (CExitState::Init's archives, anims and table)
-        let fe = if std::env::var_os("FE_EXIT").is_some() { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
+        let mut fe = if exit { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
+        setup(&mut fe);
         let mut s = FrontEnd {
             fe,
             front,
@@ -49,7 +62,6 @@ impl FrontEnd {
             outcome: Outcome::Continue,
             t: 0.0,
         };
-        let start = std::env::var("FE_START").unwrap_or_else(|_| "dlgIntroScreen.rdr".into());
         // CMenuState::Init's frame: the screen loaded and its scripts ticked in the same frame,
         // nothing drawn and no swap (CGame::Tick runs the queued switch's Init, not the state's
         // Tick) -- the double buffer's parity then follows the port's from boot
@@ -103,8 +115,45 @@ impl FrontEnd {
         Some((r, rgb))
     }
 
+    /// (lane ai31) The stats screen after a mission (CExitState::Init): the menus' valves carried in (theGame's are
+    /// global: CurrentMission, ForGameCompleteScreen ...), func_001F21B0's UI variables and valves, the career for
+    /// SetCareerStatsUIVars, the mission's success for IsMissionSuccessful.
+    pub fn exit(
+        iso: &std::path::Path,
+        valves: &[ui::exec::Valve],
+        stats: &sim::sealstats::ExitOut,
+        career: &sim::sealstats::Career,
+        success: bool,
+    ) -> Result<FrontEnd, String> {
+        Self::new_with(iso, true, "dlgExitState.rdr", &mut |fe| {
+            carry_valves(fe, valves);
+            for (n, v) in &stats.vars {
+                let val = match v {
+                    sim::sealstats::Var::Int(i) => ui::equip::UiValue::Int(*i),
+                    sim::sealstats::Var::Str(s) => ui::equip::UiValue::Str(s.clone()),
+                };
+                fe.s.uivars.add(n.as_bytes(), Some(val), ui::equip::UIVL_TEMPORARY);
+            }
+            for (n, v) in &stats.valves {
+                let i = fe.z.valve_create(n.as_bytes(), 1);
+                fe.z.set_valve(i, *v);
+            }
+            fe.s.career = Some((career.ui_strings().into_iter().map(String::into_bytes).collect(), career.kills()));
+            fe.s.mission_success = Some(success);
+        })
+    }
+
     pub fn screen_name(&self) -> String {
         String::from_utf8_lossy(&self.fe.s.reader).trim_end_matches(".rdr").to_string()
+    }
+}
+
+/// (lane ai31) Valves carried from one front end to the next (theGame's valves outlive the states): each made if
+/// missing, its value set.
+pub fn carry_valves(fe: &mut Frontend, valves: &[ui::exec::Valve]) {
+    for v in valves {
+        let i = fe.z.valve_create(&v.name, v.ty);
+        fe.z.set_valve(i, v.value as i32);
     }
 }
 

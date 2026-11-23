@@ -38,6 +38,9 @@ pub struct Draw2d {
     pub spr: Spr,
     pub st: Statics,
     pub faults: Faults,
+    /// (lane ai31) Some: every packet the walks make, kept in their order (the tests' leaves: a `[hd]` record's
+    /// C2DString / C2DBitmap draws)
+    pub tap: Option<Vec<crate::menu::Packet>>,
 }
 
 /// What a frame could not send.
@@ -92,6 +95,7 @@ impl Draw2d {
             spr: Spr::new(),
             st: Statics { prim: 0x11E },
             faults: Faults::default(),
+            tap: None,
         }
     }
 
@@ -139,6 +143,9 @@ fn pre_get(reloc: &mut Reloc, tm: &mut TexManager, assets: &Assets, t: Option<Te
                     continue;
                 }
             };
+            if let Some(t) = self.tap.as_mut() {
+                t.extend(pks.iter().cloned());
+            }
             for pk in pks {
                 match pk {
                     Packet::Text { mut s, font, depth } => {

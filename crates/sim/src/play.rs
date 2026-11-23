@@ -1950,10 +1950,13 @@ impl Player {
         }
         let ibits = ib_bits(s, cx)?;
         // func_0054E8F0 (the player, m_1340 0, not the 0x44D410 set): from m_posW at the root
-        // part's height, ahead along the node's -z by twice the item's box, the step added, level
+        // part's height, ahead along the node's -z by twice the item's box, the step added, level.
+        // (lane aibody13) `IsPlayer()` gates it (seal.cpp's ComputeNextPosition): CSealCtrlAi::IsPlayer answers false (`body.ai`),
+        // so an AI's body takes no wall step (it pushed Road3's plan walk 11 units back off an overhang's plane).
+        // AB13_NEG=1 (a negative control) gives it back
         let mut wall_tail = [0.0f32; 3];
         let wall_ray = match &self.ws {
-            Some(w) if w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
+            Some(w) if (!s.ai.0 || ai_wall_step_neg()) && w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
                 let bw = st
                     .item_box_w
                     .get(s.item as usize)
@@ -2425,6 +2428,9 @@ impl Player {
             s.fall.bit9 = false;
             s.fall.bit10 = true;
             s.fall.m_1340 = 0.0;
+            if std::env::var_os("AB13_GROUND").is_some() {
+                eprintln!("[ab13] no ground at {:?} (tail {tail:?}, hits {}): back to {:?}", self.pos, down[0].hits.len(), self.alt.pos);
+            }
             self.pos = self.alt.pos;
             self.h1100 = None;
         } else {
@@ -2695,4 +2701,11 @@ impl Setup {
             prone: crate::aipose::prone_script(&self.sets, &self.motion),
         }
     }
+}
+
+/// (lane aibody13) `AB13_NEG=1`: the negative control of func_0054E8F0's `IsPlayer()` gate (an AI's body takes the
+/// wall step again).
+fn ai_wall_step_neg() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var_os("AB13_NEG").is_some())
 }

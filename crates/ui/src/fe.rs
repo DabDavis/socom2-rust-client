@@ -118,6 +118,16 @@ pub struct Scene {
     pub mission_rdr: Option<Box<dyn FnMut(&[u8], &[u8]) -> Option<gamez::rdr::Value>>>,
     /// The UI variables (`theUIVarManager`).
     pub uivars: crate::equip::UiVars,
+    /// (lane ai31) The single-player career as `CCareerStats::SetUIVars` prints it (theMission +0x1950: the
+    /// thirteen numbers in its order, and m_kills for the valve sp_career_kills) -- the caller's (`sim::sealstats`'s
+    /// `Career`, taken up by the exit screen's func_001F21B0); None: SetCareerStatsUIVars refused.
+    pub career: Option<(Vec<Vec<u8>>, i32)>,
+    /// (lane ai31) `theMission.m_state == MISSION_SUCCESS` for the exit screen's IsMissionSuccessful (the caller's;
+    /// None: refused).
+    pub mission_success: Option<bool>,
+    /// (lane ai31) The exit screen's way out, taken by `Frontend::tick` after the frame: CloseAndSwitch's
+    /// `Outcome::CloseAndSwitch`, ReplayMission's `Outcome::Replay`.
+    pub leave: Option<Outcome>,
     /// `CZWeapon::m_listWeapons` (zweapon.rdr; empty when not given).
     pub weapons: crate::equip::Weapons,
     /// A character type's weapons (`CCharacterType::GetByNameMod(name)->m_weapons`), by name.
@@ -180,6 +190,10 @@ pub enum Outcome {
     State(Vec<u8>),
     /// Something the front end reached is not modelled: the reason (`Zanim::refused`).
     Refused(String),
+    /// (lane ai31) The exit screen's CloseAndSwitch(screen): the front end again, on that screen (SetDefaultMenu).
+    CloseAndSwitch(Vec<u8>),
+    /// (lane ai31) The exit screen's ReplayMission: the mission again (`theGame.Pop(1)`).
+    Replay,
 }
 
 /// A custom character type as DEPLOY leaves it: its index (`UiCharType<index + 1>`), the type it
@@ -450,6 +464,38 @@ impl Host for Scene {
             // the mission's memory, the options' store)
             b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
             | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" | b"FADEALLSOUNDS" | b"STOPALLSOUNDS" => true,
+            // (lane ai31) CCareerStats::SetUIVars (fts_mission.cpp, OVL1 0x2A3BC0): SPCareerStats a temporary list of
+            // the thirteen numbers as strings (a CRdrEditor's push(0), addstringnode x13, pop), the valve
+            // sp_career_kills -- GetByName, not made -- set to the kills
+            b"SETCAREERSTATSUIVARS" => {
+                let Some((list, kills)) = self.career.clone() else {
+                    z.refused.get_or_insert("SetCareerStatsUIVars: the career (CCareerStats) not given".into());
+                    return Some(true);
+                };
+                self.uivars.add(b"SPCareerStats", Some(crate::equip::UiValue::List(list)), crate::equip::UIVL_TEMPORARY);
+                if let Some(v) = z.valve_by_name(b"sp_career_kills") {
+                    z.set_valve(v, kills);
+                }
+                true
+            }
+            // (lane ai31) OnIsMissionSuccessful (zanim_menu.cpp): theMission.m_state == MISSION_SUCCESS
+            b"ISMISSIONSUCCESSFUL" => match self.mission_success {
+                Some(b) => b,
+                None => {
+                    z.refused.get_or_insert("IsMissionSuccessful: the mission's state not given".into());
+                    true
+                }
+            },
+            // (lane ai31) OnCloseAndSwitch offline: SetDefaultMenu(argument), Pop(0), Switch(menu state) -- the front end
+            // again on that screen; OnReplayMission offline: Pop(1) -- the mission again
+            b"CLOSEANDSWITCH" => {
+                self.leave = Some(Outcome::CloseAndSwitch(t.clone()));
+                true
+            }
+            b"REPLAYMISSION" => {
+                self.leave = Some(Outcome::Replay);
+                true
+            }
             b"MC_CHANGED" => {
                 // HasChanged(1, &slot): an unchanged card
                 let v = z.valve_create(b"mc_changed_slot", 1);
@@ -684,6 +730,9 @@ impl Frontend {
                 mission: None,
                 mission_rdr: None,
                 uivars: crate::equip::UiVars::default(),
+                career: None,
+                mission_success: None,
+                leave: None,
                 weapons: crate::equip::Weapons::default(),
                 char_weapons: Box::new(|_| None),
                 loadouts: crate::equip::Loadouts::new(),
@@ -882,6 +931,9 @@ impl Frontend {
         self.tick_menu(dt, pad);
         self.render();
         self.frame += 1;
+        if let Some(o) = self.s.leave.take() {
+            self.outcome = Some(o);
+        }
         if let Some(o) = &self.outcome {
             return o.clone();
         }
