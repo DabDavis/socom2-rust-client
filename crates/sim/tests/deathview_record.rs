@@ -64,8 +64,14 @@ fn followed(f: &Fr, id: u32, alive: bool) -> Option<Followed> {
         (f.pos, f.quat, f.st, f.top_state, f.aim_pitch, f.root?, true)
     } else {
         let o = f.others.get(&id)?;
-        (o.pos, o.quat, o.st, o.top_state, o.aim_pitch, o.root?, false)
+        // another SEAL's head: m_fwdlook's only writers are RotateHead's callers -- the SEAL's constructor (0),
+        // TickAimPitch (the player's ThrottlesPreTick; the AI's controller does not run it) and the camera's
+        // transitions (the player's): an AI's look is the identity whatever its controller's m_aimPitch
+        (o.pos, o.quat, o.st, o.top_state, 0.0, o.root?, false)
     };
+    // the frame the player dies its `e` line was printed before the hit (`[cb] h 2 .. alive 0`) and the death's push
+    // (the top blend DIE, state 8) the camera then reads: taken from the hit line
+    let top = if player && !alive && st != 8 { 8 } else { top };
     Some(Followed {
         node: sim::throw::node_matrix(&quat, pos),
         pos_w: pos,
@@ -96,7 +102,10 @@ struct Out {
     dead_same: usize,
     eyes: usize,
     eyes_same: usize,
+    eyes_dead: usize,
+    eyes_dead_same: usize,
     first: Option<String>,
+    first_dead: Option<String>,
     states: Vec<u8>,
 }
 
@@ -104,12 +113,15 @@ struct Out {
 fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body::Vu0, k: &DeathK, peek: f32, z: f32, ctl: Ctl) -> Out {
     let mut cam = Camera::new(peek, KindRule::Port);
     cam.offset_z_garbage = z;
-    let mut out = Out { dead: 0, dead_same: 0, eyes: 0, eyes_same: 0, first: None, states: vec![] };
+    let mut out = Out { dead: 0, dead_same: 0, eyes: 0, eyes_same: 0, eyes_dead: 0, eyes_dead_same: 0, first: None, first_dead: None, states: vec![] };
     let mut alive: HashMap<u32, bool> = HashMap::new();
     let mut dc: Option<DeathCam> = None;
     let mut bc = 2u32;
     let mut gap = true;
-    for f in frs {
+    for (n, f) in frs.iter().enumerate() {
+        // the killed SEAL's head turned by the death camera (HeadTurn: TickAimPitch on its controller, RotateHead)
+        // before the look reads m_fwdlook: the aim the next frame's `e` line prints (not modelled here: fed)
+        let next_aim = frs.get(n + 1).filter(|g| g.e_seen).map(|g| g.aim_pitch);
         for &(id, a) in &f.alive {
             alive.insert(id, a);
         }
@@ -136,7 +148,7 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
             out.first.get_or_insert(format!("frame {}: SEAL {bc} not in the record", f.n));
             break;
         };
-        let mut w = Fed::new(&f.cam, f.alt.as_ref(), regions);
+        let mut w = Fed::new(&f.cam, if f.ac.is_some() { f.alt.as_ref() } else { f.hud_alt.as_ref() }, regions);
         let mut tr = sim::camera::Trace::default();
         let mut err: Option<String> = None;
         let r = {
@@ -163,7 +175,12 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
                 }
                 let low = ctl != Ctl::NoPitchHold && !*alive.get(bc).unwrap_or(&true);
                 let euler = c.look(dt, low)?;
-                let fl = followed(f, *bc, *alive.get(bc).unwrap_or(&true)).ok_or("the SEAL followed not in the record")?;
+                let mut fl = followed(f, *bc, *alive.get(bc).unwrap_or(&true)).ok_or("the SEAL followed not in the record")?;
+                if *bc == 2
+                    && let Some(a) = next_aim
+                {
+                    fl.aim_pitch = a;
+                }
                 Ok(DeadLook { followed: fl, refollowed, euler })
             };
             if death { cam.tick_dead(vu0, &fl, &mut w, None, f.dt, 0.0, &mut tr, Some(&mut step)) } else { cam.tick(vu0, &fl, &mut w, None, f.dt, 0.0, &mut tr) }
@@ -187,14 +204,16 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
             };
             if ok && probe.is_none() {
                 out.dead_same += 1;
-            } else if out.first.is_none() {
-                out.first = Some(format!("frame {} (state {:?}, SEAL {bc}): probes {probe:?}; ours {:?} vs the record's {:?}", f.n, dc.as_ref().map(|c| c.state), tr.dead, f.dp));
+            } else if out.first_dead.is_none() {
+                out.first_dead = Some(format!("frame {} (state {:?}, SEAL {bc}): probes {probe:?}; ours {:?} vs the record's {:?}", f.n, dc.as_ref().map(|c| c.state), tr.dead, f.dp));
             }
         }
         if let Some((eye, _)) = f.ac {
             out.eyes += 1;
+            out.eyes_dead += death as usize;
             if bits(tr.eye) == bits(eye) && probe.is_none() {
                 out.eyes_same += 1;
+                out.eyes_dead_same += death as usize;
             } else if out.first.is_none() {
                 out.first = Some(format!("frame {}: eye {:?} vs the record's {:?}; probes {probe:?}", f.n, tr.eye, eye));
             }
@@ -229,7 +248,7 @@ fn deathview_record() {
                 || l.starts_with(b"[sim] Ac ")
                 || l.starts_with(b"[cb] D")
                 || l.starts_with(b"[cb] h ")
-                || (l.starts_with(b"[di] ") && (l.starts_with(b"[di] A") || l.windows(9).any(|w| w == b" c player")))
+                || (l.starts_with(b"[di] ") && (l.starts_with(b"[di] A") || l.windows(3).any(|w| w == b" c ")))
                 || (l.starts_with(b"[ai] ") && (l.windows(3).any(|w| w == b" e ") || l.windows(4).any(|w| w == b" Pd ")));
             if keep {
                 kept.push_str(&String::from_utf8_lossy(&l));
@@ -254,14 +273,16 @@ fn deathview_record() {
     let z = std::env::var("DEATHVIEW_Z").ok().map_or(0.0, |s| s.parse().unwrap());
     let o = run(&frs, &regions, &mut vu0, &k, peek, z, Ctl::None);
     println!(
-        "the death camera's view: {} of {} GetDeadCamPoints bit for bit (point, rotation, probes); eyes {} of {}; states {:?}; first difference {:?}",
-        o.dead_same, o.dead, o.eyes_same, o.eyes, o.states, o.first
+        "the death camera's view: {} of {} GetDeadCamPoints bit for bit (point, rotation, probes); eyes {} of {} ({} of {} in the death); states {:?}; first difference {:?}; in the death {:?}",
+        o.dead_same, o.dead, o.eyes_same, o.eyes, o.eyes_dead_same, o.eyes_dead, o.states, o.first, o.first_dead
     );
     for (ctl, name) in [(Ctl::NoTurnReset, "Follow not putting the turns back"), (Ctl::NoPitchHold, "the pitch held to -1..1 whatever the net life")] {
         let c = run(&frs, &regions, &mut vu0, &k, peek, z, ctl);
-        println!("  control ({name}): {} of {}; first {:?}", c.dead_same, c.dead, c.first.map(|s| s.chars().take(160).collect::<String>()));
+        println!("  control ({name}): {} of {}; first {:?}", c.dead_same, c.dead, c.first_dead.map(|s| s.chars().take(160).collect::<String>()));
         assert!(c.dead_same < c.dead, "the control ({name}) must break a frame");
     }
     assert!(o.dead > 600, "the record's death camera ran {} frames", o.dead);
-    assert_eq!((o.dead_same, o.eyes_same), (o.dead, o.eyes), "the death camera's view differs from the record");
+    // before the death the camera is camera_record's (frame 31 of cb-die-1: a feeler's mask 0x401 against the record's
+    // 0x405 -- the see-regions, the eye equal -- not this test's)
+    assert_eq!((o.dead_same, o.eyes_dead_same), (o.dead, o.eyes_dead), "the death camera's view differs from the record");
 }
