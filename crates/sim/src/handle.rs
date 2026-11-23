@@ -19,7 +19,8 @@
 //!   AI's own event a copy of the shot's for RandBetween(1, 4) s --, the shooter's CTarget flagged 0x400, true; a
 //!   comrade's: the target gone past 3 s -- SetAiAware(DIRECTION) and, a SEAL's, the own event for RandBetween(0.3, 0.5) s
 //!   at the comrade's AI target (its m_67c valid) or its m_1458 (lane aibody15) --, true;
-//! - CORPSE: func_00558AE0 (unwritten: the corpse's state), SetAiAware(GENERAL), own event 1-2 s, true;
+//! - CORPSE: func_00558AE0's gates ([`corpse_asks_push`]; its push of CAiSEvent unwritten here), SetAiAware(GENERAL),
+//!   own event 1-2 s, true;
 //! - HELPME (a pass-by's call): a comrade's -- not busy, the target gone past 3 s: the near-missed entity made the
 //!   target and PURSUE pushed (refused) --, true; an enemy's false;
 //! - any other kind: an enemy's, the target gone past 5 s: EVENT pushed (refused), true.
@@ -83,6 +84,41 @@ pub trait World {
         let _ = owner;
         Err("HandleEvent's comrade's shot: the comrade's target and aim point not given".into())
     }
+    /// (lane aibody23) what func_00558AE0 reads of the AI and the corpse (the event's owner, a SEAL)
+    fn corpse(&mut self, owner: u32) -> Result<Corpse, String> {
+        let _ = owner;
+        Err("HandleEvent's corpse: func_00558AE0's inputs not given".into())
+    }
+}
+
+/// (lane aibody23) func_00558AE0's (seal_ai.cpp 0x558AE0) inputs past the AI's [`Ai`] words and [`World::target_gone`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corpse {
+    /// the corpse's m_team
+    pub team: u32,
+    /// m_aibit12 ("docorpse": the constructor's true, ai::PARAM 13 over it)
+    pub docorpse: bool,
+    /// func_00607830: the current state a HOLD with flags 0x20 or 0x80 (each `None`: not computable, refused where read)
+    pub hold_broken: Option<bool>,
+    /// m_kit.HasSniperRifle()
+    pub sniper: Option<bool>,
+    /// AiMaps.GetRegionTypeContainer(6, m_mapLocValid) (asked of a non-Navy AI only)
+    pub region6: Option<bool>,
+}
+
+/// (lane aibody23) func_00558AE0's gates up to its PushAiState(AI_STATE_EVENT, 0): the corpse a SEAL sharing a team bit
+/// with the AI, the target lost (TargetLost(3): none valid, or not held and unseen past 3 s), "docorpse", a Navy SEAL
+/// only for the player's body; then staying -- a broken hold, a sniper rifle, or (not a Navy SEAL) a region of kind 6 --
+/// keeps it from the push. `region6` is read only where the game asks it.
+pub fn corpse_asks_push(ai: &Ai, owner: Option<Owner>, target_lost: bool, c: &Corpse) -> Result<bool, String> {
+    let Some(o) = owner.filter(|o| o.seal) else { return Ok(false) };
+    if !(ai.team & c.team != 0 && target_lost && c.docorpse && (!ai.navy || o.player)) {
+        return Ok(false);
+    }
+    let need = |v: Option<bool>, what: &str| v.ok_or_else(|| format!("func_00558AE0: {what} not computed"));
+    let far = need(c.hold_broken, "func_00607830 (the current hold's flags)")? || need(c.sniper, "HasSniperRifle (the AI's kit)")?;
+    let stay = if far { true } else { !ai.navy && need(c.region6, "GetRegionTypeContainer(6, m_mapLocValid)")? };
+    Ok(!stay)
 }
 
 /// (lane aibody15) What HandleEvent's comrade's shot reads of the shooter.
@@ -305,7 +341,26 @@ pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist
             }
         }
         AIE_CORPSE => {
-            unwritten = Some("HandleEvent's corpse: func_00558AE0 (the corpse's state), SetAiAware(GENERAL), the own event 1-2 s -- not written".into());
+            // (lane aibody23) func_00558AE0's gates; past them its push (CAiSEvent: `sim::sevent`) is the caller's
+            let pushes = match owner.filter(|o| o.seal) {
+                Some(_) => {
+                    let lost = w.target_gone(3.0)?;
+                    let c = w.corpse(ev.owner)?;
+                    corpse_asks_push(ai, owner, lost, &c)?
+                }
+                None => false,
+            };
+            if pushes {
+                unwritten = Some(
+                    "HandleEvent's corpse: func_00558AE0's PushAiState(AI_STATE_EVENT) (CanPushAiState, OnSignal(4)'s draws) and the \
+                     event state's live tick not written"
+                        .into(),
+                );
+            } else {
+                fx.push(Fx::Aware(crate::aware::GENERAL));
+                let d = rand_between(1.0, 2.0, w);
+                fx.push(Fx::Own { ty: ev.ty, pos: ev.pos, duration: d });
+            }
             taken = true;
         }
         AIE_HELPME => {
@@ -385,6 +440,58 @@ mod tests {
         a.own = (AIE_WEPFIRE, 1.0);
         let o = handle_event(&a, &ev(AIE_WEPHIT, 2), false, player, 100.0, &mut w).unwrap();
         assert_eq!(o, Out { taken: false, fx: vec![], unwritten: None });
+    }
+
+    #[test]
+    fn corpse_gates() {
+        let mate = Some(Owner { team: 4, seal: true, player: false });
+        let c = Corpse { team: 4, docorpse: true, hold_broken: Some(false), sniper: Some(false), region6: Some(false) };
+        assert_eq!(corpse_asks_push(&ai(), mate, true, &c), Ok(true));
+        // a target seen lately, no docorpse, an enemy's body, a sniper rifle, a region of kind 6: no push
+        assert_eq!(corpse_asks_push(&ai(), mate, false, &c), Ok(false));
+        assert_eq!(corpse_asks_push(&ai(), mate, true, &Corpse { docorpse: false, ..c }), Ok(false));
+        assert_eq!(corpse_asks_push(&ai(), mate, true, &Corpse { team: 2, ..c }), Ok(false));
+        assert_eq!(corpse_asks_push(&ai(), mate, true, &Corpse { sniper: Some(true), region6: None, ..c }), Ok(false));
+        assert_eq!(corpse_asks_push(&ai(), mate, true, &Corpse { region6: Some(true), ..c }), Ok(false));
+        assert!(corpse_asks_push(&ai(), mate, true, &Corpse { region6: None, ..c }).is_err());
+        // a Navy SEAL: only the player's body, and no region read
+        let mut n = ai();
+        n.navy = true;
+        assert_eq!(corpse_asks_push(&n, mate, true, &Corpse { region6: None, ..c }), Ok(false));
+        let pl = Some(Owner { team: 4, seal: true, player: true });
+        assert_eq!(corpse_asks_push(&n, pl, true, &Corpse { region6: None, ..c }), Ok(true));
+        // no push: GENERAL and the own event for RandBetween(1, 2)
+        struct C(W);
+        impl World for C {
+            fn known(&self, p: [f32; 3]) -> bool {
+                self.0.known(p)
+            }
+            fn in_cone(&self, _: [f32; 3]) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn line_chance(&self, _: [f32; 3]) -> Result<f32, String> {
+                Ok(1.0)
+            }
+            fn see_point(&self, p: [f32; 3], r: f32) -> Result<SeePoint, String> {
+                self.0.see_point(p, r)
+            }
+            fn target_gone(&self, l: f32) -> Result<bool, String> {
+                self.0.target_gone(l)
+            }
+            fn rand(&mut self) -> i32 {
+                self.0.rand()
+            }
+            fn corpse(&mut self, _: u32) -> Result<Corpse, String> {
+                Ok(Corpse { team: 4, docorpse: false, hold_broken: None, sniper: None, region6: None })
+            }
+        }
+        let mut e = ev(AIE_CORPSE, 5);
+        e.visible = true;
+        let mut w = C(W { gone: true, draws: vec![0, 0x4000_0000] });
+        let o = handle_event(&ai(), &e, false, mate, 1.0, &mut w).unwrap();
+        assert!(o.taken && o.unwritten.is_none());
+        assert_eq!(o.fx[..3], [Fx::Queue, Fx::Mark, Fx::Aware(crate::aware::GENERAL)]);
+        assert!(matches!(o.fx[3], Fx::Own { ty: AIE_CORPSE, duration, .. } if (duration - 1.5).abs() < 1e-3));
     }
 
     #[test]

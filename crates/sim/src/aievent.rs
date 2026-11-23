@@ -82,12 +82,14 @@ pub struct Consts {
     pub foot_soil: Option<f32>,
     /// (lane aibody8) data_00650380: the voice event's duration (func_0055FEE0's CreateAiEvent)
     pub voice_dur: Option<f32>,
+    /// (lane aibody23) data_00650BF8: HandleEvent's visible event's Chance factor on the line's visibility
+    pub visible_factor: Option<f32>,
 }
 
 impl Consts {
     pub fn new(zsealetc: &overlay::Overlay) -> Option<Consts> {
         let w = |va: u32| zsealetc.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)?, foot_speed: w(0x0064_FCB0), foot_soil: w(0x0064_FCB8), voice_dur: w(0x0065_0380) })
+        Some(Consts { foot_lo: w(0x0064_FCA0)?, foot_hi: w(0x0064_FCA8)?, foot_speed: w(0x0064_FCB0), foot_soil: w(0x0064_FCB8), voice_dur: w(0x0065_0380), visible_factor: w(0x0065_0BF8) })
     }
 
     /// The most a living, not-asleep SEAL's footstep range can be (func_00550A80: lo standing, else saturated).
@@ -399,7 +401,7 @@ mod tests {
         // its own shot is not heard
         assert_eq!(event_walks(&p, [5.0, 0.0, 0.0], 1, MASK_ALL, 1.0, true, &|_| false), Heard::None);
         // a comrade's footstep at any range: false, nothing done; an enemy's within the bound: not known
-        let k = Consts { foot_lo: 30.0, foot_hi: 60.0, foot_speed: None, foot_soil: None, voice_dur: None };
+        let k = Consts { foot_lo: 30.0, foot_hi: 60.0, foot_speed: None, foot_soil: None, voice_dur: None, visible_factor: None };
         let mut q = Pool::default();
         q.create(own_event(&k, 3, [10.0, 0.0, 0.0], true, false, false).unwrap());
         assert_eq!(event_walks(&q, [0.0; 3], 9, MASK_ALL, 1.0, true, &|o| o == 3), Heard::None);
