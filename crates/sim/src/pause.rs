@@ -14,7 +14,8 @@
 //! (closes), 3 the look's inversion (`hackPitchFactor *= -1`), 7 `_AutoAim` toggled, 6 the help windows
 //! and 8 the rumble (switches the play does not read: kept), 1 and 2 the questions (lane loop: their yes/no
 //! panel -- `m_socom2_bdc`, LEFT to yes, RIGHT to no, CROSS released answers, TRIANGLE released says no; a yes
-//! sets the `mission_abort` valve, 2 for line 1's question and 1 for line 2's, [`Pause::abort`], marks the abort
+//! sets the `mission_abort` valve, 2 for line 1's question (the restart: CExitState::Init's Pop(1), the mission again) and
+//! 1 for line 2's (the abort: the exit screen), [`Pause::abort`], marks the abort
 //! chosen and closes), the others REFUSED -- 9 (the fire mode / tactical map swap: the controls' layout). Not modelled (the HUD's and the sound's): the fades, the strings, the
 //! sounds paused, the radio menu closed, the recogniser suspended, the lens effects (the kit's), the
 //! heartbeat; `OpenPauseMenu`'s START set to KEY_DOWN and ClosePauseMenu's face buttons set to KEY_UP are

@@ -787,7 +787,7 @@ impl Scene {
             if p.core_end && !p.end_mission {
                 p.end_mission = true;
                 if p.abort_valve == Some(2) {
-                    eprintln!("[combat] EndMission (aborted, valve 2): CExitState::Init pops itself (theGame.Pop(1)) -- no exit screen");
+                    eprintln!("[combat] EndMission (the restart, valve 2): CExitState::Init's theGame.Pop(1) -- no exit screen, the mission again");
                     p.exit_popped = true;
                 } else {
                     eprintln!("[combat] EndMission (aborted): the exit screen");
@@ -3188,7 +3188,7 @@ fn main() {
                 pad.down[4] = true;
             }
             // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
-            // default: its question sets mission_abort 1, the exit screen; 1 sets 2, no exit screen), CROSS, LEFT to
+            // default, the abort: its question sets mission_abort 1, the exit screen; 1 the restart: 2, the mission again), CROSS, LEFT to
             // yes, CROSS (each a 2-frame tap)
             if let Some((f0, line)) = std::env::var("PLAY_ABORT").ok().and_then(|v| {
                 let mut it = v.split(':');
@@ -3231,7 +3231,7 @@ fn main() {
                 break;
             }
             if p.exit_popped {
-                eprintln!("[play] EndMission at frame {k}: the abort's valve 2 -- CExitState pops itself (theGame.Pop(1)): the state under it (the menus' as DEPLOY left them) refused: not kept here");
+                eprintln!("[play] EndMission at frame {k}: the restart's valve 2 -- CExitState::Init's theGame.Pop(1) (OnReplayMission's: the mission again) -- refused: the replay is not written headless");
                 last = Some(s.frame_m(&m, &mut t));
                 break;
             }
