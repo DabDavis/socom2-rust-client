@@ -12,9 +12,10 @@
 //! line 7 also needs the `NoAutoAim` valve at 0) once 0.2 s passed since the last step (`s_pauseMoveDelay`);
 //! START pressed or TRIANGLE released (START not held) closes; CROSS released chooses the line: 0 RESUME
 //! (closes), 3 the look's inversion (`hackPitchFactor *= -1`), 7 `_AutoAim` toggled, 6 the help windows
-//! and 8 the rumble (switches the play does not read: kept), the others REFUSED -- 1 and 2 (the abort and
-//! restart questions: their yes/no panel ends or restarts the mission) and 9 (the fire mode / tactical map
-//! swap: the controls' layout). Not modelled (the HUD's and the sound's): the fades, the strings, the
+//! and 8 the rumble (switches the play does not read: kept), 1 and 2 the questions (lane loop: their yes/no
+//! panel -- `m_socom2_bdc`, LEFT to yes, RIGHT to no, CROSS released answers, TRIANGLE released says no; a yes
+//! sets the `mission_abort` valve, 2 for line 1's question and 1 for line 2's, [`Pause::abort`], marks the abort
+//! chosen and closes), the others REFUSED -- 9 (the fire mode / tactical map swap: the controls' layout). Not modelled (the HUD's and the sound's): the fades, the strings, the
 //! sounds paused, the radio menu closed, the recogniser suspended, the lens effects (the kit's), the
 //! heartbeat; `OpenPauseMenu`'s START set to KEY_DOWN and ClosePauseMenu's face buttons set to KEY_UP are
 //! written into the frame's pad state (the readers after the HUD's tick: none this side runs).
@@ -22,6 +23,8 @@
 use crate::camera::Camera;
 
 pub const START: usize = 0;
+pub const RIGHT: usize = 2;
+pub const LEFT: usize = 3;
 pub const UP: usize = 4;
 pub const DOWN: usize = 5;
 pub const TRIANGLE: usize = 6;
@@ -63,6 +66,13 @@ pub struct Pause {
     pub move_ok: bool,
     /// The `NoAutoAim` valve's value (`None`: no such valve -- line 7 selectable).
     pub no_auto_aim: Option<i32>,
+    /// (lane loop) `m_socom2_bdc`: the yes/no panel up; `m_be4`: yes selected; `m_be0`: the question (the line's
+    /// kind, -1 none).
+    pub panel: bool,
+    pub yes: bool,
+    pub question: i8,
+    /// (lane loop) the `mission_abort` valve's value a yes set this tick (the caller takes it: CMission::Tick reads it).
+    pub abort: Option<u16>,
 }
 
 /// Offline `m_flag0` by line (Init's table).
@@ -71,7 +81,7 @@ const FLAG0: [bool; 12] = [true, true, true, true, false, false, true, true, tru
 impl Pause {
     /// CHUD::Init's `Init` and ReInit: the first selectable line, the delay restarted.
     pub fn new(no_auto_aim: Option<i32>) -> Pause {
-        let mut p = Pause { open: false, sel: 0, since: 0.0, aborted: false, old_menu: 0, move_t: 0.0, move_ok: false, no_auto_aim };
+        let mut p = Pause { open: false, sel: 0, since: 0.0, aborted: false, old_menu: 0, move_t: 0.0, move_ok: false, no_auto_aim, panel: false, yes: false, question: -1, abort: None };
         let mut s: i8 = -1;
         loop {
             s += 1;
@@ -124,9 +134,16 @@ impl Pause {
                 self.move_ok = true;
             }
         }
-        if self.move_ok {
+        let held = |k: u8| k == KEY_FALLING || k == KEY_DOWN;
+        if self.move_ok && self.panel {
+            // the panel's yes and no (RIGHT to no, LEFT to yes: no wait restarted)
+            if self.yes && held(state[RIGHT]) {
+                self.yes = false;
+            } else if !self.yes && held(state[LEFT]) {
+                self.yes = true;
+            }
+        } else if self.move_ok {
             let (up, down) = (state[UP], state[DOWN]);
-            let held = |k: u8| k == KEY_FALLING || k == KEY_DOWN;
             if held(up) || held(down) {
                 if held(down) {
                     let mut s = self.sel;
@@ -167,6 +184,36 @@ impl Pause {
         if state[START] == KEY_FALLING {
             self.close(state, menu, cam.as_deref_mut())?;
         }
+        if self.panel {
+            // the question's answer: TRIANGLE released is a no
+            let mut answer = chosen;
+            if state[TRIANGLE] == KEY_RISING {
+                answer = true;
+                self.yes = false;
+                self.question = -1;
+            }
+            if answer {
+                if self.yes {
+                    // data_0043668C->SetValue: 1 for line 2's question (the player's controller's StopRumbler: the
+                    // rumble's, not modelled), 2 for line 1's
+                    match self.question {
+                        2 => self.abort = Some(1),
+                        1 => self.abort = Some(2),
+                        _ => {}
+                    }
+                    self.aborted = true;
+                    self.panel = false;
+                    self.yes = false;
+                    self.question = -1;
+                    self.close(state, menu, cam)?;
+                } else {
+                    self.panel = false;
+                    self.yes = false;
+                    self.question = -1;
+                }
+            }
+            return Ok(());
+        }
         if state[START] != KEY_DOWN && state[TRIANGLE] == KEY_RISING {
             self.close(state, menu, cam.as_deref_mut())?;
         }
@@ -177,7 +224,11 @@ impl Pause {
                 6 => opt.help = !opt.help,
                 7 => opt.auto_aim = !opt.auto_aim,
                 8 => opt.rumble = !opt.rumble,
-                1 | 2 => return Err("the pause menu's abort / restart question (its yes/no panel ends the mission): not written"),
+                // the question's panel put up (its strings: the HUD's)
+                1 | 2 => {
+                    self.panel = true;
+                    self.question = self.sel;
+                }
                 _ => return Err("the pause menu's fire mode / tactical map swap (the controls' layout): not written"),
             }
             // m_flag4: RESUME's line closes
@@ -198,6 +249,9 @@ impl Pause {
         }
         *menu = self.old_menu;
         self.open = false;
+        self.panel = false;
+        self.yes = false;
+        self.question = -1;
         if let Some(c) = cam {
             c.pause_release()?;
         }

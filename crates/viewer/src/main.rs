@@ -766,6 +766,34 @@ impl Scene {
                     Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
                 }
             }
+            // (lane loop) the pause menu's abort: its valve written into the mission's (the scripts and the exit screen
+            // read it), `nofade` read; CCoreState's EndMission once its fade is out -- CExitState::Init on the mission
+            // state 4 (MISSION_ABORTED), or with the valve at 2 theGame.Pop(1): no exit screen
+            p.nofade = mz.z.valve_by_name(b"nofade").is_some_and(|v| mz.z.valves[v].value == 1);
+            if let Some(v) = p.abort_valve
+                && let Some(i) = mz.z.valve_by_name(b"mission_abort")
+                && mz.z.valves[i].value != v
+            {
+                mz.z.set_valve(i, v as i32);
+                eprintln!("[combat] the pause menu's yes: mission_abort {v}");
+            }
+            if p.abort_valve.is_some() && mz.z.valve_by_name(b"mission_abort").is_none() && !p.end_mission {
+                eprintln!("[combat] the pause menu's yes: the mission has no mission_abort valve (CMission::Init's: not made here)");
+            }
+            if p.core_end && !p.end_mission {
+                p.end_mission = true;
+                if p.abort_valve == Some(2) {
+                    eprintln!("[combat] EndMission (aborted, valve 2): CExitState::Init pops itself (theGame.Pop(1)) -- no exit screen");
+                    p.exit_popped = true;
+                } else {
+                    eprintln!("[combat] EndMission (aborted): the exit screen");
+                    let db = self.maps[self.map].clone();
+                    match exit_numbers(&mut self.files, &db, cb, mz, p.mission_state) {
+                        Ok(e) => p.exit = Some(e),
+                        Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
+                    }
+                }
+            }
             // (lane ai31) the "MissionFadeToEnd" task (CMission::FadeToEndMissionTick: the scheduler's, each frame, ahead of
             // the death camera: its first pass the frame after the camera's FadeToEndMission -- cb-die-1's EndMission frame,
             // hud_death)
@@ -781,7 +809,7 @@ impl Scene {
                     p.end_mission = true;
                     // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
                     let db = self.maps[self.map].clone();
-                    match exit_numbers(&mut self.files, &db, cb, mz) {
+                    match exit_numbers(&mut self.files, &db, cb, mz, 3) {
                         Ok(e) => p.exit = Some(e),
                         Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
                     }
@@ -3149,6 +3177,32 @@ fn main() {
                 pad.down[10] = true;
             }
             }
+            // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
+            // default: its question sets mission_abort 1, the exit screen; 1 sets 2, no exit screen), CROSS, LEFT to
+            // yes, CROSS (each a 2-frame tap)
+            if let Some((f0, line)) = std::env::var("PLAY_ABORT").ok().and_then(|v| {
+                let mut it = v.split(':');
+                Some((it.next()?.parse::<u32>().ok()?, it.next().map_or(Some(2), |l| l.parse::<u32>().ok())?))
+            }) && k >= f0
+            {
+                let c = k - f0;
+                let tap = |at: u32| (at..at + 2).contains(&c);
+                if tap(0) {
+                    pad.down[0] = true;
+                }
+                for i in 0..line {
+                    if tap(30 + 20 * i) {
+                        pad.down[5] = true;
+                    }
+                }
+                let after = 30 + 20 * line + 20;
+                if tap(after) || tap(after + 40) {
+                    pad.down[9] = true;
+                }
+                if tap(after + 20) {
+                    pad.down[3] = true;
+                }
+            }
             // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
             if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
                 && k + t >= n
@@ -3163,6 +3217,11 @@ fn main() {
             if let Some(e) = p.exit.take() {
                 eprintln!("[play] EndMission at frame {k}: the exit screen");
                 exit_out = Some(e);
+                last = Some(s.frame_m(&m, &mut t));
+                break;
+            }
+            if p.exit_popped {
+                eprintln!("[play] EndMission at frame {k}: the abort's valve 2 -- CExitState pops itself (theGame.Pop(1)): the state under it (the menus' as DEPLOY left them) refused: not kept here");
                 last = Some(s.frame_m(&m, &mut t));
                 break;
             }
@@ -3346,6 +3405,7 @@ fn exit_numbers(
     db: &str,
     cb: &combat::Combat,
     mz: &client::mzanim::Mission,
+    m18: u8,
 ) -> Result<(sim::sealstats::ExitOut, sim::sealstats::Career, bool), String> {
     use gamez::rdr;
     let db = db.to_ascii_lowercase();
@@ -3376,7 +3436,7 @@ fn exit_numbers(
     let alarm = mz.z.valve_by_name(b"scoring_alarm").map(|v| mz.z.valves[v].value);
     let mut career = sim::sealstats::Career::default();
     let out = sim::sealstats::exit_stats(
-        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18: 3, alarm },
+        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18, alarm },
         &mut career,
     );
     let success = mz.z.valve_by_name(b"mission_complete").is_some_and(|v| mz.z.valves[v].value != 0);
