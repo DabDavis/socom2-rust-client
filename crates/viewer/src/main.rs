@@ -129,6 +129,9 @@ struct Scene {
     combat: Option<combat::Combat>,
     /// lane ai9: the Navy SEALs following the player, their bodies driven by their controllers
     followers: Vec<follow::Follower>,
+    /// (lane ai31) each vehicles.rdr entry's `display` by its name (CVehicleRdrEntry: SetDisplayName at LoadVehicles)
+    /// -- the dead HUD's killer line
+    displays: std::collections::HashMap<Vec<u8>, Vec<u8>>,
     followers_tried: bool,
     /// (lane aibody) UpdateLODFlags live
     lod: lod::LodLive,
@@ -226,6 +229,7 @@ impl Scene {
             ai_bodies: None,
             combat: None,
             followers: Vec::new(),
+            displays: Default::default(),
             followers_tried: false,
             lod: Default::default(),
             enemy_drive: Default::default(),
@@ -745,22 +749,98 @@ impl Scene {
                     Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
                 }
             }
+            // (lane ai31) the "MissionFadeToEnd" task (CMission::FadeToEndMissionTick: the scheduler's, each frame, ahead of
+            // the death camera: its first pass the frame after the camera's FadeToEndMission -- cb-die-1's EndMission frame,
+            // hud_death)
+            match p.end_fade.tick(dt) {
+                Some(sim::endfade::Ev::Flash { a, out, faded, fade_in }) => {
+                    eprintln!("[combat] the end fade: CHUD::Flash({a}, black, {out}, {faded}, {fade_in})");
+                    p.hud_flashes.push([a, out, faded, fade_in]);
+                }
+                Some(sim::endfade::Ev::EndMission) => {
+                    eprintln!(
+                        "[combat] the end fade: EndMission -- refused: the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar, `FE_EXIT=1 FE_START=dlgExitState.rdr`) -- its ExitOnStart's SetCareerStatsUIVars and func_001F21B0's Stat* read the SEALs' mission counters and the career (CCareerStats::AddMission's ratings): not kept here"
+                    );
+                    p.end_mission = true;
+                }
+                None => {}
+            }
+            // the killer's world child: the victims' (FreeSeal's `child` is never filled)
+            let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
             if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
-                let i = sim::deathcam::DcIn { bc: Some(2), bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
-                match dc.update(&k, &i, dt) {
-                    Ok(evs) => {
-                        for e in evs {
-                            if !matches!(e, sim::deathcam::Ev::HeadTurn(_)) {
+                // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
+                // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
+                let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
+                let i = sim::deathcam::DcIn { bc, bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+                let mut refollowed = false;
+                let r = dc.update(&k, &i, dt).and_then(|evs| {
+                    for e in evs {
+                        match e {
+                            sim::deathcam::Ev::HeadTurn(_) => {}
+                            sim::deathcam::Ev::Follow { id, .. } => {
+                                refollowed = true;
+                                cb.dc_follow = if Some(id) == cb.killer && id != 2 { Some(cb.killer_idx.ok_or("the death camera: Follow of a killer whose SEAL is not known")?) } else { None };
                                 eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
                             }
+                            // (lane ai31) the HUD's flashes and CMission's end fade
+                            sim::deathcam::Ev::Flash { a, out, faded, fade_in } => {
+                                p.hud_flashes.push([a, out, faded, fade_in]);
+                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                            }
+                            sim::deathcam::Ev::FadeToEndMission(t) => {
+                                p.end_fade.start(t, 0);
+                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                            }
+                            e => eprintln!("[combat] the death camera: {e:?} (state {})", dc.state),
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[combat] the death camera refused: {e}");
-                        cb.death_cam = None;
-                    }
+                    // the SEAL now followed as the camera reads it: another's world node and skeleton root, its look
+                    // the identity (an AI's m_fwdlook: RotateHead's callers are the player's), its pitch held once dead
+                    let other = match cb.dc_follow {
+                        None => None,
+                        Some(_) => {
+                            let child = killer_child.ok_or("the death camera: the killer's node")?;
+                            let world = self.world.as_ref().ok_or("the death camera: no world")?;
+                            // its body: aibody's posed SEALs, else a follower's (a driven enemy's own Play: its player's
+                            // parts, as the camera reads the player's)
+                            let follower = || {
+                                let pl = &self.followers.iter().find(|f| f.play.child == child)?.play.player;
+                                let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
+                                Some((root, !pl.body.alive))
+                            };
+                            let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).or_else(follower).ok_or("the death camera: the killer's body (its skeleton root)")?;
+                            let node = world.tree.children[child].matrix();
+                            let pos = [node[12], node[13], node[14]];
+                            let st = if dead { 8 } else { 0 };
+                            Some(sim::camera::Followed {
+                                node,
+                                pos_w: pos,
+                                root,
+                                aim_pitch: 0.0,
+                                state: st,
+                                top_state: st,
+                                desired_peek: 2,
+                                is_player: false,
+                                alive: !dead,
+                                inwater: false,
+                                mounted_or_ladder: false,
+                                m_1344: [0.0, 1.0, 0.0],
+                                aim_point: [0.0; 3],
+                                fp_no_pullback: None,
+                            })
+                        }
+                    };
+                    let low = other.as_ref().is_none_or(|o| !o.alive);
+                    let euler = dc.look(dt, low)?;
+                    p.dead_view = Some(play::DeadView { other, refollowed, euler });
+                    Ok(())
+                });
+                if let Err(e) = r {
+                    eprintln!("[combat] the death camera refused: {e}");
+                    cb.death_cam = None;
                 }
             }
+
         }
         // (lane ai29) the player's death's kit drop: func_005A2680's callback crossed in the body's tick (the parts count
         // it), func_005A0040 here with the kit, the team and the place (sim::pickup::death_drop)
@@ -839,7 +919,25 @@ impl Scene {
                 .unwrap_or_default();
             let maps = self.aimaps.as_ref().or_else(|| self.mz.as_ref().and_then(|m| m.aimaps.as_ref()));
             let live = hud::Live { node: p.player.node_matrix(), maps, mates, popups: p.popups.as_ref() };
-            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up, Some(&live));
+            // (lane ai31) the player dead: the killer's display name (its free-walk SEAL's vehicles.rdr entry), the HUD's
+            // owner (the death camera's followed SEAL: the killer while followed) and its life, the flashes since the last
+            let flashes = std::mem::take(&mut p.hud_flashes);
+            let cb = self.combat.as_ref();
+            let killer_name = cb
+                .and_then(|c| c.killer_idx)
+                .and_then(|i| self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(i)))
+                .and_then(|s| self.displays.get(&s.name));
+            // (the player's death is the combat step's: UpdateHealth's m_isAlive -- the play's body keeps its own flag)
+            let dead = (!p.player.body.alive || cb.is_some_and(|c| c.player_dead)).then(|| {
+                let follow = cb.and_then(|c| c.dc_follow);
+                hud::Dead {
+                    name: killer_name.map(|n| n.as_slice()),
+                    owner_is_player: follow.is_none(),
+                    owner_alive: follow.and_then(|i| cb.and_then(|c| c.health_of(i))).is_some_and(|h| h.1),
+                    flashes: &flashes,
+                }
+            });
+            self.hud_leaves = self.hud.play_leaves(&mut p.player.body, Some(ret), dt, &mut self.files, &self.engine.assets, msgs, menu_up, Some(&live), dead);
         }
         let w = self.world.as_mut().unwrap();
         if let Some(ch) = self.chars.as_mut()
@@ -2831,7 +2929,8 @@ fn main() {
                     // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
                     let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
                     pad.raw[2] = (128.0 - dev) as u8;
-                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 {
+                    // (lane aibody12) `AB_PAD_STAND=1`: the player fires from where it stands (behind its cover), never walks
+                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 && std::env::var("AB_PAD_STAND").is_err() {
                         pad.raw[1] = 0;
                     }
                     shoot_frames += 1;
@@ -2845,7 +2944,7 @@ fn main() {
                     }
                 }
             }
-            if hold && k % 300 == 0 {
+            if (hold || shoot_pad) && k % 300 == 0 {
                 let (pl, cb) = (s.combat.as_ref().and_then(|c| c.player), s.combat.as_ref());
                 eprintln!(
                     "[ab10] hold frame {k}: rounds {} hits {} deaths {} the player's health {:?} hud_cam {} refused {:?}",
@@ -2855,6 +2954,14 @@ fn main() {
                     pl.and_then(|i| cb?.health_of(i)),
                     s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()),
                     p.refused
+                );
+            }
+            if (hold || shoot_pad) && k % 300 == 0 {
+                eprintln!(
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}",
+                    s.ab.reloads,
+                    s.ab.reloads_not,
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done)
                 );
             }
             if full && !popup_up {

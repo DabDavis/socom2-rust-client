@@ -1249,6 +1249,11 @@ impl Player {
         self.body.set_weapon_state(state, self.m258)
     }
 
+    /// (lane aibody12) `CZKit::Reload()` on this body's kit (CAiSReload's Virtual14): whether a reload began.
+    pub fn ai_reload(&mut self, cx: &Ctx) -> R<bool> {
+        self.body.kit_reload(cx)
+    }
+
     /// (lane ai21) `CanFire(true, true)` on this body (FireWhenReady's).
     pub fn ai_can_fire(&self, cx: &Ctx) -> R<bool> {
         self.body.can_fire(cx, true, true)

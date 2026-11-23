@@ -44,6 +44,18 @@ pub struct Hud {
     maploc: u32,
     prev_pos: Option<[f32; 3]>,
     said: std::collections::BTreeSet<&'static str>,
+    /// (lane ai31) `data_00408F08`: the HUD owner's m_socom2_e1_4 as the last CHUD::Tick left it
+    owner_up: bool,
+}
+
+/// (lane ai31) The player dead: what CHUD::Tick's dead arm and the flashes read -- the killer's display name (its
+/// vehicles.rdr entry's: `None` no such entity), the HUD's owner (GetHUDOwner: the SEAL the death camera follows --
+/// the player, or the killer from its state 4) and whether it is up, CHUD::Flash's calls since the last frame.
+pub struct Dead<'a> {
+    pub name: Option<&'a [u8]>,
+    pub owner_is_player: bool,
+    pub owner_alive: bool,
+    pub flashes: &'a [[f32; 4]],
 }
 
 /// (lane hud6) What the compass and the team panel read of the live frame: the player's node matrix (its
@@ -140,6 +152,7 @@ impl Hud {
         messages: &[client::mzfree::Message],
         menu_up: bool,
         live: Option<&Live<'_>>,
+        dead: Option<Dead<'_>>,
     ) -> Option<Vec<HudLeaf>> {
         let size = |n: &[u8]| {
             let id = assets.find_texture(n)?;
@@ -253,7 +266,33 @@ impl Hud {
             }
             hud.tick_team(&rows, dt);
         }
-        hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+        match dead {
+            None => {
+                hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+                self.owner_up = true;
+            }
+            // (lane ai31) the player dead: the flashes CHUD::Flash added since the last frame, then CHUD::Tick's dead arm
+            // (SetupSpectatingText's lines, Off, the letterbox; the owner-died arm when the owner's flag drops -- the
+            // death, or the killer followed dying) -- client::huddeath, held by hud_death on cb-die-1
+            Some(d) => {
+                for f in d.flashes {
+                    hud.flash(f[0], [0.0; 3], f[1], f[2], f[3]);
+                }
+                let arm = (self.owner_up && !d.owner_alive).then_some(d.owner_is_player);
+                let killed_by = self.tables.string(0xec4f).to_vec();
+                if self.said.insert("dead") {
+                    eprintln!(
+                        "[hud] the player dead: {:?} {:?}, the letterbox, the HUD off",
+                        String::from_utf8_lossy(&killed_by),
+                        d.name.map(|n| String::from_utf8_lossy(n).to_ascii_uppercase())
+                    );
+                }
+                hud.dead_tick(!menu_up, &killed_by, d.name, arm, dt);
+                self.owner_up = d.owner_alive;
+            }
+        }
+        // (lane ai31) m_FlashFXVector's Tick (CCoreState::Tick's, after the HUD's phases)
+        hud.tick_flashes(dt);
         // (lane hud6) the queues' Ticks (C2DMessage_Q::Tick, virtual in r0001; exact on hd6: hud_messages)
         if let Some(font) = self.faces.get("font_text_01").cloned().flatten() {
             hud.tick_queues(dt, &font);

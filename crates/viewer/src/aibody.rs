@@ -27,6 +27,14 @@ impl Bodies {
     /// (lane ai29) the AI bodies whose death's callback crossed (func_005A2680: the parts count it) since the last ask --
     /// their names, the count cleared. Their func_005A0040 is refused by the caller: the AI body keeps no kit here and
     /// the mission's own pickups (ftsFixupAiMap) are not listed (an enemy -- m_team 0x40000020 -- does drop: ai29-die-1).
+    /// (lane ai30) the camera's read of the body on world child `child`: PartInSpace(m_root, 0) -- the skeleton root's
+    /// place in the SEAL's space -- and whether it is dead (its OnDeath ran: NETLIFE_DOWN, the death camera's pitch hold).
+    pub(crate) fn camera_read(&self, child: usize) -> Option<([f32; 3], bool)> {
+        let b = self.seals.iter().find(|b| b.child == child)?;
+        let root = sim::pose::named(&b.parts, "skel_root").and_then(|i| b.parts.parts[i].as_ref()).map(|p| p.pos)?;
+        Some((root, b.dead))
+    }
+
     pub(crate) fn take_kit_drops(&mut self) -> Vec<String> {
         let mut v = vec![];
         for b in &mut self.seals {
