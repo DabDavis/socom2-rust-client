@@ -708,10 +708,25 @@ impl Scene {
             Ok(false)
         };
         let w = self.world.as_ref().unwrap();
+        // (lane pplayer12) PLAY_LIFT=T:H[,T:H] -- a harness switch, NOT the game (the port's PLAT_SIM_LIFT): at play tick T
+        // the player teleported H units up (TeleportTo(pos, NULL)), so the game's fall and landing follow
+        if let Ok(v) = std::env::var("PLAY_LIFT") {
+            for (t, h) in v.split(',').filter_map(|x| x.split_once(':')).filter_map(|(t, h)| Some((t.parse::<u64>().ok()?, h.parse::<f32>().ok()?))) {
+                if p.ticks == t {
+                    let mut q = p.player.pos;
+                    q[1] += h;
+                    p.player.teleport_pos(q);
+                    eprintln!("[play] tick {t}: PLAY_LIFT (NOT the game): the player lifted {h} to {q:?}");
+                }
+            }
+        }
         // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
         p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
         p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
+            if cb.player_health().is_some_and(|o| o.ffc != h.ffc) {
+                eprintln!("[play] tick {}: a landing's damage at speed {} (HandleFallingDamage): {:?} health {} alive {}", p.ticks, p.player.body.fall.speed, h.ffc, h.health, h.alive);
+            }
             cb.set_player_health(h);
         }
         // (lane pplayer12) a landing that killed the player: its credit and kind, the valve, the death camera; then
