@@ -2343,6 +2343,20 @@ impl Free {
                         false
                     };
                     if pushed {
+                        // (lane aibody15) the covered state's saves (func_005F6350(2): m_stance and m_aibit2 as the mover keeps
+                        // them), as reload_push's
+                        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+                        let cv = if let Some(cv) = k.tp_covered.as_mut().filter(|cv| cv.stance.is_none()) {
+                            Some(cv)
+                        } else if let Some(cv) = k.rush_covered.as_mut().filter(|cv| cv.stance.is_none()) {
+                            Some(cv)
+                        } else {
+                            k.script.as_mut().and_then(|sc| sc.covered.as_mut()).filter(|cv| cv.stance.is_none())
+                        };
+                        if let Some(cv) = cv {
+                            cv.stance = bits.map(|b| b.0);
+                            cv.bit2 = bits.and_then(|b| b.1);
+                        }
                         let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
                         let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand, order: None };
                         let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
