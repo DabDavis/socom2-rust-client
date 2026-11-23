@@ -388,7 +388,7 @@ fn play_records() {
         }
         // (lane pplayer16) the after-death controls on a record whose player dies (its death camera's lines): the death
         // camera's head turn not run (func_00594600), the dead body ticked as a living one -- each run must differ
-        if DEADREC.with(|d| !d.borrow().is_empty()) && CREATED.with(|c| c.borrow().is_some()) {
+        if rec.frames.iter().any(|f| f.hp.is_some_and(|h| !h.alive)) && CREATED.with(|c| c.borrow().is_some()) {
             for (cell, what) in [(&NO_HEADTURN, "the death camera's head turn not run"), (&DEAD_TICKS, "the dead body ticked as a living one")] {
                 cell.with(|c| c.set(true));
                 let ok = run_one(dir, &rec, &st, &mut col, &mut vu0, limit, place, gear);
