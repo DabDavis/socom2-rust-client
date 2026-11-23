@@ -166,9 +166,14 @@ fn threaded_mission_frames_leave_the_gs_as_one_thread_does() {
             p.set_textures(Box::new(t), &e.assets);
             p
         };
-        let (mut one, mut two) = (mk(), mk());
+        let (mut one, mut two, mut three) = (mk(), mk(), mk());
         // SAFETY: no kick hook
         unsafe { two.set_threaded(true) };
+        // (lane vujit2) VIF1/VU1 on a thread of their own as well
+        unsafe {
+            three.set_threaded(true);
+            three.set_vu_threaded(true);
+        }
         // a 2D pass's words: the z-write packets (DMA references into the image) as feed_vif takes them
         let frame = |p: &mut Pipeline, m: &[f32; 16]| {
             let st = p.render_world(&w, &e.assets, m, 0.0, u32::MAX);
@@ -193,6 +198,7 @@ fn threaded_mission_frames_leave_the_gs_as_one_thread_does() {
             let m = cam.matrix();
             let a = frame(&mut one, &m);
             let b = frame(&mut two, &m);
+            frame(&mut three, &m);
             if a != b {
                 fails.push(format!("{db} frame {fr}: counts"));
             }
@@ -200,9 +206,16 @@ fn threaded_mission_frames_leave_the_gs_as_one_thread_does() {
                 continue;
             }
             two.settle();
+            three.settle();
             compared += 1;
             if one.gs.mem.bytes != two.gs.mem.bytes || one.gs.regs != two.gs.regs || one.gs.clut.c32 != two.gs.clut.c32 {
                 fails.push(format!("{db} frame {fr}: the GS's state"));
+            }
+            if one.gs.mem.bytes != three.gs.mem.bytes || one.gs.regs != three.gs.regs || one.gs.clut.c32 != three.gs.clut.c32 {
+                fails.push(format!("{db} frame {fr}: the GS's state (VU1 threaded)"));
+            }
+            if one.vu.mem != three.vu.mem || one.vif.top != three.vif.top {
+                fails.push(format!("{db} frame {fr}: VU1's memory (VU1 threaded)"));
             }
         }
         // negative control: one frame more on one side only

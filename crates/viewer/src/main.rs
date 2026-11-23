@@ -256,6 +256,9 @@ impl Scene {
         // (`VIEW_THREADS=0`: one thread). SAFETY: the hook captures only an Arc<Mutex<GpuGs>>
         // and a static.
         unsafe { self.pipe.set_threaded(std::env::var("VIEW_THREADS").map_or(true, |v| v != "0")) };
+        // (lane vujit2) VIF1/VU1 on a thread of their own too: `--play`'s (Scene::start_play), else `VIEW_VU_THREAD=1`
+        // (its frames' VIF/VU counts and times are then not counted). SAFETY: as above.
+        unsafe { self.pipe.set_vu_threaded(std::env::var("VIEW_VU_THREAD").is_ok_and(|v| v == "1")) };
         let g = self.gpu.clone();
         if self.grey {
             // TME off, the context otherwise as drawn (one copy per context the GS resolves)
@@ -385,6 +388,9 @@ impl Scene {
     /// (`computed_start`'s player: `sim::play::Player::start`, the record the template of the
     /// first tick's state).
     fn start_play(&mut self, seed: &std::path::Path, mission: Option<u32>) -> Result<play::Play, String> {
+        // (lane vujit2) the play's frames with VIF1/VU1 on their own thread (`VIEW_VU_THREAD=0`: on this one).
+        // SAFETY: the kick hook as `hook`'s.
+        unsafe { self.pipe.set_vu_threaded(std::env::var("VIEW_VU_THREAD").map_or(true, |v| v != "0")) };
         // (lane pplayer7) `--mission DB --play` with no `--seed`: no record at all -- the player made,
         // created and ticked from its creation (`sim::play::Player::created`)
         if seed.as_os_str().is_empty() {
