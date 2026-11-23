@@ -112,6 +112,9 @@ struct Scene {
     /// (lane aibody3) the sensor rays' frame: the frame's dT, mission.rdr's vision and SensorTick's constants, the
     /// map's materials (func_0060B120's opacities), the world's light grid (EntityLight)
     sn4_dt: f32,
+    /// (lane pplayer20) the video thread's brightness ring with no record (`live_post`): the sixteen samples
+    /// (data_004A4560), the newest's place (data_004A45A0), the grid's phase (data_004B45D0, data_004B45D8)
+    post_ring: ([f32; 16], i32, i32, i32),
     /// (lane pplayer17) `--pad-rec`: every SEAL ticks once a frame on the frame's dT (the port record's), not 1/60
     replay_dt: bool,
     /// (lane aibody7) the player's view as its PreTick reads it: the camera's matrix (its last SetMatrix: the previous
@@ -245,6 +248,7 @@ impl Scene {
             weapon_overrides: false,
             aimaps: None,
             sn4_dt: 0.0,
+            post_ring: ([0.0; 16], 0, 0, 0),
             replay_dt: false,
             pview: None,
             snooze_limits: None,
@@ -1323,7 +1327,13 @@ impl Scene {
         // lane pworld3: the mission's walk with no record (the scheduler's anims before the camera), from the last
         // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
         // (lane pworld10) CHUD::PauseGame (the pause menu or a pop-up: menu state 3): the scheduler -- the walk -- stops
-        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !p.paused() {
+        // (lane pplayer20) read where CCoreState::Tick reads it: before zTaskScheduler.Tick, the frame's start. A pop-up
+        // closed by this frame's HUD tick (CHUD::Tick, after the scheduler) frees the NEXT frame's walk, and one opened by
+        // this frame's walk leaves the rest of this frame's scheduler running: the frame's end state let the walk run on
+        // the closing frame (cb-shoot-3: camera_jiggle a frame ahead 905-1168, the 1379 pop-up a frame early).
+        // PP20_PAUSE_END=1 the old read (the control)
+        let sched_paused = if std::env::var("PP20_PAUSE_END").is_ok_and(|v| v == "1") { p.paused() } else { paused0 };
+        if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !sched_paused {
             if !walked {
                 self.walk_run(p, pad, dt, cross);
             }
@@ -1436,6 +1446,100 @@ impl Scene {
         self.frame_only_m(&cam.matrix(), t)
     }
 
+    /// (lane pplayer20) CCoreState::Tick's post effect with no record, after RenderWorld: `m_effect.Tick()` and
+    /// func_0033B5B0 / func_0033B570 (the pipe's 0x6D0 and 0x6E0 colours, each its packet n times: the frame buffer
+    /// drawn onto itself -- m51's IRIS_EFFECT mode 2, ALPHA 0x69, Cd * (1 + FIX/128) twice -- the picture's
+    /// brightness). Before this the play drew none: its world a third of the port's (lane pplayer19's grey sky).
+    /// The level the tick follows is the video thread's (func_003B1DD0, zvid_init.cpp): woken by the FIFO_Flush the
+    /// tick queues, it reads single pixels of the render buffer back through the store image (TRXPOS SSAX/SSAY, 11
+    /// bits each) on a 40-pixel grid over zVid's screen window (1728..2368 x 1824..2272: GS coordinates, so the
+    /// reads wrap in the 640-wide buffer's memory, as the GS does), its phase stepped each pass -- or along a cone
+    /// (m_32) -- and rings 0.4901 R + 0.4657 G + 0.0441 B over 256 a pixel. The thread runs after the EE's tick, so
+    /// the tick reads the samples to the last frame, and this frame's sample is the world as RenderWorld left it
+    /// (the flush precedes the post kicks). The colours kicked are the last tick's (lane M13: rec21v's 6792).
+    /// NOT bit-held: no record carries a live ring next to this side's frame; PP20_NO_POST=1 the control (none drawn).
+    fn live_post(&mut self) {
+        if std::env::var("PP20_NO_POST").is_ok_and(|v| v == "1") || !self.pipe.gs.rasterize {
+            return;
+        }
+        let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) else { return };
+        if !m.effect.on {
+            m.effect.out[0] = 0;
+            return;
+        }
+        // the video thread's sample of this frame's world
+        self.pipe.settle();
+        self.gpu.lock().unwrap().sync(&mut self.pipe.gs.mem);
+        let (bp, mem) = (self.pipe.zvid.render_buf << 5, &self.pipe.gs.mem);
+        let (mut sum, mut weight) = ([0u32; 3], 0.0f32);
+        let mut px = |x: i32, y: i32| {
+            let c = mem.read_pixel(0, bp, 10, x & 0x7FF, y & 0x7FF);
+            weight += 256.0;
+            sum[0] += c & 0xFF;
+            sum[1] += (c >> 8) & 0xFF;
+            sum[2] += (c >> 16) & 0xFF;
+        };
+        let (ring, idx, ph_x, ph_y) = &mut self.post_ring;
+        if m.effect.m_32 == 0 {
+            let mut y = 1824 + *ph_y;
+            while y < 2272 {
+                let mut x = 1728 + *ph_x;
+                while x < 2368 {
+                    px(x, y);
+                    x += 40;
+                }
+                y += 40;
+            }
+            *ph_x += 10;
+            if *ph_x == 40 {
+                *ph_x = 0;
+                *ph_y += 7;
+                if *ph_y == 28 {
+                    *ph_y = 0;
+                }
+            }
+        } else {
+            const ANGLE: f32 = 1.492_256_5;
+            let (hw, hh) = (320.0f32, 224.0f32);
+            let (sx, sy) = (59.690_26f32 / hw, 41.783_184f32 / hh);
+            let mut ay = -ANGLE;
+            while ay < ANGLE {
+                let y = if ay < 0.0 { (hh * ay.cos()) as i32 } else { (448.0 - hh * ay.cos()) as i32 };
+                let lim = ANGLE * ay.cos();
+                let mut ax = -lim;
+                while ax < lim {
+                    let x = if ax < 0.0 { (hw * ax.cos()) as i32 } else { (640.0 - hw * ax.cos()) as i32 };
+                    px(x, y);
+                    ax += sx;
+                }
+                ay += sy;
+            }
+        }
+        let br = (0.4901f32 * sum[0] as f32 + 0.4657f32 * sum[1] as f32 + 0.0441f32 * sum[2] as f32) / weight;
+        // m_effect.Tick on the ring to the last frame (the target unset -- the level at or past m_4 with m_24 clear:
+        // the stack's word in both builds -- refused: the colour's alpha held)
+        let before = m.effect.out;
+        let c0 = m.effect.color0;
+        let dt = self.sn4_dt;
+        if m.effect.tick_with(ring, *idx, dt, None, None).is_none() {
+            m.effect.out = before;
+        }
+        ring[*idx as usize] = br;
+        *idx += 1;
+        if *idx >= 16 {
+            *idx = 0;
+        }
+        if std::env::var("PP20_POST_LOG").is_ok_and(|v| v == "1") {
+            eprintln!("[pp20] post: sample {br} kicked {before:08x?} next {:08x?} color0 {} {:08x} {:x}", m.effect.out, c0.m_0, c0.rgba, c0.reg);
+        }
+        for (n, rgba, reg) in [(before[0], before[1], before[2] as u64 | (before[3] as u64) << 32), (c0.m_0 as u32, c0.rgba, c0.reg)] {
+            let w = self.pipe.zvid.post_effect(n, rgba, reg);
+            if !w.is_empty() {
+                self.pipe.feed_vif(&w);
+            }
+        }
+    }
+
     /// The HUD's leaves drawn as CCoreState::Tick draws after RenderWorld (lane M6; lane hud moved it
     /// out of `mission_frame` for `--play`): AlphaEnable, each phase's FIFO commands, the leaves.
     fn draw_hud(&mut self, leaves: &[mission::HudLeaf], par: usize) {
@@ -1490,6 +1594,7 @@ impl Scene {
             if was.is_some() {
                 self.hide_camera_entity(was);
             }
+            self.live_post();
             self.draw_hud(&leaves, (st.world_result & 1) as usize);
             self.pipe.swap(true, true);
             t.pkt += st.t_pkt;
