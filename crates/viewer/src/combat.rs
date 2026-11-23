@@ -101,6 +101,9 @@ pub struct Combat {
     /// (lane combat5) the player's death to fall (UpdateHealth's death location), and its death camera
     pub player_death: Option<usize>,
     pub killer: Option<u32>,
+    /// (lane ai30) the killer's SEAL index (the round's owner) and the SEAL the death camera follows (None: the player).
+    pub killer_idx: Option<usize>,
+    pub dc_follow: Option<usize>,
     pub death_cam: Option<sim::deathcam::DeathCam>,
     /// (lane ai29) the pickups (CPickup's list) and the death's kit drops done
     pub pickups: sim::pickup::Pickups,
@@ -186,6 +189,8 @@ impl Combat {
             player_death: None,
             killer: None,
             death_cam: None,
+            killer_idx: None,
+            dc_follow: None,
             fallen: 0,
             noises: vec![],
             passes: vec![],
@@ -498,6 +503,7 @@ impl Combat {
                             dc.start();
                             self.death_cam = Some(dc);
                             self.killer = o.killed_by;
+                            self.killer_idx = own;
                             self.refuse("the player's death: the death camera's view (the tether on the killer, GetDeadCamPoints), the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
                             continue;
                         }

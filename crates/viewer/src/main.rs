@@ -740,19 +740,60 @@ impl Scene {
                 }
             }
             if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
-                let i = sim::deathcam::DcIn { bc: Some(2), bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
-                match dc.update(&k, &i, dt) {
-                    Ok(evs) => {
-                        for e in evs {
-                            if !matches!(e, sim::deathcam::Ev::HeadTurn(_)) {
+                // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
+                // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
+                let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
+                let i = sim::deathcam::DcIn { bc, bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+                let mut refollowed = false;
+                let r = dc.update(&k, &i, dt).and_then(|evs| {
+                    for e in evs {
+                        match e {
+                            sim::deathcam::Ev::HeadTurn(_) => {}
+                            sim::deathcam::Ev::Follow { id, .. } => {
+                                refollowed = true;
+                                cb.dc_follow = if Some(id) == cb.killer && id != 2 { Some(cb.killer_idx.ok_or("the death camera: Follow of a killer whose SEAL is not known")?) } else { None };
                                 eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
                             }
+                            e => eprintln!("[combat] the death camera: {e:?} (state {})", dc.state),
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[combat] the death camera refused: {e}");
-                        cb.death_cam = None;
-                    }
+                    // the SEAL now followed as the camera reads it: another's world node and skeleton root, its look
+                    // the identity (an AI's m_fwdlook: RotateHead's callers are the player's), its pitch held once dead
+                    let other = match cb.dc_follow {
+                        None => None,
+                        Some(idx) => {
+                            let child = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(idx)).and_then(|s| s.child).ok_or("the death camera: the killer's node")?;
+                            let world = self.world.as_ref().ok_or("the death camera: no world")?;
+                            let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).ok_or("the death camera: the killer's body (its skeleton root)")?;
+                            let node = world.tree.children[child].matrix();
+                            let pos = [node[12], node[13], node[14]];
+                            let st = if dead { 8 } else { 0 };
+                            Some(sim::camera::Followed {
+                                node,
+                                pos_w: pos,
+                                root,
+                                aim_pitch: 0.0,
+                                state: st,
+                                top_state: st,
+                                desired_peek: 2,
+                                is_player: false,
+                                alive: !dead,
+                                inwater: false,
+                                mounted_or_ladder: false,
+                                m_1344: [0.0, 1.0, 0.0],
+                                aim_point: [0.0; 3],
+                                fp_no_pullback: None,
+                            })
+                        }
+                    };
+                    let low = other.as_ref().is_none_or(|o| !o.alive);
+                    let euler = dc.look(dt, low)?;
+                    p.dead_view = Some(play::DeadView { other, refollowed, euler });
+                    Ok(())
+                });
+                if let Err(e) = r {
+                    eprintln!("[combat] the death camera refused: {e}");
+                    cb.death_cam = None;
                 }
             }
         }
