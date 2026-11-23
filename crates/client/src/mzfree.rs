@@ -419,6 +419,8 @@ pub struct Free {
     pub look_counts: LookCounts,
     /// (lane ai28) func_0060A5B0 asked this frame (the own target's m_last_pos from its entity: the caller's target lists)
     pub last_pos_updates: Vec<usize>,
+    /// (lane aibody12) the reloads' pops (CAiSReload done), for the report
+    pub reloads_done: u32,
 }
 
 /// (lane ai28) What the AIs' carried looks did.
@@ -524,6 +526,72 @@ impl sim::starget::Host for TargetHost<'_> {
     }
     fn path_free(&mut self) -> Result<bool, String> {
         self.route_free.ok_or_else(|| "func_005629B0: the controller's path words not made".into())
+    }
+}
+
+/// Lane aibody12: what the reload state reads of and does to its AI -- the controller's stance words (the follower's),
+/// the own target's view, the hide plan's push (as the target's), the body's side as effects (SetWeaponState(2),
+/// CZKit::Reload: the viewer's, before the body's next tick).
+struct ReloadHost<'a> {
+    fo: &'a mut sim::followai::Follower,
+    k: &'a mut sim::aitask::Ctl,
+    v: TargetView,
+    maps: Option<&'a sim::aimap::AiMaps>,
+    plan_c: Option<&'a sim::aipath::Consts>,
+    seal_pos: Option<[f32; 3]>,
+    pushed: Option<sim::splan::Plan>,
+    rand: &'a mut dyn FnMut() -> i32,
+}
+
+impl sim::sreload::Host for ReloadHost<'_> {
+    fn weapon_down(&mut self) -> Result<(), String> {
+        self.k.effects.push(sim::aitask::Effect::WeaponState(2));
+        Ok(())
+    }
+    fn stance(&self) -> Result<i32, String> {
+        Ok(self.fo.stance)
+    }
+    fn chance(&mut self, odds: f32) -> bool {
+        let r = 4.656_613e-10f32 * (self.rand)() as f32;
+        0.0f32 + 1.0f32 * r <= odds
+    }
+    fn target_valid(&self) -> bool {
+        self.v.valid
+    }
+    fn target_pos(&self) -> Option<[f32; 3]> {
+        self.v.pos
+    }
+    /// func_005F0B30(ai, pos, 5, -1, -1): func_005F0CD0's cell, then the plan pushed on the reload's own (empty) stack
+    /// with the hide planner -- as the target's (lane ai23), its covered state's kind and step none
+    fn push_hide_plan(&mut self, pos: Option<[f32; 3]>) -> Result<bool, String> {
+        let pos = pos.ok_or("func_005F0B30: a null point (the target's entity gone)")?;
+        let c = self.plan_c.ok_or("the planners' tunings (OVL2) not read")?;
+        let maps = self.maps.ok_or("the AI maps")?;
+        let here = self.fo.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
+        let sp = self.seal_pos.ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(false) };
+        let mut plan = sim::splan::Plan::begin(None)?;
+        sim::splan::hide_plan(c, maps, &mut plan, cell, true, 5, -1, -1);
+        self.pushed = Some(plan);
+        Ok(true)
+    }
+    /// PlayAiSound(68, 1.0, AIE_NONE): the gap data_0066AE80[68] is InitAi's memset 0 (no writer), the chance 1 draws
+    /// nothing, PlayAt queues the sound (not modelled), no event
+    fn shout(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn kit_reload(&mut self) -> Result<(), String> {
+        self.k.effects.push(sim::aitask::Effect::KitReload);
+        Ok(())
+    }
+    /// CSealCtrlAi::ChangeStanceDelayed (OVL2 0x563050) on the controller's words
+    fn change_stance_delayed(&mut self, from: i32, to: i32) -> Result<(), String> {
+        if self.fo.stance == from || self.fo.asked == from {
+            let r = 4.656_613e-10f32 * (self.rand)() as f32;
+            self.fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+            self.fo.asked = to;
+        }
+        Ok(())
     }
 }
 
@@ -1224,6 +1292,35 @@ impl Free {
         }
     }
 
+    /// Lane aibody12: AttackTick's `PushAiState(AI_STATE_RELOAD, 0)` on AI `i` once CanPushAiState allowed it
+    /// ([`sim::aitask::Ctl::push_reload`]), the covered state's saves (func_005F6350(2): the controller's m_stance and
+    /// m_aibit2 as the mover keeps them) as [`Free::target_push`]'s.
+    pub fn reload_push(&mut self, i: usize) -> Result<bool, String> {
+        let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
+        let top = on_top_of(&self.follow, i);
+        let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+        let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
+        match k.push_reload(&c, top) {
+            Some(p) => {
+                if p {
+                    let cv = if let Some(cv) = k.tp_covered.as_mut() {
+                        Some(cv)
+                    } else if let Some(cv) = k.rush_covered.as_mut().filter(|cv| cv.stance.is_none()) {
+                        Some(cv)
+                    } else {
+                        k.script.as_mut().and_then(|sc| sc.covered.as_mut()).filter(|cv| cv.stance.is_none())
+                    };
+                    if let Some(cv) = cv {
+                        cv.stance = bits.map(|b| b.0);
+                        cv.bit2 = bits.and_then(|b| b.1);
+                    }
+                }
+                Ok(p)
+            }
+            None => Err(k.refused.clone().unwrap_or_default()),
+        }
+    }
+
     pub fn ai_tick(
         &mut self,
         z: &mut Zanim,
@@ -1522,6 +1619,68 @@ impl Free {
                         }
                     } else if k.refused.is_none() && navy {
                         k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame (the follow's) not written".into());
+                    }
+                }
+                // lane aibody12: the reload AttackTick pushed (CAiStateStack::Tick: its own stack first -- the hide plan's frame
+                // when one is on it --, then its Tick once that stack is empty, else Virtual14; done, the pop: its own
+                // stack PopAll'd (the plan left), SIGNAL_3 to the state under it)
+                Some(sim::stack::RELOAD) => {
+                    let r = (|| -> Result<(), String> {
+                        let mut st = k.sreload.ok_or("the reload's words (pushed before this side kept them)")?;
+                        let v = target(i)?;
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let before = st.phase;
+                        let seal_pos = self.follow.bodies.get(&i).map(|b| b.pos);
+                        let plan_c = self.follow.ai9.as_ref().map(|a| a.plan.clone());
+                        let fo = self.follow.followers.get_mut(&i).ok_or("the reload: the controller's stance words not made")?;
+                        let (pop, pushed) = {
+                            let mut h = ReloadHost { fo, k: &mut *k, v, maps, plan_c: plan_c.as_ref(), seal_pos, pushed: None, rand: &mut *rand };
+                            let pop = st.stack_tick(sub, dt, &mut h)?;
+                            (pop, h.pushed.take())
+                        };
+                        if std::env::var("AI23_TRACE").is_ok() {
+                            eprintln!("[ab12] seal {i} t {:.3}: reload step {before} -> {} (flags {:x}, time {}), sub {sub:?}, plan pushed {}, pop {pop}", self.follow.clock, st.phase, st.flags, st.time, pushed.is_some());
+                        }
+                        if let Some(p) = pushed {
+                            k.splan = Some(p);
+                        }
+                        if pop {
+                            if let Some(mut p) = k.splan.take() {
+                                let maps = maps.ok_or("the AI maps")?;
+                                let occ = self.follow.occupied.clone();
+                                let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+                                p.leave(&sim::aipath::World { maps, occupied: &occupied })?;
+                            }
+                            k.sreload = None;
+                            self.reloads_done += 1;
+                            let top = on_top_of(&self.follow, i);
+                            if let Some((stance, bit2)) = k.pop_target(&c, top)? {
+                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                if fo.asked != stance {
+                                    let r = 4.656_613e-10f32 * rand() as f32;
+                                    fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                                    fo.asked = stance;
+                                }
+                                fo.bit2 = Some(bit2);
+                            }
+                        } else {
+                            k.sreload = Some(st);
+                            k.stack_timer += dt;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSReload: {e}"));
+                    }
+                    // the mode's frame (the plan's CopyPlan: 3, the route walked; 1 standing) on the body's path words
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RELOAD)) {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                            k.refused.get_or_insert(e);
+                        }
+                    } else if k.refused.is_none() && navy {
+                        k.refused.get_or_insert("the reload on a Navy SEAL: its mode frame (the follow's) not written".into());
                     }
                 }
                 // lane ai24: the pursuit AttackTick pushed (CAiStateStack::Tick: its own stack never pushed -- its Tick;

@@ -281,6 +281,12 @@ pub enum Effect {
     /// Lane aibody11: the script's SIGNAL_3 with m_bit3: for a live SEAL func_005558A0 (the route given back:
     /// `gotoai::route_give_back`), for a dead one func_00555820(ai, 0) -- the host knows the body.
     RouteGiveBack,
+    /// Lane aibody12: CZSealBody::SetWeaponState(state) on the AI's body (CAiSReload's step 0: 2) -- the host's, before
+    /// the body's next tick
+    WeaponState(u32),
+    /// Lane aibody12: CZKit::Reload on the AI's body's kit (CAiSReload's Virtual14) -- the host's, before the body's
+    /// next tick
+    KitReload,
 }
 
 /// Lane ai7: the sequence calls of [`Effect::Seq`].
@@ -446,6 +452,12 @@ pub struct Ctl {
     /// covers it
     pub srush: Option<crate::rush::Rush>,
     pub rush_covered: Option<Covered>,
+    /// lane aibody12: the reload's words (CAiSReload, 20) while it is on the stack ([`Ctl::push_reload`]); the target's
+    /// or pursuit's func_005F6350(2) saves while the reload covers it; the covered target's own plan (its own stack,
+    /// not ticked while covered) kept aside while the reload's hide plan takes [`Ctl::splan`]
+    pub sreload: Option<crate::sreload::SReload>,
+    pub tp_covered: Option<Covered>,
+    pub covered_plan: Option<crate::splan::Plan>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
     /// from the target's push on (the script's frames do not read it)
     pub stack_timer: f32,
@@ -564,6 +576,9 @@ impl Default for Ctl {
             spursue: None,
             srush: None,
             rush_covered: None,
+            sreload: None,
+            tp_covered: None,
+            covered_plan: None,
             stack_timer: 0.0,
             take_plan: None,
             suspended: None,
@@ -859,6 +874,27 @@ impl Ctl {
         r
     }
 
+    /// Lane aibody12: AttackTick's `PushAiState(AI_STATE_RELOAD, 0)` once CanPushAiState allowed it (the caller's),
+    /// then SetActive(true) ([`crate::sreload::SReload::begin`]): [`Ctl::stack_push`] -- CAiSReload::OnSignal(0) adds
+    /// nothing to CAiState::Signal's own part (SetAiMode(1), func_00570F90(1.0), ClearGoal). A target's plan on the
+    /// state covered is kept aside ([`Ctl::covered_plan`]).
+    pub fn push_reload(&mut self, c: &Consts, on_top: Option<bool>) -> Option<bool> {
+        if self.refused.is_some() {
+            return None;
+        }
+        if self.covered_plan.is_some() {
+            self.refuse("PushAiState(RELOAD): a plan already kept under a covering state".into());
+            return None;
+        }
+        let r = self.stack_push(c, crate::stack::RELOAD, on_top);
+        if r == Some(true) {
+            self.covered_plan = self.splan.take();
+            self.sreload = Some(crate::sreload::SReload::begin());
+            self.stack_timer = 0.0;
+        }
+        r
+    }
+
     /// CAiStateStack::Push (seal_aistate.cpp) of a state CanPushAiState allowed: SIGNAL_2 to the state covered (written
     /// for the script), the new state on and SIGNAL_0 to it -- written for the follow and the target (lane ai22).
     pub fn stack_push(&mut self, c: &Consts, state: i32, on_top: Option<bool>) -> Option<bool> {
@@ -903,12 +939,19 @@ impl Ctl {
                 self.effects.push(Effect::StackSignal(2));
                 self.own_signal_goal(2);
             }
+            // (lane aibody12) the target or the pursuit covered by the reload: func_005F6350(2)'s saves (the stance and
+            // bit 2 the caller's), the own part; CAiSTarget::OnSignal(2) and CAiSPursue::OnSignal(2) do nothing
+            Some(stack::TARGET) | Some(stack::PURSUE) if state == stack::RELOAD => {
+                self.tp_covered = Some(Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed });
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
+            }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Push: SIGNAL_2 to state {t} (its OnSignal not written)"));
                 return None;
             }
         }
-        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH {
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
@@ -931,6 +974,8 @@ impl Ctl {
             // (lane ai24) CAiSPursue::OnSignal(0): nothing
         } else if state == stack::RUSH {
             // (lane ai27) CAiSRush::OnSignal(0): its SetStance(STAND) and draws are the caller's (`rush::Rush::begin`)
+        } else if state == stack::RELOAD {
+            // (lane aibody12) CAiSReload::OnSignal: empty
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);
@@ -1348,7 +1393,8 @@ impl Ctl {
     pub fn pop_target(&mut self, c: &Consts, top: Option<bool>) -> Result<Option<(i32, bool)>, String> {
         // (lane ai24) the pursuit's pop is the same: CAiSPursue::OnSignal(1) does nothing
         // (lane ai27) the rush's too: its OnSignal(1) (the count, func_005628F0) is the caller's, before
-        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH))) {
+        // (lane aibody12) the reload's too: CAiSReload::OnSignal(1) is empty (its plan's leave the caller's)
+        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH) | Some(&crate::stack::RELOAD))) {
             self.refuse("CAiStateStack::Pop: the target / pursuit state not on top".into());
             return Err(self.refused.clone().unwrap_or_default());
         }
@@ -1428,6 +1474,41 @@ impl Ctl {
                     self.effects.push(Effect::StackSignal(3));
                     self.own_signal_goal(3);
                     self.srush.as_mut().ok_or("CAiSRush::OnSignal(3): the rush's words not kept")?.on_uncover();
+                    if let Some(st) = self.stack.as_mut() {
+                        st.update(false);
+                    }
+                    Ok((stance, bit2))
+                })();
+                match r {
+                    Ok(x) => match &self.refused {
+                        Some(e) => Err(e.clone()),
+                        None => Ok(Some(x)),
+                    },
+                    Err(e) => {
+                        self.refuse(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+            // (lane aibody12) the target or the pursuit the reload covered: func_005F6350(3) from SIGNAL_2's saves, the
+            // own part; CAiSTarget::OnSignal(3) ClearGoal(GOAL_NONE), CAiSPursue::OnSignal(3) nothing; the target's
+            // own plan back on its stack
+            Some(t @ (crate::stack::TARGET | crate::stack::PURSUE)) if self.tp_covered.is_some() => {
+                let r = (|| -> Result<(i32, bool), String> {
+                    let cov = self.tp_covered.take().ok_or("func_005F6350(3): the covered state's saves not kept")?;
+                    let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                        return Err("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    };
+                    self.set_ai_mode(c, cov.mode, top);
+                    if !self.speed_factor(c, cov.speed) {
+                        return Err("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    }
+                    self.effects.push(Effect::StackSignal(3));
+                    self.own_signal_goal(3);
+                    if t == crate::stack::TARGET {
+                        crate::goal::clear_goal(&mut self.goal, 0);
+                    }
+                    self.splan = self.covered_plan.take();
                     if let Some(st) = self.stack.as_mut() {
                         st.update(false);
                     }

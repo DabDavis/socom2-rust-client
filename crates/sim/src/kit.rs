@@ -764,7 +764,7 @@ impl Kit {
     }
 
     /// `ItemHasAmmo(index)`: a magazine of the item holding rounds.
-    fn item_has_ammo(&self, i: usize) -> bool {
+    pub fn item_has_ammo(&self, i: usize) -> bool {
         i < self.reloads.len() && self.reloads[i].iter().any(|&r| r > 0)
     }
 
@@ -2140,7 +2140,7 @@ impl Body {
     /// carrying; func_005B4340(3); not through binoculars; with rounds in another magazine the body's
     /// reload run and that magazine the current one. Offline an item with no other magazine
     /// holding rounds reloads nothing (but is answered true).
-    fn kit_reload(&mut self, cx: &Ctx) -> R<bool> {
+    pub(crate) fn kit_reload(&mut self, cx: &Ctx) -> R<bool> {
         if self.airborne
             || !self.alive
             || self.is_throwing(cx, false)?

@@ -2853,6 +2853,14 @@ fn main() {
                     p.refused
                 );
             }
+            if hold && k % 300 == 0 {
+                eprintln!(
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}",
+                    s.ab.reloads,
+                    s.ab.reloads_not,
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done)
+                );
+            }
             if full && !popup_up {
                 let c = cycle % 1600;
                 cycle += 1;

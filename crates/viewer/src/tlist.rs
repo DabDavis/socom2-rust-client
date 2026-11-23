@@ -84,6 +84,11 @@ pub(crate) struct Live {
     /// (lane ai22) the TARGET pushes AttackTick made this frame (CanPushAiState allowed them): applied to the controllers
     /// after the sensing pass (`Free::target_push`), before the AIs' Ticks
     pub target_pushes: Vec<(usize, bool)>,
+    /// (lane aibody12) AttackTick's RELOAD pushes CanPushAiState allowed this pass (`Free::reload_push`, after the
+    /// sensing pass with the TARGET/PURSUE ones)
+    pub reload_pushes: Vec<usize>,
+    /// (lane aibody12) ChooseWeapon's calls live (kept the weapon in hand, found none)
+    pub choose_counts: [usize; 2],
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
     /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
@@ -676,25 +681,7 @@ impl Live {
             };
             match sim::aifire::attack_head(&hi, 0) {
                 sim::aifire::Head::LetGo(lg) => {
-                    let mut t = self.attack[&census].tr;
-                    struct G<'a>(&'a mut dyn FnMut() -> i32);
-                    impl sim::airand::Rand for G<'_> {
-                        fn rand(&mut self) -> i32 {
-                            (self.0)()
-                        }
-                    }
-                    t.roll(&mut G(i.rand));
-                    self.attack.get_mut(&census).unwrap().tr = t;
-                    // (lane ai21) func_00565B80 on the body (no AI rides a turret here: func_0060F9A0 false):
-                    // SetWeaponState(state) and func_0060FA90(0) -- SetAimPointW(NULL): the aim invalid, the goal -z
-                    play.player.ai_set_weapon_state(lg.weapon_state).map_err(|e| format!("func_00565B80's SetWeaponState({}): {e}", lg.weapon_state))?;
-                    body_aim(play, None).map_err(|e| format!("func_00565B80's func_0060FA90(0): {e}"))?;
-                    play.player.body.kit.set_trigger(false);
-                    // (lane ai20) ClearGoal(GOAL_SHOOT) on the controller's carried goal
-                    match i.goal.as_deref_mut() {
-                        Some(g) => sim::goal::clear_goal(g, 4),
-                        None => return Err("func_00565B80's ClearGoal(GOAL_SHOOT): the controller's goal not handed".into()),
-                    }
+                    self.let_go(census, &mut i, play, lg.weapon_state)?;
                     self.attack_counts[1] += 1;
                     Ok(false)
                 }
@@ -712,6 +699,30 @@ impl Live {
             self.attack_refused.insert(census, e.clone());
         }
         r
+    }
+
+    /// func_00565B80 (OVL2 0x565B80): the two trigger times rolled on the game's stream; on the body (no AI rides a
+    /// turret here: func_0060F9A0 false) SetWeaponState(state) and func_0060FA90(0) -- SetAimPointW(NULL): the aim
+    /// invalid, the goal -z --, SetTrigger(false), ClearGoal(GOAL_SHOOT) on the controller's carried goal.
+    fn let_go(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, ws: u32) -> Result<(), String> {
+        let mut t = self.attack[&census].tr;
+        struct G<'a>(&'a mut dyn FnMut() -> i32);
+        impl sim::airand::Rand for G<'_> {
+            fn rand(&mut self) -> i32 {
+                (self.0)()
+            }
+        }
+        t.roll(&mut G(&mut *i.rand));
+        self.attack.get_mut(&census).unwrap().tr = t;
+        play.player.ai_set_weapon_state(ws).map_err(|e| format!("func_00565B80's SetWeaponState({ws}): {e}"))?;
+        body_aim(play, None).map_err(|e| format!("func_00565B80's func_0060FA90(0): {e}"))?;
+        play.player.body.kit.set_trigger(false);
+        // (lane ai20) ClearGoal(GOAL_SHOOT) on the controller's carried goal
+        match i.goal.as_deref_mut() {
+            Some(g) => sim::goal::clear_goal(g, 4),
+            None => return Err("func_00565B80's ClearGoal(GOAL_SHOOT): the controller's goal not handed".into()),
+        }
+        Ok(())
     }
 
     /// (lane ai19) AttackTick past the head (seal_ai.cpp, OVL2 0x563E10), live: not in a turret (func_0060F9A0: no AI
@@ -741,11 +752,56 @@ impl Live {
             return Err(format!("item {} not in the weapon list (its m_ai_params)", w.id));
         }
         if !kit.cur_item_has_ammo() || w.ai_accuracy(range, false) < k.choose_below {
-            return Err(format!("ChooseWeapon (the item empty, or its accuracy at {range} under the floor): not written"));
+            // (lane aibody12) ChooseWeapon(hint): AttackTick's hint (the range, a burst) over the kit's items
+            let mut items = Vec::with_capacity(kit.weapons.len());
+            for (j, x) in kit.weapons.iter().enumerate() {
+                items.push(match x {
+                    Some(x) if !x.known => return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", x.id)),
+                    Some(x) => Some((x.id, x.max_fire_mode, x.ai_accuracy(range, false), kit.item_has_ammo(j))),
+                    None => None,
+                });
+            }
+            match sim::sreload::choose_weapon(&items) {
+                Some(b) if b as i32 != kit.selected => {
+                    return Err(format!("ChooseWeapon: item {b} over the one in hand -- SetCurItemByIndex and func_00565D30 (the AI's look at its weapon's change) not written"));
+                }
+                Some(_) => {
+                    kit.set_trigger(false);
+                    self.choose_counts[0] += 1;
+                }
+                None => self.choose_counts[1] += 1,
+            }
         }
         // CurMagHasAmmo (an AI's infinite ammunition: none -- the cheat is the player's)
         if !kit.cur_mag_has_ammo(false) {
-            return Err("the magazine empty: the RELOAD / NOAMMO push (CAiSReload, CAiSNoAmmo) not live".into());
+            if !kit.cur_item_has_ammo() {
+                return Err(if i.navy {
+                    "the item empty on a Navy SEAL: SetItemAmmo(item, 0, 30, 1) not written".into()
+                } else {
+                    "the item empty: the NOAMMO push (CAiSNoAmmo: func_006082E0's search of the mission's ammunition pickups -- not here)".into()
+                });
+            }
+            // (lane aibody12) PushAiState(AI_STATE_RELOAD, 0) once CanPushAiState allows it, SetActive(true) -- the push
+            // on the controller after this pass (`Free::reload_push`); its two own-stack signals let the trigger go
+            let st = ctl.stack.as_ref().ok_or("the AI's state stack")?;
+            let held = ctl.script.as_ref().is_some_and(|s| s.f.w.hold) && st.kinds.contains(&1);
+            let pi = sim::stack::PushIn {
+                bits: (ctl.asleep as u32) << 8 | (ctl.snoozing as u32) << 9,
+                alive: true,
+                m14: (may as u32) << 1 | (held as u32) << 2,
+                stun: false,
+                script: ctl.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
+                own_rec: None,
+            };
+            let top = st.top();
+            if sim::stack::can_push(sim::stack::RELOAD, 0, st, &pi, || sim::stack::own_can_push(top, sim::stack::RELOAD, pi.script))? {
+                kit.set_trigger(false);
+                kit.set_trigger(false);
+                self.reload_pushes.push(census);
+            }
+            // func_00565B80(ws): an enemy's ws 2 (m_4c & 0x20, the unit's m_a4, m_aibit11 not set on an enemy)
+            self.let_go(census, i, play, 2)?;
+            return Ok(false);
         }
         if i.navy {
             return Err("a Navy SEAL's hold-fire (m_aibit16/17: the player's orders) not carried".into());

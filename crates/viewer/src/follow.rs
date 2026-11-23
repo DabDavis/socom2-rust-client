@@ -102,6 +102,7 @@ impl Scene {
         // (lane ai20) the controllers' goals AttackTick left, written back with the alertness
         let mut goals_out: Vec<(usize, sim::goal::Goal)> = vec![];
         let mut pushes_out: (Vec<(usize, bool)>, u32) = (vec![], 0);
+        let mut reloads_out: Vec<usize> = vec![];
         if let Some(live) = self.tlive.as_mut() {
             let ins: Vec<crate::tlist::SealIn> = f
                 .seals
@@ -502,6 +503,7 @@ impl Scene {
             live.rays_post_tick();
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
+            reloads_out = std::mem::take(&mut live.reload_pushes);
             aws_out = Some((aws, rnd.into_inner()));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
@@ -526,6 +528,14 @@ impl Scene {
                     match if target { f.target_push(j) } else { f.pursue_push(j) } {
                         Ok(p) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
                         Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) refused: {e}", pushes_out.1),
+                    }
+                }
+                // (lane aibody12) AttackTick's RELOAD pushes
+                for &j in &reloads_out {
+                    let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    match f.reload_push(j) {
+                        Ok(p) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                        Err(e) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) refused: {e}", pushes_out.1),
                     }
                 }
                 for (j, g) in goals_out {
@@ -770,6 +780,7 @@ impl Scene {
         let mut stances: std::collections::HashMap<usize, Vec<(Option<i32>, Option<i32>)>> = Default::default();
         let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
         let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
+        let mut reload_fx: std::collections::HashMap<usize, Vec<Option<u32>>> = Default::default();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -802,6 +813,15 @@ impl Scene {
                         teleports.insert(j, *m);
                         false
                     }
+                    // (lane aibody12) CAiSReload's SetWeaponState(2) and CZKit::Reload on the body
+                    sim::aitask::Effect::WeaponState(ws) => {
+                        reload_fx.entry(j).or_default().push(Some(*ws));
+                        false
+                    }
+                    sim::aitask::Effect::KitReload => {
+                        reload_fx.entry(j).or_default().push(None);
+                        false
+                    }
                     _ => true,
                 });
             }
@@ -823,6 +843,23 @@ impl Scene {
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
+            // (lane aibody12) the reload's body side, in the order the state asked it
+            for fx in reload_fx.remove(&x.idx).unwrap_or_default() {
+                let cx = x.play.setup.ctx();
+                let r = match fx {
+                    Some(ws) => x.play.player.ai_set_weapon_state(ws).map(|_| ()),
+                    None => x.play.player.ai_reload(&cx).map(|b| {
+                        if b {
+                            self.ab.reloads += 1;
+                        } else {
+                            self.ab.reloads_not += 1;
+                        }
+                    }),
+                };
+                if let Err(e) = r {
+                    x.refused.get_or_insert(format!("CAiSReload's body side: {e}"));
+                }
+            }
             if let Some(m) = teleports.remove(&x.idx) {
                 // (lane aibody10) CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0) on the body's words, held
                 // to the records' pops (suspend_record: 160/160 next S lines)
@@ -1363,6 +1400,9 @@ pub(crate) struct AbCounts {
     pub stances: usize,
     /// (lane aibody10) CZSealBody::TeleportTo on a woken body (the suspended state's pop)
     pub teleports: usize,
+    /// (lane aibody12) CZKit::Reload asked by the reload state: began, refused by the kit (busy, no magazine)
+    pub reloads: usize,
+    pub reloads_not: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 
