@@ -197,6 +197,7 @@ impl State {
         gs.vq = self.vq;
         gs.clut.c32.copy_from_slice(&self.clut32);
         gs.clut.c16.copy_from_slice(&self.clut16);
+        gs.clut_gen += 1;
         gs.trx = self.trx;
         gs.paths = self.paths;
         gs.write(crate::regs::addr::NOP, 0); // the cached context goes

@@ -369,6 +369,9 @@ pub struct Gs {
     pub vq: [Vtx; 3],
     pub nv: usize,
     pub clut: Clut,
+    /// (lane vujit3) moved by every CLUT load (and by whoever else writes `clut`); the CLUT hashes kept for it
+    pub clut_gen: u64,
+    clut_memo: (u64, Vec<(u32, u64)>),
     pub trx: Trx,
     pub paths: [GifPath; 4],
     /// the GS -> host transfer's words (TRXDIR 1)
@@ -430,6 +433,8 @@ impl Gs {
             ctx_serial: 0,
             tex_serial: 0,
             tcache: HashMap::default(),
+            clut_gen: 0,
+            clut_memo: (u64::MAX, Vec::new()),
             xfers: HashMap::default(),
             skip_transfers: true,
             xfers_skipped: 0,
@@ -540,6 +545,7 @@ impl Gs {
             return;
         }
         let n = if t8 { 256 } else { 16 };
+        self.clut_gen += 1;
         let (cpsm, cbp, csa) = (t.cpsm, t.cbp, t.csa);
         let cpsm16 = if cpsm == 2 { psm::CT16 } else { psm::CT16S };
         for i in 0..n {
@@ -1093,10 +1099,23 @@ impl Gs {
         p
     }
 
-    fn clut_hash(&self, t: &TexCtx) -> u64 {
+    fn clut_hash(&mut self, t: &TexCtx) -> u64 {
         if !psm::is_indexed(t.psm) {
             return 0;
         }
+        // (lane vujit3) kept per CLUT load: the hash was 256 steps for every texture looked up
+        let sel = psm::is_4bit(t.psm) as u32 | (((t.cpsm >> 8) & 31) << 1) | ((t.cpsm & 0xFF) << 8);
+        if self.clut_memo.0 != self.clut_gen {
+            self.clut_memo = (self.clut_gen, Vec::new());
+        }
+        if let Some(&(_, h)) = self.clut_memo.1.iter().find(|e| e.0 == sel) {
+            return h;
+        }
+        let h = self.clut_hash_of(t);
+        self.clut_memo.1.push((sel, h));
+        h
+    }
+    fn clut_hash_of(&self, t: &TexCtx) -> u64 {
         let mut h: u64 = 0xCBF2_9CE4_8422_2325;
         let mut mix = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01B3);
         if psm::is_4bit(t.psm) {
