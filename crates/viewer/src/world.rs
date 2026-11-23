@@ -168,9 +168,8 @@ impl Scene {
             // lane aibody3: the sightings computed through the sensor ray's frame (`tlist.rs`: ai_sight, rays_pre_tick,
             // ai_sense_tick) while they ask no reaction of the AI
         }
-        if self.mz.is_some() {
-            self.hear_frame(dt);
-        }
+        // (lane aibody14) the hearing runs in the sensing pass now (`collide_seen`: hear_pool, then each AI's EventTick
+        // inside its SensorPreTick)
         // (lane aibody7) the snoozer's inputs: the player's view as its last frame left it, the census places, the limits
         let si = (|| -> Result<client::mzfree::SnoozeIn, String> {
             let l = self.tlive.as_ref().ok_or("the target lists not set up")?;

@@ -564,7 +564,6 @@ impl Scene {
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         self.sn4_dt = dt;
-        let ticks0 = p.ticks;
         // lane ai9: the followers' bodies made once the walk runs free -- (lane aibody7) before the first frame's
         // PreTickAll, as every SEAL is in the game (the player's first SensorPreTick perceives its teammates)
         if !self.followers_tried && self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
@@ -572,6 +571,9 @@ impl Scene {
             self.followers_setup();
         }
         self.pview = Some((p.cam.as_ref().map(|c| c.0.matrix), p.player.zoom.range, p.player.zoom.scope() || p.player.zoom.binocs()));
+        // (lane aibody14) the player's footstep this frame's EventTicks read: the last tick's PrePostTick (the frame
+        // before's; the bound where none is recorded for it)
+        self.hear.player_foot = p.foot[1].filter(|(t, _)| *t == p.ticks).map(|(_, x)| x);
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
@@ -1001,11 +1003,6 @@ impl Scene {
                     g.owner_alive = p.player.body.alive;
                 }
             }
-            // (lane aibody14) the player's footstep the hearing reads: the tick before this frame's one
-            self.hear.player_foot = match p.foot {
-                [Some((a, x)), Some((b, _))] if b == a + 1 && b == ticks0 + 1 && p.ticks == b => Some(x),
-                _ => None,
-            };
             self.world_tick(dt, last);
             if let Some(m) = self.mz.as_mut() {
                 p.popups = m.popups.take();
