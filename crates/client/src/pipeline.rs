@@ -311,22 +311,60 @@ struct VuProf {
 
 struct SpecExp {
     vu: Vu1,
+    /// (lane vujit5) chains: a launch at another pc than 873 after one at 873 starts one. The chain before's
+    /// true start (registers, memory) and its true end memory.
     prev: Option<(vu::VuState, Vec<u32>, Vec<u32>)>,
-    before: Option<(vu::VuState, Vec<u32>)>,
-    pending: Option<(RunResult, vu::VuState, Vec<u32>)>,
-    by: std::collections::HashMap<u32, [u64; 4]>,
+    /// the chain being run: its guess (registers, memory), its true start, the true end so far
+    cur: Option<(vu::VuState, Vec<u32>, vu::VuState, Vec<u32>)>,
+    last: Option<(vu::VuState, Vec<u32>)>,
+    spec_res: Vec<RunResult>,
+    true_res: Vec<RunResult>,
+    last_pc: u32,
+    head_pc: u32,
+    dead: bool,
+    trk: vu::Track,
+    why: std::collections::BTreeMap<String, u64>,
+    by_frame: bool,
+    frame_mark: bool,
+    first_fail: Option<usize>,
+    pairs_ok: u64,
+    launch_ok: u64,
+    /// per chain head pc: tried, committed and equal, committed and NOT equal, then the refusals (untracked,
+    /// VF, VI, misc, memory read; ambiguous, unlisted write); launches, pairs committed
+    by: std::collections::HashMap<u32, [u64; 12]>,
 }
 
 impl VuProf {
     fn new() -> Option<Self> {
         let every = std::env::var("VU1_REPORT").ok()?.parse().ok()?;
         let spec = std::env::var_os("VU1_SPEC").map(|_| {
-            Box::new(SpecExp { vu: Vu1::new(), prev: None, before: None, pending: None, by: Default::default() })
+            Box::new(SpecExp {
+                vu: Vu1::new(),
+                prev: None,
+                cur: None,
+                last: None,
+                spec_res: Vec::new(),
+                true_res: Vec::new(),
+                last_pc: 873,
+                head_pc: 0,
+                dead: false,
+                trk: vu::Track::new(),
+                why: Default::default(),
+                by_frame: std::env::var("VU1_SPEC").is_ok_and(|v| v == "frame"),
+                frame_mark: false,
+                first_fail: None,
+                pairs_ok: 0,
+                launch_ok: 0,
+                by: Default::default(),
+            })
         });
         Some(VuProf { every, spec, ..Default::default() })
     }
     fn end_frame(&mut self) {
         self.frames += 1;
+        if let Some(sp) = self.spec.as_mut() {
+            sp.frame_mark = true;
+        }
         if self.frames % self.every != 0 {
             return;
         }
@@ -360,14 +398,178 @@ impl VuProf {
             v.sort();
             for (pc, c) in v {
                 eprintln!(
-                    "[vu1]   spec pc {pc:4}: tried {} same {} (kicks differ {}, registers differ {})",
-                    c[0], c[1], c[2], c[3]
+                    "[vu1]   chain head {pc:4}: tried {} committed {} WRONG {}; refused: untracked {} vf {} vi {} misc {} mem {} ambiguous {} unlisted {}; launches {} pairs committed {}",
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]
                 );
             }
             sp.by.clear();
+            eprintln!("[vu1]   refused on: {:?}", sp.why);
+            if sp.by_frame {
+                eprintln!("[vu1]   frame mode: launches before the first refusal {} pairs {}", sp.launch_ok, sp.pairs_ok);
+                (sp.launch_ok, sp.pairs_ok) = (0, 0);
+            }
+            sp.why.clear();
         }
         self.by.clear();
         self.feed_ns = 0;
+    }
+}
+
+impl SpecExp {
+    /// The chain ended: its tracked run from the guess checked against the truth.
+    fn close(&mut self) {
+        let (Some((gs, gm, ts, tm)), Some((ls, lm))) = (self.cur.take(), self.last.as_ref()) else {
+            return;
+        };
+        let e = self.by.entry(self.head_pc).or_default();
+        e[0] += 1;
+        e[10] += self.true_res.len() as u64;
+        if self.dead || self.spec_res.len() != self.true_res.len() {
+            e[3] += 1;
+            *self.why.entry(format!("dead after {} of {}", self.spec_res.len(), self.true_res.len())).or_default() += 1;
+        } else {
+            if !self.trk.ok {
+                // what else would refuse it
+                self.trk.ok = true;
+                let v = self.trk.valid(&gs, &gm, &ts, &tm);
+                self.trk.ok = false;
+                *self.why.entry(format!("untracked, then {v:?}")).or_default() += 1;
+            }
+            let (mut cs, mut cm) = (ts, tm.clone());
+            match self.trk.valid(&gs, &gm, &ts, &tm).and_then(|_| self.trk.commit(&gs, &gm, &self.vu.state, &self.vu.mem, &mut cs, &mut cm)) {
+                Ok(()) => {
+                    let same = self.spec_res == self.true_res && cs == *ls && cm == *lm;
+                    e[if same { 1 } else { 2 }] += 1;
+                    if same {
+                        e[11] += self.true_res.iter().map(|r| r.steps as u64).sum::<u64>();
+                    }
+                }
+                Err(f) => {
+                    e[3 + f as usize] += 1;
+                    // which read registers differed
+                    let r = self.trk.r;
+                    for k in 1..16 {
+                        if r.vi >> k & 1 != 0 && gs.vi[k] != ts.vi[k] {
+                            *self.why.entry(format!("vi{k}")).or_default() += 1;
+                        }
+                    }
+                    let mv = |s: &vu::VuState| [s.acc[0], s.acc[1], s.acc[2], s.acc[3], s.q, s.p, s.i, s.mac, s.clip, s.status];
+                    let (g, t) = (mv(&gs), mv(&ts));
+                    for b in 0..10 {
+                        if r.m >> b & 1 != 0 && g[b] != t[b] {
+                            *self.why.entry(["accx", "accy", "accz", "accw", "q", "p", "i", "mac", "clip", "status"][b].into()).or_default() += 1;
+                        }
+                    }
+                    let mut nq = 0;
+                    for q in 0..1024 {
+                        let m = self.trk.rd[q];
+                        if (0..4).any(|c| m >> c & 1 != 0 && gm[q * 4 + c] != tm[q * 4 + c]) {
+                            nq += 1;
+                            *self.why.entry(format!("q{:04}", q & !7)).or_default() += 1;
+                        }
+                    }
+                    let _ = nq;
+                    for k in 1..32 {
+                        for c in 0..4 {
+                            if (r.vf >> (k * 4 + c)) & 1 != 0 && gs.vf[k][c] != ts.vf[k][c] {
+                                *self.why.entry(format!("vf{k}")).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.prev = Some((ts, tm, lm.clone()));
+    }
+
+    fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
+        let wlog = vu.wlog.as_mut().map(std::mem::take).unwrap_or_default();
+        // VU1_SPEC=frame: a segment is a frame's launches
+        let head = if self.by_frame { std::mem::take(&mut self.frame_mark) } else { pc != 873 && self.last_pc == 873 };
+        self.last_pc = pc;
+        if self.vu.micro != vu.micro {
+            self.vu.micro.copy_from_slice(&vu.micro);
+            self.vu.code_changed();
+        }
+        if head {
+            self.close();
+            self.spec_res.clear();
+            self.true_res.clear();
+            self.dead = false;
+            self.trk.reset();
+            self.head_pc = pc;
+            self.first_fail = None;
+            // the guess: the chain before's start, with what VIF1 wrote since it ended
+            let Some((ps, pm, pa)) = self.prev.as_ref() else {
+                self.prev = Some((vu.state, vu.mem.clone(), vu.mem.clone()));
+                return;
+            };
+            let mut m = pm.clone();
+            for (i, w) in m.iter_mut().enumerate() {
+                if vu.mem[i] != pa[i] {
+                    *w = vu.mem[i];
+                }
+            }
+            let mut st = *ps;
+            st.top = vu.state.top;
+            st.itop = vu.state.itop;
+            st.tpc = vu.state.tpc;
+            self.vu.state = st;
+            self.vu.mem.copy_from_slice(&m);
+            self.cur = Some((st, m, vu.state, vu.mem.clone()));
+        } else if self.cur.is_some() {
+            if self.dead {
+                return;
+            }
+            // a member: what VIF1 wrote since the launch before, written (and marked) on the copy
+            let Some((_, lm)) = self.last.as_ref() else {
+                return;
+            };
+            let _ = lm;
+            for &(q, m) in &wlog {
+                for c in 0..4 {
+                    if m >> c & 1 != 0 {
+                        let i = q as usize * 4 + c;
+                        self.vu.mem[i] = vu.mem[i];
+                        self.trk.mwrite_word(i);
+                    }
+                }
+            }
+            self.vu.state.top = vu.state.top;
+            self.vu.state.itop = vu.state.itop;
+        } else {
+            return;
+        }
+        self.vu.model = vu.model;
+        self.vu.step_limit = vu::core::MAX_STEPS;
+        if self.by_frame {
+            // each launch checked against the truth at its own start: the frame's launches commit in order up
+            // to the first refused (pairs before it counted)
+            if self.first_fail.is_none() {
+                let g = (self.vu.state, self.vu.mem.clone());
+                let mut t1 = vu::Track::new();
+                let r = self.vu.run_tracked(pc, &mut t1);
+                let ok = r.as_ref().is_ok_and(|r| !r.runaway)
+                    && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
+                if ok {
+                    self.pairs_ok += r.map(|r| r.steps as u64).unwrap_or(0);
+                    self.launch_ok += 1;
+                } else {
+                    let v = t1.valid(&g.0, &g.1, &vu.state, &vu.mem);
+                    *self.why.entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100)).or_default() += 1;
+                    self.first_fail = Some(self.spec_res.len());
+                }
+            }
+            self.spec_res.push(RunResult { end_pc: 0, kicks: Vec::new(), cycle: 0, t: 0, steps: 0, runaway: false });
+            return;
+        }
+        match self.vu.run_tracked(pc, &mut self.trk) {
+            Ok(r) if !r.runaway => self.spec_res.push(r),
+            r => {
+                self.dead = true;
+                *self.why.entry(format!("died pc {pc}: {:?}", r.map(|r| r.steps))).or_default() += 1;
+            }
+        }
     }
 }
 
@@ -377,28 +579,7 @@ impl VifHost for ToGs<'_> {
             let a = (pc as usize & 2047) * 2;
             let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
             if let Some(sp) = p.spec.as_mut() {
-                sp.before = Some((vu.state, vu.mem.clone()));
-                if let Some((ps, pm, pa)) = sp.prev.as_ref() {
-                    if sp.vu.micro != vu.micro {
-                        sp.vu.micro.copy_from_slice(&vu.micro);
-                        sp.vu.code_changed();
-                    }
-                    // the launch before's start, with what VIF1 wrote since it ended
-                    let mut m = pm.clone();
-                    for (i, w) in m.iter_mut().enumerate() {
-                        if vu.mem[i] != pa[i] {
-                            *w = vu.mem[i];
-                        }
-                    }
-                    let mut st = *ps;
-                    st.top = vu.state.top;
-                    st.itop = vu.state.itop;
-                    st.tpc = vu.state.tpc;
-                    sp.vu.state = st;
-                    sp.vu.mem.copy_from_slice(&m);
-                    sp.vu.model = vu.model;
-                    sp.pending = sp.vu.run(pc).ok().map(|r| (r, sp.vu.state, sp.vu.mem.clone()));
-                }
+                sp.before_launch(vu, pc);
             }
             p.cur = Some((((pc as u64) << 32) | k as u64, std::time::Instant::now()));
         }
@@ -407,6 +588,9 @@ impl VifHost for ToGs<'_> {
         if let Some(p) = self.prof.as_mut()
             && let (Some((k, t0)), Ok(r)) = (p.cur.take(), r.as_ref())
         {
+            if std::env::var("VU1_SEQ").ok().and_then(|s| s.parse::<u64>().ok()) == Some(p.frames) {
+                eprintln!("[seq] {} {} {} vi {:?}", k >> 32, r.steps, r.end_pc, &_vu.state.vi[1..]);
+            }
             let e = p.by.entry(k).or_default();
             e[0] += 1;
             e[1] += r.steps as u64;
@@ -417,21 +601,8 @@ impl VifHost for ToGs<'_> {
         if let Some(sp) = self.prof.as_mut().and_then(|p| p.spec.as_mut())
             && let Ok(r) = r.as_ref()
         {
-            let pc = _vu.state.tpc; // keyed by where it ended (the start is not kept here)
-            if let Some((sr, ss, sm)) = sp.pending.take() {
-                let e = sp.by.entry(pc).or_default();
-                e[0] += 1;
-                let kd = sr.kicks != r.kicks;
-                let rd = ss != _vu.state;
-                if !kd && !rd && sm == _vu.mem && sr.cycle == r.cycle && sr.t == r.t {
-                    e[1] += 1;
-                }
-                e[2] += kd as u64;
-                e[3] += rd as u64;
-            }
-            if let Some((bs, bm)) = sp.before.take() {
-                sp.prev = Some((bs, bm, _vu.mem.clone()));
-            }
+            sp.true_res.push(r.clone());
+            sp.last = Some((_vu.state, _vu.mem.clone()));
         }
         self.st.launches += 1;
         let r = match r {
@@ -921,6 +1092,9 @@ impl Pipeline {
                     vu.set_micro_trusted(true);
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
                     let mut prof = VuProf::new();
+                    if prof.as_ref().is_some_and(|p| p.spec.is_some()) {
+                        vu.wlog = Some(Vec::new());
+                    }
                     // VU1_DUMP=path (with VU1_REPORT): micro memory and each pair's executions (the coverage
                     // run: block by block, not compiled) written at each report
                     let dump = std::env::var("VU1_DUMP").ok().filter(|_| prof.is_some());

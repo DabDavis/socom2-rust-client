@@ -66,6 +66,12 @@ static HOOK_NS: AtomicU64 = AtomicU64::new(0);
 /// GPU waited for (`--bench --nosync`), the present (the window).
 static SYNC_NS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+/// (lane loop2) F11: the next presented frame read back off the window's surface texture (what the window is
+/// handed: the blit's output) into `shots_dir()` -- the window checked where the display cannot be photographed
+/// (Xvfb: no DRI3, lavapipe presents black)
+/// zvid_fade at rest: the picture alone (PMODE 0x62)
+const NO_FADE: [u32; 4] = [0, 0, 0, 255];
+static GRAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Scene {
     files: gamez::files::Files,
@@ -123,6 +129,12 @@ struct Scene {
     /// The mission's ZAnim (lane M9: client::mzanim), the record's walks, the next to run, and
     /// the post effect's colour its tick left for the frame (mode, rgba, the register's halves).
     mz: Option<client::mzanim::Mission>,
+    /// (lane loop2) The mission played again (the exit screen's ReplayMission, the pause menu's restart): the stream
+    /// and the valves the next start takes (`Scene::replay_state`).
+    replay: Option<Replay>,
+    /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
+    /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
+    hide_child: Option<usize>,
     /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
     ai_bodies: Option<aibody::Bodies>,
     /// Lane combat: `--play`'s shots at the mission's SEALs (`combat.rs`).
@@ -184,6 +196,19 @@ fn map_name(p: &str) -> String {
 
 impl Scene {
     fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool, texmgr: bool) -> Result<Scene, String> {
+        Self::with_gpu(iso_path, Arc::new(Mutex::new(gpu)), grey, texmgr)
+    }
+
+    /// (lane loop2) A replay's scene: everything the mission made torn down (the bodies, the followers, the combat,
+    /// the ZAnim -- each made once, lazily, so a second start on the old scene kept the first's), the GPU kept (the
+    /// window's present and the front ends share it), the stream and valves carried (`replay`).
+    fn renewed(&self, iso_path: &std::path::Path, replay: Option<Replay>) -> Result<Scene, String> {
+        let mut s = Self::with_gpu(iso_path, self.gpu.clone(), self.grey, self.texmgr)?;
+        s.replay = replay;
+        Ok(s)
+    }
+
+    fn with_gpu(iso_path: &std::path::Path, gpu: Arc<Mutex<render::GpuGs>>, grey: bool, texmgr: bool) -> Result<Scene, String> {
         let mut disc = iso::Iso::open(iso_path).map_err(|e| format!("the disc at {}: {e}", iso_path.display()))?;
         let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
         let mut maps: Vec<String> = disc
@@ -203,7 +228,7 @@ impl Scene {
             engine: gamez::world::Engine::new(),
             world: None,
             pipe,
-            gpu: Arc::new(Mutex::new(gpu)),
+            gpu,
             grey,
             texmgr,
             regions: u32::MAX,
@@ -226,6 +251,8 @@ impl Scene {
             ripples: None,
             rec_has_wt: false,
             mz: None,
+            replay: None,
+            hide_child: None,
             ai_bodies: None,
             combat: None,
             followers: Vec::new(),
@@ -590,6 +617,20 @@ impl Scene {
             line += &format!(" || {} {:?} {:?} {} {}", x.idx, x.play.player.pos, x.play.player.node_matrix(), x.play.player.body.stack.state, x.play.player.body.item);
         }
         let _ = std::io::Write::write_all(w, (line + "\n").as_bytes());
+    }
+
+    /// (lane loop2) CCoreState::Tick around RenderWorld: `pEntNode->SetActive(false)` while `hide`, its old state back
+    /// after (`on` false: hide, giving the old flag; true: put back).
+    fn hide_camera_entity(&mut self, back: Option<bool>) -> Option<bool> {
+        let i = self.hide_child?;
+        let n = self.world.as_mut()?.tree.children.get_mut(i)?;
+        let was = n.flags() & gamez::node::F_ACTIVE != 0;
+        let f = n.flags() & !gamez::node::F_ACTIVE;
+        match back {
+            None => n.set_flags(f),
+            Some(a) => n.set_flags(if a { f | gamez::node::F_ACTIVE } else { f }),
+        }
+        Some(was)
     }
 
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
@@ -1196,6 +1237,9 @@ impl Scene {
             }
             return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
         }
+        // (lane loop2) CCoreState::Tick's `hide = appCamera->m_camera_mode == 3`: the followed entity (the player's
+        // body) out of this frame's RenderWorld; the control's `[0x221] == 5` arm not read (said)
+        self.hide_child = p.cam.as_ref().filter(|c| c.0.mode == 3).map(|_| p.child);
         // (lane aibody3) AB_CAM=NAME: a camera on the census SEAL of that name (its driven body's place), from the
         // player's side -- AB_CAM_UP above the player, looking at the SEAL's chest
         if let Ok(name) = std::env::var("AB_CAM") {
@@ -1269,7 +1313,11 @@ impl Scene {
     fn frame_only_m(&mut self, m: &[f32; 16], t: &mut Times) -> FrameStats {
         // (lane hud) `--play`'s computed HUD: RenderWorld, the HUD, the swap (on this thread)
         if let Some(leaves) = self.hud_leaves.take() {
+            let was = self.hide_camera_entity(None);
             let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+            if was.is_some() {
+                self.hide_camera_entity(was);
+            }
             self.draw_hud(&leaves, (st.world_result & 1) as usize);
             self.pipe.swap(true, true);
             t.pkt += st.t_pkt;
@@ -1480,6 +1528,29 @@ impl Scene {
         }
     }
 
+    /// (lane loop2) The mission ended, to be played again (CCoreState::OnPop(1) after CExitState::Init's
+    /// ReOpen_Unload1/2): the rand stream where the mission left it, and CMission::ReOpen_Load's valves -- CValve::Reset
+    /// drops the TEMP ones (type 2: the scripts' own, made again by their walk), the PERM and PERSIST ones keep their
+    /// values, then the Creates: mission_complete/failure/abort/timeout 0, **mission_replay 1**, nofade 0 (PERM).
+    /// The stream's draws between EndMission and the replay (the exit screen's: its host has no rand and refuses one)
+    /// are none here. None while no mission ran.
+    fn replay_state(&self) -> Option<Replay> {
+        let m = self.mz.as_ref()?;
+        let mut valves: Vec<ui::exec::Valve> = m.z.valves.iter().filter(|v| v.ty != 2).cloned().collect();
+        for (n, v) in [(&b"mission_complete"[..], 0), (b"mission_failure", 0), (b"mission_abort", 0), (b"mission_timeout", 0), (b"mission_replay", 1), (b"nofade", 0)] {
+            match valves.iter_mut().find(|x| x.name == n) {
+                Some(x) => {
+                    x.value = v;
+                    if x.ty != 3 {
+                        x.ty = 1;
+                    }
+                }
+                None => valves.push(ui::exec::Valve { name: n.to_vec(), value: v, ty: 1 }),
+            }
+        }
+        Some(Replay { rand: m.ps.rand.state, valves })
+    }
+
     /// Lane pworld: the mission's start without a record -- CMission::LoadVehicles (`sim::mstart`: vehicles.rdr,
     /// Randomize on newlib's LCG, the AI map's start cells, GetDirQuat) -- as the SEALs `mission_start` makes.
     /// The stream: srand(seed), then srand(rand()) (zsys_init's); the front end's draws before LoadVehicles
@@ -1502,9 +1573,16 @@ impl Scene {
         }
         let maps = self.aimaps.as_ref().ok_or("no AI maps")?;
         let entries = sim::mstart::read_vehicles(&v);
-        let mut lcg = sim::ai::Lcg::srand(seed);
-        let s2 = lcg.rand() as u32;
-        let mut lcg = sim::ai::Lcg::srand(s2);
+        // (lane loop2) a replay's start (CMission::ReOpen_Load's LoadVehicles): the stream goes on as the mission left
+        // it -- nothing seeds it again (zsys_init's srand runs once, at boot)
+        let mut lcg = match self.replay.as_ref() {
+            Some(r) => sim::ai::Lcg(r.rand),
+            None => {
+                let mut lcg = sim::ai::Lcg::srand(seed);
+                let s2 = lcg.rand() as u32;
+                sim::ai::Lcg::srand(s2)
+            }
+        };
         let out = sim::mstart::load_vehicles(&entries, maps, 0, &mut lcg, &|_| true);
         let mut seals = vec![];
         let mut teams = vec![];
@@ -2947,244 +3025,348 @@ fn main() {
             s.from_menus = true;
             s.deploy_loadout = l.clone();
         }
-        s.load(&map).unwrap_or_else(|e| panic!("{e}"));
-        let mut p = s.start_play(&seed, play_mission).unwrap_or_else(|e| panic!("[play] {e}"));
-        let mut t = Times::default();
-        let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
-        let mut last = None;
-        let sync_all = args.iter().any(|a| a == "--sync-all");
-        // (lane pplayer8) `--full-pad`: a 25-second cycle of everything -- walk, turn, crouch (the stance
-        // button lightly), prone (hard), up (hard), a jump, fire, prone, first person and the zoom stepped
-        // in and out (slots 4/5), up, a hot swap and back -- repeated to n
-        let full = args.iter().any(|a| a == "--full-pad");
-        // (lane hud6) `--skip-cam`: cross tapped half a second into each mission camera -- the player skipping
-        // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
-        let skip_cam = args.iter().any(|a| a == "--skip-cam");
-        let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
-        // (lane aibody10) `--hold-pad`: the player stands where it starts -- no stick, no button but the camera skip and
-        // the pop-ups' cross -- so an enemy in view may fire on it; every 300 frames the rounds, hits, its health
-        let hold = args.iter().any(|a| a == "--hold-pad");
-        let seek = pos("--seek-pad").and_then(|i| args.get(i + 1)).cloned();
-        let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
-        let mut shoot_frames = 0u32;
-        let mut cam_frames = 0u32;
-        // (lane pplayer11) `PLAY_SHOT_EVERY=N`: a PNG every N frames into --out's directory; EndMission ends the run
-        // and the exit screen follows (`--exit-script`, the front end's script words; then the menus it switches to)
-        let shot_every: Option<u32> = std::env::var("PLAY_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&e| e > 0);
-        let shot_dir: Option<PathBuf> = pos("--out").and_then(|i| args.get(i + 1)).map(PathBuf::from).filter(|p| p.is_dir());
-        let mut exit_out = None;
-        let (mut cycle, mut pop_frames) = (0u32, 0u32);
-        // (lane aibody17) `PLAY_STATE_DUMP=path`: each tick's simulation state, a line a frame (`Scene::state_dump`)
-        let mut dump = StateDump::open();
-        for k in 0..n {
-            let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
-            if skip_cam {
-                cam_frames = if s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) { cam_frames + 1 } else { 0 };
-                if (30..33).contains(&cam_frames) {
+        // (lane loop2) the mission played again: the exit screen's ReplayMission (its script's cross) or the pause menu's
+        // restart (PLAY_ABORT=F:1) -- CCoreState::OnPop(1) on the stream and valves the mission left (`Scene::replay_state`);
+        // PLAY_REPLAYS (1) rounds at most, each of --bench's frames
+        let max_replays: u32 = std::env::var("PLAY_REPLAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let mut round = 0u32;
+        loop {
+            s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+            let mut p = s.start_play(&seed, play_mission).unwrap_or_else(|e| panic!("[play] {e}"));
+            let mut t = Times::default();
+            let (mut sim_s, w0) = (0.0f64, std::time::Instant::now());
+            let mut last = None;
+            let sync_all = args.iter().any(|a| a == "--sync-all");
+            // (lane pplayer8) `--full-pad`: a 25-second cycle of everything -- walk, turn, crouch (the stance
+            // button lightly), prone (hard), up (hard), a jump, fire, prone, first person and the zoom stepped
+            // in and out (slots 4/5), up, a hot swap and back -- repeated to n
+            let full = args.iter().any(|a| a == "--full-pad");
+            // (lane hud6) `--skip-cam`: cross tapped half a second into each mission camera -- the player skipping
+            // the objective cameras (CHUD is off while one plays; the record hd6's pad skips the opening one so)
+            let skip_cam = args.iter().any(|a| a == "--skip-cam");
+            let shoot_pad = args.iter().any(|a| a == "--shoot-pad");
+            // (lane aibody10) `--hold-pad`: the player stands where it starts -- no stick, no button but the camera skip and
+            // the pop-ups' cross -- so an enemy in view may fire on it; every 300 frames the rounds, hits, its health
+            let hold = args.iter().any(|a| a == "--hold-pad");
+            let seek = pos("--seek-pad").and_then(|i| args.get(i + 1)).cloned();
+            let seek_near: f32 = std::env::var("AI18_SEEK_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(250.0);
+            let mut shoot_frames = 0u32;
+            let mut cam_frames = 0u32;
+            // (lane pplayer11) `PLAY_SHOT_EVERY=N`: a PNG every N frames into --out's directory; EndMission ends the run
+            // and the exit screen follows (`--exit-script`, the front end's script words; then the menus it switches to)
+            let shot_every: Option<u32> = std::env::var("PLAY_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).filter(|&e| e > 0);
+            let shot_dir: Option<PathBuf> = pos("--out").and_then(|i| args.get(i + 1)).map(PathBuf::from).filter(|p| p.is_dir());
+            let mut exit_out = None;
+            let (mut cycle, mut pop_frames) = (0u32, 0u32);
+            // (lane aibody17) `PLAY_STATE_DUMP=path`: each tick's simulation state, a line a frame (`Scene::state_dump`)
+            let mut dump = StateDump::open();
+            for k in 0..n {
+                let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+                if skip_cam {
+                    cam_frames = if s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()) { cam_frames + 1 } else { 0 };
+                    if (30..33).contains(&cam_frames) {
+                        pad.down[9] = true;
+                    }
+                }
+                // (lane pworld11) a pop-up up (the world paused): cross tapped every half second (hudTickScorePopup closes it
+                // on cross rising past ForceOpenTime), the cycle held until it closes
+                let popup_up = (full || shoot_pad || hold) && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
+                pop_frames = if popup_up { pop_frames + 1 } else { 0 };
+                if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
                     pad.down[9] = true;
                 }
-            }
-            // (lane pworld11) a pop-up up (the world paused): cross tapped every half second (hudTickScorePopup closes it
-            // on cross rising past ForceOpenTime), the cycle held until it closes
-            let popup_up = (full || shoot_pad || hold) && p.popups.as_ref().is_some_and(|x| x.shown().is_some());
-            pop_frames = if popup_up { pop_frames + 1 } else { 0 };
-            if popup_up && pop_frames % 30 < 3 && pop_frames >= 30 {
-                pad.down[9] = true;
-            }
-            // (lane ai18) `--seek-pad NAME`: the player walks toward the census SEAL of that name (turning as the shoot
-            // pad does) until within AI18_SEEK_NEAR (250) units, and stands -- into an enemy's view; no fire
-            if let Some(name) = seek.as_deref()
-                && !popup_up
-                && let (Some(f), Some(w)) = (s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
-                && let Some(t) = f.seals.iter().find(|x| x.name == name.as_bytes())
-            {
-                let _ = w;
-                let n = { let mut n = [0f32; 16]; n[12] = t.pos[0]; n[14] = t.pos[2]; n };
-                let m = p.player.node_matrix();
-                let (fx, fz) = (-m[8], -m[10]);
-                let (tx, tz) = (n[12] - m[12], n[14] - m[14]);
-                let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
-                let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
-                let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
-                pad.raw[2] = (128.0 - dev) as u8;
-                if (tx * tx + tz * tz).sqrt() > seek_near && err.abs() < 20.0 {
-                    pad.raw[1] = 0;
-                }
-                if k % 300 == 0 {
-                    eprintln!("[ai18] seek frame {k}: {name} at {:.0} units, bearing off {err:.1} deg", (tx * tx + tz * tz).sqrt());
-                }
-            }
-            // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
-            // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
-            // stick walks on while it is farther than 150 units and in front, R1 held in bursts while within 3 degrees
-            if shoot_pad
-                && !popup_up
-                && let (Some(cb), Some(f), Some(w)) = (s.combat.as_ref(), s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
-            {
-                let m = p.player.node_matrix();
-                let (fx, fz) = (-m[8], -m[10]);
-                let from = [m[12], m[13], m[14]];
-                // (lane aibody5) `AB_PAD_LIST=1`: every living enemy's census place, name, distance and sleep, once
-                if std::env::var("AB_PAD_LIST").is_ok() && shoot_frames == 0 {
-                    for (i, c) in cb.alive().filter(|(i, _)| f.seals[*i].team & 2 == 0) {
-                        if let Some(n) = w.tree.children.get(c).map(|n| n.matrix()) {
-                            let asleep = f.ctls.get(i).and_then(|k| k.as_ref()).map(|k| (k.asleep, k.snoozing));
-                            eprintln!("[ab5] enemy census {i} {}: at ({:.0}, {:.0}, {:.0}), {:.0} away, asleep/dozing {asleep:?}", String::from_utf8_lossy(&f.seals[i].name), n[12], n[13], n[14], ((n[12] - from[0]).powi(2) + (n[14] - from[2]).powi(2)).sqrt());
-                        }
-                    }
-                }
-                let near = cb
-                    .alive()
-                    .filter(|(i, _)| f.seals[*i].team & 2 == 0)
-                    // (lane aibody4) `AB_PAD_TARGET=NAME`: that census SEAL only (an awake enemy: the nearest may be asleep)
-                    .filter(|(i, _)| std::env::var("AB_PAD_TARGET").map_or(true, |n| f.seals[*i].name == n.as_bytes()))
-                    .filter_map(|(_, c)| w.tree.children.get(c).map(|n| n.matrix()))
-                    .map(|n| (n[12] - from[0], n[14] - from[2], n[13]))
-                    .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
-                if let Some((tx, tz, ty)) = near {
-                    // (lane aibody13) `AB_PAD_PITCH=H`: the right stick's y steers the camera's look onto the target's node
-                    // plus H units up (a debug harness switch: the yaw alone sent every cover round into the rise in front)
-                    if let (Ok(h), Some(c)) = (std::env::var("AB_PAD_PITCH").map(|v| v.parse::<f32>().unwrap_or(15.0)), p.cam.as_ref()) {
-                        let cm = c.0.matrix;
-                        let (dx, dy, dz) = (tx + from[0] - cm[12], ty + h - cm[13], tz + from[2] - cm[14]);
-                        let want = dy.atan2((dx * dx + dz * dz).sqrt()).to_degrees();
-                        let have = (-cm[9]).atan2((cm[8] * cm[8] + cm[10] * cm[10]).sqrt()).to_degrees();
-                        let perr = want - have;
-                        let pdev = if perr.abs() < 0.5 { 0.0 } else { (perr.abs() * 12.0).clamp(40.0, 110.0) * perr.signum() };
-                        let sign: f32 = std::env::var("AB_PAD_PITCH_SIGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-                        pad.raw[3] = (128.0 - sign * pdev) as u8;
-                        if shoot_frames % 60 == 0 {
-                            eprintln!("[ab13] pad pitch: want {want:.1} have {have:.1} (target y {ty:.0}, the camera's y {:.0})", cm[13]);
-                        }
-                    }
+                // (lane ai18) `--seek-pad NAME`: the player walks toward the census SEAL of that name (turning as the shoot
+                // pad does) until within AI18_SEEK_NEAR (250) units, and stands -- into an enemy's view; no fire
+                if let Some(name) = seek.as_deref()
+                    && !popup_up
+                    && let (Some(f), Some(w)) = (s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
+                    && let Some(t) = f.seals.iter().find(|x| x.name == name.as_bytes())
+                {
+                    let _ = w;
+                    let n = { let mut n = [0f32; 16]; n[12] = t.pos[0]; n[14] = t.pos[2]; n };
+                    let m = p.player.node_matrix();
+                    let (fx, fz) = (-m[8], -m[10]);
+                    let (tx, tz) = (n[12] - m[12], n[14] - m[14]);
                     let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
                     let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
-                    // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
                     let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
                     pad.raw[2] = (128.0 - dev) as u8;
-                    // (lane aibody12) `AB_PAD_STAND=1`: the player fires from where it stands (behind its cover), never walks
-                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 && std::env::var("AB_PAD_STAND").is_err() {
+                    if (tx * tx + tz * tz).sqrt() > seek_near && err.abs() < 20.0 {
                         pad.raw[1] = 0;
                     }
-                    shoot_frames += 1;
-                    // R1 held 8 frames of 20 (the weapon raised by the first press, the round once the aim is within
-                    // func_005DEE90's 0.9)
-                    if err.abs() < 3.0 && shoot_frames % 20 < 8 {
+                    if k % 300 == 0 {
+                        eprintln!("[ai18] seek frame {k}: {name} at {:.0} units, bearing off {err:.1} deg", (tx * tx + tz * tz).sqrt());
+                    }
+                }
+                // (lane combat) `--shoot-pad`: the right stick turns the player onto the nearest living enemy (a free-walk
+                // SEAL not of the navy SEALs' team) -- the body's facing (the node's -row 2) against the bearing -- the left
+                // stick walks on while it is farther than 150 units and in front, R1 held in bursts while within 3 degrees
+                if shoot_pad
+                    && !popup_up
+                    && let (Some(cb), Some(f), Some(w)) = (s.combat.as_ref(), s.mz.as_ref().and_then(|m| m.free.as_ref()), s.world.as_ref())
+                {
+                    let m = p.player.node_matrix();
+                    let (fx, fz) = (-m[8], -m[10]);
+                    let from = [m[12], m[13], m[14]];
+                    // (lane aibody5) `AB_PAD_LIST=1`: every living enemy's census place, name, distance and sleep, once
+                    if std::env::var("AB_PAD_LIST").is_ok() && shoot_frames == 0 {
+                        for (i, c) in cb.alive().filter(|(i, _)| f.seals[*i].team & 2 == 0) {
+                            if let Some(n) = w.tree.children.get(c).map(|n| n.matrix()) {
+                                let asleep = f.ctls.get(i).and_then(|k| k.as_ref()).map(|k| (k.asleep, k.snoozing));
+                                eprintln!("[ab5] enemy census {i} {}: at ({:.0}, {:.0}, {:.0}), {:.0} away, asleep/dozing {asleep:?}", String::from_utf8_lossy(&f.seals[i].name), n[12], n[13], n[14], ((n[12] - from[0]).powi(2) + (n[14] - from[2]).powi(2)).sqrt());
+                            }
+                        }
+                    }
+                    let near = cb
+                        .alive()
+                        .filter(|(i, _)| f.seals[*i].team & 2 == 0)
+                        // (lane aibody4) `AB_PAD_TARGET=NAME`: that census SEAL only (an awake enemy: the nearest may be asleep)
+                        .filter(|(i, _)| std::env::var("AB_PAD_TARGET").map_or(true, |n| f.seals[*i].name == n.as_bytes()))
+                        .filter_map(|(_, c)| w.tree.children.get(c).map(|n| n.matrix()))
+                        .map(|n| (n[12] - from[0], n[14] - from[2], n[13]))
+                        .min_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)));
+                    if let Some((tx, tz, ty)) = near {
+                        // (lane aibody13) `AB_PAD_PITCH=H`: the right stick's y steers the camera's look onto the target's node
+                        // plus H units up (a debug harness switch: the yaw alone sent every cover round into the rise in front)
+                        if let (Ok(h), Some(c)) = (std::env::var("AB_PAD_PITCH").map(|v| v.parse::<f32>().unwrap_or(15.0)), p.cam.as_ref()) {
+                            let cm = c.0.matrix;
+                            let (dx, dy, dz) = (tx + from[0] - cm[12], ty + h - cm[13], tz + from[2] - cm[14]);
+                            let want = dy.atan2((dx * dx + dz * dz).sqrt()).to_degrees();
+                            let have = (-cm[9]).atan2((cm[8] * cm[8] + cm[10] * cm[10]).sqrt()).to_degrees();
+                            let perr = want - have;
+                            let pdev = if perr.abs() < 0.5 { 0.0 } else { (perr.abs() * 12.0).clamp(40.0, 110.0) * perr.signum() };
+                            let sign: f32 = std::env::var("AB_PAD_PITCH_SIGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                            pad.raw[3] = (128.0 - sign * pdev) as u8;
+                            if shoot_frames % 60 == 0 {
+                                eprintln!("[ab13] pad pitch: want {want:.1} have {have:.1} (target y {ty:.0}, the camera's y {:.0})", cm[13]);
+                            }
+                        }
+                        let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(2.0 * std::f32::consts::PI) - std::f32::consts::PI;
+                        let err = wrap(tx.atan2(tz) - fx.atan2(fz)).to_degrees();
+                        // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
+                        let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
+                        pad.raw[2] = (128.0 - dev) as u8;
+                        // (lane aibody12) `AB_PAD_STAND=1`: the player fires from where it stands (behind its cover), never walks
+                        if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 && std::env::var("AB_PAD_STAND").is_err() {
+                            pad.raw[1] = 0;
+                        }
+                        shoot_frames += 1;
+                        // R1 held 8 frames of 20 (the weapon raised by the first press, the round once the aim is within
+                        // func_005DEE90's 0.9)
+                        if err.abs() < 3.0 && shoot_frames % 20 < 8 {
+                            pad.down[10] = true;
+                        }
+                        if shoot_frames % 120 == 0 {
+                            eprintln!("[combat] pad: the nearest enemy at {:.0} units, {err:.1} degrees off", (tx * tx + tz * tz).sqrt());
+                        }
+                    }
+                }
+                if (hold || shoot_pad) && k % 300 == 0 {
+                    let (pl, cb) = (s.combat.as_ref().and_then(|c| c.player), s.combat.as_ref());
+                    eprintln!(
+                        "[ab10] hold frame {k}: rounds {} hits {} deaths {} the player's health {:?} hud_cam {} refused {:?}",
+                        cb.map_or(0, |c| c.rounds),
+                        cb.map_or(0, |c| c.hits),
+                        cb.map_or(0, |c| c.deaths.len()),
+                        pl.and_then(|i| cb?.health_of(i)),
+                        s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()),
+                        p.refused
+                    );
+                }
+                if (hold || shoot_pad) && k % 300 == 0 {
+                    eprintln!(
+                        "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger); SHOTAT pushed {} refused {}",
+                        s.ab.reloads,
+                        s.ab.reloads_not,
+                        s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
+                        s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>(),
+                        s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_pushes),
+                        s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_refused)
+                    );
+                }
+                if full && !popup_up {
+                    let c = cycle % 1600;
+                    cycle += 1;
+                    let tap = |at: u32| c >= at && c < at + 3;
+                    match c {
+                        0..=179 => pad.raw[1] = 0,
+                        180..=299 => {
+                            pad.raw[1] = 0;
+                            pad.raw[0] = 40;
+                        }
+                        _ => {}
+                    }
+                    // crouch (light), prone (hard), up (hard twice)
+                    if tap(320) {
+                        pad.down[6] = true;
+                    }
+                    if tap(420) {
+                        pad.down[6] = true;
+                        pad.pressure = 1.0;
+                    }
+                    if (520..600).contains(&c) {
+                        pad.raw[1] = 60;
+                    }
+                    // (lane pplayer9) one hard press stands a prone SEAL (stance.rs: prone -> stand): the
+                    // second press pplayer8 had here put it prone again; prone again for the zoom (prone
+                    // first person) and up before the swap
+                    if tap(620) || tap(940) || tap(1310) {
+                        pad.down[6] = true;
+                        pad.pressure = 1.0;
+                    }
+                    // a jump (X) while walking
+                    if (800..880).contains(&c) {
+                        pad.raw[1] = 0;
+                    }
+                    if tap(830) {
+                        pad.down[9] = true;
+                    }
+                    // fire (R1) held, then first person, the zoom in twice, out three times
+                    if (900..920).contains(&c) {
                         pad.down[10] = true;
                     }
-                    if shoot_frames % 120 == 0 {
-                        eprintln!("[combat] pad: the nearest enemy at {:.0} units, {err:.1} degrees off", (tx * tx + tz * tz).sqrt());
+                    if tap(960) || tap(1040) || tap(1100) {
+                        pad.down[4] = true;
                     }
-                }
-            }
-            if (hold || shoot_pad) && k % 300 == 0 {
-                let (pl, cb) = (s.combat.as_ref().and_then(|c| c.player), s.combat.as_ref());
-                eprintln!(
-                    "[ab10] hold frame {k}: rounds {} hits {} deaths {} the player's health {:?} hud_cam {} refused {:?}",
-                    cb.map_or(0, |c| c.rounds),
-                    cb.map_or(0, |c| c.hits),
-                    cb.map_or(0, |c| c.deaths.len()),
-                    pl.and_then(|i| cb?.health_of(i)),
-                    s.mz.as_ref().is_some_and(|m| m.hud_cam.is_some()),
-                    p.refused
-                );
-            }
-            if (hold || shoot_pad) && k % 300 == 0 {
-                eprintln!(
-                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger); SHOTAT pushed {} refused {}",
-                    s.ab.reloads,
-                    s.ab.reloads_not,
-                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
-                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>(),
-                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_pushes),
-                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_refused)
-                );
-            }
-            if full && !popup_up {
-                let c = cycle % 1600;
-                cycle += 1;
-                let tap = |at: u32| c >= at && c < at + 3;
-                match c {
-                    0..=179 => pad.raw[1] = 0,
-                    180..=299 => {
-                        pad.raw[1] = 0;
-                        pad.raw[0] = 40;
+                    if (980..1020).contains(&c) {
+                        pad.raw[2] = 170;
                     }
-                    _ => {}
+                    if tap(1160) || tap(1220) || tap(1280) {
+                        pad.down[5] = true;
+                    }
+                    // the hot swap to the pistol (L2) and back (L1)
+                    if tap(1340) {
+                        pad.down[13] = true;
+                    }
+                    if tap(1420) {
+                        pad.down[12] = true;
+                    }
+                    // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
+                    // the look's inversion, X twice (inverted and back), START closes it. (lane pplayer11) up three
+                    // lines before the close: the menu keeps its line between opens (m_sel), so the next cycle's
+                    // downs went on to the abort line (v2's frame 5078)
+                    if tap(1500) || tap(1597) {
+                        pad.down[0] = true;
+                    }
+                    if tap(1514) || tap(1527) || tap(1540) {
+                        pad.down[5] = true;
+                    }
+                    if tap(1550) || tap(1558) {
+                        pad.down[9] = true;
+                    }
+                    if tap(1563) || tap(1576) || tap(1589) {
+                        pad.down[4] = true;
+                    }
+                    let t0 = std::time::Instant::now();
+                    let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
+                    sim_s += t0.elapsed().as_secs_f64();
+                    s.state_dump(&p, k, &mut dump);
+                    // (lane pplayer11) EndMission: the run's last frame, the exit screen after the loop
+                    if let Some(e) = p.exit.take() {
+                        eprintln!("[play] EndMission at frame {k}: the exit screen");
+                        exit_out = Some(e);
+                        last = Some(s.frame_m(&m, &mut t));
+                        break;
+                    }
+                    if shot_every.is_some_and(|e| k % e == 0) {
+                        let (_, w, h, rgba) = s.frame_m(&m, &mut t);
+                        if let Some(d) = shot_dir.as_ref() {
+                            let f = d.join(format!("play_{k:05}.png"));
+                            save_png(&f, w, h, &rgba).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                        }
+                        continue;
+                    }
+                    if k + 1 == n {
+                        last = Some(s.frame_m(&m, &mut t));
+                    } else {
+                        s.frame_only_m(&m, &mut t);
+                        t.n += 1;
+                    }
+                    if k % 60 == 0 {
+                        eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} menu {} pitch {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.player.gate.menustate, p.opts.pitch_factor, p.refused);
+                    }
+                    if p.refused.is_some() {
+                        eprintln!("[play] refused at frame {k}: {:?}", p.refused);
+                        break;
+                    }
+                    continue;
                 }
-                // crouch (light), prone (hard), up (hard twice)
-                if tap(320) {
+                if !shoot_pad && seek.is_none() && !hold {
+                let ph = k * 4 / n.max(1);
+                pad.raw[1] = 0;
+                if ph == 1 {
+                    pad.raw[0] = 40;
+                }
+                if ph == 2 && k % (n / 4).max(1) < 3 {
                     pad.down[6] = true;
                 }
-                if tap(420) {
-                    pad.down[6] = true;
-                    pad.pressure = 1.0;
-                }
-                if (520..600).contains(&c) {
-                    pad.raw[1] = 60;
-                }
-                // (lane pplayer9) one hard press stands a prone SEAL (stance.rs: prone -> stand): the
-                // second press pplayer8 had here put it prone again; prone again for the zoom (prone
-                // first person) and up before the swap
-                if tap(620) || tap(940) || tap(1310) {
-                    pad.down[6] = true;
-                    pad.pressure = 1.0;
-                }
-                // a jump (X) while walking
-                if (800..880).contains(&c) {
-                    pad.raw[1] = 0;
-                }
-                if tap(830) {
-                    pad.down[9] = true;
-                }
-                // fire (R1) held, then first person, the zoom in twice, out three times
-                if (900..920).contains(&c) {
-                    pad.down[10] = true;
-                }
-                if tap(960) || tap(1040) || tap(1100) {
-                    pad.down[4] = true;
-                }
-                if (980..1020).contains(&c) {
-                    pad.raw[2] = 170;
-                }
-                if tap(1160) || tap(1220) || tap(1280) {
-                    pad.down[5] = true;
-                }
-                // the hot swap to the pistol (L2) and back (L1)
-                if tap(1340) {
+                // (lane pplayer2) the hot swap to the pistol (L2) and back (L1) in the last quarter
+                if ph == 3 && k % (n / 4).max(1) < 3 {
                     pad.down[13] = true;
                 }
-                if tap(1420) {
+                if ph == 3 && (k % (n / 4).max(1)).wrapping_sub(40) < 3 {
                     pad.down[12] = true;
                 }
-                // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
-                // the look's inversion, X twice (inverted and back), START closes it. (lane pplayer11) up three
-                // lines before the close: the menu keeps its line between opens (m_sel), so the next cycle's
-                // downs went on to the abort line (v2's frame 5078)
-                if tap(1500) || tap(1597) {
-                    pad.down[0] = true;
+                // (lane pplayer5) the fire button (R1) held a third of a second in the first quarter (the
+                // weapon raised, then the shot once the aim is within func_005DEE90's 0.9), tapped after
+                if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
+                    pad.down[10] = true;
                 }
-                if tap(1514) || tap(1527) || tap(1540) {
-                    pad.down[5] = true;
                 }
-                if tap(1550) || tap(1558) {
-                    pad.down[9] = true;
-                }
-                if tap(1563) || tap(1576) || tap(1589) {
+                // (lane loop) PLAY_ZOOM=FRAME: UP tapped at FRAME (the zoom in: first person) -- a death zoomed
+                if std::env::var("PLAY_ZOOM").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| (f..f + 2).contains(&k)) {
                     pad.down[4] = true;
+                }
+                // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
+                // default, the abort: its question sets mission_abort 1, the exit screen; 1 the restart: 2, the mission again), CROSS, LEFT to
+                // yes, CROSS (each a 2-frame tap)
+                if let Some((f0, line)) = std::env::var("PLAY_ABORT").ok().and_then(|v| {
+                    let mut it = v.split(':');
+                    Some((it.next()?.parse::<u32>().ok()?, it.next().map_or(Some(2), |l| l.parse::<u32>().ok())?))
+                }) && k >= f0
+                {
+                    let c = k - f0;
+                    let tap = |at: u32| (at..at + 2).contains(&c);
+                    if tap(0) {
+                        pad.down[0] = true;
+                    }
+                    for i in 0..line {
+                        if tap(30 + 20 * i) {
+                            pad.down[5] = true;
+                        }
+                    }
+                    let after = 30 + 20 * line + 20;
+                    if tap(after) || tap(after + 40) {
+                        pad.down[9] = true;
+                    }
+                    if tap(after + 20) {
+                        pad.down[3] = true;
+                    }
+                }
+                // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
+                if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
+                    && k + t >= n
+                {
+                    pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
+                    pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
                 }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
                 sim_s += t0.elapsed().as_secs_f64();
                 s.state_dump(&p, k, &mut dump);
-                // (lane pplayer11) EndMission: the run's last frame, the exit screen after the loop
+                // (lane pplayer11) EndMission: as the full pad's
                 if let Some(e) = p.exit.take() {
                     eprintln!("[play] EndMission at frame {k}: the exit screen");
                     exit_out = Some(e);
                     last = Some(s.frame_m(&m, &mut t));
                     break;
                 }
-                if shot_every.is_some_and(|e| k % e == 0) {
+                if p.exit_popped {
+                    eprintln!("[play] EndMission at frame {k}: the restart's valve 2 -- CExitState::Init's theGame.Pop(1) (OnReplayMission's: the mission again)");
+                    last = Some(s.frame_m(&m, &mut t));
+                    break;
+                }
+                if shot_every.is_some_and(|e| k % e == 0 && k + 1 != n) {
                     let (_, w, h, rgba) = s.frame_m(&m, &mut t);
                     if let Some(d) = shot_dir.as_ref() {
                         let f = d.join(format!("play_{k:05}.png"));
@@ -3192,192 +3374,112 @@ fn main() {
                     }
                     continue;
                 }
-                if k + 1 == n {
+                // the window's path (no write-back or read-out, the GS thread waits for the GPU one frame
+                // behind) on every frame but the last, whose picture is read out for --out;
+                // `--sync-all` the old checking path on every frame
+                if k + 1 == n || sync_all {
                     last = Some(s.frame_m(&m, &mut t));
+                    // (lane vujit3) PLAY_MEM_HASH=1: GS memory's FNV-1a hash after each synced frame (`--sync-all`: the
+                    // GPU-side copies and decodes held to SOCOM_GPU_WRITEBACK=1's write-backs frame by frame)
+                    if std::env::var_os("PLAY_MEM_HASH").is_some() {
+                        let h = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+                        eprintln!("[play] mem {k} {h:016x}");
+                    }
                 } else {
                     s.frame_only_m(&m, &mut t);
+                    let g = s.gpu.clone();
+                    s.pipe.after_gs(Box::new(move |_| {
+                        let t0 = std::time::Instant::now();
+                        let mut g = g.lock().unwrap();
+                        g.flush();
+                        let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                        SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }));
                     t.n += 1;
                 }
-                if k % 60 == 0 {
-                    eprintln!("[play] frame {k}: pos {:?} state {} item {} zoom {} view {:?} menu {} pitch {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.zoom.state, p.cam_mode(), p.player.gate.menustate, p.opts.pitch_factor, p.refused);
+                if std::env::var("PLAY_KIT_DBG").is_ok() {
+                    let kit = &p.player.body.kit;
+                    let (d, g) = (p.player.aim.dir, p.player.aim.goal);
+                    eprintln!(
+                        "[play] kit {k}: fire btn {} trigger {} waiting {} delay {} shots {} aim valid {} dot {} m258 {} ws {:?}",
+                        kit.fire, kit.trigger, kit.waiting_to_fire, kit.fire_delay, kit.shots, p.player.aim.point_valid,
+                        d[0] * g[0] + d[1] * g[1] + d[2] * g[2], p.player.m258, kit.wep.as_ref().map(|w| w.state)
+                    );
                 }
-                if p.refused.is_some() {
-                    eprintln!("[play] refused at frame {k}: {:?}", p.refused);
-                    break;
+                if k % 60 == 0 || k % 60 == 30 {
+                    eprintln!("[play] frame {k}: pos {:?} state {} item {} menu {} controllers {} camera held {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.gate.menustate, p.ctrl_switch, p.cam_controlled, p.refused);
                 }
-                continue;
             }
-            if !shoot_pad && seek.is_none() && !hold {
-            let ph = k * 4 / n.max(1);
-            pad.raw[1] = 0;
-            if ph == 1 {
-                pad.raw[0] = 40;
-            }
-            if ph == 2 && k % (n / 4).max(1) < 3 {
-                pad.down[6] = true;
-            }
-            // (lane pplayer2) the hot swap to the pistol (L2) and back (L1) in the last quarter
-            if ph == 3 && k % (n / 4).max(1) < 3 {
-                pad.down[13] = true;
-            }
-            if ph == 3 && (k % (n / 4).max(1)).wrapping_sub(40) < 3 {
-                pad.down[12] = true;
-            }
-            // (lane pplayer5) the fire button (R1) held a third of a second in the first quarter (the
-            // weapon raised, then the shot once the aim is within func_005DEE90's 0.9), tapped after
-            if ph == 0 && (k % (n / 4).max(1) * 12 / (n / 4).max(1) == 2 || k % (n / 4).max(1) * 12 / (n / 4).max(1) == 9) {
-                pad.down[10] = true;
-            }
-            }
-            // (lane loop) PLAY_ZOOM=FRAME: UP tapped at FRAME (the zoom in: first person) -- a death zoomed
-            if std::env::var("PLAY_ZOOM").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| (f..f + 2).contains(&k)) {
-                pad.down[4] = true;
-            }
-            // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
-            // default, the abort: its question sets mission_abort 1, the exit screen; 1 the restart: 2, the mission again), CROSS, LEFT to
-            // yes, CROSS (each a 2-frame tap)
-            if let Some((f0, line)) = std::env::var("PLAY_ABORT").ok().and_then(|v| {
-                let mut it = v.split(':');
-                Some((it.next()?.parse::<u32>().ok()?, it.next().map_or(Some(2), |l| l.parse::<u32>().ok())?))
-            }) && k >= f0
+            s.pipe.settle();
+            let wall = w0.elapsed().as_secs_f64();
+            eprintln!(
+                "[play] {n} frames in {wall:.2} s ({:.1} fps); the simulation {:.2} ms a frame; {} ticks; at {:?}; refused {:?}",
+                n as f64 / wall,
+                1000.0 * sim_s / n as f64,
+                p.ticks,
+                p.player.pos,
+                p.refused
+            );
             {
-                let c = k - f0;
-                let tap = |at: u32| (at..at + 2).contains(&c);
-                if tap(0) {
-                    pad.down[0] = true;
-                }
-                for i in 0..line {
-                    if tap(30 + 20 * i) {
-                        pad.down[5] = true;
-                    }
-                }
-                let after = 30 + 20 * line + 20;
-                if tap(after) || tap(after + 40) {
-                    pad.down[9] = true;
-                }
-                if tap(after + 20) {
-                    pad.down[3] = true;
-                }
-            }
-            // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
-            if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
-                && k + t >= n
-            {
-                pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
-                pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-            }
-            let t0 = std::time::Instant::now();
-            let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
-            sim_s += t0.elapsed().as_secs_f64();
-            s.state_dump(&p, k, &mut dump);
-            // (lane pplayer11) EndMission: as the full pad's
-            if let Some(e) = p.exit.take() {
-                eprintln!("[play] EndMission at frame {k}: the exit screen");
-                exit_out = Some(e);
-                last = Some(s.frame_m(&m, &mut t));
-                break;
-            }
-            if p.exit_popped {
-                eprintln!("[play] EndMission at frame {k}: the restart's valve 2 -- CExitState::Init's theGame.Pop(1) (OnReplayMission's: the mission again) -- refused: the replay is not written headless");
-                last = Some(s.frame_m(&m, &mut t));
-                break;
-            }
-            if shot_every.is_some_and(|e| k % e == 0 && k + 1 != n) {
-                let (_, w, h, rgba) = s.frame_m(&m, &mut t);
-                if let Some(d) = shot_dir.as_ref() {
-                    let f = d.join(format!("play_{k:05}.png"));
-                    save_png(&f, w, h, &rgba).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
-                }
-                continue;
-            }
-            // the window's path (no write-back or read-out, the GS thread waits for the GPU one frame
-            // behind) on every frame but the last, whose picture is read out for --out;
-            // `--sync-all` the old checking path on every frame
-            if k + 1 == n || sync_all {
-                last = Some(s.frame_m(&m, &mut t));
-                // (lane vujit3) PLAY_MEM_HASH=1: GS memory's FNV-1a hash after each synced frame (`--sync-all`: the
-                // GPU-side copies and decodes held to SOCOM_GPU_WRITEBACK=1's write-backs frame by frame)
-                if std::env::var_os("PLAY_MEM_HASH").is_some() {
-                    let h = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-                    eprintln!("[play] mem {k} {h:016x}");
-                }
-            } else {
-                s.frame_only_m(&m, &mut t);
-                let g = s.gpu.clone();
-                s.pipe.after_gs(Box::new(move |_| {
-                    let t0 = std::time::Instant::now();
-                    let mut g = g.lock().unwrap();
-                    g.flush();
-                    let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
-                    SYNC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }));
-                t.n += 1;
-            }
-            if std::env::var("PLAY_KIT_DBG").is_ok() {
                 let kit = &p.player.body.kit;
-                let (d, g) = (p.player.aim.dir, p.player.aim.goal);
                 eprintln!(
-                    "[play] kit {k}: fire btn {} trigger {} waiting {} delay {} shots {} aim valid {} dot {} m258 {} ws {:?}",
-                    kit.fire, kit.trigger, kit.waiting_to_fire, kit.fire_delay, kit.shots, p.player.aim.point_valid,
-                    d[0] * g[0] + d[1] * g[1] + d[2] * g[2], p.player.m258, kit.wep.as_ref().map(|w| w.state)
+                    "[play] the kit: {} shots fired (rounds {:?} in the current magazine), the recoil {:?}; STAND-IN: the player's targets none seen (m_targetSum 0, the assist none: the AI's sense not computed)",
+                    kit.shots,
+                    kit.reloads.get(kit.selected.max(0) as usize).and_then(|r| r.get(kit.cur_mag.get(kit.selected.max(0) as usize).copied().unwrap_or(0).max(0) as usize)),
+                    kit.recoil
                 );
             }
-            if k % 60 == 0 || k % 60 == 30 {
-                eprintln!("[play] frame {k}: pos {:?} state {} item {} menu {} controllers {} camera held {} refused {:?}", p.player.pos, p.player.body.stack.state, p.player.body.item, p.player.gate.menustate, p.ctrl_switch, p.cam_controlled, p.refused);
-            }
-        }
-        s.pipe.settle();
-        let wall = w0.elapsed().as_secs_f64();
-        eprintln!(
-            "[play] {n} frames in {wall:.2} s ({:.1} fps); the simulation {:.2} ms a frame; {} ticks; at {:?}; refused {:?}",
-            n as f64 / wall,
-            1000.0 * sim_s / n as f64,
-            p.ticks,
-            p.player.pos,
-            p.refused
-        );
-        {
-            let kit = &p.player.body.kit;
-            eprintln!(
-                "[play] the kit: {} shots fired (rounds {:?} in the current magazine), the recoil {:?}; STAND-IN: the player's targets none seen (m_targetSum 0, the assist none: the AI's sense not computed)",
-                kit.shots,
-                kit.reloads.get(kit.selected.max(0) as usize).and_then(|r| r.get(kit.cur_mag.get(kit.selected.max(0) as usize).copied().unwrap_or(0).max(0) as usize)),
-                kit.recoil
-            );
-        }
-        eprintln!("[play] m_inside (PLAYER_INDOORS) {:?}, m_1344 {:?}", p.player.inside, p.player.m_1344);
-        eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
-        s.world_report();
-        print_times(&t, wall);
-        eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
-        if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
-            // --out FILE.png, or a directory: play_<map>.png in it
-            let mut p = PathBuf::from(out);
-            if p.is_dir() {
-                p = p.join(format!("play_{map}.png"));
-            }
-            save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("--out {}: {e}", p.display()));
-            eprintln!("[play] {}", p.display());
-        }
-        // (lane pplayer11) the exit screen headless: CExitState on the mission's numbers, its script, then the menus
-        // CloseAndSwitch names (the valves carried), a few seconds of them
-        if let Some((stats, career, success)) = exit_out {
-            let out = shot_dir.clone().unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
-            let script = pos("--exit-script").and_then(|i| args.get(i + 1)).map_or("wait 4 shot tap cross wait 4", |v| v.as_str());
-            let r = fe::FrontEnd::exit(&iso_path, &deploy_valves.borrow(), &stats, &career, success).and_then(|mut f| {
-                let o = fe::run_script(&mut f, script, &out, "_exit")?;
-                eprintln!("[fe] the exit screen ended: {o:?}");
-                if let ui::fe::Outcome::CloseAndSwitch(screen) = o {
-                    let valves = f.fe.z.valves.clone();
-                    let start = String::from_utf8_lossy(&screen).into_owned();
-                    let mut m = fe::FrontEnd::new_with(&iso_path, false, &start, &mut |x| fe::carry_valves(x, &valves))?;
-                    let o = fe::run_script(&mut m, "wait 3", &out, "_menu")?;
-                    eprintln!("[fe] the menus again on {start}: {o:?}, screen {}", m.screen_name());
+            eprintln!("[play] m_inside (PLAYER_INDOORS) {:?}, m_1344 {:?}", p.player.inside, p.player.m_1344);
+            eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
+            s.world_report();
+            print_times(&t, wall);
+            eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
+            if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
+                // --out FILE.png, or a directory: play_<map>.png in it
+                let mut p = PathBuf::from(out);
+                if p.is_dir() {
+                    p = p.join(format!("play_{map}.png"));
                 }
-                Ok(())
-            });
-            if let Err(e) = r {
-                eprintln!("[fe] the exit screen: {e}");
+                save_png(&p, w, h, &rgba).unwrap_or_else(|e| panic!("--out {}: {e}", p.display()));
+                eprintln!("[play] {}", p.display());
+            }
+            // (lane pplayer11) the exit screen headless: CExitState on the mission's numbers, its script, then the menus
+            // CloseAndSwitch names (the valves carried), a few seconds of them
+            let mut again = p.exit_popped;
+            if let Some((stats, career, success)) = exit_out {
+                let out = shot_dir.clone().unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".cache/socom-fe/rust"));
+                let script = pos("--exit-script").and_then(|i| args.get(i + 1)).map_or("wait 4 shot tap cross wait 4", |v| v.as_str());
+                let r = fe::FrontEnd::exit(&iso_path, &deploy_valves.borrow(), &stats, &career, success).and_then(|mut f| {
+                    let o = fe::run_script(&mut f, script, &out, &format!("_exit{round}"))?;
+                    eprintln!("[fe] the exit screen ended: {o:?}");
+                    again = o == ui::fe::Outcome::Replay;
+                    if let ui::fe::Outcome::CloseAndSwitch(screen) = o {
+                        let valves = f.fe.z.valves.clone();
+                        let start = String::from_utf8_lossy(&screen).into_owned();
+                        let mut m = fe::FrontEnd::new_with(&iso_path, false, &start, &mut |x| fe::carry_valves(x, &valves))?;
+                        let o = fe::run_script(&mut m, "wait 3", &out, "_menu")?;
+                        eprintln!("[fe] the menus again on {start}: {o:?}, screen {}", m.screen_name());
+                    }
+                    Ok(())
+                });
+                if let Err(e) = r {
+                    eprintln!("[fe] the exit screen: {e}");
+                }
+            }
+            if !again || round >= max_replays {
+                break;
+            }
+            round += 1;
+            s.pipe.settle();
+            s = s.renewed(&iso_path, s.replay_state()).unwrap_or_else(|e| panic!("[play] the mission again: {e}"));
+            if let Some((_, l)) = &fe_deploy {
+                s.from_menus = true;
+                s.deploy_loadout = l.clone();
+            }
+            eprintln!("[play] round {round}: the mission again (CCoreState::OnPop(1)), the stream at {:?}", s.replay.as_ref().map(|r| r.rand));
+            if let Some(r) = s.replay.as_ref() {
+                let v: Vec<String> = r.valves.iter().map(|v| format!("{}={}:{}", String::from_utf8_lossy(&v.name), v.value, v.ty)).collect();
+                eprintln!("[play] round {round}: the valves carried {}", v.join(" "));
             }
         }
         return;
@@ -3449,6 +3551,13 @@ fn main() {
     }));
     let play = if fe_play { Some(PathBuf::new()) } else { play };
     window::run(iso_path, map, grey, texmgr, (front_end && play.is_none()) || fe_play, play, play_mission);
+}
+
+/// (lane loop2) What a replay's start carries over (`Scene::replay_state`).
+#[derive(Clone)]
+struct Replay {
+    rand: u64,
+    valves: Vec<ui::exec::Valve>,
 }
 
 /// (lane ai31) CExitState::Init's numbers: hudobjectives.rdr's HUD_OBJECTIVES (CMission's LoadObjectiveCams) (each NAMEd one: VALVE, DISPLAY_VALVE,
@@ -3559,7 +3668,8 @@ mod window {
     /// write-back rounds it (floor(+1e-3), clamped) -- the picture `sync` + read-out would give.
     const BLIT: &str = r#"
 @group(0) @binding(0) var img: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> rect: vec4<u32>;
+struct R { r: vec4<u32>, fade: vec4<u32> };
+@group(0) @binding(1) var<uniform> u: R;
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let x = f32((i << 1u) & 2u);
@@ -3570,9 +3680,15 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let rect = u.r;
     let p = vec2<u32>(min(v.uv * vec2<f32>(rect.zw), vec2<f32>(rect.zw) - 1.0)) + rect.xy;
     let c = textureLoad(img, vec2<i32>(p), 0);
-    return vec4<f32>(clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, 1.0);
+    let px = clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0));
+    // the CRTC's merge (zVid_Swap with zvid_fade's alpha under 255: PMODE ALP << 8 | 0xE1 -- circuit 1 blended with
+    // BGCOLOR by ALP); 255: the picture alone
+    let a = f32(u.fade.x) / 255.0;
+    let bg = vec3<f32>(f32(u.fade.y), f32(u.fade.z), f32(u.fade.w));
+    return vec4<f32>(floor(px * a + bg * (1.0 - a)) / 255.0, 1.0);
 }
 "#;
 
@@ -3719,7 +3835,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             let changed = f.fe.screens.len() != screens;
             if let Some((r, _)) = f.picture() {
                 let scene = self.scene.as_ref().unwrap();
-                present(&mut self.gfx.as_ref().unwrap().lock().unwrap(), &mut scene.gpu.lock().unwrap(), &f.pipe.gs.mem, r);
+                present(&mut self.gfx.as_ref().unwrap().lock().unwrap(), &mut scene.gpu.lock().unwrap(), &f.pipe.gs.mem, r, NO_FADE);
             }
             match out {
                 ui::fe::Outcome::Continue => {}
@@ -3756,7 +3872,10 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     let start = String::from_utf8_lossy(&screen).into_owned();
                     eprintln!("[fe] CloseAndSwitch: the menus on {start}");
                     match fe::FrontEnd::new_with(&self.iso, false, &start, &mut |f| fe::carry_valves(f, &valves)) {
-                        Ok(f) => self.fe = Some(f),
+                        Ok(mut f) => {
+                            on_gpu(&mut f, &self.scene.as_ref().unwrap().gpu);
+                            self.fe = Some(f);
+                        }
                         Err(e) => {
                             eprintln!("[fe] the menus: {e}");
                             self.fe = None;
@@ -3766,20 +3885,8 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 ui::fe::Outcome::Replay if self.deployed.is_some() && self.play_seed.is_some() => {
                     self.fe_valves = self.fe.as_ref().unwrap().fe.z.valves.clone();
                     self.fe = None;
-                    let (map, loadout) = self.deployed.clone().unwrap();
-                    eprintln!("[fe] ReplayMission: {map}");
-                    let s = self.scene.as_mut().unwrap();
-                    s.from_menus = true;
-                    match s.load(&map) {
-                        Ok(c) => self.cam = c,
-                        Err(e) => eprintln!("{map}: {e}"),
-                    }
-                    s.deploy_loadout = loadout;
-                    match s.start_play(self.play_seed.as_ref().unwrap(), self.play_mission) {
-                        Ok(p) => self.play = Some(p),
-                        Err(e) => eprintln!("[play] not started: {e}"),
-                    }
-                    s.from_menus = false;
+                    eprintln!("[fe] ReplayMission: theGame.Pop(1) -- CCoreState::OnPop(1)");
+                    self.replay();
                 }
                 o => {
                     eprintln!("[fe] the front end ended: {o:?}");
@@ -3798,6 +3905,39 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             self.window.as_ref().unwrap().request_redraw();
         }
 
+        /// (lane loop2) The mission played again (CCoreState::OnPop(1): ReOpen_Load, OnMissionStart, the camera on the
+        /// player, the HUD again): DEPLOY's map and loadout, the stream and the valves where the mission left them
+        /// (`Scene::replay_state`). The world is loaded again from the disc where the game keeps it (its load is
+        /// the same each time: said, not held to a record).
+        fn replay(&mut self) {
+            let (map, loadout) = self.deployed.clone().unwrap();
+            let old = self.scene.as_mut().unwrap();
+            old.pipe.settle();
+            match old.renewed(&self.iso, old.replay_state()) {
+                Ok(n) => self.scene = Some(n),
+                Err(e) => {
+                    eprintln!("[play] the mission again: {e}");
+                    return;
+                }
+            }
+            let s = self.scene.as_mut().unwrap();
+            eprintln!("[play] the mission again: {map}, the stream at {:?}", s.replay.as_ref().map(|r| r.rand));
+            s.from_menus = true;
+            match s.load(&map) {
+                Ok(c) => self.cam = c,
+                Err(e) => eprintln!("{map}: {e}"),
+            }
+            s.deploy_loadout = loadout;
+            match s.start_play(self.play_seed.as_ref().unwrap(), self.play_mission) {
+                Ok(p) => self.play = Some(p),
+                Err(e) => eprintln!("[play] not started: {e}"),
+            }
+            s.from_menus = false;
+            s.replay = None;
+            let t = self.title();
+            self.window.as_ref().unwrap().set_title(&t);
+        }
+
         fn redraw(&mut self) {
             let now = std::time::Instant::now();
             let dt = (now - self.last).as_secs_f32().min(0.25);
@@ -3814,13 +3954,23 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 if let Some((stats, career, success)) = p.exit.take() {
                     eprintln!("[play] EndMission: the exit screen");
                     match fe::FrontEnd::exit(&self.iso, &self.fe_valves, &stats, &career, success) {
-                        Ok(f) => {
+                        Ok(mut f) => {
+                            // (the mission's frames in flight on the GS thread first: their present would follow)
+                            scene.pipe.settle();
+                            on_gpu(&mut f, &scene.gpu);
                             self.fe = Some(f);
                             self.window.as_ref().unwrap().request_redraw();
                             return;
                         }
                         Err(e) => eprintln!("[play] the exit screen: {e}"),
                     }
+                }
+                // (lane loop2) the pause menu's restart: CExitState::Init's Pop(1) on the valve 2 -- no exit screen
+                if p.exit_popped && self.deployed.is_some() && self.play_seed.is_some() {
+                    scene.pipe.settle();
+                    self.replay();
+                    self.window.as_ref().unwrap().request_redraw();
+                    return;
                 }
                 self.play = Some(p);
                 scene.frame_only_m(&m, &mut self.times);
@@ -3845,9 +3995,12 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 // shown from the GS thread once it has drawn the frame (this thread goes on to
                 // the next frame's packets meanwhile)
                 let (gfx, gpu) = (self.gfx.clone().unwrap(), scene.gpu.clone());
+                // (lane loop2) CCoreState::Tick's CVideo::Fade(m_c8 * m_c4, 0, 0, 0) while the mission is not running
+                // (the abort's second): zvid_fade's alpha (unsigned)(255 t)
+                let fade = self.play.as_ref().filter(|p| p.mission_state != 1).map_or(NO_FADE, |p| [0, 0, 0, (255.0 * p.core_fade.max(0.0)) as u32]);
                 scene.pipe.after_gs(Box::new(move |gs| {
                     let t0 = std::time::Instant::now();
-                    present(&mut gfx.lock().unwrap(), &mut gpu.lock().unwrap(), &gs.mem, r);
+                    present(&mut gfx.lock().unwrap(), &mut gpu.lock().unwrap(), &gs.mem, r, fade);
                     PRESENT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }));
             }
@@ -3863,15 +4016,26 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
+    /// The front end's GS drawn on the GPU back end, as the map's is (the present shows the GPU's buffer; memory's
+    /// read-out where it holds none). (lane loop2) EVERY front end the window makes -- the first, the exit screen's
+    /// and the menus CloseAndSwitch opens: the later two drew into their own memory (the soft rasteriser) while the
+    /// present took the GPU's buffer at the same FBP -- the mission's last frame, shown on after EndMission.
+    fn on_gpu(f: &mut fe::FrontEnd, gpu: &Arc<Mutex<render::GpuGs>>) {
+        let g = gpu.clone();
+        f.pipe.gs.rasterize = false;
+        f.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+            g.lock().unwrap().kick(mem, clut, kind, ctx, v);
+        }));
+    }
+
     /// The displayed buffer `r` into the window: the GPU's buffer when it holds the picture, else
     /// memory's read-out (the same values).
-    fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect) {
-        let direct = gpu
-            .drawn_color(r.fbp, r.fbw, r.psm)
-            .map(|(t, _)| t.create_view(&Default::default()));
+    /// `fade`: zvid_fade (CVideo::Fade's r, g, b and 255 t), [0, 0, 0, 255] for none.
+    fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect, fade: [u32; 4]) {
+        let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
         let view = match direct {
             Some(v) => {
-                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h, fade[3], fade[0], fade[1], fade[2]]));
                 v
             }
             None => {
@@ -3909,7 +4073,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         depth_or_array_layers: 1,
                     },
                 );
-                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h, fade[3], fade[0], fade[1], fade[2]]));
                 tex.create_view(&Default::default())
             }
         };
@@ -3958,6 +4122,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([enc.finish()]);
+        if GRAB.swap(false, Ordering::Relaxed) && gfx.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            let (w, h) = (gfx.config.width, gfx.config.height);
+            let px = gpu.readback(&frame.texture, wgpu::TextureAspect::All, w, 4, 0, h);
+            let bgra = matches!(gfx.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+            let rgba: Vec<u8> = px.chunks(4).flat_map(|c| if bgra { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] }).collect();
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            let p = shots_dir().join(format!("window_{}_{:03}.png", t.as_secs(), t.subsec_millis()));
+            match save_png(&p, w, h, &rgba) {
+                Ok(()) => eprintln!("[window] wrote {} (the surface as presented)", p.display()),
+                Err(e) => eprintln!("[window] {e}"),
+            }
+        }
         gpu.queue.present(frame);
     }
 
@@ -3993,7 +4169,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             let caps = surface.get_capabilities(&gpu.adapter);
             let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
             let config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC),
                 format,
                 width: size.width.max(1),
                 height: size.height.max(1),
@@ -4061,7 +4237,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             });
             let rect = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rect"),
-                size: 16,
+                size: 32,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -4076,13 +4252,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 }
             }
             if let Some(f) = self.fe.as_mut() {
-                // the front end's GS draws on the GPU back end, as the map's does (the present shows
-                // the GPU's buffer; memory's read-out where it holds none)
-                let g = scene.gpu.clone();
-                f.pipe.gs.rasterize = false;
-                f.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
-                    g.lock().unwrap().kick(mem, clut, kind, ctx, v);
-                }));
+                on_gpu(f, &scene.gpu);
             }
             eprintln!("{} on {}", self.map, scene.gpu.lock().unwrap().adapter_name);
             self.scene = Some(scene);
@@ -4117,6 +4287,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         if !event.repeat {
                             match k {
                                 KeyCode::Escape => el.exit(),
+                                KeyCode::F11 => GRAB.store(true, Ordering::Relaxed),
                                 _ if self.fe.is_some() => {}
                                 KeyCode::BracketLeft => self.switch(-1),
                                 KeyCode::BracketRight => self.switch(1),

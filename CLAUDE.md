@@ -418,6 +418,24 @@ that cannot fail will lie).
     frames; `VU1_DUMP=path` adds micro memory and per-pair counts (a coverage run: not compiled, slower);
     `VU1_SPEC=1` runs each launch a launch early and compares (the question a second VU1 worker turns on).
     Programs are keyed by the start pair (an MSCNT continuation by the pair it resumes at: M51's pair 873).
+  - (lane vujit5) **VU1's launches are not independent: a second worker running them ahead does not pay.**
+    `Vu1::run_tracked` + `Track` (core/track.rs) give a launch's exact read-before-write set (memory by the word in
+    the compiled handlers, registers by each plan's static summary, the flags and CLIP's shift by what the run
+    read) and `valid`/`commit` lay a run made on a guessed start over the truth; the fuzz
+    (`tracked_runs_commit_only_what_they_read`, with planted controls) and `VU_BENCH_TRACKED=1` (every recorded
+    launch from its exact start: 131,275 committed and equal) hold them. Measured on M51 `--play`
+    (`VU1_SPEC=1|frame`): from the launch before's start 0 of ~2,500 launches a frame commit (the pc-0 dispatches
+    set VIs the pair-873 renderer reads); from the chain before's (a chain: the pc-0/1656 launches and the 873 one
+    after) 0 of ~330 (vi9, vi11, vf1-4, and quadwords 40-130 / 424 / 720 the chain before left); from the frame
+    before's start, ~1% of a frame's pairs run before the first refusal (quadwords 240-279, read early in every
+    frame, written by the frame before). Value-predicting those is the only way on; don't build the pool first.
+    A guessed start's run must have `step_limit` set (one went 2 M pairs) -- and a real 873 launch can exceed 30 k.
+  - (lane vujit5) The per-launch cost: `Plans::entry` keeps each launch start pc's plan for the empty Sig (no
+    `get` or Sig compare), `Sig`'s eq is by hand (the slice compare was a memcmp call), and the 1 KB `ready`
+    array is zeroed only after a run stepped pairs (`ready_dirty`: the compiled blocks never write it; the flag
+    instances and the VI history are read only below their counts). `vu --example tiny`: 686 -> 434
+    instructions a 4-pair launch (callgrind). valgrind ignores the MXCSR: under callgrind the bench's "wrong"
+    counts are valgrind's rounding, not the interpreter's -- count instructions there, check results natively.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

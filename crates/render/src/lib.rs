@@ -836,7 +836,7 @@ impl GpuGs {
     }
 
     /// Rows `y0..y0 + rows` of a texture `w` wide, `bpp` bytes a texel, read back (in order, packed).
-    fn readback(&self, tex: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, bpp: u32, y0: u32, rows: u32) -> Vec<u8> {
+    pub fn readback(&self, tex: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, bpp: u32, y0: u32, rows: u32) -> Vec<u8> {
         let row = (w * bpp).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),

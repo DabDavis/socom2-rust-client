@@ -84,17 +84,19 @@ pub fn wrap(text: &[u8], font: &Font, scale: f32, width: f32) -> (Vec<Vec<u8>>, 
     (lines, true)
 }
 
-/// A CHudBrightText: `Load(size, text, font, x, y, centred)` after its constructor's SetTrans(80).
-fn bright(size: f32, text: &[u8], font: &Font, x: f32, y: f32, centred: bool) -> crate::hud::Text {
+/// A CHudBrightText: `Load(size, text, font, x, y, translate)` after its constructor's SetTrans(80) -- `text` as the
+/// caller translated it (the tables' GetScale/GetOffset not modelled: the string tables carry none here).
+fn bright(size: f32, text: &[u8], font: &Font, x: f32, y: f32) -> crate::hud::Text {
     let mut s = Str::load(size, text, font, x, y);
     s.color[3] = 80.0;
-    s.centered = centred;
     s.update_pos(font);
     crate::hud::Text { on: true, s }
 }
 
 /// The open pop-up's leaves in CHudPopups::Draw's order; `text` the message's translated text, `prompt` the
-/// common block's PromptText as read (the game loads it untranslated). Whether the wrap held (false: a word
+/// common block's PromptText TRANSLATED (lane loop2: hud_scorepopup.cpp's `prompt->Load(textSize, ptext, font, textx,
+/// texty, true)` -- C2DString::Load's last argument is `translate`, not a centring: the lines pass false, the prompt
+/// true; read as "centred" the prompt drew `_60000_PRESS_TO_CONTINUE_MSG` raw, centred on its x). Whether the wrap held (false: a word
 /// wider than the window -- the game keeps the lines before it).
 pub fn leaves(m: &crate::popup::Message, c: &crate::popup::Common, text: &[u8], prompt: &[u8], font: &Font, face: &str, out: &mut Vec<Leaf>) -> bool {
     let probe = m.layout(c, 0);
@@ -110,8 +112,8 @@ pub fn leaves(m: &crate::popup::Message, c: &crate::popup::Common, text: &[u8], 
     out.push(plain(l.frame, l.frame_color, l.frame_trans).leaf());
     out.push(plain(l.bg, l.bg_color, l.bg_trans).leaf());
     for (line, y) in lines.iter().zip(&l.line_y) {
-        out.push(bright(l.text_size, line, font, l.text_x, *y, false).leaf(face));
+        out.push(bright(l.text_size, line, font, l.text_x, *y).leaf(face));
     }
-    out.push(bright(l.text_size, prompt, font, l.text_x, l.prompt_y, true).leaf(face));
+    out.push(bright(l.text_size, prompt, font, l.text_x, l.prompt_y).leaf(face));
     ok
 }

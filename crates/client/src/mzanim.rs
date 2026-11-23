@@ -3428,11 +3428,24 @@ impl Mission {
         tree: &mut Node,
         assets: &mut gamez::world::Assets,
     ) -> Mission {
+        let typed: Vec<ui::exec::Valve> = valves.iter().map(|(n, v)| ui::exec::Valve { name: n.as_bytes().to_vec(), value: *v as u16, ty: 2 }).collect();
+        Self::new_typed(mzanim, czanim, &typed, tree, assets)
+    }
+
+    /// (lane loop2) `new` over valves that keep their types: a replay's (CMission::ReOpen_Load's CValve::Reset keeps
+    /// the PERM and PERSIST valves, their values as they stood, under the mission's Creates).
+    pub fn new_typed(
+        mzanim: &[ui::zanim::Set],
+        czanim: &[ui::zanim::Set],
+        valves: &[ui::exec::Valve],
+        tree: &mut Node,
+        assets: &mut gamez::world::Assets,
+    ) -> Mission {
         let mut z = Zanim::new();
         z.trace = Some(vec![]);
-        for (n, v) in valves {
-            let i = z.valve_create(n.as_bytes(), 2);
-            z.set_valve(i, *v);
+        for v in valves {
+            let i = z.valve_create(&v.name, v.ty);
+            z.set_valve(i, v.value as i16 as i32);
         }
         let mut names = std::collections::HashSet::new();
         for sets in [mzanim, czanim] {

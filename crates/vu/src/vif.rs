@@ -232,6 +232,11 @@ impl Vif1 {
                     m = 1; // a filling write with no data: ROW
                 }
                 let mode = if upk == 15 { 0 } else { self.mode };
+                if m != 3
+                    && let Some(l) = vu.wlog.as_mut()
+                {
+                    l.push((((dst + f) >> 2) as u16, 1 << ((dst + f) & 3)));
+                }
                 let slot = &mut vu.mem[dst + f];
                 match m {
                     0 => match mode {
@@ -303,6 +308,9 @@ impl Vif1 {
                 _ => e,
             };
             vu.mem[dst..dst + 4].copy_from_slice(&d);
+            if let Some(l) = vu.wlog.as_mut() {
+                l.push(((dst >> 2) as u16, 15));
+            }
             addr = addr.wrapping_add(1);
             cl += 1;
             src += step;

@@ -341,7 +341,8 @@ impl Hud {
             && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
         {
             let text = client::popup::Popups::text(&self.tables, &m.text_id);
-            let prompt = pp.common.prompt.clone().unwrap_or_default();
+            // (lane loop2) the prompt translated (its Load's `true`)
+            let prompt = ui::menu::translate(&self.tables, &pp.common.prompt.clone().unwrap_or_default());
             if !client::hudpopup::leaves(m, &pp.common, &text, &prompt, &font, "font_text_01", &mut leaves) && self.said.insert("popup") {
                 eprintln!("[hud] said: a pop-up's word wider than its window (SkbWrapText's false): the lines before it drawn");
             }
