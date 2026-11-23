@@ -343,3 +343,10 @@ fn check(inw: bool, g: u32, s: u32, t: u32) -> Result<(), Refusal> {
     }
     Ok(())
 }
+
+impl Track {
+    /// A word written from outside the run (VIF1 between two launches of a tracked segment), by its index.
+    pub fn mwrite_word(&mut self, i: usize) {
+        self.mwrite(i >> 2, 1 << (i & 3));
+    }
+}

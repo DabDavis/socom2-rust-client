@@ -808,6 +808,9 @@ pub struct Vu1 {
     /// If set, each instruction pair's executions are counted here (2048 entries): coverage.
     pub coverage: Option<Vec<u64>>,
     r: Timing,
+    /// (lane vujit5) `r.ready` written since it was last zeroed (a run stepped pairs): a run through the
+    /// compiled blocks alone never writes it, so the next launch's reset leaves its 1 KB alone
+    ready_dirty: bool,
     dec: Vec<Op>,
     plans: Plans,
 }
@@ -2557,6 +2560,7 @@ impl Vu1 {
             model: Model::default(),
             coverage: None,
             r: Timing::default(),
+            ready_dirty: false,
             dec: vec![Op::default(); MICROP],
             plans: Plans::new(),
         }
@@ -2581,6 +2585,11 @@ impl Vu1 {
     /// run otherwise does, once per block: for a launch of a few pairs, as much as running them).
     pub fn set_micro_trusted(&mut self, on: bool) {
         self.plans.trusted = on;
+    }
+
+    /// Whether [`Vu1::set_micro_trusted`] is on.
+    pub fn plans_trusted(&self) -> bool {
+        self.plans.trusted
     }
 
     /// The decoded pairs dropped (they are also checked against their words at every step), e.g.
@@ -2634,6 +2643,7 @@ impl Vu1 {
             model,
             coverage,
             r,
+            ready_dirty,
             dec,
             plans,
         } = self;
@@ -2642,13 +2652,24 @@ impl Vu1 {
         let dec: &mut [Op; MICROP] = dec.as_mut_slice().try_into().expect("the decode cache");
         let model = *model;
         plans.ready_for(model.vf_latency, model.plan_fault);
-        *r = Timing {
-            q_next: state.q,
-            p_next: state.p,
-            mac0: state.mac,
-            clip0: state.clip,
-            ..Default::default()
-        };
+        if *ready_dirty {
+            r.ready = [0; 256];
+            *ready_dirty = false;
+        }
+        // the rest afresh (the flag instances and the VI history are read only below their counts)
+        r.cycle = 0;
+        r.t = 0;
+        r.qp = 0;
+        r.pp = 0;
+        r.q_next = state.q;
+        r.p_next = state.p;
+        r.nmac = 0;
+        r.nclip = 0;
+        r.mac0 = state.mac;
+        r.clip0 = state.clip;
+        r.hhead = 0;
+        r.hbase = 0;
+        r.was_branch = false;
         let mut kicks = Vec::new();
         let mut pc = (pc as usize & (MICROP - 1)) as i32;
         let mut steps = 0u32;
@@ -2806,6 +2827,7 @@ impl Vu1 {
             }
 
             // ---- by pairs, the port's loop, to the next block start ----
+            *ready_dirty = true;
             if let Some(k) = trk.as_deref_mut() {
                 k.ok = false;
             }
