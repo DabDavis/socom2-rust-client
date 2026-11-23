@@ -3536,6 +3536,14 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
                     }
                     f.bit2 = Some(*bit2);
                 }
+                // (lane aibody26) a controller with no mover words: m_stance_asked is the constructor's STANCE_STAND
+                // (OVL2 0x574080 writes m_stance_asked = STANCE_STAND) -- its writers (SetStance, SetStanceDelayed, ChangeStanceDelayed,
+                // DoSetStance) all go through a mover here or refuse -- and m_aibit2 the constructor's false
+                // ([`stance_bits`]). SetStanceDelayed(0, -1) on asked 0 draws nothing; SetAiBit2(false) leaves it.
+                // cb-shoot-3's `p` lines: every non-mover `stn 0 0` from frame 1 through both films' releases. Any
+                // other stance saved: PostTick's DoSetStance(m_stance_asked) on a stance not the asked one (the body
+                // stood up a frame later) is not carried -- refused. AB26_RESTORE_OLD=1 the old refusal.
+                None if *stance == 0 && !*bit2 && std::env::var_os("AB26_RESTORE_OLD").is_none() => {}
                 None => {
                     err.get_or_insert("func_005F6350(3): SetStanceDelayed on the host's stance words (not kept)".to_string());
                 }

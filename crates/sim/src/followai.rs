@@ -475,7 +475,7 @@ pub(crate) fn alert_tick(
     al: &AlertIn,
     state: Option<(i32, &[i32])>,
     dt: f32,
-) -> Result<(bool, bool, Option<[f32; 3]>), String> {
+) -> Result<(bool, bool, Option<[f32; 3]>, bool), String> {
     let group = al.group.ok_or("func_00556370: InGroup (the controller's group) not computed")?;
     let map_loc = maps.location(body.pos);
     if f.alert.level == 2 && map_loc.is_none() {
@@ -562,29 +562,24 @@ pub(crate) fn alert_tick(
         eprintln!("[ai11] {} tick: level {} -> {}, r {}, step {:?}, clock {}", al.me, f.alert.level, o.after.level, o.r, o.follow_step, al.clock);
     }
     f.alert = o.after;
+    let mut deploy_cleared = false;
     match o.follow_step {
         Some(3) => {
-            // FollowRouteBack: PopPoint (none: m_mapLocValid), func_0056C080 from it to the new back
-            let to = f.path.pop_point().ok_or("FollowRouteBack on an empty path (func_0056C080 from m_mapLocValid)")?;
-            let back = f.path.points.last().copied().ok_or("FollowRouteBack past the path's last point (func_0056C080)")?;
-            let (Some(a), Some(b)) = (maps.cell_center(to), maps.cell_center(back.loc)) else {
-                return Err("FollowRouteBack: a centre off the maps".into());
+            // FollowRouteBack (seal_ai.cpp's inline): PopPoint, or m_mapLocValid when the path has none; then
+            // func_0056C080 from it -- [`crate::gotoai::deploy`]: with points left the leg from its centre to the new
+            // back, with none left (lane aibody26: the path's last point popped) m_60c 0, m_leg_cell the cell (not carried: unread here) and
+            // ClearLook(AIL_DEPLOY) -- the leg's words as they were
+            let to = match f.path.pop_point() {
+                Some(l) => l,
+                None => f.here.ok_or("FollowRouteBack on an empty path: m_mapLocValid never found")?,
             };
-            let (a, b) = ([a[0], 0.0, a[2]], [b[0], 0.0, b[2]]);
-            let d = [b[0] - a[0], b[2] - a[2]];
-            f.leg.leg_from = a;
-            f.leg.leg_to = b;
-            f.leg.leg_len = (d[0] * d[0] + d[1] * d[1]).sqrt();
-            f.leg.leg_done = 0.0;
-            f.leg.leg_dot = 0.0;
-            f.leg.strafe = 0.0;
-            f.leg.strafe_time = 0.0;
+            deploy_cleared = crate::gotoai::deploy(maps, f, Some(to))?;
         }
         Some(_) => f.goal = None,
         None => {}
     }
     let _ = c;
-    Ok((o.r, o.collide, fudge_w))
+    Ok((o.r, o.collide, fudge_w, deploy_cleared))
 }
 
 /// Lane ai11: func_00562C80(ai, STANCE_PRONE) for a follower (seal_ai.cpp, OVL2 0x562C80): lying down is allowed
@@ -699,7 +694,20 @@ pub fn frame(
     };
     // lane ai11: func_00556370, PreTick's alert tick (before StateTick and the dispatch) on the throttles as the
     // frame found them; its true answer runs mode 4 -- CreepTick(dT, false) -- in place of func_005FAE70
-    let (alert_r, alert_collide, fudge_w) = alert_tick(c, maps, f, body, al, None, dt)?;
+    let (alert_r, alert_collide, fudge_w, deploy_cleared) = alert_tick(c, maps, f, body, al, None, dt)?;
+    let mut ctl_look = ctl_look;
+    if deploy_cleared {
+        // (lane aibody26) func_0056C080's ClearLook(AIL_DEPLOY) on the controller's carried look: only a look of
+        // mode 9 is dropped (the defaults back, SetDefaultLookParams(AIL_NORMAL, changed)'s draws on the game's stream)
+        match ctl_look.as_mut() {
+            None => return Err("FollowRouteBack's ClearLook(AIL_DEPLOY): the controller's look not carried".into()),
+            Some((l, k)) if l.mode == 9 => {
+                let mut d = crate::goal::LiveDraws { rand: &mut *rand, used: 0 };
+                crate::goal::look_call(l, k, 9, &crate::goal::LookOp::Clear, &mut d).map_err(|e| format!("FollowRouteBack's ClearLook(9): {e}"))?;
+            }
+            Some(_) => {}
+        }
+    }
     if alert_r {
         match f.goal {
             None => f.thr = [0.0; 4],
