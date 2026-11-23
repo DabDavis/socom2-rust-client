@@ -393,7 +393,9 @@ impl Scene {
         for s in f.seals.iter().filter(|s| !s.player) {
             let k = match (f.ai_awake(&s.name), f.ai_refused(&s.name)) {
                 (Some(false), _) => "asleep".to_string(),
-                (Some(true), _) => "awake (CSealCtrlAi's tick not run record-free)".to_string(),
+                // (lane aibody25) the label said "tick not run record-free" since lane ai6: every awake controller's frame
+                // is run (`Free::ai_tick`); one whose frame gives no throttles is counted idle by name (`[ab25]`)
+                (Some(true), _) => "awake (its frame run)".to_string(),
                 (None, Some(r)) => format!("refused: {r}"),
                 (None, None) => "no controller".to_string(),
             };

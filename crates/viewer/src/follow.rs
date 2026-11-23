@@ -981,6 +981,7 @@ impl Scene {
                 .collect()
         });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
+        let held: Vec<bool> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled))).collect());
         let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect());
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
@@ -1250,7 +1251,10 @@ impl Scene {
                 });
             }
             if !wa.is_empty() || wt.is_some() {
-                if sleep.get(x.idx).copied().flatten() == Some(true) {
+                // (lane aibody25) a body held by the suspended state's PreTick arm (the film's freeze): func_00571150 pushes
+                // at the walk's call, not in the body's Tick (which returns at m_doPostTick) -- pushed now, not ticked
+                let held_now = held.get(x.idx).copied().unwrap_or(false);
+                if sleep.get(x.idx).copied().flatten() == Some(true) && !held_now {
                     let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
                     eprintln!("[ab] {}: its body refused: {e}", x.name);
                     x.refused = Some(e);
@@ -1299,6 +1303,16 @@ impl Scene {
                 }
                 x.play.player.body.walk_anims = ops;
                 x.play.player.body.walk_top = wt;
+                if held_now && sleep.get(x.idx).copied().flatten() == Some(true) {
+                    let cx = x.play.setup.ctx();
+                    if let Err(e) = sim::play::Player::walk_anims_run(&mut x.play.player.body, &cx) {
+                        let e = format!("ai::ANIMATE on a held body: {e}");
+                        eprintln!("[ab] {}: its body refused: {e}", x.name);
+                        x.refused = Some(e);
+                        continue;
+                    }
+                    eprintln!("[ab25] {} frame {}: the walk's ops pushed on a held body", x.name, x.play.player.frames);
+                }
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
