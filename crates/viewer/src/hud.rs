@@ -24,7 +24,8 @@ use ui::font::{Font, FontTex};
 #[derive(Default)]
 pub struct Hud {
     fonts: Option<gamez::rdr::Value>,
-    faces: HashMap<String, Option<Font>>,
+    /// (lane vujit2) shared, not cloned per frame (a face's glyph map cloned per call was ~2% of --play's main thread)
+    faces: HashMap<String, Option<std::rc::Rc<Font>>>,
     pub st: ui::string::Statics,
     spr: Option<Spr>,
     /// (lane hud) `--play`'s computed HUD (`client::hud`) and the weapon list it reads; `Err` once
@@ -309,7 +310,7 @@ impl Hud {
         Some(leaves)
     }
 
-    fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<Font> {
+    fn face(&mut self, files: &mut gamez::files::Files, assets: &gamez::world::Assets, name: &str) -> Option<std::rc::Rc<Font>> {
         if self.fonts.is_none() {
             self.fonts = ui::assets::RdrArchives::front_end(files).read("fonts.rdr");
         }
@@ -322,7 +323,7 @@ impl Hud {
                     let (l, i) = ((id >> 16) as usize, (id & 0xFFFF) as usize);
                     Some(FontTex::from_texture(&assets.libs[l].textures[i], assets.libs[l].texdata.get(i)?))
                 };
-                Font::load(fonts, name.as_bytes(), &tex)
+                Font::load(fonts, name.as_bytes(), &tex).map(std::rc::Rc::new)
             })
             .clone()
     }
@@ -341,7 +342,7 @@ impl Hud {
         let mut d = Drawn::default();
         let mut spr = self.spr.take().unwrap_or_else(Spr::new);
         for leaf in leaves {
-            let mut font: Option<Font> = None;
+            let mut font: Option<std::rc::Rc<Font>> = None;
             match leaf {
                 HudLeaf::Phase(_) | HudLeaf::Obj { .. } => continue,
                 HudLeaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, m, .. } => {

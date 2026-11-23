@@ -1319,7 +1319,7 @@ fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
     // prone and the rest are the body's (not read: None)
     let st = player.body.stack.state as i32;
     let su = &play.setup;
-    let mb = su.sets.move_blends(su.set, &su.motion, su.csl);
+    let mb = su.move_blends();
     // AnimSet::SetMaxMotion's MaxTrans1: the blend's fastest second speed over its slots up to the first unused
     let max1 = |b: usize| mb[b].iter().take_while(|a| a.ty != -1).fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m });
     // lane ai11: prone, CZSealBody::SetMaxMotion's m_prone_max_fwd -- GetScript(27)'s DistanceScale() * m_1c (0

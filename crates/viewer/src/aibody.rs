@@ -257,7 +257,9 @@ impl Scene {
     pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Result<AiFrame, String>) {
         let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
         b.frames += 1;
-        let motion = ch.cast.motion.clone().unwrap();
+        // (lane vujit2) taken out for the frame and put back: a clone (and its drop) each frame was ~8% of --play's
+        // main thread
+        let motion = ch.cast.motion.take().unwrap();
         let mut seals = std::mem::take(&mut b.seals);
         for s in seals.iter_mut().filter(|s| s.refused.is_none()) {
             let r: Result<bool, String> = (|| {
@@ -305,6 +307,7 @@ impl Scene {
             }
         }
         b.seals = seals;
+        ch.cast.motion = Some(motion);
     }
 }
 

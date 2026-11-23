@@ -64,6 +64,22 @@ impl Default for Vif1 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// (tests) [`Vif1::do_unpack`]'s general loop only.
+fn slow_unpack() -> bool {
+    #[cfg(test)]
+    {
+        SLOW.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 const VSIZE: [u8; 16] = [4, 2, 1, 0, 8, 4, 2, 0, 12, 6, 3, 0, 16, 8, 4, 2];
 
 impl Vif1 {
@@ -150,6 +166,32 @@ impl Vif1 {
         if code & 0x8000 != 0 {
             addr += self.tops;
         }
+        // (lane vujit2) the common case -- no mask, no ROW mode, skipping writes (every element has data): the
+        // element's decode chosen once, not per word (the loop below, held equal by this file's `unpack_fast_is_the_loop`)
+        if !masked && self.mode == 0 && self.cl >= wl && upk != 15 && vl < 3 && !slow_unpack() {
+            let (step, skip) = (VSIZE[upk as usize] as usize, self.cl - wl);
+            macro_rules! go {
+                ($vn:literal, $vl:literal) => {
+                    self.unpack_fast::<$vn, $vl>(vu, num, addr, wl, skip, step, usn)
+                };
+            }
+            match (vn, vl) {
+                (0, 0) => go!(0, 0),
+                (0, 1) => go!(0, 1),
+                (0, 2) => go!(0, 2),
+                (1, 0) => go!(1, 0),
+                (1, 1) => go!(1, 1),
+                (1, 2) => go!(1, 2),
+                (2, 0) => go!(2, 0),
+                (2, 1) => go!(2, 1),
+                (2, 2) => go!(2, 2),
+                (3, 0) => go!(3, 0),
+                (3, 1) => go!(3, 1),
+                (3, 2) => go!(3, 2),
+                _ => unreachable!(),
+            }
+            return;
+        }
         for _ in 0..num {
             let dst = ((addr & qmask) * 4) as usize;
             let c3 = cl.min(3);
@@ -225,6 +267,48 @@ impl Vif1 {
                     addr = addr.wrapping_add(self.cl - wl);
                     cl = 0;
                 }
+            }
+        }
+    }
+
+    /// [`Vif1::do_unpack`]'s loop for an unmasked unpack in mode 0 while skipping (`CL >= WL`): `VN`/`VL` the
+    /// element's count-1 and size code, as that loop decodes them (V3 reads a fourth element, as it does).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn unpack_fast<const VN: u32, const VL: u32>(&self, vu: &mut Vu1, num: u32, mut addr: u32, wl: u32, skip: u32, step: usize, usn: bool) {
+        let buf = &self.buf[..];
+        let word = |i: usize| buf.get(i / 4).copied().unwrap_or(0);
+        let (mut src, mut cl) = (0usize, 0u32);
+        for _ in 0..num {
+            let dst = ((addr & 1023) * 4) as usize;
+            let mut e = [0u32; 4];
+            let n = (VN + 1 + (VN == 2) as u32) as usize;
+            for (k, ek) in e.iter_mut().enumerate().take(n) {
+                let q = src + k * (4 >> VL);
+                *ek = match VL {
+                    0 => word(q),
+                    1 => {
+                        let x = (word(q) >> ((q & 2) * 8)) & 0xFFFF;
+                        if usn { x } else { x as u16 as i16 as i32 as u32 }
+                    }
+                    _ => {
+                        let x = (word(q) >> ((q & 3) * 8)) & 0xFF;
+                        if usn { x } else { x as u8 as i8 as i32 as u32 }
+                    }
+                };
+            }
+            let d = match VN {
+                0 => [e[0]; 4],
+                1 => [e[0], e[1], e[0], e[1]],
+                _ => e,
+            };
+            vu.mem[dst..dst + 4].copy_from_slice(&d);
+            addr = addr.wrapping_add(1);
+            cl += 1;
+            src += step;
+            if cl >= wl {
+                addr = addr.wrapping_add(skip);
+                cl = 0;
             }
         }
     }
@@ -331,5 +415,60 @@ impl Vif1 {
                 self.finish(vu);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unpack_tests {
+    use super::*;
+
+    /// The fast unpack against the general loop: random unmasked mode-0 unpacks (every size, signed and not,
+    /// CL >= WL, TOPS-relative), the VU memory compared word for word; then the fast path's controls (masked,
+    /// mode 1, filling) taken by both alike.
+    #[test]
+    fn unpack_fast_is_the_loop() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut r = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut fast_taken = 0;
+        for i in 0..20000 {
+            let mut v = Vif1::new();
+            for w in v.buf.iter_mut() {
+                *w = r() as u32;
+            }
+            v.wl = (r() % 6) as u32;
+            v.cl = (r() % 6) as u32;
+            v.mode = if i % 5 == 0 { (r() % 4) as u32 } else { 0 };
+            v.mask = r() as u32;
+            v.row = [r() as u32, r() as u32, r() as u32, r() as u32];
+            v.col = [r() as u32, r() as u32, r() as u32, r() as u32];
+            v.tops = (r() % 1024) as u32;
+            let upk = (r() % 16) as u32;
+            let masked = if i % 7 == 0 { 0x10 } else { 0 };
+            let num = (r() % 257) as u32 & 0xFF;
+            v.code = (0x60 | masked | upk) << 24 | num << 16 | (r() as u32 & 0xC000) | (r() as u32 & 0x3FF);
+            let wl = if v.wl != 0 { v.wl } else { 256 };
+            if masked == 0 && v.mode == 0 && v.cl >= wl && upk != 15 && upk & 3 < 3 {
+                fast_taken += 1;
+            }
+            let mut a = Vu1::new();
+            for w in a.mem.iter_mut() {
+                *w = r() as u32;
+            }
+            let mut b = Vu1::new();
+            b.mem.copy_from_slice(&a.mem);
+            let mut v2 = v.clone();
+            v.do_unpack(&mut a);
+            SLOW.with(|c| c.set(true));
+            v2.do_unpack(&mut b);
+            SLOW.with(|c| c.set(false));
+            assert!(a.mem == b.mem, "case {i}: code {:08x} wl {} cl {}", v.code, v.wl, v.cl);
+            assert!(v.row == v2.row);
+        }
+        assert!(fast_taken > 1000, "the fast path taken {fast_taken} times");
     }
 }

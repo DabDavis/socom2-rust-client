@@ -3022,6 +3022,7 @@ fn main() {
         eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
         s.world_report();
         print_times(&t, wall);
+        eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
         if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
             // --out FILE.png, or a directory: play_<map>.png in it
             let mut p = PathBuf::from(out);

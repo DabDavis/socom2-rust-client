@@ -2488,6 +2488,9 @@ pub struct Setup {
     pub night: bool,
     /// (lane aibody2) ApplyLookAnim's tables (OVL2's, through VU0: `pose::LookTables::from_overlay`).
     pub look_tables: Option<crate::pose::LookTables>,
+    /// (lane vujit2) [`Setup::move_blends`]' last answer, by the set and `csl` it was made for (the motion and the
+    /// sets are not changed after [`Setup::new`]).
+    moves_memo: std::cell::Cell<Option<(usize, i32, gamez::animset::MoveBlends)>>,
 }
 
 impl Setup {
@@ -2604,6 +2607,7 @@ impl Setup {
             },
             night: world.night_mission,
             look_tables: crate::body::Vu0::new(&ovl.ftscore).and_then(|mut v| crate::pose::LookTables::from_overlay(&ovl.zsealetc, &mut v)),
+            moves_memo: Default::default(),
         })
     }
 
@@ -2633,12 +2637,25 @@ impl Setup {
         Setup::load(files, ovl, world, assets, db, &rec, items, model)
     }
 
+    /// `sets.move_blends(set, &motion, csl)`, made once per set and `csl` (a walk of the whole motion archive: ~5% of
+    /// `--play`'s main thread when made for every body's context every frame).
+    pub fn move_blends(&self) -> gamez::animset::MoveBlends {
+        if let Some((set, csl, mb)) = self.moves_memo.get()
+            && (set, csl) == (self.set, self.csl)
+        {
+            return mb;
+        }
+        let mb = self.sets.move_blends(self.set, &self.motion, self.csl);
+        self.moves_memo.set(Some((self.set, self.csl, mb)));
+        mb
+    }
+
     pub fn ctx(&self) -> Ctx<'_> {
         Ctx {
             motion: &self.motion,
             sets: &self.sets,
             set: self.set,
-            moves: self.sets.move_blends(self.set, &self.motion, self.csl),
+            moves: self.move_blends(),
             types: self.types.clone(),
             slack: self.slack.0,
             slack_t: self.slack.1,
