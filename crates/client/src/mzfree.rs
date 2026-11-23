@@ -3723,14 +3723,17 @@ impl crate::mzanim::Mission {
         if let Some(f) = self.free.as_mut() {
             let en = self.film.as_ref().is_none_or(|m| m.ai_enabled);
             // (lane pplayer18) a film's SetAiEnabled (PlayCamera: false; CleanupCamera: true) on every AI SEAL
-            // OPT-IN (PP18_AI_ENABLE=1): pushed, 26 of m51's controllers refuse at the pop (func_005F6350(3): the script's
+            // once OPT-IN (PP18_AI_ENABLE=1): pushed, 26 of m51's controllers refuse at the pop (func_005F6350(3): the script's
             // stance saves) and 9 at their next PreTick (a suspended AI awake: not written) -- the AI's side to write first
             // (lane aibody25) the release's saves (`stance_bits`), PreTick's suspended arm (`Ctl::pretick_held`), the
             // script's own binds and a suspension over a doze written: cb-shoot-3's Road1 holds to the record ~2 units to
             // frame 900 (6-13 without). Still OPT-IN: on the full-pad s37 bench bravo2 meets FollowRouteBack past its
             // path's last point (func_0056C080, the alert tick's step 3) at ~513 after the second freeze, and its refused
             // body stops every enemy's sightings of it (4 rounds, no fight) -- the next piece before the default flips
-            if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").is_ok_and(|v| v == "1") {
+            // (lane aibody26) ON BY DEFAULT: FollowRouteBack's end of path (func_0056C080's first arm) and the release's
+            // restore for a controller with no mover written -- the s37 full-pad bench runs to 3600 with no refusal
+            // (7 rounds). PP18_AI_ENABLE=0 the old behaviour (the AI never frozen by a film)
+            if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").map_or(true, |v| v != "0") {
                 let r = &mut self.ps.rand;
                 f.set_ai_enabled(en, &mut || r.next());
             }

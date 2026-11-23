@@ -574,6 +574,9 @@ pub(crate) fn alert_tick(
                 None => f.here.ok_or("FollowRouteBack on an empty path: m_mapLocValid never found")?,
             };
             deploy_cleared = crate::gotoai::deploy(maps, f, Some(to))?;
+            if trace() && f.path.points.is_empty() {
+                eprintln!("[ai11] {} FollowRouteBack: the path's last point popped ({:?}): func_0056C080's first arm, clock {}", al.me, to, al.clock);
+            }
         }
         Some(_) => f.goal = None,
         None => {}
