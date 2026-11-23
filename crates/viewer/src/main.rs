@@ -3109,6 +3109,12 @@ fn main() {
             // `--sync-all` the old checking path on every frame
             if k + 1 == n || sync_all {
                 last = Some(s.frame_m(&m, &mut t));
+                // (lane vujit3) PLAY_MEM_HASH=1: GS memory's FNV-1a hash after each synced frame (`--sync-all`: the
+                // GPU-side copies and decodes held to SOCOM_GPU_WRITEBACK=1's write-backs frame by frame)
+                if std::env::var_os("PLAY_MEM_HASH").is_some() {
+                    let h = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+                    eprintln!("[play] mem {k} {h:016x}");
+                }
             } else {
                 s.frame_only_m(&m, &mut t);
                 let g = s.gpu.clone();
