@@ -524,7 +524,7 @@ pub fn mode1(
             if f.goal.is_some() {
                 return Err("func_00567690's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the walk's point at once (one m_goal in the game: not merged here)".into());
             }
-            creep_ctl(c, f, g, body, i, mode, !alert_r, dt)?.0
+            creep_ctl(c, f, g, body, i, mode, !alert_r, false, dt)?.0
         }
         _ => creep_goal(c, f, body, i, mode, !alert_r, dt),
     };
@@ -567,21 +567,21 @@ fn creep_ctl_walk(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &
             goal.pos_valid = false;
         }
     }
-    creep_ctl(c, f, goal, body, i, mode, walk, dt)
+    creep_ctl(c, f, goal, body, i, mode, walk, true, dt)
 }
 
 /// CSealCtrlAi::CreepTick(dT, walk) on the controller's goal (lane ai22's mode-4 body; lane ai28 mode 1's too): none
 /// valid, StopThrottles(false); a point with `walk` refused (the line walk); else CSealCtrl::CreepTick and with no valid
 /// part left ClearGoal (and SetAiMode(1) asked: the second answer).
 #[allow(clippy::too_many_arguments)]
-fn creep_ctl(c: &followai::Consts, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, i: &In, mode: u8, walk: bool, dt: f32) -> Result<([f32; 3], bool), String> {
+fn creep_ctl(c: &followai::Consts, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, i: &In, mode: u8, walk: bool, walked: bool, dt: f32) -> Result<([f32; 3], bool), String> {
     let mut mode1 = false;
     let thg = if !goal.pos_valid && !goal.dir_valid {
         // StopThrottles(false)
         f.thr = [0.0; 4];
         [0.0; 3]
     } else {
-        if walk && goal.pos_valid && goal.kind != 6 {
+        if !walked && walk && goal.pos_valid && goal.kind != 6 {
             return Err("CSealCtrlAi::CreepTick: a goal point with walk (func_0056A130's line walk, 7.5) not written".into());
         }
         let ci = crate::ai::CreepIn {
