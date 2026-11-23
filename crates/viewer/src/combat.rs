@@ -60,7 +60,16 @@ impl Combat {
         self.victims.get(self.player?)?.as_ref().map(|(v, _)| v.health)
     }
     pub fn set_player_health(&mut self, h: damage::Health) {
-        if let Some(Some((v, _))) = self.player.and_then(|i| self.victims.get_mut(i)) {
+        if let Some(i) = self.player {
+            self.set_victim_health(i, h);
+        }
+    }
+    /// (lane pplayer11) a free-walk SEAL's health (a follower's body ticks through `sim::play` too)
+    pub fn victim_health(&self, i: usize) -> Option<damage::Health> {
+        self.victims.get(i)?.as_ref().map(|(v, _)| v.health)
+    }
+    pub fn set_victim_health(&mut self, i: usize, h: damage::Health) {
+        if let Some(Some((v, _))) = self.victims.get_mut(i) {
             v.health = h;
         }
     }

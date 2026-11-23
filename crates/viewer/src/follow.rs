@@ -987,6 +987,8 @@ impl Scene {
                     eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
                 }
             }
+            // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
+            x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             if x.play.parked.is_some() {
                 parked.push(n);
@@ -1064,6 +1066,9 @@ impl Scene {
                 Ok(())
             };
             x.play.resume(w, &self.engine.assets, None, &mut hook);
+            if let (Some(cb), Some(h)) = (self.combat.as_mut(), x.play.player.body.fall_health) {
+                cb.set_victim_health(x.idx, h);
+            }
             self.collide.counts = counts;
             if let Some(e) = x.play.refused {
                 eprintln!("[ai9] {}: its body refused: {e}", x.name);
