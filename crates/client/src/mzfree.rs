@@ -2939,7 +2939,9 @@ fn goto_frame(
     let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
     let rc = std::cell::RefCell::new(rand);
     let draw = || (rc.borrow_mut())();
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw) };
+    let occ_w = f.occupied.clone();
+    let occ_f = move |l: sim::aimap::Loc| occ_w.contains(&l);
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f) };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;

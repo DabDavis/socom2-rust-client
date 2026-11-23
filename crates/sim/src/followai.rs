@@ -374,6 +374,15 @@ fn hide_look(c: &Consts, maps: &AiMaps, f: &mut Follower, here: Loc, team: u32, 
 /// / an entity met (false). `crate::ai::seal_line_walk` over the follower's place and cell.
 #[allow(clippy::too_many_arguments)]
 fn hide_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f32; 2], here: Loc, occupied: &dyn Fn(Loc) -> bool, to: Loc, dt: f32) -> Result<bool, String> {
+    line_walk(c, maps, f, body, face, here, occupied, to, 9, None, dt)
+}
+
+/// (lane aibody15) func_0056A130(ai, to, &w, 7.5) for any state (`ai_state`: the follow's carries the restraint) and the
+/// world's vehicles (`None`: not known) -- `crate::ai::seal_line_walk` over the SEAL's place and cell.
+#[allow(clippy::too_many_arguments)]
+pub fn line_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f32; 2], here: Loc, occupied: &dyn Fn(Loc) -> bool, to: Loc, ai_state: i32, vehicles: Option<usize>, dt: f32) -> Result<bool, String> {
+    // func_0056A760 with no vehicle in the world: CEntity::invalidId for every cell asked (as mode 3's walk)
+    let noveh = std::cell::RefCell::new(std::collections::VecDeque::from(vec![u32::MAX; if vehicles == Some(0) { 256 } else { 0 }]));
     let mut leg = f.leg.clone();
     leg.pos = body.pos;
     leg.face = face;
@@ -392,14 +401,14 @@ fn hide_walk(c: &Consts, maps: &AiMaps, f: &Follower, body: &Body, face: [f32; 2
         map_loc: Some(here),
         restrained: Some(false),
         alert_rec: None,
-        ai_state: 9,
+        ai_state,
         body_state: body.state,
         top_state: body.top_state,
         top_anim: body.top_anim,
         ladder_anims: c.ladder_anims,
         maps,
         occupied: &occ,
-        vehicles: None,
+        vehicles: (vehicles == Some(0)).then_some(&noveh),
         ai_present: true,
         alert: None,
         dt,

@@ -264,6 +264,8 @@ pub struct In<'a> {
     pub vehicles: Option<usize>,
     /// lane ai27: the game's rand() for func_005698A0's side step pick (Strafes: m_aibit3 -- the rush's), None: refused
     pub rand: Option<&'a dyn Fn() -> i32>,
+    /// (lane aibody15) the occupied cells (the line walk's met test, func_00569AA0's), None: CreepTick's line walk refused
+    pub occupied: Option<&'a dyn Fn(crate::aimap::Loc) -> bool>,
 }
 
 /// What a frame left beyond the body's [`Out`].
@@ -543,9 +545,29 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     }
     let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
     let walk = !alert_r;
-    let (thg, mode1) = creep_ctl(c, f, goal, body, i, 4, walk, dt)?;
+    let (thg, mode1) = creep_ctl_walk(c, maps, f, goal, body, i, 4, walk, dt)?;
     let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
     Ok((out, mode1))
+}
+
+/// (lane aibody15) CSealCtrlAi::CreepTick's line walk first (seal_ai.cpp 0x567350): asked to walk, with a goal point and a
+/// goal kind other than GOAL_RECOVER (6), func_0056A130(ai, the point's cell, &w, 7.5) -- the point off the maps or the walk
+/// blocked or meeting someone drops the walk and the goal point (mode 4: not 7) -- then [`creep_ctl`].
+#[allow(clippy::too_many_arguments)]
+fn creep_ctl_walk(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, i: &In, mode: u8, mut walk: bool, dt: f32) -> Result<([f32; 3], bool), String> {
+    if (goal.pos_valid || goal.dir_valid) && walk && goal.pos_valid && goal.kind != 6 {
+        let occupied = i.occupied.ok_or("CSealCtrlAi::CreepTick's line walk: the occupied cells not given")?;
+        let here = f.here.ok_or("CSealCtrlAi::CreepTick's line walk: m_mapLocValid never found")?;
+        let ok = match maps.location(goal.pos) {
+            None => false,
+            Some(to) => followai::line_walk(c, maps, f, body, [-body.row2[0], -body.row2[2]], here, occupied, to, i.top, i.vehicles, dt)?,
+        };
+        if !ok {
+            walk = false;
+            goal.pos_valid = false;
+        }
+    }
+    creep_ctl(c, f, goal, body, i, mode, walk, dt)
 }
 
 /// CSealCtrlAi::CreepTick(dT, walk) on the controller's goal (lane ai22's mode-4 body; lane ai28 mode 1's too): none
