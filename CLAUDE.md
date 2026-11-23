@@ -382,11 +382,12 @@ that cannot fail will lie).
     alias only when the kick does not write Z, its target not dirty); the copy/decode is redone when the source's
     `draws` count moves. Held: `SOCOM_GPU_VERIFY=1` checks every copy and decode against the write-back's result
     (panics on a difference); `SOCOM_GPU_WRITEBACK=1` is the old path.
-  - (lane vujit3) **`sync()` marks every buffer current, not only those it wrote back**: a buffer over another's
-    memory (M51's bw-4 depth view) then misses what the sync wrote, so in `--shot`/`--sync-all` that pass tests
-    stale depth, while the lazy path (the window, `--play`) re-reads it -- the two paths are not the same picture
-    there. Found, not fixed (fixing it moves `identity.sh`'s references). So `--sync-all` never exercises the
-    mid-frame copy: hold GPU-side changes with `SOCOM_GPU_VERIFY=1` on a lazy run, not with `--sync-all` alone.
+  - (lane vujit3, fixed by vujit4) **`sync()` marks only the buffers it wrote back as current** (`writeback`
+    records its own buffer's blocks): it once marked every buffer, so a buffer over another's memory (M51's bw-4
+    depth view) kept its old contents over what the sync stored. Now the view merges its 512 blocks after each
+    sync (`GS_DEBUG=1`). It changed no output anywhere measured -- the mid-frame alias copy overwrites the view
+    before the pass reads it -- so `identity.sh` (which runs no mission) kept its references and `--sync-all`
+    still does not exercise that copy: hold GPU-side changes with `SOCOM_GPU_VERIFY=1` on a lazy run.
   - A merge over a dirty buffer replaces its draws with memory's (M51's 256x256 target sits under the texture
     loads: 512 blocks a frame). Memory's bytes being the same is no reason to skip it.
   - The transfer skip (`Gs::image`): a whole transfer is skipped only when every block it last
@@ -405,6 +406,18 @@ that cannot fail will lie).
     kind or field needs its handler and its `handler()` pick; the replay's `coverage` runs take
     `run_block`, not tc -- tc is held by the fuzz and by `vu --example bench` (every recorded
     launch checked). Blocks chain inside tc only through a plan already checked in this run.
+  - (lane vujit4) **`Vu1::set_micro_trusted(true)`** (the VU1 thread, `sim::body::Vu0`, vu's bench): the caller
+    writes micro memory only by `load_micro` / `code_changed`, so a plan checked once stays checked until the
+    plans are cleared. Never set it on a `Vu1` whose `micro` is written directly (tests, the replay, op 19's
+    oracle copies): it would run stale plans. `load_micro` of the word already there drops nothing.
+  - (lane vujit4) **The sim's collision is VU0 launches of a few pairs** (`sim::collide` di_hit / load_plane,
+    ~70% of `--play`'s simulation in gdb samples): per-launch costs (the Timing reset, the plan lookup) matter
+    there as much as pairs. OPMULA/OPMSUB (`M_UOUTER`) and WAITQ/WAITP are compiled now; anything still left
+    to the whole-pair fallback (`tc::pair`) shows up as `pair` in a profile.
+  - (lane vujit4) `VU1_REPORT=N` (the VU1 thread) prints per program the launches, pairs, packets and ms every N
+    frames; `VU1_DUMP=path` adds micro memory and per-pair counts (a coverage run: not compiled, slower);
+    `VU1_SPEC=1` runs each launch a launch early and compares (the question a second VU1 worker turns on).
+    Programs are keyed by the start pair (an MSCNT continuation by the pair it resumes at: M51's pair 873).
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

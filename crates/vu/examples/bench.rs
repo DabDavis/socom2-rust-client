@@ -116,6 +116,9 @@ fn main() {
     for f in &files {
         let (micros, launches) = prepare(f, limit);
         let mut vu = Vu1::new();
+        // (lane vujit4) micro memory changes here only with code_changed after it: the trusted runs, as the
+        // viewer's VU1 thread and the collision's VU0 make them (VU_BENCH_UNTRUSTED=1 the checking runs)
+        vu.set_micro_trusted(std::env::var_os("VU_BENCH_UNTRUSTED").is_none());
         let mut cur = usize::MAX;
         let (mut best, mut steps, mut wrong) = (f64::MAX, 0u64, 0u64);
         for pass in 0..passes {
