@@ -46,7 +46,7 @@ fn aipose_first() {
     for id in [2u32, 3, 4, 5, 6, 7, 8, 9, 22, 23, 24] {
         let rec = sim::record::seal_pose_record(&log, id);
         let mut ids = gamez::chars::BodyIds::default();
-        if rec.parts.iter().any(|(pid, _, n)| ids.part(n.as_bytes()) != *pid) {
+        if rec.parts.iter().any(|(pid, _, n)| n != "-" && ids.part(n.as_bytes()) != *pid) {
             // (the ids handed out in the run's order: a SEAL made later in the run than the ids here -- open)
             println!("SEAL {id}: its part ids are not the first SEAL's (made later in the run): not tried");
             continue;
@@ -58,7 +58,11 @@ fn aipose_first() {
         };
         let ty = (0..cast.chars.types.len()).find(|&t| cast.chars.types[t].model_name.as_deref() == Some(model.as_bytes())).expect("a type of the model");
         let mut seal = cast.make(&mut eng.assets, &world, ty, b"x", gamez::chars::Control::Ai, &unit).expect("made");
-        let made = seal.clone();
+        let mut made = seal.clone();
+        // (lane aibody20) InitAiBrain's SetupBinocular for an AI off the player's team (the Navy's models are seal_*)
+        if !model.starts_with("seal_") {
+            aipose::setup_binocular(&mut made.items);
+        }
         seal.orient_bind(cast.motion.as_ref().unwrap(), false).expect("the bind");
         let motion = common::motion_for(&mut files, &rec);
         let sets = gamez::animset::AnimSets::load(&mut files, &builtin, &motion).expect("animset.rdr");

@@ -1419,7 +1419,7 @@ impl Body {
             let t = match item {
                 1 => id,
                 2 => {
-                    let r = cx.sets.pistol_anim(cx.set, id)?;
+                    let r = cx.sets.pistol_anim(cx.set.get(), id)?;
                     if r < 0 { id } else { r }
                 }
                 _ => id,
@@ -1435,8 +1435,8 @@ impl Body {
                 let b = cx.base(id);
                 let t1 = if b >= 0 { b } else { id };
                 let t2 = match item {
-                    1 => cx.sets.rifle_fp_anim(cx.set, t1)?,
-                    2 => cx.sets.pistol_fp_anim(cx.set, t1)?,
+                    1 => cx.sets.rifle_fp_anim(cx.set.get(), t1)?,
+                    2 => cx.sets.pistol_fp_anim(cx.set.get(), t1)?,
                     _ => t1,
                 };
                 let fp = if t2 < 0 { None } else { cx.script(t2, 0)? };

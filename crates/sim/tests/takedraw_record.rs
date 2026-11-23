@@ -139,8 +139,8 @@ fn takedraw_record() {
             let cx = sim::machine::Ctx {
                 motion: &motion,
                 sets: &sets,
-                set,
-                moves: sets.move_blends(set, &motion, types["CrouchStrafeLeft"]),
+                set: std::cell::Cell::new(set),
+                moves: std::cell::Cell::new(sets.move_blends(set, &motion, types["CrouchStrafeLeft"])),
                 types: types.clone(),
                 slack: rd(0x3F3428),
                 slack_t: rd(0x3F3420),

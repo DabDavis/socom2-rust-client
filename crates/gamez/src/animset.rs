@@ -435,6 +435,11 @@ impl AnimSets {
         self.type_names.get(name).copied()
     }
 
+    /// A type's name by its number (the inverse of [`AnimSets::type_named`]; a trace's reading aid).
+    pub fn type_name(&self, ty: i32) -> Option<&[u8]> {
+        self.type_names.iter().find(|(_, v)| **v == ty).map(|(k, _)| k.as_slice())
+    }
+
     /// Whether `GetScript(type, kind)` / `PickVariant` would draw among weighted variants (rand()).
     pub fn weighted(&self, set: usize, ty: i32, kind: i32) -> bool {
         let Some(r) = self.rec(set, ty) else { return false };

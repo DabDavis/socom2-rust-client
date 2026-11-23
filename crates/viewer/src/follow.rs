@@ -751,9 +751,9 @@ impl Scene {
             .collect();
         eprintln!("[ai9] {} Navy AI SEALs with a body to follow", cands.len());
         for (idx, name, child) in cands {
-            let r = self.follower_make(db, child);
-            let nm = String::from_utf8_lossy(&name).into_owned();
             let enemy = free_team(self, idx) & 2 == 0;
+            let r = self.follower_make(db, child, enemy);
+            let nm = String::from_utf8_lossy(&name).into_owned();
             match r {
                 Ok(mut play) => {
                     eprintln!("[ai9] {nm}: its body made {} (census {idx}, child {child})", if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" });
@@ -773,7 +773,9 @@ impl Scene {
         }
     }
 
-    fn follower_make(&mut self, db: &str, child: usize) -> Result<crate::play::Play, String> {
+    /// `enemy`: the SEAL is off the player's team (`m_team & 2` clear) -- InitAiBrain's SetupBinocular puts the
+    /// binoculars in its kit (`sim::aipose::setup_binocular`; the Informant's start: item 2, its rifle part as gear).
+    fn follower_make(&mut self, db: &str, child: usize, enemy: bool) -> Result<crate::play::Play, String> {
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
         let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
         let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
@@ -786,7 +788,10 @@ impl Scene {
         let world = self.world.as_mut().ok_or("no world")?;
         let node = world.tree.children[child].matrix();
         let name = world.tree.children[child].name.clone();
-        let made = ch.cast.make(&mut self.engine.assets, world, ty, &name, gamez::chars::Control::Ai, &gamez::chars::IDENTITY).ok_or("not made")?;
+        let mut made = ch.cast.make(&mut self.engine.assets, world, ty, &name, gamez::chars::Control::Ai, &gamez::chars::IDENTITY).ok_or("not made")?;
+        if enemy {
+            sim::aipose::setup_binocular(&mut made.items);
+        }
         let mut bound = made.clone();
         bound.orient_bind(ch.cast.motion.as_ref().ok_or("no motion")?, false).ok_or("the bind")?;
         let kitm: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
@@ -806,6 +811,10 @@ impl Scene {
             .map(|&id| {
                 let w = setup.kit_weapons.iter().find(|x| x.id == id).copied().ok_or("an item the kit's list lacks")?;
                 let e = wl.list.iter().find(|x| x.id == id).ok_or("an item zweapon.rdr lacks")?;
+                // (SetupBinocular's SetItem: no SetItemAmmo, no magazine)
+                if enemy && id == sim::aipose::EQUIP_BINOCULARS {
+                    return Ok((w, 0, 0));
+                }
                 Ok((w, e.ammo_capacity, e.num_mags))
             })
             .collect::<Result<_, &str>>()?;
@@ -851,9 +860,10 @@ impl Scene {
                 fl.idx,
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
             );
+            // (lane aibody20) the slot's part by id, as AimWeapon reads it (a nodeless part is still a part)
             let gear = match p.body.item {
-                1 => sim::pose::named(&p.ps.parts, "rifle").is_some(),
-                2 => sim::pose::named(&p.ps.parts, "pistol").is_some(),
+                1 => p.ps.parts.part(sim::pose::N - 4).is_some(),
+                2 => p.ps.parts.part(sim::pose::N - 3).is_some(),
                 4 => false,
                 _ => true,
             };
@@ -955,7 +965,8 @@ impl Scene {
         let mut reload_fx: std::collections::HashMap<usize, Vec<Option<u32>>> = Default::default();
         let mut orders: std::collections::HashMap<usize, Vec<(Option<i32>, u8, u32, i32, i32)>> = Default::default();
         // (lane aibody19) ai::ANIMATE's pushes and top reads the walk made this frame, for each body's frame after its PreTick
-        let mut walk_anims: std::collections::HashMap<usize, Vec<(i32, u8)>> = Default::default();
+        // (lane aibody20) and ai::SETANIMSET's named binds (func_0058C4B0: the set found on the body's own sets), in order
+        let mut walk_anims: std::collections::HashMap<usize, Vec<Result<(i32, u8), (Vec<u8>, bool)>>> = Default::default();
         let mut top_reads = self.mz.as_mut().and_then(|m| m.free.as_mut()).map(|f| std::mem::take(&mut f.follow.top_reads)).unwrap_or_default();
         // (lane aibody15) the AI anim word's constants (data_0064FE50, the bands) and the game clock (theMission's m_timer)
         let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
@@ -1009,8 +1020,13 @@ impl Scene {
                     // (a CQB anim or one of unknown kind refused its controller in the walk)
                     sim::aitask::Effect::PlayAnim { anim, cqb, stance } => {
                         if *cqb == Some(false) && f.follow.walk_ok.contains(&j) {
-                            walk_anims.entry(j).or_default().push((*anim, *stance));
+                            walk_anims.entry(j).or_default().push(Ok((*anim, *stance)));
                         }
+                        false
+                    }
+                    // (lane aibody20) CTSetAnimSet::Tick's func_0058C4B0 on the body, in the walk's slot
+                    sim::aitask::Effect::AnimSet { set: Some(n), keep } => {
+                        walk_anims.entry(j).or_default().push(Err((n.clone(), *keep)));
                         false
                     }
                     _ => true,
@@ -1183,10 +1199,25 @@ impl Scene {
                     x.refused = Some(e);
                     continue;
                 }
-                for (a, _) in &wa {
-                    eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
+                let mut ops = Vec::with_capacity(wa.len());
+                for w in &wa {
+                    match w {
+                        Ok((a, st)) => {
+                            eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
+                            ops.push(sim::machine::WalkOp::Anim(*a, *st));
+                        }
+                        Err((n, keep)) => match x.play.setup.sets.find(n) {
+                            Some(set) => {
+                                eprintln!("[ab20] {} frame {}: ai::SETANIMSET binds {:?} (set {set}, from {}; top {:?})", x.name, x.play.player.frames, String::from_utf8_lossy(n), x.play.setup.set, x.play.player.body.stack.top().map(|t| t.anim_type));
+                                self.ab.binds += 1;
+                                ops.push(sim::machine::WalkOp::Bind(set, *keep));
+                            }
+                            // AnimSet::Find's null: func_0058C4B0 answers 0 and binds nothing
+                            None => eprintln!("[ab20] {}: ai::SETANIMSET's set {:?} not found (nothing bound)", x.name, String::from_utf8_lossy(n)),
+                        },
+                    }
                 }
-                x.play.player.body.walk_anims = wa;
+                x.play.player.body.walk_anims = ops;
                 x.play.player.body.walk_top = wt;
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
@@ -1268,6 +1299,20 @@ impl Scene {
                 && self.ab.frame_said.insert(x.idx)
             {
                 eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
+            }
+            // (lane aibody20) AB20_TRACE=NAME: the body's machine after each frame (item, set, the stack's types and states)
+            if std::env::var("AB20_TRACE").is_ok_and(|n| n == x.name) {
+                let b = &x.play.player.body;
+                let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
+                eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
+                if x.play.player.frames == 1 {
+                    let n: Vec<String> = [1, 16, 83, 98, 347].iter().map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?")))).collect();
+                    eprintln!("[ab20] {} types: {}", x.name, n.join(" "));
+                }
+            }
+            // (lane aibody20) a walk's BindAnimSet: the set the frame's Ctx bound is the body's from here on
+            if let Some(set) = x.play.player.body.bound_set.take() {
+                x.play.setup.set = set;
             }
             if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
                 x.refused = Some("ai::ANIMATE: the body's frame did not reach its Tick (the walk's push not run)".into());
@@ -1398,7 +1443,7 @@ impl Scene {
             && x.play.player.frames % 100 == 0
             && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
         {
-            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}; teleports {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances, self.ab.teleports);
+            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}; teleports {}; SETANIMSET binds {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances, self.ab.teleports, self.ab.binds);
             for (j, k) in f.ctls.iter().enumerate() {
                 let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
                 let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
@@ -1689,6 +1734,8 @@ pub(crate) struct AbCounts {
     pub asleep: usize,
     /// (lane aistate3) func_0057D710 made on the bodies (ai::SETANIMSET's weapon kind)
     pub weapon_taken: usize,
+    /// (lane aibody20) ai::SETANIMSET's named binds asked of the driven bodies
+    pub binds: usize,
     /// (lane aibody6) func_0057D710's PickVariant draws taken from the game's stream at the call
     pub weapon_draws: usize,
     /// (lane aibody6) ai::STANCE's Begin/End written on the bodies
