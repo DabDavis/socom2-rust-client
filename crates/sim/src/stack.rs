@@ -71,6 +71,7 @@ pub const ANIMATE: i32 = 13;
 pub const CQBATTACK: i32 = 14;
 pub const PATHRECOVER: i32 = 16;
 pub const SUSPENDED: i32 = 18;
+pub const SHOTAT: i32 = 19;
 pub const RELOAD: i32 = 20;
 pub const NOAMMO: i32 = 21;
 pub const HOSTAGE: i32 = 23;

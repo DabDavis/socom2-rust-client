@@ -421,6 +421,9 @@ pub struct Free {
     pub last_pos_updates: Vec<usize>,
     /// (lane aibody12) the reloads' pops (CAiSReload done), for the report
     pub reloads_done: u32,
+    /// (lane aibody14) CSealCtrlAi::Tick's SHOTAT pushes made / refused (CanPushAiState false: the alert at m_724)
+    pub shotat_pushes: u32,
+    pub shotat_refused: u32,
 }
 
 /// (lane ai28) What the AIs' carried looks did.
@@ -526,6 +529,108 @@ impl sim::starget::Host for TargetHost<'_> {
     }
     fn path_free(&mut self) -> Result<bool, String> {
         self.route_free.ok_or_else(|| "func_005629B0: the controller's path words not made".into())
+    }
+}
+
+/// AI_STATE_SHOTAT (ai_states.h)
+const SHOTAT: i32 = sim::stack::SHOTAT;
+
+/// Lane aibody14: what the shot-at state's push (CAiSShotAt::OnSignal(0)) reads of its AI -- the controller's stance
+/// (the follower's words), GetAiAware, the stack's clock, the mission's rand; the order anim is refused by name.
+struct ShotHost<'a> {
+    stance: i32,
+    aware: u8,
+    timer: f32,
+    rand: &'a mut dyn FnMut() -> i32,
+}
+
+impl sim::shotat::Host for ShotHost<'_> {
+    fn rand(&mut self, _: sim::shotat::Draw) -> i32 {
+        (self.rand)()
+    }
+    fn stack_timer(&self) -> f32 {
+        self.timer
+    }
+    fn stance(&self) -> i32 {
+        self.stance
+    }
+    fn aware(&self) -> u8 {
+        self.aware
+    }
+    fn m26c(&self) -> u8 {
+        0
+    }
+    fn fleeing(&self) -> bool {
+        false
+    }
+    fn underfire(&self) -> f32 {
+        0.0
+    }
+    fn underfire_move(&self) -> f32 {
+        0.0
+    }
+    fn has_goal(&self) -> bool {
+        false
+    }
+    fn seal_pos(&self) -> [f32; 3] {
+        [0.0; 3]
+    }
+    fn order_anim(&mut self) -> Result<(), String> {
+        Err("func_00571010(ai, func_00609530(0), 2, 11): the order anim not written live".into())
+    }
+    fn play_ai_sound(&mut self, _: i32, _: f32, _: i32) -> Result<(), String> {
+        Err("PlayAiSound: not asked by the push".into())
+    }
+    fn dive_may(&mut self) -> Result<bool, String> {
+        Err("func_00584B00: not asked by the push".into())
+    }
+    fn dive(&mut self) -> Result<(), String> {
+        Err("func_0057E540: not asked by the push".into())
+    }
+    fn set_spray_timer(&mut self, _: f32) -> Result<(), String> {
+        Err("SetSprayTimer: not asked by the push".into())
+    }
+    fn set_ai_aware(&mut self, _: u8, _: Option<[f32; 3]>, _: f32) -> Result<(), String> {
+        Err("SetAiAware: not asked by the push".into())
+    }
+    fn set_look_pos(&mut self, _: u8, _: [f32; 3]) -> Result<bool, String> {
+        Err("SetLookPosW: not asked by the push".into())
+    }
+    fn look_flags_timer(&mut self, _: u32, _: u8, _: f32) -> Result<(), String> {
+        Err("ModifyLookFlags: not asked by the push".into())
+    }
+    fn clear_look(&mut self, _: u8) -> Result<(), String> {
+        Err("ClearLook: not asked by the push".into())
+    }
+    fn speed(&mut self, _: f32) -> Result<(), String> {
+        Err("func_00570F90: not asked by the push".into())
+    }
+    fn change_stance_delayed(&mut self, _: i32, _: i32, _: f32) -> Result<(), String> {
+        Err("ChangeStanceDelayed: not asked by the push".into())
+    }
+    fn set_stance_delayed(&mut self, _: i32, _: f32) -> Result<(), String> {
+        Err("SetStanceDelayed: not asked by the push".into())
+    }
+    fn on_maps(&mut self, _: [f32; 3]) -> Result<bool, String> {
+        Err("GetLocation: not asked by the push".into())
+    }
+    fn push_hide_plan(&mut self, _: [f32; 3]) -> Result<(), String> {
+        Err("func_005F0B30: not asked by the push".into())
+    }
+    fn step_away(&mut self, _: [f32; 3]) -> Result<Option<[f32; 3]>, String> {
+        Err("func_00559580: not asked by the push".into())
+    }
+    fn set_goal_pos(&mut self, _: u8, _: [f32; 3], _: f32) -> Result<bool, String> {
+        Err("SetGoalPos: not asked by the push".into())
+    }
+    fn set_goal_dir(&mut self, _: u8, _: [f32; 3], _: bool) -> Result<(), String> {
+        Err("SetGoalDir: not asked by the push".into())
+    }
+    fn set_ai_mode(&mut self, _: u8) -> Result<(), String> {
+        Err("SetAiMode: not asked by the push".into())
+    }
+    fn set_ai_bit2(&mut self, _: bool) -> Result<(), String> {
+        Err("SetAiBit2: not asked by the push".into())
     }
 }
 
@@ -1852,6 +1957,11 @@ impl Free {
                         }
                     }
                 }
+                // (lane aibody14) the shot-at state pushed: its Tick reads m_aibit7 first (fleeing: straight to step 5), which
+                // CSealCtrlAi::Tick's courage/threat test (seal_ai.cpp 7660, before the push) sets -- not computed here
+                Some(SHOTAT) => {
+                    k.refused.get_or_insert("CAiSShotAt::Tick: m_aibit7 (CSealCtrlAi::Tick's flee test, seal_ai.cpp 7660) not computed".into());
+                }
                 Some(t) => {
                     k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
                 }
@@ -1859,6 +1969,51 @@ impl Free {
                 None if k.stack.is_some() => {}
                 None => {
                     k.refused.get_or_insert("CSealCtrlAi::Tick: the state stack not computed".into());
+                }
+            }
+            // (lane aibody14) CSealCtrlAi::Tick's under-fire push (seal_ai.cpp 7697, after func_00561B90): m_underfire past
+            // data_0064FDE8 and SHOTAT not on top -- PushAiState(SHOTAT, 0) (CanPushAiState(19, 0); its SIGNAL_0 is
+            // CAiSShotAt::OnSignal(0): the stance noted, Random(0.05, 0.2), under the general alert the order anim), then
+            // m_5c = m_724 and CSealCtrl::PlayAiSound(13, 0.15, AIE_NONE) (Chance(0.15)'s draw; the sound not modelled, no
+            // event for AIE_NONE); refused, SetAiAware(DIRECTION, &m_724, -1) and the words cleared. The m_cone_vec /
+            // m_cone_dot it also writes are the view cone's, made again by the next UpdateViewCone (`view_cone_ai`).
+            if k.refused.is_none() {
+                let r = (|| -> Result<(), String> {
+                    let (_, push_at, _) = c.under.ok_or("CSealCtrlAi::Tick: the under-fire data (data_0064FDD8..) not read")?;
+                    let st = match k.stack.clone() {
+                        Some(st) if !(k.underfire.value <= push_at) && st.top() != SHOTAT => st,
+                        _ => return Ok(()),
+                    };
+                    let held = k.script.as_ref().is_some_and(|s| s.f.w.hold) && st.kinds.contains(&sim::stack::SCRIPT);
+                    let pi = sim::stack::PushIn { bits: (k.asleep as u32) << 8 | (k.snoozing as u32) << 9, alive: true, m14: (held as u32) << 2, stun: false, script: None, own_rec: None };
+                    let script = k.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, k.aware.band() as i32));
+                    let ok = sim::stack::can_push(SHOTAT, 0, &st, &pi, || sim::stack::own_can_push(st.top(), SHOTAT, script))?;
+                    let pushed = if ok {
+                        let top = on_top_of(&self.follow, i);
+                        k.stack_push(&c, SHOTAT, top).ok_or_else(|| k.refused.clone().unwrap_or_default())?
+                    } else {
+                        false
+                    };
+                    if pushed {
+                        let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
+                        let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand };
+                        let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
+                        k.sshotat = Some(s);
+                        k.stack_timer = 0.0;
+                        let _ = sim::shotat::rfloat_chance(0.15, &mut h);
+                        self.shotat_pushes += 1;
+                    } else {
+                        let delay = c.aware_delay();
+                        k.aware.set_band(sim::aware::Who { asleep15: false, alive: true }, sim::aware::DIRECTION, -1.0, navy, delay).map_err(|e| e.to_string())?;
+                        k.underfire.value = 0.0;
+                        k.underfire.goal = 0.0;
+                        k.m730 = None;
+                        self.shotat_refused += 1;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = r {
+                    k.refused.get_or_insert(format!("PushAiState(SHOTAT): {e}"));
                 }
             }
             // Tick's alertness part (the AI alive: no death is computed in the free loop; awake, so bit 15's guard is off)

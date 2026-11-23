@@ -1,7 +1,7 @@
 //! The GS's state and what each register write does (gs.c's G, gs_write, the transfers, the CLUT
 //! load, the vertex queue and its kicks), plus the GIF paths in front of it (gif.c).
 
-use std::collections::HashMap;
+type HashMap<K, V> = crate::fx::FxMap<K, V>;
 use std::sync::Arc;
 
 use crate::mem::{LocalMem, psm};
@@ -369,6 +369,9 @@ pub struct Gs {
     pub vq: [Vtx; 3],
     pub nv: usize,
     pub clut: Clut,
+    /// (lane vujit3) moved by every CLUT load (and by whoever else writes `clut`); the CLUT hashes kept for it
+    pub clut_gen: u64,
+    clut_memo: (u64, Vec<(u32, u64)>),
     pub trx: Trx,
     pub paths: [GifPath; 4],
     /// the GS -> host transfer's words (TRXDIR 1)
@@ -429,8 +432,10 @@ impl Gs {
             ctx_epoch: 0,
             ctx_serial: 0,
             tex_serial: 0,
-            tcache: HashMap::new(),
-            xfers: HashMap::new(),
+            tcache: HashMap::default(),
+            clut_gen: 0,
+            clut_memo: (u64::MAX, Vec::new()),
+            xfers: HashMap::default(),
             skip_transfers: true,
             xfers_skipped: 0,
             xfers_skipped_bytes: 0,
@@ -540,6 +545,7 @@ impl Gs {
             return;
         }
         let n = if t8 { 256 } else { 16 };
+        self.clut_gen += 1;
         let (cpsm, cbp, csa) = (t.cpsm, t.cbp, t.csa);
         let cpsm16 = if cpsm == 2 { psm::CT16 } else { psm::CT16S };
         for i in 0..n {
@@ -789,6 +795,62 @@ impl Gs {
         let (mut blk, mut n) = (u32::MAX, 0u32);
         let per = 32 / NB;
         let mask = if NB == 32 { u32::MAX } else { (1u32 << NB) - 1 };
+        // (lane vujit2) the formats of a fixed block layout by row runs (`LocalMem::put_row`): the pixels the loop
+        // below stores -- every pixel of the whole quadwords up to the transfer's end -- in its order, each block's
+        // stores counted as it counts them (held equal by `tests/image_rows.rs`)
+        if active && w > 0 && h > 0 && x < w && y < h && !slow_image() {
+            use crate::mem::psm::*;
+            let avail = (words.len() & !3) as u64 * per as u64;
+            let remain = (h - y) as u64 * w as u64 - x as u64;
+            let npx = avail.min(remain);
+            let val = |i: u64| (words[(i / per as u64) as usize] >> ((i % per as u64) as u32 * NB)) & mask;
+            macro_rules! rows {
+                ($p:expr) => {{
+                    let mut acc = (blk, n);
+                    let mut i = 0u64;
+                    while i < npx {
+                        let seg = ((w - x) as u64).min(npx - i) as i32;
+                        let (mut xa, ya) = ((dx + x) & 2047, (dy + y) & 2047);
+                        let mut done = 0;
+                        while done < seg {
+                            let k = (seg - done).min(2048 - xa);
+                            let at = i + done as u64;
+                            mem.put_row::<{ $p }>(dbp, dbw, xa, ya, k, |j| val(at + j as u64), &mut acc, &mut blocks);
+                            xa = (xa + k) & 2047;
+                            done += k;
+                        }
+                        i += seg as u64;
+                        x += seg;
+                        if x >= w {
+                            x = 0;
+                            y += 1;
+                            if y >= h {
+                                active = false;
+                                break;
+                            }
+                        }
+                    }
+                    (blk, n) = acc;
+                    true
+                }};
+            }
+            let fast = match (NB, dpsm) {
+                (32, CT32) => rows!(CT32),
+                (32, Z32) => rows!(Z32),
+                (16, CT16) => rows!(CT16),
+                (16, CT16S) => rows!(CT16S),
+                (16, Z16) => rows!(Z16),
+                (16, Z16S) => rows!(Z16S),
+                (8, T8) => rows!(T8),
+                (4, T4) => rows!(T4),
+                _ => false,
+            };
+            if fast {
+                mem.touch_n(blk, n);
+                (t.x, t.y, t.active) = (x, y, active);
+                return;
+            }
+        }
         'q: for q in words.as_chunks::<4>().0 {
             if !active {
                 break;
@@ -1037,10 +1099,23 @@ impl Gs {
         p
     }
 
-    fn clut_hash(&self, t: &TexCtx) -> u64 {
+    fn clut_hash(&mut self, t: &TexCtx) -> u64 {
         if !psm::is_indexed(t.psm) {
             return 0;
         }
+        // (lane vujit3) kept per CLUT load: the hash was 256 steps for every texture looked up
+        let sel = psm::is_4bit(t.psm) as u32 | (((t.cpsm >> 8) & 31) << 1) | ((t.cpsm & 0xFF) << 8);
+        if self.clut_memo.0 != self.clut_gen {
+            self.clut_memo = (self.clut_gen, Vec::new());
+        }
+        if let Some(&(_, h)) = self.clut_memo.1.iter().find(|e| e.0 == sel) {
+            return h;
+        }
+        let h = self.clut_hash_of(t);
+        self.clut_memo.1.push((sel, h));
+        h
+    }
+    fn clut_hash_of(&self, t: &TexCtx) -> u64 {
         let mut h: u64 = 0xCBF2_9CE4_8422_2325;
         let mut mix = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01B3);
         if psm::is_4bit(t.psm) {
@@ -1320,4 +1395,11 @@ pub fn clut_xy(i: u32, t8: bool) -> (i32, i32) {
     } else {
         ((i & 7) as i32, (i >> 3) as i32)
     }
+}
+
+/// (tests) [`Gs::image`] stores by its pixel loop only, not by row runs (`tests/image_rows.rs`'s reference).
+#[doc(hidden)]
+pub static SLOW_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn slow_image() -> bool {
+    SLOW_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }

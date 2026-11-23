@@ -360,6 +360,35 @@ that cannot fail will lie).
     while it runs -- `settle()` before touching `gs` (or what the kick hook shares) outside
     `after_gs`. The kick hook runs on that thread: the viewer's GpuGs is `Arc<Mutex>`, not
     `Rc<RefCell>`. One frame in flight at most.
+  - (lane vujit2) In a threaded pipeline the mission's calls queue too: `render_world`, `fifo_phase`,
+    `fifo_load_phase0`, `ztest_on_write`, `feed_vif`, `feed_path3` and `swap` start the GS thread instead of
+    settling, a frame ends at `swap`'s flip and RenderWorld waits for all but the last frame sent. Anything that
+    reads GS memory (a read-back, `gs.mem`, the GpuGs) settles first; the stand-in GS answers only `rasterize`. Do
+    not add a `settle()` to `--play`'s per-frame path: it serialises the simulation with the GS again.
+  - `Pipeline::set_vu_threaded` (on for `--play`, `VIEW_VU_THREAD=1` for the map viewer): VIF1/VU1 on a third
+    thread between the packets and the GS. Everything for the GS then goes through that thread (`to_gs`), in
+    order; `FrameStats`' VIF/VU counts and times are not counted while it runs; `keep_kicks`/`kick_probe` keep
+    VIF1/VU1 on the caller's thread. `tests/threaded.rs` holds both stages (`THREAD_MAPS=all`).
+  - The GPU back end's write-backs and merges read back only the rows they use; a write-back is not a choice
+    (the float colour on the GPU is not memory's: skipping one changes later blends).
+  - (lane vujit3) **What the write-back fed can be fed on the GPU instead** -- skipping a write-back is wrong, but
+    giving its reader the same values without memory is not. M51's per-frame pair: the 256x256 pass (FBW 4) tests
+    the scene's Z16S depth through a bw-4 view of the same memory (ZTST GEQUAL, ZMSK: the ZBUF takes FRAME's FBW,
+    so a buffer of another width over the same blocks), and seven PSMT8 textures (CLUT) read the 256x256 CT16
+    target. `alias_copy` (a depth buffer only tested takes another depth buffer's blocks of its format: the stored
+    Z is the drawn value, so the copy is exact) and `gpu_texture` (alias.wgsl's texdec: each texel's bits out of
+    the pixel's value as `value_of` stores it, then gs::tex::texel's CLUT/TEXA). The source buffer stays unwritten
+    until something on the CPU reads it. Invariants: two buffers over one memory are never both unwritten (the
+    alias only when the kick does not write Z, its target not dirty); the copy/decode is redone when the source's
+    `draws` count moves. Held: `SOCOM_GPU_VERIFY=1` checks every copy and decode against the write-back's result
+    (panics on a difference); `SOCOM_GPU_WRITEBACK=1` is the old path.
+  - (lane vujit3) **`sync()` marks every buffer current, not only those it wrote back**: a buffer over another's
+    memory (M51's bw-4 depth view) then misses what the sync wrote, so in `--shot`/`--sync-all` that pass tests
+    stale depth, while the lazy path (the window, `--play`) re-reads it -- the two paths are not the same picture
+    there. Found, not fixed (fixing it moves `identity.sh`'s references). So `--sync-all` never exercises the
+    mid-frame copy: hold GPU-side changes with `SOCOM_GPU_VERIFY=1` on a lazy run, not with `--sync-all` alone.
+  - A merge over a dirty buffer replaces its draws with memory's (M51's 256x256 target sits under the texture
+    loads: 512 blocks a frame). Memory's bytes being the same is no reason to skip it.
   - The transfer skip (`Gs::image`): a whole transfer is skipped only when every block it last
     wrote still has the generation it left and none is held by a GPU buffer (`watch_fb`: a write
     there makes `render` re-read memory over its draws). Whole loads never repeat (the buffers

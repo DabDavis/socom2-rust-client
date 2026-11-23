@@ -260,6 +260,9 @@ impl Scene {
         // (`VIEW_THREADS=0`: one thread). SAFETY: the hook captures only an Arc<Mutex<GpuGs>>
         // and a static.
         unsafe { self.pipe.set_threaded(std::env::var("VIEW_THREADS").map_or(true, |v| v != "0")) };
+        // (lane vujit2) VIF1/VU1 on a thread of their own too: `--play`'s (Scene::start_play), else `VIEW_VU_THREAD=1`
+        // (its frames' VIF/VU counts and times are then not counted). SAFETY: as above.
+        unsafe { self.pipe.set_vu_threaded(std::env::var("VIEW_VU_THREAD").is_ok_and(|v| v == "1")) };
         let g = self.gpu.clone();
         if self.grey {
             // TME off, the context otherwise as drawn (one copy per context the GS resolves)
@@ -343,6 +346,13 @@ impl Scene {
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::handle::ambient_noise(&m))
         })();
+        // (lane aibody14) theMission's ai_params.stealth_noise (the footstep's factor)
+        self.hear.stealth_noise = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::aievent::stealth_noise(&m))
+        })();
         // (lane aibody7) theMission's AI limits (the snoozer's)
         self.snooze_limits = (|| {
             let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
@@ -389,6 +399,9 @@ impl Scene {
     /// (`computed_start`'s player: `sim::play::Player::start`, the record the template of the
     /// first tick's state).
     fn start_play(&mut self, seed: &std::path::Path, mission: Option<u32>) -> Result<play::Play, String> {
+        // (lane vujit2) the play's frames with VIF1/VU1 on their own thread (`VIEW_VU_THREAD=0`: on this one).
+        // SAFETY: the kick hook as `hook`'s.
+        unsafe { self.pipe.set_vu_threaded(std::env::var("VIEW_VU_THREAD").map_or(true, |v| v != "0")) };
         // (lane pplayer7) `--mission DB --play` with no `--seed`: no record at all -- the player made,
         // created and ticked from its creation (`sim::play::Player::created`)
         if seed.as_os_str().is_empty() {
@@ -564,6 +577,9 @@ impl Scene {
             self.followers_setup();
         }
         self.pview = Some((p.cam.as_ref().map(|c| c.0.matrix), p.player.zoom.range, p.player.zoom.scope() || p.player.zoom.binocs()));
+        // (lane aibody14) the player's footstep this frame's EventTicks read: the last tick's PrePostTick (the frame
+        // before's; the bound where none is recorded for it)
+        self.hear.player_foot = p.foot[1].filter(|(t, _)| *t == p.ticks).map(|(_, x)| x);
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
@@ -948,7 +964,6 @@ impl Scene {
         if let Some(ch) = self.chars.as_mut()
             && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == p.child)
         {
-            self.pipe.settle();
             p.pose(&mut s.0.seal);
             w.tree.children[p.child] = s.0.seal.node.clone();
             for (k, m) in s.0.seal.palette().into_iter().enumerate() {
@@ -1146,7 +1161,6 @@ impl Scene {
                     self.pipe.fifo_phase(a, 14, 0, false);
                 }
             }
-            self.pipe.settle();
             let mut words: Vec<Vec<u32>> = vec![];
             let d = {
                 let tm = self.pipe.textures.texmgr().expect("the mission's texture manager");
@@ -2990,11 +3004,13 @@ fn main() {
             }
             if (hold || shoot_pad) && k % 300 == 0 {
                 eprintln!(
-                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger)",
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger); SHOTAT pushed {} refused {}",
                     s.ab.reloads,
                     s.ab.reloads_not,
                     s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
-                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>()
+                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>(),
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_pushes),
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_refused)
                 );
             }
             if full && !popup_up {
@@ -3155,6 +3171,12 @@ fn main() {
             // `--sync-all` the old checking path on every frame
             if k + 1 == n || sync_all {
                 last = Some(s.frame_m(&m, &mut t));
+                // (lane vujit3) PLAY_MEM_HASH=1: GS memory's FNV-1a hash after each synced frame (`--sync-all`: the
+                // GPU-side copies and decodes held to SOCOM_GPU_WRITEBACK=1's write-backs frame by frame)
+                if std::env::var_os("PLAY_MEM_HASH").is_some() {
+                    let h = s.pipe.gs.mem.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+                    eprintln!("[play] mem {k} {h:016x}");
+                }
             } else {
                 s.frame_only_m(&m, &mut t);
                 let g = s.gpu.clone();
@@ -3203,6 +3225,7 @@ fn main() {
         eprintln!("[play] the reticle cast: {} SetAimPointW calls, the last point {:?}, refused {:?}; the aim's point {:?}", p.casts, p.reticle, p.cast_refused, p.player.aim.point);
         s.world_report();
         print_times(&t, wall);
+        eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
         if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
             // --out FILE.png, or a directory: play_<map>.png in it
             let mut p = PathBuf::from(out);

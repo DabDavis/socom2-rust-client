@@ -1,21 +1,21 @@
 //! Lane aibody6: the player's footstep range (`sim::aievent::foot_range`, func_00550A80 at PrePostTick: the controller's
 //! throttles, the speed, the ground's soil -- STEALTH_FACTOR --, theMission's stealth_noise, saturated) held to the
 //! own event the `[sn] Q` lines list for the player (owner = the `[sim] S` id), from the player's `[sim]` phase lines of
-//! the same frame. The record does not name the ground polygon's material: the soil counts as met when the range
-//! equals the computed one for SOME soil the mission's materials hold (or none) -- the speed and throttles are not
-//! free. A frame is counted only where the phase used is the frame's last move (the `e` line's velocity and throttles).
-//! Negative control (FOOT_NEG=1): the speed ignored (f = 0: the standing range).
+//! frame BEFORE the Q line's (the AIs' EventTick in frame F reads the player's PrePostTick of F-1), phase `c`
+//! (PostPreTick done: func_00550A80 is PrePostTick's first call, so it reads the throttles and m_velW the PostPreTick
+//! left). The record does not name the ground polygon's material: with a polygon (the phase's m_last_altitude) the soil
+//! counts as met when the range equals the computed one for SOME STEALTH_FACTOR the mission's materials hold; with none,
+//! no soil term -- the speed and throttles are not free.
+//! Negative controls: FOOT_NEG=1 the speed ignored (f = 0: the standing range); FOOT_OFS=0 (the Q line's own frame,
+//! lane aibody6's reading: 4,292/4,932) and FOOT_PH=3 (the phase after PrePostTick: 4,286/4,920) part the moves' starts.
 //!
-//! **OPEN -- not held, so not used live** (`#[ignore]`: a measurement). On the `[sim]` frame whose zVid frameNumber is
-//! the Q line's: sn5-meet6A 2,929/3,279 and sn5-shoot 1,462/1,653 own events met (moving 1,062/1,598); the misses
-//! are the moves' starts and changes (Q 3650: 0.0132 where the formula gives lo..hi by a speed of 10.9 -- no soil
-//! fits; Q 3651-3655 imply an f that is not linear in |velW| of any phase). So the speed func_00550A80 reads at
-//! PrePostTick is not any phase line's m_velW as recorded, or another writer sets the range: not found.
+//! **Held (lane aibody14)**: sn5-meet6A 3,271/3,271 and sn5-shoot 1,649/1,649 -- 4,920/4,920, moving 1,595/1,595. The
+//! aibody6 misses (Q 3650's 0.0132 at a phase speed of 10.9) were the frame: the move starts one frame later than the
+//! event read.
 //!
 //! SOCOM_FOOT_RECS (colon-separated; default ~/.cache/socom-sense/sn5-meet6A:sn5-shoot).
 
 #[test]
-#[ignore]
 fn foot_record() {
     let home = std::env::var("HOME").unwrap_or_default();
     let recs = std::env::var("SOCOM_FOOT_RECS").unwrap_or(format!("{home}/.cache/socom-sense/sn5-meet6A:{home}/.cache/socom-sense/sn5-shoot"));
@@ -25,7 +25,7 @@ fn foot_record() {
     };
     let neg = std::env::var("FOOT_NEG").as_deref() == Ok("1");
     // the `[sim]` frame whose move the Q line's event holds, relative to the Q line's frame number
-    let ofs: i64 = std::env::var("FOOT_OFS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ofs: i64 = std::env::var("FOOT_OFS").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
     let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
@@ -84,7 +84,9 @@ fn foot_record() {
             let Some(rsq) = (0..e.len().saturating_sub(8)).step_by(9).find(|&j| e[j + 2] == player.to_string()).and_then(|j| sim::record::hexf(e[j + 4])) else { continue };
             // the frame's last phase (PrePostTick's move done): the `e` line's, else the latest one recorded
             let Some(f) = by_n.get(&((fno as i64 + ofs) as usize)) else { continue };
-            let Some(ph) = f.phases.iter().rev().flatten().next() else { continue };
+            // phase `c` (PostPreTick done): what PrePostTick's first call reads (FOOT_PH another phase, the control)
+            let php: usize = std::env::var("FOOT_PH").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+            let Some(ph) = f.phases[php].as_ref() else { continue };
             let Some(thr) = ph.thr else { continue };
             n += 1;
             dn += 1;
@@ -92,7 +94,8 @@ fn foot_record() {
             if mv {
                 moving += 1;
             }
-            let ok = soils.iter().any(|&s| sim::aievent::foot_range(&k, [thr[0], thr[1]], ph.vel_w, s, false, sn).is_ok_and(|r| (r * r).to_bits() == rsq.to_bits()));
+            // no ground polygon: no soil term; else some material's STEALTH_FACTOR (0.5 one with none)
+            let ok = soils.iter().filter(|s| s.is_some() == ph.alt_poly).any(|&s| sim::aievent::foot_range(&k, [thr[0], thr[1]], ph.vel_w, s, false, sn).is_ok_and(|r| (r * r).to_bits() == rsq.to_bits()));
             if ok {
                 met += 1;
                 dm += 1;
