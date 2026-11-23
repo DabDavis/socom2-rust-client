@@ -65,6 +65,14 @@ pub struct Body {
     /// (lane pplayer11) The SEAL's health for HandleFallingDamage (`m_ffc`, `m_1014`, `m_health`, `m_isAlive`):
     /// the caller's copy in before the tick and out after (None: a hurting landing refused).
     pub fall_health: Option<crate::damage::Health>,
+    /// (lane aibody19) ai::ANIMATE's anims the mission's walk asked this frame (anim, the block's stance byte), pushed
+    /// by the body's frame after its PreTick (`Player::walk_anims_run`), and the top blend's m_animType the walk read
+    /// (state 4's wait) -- the frame's start: the walk runs after entity_pre_tick, so a PreTick that changes the top
+    /// refuses rather than answering the walk late
+    pub walk_anims: Vec<(i32, u8)>,
+    pub walk_top: Option<i32>,
+    /// (lane aibody19) the walk's pushes taken (func_00588BC0 asked) and skipped (the anim already the top's)
+    pub walk_pushed: (u32, u32),
     pub f60: f32,
     pub f64: f32,
     pub f68: f32,

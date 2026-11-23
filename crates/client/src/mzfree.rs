@@ -1385,6 +1385,9 @@ pub struct FollowFree {
     /// over the frames its body is ticked -- a rush's AI SEAL target ([`RushHost`]); a body not ticked is dropped
     pub ai_more: BTreeMap<usize, ([f32; 3], i32, Option<bool>)>,
     pub ai_valid: BTreeMap<usize, sim::aimap::Loc>,
+    /// (lane aibody19) the top blend's m_animType each driven body's ai::ANIMATE read this frame (state 4's wait:
+    /// `bodies`' -- the frame's start), handed to the body's frame, which refuses when its PreTick changed it
+    pub top_reads: BTreeMap<usize, i32>,
     pub consts: Option<sim::followtick::Consts>,
     /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
     pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
@@ -3171,6 +3174,14 @@ impl sim::aitask::Host for TaskHost<'_> {
         }
         self.follow.followers.get_mut(&s).unwrap().bit2 = Some(bit2);
         Some(Ok(()))
+    }
+    /// Lane aibody19: the top blend's m_animType (-1: none) of a driven body as the frame began (`FollowFree::bodies`,
+    /// the viewer's followers_pre: its last Tick's) -- the walk (priority 3.0) runs after the body's PreTick, which the
+    /// body's frame checks left it so (`sim::play::Player::walk_anims_run`); not driven: not computed.
+    fn top_anim(&mut self, s: usize) -> Option<i32> {
+        let t = self.follow.bodies.get(&s)?.top_anim;
+        self.follow.top_reads.insert(s, t);
+        Some(t)
     }
     /// Lane ai11: m_health -- [`Free::health`]'s, else the constructor's 1.0.
     fn health(&mut self, s: usize) -> Option<f32> {

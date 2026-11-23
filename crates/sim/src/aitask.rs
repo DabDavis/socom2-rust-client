@@ -217,8 +217,10 @@ pub enum Effect {
     /// lane aigoto: SetAiMode(3)'s func_0056C080(this, &m_path, &CAiMapLoc::invalid) -- the leg deployed on the host's
     /// path (`sim::gotoai::deploy`); the host makes it before the controller's next frame (nothing between reads it)
     Deploy,
-    /// ai::ANIMATE's anim (func_00588BC0, or the CQB victim's fall), on the SEAL's body
-    PlayAnim { anim: i32, cqb: Option<bool> },
+    /// ai::ANIMATE's anim (func_00588BC0, or the CQB victim's fall), on the SEAL's body; `stance` the block's byte 0x21
+    /// (11: the body's own m_state) -- the push and its `type != top->m_animType` test are the body's (lane aibody19:
+    /// after its PreTick, before its Tick -- the scheduler's anims at 3.0 between entity_pre_tick and entity_tick)
+    PlayAnim { anim: i32, cqb: Option<bool>, stance: u8 },
     /// ai::ANIMATE's End: m_desiredState = 0
     DesiredStateClear,
     /// ai::LOOKAT: SetLookPosW / SetLookDirW(AIL_EVENT, ..) taken, with the task's rate, flags and timer
@@ -2636,7 +2638,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                         wr32(block, 0x2C, anim as u32);
                         let cqb = c.cqb.map(|q| q.contains(&anim));
                         if let Some(ai) = h.ctl(d) {
-                            ai.effects.push(Effect::PlayAnim { anim, cqb });
+                            ai.effects.push(Effect::PlayAnim { anim, cqb, stance: block[0x21] });
                             match cqb {
                                 None => ai.refuse("ai::ANIMATE: the CQB anim types not given (the anim's kind unknown)".into()),
                                 Some(true) => ai.refuse("ai::ANIMATE: a CQB anim (bit 6, the victim's death: not run here)".into()),

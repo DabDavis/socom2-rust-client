@@ -1443,6 +1443,38 @@ impl Player {
         shoot.check_di_shoot(col, vu0, mats, &mut self.aim, lim, &body, &input, linear, &mut assist)
     }
 
+    /// (lane aibody19) CTPlay::Tick's state 1 on this body as the walk asked it (seal_tasks.cpp, OVL2 0x5D2F30): the
+    /// anim pushed by func_00588BC0(type, state, 0, 0) unless it is the top blend's m_animType already, the state the
+    /// block's byte 0x21 (11: CBody::m_state). The walk's read of the top (state 4) was the frame's start: a PreTick
+    /// that changed it refuses. A push whose PickVariant would draw refuses (its draw is the walk's, earlier in the stream).
+    pub fn walk_anims_run(s: &mut Body, cx: &crate::machine::Ctx) -> R<()> {
+        if let Some(read) = s.walk_top.take() {
+            let now = s.stack.top().map_or(-1, |t| t.anim_type as i32);
+            if now != read {
+                return Err("ai::ANIMATE: the walk read the top blend before this body's PreTick changed it (the walk runs after entity_pre_tick)");
+            }
+        }
+        for (anim, stance) in std::mem::take(&mut s.walk_anims) {
+            let top = s.stack.top().ok_or("ai::ANIMATE: func_00555170's top blend none (the game reads through it)")?.anim_type as i32;
+            if anim == top {
+                s.walk_pushed.1 += 1;
+                continue;
+            }
+            let state = if stance == 11 { s.stack.state as i32 } else { stance as i32 };
+            let prev = cx.draws.borrow_mut().replace(crate::machine::Draws::any(&[]));
+            let r = s.push(cx, anim, state, false);
+            *cx.draws.borrow_mut() = prev;
+            match r {
+                Ok(_) => s.walk_pushed.0 += 1,
+                Err("a weighted draw the port's PickVariant did not make") => {
+                    return Err("ai::ANIMATE: func_00588BC0's PickVariant draws (the walk's place in the stream, before the body's frame)");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn tick_a(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Half> {
         let cx = st.cx;
         let dt = inp.dt;
@@ -1728,6 +1760,9 @@ impl Player {
         let cuts = crate::body::pre_tick_cuts(thr, &c, s.stack.state, top.state as i32, g.eb8)?;
         [s.m_23c, s.m_240, s.m_244] = cuts;
         out.a = Some(self.snap());
+        // (lane aibody19) the scheduler's anims (CZAnim at priority 3.0: after entity_pre_tick 1.0 and weapon_pre_tick,
+        // before CAiEventTick 4.5 and entity_tick 4.6 -- st_core.cpp's AddTask list) between this body's PreTick and Tick
+        Self::walk_anims_run(&mut self.body, cx)?;
         if !inp.switch {
             self.m258 = true;
             out.e = self.snap();

@@ -944,6 +944,9 @@ impl Scene {
         let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
         let mut reload_fx: std::collections::HashMap<usize, Vec<Option<u32>>> = Default::default();
         let mut orders: std::collections::HashMap<usize, Vec<(Option<i32>, u8, u32, i32, i32)>> = Default::default();
+        // (lane aibody19) ai::ANIMATE's pushes and top reads the walk made this frame, for each body's frame after its PreTick
+        let mut walk_anims: std::collections::HashMap<usize, Vec<(i32, u8)>> = Default::default();
+        let mut top_reads = self.mz.as_mut().and_then(|m| m.free.as_mut()).map(|f| std::mem::take(&mut f.follow.top_reads)).unwrap_or_default();
         // (lane aibody15) the AI anim word's constants (data_0064FE50, the bands) and the game clock (theMission's m_timer)
         let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
         let clock = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0.0, |f| f.follow.clock);
@@ -991,6 +994,13 @@ impl Scene {
                     // (lane aibody15) func_00571010 past its band test: func_00571150 on the body
                     sim::aitask::Effect::OrderAnim { draw, kind, pri, band, state } => {
                         orders.entry(j).or_default().push((*draw, *kind, *pri, *band, *state));
+                        false
+                    }
+                    // (a CQB anim or one of unknown kind refused its controller in the walk)
+                    sim::aitask::Effect::PlayAnim { anim, cqb, stance } => {
+                        if *cqb == Some(false) {
+                            walk_anims.entry(j).or_default().push((*anim, *stance));
+                        }
                         false
                     }
                     _ => true,
@@ -1153,6 +1163,22 @@ impl Scene {
                 }
                 self.ab.stances += 1;
             }
+            // (lane aibody19) the walk's ANIMATE on this body: pushed in its frame after PreTick (`walk_anims_run`)
+            let wa = walk_anims.remove(&x.idx).unwrap_or_default();
+            let wt = top_reads.remove(&x.idx);
+            if !wa.is_empty() || wt.is_some() {
+                if sleep.get(x.idx).copied().flatten() == Some(true) {
+                    let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
+                    eprintln!("[ab] {}: its body refused: {e}", x.name);
+                    x.refused = Some(e);
+                    continue;
+                }
+                for (a, _) in &wa {
+                    eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
+                }
+                x.play.player.body.walk_anims = wa;
+                x.play.player.body.walk_top = wt;
+            }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
                 x.play.player.asleep_tick(1.0 / 60.0);
@@ -1228,6 +1254,9 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+            if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
+                x.refused = Some("ai::ANIMATE: the body's frame did not reach its Tick (the walk's push not run)".into());
+            }
             if x.play.parked.is_some() {
                 parked.push(n);
             }

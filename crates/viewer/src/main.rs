@@ -3184,6 +3184,10 @@ fn main() {
                         s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_refused)
                     );
                 }
+                if k % 300 == 0 {
+                    let (pu, same) = s.followers.iter().fold((0, 0), |a, x| (a.0 + x.play.player.body.walk_pushed.0, a.1 + x.play.player.body.walk_pushed.1));
+                    eprintln!("[ab19] frame {k}: ai::ANIMATE's pushes on the bodies {pu} (the anim already on top {same})");
+                }
                 if full && !popup_up {
                     let c = cycle % 1600;
                     cycle += 1;
