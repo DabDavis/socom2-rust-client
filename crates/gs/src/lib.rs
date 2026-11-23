@@ -6,6 +6,7 @@
 //! (`soft`). Held to socom2-native-port's gs.c on fields recorded from the port (`record`).
 
 pub mod display;
+pub mod fx;
 pub mod gs;
 pub mod mem;
 pub mod record;

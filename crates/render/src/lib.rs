@@ -15,7 +15,7 @@
 //! when written back (its dither added to the source term); FBMSK is per channel; DATE is not
 //! modelled; C = Ad only in the forms with a DstAlpha factor; buffers are 512 lines.
 
-use std::collections::HashMap;
+type HashMap<K, V> = gs::fx::FxMap<K, V>;
 use std::sync::Arc;
 
 use gs::gs::{DrawCtx, Kind, Vtx};
@@ -113,6 +113,8 @@ struct Buf {
     /// copied in here on the GPU (`alias_copy`)
     draws: u64,
     alias_seen: Vec<(usize, u64)>,
+    /// (lane vujit3) the other buffers over its memory with draws not in it, as of `GpuGs::epoch`
+    ov: (u64, Vec<usize>),
 }
 
 /// (lane vujit3) A texture over a colour buffer's draws, decoded on the GPU (`gpu_texture`).
@@ -193,6 +195,9 @@ pub struct Stats {
     pub gpu_decodes: u64,
     /// `SOCOM_GPU_VERIFY=1`: those checked against the write-back path
     pub verified: u64,
+    /// (lane vujit3) CPU-decoded textures uploaded (each serial once), and their bytes
+    pub uploads: u64,
+    pub upload_bytes: u64,
 }
 
 fn verify() -> bool {
@@ -221,7 +226,9 @@ pub struct GpuGs {
     last_ctx: Option<(u64, u64, usize, usize, u32)>,
     tex_blocks: HashMap<(u32, u32, u32, u32, u32), Vec<u32>>,
     tex_hit: HashMap<((u32, u32, u32, u32, u32), usize), (u64, bool)>,
-    overlap: HashMap<(usize, usize), (u64, bool)>,
+    /// (lane vujit3) moved whenever a buffer's dirtiness, drawn blocks or area move; per texture the buffers it meets
+    epoch: u64,
+    tex_hits: HashMap<(u32, u32, u32, u32, u32), (u64, Vec<usize>)>,
     area_version: u64,
     own_serial: u64,
     seen_fb_epoch: u64,
@@ -469,8 +476,8 @@ impl GpuGs {
             zcopy_pipe,
             texdec_layout,
             texdec_pipe,
-            gtex: HashMap::new(),
-            gtex_serial: HashMap::new(),
+            gtex: HashMap::default(),
+            gtex_serial: HashMap::default(),
             adapter_name: format!("{} ({:?})", info.name, info.backend),
             adapter: adapter.clone(),
             dummy_tex: {
@@ -505,16 +512,17 @@ impl GpuGs {
             layout,
             zinit_pipe,
             module,
-            pipes: HashMap::new(),
+            pipes: HashMap::default(),
             bufs: Vec::new(),
-            textures: HashMap::new(),
+            textures: HashMap::default(),
             verts: Vec::new(),
             uniforms: Vec::new(),
             batches: Vec::new(),
             last_ctx: None,
-            tex_blocks: HashMap::new(),
-            tex_hit: HashMap::new(),
-            overlap: HashMap::new(),
+            tex_blocks: HashMap::default(),
+            tex_hit: HashMap::default(),
+            epoch: 0,
+            tex_hits: HashMap::default(),
             area_version: 0,
             own_serial: 1 << 48,
             seen_fb_epoch: 0,
@@ -651,6 +659,7 @@ impl GpuGs {
             rows: 0,
             draws: 0,
             alias_seen: Vec::new(),
+            ov: (u64::MAX, Vec::new()),
         };
         self.bufs.push(buf);
         let i = self.bufs.len() - 1;
@@ -673,6 +682,7 @@ impl GpuGs {
         }
         b.rows = rows;
         self.area_version += 1;
+        self.epoch += 1;
         // other buffers over this memory, with draws not yet in it, go there first
         self.writeback_overlapping(mem, i, false);
         if !fresh.is_empty() && self.bufs[i].rect.is_some() {
@@ -709,8 +719,13 @@ impl GpuGs {
                 }
             };
             let n = (ry1 - ry0 + 1) as u32;
-            let mut data = if only.is_some() {
+            // (lane vujit3) rows whose every pixel memory replaces need no read-back (a transfer over the whole
+            // buffer: M51's 256x256 target, under the texture loads every frame)
+            let whole = only.is_some() && (ry0..=ry1).all(|y| (0..w as i32).step_by(8).all(|x| take(x, y)));
+            let mut data = if only.is_some() && !whole {
                 self.read_color(i, ry0 as u32, n)
+            } else if whole {
+                vec![0f32; (w * n * 4) as usize]
             } else {
                 vec![0f32; (w * h * 4) as usize]
             };
@@ -877,6 +892,7 @@ impl GpuGs {
         self.flush();
         if self.bufs[i].rect.is_none() {
             self.bufs[i].dirty = false;
+            self.epoch += 1;
             return;
         }
         self.stats.writebacks += 1;
@@ -888,6 +904,7 @@ impl GpuGs {
             );
         }
         self.store_rect(mem, i);
+        self.epoch += 1;
         let b = &mut self.bufs[i];
         b.dirty = false;
         for e in b.blocks.iter_mut() {
@@ -947,19 +964,26 @@ impl GpuGs {
     /// tests but does not write -- a depth buffer of its format over the same memory hands its draws over on the
     /// GPU instead (`alias_copy`), staying unwritten (lane vujit3).
     fn writeback_overlapping(&mut self, mem: &mut LocalMem, i: usize, alias: bool) {
-        for j in 0..self.bufs.len() {
-            if j == i || !self.bufs[j].dirty {
+        // (lane vujit3) the buffers that meet i, kept while no buffer's dirtiness, drawn blocks or area moves (the
+        // search was a map lookup per dirty buffer per kick)
+        if self.bufs[i].ov.0 != self.epoch {
+            let mut hits = Vec::new();
+            for j in 0..self.bufs.len() {
+                if j != i && self.bufs[j].dirty && self.bufs[j].drawn.iter().any(|&b| self.bufs[i].area[b as usize]) {
+                    hits.push(j);
+                }
+            }
+            self.bufs[i].ov = (self.epoch, hits);
+        }
+        if self.bufs[i].ov.1.is_empty() {
+            return;
+        }
+        let hits = self.bufs[i].ov.1.clone();
+        for j in hits {
+            if !self.bufs[j].dirty {
                 continue;
             }
-            let v = self.bufs[j].version.wrapping_mul(1 << 32) ^ self.area_version;
-            let hit = match self.overlap.get(&(i, j)) {
-                Some(&(ver, h)) if ver == v => h,
-                _ => {
-                    let h = self.bufs[j].drawn.iter().any(|&b| self.bufs[i].area[b as usize]);
-                    self.overlap.insert((i, j), (v, h));
-                    h
-                }
-            };
+            let hit = true;
             if hit {
                 if alias && self.can_alias(i, j) {
                     let d = self.bufs[j].draws;
@@ -1034,7 +1058,7 @@ impl GpuGs {
         let (bwid, bhgt) = if matches!(bj.psm, psm::Z16 | psm::Z16S | psm::CT16 | psm::CT16S) { (16, 8) } else { (8, 8) };
         let Some([x0, y0, x1, y1]) = bj.rect else { return };
         // the blocks of i's area: where each starts
-        let mut at: HashMap<u32, (i32, i32)> = HashMap::new();
+        let mut at: HashMap<u32, (i32, i32)> = HashMap::default();
         for y in (0..bi.rows as i32).step_by(bhgt) {
             for x in (0..bi.w as i32).step_by(bwid) {
                 at.entry(LocalMem::block_of(bi.psm, bi.bp, bi.bw, x, y)).or_insert((x, y));
@@ -1130,6 +1154,18 @@ impl GpuGs {
             }
             self.flush();
             self.stats.merges += 1;
+            if std::env::var_os("GS_DEBUG").is_some() {
+                let b = &self.bufs[i];
+                eprintln!(
+                    "[render] merge {:?} bp {} bw {} psm {:#x}: {} blocks from memory (dirty {})",
+                    b.kind,
+                    b.bp,
+                    b.bw,
+                    b.psm,
+                    changed.len(),
+                    b.dirty
+                );
+            }
             let mut only = vec![false; gs::mem::NBLOCKS];
             for b in changed {
                 only[b as usize] = true;
@@ -1177,6 +1213,8 @@ impl GpuGs {
 
     fn texture_group(&mut self, t: &Texture) -> u64 {
         if !self.textures.contains_key(&t.serial) {
+            self.stats.uploads += 1;
+            self.stats.upload_bytes += t.px.len() as u64 * 4;
             if self.textures.len() > 4096 {
                 self.textures.clear();
             }
@@ -1225,6 +1263,23 @@ impl GpuGs {
         let t = &ctx.tex;
         let key = (t.tbp, t.tbw, t.psm, t.tw, t.th);
         // (lane vujit2) borrowed, not cloned per kick
+        // (lane vujit3) the buffers it meets, kept per texture while no buffer's dirtiness or drawn blocks move
+        let hit = match self.tex_hits.get(&key) {
+            Some((e, h)) if *e == self.epoch => h.clone(),
+            _ => {
+                let h = self.texture_hits(t);
+                self.tex_hits.insert(key, (self.epoch, h.clone()));
+                h
+            }
+        };
+        if hit.is_empty() {
+            return ctx.texture.clone().map(TexSrc::Cpu);
+        }
+        self.texture_from(mem, clut, ctx, hit)
+    }
+
+    fn texture_hits(&mut self, t: &TexCtx) -> Vec<usize> {
+        let key = (t.tbp, t.tbw, t.psm, t.tw, t.th);
         let blocks = self.tex_blocks.entry(key).or_insert_with(|| gs::tex::blocks(t));
         let mut hit = Vec::new();
         for (j, b) in self.bufs.iter().enumerate() {
@@ -1245,9 +1300,11 @@ impl GpuGs {
                 hit.push(j);
             }
         }
-        if hit.is_empty() {
-            return ctx.texture.clone().map(TexSrc::Cpu);
-        }
+        hit
+    }
+
+    fn texture_from(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &DrawCtx, hit: Vec<usize>) -> Option<TexSrc> {
+        let t = &ctx.tex;
         if hit.len() == 1
             && let Some(k) = self.gpu_texture(mem, clut, t, hit[0])
         {
@@ -1533,33 +1590,24 @@ impl GpuGs {
         if c.date {
             self.stats.approximated += 1;
         }
-        let passes: Vec<(u32, PipeKey)> = if !two {
-            vec![(
-                0,
-                PipeKey {
-                    blend,
-                    write,
-                    depth_cmp,
-                    depth_write: zwrite,
-                },
-            )]
+        // (lane vujit3) one or two passes, without an allocation per kick
+        let one = PipeKey {
+            blend,
+            write,
+            depth_cmp,
+            depth_write: zwrite,
+        };
+        let passes: [Option<(u32, PipeKey)>; 2] = if !two {
+            [Some((0, one)), None]
         } else {
             let (fw, fz) = match c.afail {
                 1 => (write, false),
                 2 => (0, zwrite),
                 _ => (write & 7, false),
             };
-            vec![
-                (
-                    1,
-                    PipeKey {
-                        blend,
-                        write,
-                        depth_cmp,
-                        depth_write: zwrite,
-                    },
-                ),
-                (
+            [
+                Some((1, one)),
+                Some((
                     2,
                     PipeKey {
                         blend,
@@ -1567,7 +1615,7 @@ impl GpuGs {
                         depth_cmp,
                         depth_write: fz,
                     },
-                ),
+                )),
             ]
         };
 
@@ -1604,6 +1652,9 @@ impl GpuGs {
                     continue;
                 }
                 let b = &mut self.bufs[bi];
+                if !b.dirty {
+                    self.epoch += 1;
+                }
                 b.dirty = true;
                 b.draws += 1;
                 let n = match b.rect {
@@ -1613,6 +1664,7 @@ impl GpuGs {
                 if b.rect != Some(n) {
                     b.rect = Some(n);
                     b.version += 1;
+                    self.epoch += 1;
                     let mut seen = std::collections::BTreeSet::new();
                     let mut y = n[1] & !7;
                     while y <= n[3] {
@@ -1628,7 +1680,7 @@ impl GpuGs {
             }
         }
         // one uniform per context and pass mode
-        for (mode, pipe) in passes {
+        for (mode, pipe) in passes.into_iter().flatten() {
             let ckey = (c.serial, tkey.unwrap_or(0), ci, zi, mode);
             let uniform = if self.last_ctx == Some(ckey) {
                 self.uniforms.len() as u32 - 1
@@ -1801,7 +1853,8 @@ impl GpuGs {
         self.gtex_serial.clear();
         self.tex_blocks.clear();
         self.tex_hit.clear();
-        self.overlap.clear();
+        self.tex_hits.clear();
+        self.epoch += 1;
         self.seen_fb_epoch = u64::MAX;
     }
 
@@ -1940,7 +1993,7 @@ fn value_of(psm: u32, p: &[f32]) -> u32 {
 fn texel_map(t: &TexCtx, b: &Buf, rect: [i32; 4]) -> Option<Vec<u32>> {
     use gs::mem::{pa4, pa8, pa16, pa32};
     // every byte of the rectangle's pixels: (pixel, the byte's shift in the stored value)
-    let mut at: HashMap<u32, u32> = HashMap::new();
+    let mut at: HashMap<u32, u32> = HashMap::default();
     let [x0, y0, x1, y1] = rect;
     for y in y0..=y1 {
         for x in x0..=x1 {

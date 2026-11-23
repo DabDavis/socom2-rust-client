@@ -1,7 +1,7 @@
 //! The GS's state and what each register write does (gs.c's G, gs_write, the transfers, the CLUT
 //! load, the vertex queue and its kicks), plus the GIF paths in front of it (gif.c).
 
-use std::collections::HashMap;
+type HashMap<K, V> = crate::fx::FxMap<K, V>;
 use std::sync::Arc;
 
 use crate::mem::{LocalMem, psm};
@@ -429,8 +429,8 @@ impl Gs {
             ctx_epoch: 0,
             ctx_serial: 0,
             tex_serial: 0,
-            tcache: HashMap::new(),
-            xfers: HashMap::new(),
+            tcache: HashMap::default(),
+            xfers: HashMap::default(),
             skip_transfers: true,
             xfers_skipped: 0,
             xfers_skipped_bytes: 0,
