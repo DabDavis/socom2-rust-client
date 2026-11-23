@@ -191,6 +191,19 @@ fn map_name(p: &str) -> String {
 
 impl Scene {
     fn new(iso_path: &std::path::Path, gpu: render::GpuGs, grey: bool, texmgr: bool) -> Result<Scene, String> {
+        Self::with_gpu(iso_path, Arc::new(Mutex::new(gpu)), grey, texmgr)
+    }
+
+    /// (lane loop2) A replay's scene: everything the mission made torn down (the bodies, the followers, the combat,
+    /// the ZAnim -- each made once, lazily, so a second start on the old scene kept the first's), the GPU kept (the
+    /// window's present and the front ends share it), the stream and valves carried (`replay`).
+    fn renewed(&self, iso_path: &std::path::Path, replay: Option<Replay>) -> Result<Scene, String> {
+        let mut s = Self::with_gpu(iso_path, self.gpu.clone(), self.grey, self.texmgr)?;
+        s.replay = replay;
+        Ok(s)
+    }
+
+    fn with_gpu(iso_path: &std::path::Path, gpu: Arc<Mutex<render::GpuGs>>, grey: bool, texmgr: bool) -> Result<Scene, String> {
         let mut disc = iso::Iso::open(iso_path).map_err(|e| format!("the disc at {}: {e}", iso_path.display()))?;
         let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
         let mut maps: Vec<String> = disc
@@ -210,7 +223,7 @@ impl Scene {
             engine: gamez::world::Engine::new(),
             world: None,
             pipe,
-            gpu: Arc::new(Mutex::new(gpu)),
+            gpu,
             grey,
             texmgr,
             regions: u32::MAX,
@@ -3383,7 +3396,12 @@ fn main() {
                 break;
             }
             round += 1;
-            s.replay = s.replay_state();
+            s.pipe.settle();
+            s = s.renewed(&iso_path, s.replay_state()).unwrap_or_else(|e| panic!("[play] the mission again: {e}"));
+            if let Some((_, l)) = &fe_deploy {
+                s.from_menus = true;
+                s.deploy_loadout = l.clone();
+            }
             eprintln!("[play] round {round}: the mission again (CCoreState::OnPop(1)), the stream at {:?}", s.replay.as_ref().map(|r| r.rand));
             if let Some(r) = s.replay.as_ref() {
                 let v: Vec<String> = r.valves.iter().map(|v| format!("{}={}:{}", String::from_utf8_lossy(&v.name), v.value, v.ty)).collect();
@@ -3799,8 +3817,16 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         /// the same each time: said, not held to a record).
         fn replay(&mut self) {
             let (map, loadout) = self.deployed.clone().unwrap();
+            let old = self.scene.as_mut().unwrap();
+            old.pipe.settle();
+            match old.renewed(&self.iso, old.replay_state()) {
+                Ok(n) => self.scene = Some(n),
+                Err(e) => {
+                    eprintln!("[play] the mission again: {e}");
+                    return;
+                }
+            }
             let s = self.scene.as_mut().unwrap();
-            s.replay = s.replay_state();
             eprintln!("[play] the mission again: {map}, the stream at {:?}", s.replay.as_ref().map(|r| r.rand));
             s.from_menus = true;
             match s.load(&map) {
