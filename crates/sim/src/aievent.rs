@@ -190,6 +190,20 @@ pub fn own_event(k: &Consts, owner: u32, pos: [f32; 3], alive: bool, ai_asleep: 
     Some(Event { id: 0, ty, duration: NO_EXPIRE, pos, range_sq, owner, visible, userdata: Some(0) })
 }
 
+/// (lane pplayer16) Where in a frame an event of a kind is made, as the frame's ids order them (CAiEvent::Create's
+/// counter): the fires first (entity_tick), then the voices, then the rounds' impacts and the calls for help
+/// (weapon_post_tick 8.0: HandleIntersections, MakeWeaponEventCallbacks) -- what sense's and ab8's `[sn] Q` lists show
+/// on every frame making two kinds (sn5-meet6A 4623: voice 151, impact 152; ab8-pv 4326: fire 88, voice 89; held by
+/// tests/hear_age_record.rs). None: a kind no record has made beside another (the explosions, doors, alarms...).
+pub fn creation_rank(ty: u8) -> Option<u8> {
+    match ty {
+        AIE_WEPFIRE => Some(0),
+        AIE_VOICE => Some(1),
+        AIE_WEPHIT | AIE_HELPME => Some(2),
+        _ => None,
+    }
+}
+
 /// CAiEvent's lists: the running ones (made by Create with a duration, aged by the scheduler's Tick) and the
 /// persistent ones (here each SEAL's own, set up again each frame by the caller: [`own_event`]).
 #[derive(Clone, Debug, Default)]

@@ -171,3 +171,67 @@ fn hear_age_record() {
         println!("SKIP: no records");
     }
 }
+
+/// Lane pplayer16: the order of a frame's events of different kinds. CAiEvent::Create numbers every event in the
+/// order it is made, so a frame's new ids (the next frame's Q list less the last) give its creation order: on every
+/// frame making two kinds or more, `aievent::creation_rank` (fires, then voices, then the impacts and calls for help)
+/// must not decrease along the ids. Negative control: the viewer's order before (fires, the impacts and calls, then
+/// the voices) -- it must break a frame (sn5-meet6A 4623: voice 151 before impact 152). SOCOM_ORDER_RECS (default the
+/// sense records with Q lines: sn5-meet6A, sn5-shoot, ab8-pv).
+#[test]
+fn creation_order_record() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let recs = std::env::var("SOCOM_ORDER_RECS").unwrap_or(format!("{home}/.cache/socom-sense/sn5-meet6A:{home}/.cache/socom-sense/sn5-shoot:{home}/.cache/socom-sense/ab8-pv"));
+    let old = |ty: u8| match ty {
+        aievent::AIE_WEPFIRE => Some(0u8),
+        aievent::AIE_WEPHIT | aievent::AIE_HELPME => Some(1),
+        aievent::AIE_VOICE => Some(2),
+        _ => None,
+    };
+    let (mut frames, mut held, mut ctl_held, mut pairs) = (0usize, 0usize, 0usize, std::collections::BTreeSet::new());
+    let mut any = false;
+    for dir in recs.split(':') {
+        let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
+            println!("SKIP: {dir}");
+            continue;
+        };
+        any = true;
+        let log = String::from_utf8_lossy(&log);
+        let mut prev: Option<(u32, HashSet<u32>)> = None;
+        for line in log.lines().filter(|l| l.starts_with("[sn] Q ")) {
+            let t: Vec<&str> = line.split_whitespace().collect();
+            let f: u32 = t[2].parse().unwrap();
+            let list = inuse(&t).unwrap_or_else(|| panic!("{dir}: a Q line: {line:.200}"));
+            let ids: HashSet<u32> = list.iter().map(|e| e.id).collect();
+            if let Some((pf, pids)) = prev.as_ref()
+                && pf + 1 == f
+            {
+                let mut made: Vec<&Event> = list.iter().filter(|e| !pids.contains(&e.id)).collect();
+                made.sort_by_key(|e| e.id);
+                let kinds: HashSet<u8> = made.iter().map(|e| e.ty).collect();
+                if kinds.len() > 1 {
+                    frames += 1;
+                    let ranks: Vec<Option<u8>> = made.iter().map(|e| aievent::creation_rank(e.ty)).collect();
+                    assert!(ranks.iter().all(|r| r.is_some()), "{dir} frame {f}: a kind with no rank made beside another: {:?}", made.iter().map(|e| (e.id, e.ty)).collect::<Vec<_>>());
+                    let ok = ranks.windows(2).all(|w| w[0] <= w[1]);
+                    let c = made.iter().map(|e| old(e.ty)).collect::<Vec<_>>().windows(2).all(|w| w[0] <= w[1]);
+                    held += ok as usize;
+                    ctl_held += c as usize;
+                    for w in made.windows(2).filter(|w| w[0].ty != w[1].ty) {
+                        pairs.insert((w[0].ty, w[1].ty));
+                    }
+                    println!("{dir} frame {}: made {:?} -- {}{}", f - 1, made.iter().map(|e| (e.id, e.ty, e.owner)).collect::<Vec<_>>(), if ok { "in rank" } else { "OUT of rank" }, if c { "" } else { " (the old order breaks it)" });
+                }
+            }
+            prev = Some((f, ids));
+        }
+    }
+    if !any {
+        println!("SKIP: no records");
+        return;
+    }
+    println!("frames making two kinds or more: {frames}; in creation_rank's order {held}; the old order {ctl_held}; kinds met in turn (earlier, later): {pairs:?}");
+    assert!(frames > 0, "no frame makes two kinds");
+    assert_eq!(held, frames, "a frame's events made out of creation_rank's order");
+    assert!(ctl_held < frames, "the control (the old order) agreed");
+}
