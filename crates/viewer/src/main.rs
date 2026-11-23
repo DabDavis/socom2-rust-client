@@ -633,6 +633,106 @@ impl Scene {
         Some(was)
     }
 
+    /// (lane pplayer13) `Combat::land` and its effects (moved from before the AI's frame: an AI victim reacted in the
+    /// frame its round landed, the game's in the next).
+    fn combat_land(&mut self, p: &mut play::Play) {
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            cb.land(p, mz);
+        }
+        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
+        if let Some(mut cb) = self.combat.take() {
+            for (i, w) in std::mem::take(&mut cb.flinches) {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let mut mz = self.mz.take().unwrap();
+                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
+                self.mz = Some(mz);
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
+                }
+            }
+            self.combat = Some(cb);
+        }
+        // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
+        // picks on the mission's stream, as the AI bodies'); its death refused past the valve
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            for w in std::mem::take(&mut cb.player_flinches) {
+                let Some(da) = cb.death_anims.as_ref() else { break };
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<Option<i32>, String> = (|| {
+                    let st = b.damage_stance(&cx)?;
+                    let anim = da.pick_damage(w, st, &mut || mz.draw());
+                    if anim == -1 {
+                        return Ok(None);
+                    }
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().flinch(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let pushed = b.flinch(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    Ok(pushed?.then_some(anim))
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
+                }
+            }
+        }
+        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
+            if cb.player_dead && p.player.body.alive {
+                p.on_death();
+                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+            }
+            if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
+                let cx = p.setup.ctx();
+                let b = &mut p.player.body;
+                let r: Result<i32, String> = (|| {
+                    let st = b.clone().damage_stance(&cx)?;
+                    let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                    b.clone().die(&cx, anim)?;
+                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                    let r = b.die(&cx, anim);
+                    *cx.draws.borrow_mut() = None;
+                    r?;
+                    Ok(anim)
+                })();
+                match r {
+                    Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
+                    Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
+                }
+            }
+        }
+        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
+        // stream); the body ticks on dead from the next frame
+        if let Some(cb) = self.combat.as_mut() {
+            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
+            cb.fallen = cb.deaths.len();
+            for (i, anim) in new {
+                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
+                let r = anim.and_then(|a| {
+                    let mut mz = self.mz.take().unwrap();
+                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
+                    self.mz = Some(mz);
+                    r
+                });
+                let n = String::from_utf8_lossy(&name);
+                match r {
+                    Ok(()) => eprintln!("[combat] {n}: falls"),
+                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
+                }
+            }
+        }
+    }
+
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
@@ -803,81 +903,11 @@ impl Scene {
             let live = self.tlive.as_ref();
             cb.ai_attack(&|i| live?.seen(i, me?));
         }
-        // (lane combat4) each non-fatal hit's flinch (WeaponHitAnim's living branch), in the hits' order
-        if let Some(mut cb) = self.combat.take() {
-            for (i, w) in std::mem::take(&mut cb.flinches) {
-                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
-                let Some(da) = cb.death_anims.as_ref() else { break };
-                let mut mz = self.mz.take().unwrap();
-                let r = self.ai_body_flinch(&name, w, da, &mut || mz.draw());
-                self.mz = Some(mz);
-                let n = String::from_utf8_lossy(&name);
-                match r {
-                    Ok(a) => eprintln!("[combat] {n}: flinch {a:?} (where {w})"),
-                    Err(e) => eprintln!("[combat] {n}: the flinch refused: {e}"),
-                }
-            }
-            self.combat = Some(cb);
-        }
-        // (lane combat4) the player's flinches: FindRandomDamageAnim and WeaponHitAnim's push on its own machine (the
-        // picks on the mission's stream, as the AI bodies'); its death refused past the valve
-        if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
-            for w in std::mem::take(&mut cb.player_flinches) {
-                let Some(da) = cb.death_anims.as_ref() else { break };
-                let cx = p.setup.ctx();
-                let b = &mut p.player.body;
-                let r: Result<Option<i32>, String> = (|| {
-                    let st = b.damage_stance(&cx)?;
-                    let anim = da.pick_damage(w, st, &mut || mz.draw());
-                    if anim == -1 {
-                        return Ok(None);
-                    }
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
-                    b.clone().flinch(&cx, anim)?;
-                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
-                    let pushed = b.flinch(&cx, anim);
-                    *cx.draws.borrow_mut() = None;
-                    Ok(pushed?.then_some(anim))
-                })();
-                match r {
-                    Ok(a) => eprintln!("[combat] the player: flinch {a:?} (where {w})"),
-                    Err(e) => eprintln!("[combat] the player: the flinch refused: {e}"),
-                }
-            }
-        }
         // (lane combat5) the player's death: FindRandomDeathAnim (its stance as GetStance gives it, the deaths' table)
         // and func_005A2490 on its own machine, the ClearToBase picks on the mission's stream (counted by a dry run);
         // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
         let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
-            // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
-            if cb.player_dead && p.player.body.alive {
-                p.on_death();
-                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
-            }
-            if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
-                let cx = p.setup.ctx();
-                let b = &mut p.player.body;
-                let r: Result<i32, String> = (|| {
-                    let st = b.clone().damage_stance(&cx)?;
-                    let anim = da.pick_death(w, st, false, &mut || mz.draw())?;
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
-                    b.clone().die(&cx, anim)?;
-                    let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
-                    let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
-                    *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
-                    let r = b.die(&cx, anim);
-                    *cx.draws.borrow_mut() = None;
-                    r?;
-                    Ok(anim)
-                })();
-                match r {
-                    Ok(a) => eprintln!("[combat] the player falls: death anim {a} (where {w})"),
-                    Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
-                }
-            }
             // (lane loop) the pause menu's abort: its valve written into the mission's (the scripts and the exit screen
             // read it), `nofade` read; CCoreState's EndMission once its fade is out -- CExitState::Init on the mission
             // state 4 (MISSION_ABORTED), or with the valve at 2 theGame.Pop(1): no exit screen
@@ -1035,26 +1065,6 @@ impl Scene {
                 eprintln!("[combat] {n}: refused: {why}");
                 if let Some(cb) = self.combat.as_mut() {
                     *cb.refused.entry(why.to_string()).or_insert(0) += 1;
-                }
-            }
-        }
-        // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
-        // stream); the body ticks on dead from the next frame
-        if let Some(cb) = self.combat.as_mut() {
-            let new: Vec<(usize, Result<i32, String>)> = cb.deaths[cb.fallen..].iter().map(|d| (d.seal, d.anim.clone())).collect();
-            cb.fallen = cb.deaths.len();
-            for (i, anim) in new {
-                let Some(name) = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.seals[i].name.clone()) else { continue };
-                let r = anim.and_then(|a| {
-                    let mut mz = self.mz.take().unwrap();
-                    let r = self.ai_body_die(&name, a, &mut || mz.draw());
-                    self.mz = Some(mz);
-                    r
-                });
-                let n = String::from_utf8_lossy(&name);
-                match r {
-                    Ok(()) => eprintln!("[combat] {n}: falls"),
-                    Err(e) => eprintln!("[combat] {n}: the fall refused: {e}"),
                 }
             }
         }
@@ -1216,6 +1226,10 @@ impl Scene {
                 f.player_moved(maps, p.player.pos);
             }
         }
+        // (lane pplayer13) the frame's rounds landed after the SEALs' Tick (the projectile's PostTick: round_frame_record),
+        // then what their hits started, before the next frame's ticks: the flinches, the player's OnDeath and fall, the
+        // AI deaths' falls
+        self.combat_land(p);
         // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
         {
             let w = self.world.as_ref().unwrap();

@@ -38,6 +38,15 @@ struct Queued {
     owner: Option<usize>,
 }
 
+/// (lane pplayer13) a round's ray as PreTick registered it: the round, its hits against the bodies as they stood, each
+/// hit's SEAL (free-walk index) and node.
+struct Landing {
+    q: Queued,
+    hits: Vec<sim::round::RHit>,
+    owners: Vec<Option<usize>>,
+    nodes: Vec<(Vec<u8>, [f32; 3])>,
+}
+
 /// (lane combat2) a sound the AI hears (CAiEvent, 0.1 s): Fire's (type 7, the weapon's sound radius, at the fire
 /// position) and HandleImpact's (type 6, the impact radius by the material's modifier, at the hit) -- the hearing
 /// is lane sense3's: `Combat::noises` holds the frame's, read after `Combat::frame`.
@@ -96,6 +105,9 @@ pub struct Combat {
     pub kills: Vec<String>,
     /// (lane combat2) the rounds fired this frame, cast at the next (their PreTick's ray), with the item and class.
     pending: Vec<Queued>,
+    /// (lane pplayer13) the rays registered this frame (CZProjectile::PreTick, pass c), their impacts walked by
+    /// [`Combat::land`] after the SEALs' Tick (the projectile's PostTick, pass e: round_frame_record)
+    landing: Vec<Landing>,
     /// Rounds launched along the unperturbed aim (the STAND-IN's count).
     pub unperturbed: u32,
     /// The deaths so far.
@@ -213,6 +225,7 @@ impl Combat {
             rounds: 0,
             kills: vec![],
             pending: vec![],
+            landing: vec![],
             unperturbed: 0,
             deaths: vec![],
             flinches: vec![],
@@ -273,10 +286,12 @@ impl Combat {
         mz: &mut client::mzanim::Mission,
         acc: Option<sim::accuracy::AccIn>,
     ) {
-        // (the noises last 0.1 s, CAiEvent's duration: the frame's own, read by the hearing after this call)
-        self.noises.clear();
-        self.passes.clear();
-        self.cast(p, world, assets, mz);
+        // (the noises last 0.1 s, CAiEvent's duration: the hearing takes them -- `hear_pool` -- the AIs' Fire noises queued
+        // in their tick and the impacts' after it heard on the next frame; lane pplayer13: no longer cleared here, which
+        // dropped the AI's Fire noises queued after the last hearing)
+        let _ = &mz;
+        if std::env::var_os("P13_CLEAR").is_some() { self.noises.clear(); self.passes.clear(); }
+        self.cast(p, world, assets);
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
         self.last_shots = kit.shots;
@@ -414,13 +429,7 @@ impl Combat {
     /// The rounds fired last frame (SetProjectile in the entities' tick): this frame's PreTick registers each one's
     /// ray -- 1.1 of the range along it, the shooter ignored -- against the bodies as they stand now, and PostTick
     /// walks its hits (`sim::round`: HandleIntersections, HandleImpact), each impact on a SEAL its OnWeaponHit.
-    fn cast(
-        &mut self,
-        p: &mut crate::play::Play,
-        world: &gamez::world::World,
-        assets: &gamez::world::Assets,
-        mz: &mut client::mzanim::Mission,
-    ) {
+    fn cast(&mut self, p: &mut crate::play::Play, world: &gamez::world::World, assets: &gamez::world::Assets) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             return;
@@ -434,9 +443,8 @@ impl Combat {
             .filter_map(|(i, v)| v.as_ref().and_then(|(_, c)| world.tree.children.get(*c)).map(|n| (i, n.clone())))
             .unzip();
         col.set_chars(nodes);
-        let person = p.setup.mats.resolve(&self.person_name);
-        for Queued { mut round, item, id_type, k, shooter, owner: own } in pending {
-            self.rounds += 1;
+        for q in pending {
+            let (round, own) = (&q.round, q.owner);
             let mut s = sim::collide::Set {
                 word0: 0x50002,
                 tail: round.tail,
@@ -469,6 +477,20 @@ impl Combat {
                     owned: own.is_some() && *o == own,
                 })
                 .collect();
+            let nodes = s.hits.iter().map(|h| (h.node.clone(), h.pos)).collect();
+            self.landing.push(Landing { q, hits, owners, nodes });
+        }
+    }
+
+    /// (lane pplayer13) The rays registered this frame walked after the SEALs' Tick (CZProjectile::PostTick, the
+    /// scheduler's pass e -- held by round_frame_record: an AI's fire in frame N's Tick, its ray in N + 1's PreTick, its
+    /// impacts after every SEAL's Tick of N + 1): HandleIntersections, HandleImpact, each impact on a SEAL its
+    /// OnWeaponHit -- the deaths and flinches for the caller to apply before the next frame's ticks.
+    pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission) {
+        let person = p.setup.mats.resolve(&self.person_name);
+        for Landing { q, hits, owners, nodes } in std::mem::take(&mut self.landing) {
+            let Queued { mut round, item, id_type, k, shooter, owner: own } = q;
+            self.rounds += 1;
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
             // (lane aibody10) HandleIntersections' end: MakeWeaponEventCallbacks(1) with m_framestartpos the fire position
             // and m_frameendpos the walk's last `pos` -- the hit HandleImpact stopped at (spent, 4), else DoMiss's (the
@@ -486,7 +508,7 @@ impl Combat {
             // (lane ai31) the projectile's m_isfirsthit: its first SEAL hit counts (Hit / WasHit)
             let mut first = true;
             for imp in imps {
-                let h = &s.hits[imp.hit];
+                let h = &nodes[imp.hit];
                 // HandleImpact's noise (type 6) before the round echoes -- the echo as it stood before this impact
                 match k.impact_radius {
                     Some(r) => {
@@ -501,8 +523,8 @@ impl Combat {
                     eprintln!(
                         "[combat] round {}: the world's {} at {:?} -> {}",
                         self.rounds,
-                        String::from_utf8_lossy(&h.node),
-                        h.pos,
+                        String::from_utf8_lossy(&h.0),
+                        h.1,
                         imp.result
                     );
                     continue;
@@ -535,7 +557,7 @@ impl Combat {
                     eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
                 }
                 let alive = v.health.alive;
-                match damage::on_weapon_hit(v, &shot, Some(&h.node), self.key) {
+                match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
                     Ok(o) => {
                         self.hits += 1;
                         if o.first_hit_counted && std::mem::take(&mut first) {
@@ -561,7 +583,7 @@ impl Combat {
                             "[combat] round {}: hit SEAL {} part {} -> loc {} damage {:?} health {} alive {}",
                             self.rounds,
                             i,
-                            String::from_utf8_lossy(&h.node),
+                            String::from_utf8_lossy(&h.0),
                             o.where_,
                             o.damage,
                             v.health.health,
