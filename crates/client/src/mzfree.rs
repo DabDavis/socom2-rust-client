@@ -1640,18 +1640,21 @@ impl Free {
     }
 
     /// Lane ai24: AttackTick's `PushAiState(AI_STATE_PURSUE, 0)` on AI `i` once CanPushAiState allowed it
-    /// ([`sim::aitask::Ctl::push_pursue`]: an enemy's m_timer -1, Bit16OnlyT false -- m_aibit16 is the player's orders'),
+    /// ([`sim::aitask::Ctl::push_pursue`]: an enemy's m_timer -1 and Bit16OnlyT false, a Navy SEAL's 5 and true),
     /// the covered script's saves as [`Free::target_push`]'s.
     pub fn pursue_push(&mut self, i: usize) -> Result<bool, String> {
         let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
         let top = on_top_of(&self.follow, i);
         let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
-        if navy {
+        // (lane aibody24) a Navy SEAL's Bit16OnlyT: m_aibit16 set, 17 clear -- InitAiBrain's (seal_ai.cpp 10416), as
+        // AttackTick's hold-fire takes them (lane aibody16: the player's orders, ai::FIREMODE and the breach that rewrite
+        // them are not run record-free; SetTarget clears only 17). AB24_NAVY_PURSUE_OLD=1: the old refusal (the control)
+        if navy && std::env::var_os("AB24_NAVY_PURSUE_OLD").is_some() {
             return Err("PURSUE on a Navy SEAL: Bit16OnlyT (m_aibit16, the player's orders) not carried".into());
         }
         let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
-        match k.push_pursue(&c, top, false, false) {
+        match k.push_pursue(&c, top, navy, navy) {
             Some(p) => {
                 if p
                     && let Some(sc) = k.script.as_mut()
@@ -2178,7 +2181,8 @@ impl Free {
                         k.refused.get_or_insert(format!("CAiSPursue: {e}"));
                     }
                     // the mode's frame (3: the route walked; 1: standing) on the body's path words
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
+                    // (lane aibody24) a Navy SEAL's too (PreTick's Navy arm in goto_frame)
+                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
