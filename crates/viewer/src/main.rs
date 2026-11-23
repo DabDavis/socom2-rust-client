@@ -3135,6 +3135,21 @@ fn main() {
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
+            // (lane pplayer11) EndMission: as the full pad's
+            if let Some(e) = p.exit.take() {
+                eprintln!("[play] EndMission at frame {k}: the exit screen");
+                exit_out = Some(e);
+                last = Some(s.frame_m(&m, &mut t));
+                break;
+            }
+            if shot_every.is_some_and(|e| k % e == 0 && k + 1 != n) {
+                let (_, w, h, rgba) = s.frame_m(&m, &mut t);
+                if let Some(d) = shot_dir.as_ref() {
+                    let f = d.join(format!("play_{k:05}.png"));
+                    save_png(&f, w, h, &rgba).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                }
+                continue;
+            }
             // the window's path (no write-back or read-out, the GS thread waits for the GPU one frame
             // behind) on every frame but the last, whose picture is read out for --out;
             // `--sync-all` the old checking path on every frame
