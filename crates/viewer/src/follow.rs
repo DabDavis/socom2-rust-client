@@ -1305,6 +1305,10 @@ impl Scene {
                 let b = &x.play.player.body;
                 let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
                 eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
+                if x.play.player.frames == 1 {
+                    let n: Vec<String> = [1, 16, 83, 98, 347].iter().map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?")))).collect();
+                    eprintln!("[ab20] {} types: {}", x.name, n.join(" "));
+                }
             }
             // (lane aibody20) a walk's BindAnimSet: the set the frame's Ctx bound is the body's from here on
             if let Some(set) = x.play.player.body.bound_set.take() {

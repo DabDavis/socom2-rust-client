@@ -1496,6 +1496,11 @@ impl Free {
                     let mut k = sim::aitask::Ctl {
                         stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
                         look_mode: Some(0),
+                        // (lane aibody21) m_3fc: CSealCtrlAi's constructor never writes it (mode 1 set directly, no
+                        // SetAiMode(1)), so func_00567690's first frame reads the heap's word (_new's malloc) -- taken
+                        // as 0, as the heap's other unwritten words here: rec25a's frame 1 holds it, every awake idle AI
+                        // glancing at its first frame (its ScanTick's SetGoalDir(1) on the glance's map direction)
+                        m_3fc: Some(0.0),
                         ..Default::default()
                     };
                     // lane aistate: InitAiBrain's params and courage
@@ -1885,8 +1890,17 @@ impl Free {
                     k.script_tick(&c, &inp);
                     // lane aigoto: the mode's frame for an enemy ai::GOTO moved (mode 3), or that walked its path out (1)
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) {
-                        let moved = self.follow.followers.contains_key(&i);
-                        if k.mode == 3 || (k.mode == 1 && moved) {
+                        // (lane aibody21) mode 1 on an AI no ai::GOTO moved too: func_00567690 (the glance) and
+                        // CreepTick on the controller's goal -- the Informant's turn to ai::LOOKAT's goal direction (rec25a
+                        // 879-917: thr[2] from thg -2), whose step (16, the pistol's 98) is ai::ANIMATE's top -- on the
+                        // constructor's path words (`gotoai::mover`, the leg in mode 1)
+                        if k.mode == 1 && !self.follow.followers.contains_key(&i) {
+                            let pos = self.follow.bodies.get(&i).map_or(self.seals[i].pos, |b| b.pos);
+                            let mut m = sim::gotoai::mover(maps.and_then(|m| m.location(pos)));
+                            m.leg.mode = 1;
+                            self.follow.followers.insert(i, m);
+                        }
+                        if k.mode == 3 || k.mode == 1 {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
@@ -3041,6 +3055,9 @@ fn goto_frame(
                 if 0 >= l.mode as i32 {
                     let here = here.ok_or("func_00567690's glance: m_mapLocValid never found")?;
                     let dir = sim::hide::best_dir(maps, here, None, 0x40000, 20, hc.order, hc.slack)?.map_or(0, |b| b.0);
+                    if std::env::var_os("AB21_GLANCE").is_some() {
+                        eprintln!("[ab21] seal {i}: the glance, map direction {dir}");
+                    }
                     let mut n = 0usize;
                     let mut rd = || {
                         n += 1;
