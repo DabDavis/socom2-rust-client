@@ -773,6 +773,15 @@ impl Scene {
                 Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
             }
         }
+        if let Some(b) = self.ai_bodies.as_mut() {
+            for n in b.take_kit_drops() {
+                let why = "an AI's death's kit drop (func_005A0040): the AI body's kit and the mission's own pickups (ftsFixupAiMap) not here";
+                eprintln!("[combat] {n}: refused: {why}");
+                if let Some(cb) = self.combat.as_mut() {
+                    *cb.refused.entry(why.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame
         if let Some(cb) = self.combat.as_mut() {

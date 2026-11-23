@@ -23,6 +23,22 @@ pub(crate) struct Body {
     dead: bool,
 }
 
+impl Bodies {
+    /// (lane ai29) the AI bodies whose death's callback crossed (func_005A2680: the parts count it) since the last ask --
+    /// their names, the count cleared. Their func_005A0040 is refused by the caller: the AI body keeps no kit here and
+    /// the mission's own pickups (ftsFixupAiMap) are not listed (an enemy -- m_team 0x40000020 -- does drop: ai29-die-1).
+    pub(crate) fn take_kit_drops(&mut self) -> Vec<String> {
+        let mut v = vec![];
+        for b in &mut self.seals {
+            if b.parts.kit_drops.0 > 0 {
+                b.parts.kit_drops.0 = 0;
+                v.push(b.name.clone());
+            }
+        }
+        v
+    }
+}
+
 pub(crate) struct Bodies {
     sets: gamez::animset::AnimSets,
     types: std::collections::HashMap<String, i32>,
