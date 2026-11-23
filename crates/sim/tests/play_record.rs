@@ -309,7 +309,20 @@ fn play_records() {
             println!("SKIP: {dir}");
             continue;
         };
-        let rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        let mut rec = record::parse_with_di(&String::from_utf8_lossy(&log));
+        // (lane pplayer15) a record with no PN line (p13-lift-1, p14-lift-1, p14-lift-2: traced without the
+        // parts) left Setup::load's motion bound to the kit's slots alone -- the skeleton never posed, the root
+        // part held at its creation's place, so Tick_0's func_0059B870 never followed the fall anim's root (the
+        // port's 5.09 drop the frame after the lift). From the creation the names are the made SEAL's, as
+        // Setup::load_created's (the viewer's); PLAY_PN=0 leaves them out (the control)
+        if rec.parts.is_empty() && std::env::var("PLAY_START").is_ok_and(|v| v == "created") && !std::env::var("PLAY_PN").is_ok_and(|v| v == "0") {
+            let tmp = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
+            let tcx = tmp.ctx();
+            let tst = tmp.statics(&tcx);
+            let c = created_player(&mut files, &ovl, &mut eng, &world, &tst, &rec, me, gear, &wl);
+            rec.parts = c.parts.parts.iter().flatten().map(|p| (p.id, if p.parent == -2 { -1 } else { p.parent }, p.name.clone())).collect();
+            println!("{dir}: no PN line -- the parts named from the creation ({})", rec.parts.len());
+        }
         HDK.with(|h| *h.borrow_mut() = hd_k(&String::from_utf8_lossy(&log)));
         drop(log);
         let mut setup = Setup::load(&mut files, &ovl, &world, &eng.assets, "m51", &rec, &[62, 16], &model).expect("the setup");
