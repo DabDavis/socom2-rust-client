@@ -2906,10 +2906,11 @@ fn main() {
             }
             if (hold || shoot_pad) && k % 300 == 0 {
                 eprintln!(
-                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}",
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger)",
                     s.ab.reloads,
                     s.ab.reloads_not,
-                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done)
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
+                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>()
                 );
             }
             if full && !popup_up {
