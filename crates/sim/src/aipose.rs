@@ -394,6 +394,23 @@ pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind
     Parts { parts, slots, gear: [None; 3], kit_drops: Default::default() }
 }
 
+/// `EQUIP_BINOCULARS` (zweapon.h).
+pub const EQUIP_BINOCULARS: u8 = 190;
+
+/// (lane aibody20) `CZKit::SetupBinocular` (seal_kit.cpp, OVL2: `if (!HasItem(EQUIP_BINOCULARS)) SetItem(m_num_items,
+/// EQUIP_BINOCULARS)`), which CSealCtrlAi::InitAiBrain calls for every AI not on the player's team (its `m_team & 2`
+/// arm gives a Navy SEAL item 128's choice instead) -- after ftsCreateSeal's SetItem loop, before the first tick. No
+/// model (SetItem hangs none: `m_itemptr` keeps the type's weapons') and no ammunition (SetItemAmmo is not called).
+/// What it changes at the start: an unarmed SEAL's `m_item[0]` is the binoculars, so CZKit::FirstFrame's first arm
+/// runs -- ChangeItemModel(_, _, 0, true) with item 0's fire class not a rifle's: ChangeToPistolMode(true) (m_item 2),
+/// the rifle part as gear, func_0057D5E0(2) -- held on pw2a's Informant (its first frame's rifle part at the gear's
+/// pose, its body's item 2). An armed SEAL's items 0/1 come first: its first frame is unchanged.
+pub fn setup_binocular(items: &mut Vec<u8>) {
+    if !items.contains(&EQUIP_BINOCULARS) {
+        items.push(EQUIP_BINOCULARS);
+    }
+}
+
 /// Lane pworld3: the kit's first frame on the parts (`CZKit::FirstFrame`, OVL2 0x5C1660's first PreTick:
 /// `ChangeItemModel(_, _, 0, true)` -- seal_kit.cpp 2081): item 0's fire class a rifle's,
 /// `ChangeToRifleMode(true)` (the rifle into the right hand and its slot, the pistol to the right thigh out of
@@ -1019,6 +1036,9 @@ pub fn created_body(cx: &crate::machine::Ctx) -> R<crate::machine::Body> {
     let mut b = crate::machine::Body { item: 1, stance_changed: true, last_foot: 2, quadrant: -1, lastquadrant: -1, alive: true, fc80: 1.0, animset: 3, ..Default::default() };
     b.desired_state = 0;
     b.stack.state = 0;
+    // (lane aibody20) func_0058C600: m_530 and m_default_animset the type's first set
+    b.set_530 = Some(cx.set.get());
+    b.set_default = Some(cx.set.get());
     if !b.push(cx, 1, 0, false)? {
         return Err("BindAnimSet's push of type 1 refused");
     }

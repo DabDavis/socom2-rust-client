@@ -71,8 +71,8 @@ fn ctx<'a>(b: &'a Bodies, motion: &'a gamez::motion::Motion, set: usize) -> sim:
     sim::machine::Ctx {
         motion,
         sets: &b.sets,
-        set,
-        moves: b.sets.move_blends(set, motion, b.types["CrouchStrafeLeft"]),
+        set: std::cell::Cell::new(set),
+        moves: std::cell::Cell::new(b.sets.move_blends(set, motion, b.types["CrouchStrafeLeft"])),
         types: b.types.clone(),
         slack,
         slack_t,

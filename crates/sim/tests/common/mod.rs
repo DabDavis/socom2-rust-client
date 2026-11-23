@@ -32,6 +32,11 @@ pub fn motion_with(files: &mut gamez::files::Files, rec: &sim::record::Record, w
     let mut ids = gamez::chars::BodyIds::default();
     let mut named: Vec<(i32, Vec<u8>)> = vec![];
     for (id, _, name) in &rec.parts {
+        // (lane aibody20) a part the record names "-" has no node (the Informant's rifle and pistol: an unarmed
+        // type's AddWeapon parts): filed below under the slot's own name
+        if name == "-" {
+            continue;
+        }
         let got = ids.part(name.as_bytes());
         assert_eq!(got, *id, "the part {name}'s id");
         named.push((*id, name.as_bytes().to_vec()));

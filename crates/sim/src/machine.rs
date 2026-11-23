@@ -69,7 +69,10 @@ pub struct Body {
     /// by the body's frame after its PreTick (`Player::walk_anims_run`), and the top blend's m_animType the walk read
     /// (state 4's wait) -- the frame's start: the walk runs after entity_pre_tick, so a PreTick that changes the top
     /// refuses rather than answering the walk late
-    pub walk_anims: Vec<(i32, u8)>,
+    pub walk_anims: Vec<WalkOp>,
+    /// (lane aibody20) the set a walk's BindAnimSet bound in this frame (the caller's Setup takes it after the frame:
+    /// its Ctx is the frame's)
+    pub bound_set: Option<usize>,
     pub walk_top: Option<i32>,
     /// (lane aibody19) the walk's pushes taken (func_00588BC0 asked) and skipped (the anim already the top's)
     pub walk_pushed: (u32, u32),
@@ -85,6 +88,10 @@ pub struct Body {
     /// The bound set against the five it is tested against: 1 default, 2 m_530, 4 0x44D3F8,
     /// 8 0x44D408, 16 0x44D410.
     pub animset: u32,
+    /// (lane aibody20) `m_530` and `m_default_animset` as set indices (`None`: not known -- a record's body): the
+    /// constructor's func_0058C600 makes both the type's first set; BindAnimSet keeps the old set as the default.
+    pub set_530: Option<usize>,
+    pub set_default: Option<usize>,
     pub item: i32,
     pub weapon_id: i32,
     pub alive: bool,
@@ -473,14 +480,26 @@ fn bits_blend(b: &Blend) -> String {
     s
 }
 
+/// (lane aibody20) What the walk asked of a body, in the walk's order, run by its frame after its PreTick:
+/// ai::ANIMATE's push (the anim, the block's stance byte) or ai::SETANIMSET's func_0058C4B0 (the set found by name,
+/// CTSetAnimSet's flag 4).
+#[derive(Clone, Debug, PartialEq)]
+pub enum WalkOp {
+    Anim(i32, u8),
+    Bind(usize, bool),
+}
+
 /// What the machine reads that is not the body's: the scripts, the bound set and its move blends,
 /// the anim types the game reads as variables (OVL1 data set by name: the record's `T` line), the
 /// throttles' slacks and easing rates.
 pub struct Ctx<'a> {
     pub motion: &'a Motion,
     pub sets: &'a AnimSets,
-    pub set: usize,
-    pub moves: MoveBlends,
+    /// (lane aibody20) the bound set and its move blends in cells: CZSealBody::BindAnimSet (ai::SETANIMSET's
+    /// func_0058C4B0) rebinds them in the middle of a frame ([`Body::bind_anim_set`]), and the rest of the frame reads
+    /// the new set.
+    pub set: std::cell::Cell<usize>,
+    pub moves: std::cell::Cell<MoveBlends>,
     pub types: HashMap<String, i32>,
     /// `data_003F3428`, `data_003F3420`.
     pub slack: f32,
@@ -618,24 +637,24 @@ impl Ctx<'_> {
         self.types.get(name).copied().unwrap_or(-2)
     }
     pub(crate) fn base(&self, ty: i32) -> i32 {
-        self.sets.base_anim(self.set, ty)
+        self.sets.base_anim(self.set.get(), ty)
     }
     /// `GetScript(type, kind)`; a weighted draw from [`Ctx::picks`].
     pub(crate) fn script(&self, ty: i32, kind: i32) -> R<Option<ScriptRef>> {
-        if self.draws.borrow().is_some() && self.sets.weighted(self.set, ty, kind) {
+        if self.draws.borrow().is_some() && self.sets.weighted(self.set.get(), ty, kind) {
             let mut d = self.draws.borrow_mut();
             let d = d.as_mut().unwrap();
-            let s = self.sets.get_script_drawn(self.set, ty, kind, &mut || d.take(kind))?;
+            let s = self.sets.get_script_drawn(self.set.get(), ty, kind, &mut || d.take(kind))?;
             d.check(s.map_or(-1, |s| s.1 as i32));
             return Ok(s.map(|(st, rdr)| ScriptRef {
                 arch: st as u8,
                 rdr: rdr as u16,
             }));
         }
-        if self.sets.weighted(self.set, ty, kind) {
+        if self.sets.weighted(self.set.get(), ty, kind) {
             return self.pick(ty).map(Some);
         }
-        Ok(self.sets.get_script(self.set, ty, kind)?.map(|(st, rdr)| ScriptRef {
+        Ok(self.sets.get_script(self.set.get(), ty, kind)?.map(|(st, rdr)| ScriptRef {
             arch: st as u8,
             rdr: rdr as u16,
         }))
@@ -650,17 +669,17 @@ impl Ctx<'_> {
     }
     /// `PickVariant(type, kind)`; a weighted draw from [`Ctx::picks`].
     fn pick_variant(&self, ty: i32, kind: i32) -> R<i32> {
-        if self.draws.borrow().is_some() && self.sets.weighted(self.set, ty, kind) {
+        if self.draws.borrow().is_some() && self.sets.weighted(self.set.get(), ty, kind) {
             let mut d = self.draws.borrow_mut();
             let d = d.as_mut().unwrap();
-            let v = self.sets.pick_variant_drawn(self.set, ty, kind, &mut || d.take(kind))?;
+            let v = self.sets.pick_variant_drawn(self.set.get(), ty, kind, &mut || d.take(kind))?;
             d.check(v);
             return Ok(v);
         }
-        if self.sets.weighted(self.set, ty, kind) {
+        if self.sets.weighted(self.set.get(), ty, kind) {
             return Ok(self.pick(ty)?.rdr as i32);
         }
-        self.sets.pick_variant(self.set, ty, kind)
+        self.sets.pick_variant(self.set.get(), ty, kind)
     }
     pub(crate) fn common(&self, s: ScriptRef) -> R<&gamez::motion::Common> {
         s.get(self.motion).ok_or("a script the archives lack")
@@ -781,8 +800,8 @@ impl Body {
         if item != ITEM_RIFLE {
             // the pistol's own where the set marks the type (TypeBit1), else the type
             let mut r = -1;
-            if cx.sets.type_bit1(cx.set, ty)? {
-                r = cx.sets.pistol_anim(cx.set, ty)?;
+            if cx.sets.type_bit1(cx.set.get(), ty)? {
+                r = cx.sets.pistol_anim(cx.set.get(), ty)?;
             }
             return Ok(if r >= 0 { r } else { ty });
         }
@@ -1373,7 +1392,7 @@ impl Body {
             }
             // a weighted draw the record shows no outcome of (the blend popped again within the
             // phase: ClearStack's walk down): the script left unknown -- any later read refuses
-            Err(_) if cx.draws.borrow().is_none() && cx.sets.weighted(cx.set, rep.id as i32, self.weapon_id) => {
+            Err(_) if cx.draws.borrow().is_none() && cx.sets.weighted(cx.set.get(), rep.id as i32, self.weapon_id) => {
                 self.top_mut()?.anims[0].script = None
             }
             Err(e) => return Err(e),
@@ -1571,6 +1590,52 @@ impl Body {
         Ok(())
     }
 
+    /// (lane aibody20) func_0058C4B0's `BindAnimSet(set, 1, stateStand, false)` (seal_cfg.cpp, OVL2 0x58C350): nothing
+    /// for the set already bound; else (a carried body refused: DetachBody not written) ClearBlendOverlay, ClearStack(0,
+    /// true) -- every blend popped (PopBlend's tail on each: PickVariant, the climb's), the old set kept as
+    /// `m_default_animset`, the set bound (`cx`'s cells: the rest of the frame reads it -- SetMaxMotion's speeds are the
+    /// set's move blends), `m_weapon_id` 0, func_00588BC0's push of type 1 in state 0 (the item's type: an unarmed
+    /// SEAL in pistol mode takes the set's pistol stand), SetRepresentativeWt(1), `m_desiredState` 0, SaveParts.
+    /// `keep` CTSetAnimSet's flag 4 (`m_530 = m_animset`). The k line's animset word recomputed (the default, m_530,
+    /// and the three sets named at AnimSet::Load: "defusebomb", "launcher", "turret anim set"). True when bound.
+    pub fn bind_anim_set(&mut self, cx: &Ctx, set: usize, keep: bool) -> R<bool> {
+        let old = cx.set.get();
+        if set != old {
+            if self.fall.carry {
+                return Err("BindAnimSet on a carrying SEAL (DetachBody, ClearToBase on both): not written");
+            }
+            self.clear_blend_overlay();
+            self.clear_stack(cx, 0, true)?;
+            if !self.stack.blends.is_empty() {
+                return Err("BindAnimSet's ClearStack(0) left a blend (its twelve pops ran out)");
+            }
+            self.set_default = Some(old);
+            cx.set.set(set);
+            self.bound_set = Some(set);
+            cx.moves.set(cx.sets.move_blends(set, cx.motion, cx.t("CrouchStrafeLeft")));
+            self.weapon_id = 0;
+            if !self.push(cx, 1, 0, false)? {
+                return Err("BindAnimSet's push of type 1 refused (the game reads its top blend after)");
+            }
+            self.top_mut()?.anims[0].wt = 1.0;
+            self.desired_state = 0;
+            self.stack.note_save();
+        }
+        if keep {
+            self.set_530 = Some(set);
+        }
+        let (Some(d), Some(m530)) = (self.set_default, self.set_530) else {
+            return Err("BindAnimSet: the body's m_530 / m_default_animset not known");
+        };
+        let named = |n: &[u8]| cx.sets.find(n) == Some(set);
+        self.animset = (set == d) as u32
+            | ((set == m530) as u32) << 1
+            | (named(b"defusebomb anim set") as u32) << 2
+            | (named(b"launcher anim set") as u32) << 3
+            | (named(b"turret anim set") as u32) << 4;
+        Ok(set != old)
+    }
+
     /// `ClearToBase(pop)`: popped down to the base stance's (1, 18 or 26), one more when asked.
     pub fn clear_to_base(&mut self, cx: &Ctx, pop: bool) -> R<()> {
         let mut n = 12;
@@ -1610,7 +1675,7 @@ impl Body {
         if self.animset & 8 != 0 {
             return true;
         }
-        if cx.sets.anim_id(cx.set, 18) < 0 || cx.sets.anim_id(cx.set, 84) < 0 {
+        if cx.sets.anim_id(cx.set.get(), 18) < 0 || cx.sets.anim_id(cx.set.get(), 84) < 0 {
             return false;
         }
         !(self.inwater && !(self.waterdepth <= 8.5))
@@ -2153,10 +2218,10 @@ impl Body {
         let foot = self.top()?.this_foot();
         if !self.is_current(cx, 1) {
             let sum = if z >= 0.0 {
-                let s = self.strafe_sum(&cx.moves[3])?;
+                let s = self.strafe_sum(&cx.moves.get()[3])?;
                 s
             } else {
-                -self.strafe_sum(&cx.moves[2])?
+                -self.strafe_sum(&cx.moves.get()[2])?
             };
             self.clear_stack(cx, 1, true)?;
             self.last_foot = if sum > 0.6 {
@@ -2402,24 +2467,24 @@ impl Body {
         let (side, _fwd, len) = Self::split(cx, x, z);
         if !(z.abs() <= cx.slack) && side < 1.0 {
             if !(z < 0.0) {
-                self.mix(cx, &mut list, &cx.moves[0], len, 1.0)?;
+                self.mix(cx, &mut list, &cx.moves.get()[0], len, 1.0)?;
             } else {
-                self.mix(cx, &mut list, &cx.moves[1], -len, 1.0)?;
-                Self::scale_rate(&mut list, &cx.moves[1], -1.0);
+                self.mix(cx, &mut list, &cx.moves.get()[1], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves.get()[1], -1.0);
             }
         }
         if !(x.abs() <= cx.slack) && !(side <= 0.0) {
             if !(x < 0.0) {
-                self.mix(cx, &mut list, &cx.moves[3], len, side)?;
+                self.mix(cx, &mut list, &cx.moves.get()[3], len, side)?;
             } else {
-                self.mix(cx, &mut list, &cx.moves[2], -len, side)?;
-                Self::scale_rate(&mut list, &cx.moves[2], -1.0);
+                self.mix(cx, &mut list, &cx.moves.get()[2], -len, side)?;
+                Self::scale_rate(&mut list, &cx.moves.get()[2], -1.0);
             }
         }
         if list.is_empty() {
             return self.clear_stack(cx, 1, true);
         }
-        let strafe = if x >= 0.0 { &cx.moves[3] } else { &cx.moves[2] };
+        let strafe = if x >= 0.0 { &cx.moves.get()[3] } else { &cx.moves.get()[2] };
         for a in &mut list {
             if contains(strafe, a.id as i32) {
                 a.dfrac = 0.0;
@@ -2436,18 +2501,18 @@ impl Body {
         let (side, fwd, len) = Self::split(cx, x, z);
         match self.quadrant {
             0 => {
-                self.mix(cx, &mut list, &cx.moves[7], len, 1.0)?;
+                self.mix(cx, &mut list, &cx.moves.get()[7], len, 1.0)?;
             }
             1 => {
-                self.mix(cx, &mut list, &cx.moves[4], len, 1.0)?;
+                self.mix(cx, &mut list, &cx.moves.get()[4], len, 1.0)?;
             }
             2 => {
-                self.mix(cx, &mut list, &cx.moves[6], -len, 1.0)?;
-                Self::scale_rate(&mut list, &cx.moves[6], -1.0);
+                self.mix(cx, &mut list, &cx.moves.get()[6], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves.get()[6], -1.0);
             }
             3 => {
-                self.mix(cx, &mut list, &cx.moves[5], -len, 1.0)?;
-                Self::scale_rate(&mut list, &cx.moves[5], -1.0);
+                self.mix(cx, &mut list, &cx.moves.get()[5], -len, 1.0)?;
+                Self::scale_rate(&mut list, &cx.moves.get()[5], -1.0);
             }
             _ => {}
         }
@@ -2459,7 +2524,7 @@ impl Body {
             return self.clear_stack(cx, 2, true);
         }
         for a in &mut list {
-            if contains(&cx.moves[7], a.id as i32) {
+            if contains(&cx.moves.get()[7], a.id as i32) {
                 a.dfrac = 0.5;
             }
         }
@@ -2535,7 +2600,7 @@ impl Body {
         if self.is_stopped(cx, x, z, t) {
             if blend::close_enough(t, 0.0, cx.slack_t) {
                 if !self.is_current(cx, 18) {
-                    let sum = self.strafe_sum(&cx.moves[7])?;
+                    let sum = self.strafe_sum(&cx.moves.get()[7])?;
                     let mut n = 12;
                     while self.count() > 2 && n > 0 {
                         self.pop(cx)?;
