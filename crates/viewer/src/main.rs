@@ -714,6 +714,14 @@ impl Scene {
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
             cb.set_player_health(h);
         }
+        // (lane pplayer12) a landing that killed the player: its credit and kind, the valve, the death camera; then
+        // OnDeath's local arm (the body's m_isAlive the landing cleared; the zoom here, after the tick)
+        if std::mem::take(&mut p.player.body.fall_death)
+            && let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut())
+        {
+            cb.player_fell_dead(mz);
+            p.on_death();
+        }
         self.collide.counts.probe_chars += probe_n;
         self.collide.player_check = last_check;
         if let Some(x) = pc {
