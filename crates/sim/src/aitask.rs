@@ -1467,7 +1467,8 @@ impl Ctl {
         // (lane ai24) the pursuit's pop is the same: CAiSPursue::OnSignal(1) does nothing
         // (lane ai27) the rush's too: its OnSignal(1) (the count, func_005628F0) is the caller's, before
         // (lane aibody12) the reload's too: CAiSReload::OnSignal(1) is empty (its plan's leave the caller's)
-        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH) | Some(&crate::stack::RELOAD))) {
+        // (lane aibody15) the shot-at state's: its OnSignal(1) (`ShotAt::end`) the caller's, before
+        if !self.stack.as_ref().is_some_and(|s| matches!(s.kinds.first(), Some(&crate::stack::TARGET) | Some(&crate::stack::PURSUE) | Some(&crate::stack::RUSH) | Some(&crate::stack::RELOAD) | Some(&crate::stack::SHOTAT))) {
             self.refuse("CAiStateStack::Pop: the target / pursuit state not on top".into());
             return Err(self.refused.clone().unwrap_or_default());
         }

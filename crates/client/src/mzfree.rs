@@ -426,6 +426,10 @@ pub struct Free {
     pub shotat_refused: u32,
     /// (lane aibody15) the order anims asked of the bodies (func_00571010 past its band test)
     pub order_anims: u32,
+    /// (lane aibody15) the shot-at state's data, its pops, and what its Ticks asked of the bodies (the viewer's)
+    pub shotat_k: Option<sim::shotat::Consts>,
+    pub shotat_done: u32,
+    pub shotat_fx: Vec<(usize, ShotFx)>,
 }
 
 /// (lane ai28) What the AIs' carried looks did.
@@ -640,6 +644,229 @@ impl sim::shotat::Host for ShotHost<'_> {
     fn set_ai_bit2(&mut self, _: bool) -> Result<(), String> {
         Err("SetAiBit2: not asked by the push".into())
     }
+}
+
+/// (lane aibody15) What the shot-at state's Tick does to its body, for the viewer: the sound 72's AI event (func_0055FEE0's
+/// AIE_UNKNOWN voice at m_posW), SetSprayTimer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShotFx {
+    Voice,
+    /// SetAiAware(DIRECTION, pos)'s SetAiEvent(10, 3.0, pos) below SPECIFIC: the AI's own event
+    Event10([f32; 3]),
+}
+
+/// (lane aibody15) What CAiSShotAt::Tick reads of and does to its AI -- the controller's words (the follower's stance and
+/// path words, the goal, the look), the body as its last tick left it, the maps and the planners' tunings.
+struct ShotTickHost<'a> {
+    fo: &'a mut sim::followai::Follower,
+    k: &'a mut sim::aitask::Ctl,
+    c: &'a sim::aitask::Consts,
+    sk: sim::shotat::Consts,
+    body: Option<sim::followai::Body>,
+    maps: Option<&'a sim::aimap::AiMaps>,
+    plan_c: Option<&'a (sim::aipath::Consts, sim::hide::Consts)>,
+    navy: bool,
+    top: Option<bool>,
+    delay: Option<f32>,
+    rand: &'a mut dyn FnMut() -> i32,
+    lk: Option<&'a sim::goal::LookConsts>,
+    counts: &'a mut LookCounts,
+    pushed: Option<sim::splan::Plan>,
+    fx: Vec<ShotFx>,
+    full_auto: Option<bool>,
+}
+
+impl ShotTickHost<'_> {
+    fn look(&mut self, look: i32, op: sim::goal::LookOp) -> Result<bool, String> {
+        let lk = self.lk.ok_or("the look's constants not read")?;
+        let mut n = 0usize;
+        let rand = &mut *self.rand;
+        let mut rd = || {
+            n += 1;
+            rand()
+        };
+        let r = self.k.look_call(lk, look, &op, &mut rd);
+        self.counts.draws += n;
+        r
+    }
+}
+
+impl sim::shotat::Host for ShotTickHost<'_> {
+    fn rand(&mut self, _: sim::shotat::Draw) -> i32 {
+        (self.rand)()
+    }
+    fn stack_timer(&self) -> f32 {
+        self.k.stack_timer
+    }
+    fn stance(&self) -> i32 {
+        self.fo.stance
+    }
+    fn aware(&self) -> u8 {
+        self.k.aware.band()
+    }
+    /// m_26c: 4 has no writer offline (the constructor's 0, a Navy SEAL's 1-3 by name): read only against 4
+    fn m26c(&self) -> u8 {
+        0
+    }
+    fn fleeing(&self) -> bool {
+        self.k.fleeing
+    }
+    fn underfire(&self) -> f32 {
+        self.k.underfire.value
+    }
+    fn underfire_move(&self) -> f32 {
+        self.sk.moves
+    }
+    fn has_goal(&self) -> bool {
+        self.k.goal.dir_valid || self.k.goal.pos_valid
+    }
+    fn seal_pos(&self) -> [f32; 3] {
+        self.body.as_ref().map_or([0.0; 3], |b| b.pos)
+    }
+    fn order_anim(&mut self) -> Result<(), String> {
+        Err("func_00571010: not asked by the Tick".into())
+    }
+    /// CSealCtrlAi::PlayAiSound(72, 0.25, AIE_UNKNOWN) (seal_ai.cpp 0x56...): the gap data_0066AE80[72] is InitAi's memset 0
+    /// (no writer), Chance(0.25)'s draw; played by a living SEAL, PlayAt queues the sound (not modelled) and, not a Navy
+    /// SEAL, func_0055FEE0 makes the AIE_VOICE event at m_posW (the viewer's, as EnemyCallout's)
+    fn play_ai_sound(&mut self, sound: i32, chance: f32, event: i32) -> Result<(), String> {
+        if sound != 72 || event != 0 {
+            return Err(format!("PlayAiSound({sound}, {chance}, {event}): not the reaction's"));
+        }
+        let ok = if chance < 1.0 { 4.656_613e-10f32 * (self.rand)() as f32 <= chance } else { true };
+        if ok && !self.navy {
+            self.fx.push(ShotFx::Voice);
+        }
+        Ok(())
+    }
+    /// func_00584B00: its speed test (m_velM at 30 or more: the body's velocity's length) alone is computed; a SEAL
+    /// moving that fast needs the rest (the blend, the water, func_00589900)
+    fn dive_may(&mut self) -> Result<bool, String> {
+        let v = self.body.as_ref().ok_or("func_00584B00: the SEAL's body not ticked")?.vel;
+        let s = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if s < 899.0 {
+            Ok(false)
+        } else {
+            Err("func_00584B00: moving at 30 or more (its blend, water and func_00589900 tests not written live)".into())
+        }
+    }
+    fn dive(&mut self) -> Result<(), String> {
+        Err("func_0057E540 (the AI's dive) not written live".into())
+    }
+    /// SetSprayTimer: nothing in mode 2, with nothing in hand or an item that cannot fire fully automatic; the body's and
+    /// the attack words' part the viewer's (as the pursuit's)
+    fn set_spray_timer(&mut self, t: f32) -> Result<(), String> {
+        if self.k.mode == 2 || !self.full_auto.ok_or("SetSprayTimer: the item in hand's full-auto not known")? {
+            return Ok(());
+        }
+        self.k.effects.push(sim::aitask::Effect::Spray(t));
+        Ok(())
+    }
+    /// SetAiAware(aware, point, time) on the controller's alertness (the point is the alert's place: not read after)
+    fn set_ai_aware(&mut self, aware: u8, point: Option<[f32; 3]>, time: f32) -> Result<(), String> {
+        // (seal_ai.cpp 0x561110) a point at DIRECTION below SPECIFIC: SetAiEvent(10, 3.0, point) first
+        if let Some(p) = point
+            && aware == sim::aware::DIRECTION
+            && self.k.aware.band() < sim::aware::SPECIFIC
+        {
+            self.fx.push(ShotFx::Event10(p));
+        }
+        let who = sim::aware::Who { asleep15: false, alive: true };
+        self.k.aware.set_band(who, aware, time, self.navy, self.delay).map_err(|e| e.to_string())
+    }
+    fn set_look_pos(&mut self, mode: u8, pos: [f32; 3]) -> Result<bool, String> {
+        let at = self.body.as_ref().map(|b| b.pos).ok_or("SetLookPosW: the SEAL's place (no body)")?;
+        self.look(mode as i32, sim::goal::LookOp::Pos { pos, at })
+    }
+    /// ModifyLookFlags(1, 6) -- set 1, clear 6 (the trait's `mode` is the clear mask) -- and SetLookTimer
+    fn look_flags_timer(&mut self, set: u32, clear: u8, t: f32) -> Result<(), String> {
+        self.look(-1, sim::goal::LookOp::Modify { set, clear: clear as u32 })?;
+        self.look(-1, sim::goal::LookOp::Timer(t))?;
+        Ok(())
+    }
+    fn clear_look(&mut self, mode: u8) -> Result<(), String> {
+        self.look(mode as i32, sim::goal::LookOp::Clear).map(|_| ())
+    }
+    fn speed(&mut self, t: f32) -> Result<(), String> {
+        if !self.k.speed_factor(self.c, t) {
+            return Err("func_00570F90: the speed's constants not read".into());
+        }
+        self.fo.speed = self.k.speed;
+        Ok(())
+    }
+    /// CSealCtrlAi::ChangeStanceDelayed (OVL2 0x563050) on the controller's words
+    fn change_stance_delayed(&mut self, from: i32, to: i32, delay: f32) -> Result<(), String> {
+        if self.fo.stance == from || self.fo.asked == from {
+            let d = if delay == -1.0 { 0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32) } else { delay };
+            self.fo.asked = to;
+            self.fo.m280 = d;
+        }
+        Ok(())
+    }
+    /// CSealCtrlAi::SetStanceDelayed (OVL2) on the controller's words
+    fn set_stance_delayed(&mut self, stance: i32, delay: f32) -> Result<(), String> {
+        if stance != self.fo.asked {
+            let d = if delay == -1.0 { 0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32) } else { delay };
+            self.fo.asked = stance;
+            self.fo.m280 = d;
+        }
+        Ok(())
+    }
+    fn on_maps(&mut self, pos: [f32; 3]) -> Result<bool, String> {
+        Ok(self.maps.ok_or("the AI maps")?.location(pos).is_some())
+    }
+    /// func_005F0B30(ai, pos, 5, 3, 4): func_005F0CD0's cell, then the plan pushed on the state's own (empty) stack with the
+    /// hide planner, the covered state's kind 3 and step 4 (as the target's, lane ai23)
+    fn push_hide_plan(&mut self, pos: [f32; 3]) -> Result<(), String> {
+        let (c, _) = self.plan_c.ok_or("the planners' tunings (OVL2) not read")?;
+        let maps = self.maps.ok_or("the AI maps")?;
+        let here = self.fo.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
+        let sp = self.body.as_ref().map(|b| b.pos).ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(()) };
+        let mut plan = sim::splan::Plan::begin(None)?;
+        sim::splan::hide_plan(c, maps, &mut plan, cell, true, 5, 3, 4);
+        self.pushed = Some(plan);
+        Ok(())
+    }
+    /// step 4's search (held by shotat_record on the records' cells): func_00559580 from m_mapLocValid (mask 0x40000, n
+    /// 10), up to three traversable cells along its direction, the last one's centre
+    fn step_away(&mut self, dir: [f32; 3]) -> Result<Option<[f32; 3]>, String> {
+        use sim::aimap::{AiMaps, Map};
+        let maps = self.maps.ok_or("the AI maps")?;
+        let (_, hc) = self.plan_c.ok_or("the hide's tunings (OVL2) not read")?;
+        let mut loc = self.fo.here.ok_or("func_00559580: the SEAL's m_mapLocValid never found")?;
+        let Some(map) = maps.map(loc.map) else { return Ok(None) };
+        let Some((d, _, _)) = sim::hide::best_dir(maps, loc, Some(dir), 0x40000, 10, hc.order, hc.slack)? else {
+            return Ok(None);
+        };
+        let mut found = false;
+        for _ in 0..3 {
+            match map.neighbor(loc, d) {
+                Some((next, cell)) if Map::traversable(cell) => {
+                    found = true;
+                    loc = next;
+                }
+                _ => break,
+            }
+        }
+        Ok(if found { AiMaps::cell_center(maps, loc) } else { None })
+    }
+    fn set_goal_pos(&mut self, ty: u8, pos: [f32; 3], tol: f32) -> Result<bool, String> {
+        Ok(sim::goal::set_goal_pos(&mut self.k.goal, ty as i32, Some(pos), tol))
+    }
+    fn set_goal_dir(&mut self, ty: u8, dir: [f32; 3], flag: bool) -> Result<(), String> {
+        sim::goal::set_goal_dir(&mut self.k.goal, ty as i32, Some(dir), flag, [0.0, 0.0]);
+        Ok(())
+    }
+    fn set_ai_mode(&mut self, mode: u8) -> Result<(), String> {
+        self.k.set_ai_mode(self.c, mode, self.top);
+        Ok(())
+    }
+    fn set_ai_bit2(&mut self, on: bool) -> Result<(), String> {
+        self.fo.bit2 = Some(on);
+        Ok(())
+    }
+    fn clear_718(&mut self) {}
 }
 
 /// Lane aibody12: what the reload state reads of and does to its AI -- the controller's stance words (the follower's),
@@ -1114,8 +1341,15 @@ fn plan_frame(
         let mut h = PlanHost { fo, k, c, top };
         plan.tick(&kc.plan, &w, here, &mut h)?
     };
-    if let (Some(p), Some(st)) = (plan.cover_step, k.starget.as_mut()) {
-        st.update_phase(p);
+    // (lane aibody15) the covered state's step: the shot-at state's when it covers the plan, else the target's
+    if let Some(p) = plan.cover_step {
+        if k.stack.as_ref().is_some_and(|s| s.is(sim::stack::SHOTAT)) {
+            if let Some(st) = k.sshotat.as_mut() {
+                st.update_phase(p);
+            }
+        } else if let Some(st) = k.starget.as_mut() {
+            st.update_phase(p);
+        }
     }
     if r != sim::splan::RUNNING {
         plan.leave(&w)?;
@@ -1967,8 +2201,96 @@ impl Free {
                 }
                 // (lane aibody14) the shot-at state pushed: its Tick reads m_aibit7 first (fleeing: straight to step 5), which
                 // CSealCtrlAi::Tick's courage/threat test (seal_ai.cpp 7660, before the push) sets -- not computed here
+                // (lane aibody15) the shot-at state's frame (CAiStateStack::Tick: its own stack -- the hide plan step 2 pushed
+                // -- first, its Tick or Virtual14, the pop with signal 1) on the controller's words, the mode's frame after
                 Some(SHOTAT) => {
-                    k.refused.get_or_insert("CAiSShotAt::Tick: m_aibit7 (CSealCtrlAi::Tick's flee test, seal_ai.cpp 7660) not computed".into());
+                    let r = (|| -> Result<(), String> {
+                        let mut st = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
+                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = match sub {
+                            sim::starget::Sub::None => sim::shotat::Sub::None,
+                            sim::starget::Sub::Running => sim::shotat::Sub::Running,
+                            sim::starget::Sub::Finished => sim::shotat::Sub::Finished,
+                        };
+                        let body = self.follow.bodies.get(&i).cloned();
+                        let plan_c = self.follow.ai9.as_ref().map(|a| (a.plan.clone(), a.hide.clone()));
+                        let sk = self.shotat_k.ok_or("the shot-at state's data (data_0064FDE8, data_0064FF60) not read")?;
+                        let top = on_top_of(&self.follow, i);
+                        let delay = c.aware_delay();
+                        let full_auto = target(i).ok().and_then(|v| v.full_auto);
+                        let fo = self.follow.followers.get_mut(&i).ok_or("the shot-at state: the controller's stance words not made")?;
+                        let before = st.phase;
+                        let (pop, pushed, ended, fx) = {
+                            let mut h = ShotTickHost {
+                                fo,
+                                k: &mut *k,
+                                c: &c,
+                                sk,
+                                body,
+                                maps,
+                                plan_c: plan_c.as_ref(),
+                                navy,
+                                top,
+                                delay,
+                                rand: &mut *rand,
+                                lk: self.scan.as_ref().map(|s| &s.look),
+                                counts: &mut self.look_counts,
+                                pushed: None,
+                                fx: vec![],
+                                full_auto,
+                            };
+                            // the stamp byte (m_stamp.m_8): the alert record's, not carried -- read only under a sub-state
+                            let (pop, ended) = st.stack_tick(sub, 0, dt, &mut h)?;
+                            (pop, h.pushed.take(), ended, std::mem::take(&mut h.fx))
+                        };
+                        if sub == sim::shotat::Sub::Running {
+                            return Err("CAiSShotAt::Virtual14 under its hide plan: m_stamp.m_8 (the alert record's byte) not carried".into());
+                        }
+                        let _ = ended;
+                        if std::env::var("AB15_TRACE").is_ok() {
+                            eprintln!("[ab15] seal {i} t {:.3}: shot-at step {before} -> {} (time {}), sub {sub:?}, plan pushed {}, pop {pop}, fx {fx:?}", self.follow.clock, st.phase, st.time, pushed.is_some());
+                        }
+                        self.shotat_fx.extend(fx.into_iter().map(|x| (i, x)));
+                        if let Some(p) = pushed {
+                            k.splan = Some(p);
+                        }
+                        if pop {
+                            if let Some(mut p) = k.splan.take() {
+                                let maps = maps.ok_or("the AI maps")?;
+                                let occ = self.follow.occupied.clone();
+                                let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+                                p.leave(&sim::aipath::World { maps, occupied: &occupied })?;
+                            }
+                            k.sshotat = None;
+                            self.shotat_done += 1;
+                            let top = on_top_of(&self.follow, i);
+                            if let Some((stance, bit2)) = k.pop_target(&c, top)? {
+                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                if fo.asked != stance {
+                                    let r = 4.656_613e-10f32 * rand() as f32;
+                                    fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
+                                    fo.asked = stance;
+                                }
+                                fo.bit2 = Some(bit2);
+                            }
+                        } else {
+                            k.sshotat = Some(st);
+                            k.stack_timer += dt;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        k.refused.get_or_insert(format!("CAiSShotAt: {e}"));
+                    }
+                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
+                        let av = aware.map(|a| a.1);
+                        let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
+                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                            k.refused.get_or_insert(e);
+                        }
+                    } else if k.refused.is_none() && navy && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
+                        k.refused.get_or_insert("the shot-at state on a Navy SEAL: its mode frame (the follow's) not written".into());
+                    }
                 }
                 Some(t) => {
                     k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
@@ -2655,7 +2977,8 @@ fn goto_frame(
             r
         }
         // lane ai22: mode 4 under the target state (CreepTick on the controller's goal)
-        4 if top == sim::stack::TARGET => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {
+        // (lane aibody15) and under the shot-at state (its step 0's SetAiMode(4))
+        4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {
             if m1 {
                 let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
                 k.set_ai_mode(c, 1, Some(ladder));

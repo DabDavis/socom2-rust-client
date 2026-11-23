@@ -547,6 +547,10 @@ impl Live {
         let (mut most, mut sum_e, mut ne, mut least, mut sum_f, mut nf) = (0.0f32, 0.0f32, 0i32, 0.0f32, 0.0f32, 0i32);
         let mut threat_why: Option<String> = None;
         for tg in &list {
+            // (an entry with no entity is skipped: `if (!te) continue`)
+            if tg.id == 0 {
+                continue;
+            }
             let Some(j) = self.census_of(tg.id) else {
                 threat_why.get_or_insert_with(|| format!("a target list entry ({}) not a census SEAL (SensorPerceivable, its worth)", tg.id));
                 continue;

@@ -190,13 +190,23 @@ impl Scene {
             let delay = f.ai_consts.as_ref().and_then(|c| c.aware_delay());
             let master = f.follow.master_body;
             let player_at = f.seals.iter().position(|s| s.player);
+            let ctl_view: Vec<Option<(Option<i32>, Option<String>)>> = f.ctls.iter().map(|k| k.as_ref().map(|k| (k.stack.as_ref().map(|s| s.top()), k.refused.clone()))).collect();
+            let ai_body = f.follow.ai_body.clone();
             let kit = move |t: usize| -> Result<(bool, i32), String> {
                 if Some(t) == player_at {
                     // the player's controller is no AI (GetSealCtrlAi 0: not rushing); GetWeaponState the kit's weapon's
                     let (_, w, _) = master.ok_or("the player's weapon state not given")?;
                     Ok((false, w))
                 } else {
-                    Err("an AI SEAL's GetWeaponState / AiStateIs(AI_STATE_RUSH) not live".into())
+                    // (lane aibody15) an AI SEAL's: AiStateIs(RUSH) its stack's top, GetWeaponState its body's as the
+                    // frame's start has it (`ai_body`, the masters' words)
+                    let k = ctl_view.get(t).and_then(|k| k.as_ref()).ok_or("an AI SEAL's AiStateIs(AI_STATE_RUSH): no controller")?;
+                    if let Some(r) = &k.1 {
+                        return Err(format!("an AI SEAL's AiStateIs(AI_STATE_RUSH): its controller refused ({r})"));
+                    }
+                    let top = k.0.ok_or("an AI SEAL's AiStateIs(AI_STATE_RUSH): its stack not computed")?;
+                    let (_, w, _) = ai_body.get(&t).copied().ok_or("an AI SEAL's GetWeaponState: its body not ticked")?;
+                    Ok((top == sim::stack::RUSH, w))
                 }
             };
             let tbody = |c: usize| -> Option<([f32; 3], [f32; 3])> {
@@ -573,6 +583,25 @@ impl Scene {
                         k.aware = a;
                     }
                 }
+                // (lane aibody15) what the shot-at states' Ticks asked of the bodies and the hearing: the sound 72's voice
+                // (CreateAiEvent's rate test on m_event_time[AIE_VOICE], at m_posW), the spray, the own event 10
+                if let Some(live) = self.tlive.as_mut() {
+                    for (j, x) in std::mem::take(&mut f.shotat_fx) {
+                        let pos = f.follow.bodies.get(&j).map(|b| b.pos);
+                        match x {
+                            client::mzfree::ShotFx::Voice => {
+                                if let Some(pos) = pos {
+                                    let last = live.voice_time.get(&j).copied().unwrap_or(0.0);
+                                    if f.follow.clock - last > 0.0 {
+                                        live.voice_time.insert(j, f.follow.clock);
+                                        live.voices.push((j, pos));
+                                    }
+                                }
+                            }
+                            client::mzfree::ShotFx::Event10(p) => live.ai_events.push((j, sim::aievent::AIE_ALARM, 3.0, p)),
+                        }
+                    }
+                }
                 // (lane aibody15) SensorTick's m_targetThreat.m_goal on the controllers (lost for good once not computed)
                 if let Some(live) = self.tlive.as_mut() {
                     for (j, g) in std::mem::take(&mut live.threat_goal) {
@@ -583,7 +612,12 @@ impl Scene {
                                         t.goal = g;
                                     }
                                 }
-                                Err(_) => k.target_threat = None,
+                                Err(e) => {
+                                    if k.target_threat.is_some() {
+                                        eprintln!("[ab15] census {j}: m_targetThreat's goal not computed: {e}");
+                                    }
+                                    k.target_threat = None;
+                                }
                             }
                         }
                     }

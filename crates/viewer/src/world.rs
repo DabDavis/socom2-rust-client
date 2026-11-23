@@ -125,6 +125,8 @@ impl Scene {
                 }
             };
             f.set_ai(c.with_difficulty(diff));
+            // (lane aibody15) the shot-at state's data (data_0064FDE8, data_0064FF60)
+            f.shotat_k = sim::shotat::Consts::new(&self.ovl.zsealetc);
             // (lane ai28) the AIs' looks carried from InitAiBrain's ClearLook (`mstart::made`'s brain look: the words the
             // constructors leave to the heap -- the pad and m_look_data_mdir -- taken as 0; ClearLook writes the flags)
             f.scan = sim::scan::Consts::new(&self.ovl.zsealetc);
