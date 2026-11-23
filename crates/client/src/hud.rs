@@ -642,11 +642,12 @@ impl Hud {
         for (k, (ri, recoils, dt)) in f.ticks.iter().enumerate() {
             let lim = f.lims.get(k).copied().flatten();
             let Some(ri) = ri else { continue };
-            if !(0..=2).contains(&ri.stance) {
-                self.refused.get_or_insert("GetStance(true) past prone (the TargetMods' index): not written");
+            if ri.stance < 0 {
+                self.refused.get_or_insert("GetStance(true) under 0 (the TargetMods' index): not written");
                 continue;
             }
-            let st = ri.stance as usize;
+            // (lane pplayer11) CZFTSWeapon::TargetMods(i): past 2 (the dive's air, state 6) the standing mods
+            let st = if ri.stance > 2 { 0 } else { ri.stance as usize };
             let mods = w.map(|w| (&w.target_mods[st], ui::equip::id_type(w.id)));
             let m = crate::hudret::Motion { vel_m: ri.vel_m, vel_r: ri.vel_r, m_60: ri.m_60, airborne: ri.airborne, m_1350: ri.m_1350 };
             self.spread.tick(mods, &m, *dt);
