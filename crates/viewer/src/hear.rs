@@ -447,21 +447,10 @@ pub(crate) fn hear_ai(
         let own = h.own[&j];
         if awake && !held && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
             match (c.look.is_some(), f.scan.as_ref()) {
-                (true, Some(sk)) => {
-                    let op = sim::goal::LookOp::Pos { pos: own.2, at: ai.pos };
-                    let rand = &mut *w.rand;
-                    let mut rd = || rand.next();
-                    match c.look_call(&sk.look, 5, &op, &mut rd) {
-                        Ok(_) => {
-                            h.event_looks += 1;
-                            c.look_mode = c.look.map(|l| l.mode as u8);
-                        }
-                        Err(e) => {
-                            c.look = None;
-                            c.look_mode = None;
-                            h.lost.insert(j, format!("hearing: EventTick's SetLookPosW(5): {e}"));
-                        }
-                    }
+                // asked here, run after PreTick's target look (`Ctl::event_look`, mzfree's ai_tick)
+                (true, Some(_)) => {
+                    h.event_looks += 1;
+                    c.event_look = Some(own.2);
                 }
                 _ if navy => {
                     h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)): the look words not carried".into());

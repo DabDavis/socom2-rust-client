@@ -398,6 +398,10 @@ pub struct Ctl {
     /// InitAiBrain's ClearLook(AIL_ALL) (`mstart::made`'s brain look) on; `None`: not carried. Kept with `look_mode`
     /// (its `mode`) by [`Ctl::look_set`].
     pub look: Option<crate::goal::Look>,
+    /// lane aibody18: EventTick's look asked this frame (SetLookPosW(5) at the own event's place): the sensing pass
+    /// decides it, PreTick's target look runs first in the game (CSealCtrlAi::PreTick: the target's look, then
+    /// SensorPreTick's EventTick), so the caller applies it right after that one (`None`: none asked)
+    pub event_look: Option<[f32; 3]>,
     /// Lane ai5: InGroup (`m_group != 0`, ai_group.cpp 0x60E6E0): the constructor's SetGroup(0) leaves it false;
     /// only ai::GROUP's Begin (CTGroup::Begin -> CAiGroup::AddMember -> SetGroup(this), not run here: the walk
     /// refuses it, [`group_unrun`]) puts an AI in one, and RemoveMember / the death's SetGroup(0) take it out.
@@ -575,6 +579,7 @@ impl Default for Ctl {
             entity_on: true,
             look_mode: None,
             look: None,
+            event_look: None,
             group: Some(false),
             params: Default::default(),
             effects: Vec::new(),

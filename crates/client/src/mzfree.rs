@@ -1832,6 +1832,30 @@ impl Free {
                         k.look_mode = None;
                     }
                 }
+                // (lane aibody18) SensorPreTick's EventTick look (SetLookPosW(5) at the own event's place), after the target
+                // look as PreTick runs them; its SetDefaultLookParams draws on the game's stream here, with the target look's
+                if let Some(pos) = k.event_look.take() {
+                    let at = self.follow.bodies.get(&i).map(|b| b.pos);
+                    let r = match (self.scan.as_ref(), at) {
+                        (Some(sk), Some(at)) => {
+                            let mut n = 0usize;
+                            let mut rd = || {
+                                n += 1;
+                                rand()
+                            };
+                            let r = k.look_call(&sk.look, 5, &sim::goal::LookOp::Pos { pos, at }, &mut rd);
+                            self.look_counts.draws += n;
+                            r.map(|_| ())
+                        }
+                        (None, _) => Err("the look's constants not read".to_string()),
+                        (_, None) => Err("the SEAL's place (no body)".to_string()),
+                    };
+                    if let Err(e) = r {
+                        k.look = None;
+                        k.look_mode = None;
+                        k.refused.get_or_insert(format!("EventTick's SetLookPosW(5): {e}"));
+                    }
+                }
             }
             if let Err(e) = sense(i)
                 && !self.aware_lost.contains_key(&i)
