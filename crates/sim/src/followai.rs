@@ -60,6 +60,9 @@ pub struct Follower {
     /// lane ai26: m_leg_from / m_leg_to written by this side (a leg set): CSealCtrlAi's constructor leaves them to the
     /// heap, and func_0056C080's GetCellCenter off the maps (the invalid cell) leaves them as they were
     pub leg_set: bool,
+    /// lane aibody11: m_route (CSealCtrlAi 0x514: a path and its state byte at 0xA8) -- the path kept over a covering
+    /// state by func_005558D0 and given back by func_005558A0 ([`crate::gotoai::route_save`] / `route_give_back`)
+    pub route: crate::gotoai::Route,
 }
 
 /// Lane ai12: a SEAL the alert names, as func_00556370 and func_00557190 read it: m_posW, m_velW,
@@ -124,6 +127,7 @@ impl Follower {
             alert: crate::alert::Alert::default(),
             navy: true,
             leg_set: false,
+            route: Default::default(),
         }
     }
 }

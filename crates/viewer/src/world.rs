@@ -212,7 +212,9 @@ impl Scene {
                             since: sim::target::time_since_last_sighting(f.follow.clock + dt, tg.time_lost_sight),
                             pos: (tg.ent != 0).then_some(tg.pos),
                             stay_put: sniper || region6,
-                            m718: (hit == Some(false)).then_some(0.0),
+                            // (lane aibody11) m_underfire's value, func_00572240's takes carried (Ctl::underfire); a hit's
+                            // (HandleEvent's AIE_WEPHIT take) is not
+                            m718: (hit == Some(false)).then(|| f.ctls.get(i).and_then(|k| k.as_ref()).map_or(0.0, |k| k.underfire.value)),
                             full_auto: kit.cur().map(|w| w.max_fire_mode >= 3),
                             last_pos: (tg.ent != 0).then_some(tg.last_pos),
                             seal: if tg.ent != 0 { l.census_of(tg.ent) } else { None },

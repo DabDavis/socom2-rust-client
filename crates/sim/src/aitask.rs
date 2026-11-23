@@ -74,6 +74,9 @@ pub struct Consts {
     /// lane aistate: data_0064FE48 (the fixed courage, 42: SetRange6F4 / func_00570D60 leave a courage of it alone) and
     /// data_00650030 (m_courage's DecayTick rate)
     pub courage: Option<(f32, f32)>,
+    /// lane aibody11: func_00572240's and Tick's under-fire data (data_0064FDD8, data_0064FDF0, data_0064FE48,
+    /// data_00650058) and data_0064FDE8 (Tick's SHOTAT push: m_underfire past it), data_0064FDE0 (OnWeaponEvent's scale)
+    pub under: Option<(crate::shotat::UnderK, f32, f32)>,
     /// lane aistate2: data_0064FE60, the difficulty table (`float [8][8]`, by data_0066AFD8: column 0 the follow's,
     /// 1, 3 target_delay's scale, 4 visual_sens's, 5 SetAiAware's -1 delay, 7 the view range's)
     pub difficulty_table: Option<[[f32; 8]; 8]>,
@@ -131,6 +134,10 @@ impl Consts {
             courage: (|| {
                 let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
                 Some((f(0x0064_FE48)?, f(0x0065_0030)?))
+            })(),
+            under: (|| {
+                let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                Some((crate::shotat::UnderK::new(zsealetc)?, f(0x0064_FDE8)?, f(0x0064_FDE0)?))
             })(),
             difficulty_table: (|| {
                 let b = zsealetc.at(0x0064_FE60, 256)?;
@@ -268,6 +275,12 @@ pub enum Effect {
     /// Lane ai7: func_00555820(ai, keep): the AI's route path cleared, a route in state 1/2 to 2 (keep) or none.
     /// A route set on this side has already refused the controller (GOTO's `Route`), so here it clears nothing.
     RouteClear(bool),
+    /// Lane aibody11: func_005558D0 (the script's SIGNAL_2 with m_bit3): the AI's path kept in m_route
+    /// (`gotoai::route_save`) -- the host's path.
+    RouteSave,
+    /// Lane aibody11: the script's SIGNAL_3 with m_bit3: for a live SEAL func_005558A0 (the route given back:
+    /// `gotoai::route_give_back`), for a dead one func_00555820(ai, 0) -- the host knows the body.
+    RouteGiveBack,
 }
 
 /// Lane ai7: the sequence calls of [`Effect::Seq`].
@@ -388,6 +401,11 @@ pub struct Ctl {
     pub view: Option<crate::sense::View>,
     /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
     pub courage: Option<crate::aware::Decay>,
+    /// lane aibody11: m_underfire (the CAiDecay at 0x718: the constructor's and InitAiBrain's zeros), m_724 (the last
+    /// alert's GetTargetPosW) and m_730 (its id; None the invalid id) -- func_00572240's words
+    pub underfire: crate::aware::Decay,
+    pub m724: [f32; 3],
+    pub m730: Option<u32>,
     /// lane aistate2: the body's anim set moved off the one it was made with (m_530, func_0058C600's bind) -- an
     /// ai::SETANIMSET's func_0058C4B0 ran on it (it may rewrite m_530 too, seal_tasks.cpp's keep): the script's pop
     /// then rebinds a set this side does not know, and refuses
@@ -528,6 +546,9 @@ impl Default for Ctl {
             aware: Default::default(),
             ai_params: None,
             courage: None,
+            underfire: Default::default(),
+            m724: [0.0; 3],
+            m730: None,
             animset_moved: false,
             m_768: 1.0,
             speed: 1.0,
@@ -609,6 +630,27 @@ impl Ctl {
         Ok(self.goal.kind > 4)
     }
 
+    /// Lane aibody11: func_00572240 (OVL2 0x572240) with an alert entity: the amount (0: data_0064FDD8) added to
+    /// m_underfire's value, m_724 the alert's GetTargetPosW (`pos`, the caller's), m_730 its id, ScaleRange(data_0064FDF0)
+    /// on m_courage unless it holds the fixed courage, then the group's Abort (GetGroup: an AI in a group -- CAiGroup::Abort
+    /// is not written, refused; InGroup not known, refused).
+    pub fn take_alert(&mut self, c: &Consts, id: u32, pos: [f32; 3], amount: f32) -> Result<(), String> {
+        let (uk, _, _) = c.under.ok_or("func_00572240: the under-fire data not read")?;
+        let k = self.courage.as_mut().ok_or("func_00572240's ScaleRange: m_courage not set up (InitAiBrain)")?;
+        // `shotat::take` (held to the records' Uf lines by aiattack_record) on the controller's words
+        let mut u = crate::shotat::UnderFire { underfire: self.underfire, pos: self.m724, shooter: self.m730, courage: k.value };
+        crate::shotat::take(&mut u, &uk, Some((id, pos)), amount);
+        self.underfire = u.underfire;
+        self.m724 = u.pos;
+        self.m730 = u.shooter;
+        k.value = u.courage;
+        match self.group {
+            Some(false) => Ok(()),
+            Some(true) => Err("func_00572240: the AI's group's Abort (CAiGroup::Abort) not written".into()),
+            None => Err("func_00572240: InGroup not known (GetGroup's Abort)".into()),
+        }
+    }
+
     /// Lane aistate: CSealCtrlAi::Tick's alertness part (after PreTick's StateTick read the band): m_awareTimer's
     /// SetAiAware(m_awarePending, 0, 0) when it runs out, DecayTick(&m_aware, m_aiParams.aware_decay, dT),
     /// Saturate01, and at the Tick's end `m_5c8 += dT`. `who`: SetAiAware's guards (asleep with bit 15, alive).
@@ -616,10 +658,22 @@ impl Ctl {
         let Some(p) = self.ai_params else {
             return Err("CSealCtrlAi::Tick: m_aiParams not read (the entry's and type's ai_params)".into());
         };
+        // (lane aibody11) after func_00561B90: m_underfire past data_0064FDE8 and SHOTAT not on top -- PushAiState(SHOTAT, 0)
+        // (its m_5c m_724, the order sound 13), or, refused, SetAiAware(DIRECTION, m_724) and the words cleared
+        let (uk, push_at, _) = c.under.ok_or("CSealCtrlAi::Tick: the under-fire data (data_0064FDD8..) not read")?;
+        if !(self.underfire.value <= push_at) && self.stack.as_ref().is_none_or(|st| st.top() != 19) {
+            return Err(format!(
+                "CSealCtrlAi::Tick: m_underfire {} past data_0064FDE8 ({push_at}): PushAiState(AI_STATE_SHOTAT) on the live controller (sim::shotat's state, its Host) not written",
+                self.underfire.value
+            ));
+        }
         self.aware.tick(who, p.aware_decay, dt, navyseal);
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
         }
+        // (lane aibody11) DecayTick(&m_underfire, data_00650058, dT) -- m_visrange, m_audiofactor, m_dicipline and
+        // m_targetThreat's between it and m_courage's are other words
+        self.underfire.tick(uk.rate, dt);
         // AlertBand(m_aware) against the alert valve (m_valve[2]: its constructor's 0): a change sets the valve and takes the
         // band's weapon kind -- band 0 func_005604C0 (func_005605A0(m_weapon_kind): the kind kept), band 1
         // func_005604D0(4) (suspicious), bands 2-4 func_005604D0(5) (ready); CSndInstance::AwarenessUpgrade on a rise is
@@ -708,7 +762,7 @@ impl Ctl {
     /// kept); CQB always; the stun response refused (its anim's test); the top's own answer
     /// ([`crate::stack::own_can_push`]) -- then CAiStateStack::Push: SIGNAL_2 to the top (written for the script:
     /// func_005F6350(2)'s saves, SetAiBit2(false), the own part [`Effect::StackSignal`]`(2)`, CAiSScript::OnSignal(2) --
-    /// m_mode_saved, its anim paused ([`Effect::AnimPause`]), func_00555820(ai, 0) (m_bit3's func_005558D0 refused), m_78
+    /// m_mode_saved, its anim paused ([`Effect::AnimPause`]), func_00555820(ai, 0) (with m_bit3 func_005558D0: [`Effect::RouteSave`], lane aibody11), m_78
     /// and BindAnimSet(m_530): a no-op unless an ai::SETANIMSET moved the set (refused)); the new state on and SIGNAL_0
     /// to it (CAiState::Signal's Reset / SetActive, the own part: SetAiMode(1) -- 6 with the follow on top --,
     /// func_00570F90(ai, 1.0), SetAiBit2(false), ClearGoal; then its OnSignal(0): written for the follow -- SetAiMode(6),
@@ -821,10 +875,7 @@ impl Ctl {
                     self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
                     return None;
                 };
-                if k.bit3 {
-                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
-                    return None;
-                }
+                let bit3 = k.bit3;
                 if self.animset_moved {
                     self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
                     return None;
@@ -843,7 +894,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimPause(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteSave } else { Effect::RouteClear(false) });
             }
             Some(stack::RUSH) => {
                 // (lane ai27) func_005F6350(2)'s saves (the stance and bit 2 the caller's), the own part; CAiSRush::
@@ -920,10 +971,7 @@ impl Ctl {
                     self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
                     return None;
                 };
-                if k.bit3 {
-                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
-                    return None;
-                }
+                let bit3 = k.bit3;
                 if self.animset_moved {
                     self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
                     return None;
@@ -939,7 +987,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimPause(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteSave } else { Effect::RouteClear(false) });
             }
             Some(stack::FOLLOW) => {
                 self.follow_covered = Some(Covered { stance, bit2, mode: self.mode, speed: self.speed });
@@ -1087,10 +1135,6 @@ impl Ctl {
                         self.refuse("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                         return None;
                     }
-                    if k.bit3 {
-                        self.refuse("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
-                        return None;
-                    }
                     if self.animset_moved {
                         self.refuse("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
                         return None;
@@ -1114,6 +1158,7 @@ impl Ctl {
                 self.effects.push(Effect::StackSignal(3));
                 self.own_signal_goal(3);
                 let k = self.script.as_mut().unwrap();
+                let bit3 = k.bit3;
                 let Some(saved) = k.mode_saved.take() else {
                     self.refuse("CAiSScript::OnSignal(3): m_mode_saved not kept".into());
                     return None;
@@ -1128,7 +1173,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimResume(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
             }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Pop of the suspended state: SIGNAL_3 to state {t} (its OnSignal(3) not written)"));
@@ -1326,9 +1371,6 @@ impl Ctl {
                     if k.f.flags & 4 != 0 {
                         return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                     }
-                    if k.bit3 {
-                        return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
-                    }
                     if self.animset_moved {
                         return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
                     }
@@ -1343,6 +1385,7 @@ impl Ctl {
                     self.effects.push(Effect::StackSignal(3));
                     self.own_signal_goal(3);
                     let k = self.script.as_mut().unwrap();
+                    let bit3 = k.bit3;
                     let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
                     k.covered = None;
                     let anim = k.anim;
@@ -1354,7 +1397,7 @@ impl Ctl {
                     if let Some(a) = anim {
                         self.effects.push(Effect::AnimResume(a));
                     }
-                    self.effects.push(Effect::RouteClear(false));
+                    self.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
                     if let Some(st) = self.stack.as_mut() {
                         st.update(false);
                     }
@@ -2168,8 +2211,8 @@ fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Resul
     Ok(ok)
 }
 
-/// func_005F3FC0(script, ai, on): the script's m_bit3, then func_00555820(ai, 0) (the route state none: no route is
-/// made record-free -- func_005556A0's callers are not written -- so it clears an empty route).
+/// func_005F3FC0(script, ai, on): the script's m_bit3, then func_00555820(ai, 0) (the route's path cleared, a running
+/// or planning route none: [`Effect::RouteClear`], the host's m_route).
 fn script_bit3(ai: &mut Ctl, on: bool) {
     if let Some(k) = ai.script.as_mut()
         && ai.stack.as_ref().is_some_and(|st| st.top() == AI_STATE_SCRIPT)
@@ -2700,7 +2743,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
 /// func_005F6350(3) ([`Covered`]: the stance through [`Host::stance_restore`], SetAiMode, func_00570F90), the own part
 /// (StackSignal(3), ClearGoal), CAiSScript::OnSignal(3): SetAiMode(m_mode_saved), with m_58 its held sequence
 /// (m_flags bit 2: refused) else m_held_once, m_60 0 and func_002709B0(m_58, 0) ([`Effect::AnimResume`]), m_bit3's
-/// func_005558A0 refused else func_00555820(ai, 0) (the route's clear: [`Effect::RouteClear`]), m_78's BindAnimSet
+/// func_005558A0 ([`Effect::RouteGiveBack`], lane aibody11) else func_00555820(ai, 0) (the route's clear: [`Effect::RouteClear`]), m_78's BindAnimSet
 /// refused once a set moved; func_005F7470's words.
 pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
     use crate::stack;
@@ -2717,9 +2760,6 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
                 let k = ai.script.as_ref().ok_or("CAiStateStack::Pop: the script's words not kept")?;
                 if k.f.flags & 4 != 0 {
                     return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
-                }
-                if k.bit3 {
-                    return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
                 }
                 if ai.animset_moved {
                     return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
@@ -2758,6 +2798,7 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
             ai.effects.push(Effect::StackSignal(3));
             ai.own_signal_goal(3);
             let k = ai.script.as_mut().unwrap();
+            let bit3 = k.bit3;
             let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
             k.covered = None;
             let anim = k.anim;
@@ -2769,7 +2810,7 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
             if let Some(a) = anim {
                 ai.effects.push(Effect::AnimResume(a));
             }
-            ai.effects.push(Effect::RouteClear(false));
+            ai.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
             if let Some(st) = ai.stack.as_mut() {
                 st.update(false);
             }
@@ -2835,7 +2876,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
     }
 
     #[test]
@@ -2959,6 +3000,25 @@ mod ai6_tests {
         k.weapon_kind_kept = Some(4);
         k.aware_tick(&c, who, false, 0.1).unwrap();
         assert_eq!((k.alert_band, k.weapon), (0, 3));
+    }
+
+    /// Lane aibody11: func_00572240 on the controller (m_underfire, m_724/m_730, ScaleRange, the group's Abort refused)
+    /// and CSealCtrlAi::Tick's under-fire part: DecayTick(-0.15) below data_0064FDE8, the SHOTAT push refused past it.
+    #[test]
+    fn under_fire_take_and_tick() {
+        let c = consts();
+        let who = crate::aware::Who { asleep15: false, alive: true };
+        let mut k = Ctl { group: None, ..Default::default() };
+        k.init_params(&c, gamez::chars::AiParams { aware_decay: -0.25, courage: 0.3, ..Default::default() });
+        assert!(k.take_alert(&c, 2, [1.0, 2.0, 3.0], 1.0).is_err_and(|e| e.contains("InGroup")));
+        let mut k = Ctl { group: Some(false), ..Default::default() };
+        k.init_params(&c, gamez::chars::AiParams { aware_decay: -0.25, courage: 0.3, ..Default::default() });
+        k.take_alert(&c, 2, [1.0, 2.0, 3.0], 1.0).unwrap();
+        assert_eq!((k.underfire.value, k.m724, k.m730, k.courage.unwrap().value), (1.0, [1.0, 2.0, 3.0], Some(2), 0.3 * 0.9));
+        k.aware_tick(&c, who, false, 0.1).unwrap();
+        assert_eq!(k.underfire.value, 1.0 + 0.015 * (0.0 - 1.0));
+        k.take_alert(&c, 2, [1.0, 2.0, 3.0], 0.0).unwrap();
+        assert!(k.aware_tick(&c, who, false, 0.1).is_err_and(|e| e.contains("SHOTAT")));
     }
 
     /// Lane aigoto2: a host of one AI SEAL with stance words (m_stance, m_stance_asked, m_aibit2) and a stream.

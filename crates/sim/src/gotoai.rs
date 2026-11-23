@@ -141,6 +141,112 @@ pub fn path_free(p: &aipath::Path) -> bool {
     !(p.state == aipath::COMPLETE && !p.points.is_empty()) && !p.is_planning()
 }
 
+/// Lane aibody11: m_route (CAiRouteBytes, CSealCtrlAi + 0x514): a path of its own and its state (AI_ROUTE: 0 none,
+/// 1 running -- a plan kept --, 2 planning -- the path was still planning when kept, the caller plans again --, 3 asked
+/// to start). The constructor's: an empty path, none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Route {
+    pub path: aipath::Path,
+    pub state: u8,
+}
+
+pub const ROUTE_NONE: u8 = 0;
+pub const ROUTE_1: u8 = 1;
+pub const ROUTE_2: u8 = 2;
+pub const ROUTE_3: u8 = 3;
+
+fn route_map(w: &World, loc: Loc) -> Option<u32> {
+    w.maps.map(loc.map).map(|_| loc.map)
+}
+
+/// Lane aibody11: func_005558D0 (OVL2 0x5558D0: the script's SIGNAL_2 with m_bit3, the goto's SIGNAL_2) =
+/// func_005556A0(ai, &m_path, &m_route) (0x5556A0): the route's path cleared and its state none; then, from the SEAL's
+/// m_mapLocValid, while the AI's path plans (states 1-3) the route made of that cell alone (InsertPathLoc(loc, map, 0,
+/// true)) and state 2; with the path held (points, state 4) its plan copied (CopyPlan) and the cell put at the end (the
+/// next point) and state 1; else none. Answers whether a route was made. m_mapLocValid unknown: refused.
+pub fn route_save(w: &World, f: &mut Follower) -> Result<bool, String> {
+    let loc = f.here.ok_or("func_005556A0: m_mapLocValid not known")?;
+    f.route.path.clear(w)?;
+    f.route.state = ROUTE_NONE;
+    let map = route_map(w, loc);
+    if f.path.is_planning() {
+        f.route.path.insert_path_loc_end(loc, map);
+        f.route.state = ROUTE_2;
+        Ok(true)
+    } else if !f.path.points.is_empty() && f.path.state == aipath::COMPLETE {
+        f.route.path.copy_plan(&f.path);
+        f.route.path.insert_path_loc_end(loc, map);
+        f.route.state = ROUTE_1;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Lane aibody11: func_005558A0 (OVL2 0x5558A0: the script's SIGNAL_3 for a live SEAL with m_bit3, the goto's SIGNAL_3)
+/// = func_00555420(ai, &m_path, &m_route) (0x555420, its instructions read: the decomp's text is OPEN), the route's
+/// state answered. By state: none nothing; 3 to 1; 2 kept; 1 with the route held (points, state 4): its last point
+/// (the cell kept at the save) the SEAL's m_mapLocValid (x and y, the map aside) -- the plan copied to the AI's path;
+/// else CAiMaps::CanTravelLine(here, last) (the same map only) -- copied, and the cell inserted into the ROUTE (which is
+/// cleared next: the game's own order); else state 2 and, from the point before the last back (none for fewer than
+/// two), the first a line reaches -- stopping at a point flagged 1 or 2 -- has the points after it popped, state 1,
+/// the plan copied and the AI's path smoothed (SmoothPath(false)). A running route's path is cleared either way.
+pub fn route_give_back(w: &World, f: &mut Follower) -> Result<u8, String> {
+    match f.route.state {
+        ROUTE_3 => f.route.state = ROUTE_1,
+        ROUTE_1 => {
+            if !f.route.path.points.is_empty() && f.route.path.state == aipath::COMPLETE {
+                let loc = f.here.ok_or("func_00555420: m_mapLocValid not known")?;
+                let n = f.route.path.points.len();
+                let last = f.route.path.points[n - 1].loc;
+                let travel = |a: Loc, b: Loc| -> bool {
+                    a.map == b.map && w.maps.map(a.map).is_some_and(|m| m.can_travel_line(a, b, w.maps.action_offset))
+                };
+                if last.x == loc.x && last.y == loc.y {
+                    f.path.copy_plan(&f.route.path);
+                } else if travel(loc, last) {
+                    f.path.copy_plan(&f.route.path);
+                    let map = route_map(w, loc);
+                    f.route.path.insert_path_loc_end(loc, map);
+                } else {
+                    f.route.state = ROUTE_2;
+                    let mut i = 1usize;
+                    while i < f.route.path.points.len() {
+                        let n = f.route.path.points.len();
+                        let p = f.route.path.points[n - i - 1];
+                        if p.flags & 3 != 0 {
+                            break;
+                        }
+                        if travel(loc, p.loc) {
+                            for _ in 0..i {
+                                f.route.path.pop_point();
+                            }
+                            f.route.state = ROUTE_1;
+                            f.path.copy_plan(&f.route.path);
+                            f.path.smooth(w, false)?;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            f.route.path.clear(w)?;
+        }
+        _ => {}
+    }
+    Ok(f.route.state)
+}
+
+/// Lane aibody11: func_00555820(ai, keep) (OVL2 0x555820): the route's path cleared, a route running or planning (1, 2)
+/// to 2 (keep) or none.
+pub fn route_clear(w: &World, f: &mut Follower, keep: bool) -> Result<(), String> {
+    f.route.path.clear(w)?;
+    if matches!(f.route.state, ROUTE_1 | ROUTE_2) {
+        f.route.state = if keep { ROUTE_2 } else { ROUTE_NONE };
+    }
+    Ok(())
+}
+
 /// What the mode-3 frame reads of the controller beyond the [`Follower`].
 pub struct In<'a> {
     /// the state stack's top kind and its kinds (func_00556370's; GetJumpFlag's kind for the ramp)
