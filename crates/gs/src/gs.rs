@@ -789,6 +789,62 @@ impl Gs {
         let (mut blk, mut n) = (u32::MAX, 0u32);
         let per = 32 / NB;
         let mask = if NB == 32 { u32::MAX } else { (1u32 << NB) - 1 };
+        // (lane vujit2) the formats of a fixed block layout by row runs (`LocalMem::put_row`): the pixels the loop
+        // below stores -- every pixel of the whole quadwords up to the transfer's end -- in its order, each block's
+        // stores counted as it counts them (held equal by `tests/image_rows.rs`)
+        if active && w > 0 && h > 0 && x < w && y < h && !slow_image() {
+            use crate::mem::psm::*;
+            let avail = (words.len() & !3) as u64 * per as u64;
+            let remain = (h - y) as u64 * w as u64 - x as u64;
+            let npx = avail.min(remain);
+            let val = |i: u64| (words[(i / per as u64) as usize] >> ((i % per as u64) as u32 * NB)) & mask;
+            macro_rules! rows {
+                ($p:expr) => {{
+                    let mut acc = (blk, n);
+                    let mut i = 0u64;
+                    while i < npx {
+                        let seg = ((w - x) as u64).min(npx - i) as i32;
+                        let (mut xa, ya) = ((dx + x) & 2047, (dy + y) & 2047);
+                        let mut done = 0;
+                        while done < seg {
+                            let k = (seg - done).min(2048 - xa);
+                            let at = i + done as u64;
+                            mem.put_row::<{ $p }>(dbp, dbw, xa, ya, k, |j| val(at + j as u64), &mut acc, &mut blocks);
+                            xa = (xa + k) & 2047;
+                            done += k;
+                        }
+                        i += seg as u64;
+                        x += seg;
+                        if x >= w {
+                            x = 0;
+                            y += 1;
+                            if y >= h {
+                                active = false;
+                                break;
+                            }
+                        }
+                    }
+                    (blk, n) = acc;
+                    true
+                }};
+            }
+            let fast = match (NB, dpsm) {
+                (32, CT32) => rows!(CT32),
+                (32, Z32) => rows!(Z32),
+                (16, CT16) => rows!(CT16),
+                (16, CT16S) => rows!(CT16S),
+                (16, Z16) => rows!(Z16),
+                (16, Z16S) => rows!(Z16S),
+                (8, T8) => rows!(T8),
+                (4, T4) => rows!(T4),
+                _ => false,
+            };
+            if fast {
+                mem.touch_n(blk, n);
+                (t.x, t.y, t.active) = (x, y, active);
+                return;
+            }
+        }
         'q: for q in words.as_chunks::<4>().0 {
             if !active {
                 break;
@@ -1320,4 +1376,11 @@ pub fn clut_xy(i: u32, t8: bool) -> (i32, i32) {
     } else {
         ((i & 7) as i32, (i >> 3) as i32)
     }
+}
+
+/// (tests) [`Gs::image`] stores by its pixel loop only, not by row runs (`tests/image_rows.rs`'s reference).
+#[doc(hidden)]
+pub static SLOW_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn slow_image() -> bool {
+    SLOW_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }

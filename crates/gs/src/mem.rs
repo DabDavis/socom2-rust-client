@@ -372,6 +372,72 @@ impl LocalMem {
             _ => None,
         }
     }
+    /// (lane vujit2) [`LocalMem::put`] of `n` pixels along row `y` from `x` (`x + n <= 2048`) for the formats
+    /// with a fixed block layout (`P`: CT32, Z32, CT16, CT16S, Z16, Z16S, T8, T4; others refused: false), value `i`
+    /// of the row `val(i)`: each run of pixels in one block addressed from its block's base and the block's column
+    /// table, and counted as `put`'s callers count its returns -- the accumulator `acc` (block, stores) touched
+    /// out (`touch_n`) when the block changes, the new block listed into `blocks`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_row<const P: u32>(&mut self, bp: u32, bw: u32, x: i32, y: i32, n: i32, val: impl Fn(i32) -> u32, acc: &mut (u32, u32), blocks: &mut Option<&mut Vec<u32>>) -> bool {
+        use psm::*;
+        let (bwx, shift): (i32, u32) = match P {
+            CT32 | Z32 => (8, 6),
+            CT16 | CT16S | Z16 | Z16S => (16, 7),
+            T8 => (16, 8),
+            T4 => (32, 9),
+            _ => return false,
+        };
+        let mut i = 0;
+        while i < n {
+            let x0 = x + i;
+            let end = (n - i).min(bwx - (x0 & (bwx - 1)));
+            let yy = (y & 15) as usize;
+            let a0 = match P {
+                CT32 | Z32 => pa32(x0, y, bp, bw, P == Z32),
+                CT16 | Z16 => pa16(x0, y, bp, bw, false, P == Z16),
+                CT16S | Z16S => pa16(x0, y, bp, bw, true, P == Z16S),
+                T8 => pa8(x0, y, bp, bw),
+                _ => pa4(x0, y, bp, bw),
+            };
+            let base = a0 & !((1u32 << shift) - 1);
+            for j in 0..end {
+                let xx = x0 + j;
+                let v = val(i + j);
+                match P {
+                    CT32 | Z32 => {
+                        let a = (base + crate::mem::CT32[yy & 7][(xx & 7) as usize] as u32) as usize * 4;
+                        self.bytes[a..a + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    CT16 | CT16S | Z16 | Z16S => {
+                        let a = (base + crate::mem::CT16[yy & 7][(xx & 15) as usize] as u32) as usize * 2;
+                        self.bytes[a..a + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                    }
+                    T8 => {
+                        let a = (base + CT8[yy][(xx & 15) as usize] as u32) as usize;
+                        self.bytes[a] = v as u8;
+                    }
+                    _ => {
+                        let a = base + CT4[yy][(xx & 31) as usize] as u32;
+                        let b = &mut self.bytes[(a >> 1) as usize];
+                        *b = (*b & if a & 1 != 0 { 0x0F } else { 0xF0 }) | (((v & 15) << ((a & 1) * 4)) as u8);
+                    }
+                }
+            }
+            let blk = base >> shift;
+            if blk != acc.0 {
+                self.touch_n(acc.0, acc.1);
+                *acc = (blk, 0);
+                if let Some(l) = blocks.as_mut() {
+                    l.push(blk & (NBLOCKS as u32 - 1));
+                }
+            }
+            acc.1 += end as u32;
+            i += end;
+        }
+        true
+    }
+
     /// `n` [`LocalMem::touch`]es of a block at once (the counters as n single ones leave them).
     pub fn touch_n(&mut self, block: u32, n: u32) {
         if n == 0 {
