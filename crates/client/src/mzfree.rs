@@ -1629,6 +1629,10 @@ impl Free {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
+                follow_covered_push(k, &mut self.follow, i, p, bits);
+                if let Some(e) = &k.refused {
+                    return Err(e.clone());
+                }
                 Ok(p)
             }
             None => Err(k.refused.clone().unwrap_or_default()),
@@ -1636,18 +1640,21 @@ impl Free {
     }
 
     /// Lane ai24: AttackTick's `PushAiState(AI_STATE_PURSUE, 0)` on AI `i` once CanPushAiState allowed it
-    /// ([`sim::aitask::Ctl::push_pursue`]: an enemy's m_timer -1, Bit16OnlyT false -- m_aibit16 is the player's orders'),
+    /// ([`sim::aitask::Ctl::push_pursue`]: an enemy's m_timer -1 and Bit16OnlyT false, a Navy SEAL's 5 and true),
     /// the covered script's saves as [`Free::target_push`]'s.
     pub fn pursue_push(&mut self, i: usize) -> Result<bool, String> {
         let c = self.ai_consts.ok_or("the AI's tunings (OVL2) not read")?;
         let top = on_top_of(&self.follow, i);
         let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
-        if navy {
+        // (lane aibody24) a Navy SEAL's Bit16OnlyT: m_aibit16 set, 17 clear -- InitAiBrain's (seal_ai.cpp 10416), as
+        // AttackTick's hold-fire takes them (lane aibody16: the player's orders, ai::FIREMODE and the breach that rewrite
+        // them are not run record-free; SetTarget clears only 17). AB24_NAVY_PURSUE_OLD=1: the old refusal (the control)
+        if navy && std::env::var_os("AB24_NAVY_PURSUE_OLD").is_some() {
             return Err("PURSUE on a Navy SEAL: Bit16OnlyT (m_aibit16, the player's orders) not carried".into());
         }
         let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
-        match k.push_pursue(&c, top, false, false) {
+        match k.push_pursue(&c, top, navy, navy) {
             Some(p) => {
                 if p
                     && let Some(sc) = k.script.as_mut()
@@ -1663,6 +1670,10 @@ impl Free {
                 {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
+                }
+                follow_covered_push(k, &mut self.follow, i, p, bits);
+                if let Some(e) = &k.refused {
+                    return Err(e.clone());
                 }
                 Ok(p)
             }
@@ -2029,14 +2040,16 @@ impl Free {
                     }
                     // the mode's frame (OnSignal(0)'s mode 4: CreepTick on the controller's goal; 1 once it is gone) on the
                     // body's path words, as the script's GOTO frames
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
+                    // (lane aibody24) a Navy SEAL's too: PreTick's mode switch is the enemy's, its Navy arm in goto_frame
+                    // (func_005FD3E0 on the player)
+                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
-                    } else if k.refused.is_none() && navy {
-                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame (the follow's) not written".into());
+                    } else if k.refused.is_none() && navy && !self.follow.bodies.contains_key(&i) {
+                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame without a body".into());
                     }
                 }
                 // lane aibody12: the reload AttackTick pushed (CAiStateStack::Tick: its own stack first -- the hide plan's frame
@@ -2168,7 +2181,8 @@ impl Free {
                         k.refused.get_or_insert(format!("CAiSPursue: {e}"));
                     }
                     // the mode's frame (3: the route walked; 1: standing) on the body's path words
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
+                    // (lane aibody24) a Navy SEAL's too (PreTick's Navy arm in goto_frame)
+                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
@@ -3028,7 +3042,15 @@ fn goto_frame(
     let draw = || (rc.borrow_mut())();
     let occ_w = f.occupied.clone();
     let occ_f = move |l: sim::aimap::Loc| occ_w.contains(&l);
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f) };
+    // (lane aibody24) PreTick's Navy arm: under PURSUE or TARGET, func_005FD3E0(the player) false holds the follow and
+    // the walk (AB24_NAVY_WALK=1 the control: the arm skipped)
+    let still = if seals[i].team & 2 != 0 && (top == sim::stack::PURSUE || top == sim::stack::TARGET) && std::env::var_os("AB24_NAVY_WALK").is_none() {
+        let fo = f.followers.get(&i).ok_or("the Navy arm: no path words")?;
+        !player_sees_point(f, seals, maps, &body, k, fo)?
+    } else {
+        false
+    };
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
@@ -3098,6 +3120,59 @@ fn goto_frame(
             Err(e)
         }
     }
+}
+
+/// (lane aibody24) func_005FD3E0(ai, ftsGetPlayer()) (seal_aifollow.cpp, OVL2 0x5FD3E0): no player, true; else
+/// func_005FD150(ai, player, true, |m_posW - player's m_posW|) -- `sim::tick::sight` on what it reads (held by
+/// tick_record's M lines, callers 1 and 2): the AI's SEAL in state 4 (func_00569530), the player's cell inside
+/// (func_005561C0 on its m_mapLocValid: 40 deep, else 100), its weapon state 2 halving it, its node's -row 2, and the
+/// point FollowMode(ai) sends the AI to (func_005FD460: mode 3 the planned path's last cell's centre, 4 and 5 the
+/// controller's m_goal_pos while valid, any other none).
+fn player_sees_point(
+    f: &FollowFree,
+    seals: &[FreeSeal],
+    maps: &sim::aimap::AiMaps,
+    body: &sim::followai::Body,
+    k: &sim::aitask::Ctl,
+    fo: &sim::followai::Follower,
+) -> Result<bool, String> {
+    if !seals.iter().any(|s| s.player) {
+        return Ok(true);
+    }
+    let (epos, _, row2) = f.master.ok_or("func_005FD3E0: the player's place not given")?;
+    let (_, ws, _) = f.master_body.ok_or("func_005FD3E0: the player's body state not given")?;
+    let loc = f.valid.ok_or("func_005FD3E0: the player's m_mapLocValid not known (the creation's invalid cell)")?;
+    let inside = match maps.map(loc.map) {
+        None => false,
+        Some(mp) => mp.cell(loc).ok_or("func_005FD3E0: the player's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0,
+    };
+    let d = [body.pos[0] - epos[0], body.pos[1] - epos[1], body.pos[2] - epos[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let fm = k.mode as i32;
+    let point = match fm {
+        6 => return Err("func_005FD3E0: FollowMode 6 under PURSUE/TARGET (the follow state's m_7c/m_7d) not carried".into()),
+        3 if !fo.path.points.is_empty() && fo.path.state == sim::aipath::COMPLETE => maps.cell_center(fo.path.points[fo.path.points.len() - 1].loc),
+        4 | 5 if k.goal.pos_valid => Some(k.goal.pos),
+        4 | 5 if fo.goal.is_some() => return Err("func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into()),
+        _ => None,
+    };
+    let m = sim::tick::SightLine {
+        e: 1,
+        b: true,
+        dist,
+        caller: 2,
+        st4: Some(body.state == 4),
+        cell_inside: inside,
+        weapon_state: ws,
+        dir: [-row2[0], -row2[1], -row2[2]],
+        follow_mode: fm,
+        has_point: point.is_some(),
+        point: point.unwrap_or([0.0; 3]),
+        spos: body.pos,
+        epos,
+        ..Default::default()
+    };
+    Ok(sim::tick::sight(&sim::tick::SightConsts::default(), &m))
 }
 
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
@@ -3441,6 +3516,37 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
     });
     if let Some(e) = err {
         k.refused.get_or_insert(e);
+    }
+}
+
+/// (lane aibody24) A TARGET or PURSUE push over a follow (Road4 behind Road3): CAiStateStack::Push's SIGNAL_2 to the
+/// follow -- func_005F6350(2)'s saves (the controller's m_stance and m_aibit2, as the mover keeps them, taken before the
+/// push's SetAiBit2(false)) into [`sim::aitask::Ctl::follow_covered`], then CAiSFollow::OnSignal(2)'s host part at once
+/// (`suspend_effects`: the path flag, the collision, bit 2), as the shot-at push's. Before this the saves stayed unset
+/// and the pop back to the follow refused (func_005F6350(3)'s saved stance). The push leaves no StanceRestore, so no
+/// draw is asked: one asked refuses. AB24_FOLLOW_SAVES=1 the control (the saves left unset).
+fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, pushed: bool, bits: Option<(i32, Option<bool>)>) {
+    if !pushed {
+        return;
+    }
+    // the pushed state's SIGNAL_0 own part ClearGoal(GOAL_NONE): the game's one m_goal, so the follow's walk point (its
+    // hide goal, kind 3: `Follower::goal`) goes too -- else a Navy SEAL's mode-4 frame finds the follow's point held
+    if let Some(fo) = follow.followers.get_mut(&i) {
+        fo.goal = None;
+    }
+    if std::env::var_os("AB24_FOLLOW_SAVES").is_some() {
+        return;
+    }
+    let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) else { return };
+    cv.stance = bits.map(|b| b.0);
+    cv.bit2 = bits.and_then(|b| b.1);
+    let mut drew = false;
+    suspend_effects(k, follow, i, &mut || {
+        drew = true;
+        0
+    });
+    if drew {
+        k.refused.get_or_insert("CAiSFollow::OnSignal(2) under a TARGET/PURSUE push: a draw asked (not the push's)".into());
     }
 }
 

@@ -52,6 +52,7 @@ fn view_record() {
     }
     let far = sim::sense::view_far(Some(mid));
     let (mut held, mut seals, mut refused, mut ctl_diff, mut delays) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut sens_held, mut sens_ctl) = (0usize, 0usize);
     let mut bad = vec![];
     for dir in recs.split(':') {
         let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
@@ -63,6 +64,8 @@ fn view_record() {
         // id -> (vr value, goal, cone height, radius, far, team, navy)
         let mut tline: BTreeMap<u32, (f32, f32, f32, f32, f32, u32, bool)> = Default::default();
         let mut wdelay: BTreeMap<u32, f32> = Default::default();
+        // (lane aibody24) the first V line's sens per viewer: m_aiParams.visual_sens in the SensorTick (halved in a group)
+        let mut vsens: BTreeMap<u32, f32> = Default::default();
         let mut started = false;
         let h = |s: &str| sim::record::hexf(s);
         for l in text.lines() {
@@ -86,6 +89,11 @@ fn view_record() {
                         (g(vr + 1), g(vr + 2), g(c + 5), g(c + 6), g(f + 1), t.get(tm + 1).and_then(|s| u32::from_str_radix(s, 16).ok()))
                     {
                         tline.insert(id, (a, b, hh, rr, ff, team, t.get(ns + 1) == Some(&"1")));
+                    }
+                }
+                Some(&"V") if !vsens.contains_key(&id) => {
+                    if let Some(v) = at("sens").and_then(|i| t.get(i + 1)).and_then(|s| h(s)) {
+                        vsens.insert(id, v);
                     }
                 }
                 Some(&"W") if t.get(2) == Some(&"1") && !wdelay.contains_key(&id) => {
@@ -126,6 +134,19 @@ fn view_record() {
             if dl == Some(true) {
                 delays += 1;
             }
+            // (lane aibody24) the sightings' sens: InitAiBrain's visual_sens (the difficulty's column 4, a Navy SEAL's
+            // 1.25 + 0.1 x difficulty), whole or halved (InGroup); the control the merged params' unscaled value
+            let sn = vsens.get(id).map(|v| v.to_bits() == q.visual_sens.to_bits() || v.to_bits() == (q.visual_sens * 0.5).to_bits());
+            match sn {
+                Some(true) => sens_held += 1,
+                Some(false) => bad.push(format!("{dir} {id}: sens {:?}, ours {}", vsens.get(id), q.visual_sens)),
+                None => {}
+            }
+            if let Some(v) = vsens.get(id)
+                && (v.to_bits() == params.visual_sens.to_bits() || v.to_bits() == (params.visual_sens * 0.5).to_bits())
+            {
+                sens_ctl += 1;
+            }
             *per.entry(format!("{} navy {} vr {} r {}", String::from_utf8_lossy(&e.name), navy, view.visrange, cone)).or_default() += 1;
             if ok && dl != Some(false) {
                 held += 1;
@@ -143,7 +164,8 @@ fn view_record() {
             println!("  {dir}: {n} x {k}");
         }
     }
-    println!("view_record: {seals} SEALs: {held} held ({delays} with a W line's target_delay), {refused} without one entry; control (fov unscaled) {ctl_diff} differ");
+    println!("view_record: {seals} SEALs: {held} held ({delays} with a W line's target_delay), {refused} without one entry; control (fov unscaled) {ctl_diff} differ; the sightings' sens {sens_held} held (control, the unscaled params: {sens_ctl} match)");
+    assert!(sens_held > 0);
     for b in &bad {
         println!("  {b}");
     }
