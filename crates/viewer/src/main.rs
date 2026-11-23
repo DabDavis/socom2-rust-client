@@ -3667,7 +3667,9 @@ fn main() {
                     // the victim's entity id (the census place after the turrets: `tlist::Live::seal_id`)
                     let turrets = s.tlive.as_ref().map(|l| l.seal_id(0));
                     if let Some(cb) = s.combat.as_mut() {
-                        for (v, sh, alive) in cb.hit_log.drain(..) {
+                        let hl: Vec<_> = cb.hit_log.drain(..).collect();
+                        for (v, sh, alive) in hl {
+                            eprintln!("[padrec] frame {k}: the victim's health after the hit {:?}; the player's {:?}", cb.health_of(v as usize), cb.player_health());
                             let v = v + turrets.unwrap_or_else(|| panic!("[padrec] a hit with no target lists (the entity ids)"));
                             eprintln!("[padrec] frame {k}: hit {v} by {sh} alive {}", alive as u8);
                             rec_hits.push((k, v, sh, alive));
