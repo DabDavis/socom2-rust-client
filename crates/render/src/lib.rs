@@ -504,31 +504,49 @@ impl GpuGs {
         let (w, h) = (b.w, ROWS);
         let take = |x: i32, y: i32| only.is_none_or(|o| o[LocalMem::block_of(b.psm, b.bp, b.bw, x, y) as usize]);
         if b.kind == BufKind::Color {
+            // (lane vujit2) a merge reads back and writes again only the rows its changed blocks touch (the rest the
+            // GPU holds already); every block is 8 pixels wide or more, so a row's blocks are met at every 8th pixel
+            let (ry0, ry1) = match only {
+                None => (0, h as i32 - 1),
+                Some(_) => {
+                    let rows: Vec<i32> = (0..h as i32).filter(|&y| (0..w as i32).step_by(8).any(|x| take(x, y))).collect();
+                    match (rows.first(), rows.last()) {
+                        (Some(&a), Some(&z)) => (a, z),
+                        _ => return,
+                    }
+                }
+            };
+            let n = (ry1 - ry0 + 1) as u32;
             let mut data = if only.is_some() {
-                self.read_color(i)
+                self.read_color(i, ry0 as u32, n)
             } else {
                 vec![0f32; (w * h * 4) as usize]
             };
             let b = &self.bufs[i];
-            for y in 0..h as i32 {
+            for y in ry0..=ry1 {
                 for x in 0..w as i32 {
                     if take(x, y) {
-                        let o = ((y as u32 * w + x as u32) * 4) as usize;
+                        let o = (((y - ry0) as u32 * w + x as u32) * 4) as usize;
                         data[o..o + 4].copy_from_slice(&color_of(b.psm, mem.rd(b.psm, b.bp, b.bw, x, y)));
                     }
                 }
             }
             self.queue.write_texture(
-                b.tex.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    texture: &b.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: ry0 as u32, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
                 bytemuck::cast_slice(&data),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * 16),
-                    rows_per_image: Some(h),
+                    rows_per_image: Some(n),
                 },
                 wgpu::Extent3d {
                     width: w,
-                    height: h,
+                    height: n,
                     depth_or_array_layers: 1,
                 },
             );
@@ -610,11 +628,12 @@ impl GpuGs {
         }
     }
 
-    fn readback(&self, tex: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, bpp: u32) -> Vec<u8> {
+    /// Rows `y0..y0 + rows` of a texture `w` wide, `bpp` bytes a texel, read back (in order, packed).
+    fn readback(&self, tex: &wgpu::Texture, aspect: wgpu::TextureAspect, w: u32, bpp: u32, y0: u32, rows: u32) -> Vec<u8> {
         let row = (w * bpp).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (row * ROWS) as u64,
+            size: (row * rows) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -623,7 +642,7 @@ impl GpuGs {
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
                 aspect,
             },
             wgpu::TexelCopyBufferInfo {
@@ -631,12 +650,12 @@ impl GpuGs {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(row),
-                    rows_per_image: Some(ROWS),
+                    rows_per_image: Some(rows),
                 },
             },
             wgpu::Extent3d {
                 width: w,
-                height: ROWS,
+                height: rows,
                 depth_or_array_layers: 1,
             },
         );
@@ -644,19 +663,21 @@ impl GpuGs {
         buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map readback"));
         self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
         let data = buf.slice(..).get_mapped_range().expect("mapped");
-        let mut out = Vec::with_capacity((w * bpp * ROWS) as usize);
-        for y in 0..ROWS as usize {
+        let mut out = Vec::with_capacity((w * bpp * rows) as usize);
+        for y in 0..rows as usize {
             out.extend_from_slice(&data[y * row as usize..y * row as usize + (w * bpp) as usize]);
         }
         out
     }
-    fn read_color(&self, i: usize) -> Vec<f32> {
+    /// (lane vujit2) a colour buffer's rows `y0..y0 + rows` only (a write-back's rectangle, a merge's changed rows:
+    /// the whole 512 rows of RGBA32F were read back for each)
+    fn read_color(&self, i: usize, y0: u32, rows: u32) -> Vec<f32> {
         let b = &self.bufs[i];
-        bytemuck::cast_slice(&self.readback(&b.tex, wgpu::TextureAspect::All, b.w, 16)).to_vec()
+        bytemuck::cast_slice(&self.readback(&b.tex, wgpu::TextureAspect::All, b.w, 16, y0, rows)).to_vec()
     }
     fn read_depth(&self, i: usize) -> Vec<f32> {
         let b = &self.bufs[i];
-        bytemuck::cast_slice(&self.readback(&b.tex, wgpu::TextureAspect::DepthOnly, b.w, 4)).to_vec()
+        bytemuck::cast_slice(&self.readback(&b.tex, wgpu::TextureAspect::DepthOnly, b.w, 4, 0, ROWS)).to_vec()
     }
 
     /// A buffer's draws into memory (its drawn rectangle).
@@ -677,11 +698,11 @@ impl GpuGs {
         let was = mem.drawing;
         mem.drawing = true;
         if self.bufs[i].kind == BufKind::Color {
-            let data = self.read_color(i);
+            let data = self.read_color(i, y0 as u32, (y1 - y0 + 1) as u32);
             let b = &self.bufs[i];
             for y in y0..=y1 {
                 for x in x0..=x1 {
-                    let o = ((y as u32 * b.w + x as u32) * 4) as usize;
+                    let o = (((y - y0) as u32 * b.w + x as u32) * 4) as usize;
                     mem.wr(b.psm, b.bp, b.bw, x, y, value_of(b.psm, &data[o..o + 4]));
                 }
             }
