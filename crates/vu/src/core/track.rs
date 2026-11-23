@@ -66,7 +66,7 @@ fn vf_lanes(r: u8, d: u8) -> u128 {
 /// One pair: (in-order reads, reads of the block's start value -- a branch's VI through the history,
 /// the launch-unconditional flag reads, writes).
 fn pair(o: &Op, ev: u8) -> (RegSet, RegSet, RegSet, RegSet) {
-    let (mut r, mut rb, mut ru, mut w) = (RegSet::default(), RegSet::default(), RegSet::default(), RegSet::default());
+    let (mut r, mut rb, ru, mut w) = (RegSet::default(), RegSet::default(), RegSet::default(), RegSet::default());
     for &s in &o.reads[..o.nreads as usize] {
         let s = s as usize;
         if s < RDY_VI {
@@ -91,10 +91,8 @@ fn pair(o: &Op, ev: u8) -> (RegSet, RegSet, RegSet, RegSet) {
             BS_I if !o.ibit => r.m |= R_I,
             _ => {}
         }
-        if o.uh == UH_CLIP {
-            r.m |= R_CLIP;
-            w.m |= R_CLIP;
-        }
+        // CLIP's own read of the register (its shift) and the flag reads are counted as they run
+        // ([`Track::clip_read`], [`Track::launch_end`])
         if ud != 0 {
             match o.uwhere {
                 UW_VF => w.vf |= vf_lanes(o.ureg, ud),
@@ -109,11 +107,8 @@ fn pair(o: &Op, ev: u8) -> (RegSet, RegSet, RegSet, RegSet) {
     if o.ibit {
         w.m |= R_I;
     }
-    match o.lname {
-        L_MFP => r.m |= R_P,
-        L_FMAND | L_FMOR | L_FMEQ => ru.m |= R_MAC,
-        L_FCGET | L_FCAND | L_FCEQ | L_FCOR => ru.m |= R_CLIP,
-        _ => {}
+    if o.lname == L_MFP {
+        r.m |= R_P;
     }
     if o.wlvf_mask != 0 {
         w.vf |= vf_lanes(o.wlvf, o.wlvf_mask);
@@ -121,12 +116,16 @@ fn pair(o: &Op, ev: u8) -> (RegSet, RegSet, RegSet, RegSet) {
     if o.wvi & 15 != 0 {
         w.vi |= 1 << (o.wvi & 15);
     }
+    // Q and P made visible in the pair's ticks, before it runs (`step_fast`): its own reads see them
+    let mut pre = RegSet::default();
     if ev & EV_Q != 0 {
-        w.m |= R_Q;
+        pre.m |= R_Q;
     }
     if ev & EV_P != 0 {
-        w.m |= R_P;
+        pre.m |= R_P;
     }
+    let r = r.and_not(&pre);
+    w.or(&pre);
     (r, rb, ru, w)
 }
 
@@ -154,6 +153,9 @@ pub struct Track {
     pub w: RegSet,
     /// Every part of the run was tracked (a pair run outside the compiled blocks is not).
     pub ok: bool,
+    /// CLIP ops run in the segment before the current launch; the write set's single registers at its start
+    clips: usize,
+    lw_m: u16,
 }
 
 impl Default for Track {
@@ -187,6 +189,8 @@ impl Track {
             r: RegSet::default(),
             w: RegSet::default(),
             ok: true,
+            clips: 0,
+            lw_m: 0,
         }
     }
 
@@ -196,6 +200,36 @@ impl Track {
         self.r = RegSet::default();
         self.w = RegSet::default();
         self.ok = true;
+        self.clips = 0;
+        self.lw_m = 0;
+    }
+
+    pub(super) fn launch_start(&mut self) {
+        self.lw_m = self.w.m;
+    }
+    /// The launch's CLIP ops: the register's end value holds the four last results -- the segment's start
+    /// value is in it until four have run.
+    pub(super) fn launch_end(&mut self, nclip: usize) {
+        if nclip > 0 {
+            self.clips += nclip;
+            if self.clips < 4 {
+                self.r.m |= R_CLIP;
+            }
+            self.w.m |= R_CLIP;
+        }
+    }
+    /// A MAC flag read from instance `src` of this launch (-1: its start value, the register).
+    pub(super) fn mac_read(&mut self, src: isize) {
+        if src < 0 && self.lw_m & R_MAC == 0 {
+            self.r.m |= R_MAC;
+        }
+    }
+    /// A clip flag read: instance `src` holds the results of the segment's CLIP ops up to it, and as many
+    /// of the start value's as fewer than four of those.
+    pub(super) fn clip_read(&mut self, src: isize) {
+        if self.clips as isize + src + 1 < 4 {
+            self.r.m |= R_CLIP;
+        }
     }
 
     #[inline(always)]

@@ -371,6 +371,10 @@ fn loi(cx: &mut Ctx, t: &Ti) {
 }
 fn fmac<const K: u8, const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     cx.r.cycle = cx.c0 + t.m.cyc;
+    if cx.trk.is_some() {
+        let src = cx.r.flag_src(true);
+        cx.trk.as_deref_mut().unwrap().mac_read(src);
+    }
     let mm = cx.r.flag_get(true);
     let s = cx.st.vi[t.m.a as usize & 15];
     let v = match K {
@@ -382,6 +386,10 @@ fn fmac<const K: u8, const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
 }
 fn fclip<const K: u8, const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     cx.r.cycle = cx.c0 + t.m.cyc;
+    if cx.trk.is_some() {
+        let src = cx.r.flag_src(false);
+        cx.trk.as_deref_mut().unwrap().clip_read(src);
+    }
     let cl = cx.r.flag_get(false);
     let w = t.m.imm as u32;
     match K {
