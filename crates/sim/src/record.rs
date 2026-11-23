@@ -1454,10 +1454,10 @@ pub fn parse(log: &str) -> Record {
                     f.hp = Some(Hp {
                         health: h(0),
                         ffc: std::array::from_fn(|i| h(1 + i)),
-                        alive: t.get(8) == Some(&"1"),
-                        killer: t.get(9).and_then(|x| x.parse().ok()).unwrap_or(0),
-                        kind: t.get(10).and_then(|x| x.parse().ok()).unwrap_or(0),
-                        max: std::array::from_fn(|i| h(12 + i)),
+                        alive: t.get(7) == Some(&"1"),
+                        killer: t.get(8).and_then(|x| x.parse().ok()).unwrap_or(0),
+                        kind: t.get(9).and_then(|x| x.parse().ok()).unwrap_or(0),
+                        max: std::array::from_fn(|i| h(11 + i)),
                     });
                 }
             }

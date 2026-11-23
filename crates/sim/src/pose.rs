@@ -172,6 +172,10 @@ impl Parts {
                     self.slots[id] = on.then_some(i);
                 }
             }
+            RootInactive => {
+                let i = self.id("skel_root").ok_or("the root part not named by the record")?;
+                self.part_mut(i).ok_or("no root part")?.active = false;
+            }
             Inactive(item) => {
                 let i = self.item_part(item)?;
                 let p = self.part_mut(i).unwrap();

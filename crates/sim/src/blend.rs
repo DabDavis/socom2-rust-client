@@ -431,6 +431,8 @@ pub enum PartEv {
     NoWeapon,
     /// `SetActive(false)` on the item's part.
     Inactive(u8),
+    /// (lane pplayer12) `m_root->SetActive(false)`: func_00588BC0's push of 0x3DEEF0 / 0x3DEEE8 (a hurt landing's).
+    RootInactive,
     /// `SetPartAsGear(m_item_gear[item].m_part, its gear)`: the gear's offset and rotation, the
     /// node placed, its own slot cleared.
     AsGear(u8),

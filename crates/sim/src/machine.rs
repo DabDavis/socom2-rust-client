@@ -1295,7 +1295,8 @@ impl Body {
         if self.is_current(cx, cx.t("EF50")) {
             self.stack.state = 5;
         } else if self.is_current(cx, cx.t("EEF0")) || self.is_current(cx, cx.t("EEE8")) {
-            return Err("the root made inactive (0x3DEEF0/0x3DEEE8's push): not written");
+            // (lane pplayer12) m_root->SetActive(false): the parts' (SmoothAnims skips it)
+            self.stack.log.0.push(crate::blend::PartEv::RootInactive);
         } else {
             let cb = [(53, 0.72), (54, 0.82), (55, 0.62)];
             for (t, at) in cb {
@@ -1381,6 +1382,21 @@ impl Body {
             cx.t("EF60"),
             cx.t("EF50"),
         ];
+        if anim == cx.t("EEE8") && !self.alive {
+            // (lane pplayer12) the hurt landing's end on a dead SEAL: popped down to one blend (twelve at most), that
+            // one's control cleared and the stance asked prone; BodySetState(8)
+            let mut n = 12;
+            while self.count() > 1 && n > 0 {
+                self.pop(cx)?;
+                n -= 1;
+            }
+            if n > 0 {
+                self.top_mut()?.ctrl = 0;
+                self.desired_stance = 2;
+            }
+            self.stack.state = 8;
+            return Ok(true);
+        }
         if special.contains(&anim) {
             return Err("the pop of a climb's, ladder's, fall's or the 180's blend: not written");
         }
@@ -1939,7 +1955,14 @@ impl Body {
         if top.m_20 {
             return Err("a climb blend's end (func_005781C0): not written");
         }
-        for n in ["EF40", "EED0", "EED8", "EEE8", "EEF0", "EF08", "F108", "F110", "F0E0", "F0E8"] {
+        // (lane pplayer12) EitherBlend1 (0x3DEEE8 / 0x3DEEF0) of a local SEAL: held while stunned or in the air, else on
+        // to the callbacks (the caller pops: PopBlend's chain)
+        if self.is_current(cx, cx.t("EEE8")) || self.is_current(cx, cx.t("EEF0")) {
+            if self.stunned || self.airborne {
+                return Ok(false);
+            }
+        }
+        for n in ["EF40", "EED0", "EED8", "EEF0", "EF08", "F108", "F110", "F0E0", "F0E8"] {
             if self.is_current(cx, cx.t(n)) {
                 return Err("CheckAnim's end of a fall's, climb's, death's or item's blend: not written");
             }
