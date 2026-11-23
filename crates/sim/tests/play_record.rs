@@ -645,7 +645,10 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             draws: Some([sim::machine::Draws::of(&f.variants, 0), {
                 // (lane pplayer12) HandleLanding's plain rand() draws, the record's
                 let mut d = sim::machine::Draws::of(&f.variants, 1);
-                d.raw = f.landing_rand.iter().copied().collect();
+                // (lane pplayer14) control PLAY_LAND_RAW=0: the draws withheld, the pick from the live stream
+                if !std::env::var("PLAY_LAND_RAW").is_ok_and(|v| v == "0") {
+                    d.raw = f.landing_rand.iter().copied().collect();
+                }
                 d
             }]),
             probes: companions(f, 3, 2),

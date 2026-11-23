@@ -733,6 +733,96 @@ impl Scene {
         }
     }
 
+    /// (lane pplayer14) the death camera's step -- GetDeadCamPoints' UpdateDeathCamState, in the camera's own tick
+    /// (camera.cpp): run just before the frame's camera tick, after the rounds landed (`combat_land`), so a death in
+    /// the frame's last pass starts its camera that frame, as the game's (before, in the combat step ahead of the walk:
+    /// with the rounds landed after the walk the camera found the player dead and no step, and was dropped)
+    fn death_cam_step(&mut self, p: &mut play::Play, dt: f32) {
+        let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+        let Some(cb) = self.combat.as_mut() else { return };
+        // the killer's world child: the victims' (FreeSeal's `child` is never filled)
+        let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
+        // (lane loop) held while the camera stays in first person (the player down zoomed: the tether, and with it
+        // SetDeathState(1), comes up once CameraZoom's dead arm has turned the view back)
+        let dc_runs = p.death_cam_runs();
+        if !dc_runs && cb.death_cam.as_ref().is_some_and(|d| d.state == 1) {
+            eprintln!("[combat] the death camera: held, first person still up ({})", p.cam_dbg());
+        }
+        if let (Some(dc), Some(k), true) = (cb.death_cam.as_mut(), death_k, dc_runs) {
+            // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
+            // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
+            let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
+            let i = sim::deathcam::DcIn { bc, bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
+            let mut refollowed = false;
+            let r = dc.update(&k, &i, dt).and_then(|evs| {
+                for e in evs {
+                    match e {
+                        sim::deathcam::Ev::HeadTurn(_) => {}
+                        sim::deathcam::Ev::Follow { id, .. } => {
+                            refollowed = true;
+                            cb.dc_follow = if Some(id) == cb.killer && id != 2 { Some(cb.killer_idx.ok_or("the death camera: Follow of a killer whose SEAL is not known")?) } else { None };
+                            eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                        }
+                        // (lane ai31) the HUD's flashes and CMission's end fade
+                        sim::deathcam::Ev::Flash { a, out, faded, fade_in } => {
+                            p.hud_flashes.push([a, out, faded, fade_in]);
+                            eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                        }
+                        sim::deathcam::Ev::FadeToEndMission(t) => {
+                            p.end_fade.start(t, 0);
+                            eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
+                        }
+                        e => eprintln!("[combat] the death camera: {e:?} (state {})", dc.state),
+                    }
+                }
+                // the SEAL now followed as the camera reads it: another's world node and skeleton root, its look
+                // the identity (an AI's m_fwdlook: RotateHead's callers are the player's), its pitch held once dead
+                let other = match cb.dc_follow {
+                    None => None,
+                    Some(_) => {
+                        let child = killer_child.ok_or("the death camera: the killer's node")?;
+                        let world = self.world.as_ref().ok_or("the death camera: no world")?;
+                        // its body: aibody's posed SEALs, else a follower's (a driven enemy's own Play: its player's
+                        // parts, as the camera reads the player's)
+                        let follower = || {
+                            let pl = &self.followers.iter().find(|f| f.play.child == child)?.play.player;
+                            let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
+                            Some((root, !pl.body.alive))
+                        };
+                        let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).or_else(follower).ok_or("the death camera: the killer's body (its skeleton root)")?;
+                        let node = world.tree.children[child].matrix();
+                        let pos = [node[12], node[13], node[14]];
+                        let st = if dead { 8 } else { 0 };
+                        Some(sim::camera::Followed {
+                            node,
+                            pos_w: pos,
+                            root,
+                            aim_pitch: 0.0,
+                            state: st,
+                            top_state: st,
+                            desired_peek: 2,
+                            is_player: false,
+                            alive: !dead,
+                            inwater: false,
+                            mounted_or_ladder: false,
+                            m_1344: [0.0, 1.0, 0.0],
+                            aim_point: [0.0; 3],
+                            fp_no_pullback: None,
+                        })
+                    }
+                };
+                let low = other.as_ref().is_none_or(|o| !o.alive);
+                let euler = dc.look(dt, low)?;
+                p.dead_view = Some(play::DeadView { other, refollowed, euler });
+                Ok(())
+            });
+            if let Err(e) = r {
+                eprintln!("[combat] the death camera refused: {e}");
+                cb.death_cam = None;
+            }
+        }
+    }
+
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
@@ -907,10 +997,7 @@ impl Scene {
         if combat::land_early() {
             self.combat_land(p);
         }
-        // (lane combat5) the player's death: FindRandomDeathAnim (its stance as GetStance gives it, the deaths' table)
-        // and func_005A2490 on its own machine, the ClearToBase picks on the mission's stream (counted by a dry run);
-        // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
-        let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+        // (lane combat5's player death and death camera: `combat_land` and `death_cam_step`, lane pplayer14)
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
             // (lane loop) the pause menu's abort: its valve written into the mission's (the scripts and the exit screen
             // read it), `nofade` read; CCoreState's EndMission once its fade is out -- CExitState::Init on the mission
@@ -962,87 +1049,6 @@ impl Scene {
                     }
                 }
                 None => {}
-            }
-            // the killer's world child: the victims' (FreeSeal's `child` is never filled)
-            let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
-            // (lane loop) held while the camera stays in first person (the player down zoomed: the tether, and with it
-            // SetDeathState(1), comes up once CameraZoom's dead arm has turned the view back)
-            let dc_runs = p.death_cam_runs();
-            if !dc_runs && cb.death_cam.as_ref().is_some_and(|d| d.state == 1) {
-                eprintln!("[combat] the death camera: held, first person still up ({})", p.cam_dbg());
-            }
-            if let (Some(dc), Some(k), true) = (cb.death_cam.as_mut(), death_k, dc_runs) {
-                // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
-                // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
-                let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
-                let i = sim::deathcam::DcIn { bc, bc_state: 8, last_hit_by: cb.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
-                let mut refollowed = false;
-                let r = dc.update(&k, &i, dt).and_then(|evs| {
-                    for e in evs {
-                        match e {
-                            sim::deathcam::Ev::HeadTurn(_) => {}
-                            sim::deathcam::Ev::Follow { id, .. } => {
-                                refollowed = true;
-                                cb.dc_follow = if Some(id) == cb.killer && id != 2 { Some(cb.killer_idx.ok_or("the death camera: Follow of a killer whose SEAL is not known")?) } else { None };
-                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
-                            }
-                            // (lane ai31) the HUD's flashes and CMission's end fade
-                            sim::deathcam::Ev::Flash { a, out, faded, fade_in } => {
-                                p.hud_flashes.push([a, out, faded, fade_in]);
-                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
-                            }
-                            sim::deathcam::Ev::FadeToEndMission(t) => {
-                                p.end_fade.start(t, 0);
-                                eprintln!("[combat] the death camera: {e:?} (state {})", dc.state);
-                            }
-                            e => eprintln!("[combat] the death camera: {e:?} (state {})", dc.state),
-                        }
-                    }
-                    // the SEAL now followed as the camera reads it: another's world node and skeleton root, its look
-                    // the identity (an AI's m_fwdlook: RotateHead's callers are the player's), its pitch held once dead
-                    let other = match cb.dc_follow {
-                        None => None,
-                        Some(_) => {
-                            let child = killer_child.ok_or("the death camera: the killer's node")?;
-                            let world = self.world.as_ref().ok_or("the death camera: no world")?;
-                            // its body: aibody's posed SEALs, else a follower's (a driven enemy's own Play: its player's
-                            // parts, as the camera reads the player's)
-                            let follower = || {
-                                let pl = &self.followers.iter().find(|f| f.play.child == child)?.play.player;
-                                let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
-                                Some((root, !pl.body.alive))
-                            };
-                            let (root, dead) = self.ai_bodies.as_ref().and_then(|b| b.camera_read(child)).or_else(follower).ok_or("the death camera: the killer's body (its skeleton root)")?;
-                            let node = world.tree.children[child].matrix();
-                            let pos = [node[12], node[13], node[14]];
-                            let st = if dead { 8 } else { 0 };
-                            Some(sim::camera::Followed {
-                                node,
-                                pos_w: pos,
-                                root,
-                                aim_pitch: 0.0,
-                                state: st,
-                                top_state: st,
-                                desired_peek: 2,
-                                is_player: false,
-                                alive: !dead,
-                                inwater: false,
-                                mounted_or_ladder: false,
-                                m_1344: [0.0, 1.0, 0.0],
-                                aim_point: [0.0; 3],
-                                fp_no_pullback: None,
-                            })
-                        }
-                    };
-                    let low = other.as_ref().is_none_or(|o| !o.alive);
-                    let euler = dc.look(dt, low)?;
-                    p.dead_view = Some(play::DeadView { other, refollowed, euler });
-                    Ok(())
-                });
-                if let Err(e) = r {
-                    eprintln!("[combat] the death camera refused: {e}");
-                    cb.death_cam = None;
-                }
             }
 
         }
@@ -1234,6 +1240,7 @@ impl Scene {
         // then what their hits started, before the next frame's ticks: the flinches, the player's OnDeath and fall, the
         // AI deaths' falls
         self.combat_land(p);
+        self.death_cam_step(p, dt);
         // (lane pworld9) the frame's last camera tick, deferred past the walk (`Play::defer_camera`)
         {
             let w = self.world.as_ref().unwrap();
