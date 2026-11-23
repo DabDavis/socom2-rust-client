@@ -463,8 +463,9 @@ Measured (interleaved, M51 seed 37, load 3-7): `--play --bench 600` 17.4 / 14.4 
 `--full-pad --skip-cam --bench 900` 22.9 / 13.6 -> 25.0 / 19.7 fps. Held: every run (938.39, -145.59, 859.50) md5
 15e1b0b6... and (973.02, -140.82, 1113.65) md5 e0dea47f..., as master; `identity.sh check` 103/103 against
 master e5e8170's build (and with `VIEW_VU_THREAD=1`); `tests/threaded.rs` 0 differ; vu tests, the fuzz at
-VU_FUZZ_N=200000, float_hw, every recorded launch trusted and untrusted (0 wrong); the sim's collision-reading
-record tests (below). **Next: a second VU1 worker.** `VU1_SPEC=1` runs each launch a launch early (the launch
+VU_FUZZ_N=200000, float_hw, every recorded launch trusted and untrusted (0 wrong); the sim's record tests that run
+the collision (collide, rayframe, body, aibody, play, ladder_disc, probe_bodies, hitbox, sight, follow_tick,
+plan: pass; rayhits_record fails 7,295/7,296 on master e5e8170 too). **Next: a second VU1 worker.** `VU1_SPEC=1` runs each launch a launch early (the launch
 before's registers and memory, VIF1's writes since): the packets differ on only 8% of the pair-873 launches, the
 end registers on 74% (registers the launch does not write keep the stale start's) -- so launches mostly do not
 read what the one ahead wrote, but a worker must prove it per launch: each launch's read set (registers per
