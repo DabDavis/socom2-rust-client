@@ -3555,6 +3555,11 @@ fn main() {
                                 eprintln!("[padrec] frame {k}: SEAL {id} not a driven follower here");
                             }
                             Some((op, oq)) => {
+                                if k % 50 == 0 || k < 4 {
+                                    let rp = f32s(&rp);
+                                    let d = ((op[0] - rp[0]).powi(2) + (op[1] - rp[1]).powi(2) + (op[2] - rp[2]).powi(2)).sqrt();
+                                    eprintln!("[padrec] frame {k}: SEAL {id} off the record's place by {d} (ours {op:?} rec {rp:?}; quat ours {oq:?} rec {:?})", f32s(&rq));
+                                }
                                 if rec_parted & 16 == 0 && op.map(f32::to_bits) != rp {
                                     rec_parted |= 16;
                                     eprintln!("[padrec] frame {k}: SEAL {id}'s place parts: ours {op:?} rec {:?}", f32s(&rp));
