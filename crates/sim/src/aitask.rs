@@ -456,6 +456,8 @@ pub struct Ctl {
     /// or pursuit's func_005F6350(2) saves while the reload covers it; the covered target's own plan (its own stack,
     /// not ticked while covered) kept aside while the reload's hide plan takes [`Ctl::splan`]
     pub sreload: Option<crate::sreload::SReload>,
+    /// (lane aibody14) CAiSShotAt's words once CSealCtrlAi::Tick pushed it (`sim::shotat`)
+    pub sshotat: Option<crate::shotat::ShotAt>,
     pub tp_covered: Option<Covered>,
     pub covered_plan: Option<crate::splan::Plan>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
@@ -577,6 +579,7 @@ impl Default for Ctl {
             srush: None,
             rush_covered: None,
             sreload: None,
+            sshotat: None,
             tp_covered: None,
             covered_plan: None,
             stack_timer: 0.0,
