@@ -58,6 +58,20 @@ pub struct Parts {
     /// Lane S18: the rifle's and the pistol's gear (`m_item_gear[1..2].m_gear`: character.rdr's
     /// `rifle` and `pistol`, their offset and QFromRot of their rotation) -- SetPartAsGear's pose.
     pub gear: [Option<([f32; 3], [f32; 4])>; 3],
+    /// (lane ai29) the death's kit drops the machine asked for (func_005A2680's callback, `PartEv::DropKit`) and not yet
+    /// done by the body's owner (`crate::pickup::death_drop`: it needs the kit, the team and the place) -- not state the
+    /// records compare.
+    pub kit_drops: KitDrops,
+}
+
+/// (lane ai29) A count equal to any other (`Parts::kit_drops`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KitDrops(pub u32);
+
+impl PartialEq for KitDrops {
+    fn eq(&self, _: &KitDrops) -> bool {
+        true
+    }
 }
 
 /// The rifle's and the pistol's gear as SetupGear finds them (FindGear("rifle"), FindGear("pistol"):
@@ -110,6 +124,7 @@ impl Parts {
             parts,
             slots,
             gear: [None; 3],
+            kit_drops: Default::default(),
         })
     }
 
@@ -132,7 +147,8 @@ impl Parts {
             SaveOverlay => self.save_overlay_parts(),
             NoWeapon => self.slots[WEAPON] = None,
             Unknown => return Err("a blend's callback taken from the record (its function not traced)"),
-            DropKit => return Err("the death's kit drop (func_005A0040's DropItem): not written"),
+            // (lane ai29) func_005A0040 is the owner's (crate::pickup::death_drop): counted here
+            DropKit => self.kit_drops.0 += 1,
             FindPoints(_) => {}
             Hang(item, h) => {
                 let i = self.item_part(item)?;

@@ -59,6 +59,7 @@ pub mod play;
 pub mod players;
 pub mod overlay;
 pub mod pause;
+pub mod pickup;
 pub mod peek;
 pub mod pose;
 pub mod ppt;

@@ -102,6 +102,8 @@ pub struct Combat {
     pub player_death: Option<usize>,
     pub killer: Option<u32>,
     pub death_cam: Option<sim::deathcam::DeathCam>,
+    /// (lane ai29) the pickups (CPickup's list) and the death's kit drops done
+    pub pickups: sim::pickup::Pickups,
 }
 
 impl Combat {
@@ -196,6 +198,7 @@ impl Combat {
                 .at(0x3FD328, 32)
                 .map_or(vec![], |b| b.iter().take_while(|&&c| c != 0).copied().collect()),
             refused: Default::default(),
+            pickups: Default::default(),
         }
     }
 

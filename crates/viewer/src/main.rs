@@ -756,6 +756,23 @@ impl Scene {
                 }
             }
         }
+        // (lane ai29) the player's death's kit drop: func_005A2680's callback crossed in the body's tick (the parts count
+        // it), func_005A0040 here with the kit, the team and the place (sim::pickup::death_drop)
+        if p.player.ps.parts.kit_drops.0 > 0
+            && let Some(cb) = self.combat.as_mut()
+        {
+            p.player.ps.parts.kit_drops.0 = 0;
+            let team = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().find(|s| s.player)).map_or(1, |s| s.team);
+            let (pos, quat) = (p.player.pos, p.player.quat.0);
+            let (parts, vu0) = (&mut p.player.ps.parts, &mut p.vu0);
+            let mut place = |n: &'static str| sim::pickup::part_place(parts, vu0, n, pos, quat);
+            let s = sim::pickup::Dying { id: 2, team, remote: false, online: false, pos, quat, place: &mut place };
+            let r = sim::pickup::death_drop(&mut cb.pickups, &mut p.player.body.kit, s);
+            match r {
+                Ok(made) => eprintln!("[combat] the player's kit dropped: {made:?}"),
+                Err(e) => eprintln!("[combat] the player's kit drop refused: {e}"),
+            }
+        }
         // (lane combat3) each new death's fall: func_005A2490 on the body (its ClearToBase picks on the mission's
         // stream); the body ticks on dead from the next frame
         if let Some(cb) = self.combat.as_mut() {

@@ -391,7 +391,7 @@ pub fn created_parts(made: &gamez::chars::Seal, bound: &gamez::chars::Seal, bind
             node_r: node.map(|x| crate::body::Quat::from_matrix(&[[x[0], x[1], x[2]], [x[4], x[5], x[6]], [x[8], x[9], x[10]]]).0),
         });
     }
-    Parts { parts, slots, gear: [None; 3] }
+    Parts { parts, slots, gear: [None; 3], kit_drops: Default::default() }
 }
 
 /// Lane pworld3: the kit's first frame on the parts (`CZKit::FirstFrame`, OVL2 0x5C1660's first PreTick:
