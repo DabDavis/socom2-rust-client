@@ -383,6 +383,34 @@ impl Path {
         ok
     }
 
+    /// (lane aibody11) `CAiPath::InsertPathLoc(loc, map, 0, true)` (OVL2 0x526810, the routes' 0x5556A0 and
+    /// 0x555420 call it): idle -- an empty path made of the cell (one leg: the cell twice, the map) and complete; a
+    /// finished one given the cell at index `size - 0` (the end: the next point to walk), with no test of the last
+    /// point and no id moved on (the leg search's answer unused, PrintPath a debug dump). `map` GetMapByIndex's.
+    pub fn insert_path_loc_end(&mut self, loc: Loc, map: Option<u32>) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        if self.points.is_empty() {
+            self.points.push(Point { loc, width: 0, flags: 0 });
+            self.waypts.push(loc);
+            self.waypts.push(loc);
+            self.maps.push(map);
+            self.state = COMPLETE;
+            self.legcount = 1;
+            true
+        } else if self.has_points() {
+            self.points.push(Point { loc, width: 0, flags: 0 });
+            true
+        } else {
+            false
+        }
+    }
+    /// (lane aibody11) `SmoothPath(force)` for the routes' give-back (0x555420's `SmoothPath(false)`).
+    pub fn smooth(&mut self, w: &World, force: bool) -> Result<bool, &'static str> {
+        self.smooth_path(w, force)
+    }
+
     /// (lane ai14) `CAiPath::FindDetour(from, pos, goal, cells)` (OVL2 0x524170, ai_path.cpp; CAiSAvoid::Begin's in
     /// mode 3, `cells` 3): a cell to step aside to put at the path's end. From the path's last point (the one before
     /// when the last is `goal`: PopPoint), the way from `from` to it (GetClosestDir(from, to)'s GetDirVec), lines

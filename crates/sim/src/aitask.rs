@@ -268,6 +268,12 @@ pub enum Effect {
     /// Lane ai7: func_00555820(ai, keep): the AI's route path cleared, a route in state 1/2 to 2 (keep) or none.
     /// A route set on this side has already refused the controller (GOTO's `Route`), so here it clears nothing.
     RouteClear(bool),
+    /// Lane aibody11: func_005558D0 (the script's SIGNAL_2 with m_bit3): the AI's path kept in m_route
+    /// (`gotoai::route_save`) -- the host's path.
+    RouteSave,
+    /// Lane aibody11: the script's SIGNAL_3 with m_bit3: for a live SEAL func_005558A0 (the route given back:
+    /// `gotoai::route_give_back`), for a dead one func_00555820(ai, 0) -- the host knows the body.
+    RouteGiveBack,
 }
 
 /// Lane ai7: the sequence calls of [`Effect::Seq`].
@@ -693,7 +699,7 @@ impl Ctl {
     /// kept); CQB always; the stun response refused (its anim's test); the top's own answer
     /// ([`crate::stack::own_can_push`]) -- then CAiStateStack::Push: SIGNAL_2 to the top (written for the script:
     /// func_005F6350(2)'s saves, SetAiBit2(false), the own part [`Effect::StackSignal`]`(2)`, CAiSScript::OnSignal(2) --
-    /// m_mode_saved, its anim paused ([`Effect::AnimPause`]), func_00555820(ai, 0) (m_bit3's func_005558D0 refused), m_78
+    /// m_mode_saved, its anim paused ([`Effect::AnimPause`]), func_00555820(ai, 0) (with m_bit3 func_005558D0: [`Effect::RouteSave`], lane aibody11), m_78
     /// and BindAnimSet(m_530): a no-op unless an ai::SETANIMSET moved the set (refused)); the new state on and SIGNAL_0
     /// to it (CAiState::Signal's Reset / SetActive, the own part: SetAiMode(1) -- 6 with the follow on top --,
     /// func_00570F90(ai, 1.0), SetAiBit2(false), ClearGoal; then its OnSignal(0): written for the follow -- SetAiMode(6),
@@ -806,10 +812,7 @@ impl Ctl {
                     self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
                     return None;
                 };
-                if k.bit3 {
-                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
-                    return None;
-                }
+                let bit3 = k.bit3;
                 if self.animset_moved {
                     self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
                     return None;
@@ -828,7 +831,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimPause(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteSave } else { Effect::RouteClear(false) });
             }
             Some(stack::RUSH) => {
                 // (lane ai27) func_005F6350(2)'s saves (the stance and bit 2 the caller's), the own part; CAiSRush::
@@ -905,10 +908,7 @@ impl Ctl {
                     self.refuse("CAiSScript::OnSignal(2): the script's words not kept".into());
                     return None;
                 };
-                if k.bit3 {
-                    self.refuse("CAiSScript::OnSignal(2): func_005558D0 (m_bit3's route kept: not written)".into());
-                    return None;
-                }
+                let bit3 = k.bit3;
                 if self.animset_moved {
                     self.refuse("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- an ai::SETANIMSET moved the body's set".into());
                     return None;
@@ -924,7 +924,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimPause(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteSave } else { Effect::RouteClear(false) });
             }
             Some(stack::FOLLOW) => {
                 self.follow_covered = Some(Covered { stance, bit2, mode: self.mode, speed: self.speed });
@@ -1072,10 +1072,6 @@ impl Ctl {
                         self.refuse("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                         return None;
                     }
-                    if k.bit3 {
-                        self.refuse("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
-                        return None;
-                    }
                     if self.animset_moved {
                         self.refuse("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
                         return None;
@@ -1099,6 +1095,7 @@ impl Ctl {
                 self.effects.push(Effect::StackSignal(3));
                 self.own_signal_goal(3);
                 let k = self.script.as_mut().unwrap();
+                let bit3 = k.bit3;
                 let Some(saved) = k.mode_saved.take() else {
                     self.refuse("CAiSScript::OnSignal(3): m_mode_saved not kept".into());
                     return None;
@@ -1113,7 +1110,7 @@ impl Ctl {
                 if let Some(a) = anim {
                     self.effects.push(Effect::AnimResume(a));
                 }
-                self.effects.push(Effect::RouteClear(false));
+                self.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
             }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Pop of the suspended state: SIGNAL_3 to state {t} (its OnSignal(3) not written)"));
@@ -1311,9 +1308,6 @@ impl Ctl {
                     if k.f.flags & 4 != 0 {
                         return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
                     }
-                    if k.bit3 {
-                        return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
-                    }
                     if self.animset_moved {
                         return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
                     }
@@ -1328,6 +1322,7 @@ impl Ctl {
                     self.effects.push(Effect::StackSignal(3));
                     self.own_signal_goal(3);
                     let k = self.script.as_mut().unwrap();
+                    let bit3 = k.bit3;
                     let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
                     k.covered = None;
                     let anim = k.anim;
@@ -1339,7 +1334,7 @@ impl Ctl {
                     if let Some(a) = anim {
                         self.effects.push(Effect::AnimResume(a));
                     }
-                    self.effects.push(Effect::RouteClear(false));
+                    self.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
                     if let Some(st) = self.stack.as_mut() {
                         st.update(false);
                     }
@@ -2151,8 +2146,8 @@ fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Resul
     Ok(ok)
 }
 
-/// func_005F3FC0(script, ai, on): the script's m_bit3, then func_00555820(ai, 0) (the route state none: no route is
-/// made record-free -- func_005556A0's callers are not written -- so it clears an empty route).
+/// func_005F3FC0(script, ai, on): the script's m_bit3, then func_00555820(ai, 0) (the route's path cleared, a running
+/// or planning route none: [`Effect::RouteClear`], the host's m_route).
 fn script_bit3(ai: &mut Ctl, on: bool) {
     if let Some(k) = ai.script.as_mut()
         && ai.stack.as_ref().is_some_and(|st| st.top() == AI_STATE_SCRIPT)
@@ -2681,7 +2676,7 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
 /// func_005F6350(3) ([`Covered`]: the stance through [`Host::stance_restore`], SetAiMode, func_00570F90), the own part
 /// (StackSignal(3), ClearGoal), CAiSScript::OnSignal(3): SetAiMode(m_mode_saved), with m_58 its held sequence
 /// (m_flags bit 2: refused) else m_held_once, m_60 0 and func_002709B0(m_58, 0) ([`Effect::AnimResume`]), m_bit3's
-/// func_005558A0 refused else func_00555820(ai, 0) (the route's clear: [`Effect::RouteClear`]), m_78's BindAnimSet
+/// func_005558A0 ([`Effect::RouteGiveBack`], lane aibody11) else func_00555820(ai, 0) (the route's clear: [`Effect::RouteClear`]), m_78's BindAnimSet
 /// refused once a set moved; func_005F7470's words.
 pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
     use crate::stack;
@@ -2698,9 +2693,6 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
                 let k = ai.script.as_ref().ok_or("CAiStateStack::Pop: the script's words not kept")?;
                 if k.f.flags & 4 != 0 {
                     return Err("CAiSScript::OnSignal(3): the held sequence (m_flags bit 2: its stop and resume) not written".into());
-                }
-                if k.bit3 {
-                    return Err("CAiSScript::OnSignal(3): func_005558A0 (m_bit3's route given back) not written".into());
                 }
                 if ai.animset_moved {
                     return Err("CAiSScript::OnSignal(3): BindAnimSet(m_78) -- an ai::SETANIMSET moved the body's set".into());
@@ -2739,6 +2731,7 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
             ai.effects.push(Effect::StackSignal(3));
             ai.own_signal_goal(3);
             let k = ai.script.as_mut().unwrap();
+            let bit3 = k.bit3;
             let saved = k.mode_saved.take().ok_or("CAiSScript::OnSignal(3): m_mode_saved not kept")?;
             k.covered = None;
             let anim = k.anim;
@@ -2750,7 +2743,7 @@ pub fn pop_top(c: &Consts, h: &mut dyn Host, d: usize) -> Result<(), String> {
             if let Some(a) = anim {
                 ai.effects.push(Effect::AnimResume(a));
             }
-            ai.effects.push(Effect::RouteClear(false));
+            ai.effects.push(if bit3 { Effect::RouteGiveBack } else { Effect::RouteClear(false) });
             if let Some(st) = ai.stack.as_mut() {
                 st.update(false);
             }

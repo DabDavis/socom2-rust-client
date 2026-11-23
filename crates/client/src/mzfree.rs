@@ -1166,6 +1166,7 @@ impl Free {
                 self.snooze_check(&c, rand);
             }
         }
+        apply_routes(&mut self.ctls, &mut self.follow, &self.seals, maps);
         apply_deploys(&mut self.ctls, &mut self.follow, &self.seals, maps);
         self.follow.vehicles = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
         // lane aigoto2: every AI SEAL an ai::STATE made a master (SetFollowMaster: its m_followers the controllers that
@@ -1961,6 +1962,61 @@ fn follow_frame(
     }
 }
 
+/// Lane aibody11: the route's effects in order -- func_005558D0's save (`Effect::RouteSave`), the script's SIGNAL_3 give
+/// back (`Effect::RouteGiveBack`: func_005558A0 for a live SEAL, else func_00555820(ai, 0)) and func_00555820
+/// (`Effect::RouteClear`) -- on each controller's m_route and path (`sim::gotoai`); a controller the free loop never moved
+/// has the constructor's path and route (idle, none): each is then a no-op. A failure refuses the controller.
+fn apply_routes(ctls: &mut [Option<sim::aitask::Ctl>], f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>) {
+    use sim::aitask::Effect;
+    let occ = f.occupied.clone();
+    let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
+    for (i, c) in ctls.iter_mut().enumerate() {
+        let Some(c) = c.as_mut() else { continue };
+        if !c.effects.iter().any(|e| matches!(e, Effect::RouteSave | Effect::RouteGiveBack | Effect::RouteClear(_))) {
+            continue;
+        }
+        let mut err: Option<String> = None;
+        let alive = seals.get(i).map(|s| s.alive);
+        c.effects.retain(|e| {
+            let kind = match e {
+                Effect::RouteSave => 0,
+                Effect::RouteGiveBack => 1,
+                Effect::RouteClear(k) => 2 + *k as u8,
+                _ => return true,
+            };
+            if err.is_some() {
+                return false;
+            }
+            let Some(fo) = f.followers.get_mut(&i) else { return false };
+            let Some(maps) = maps else {
+                err = Some("m_route: no AI maps".into());
+                return false;
+            };
+            let w = sim::aipath::World { maps, occupied: &occupied };
+            let r = match (kind, alive) {
+                (0, _) => sim::gotoai::route_save(&w, fo).map(|_| ()),
+                (1, Some(true)) => {
+                    let r = sim::gotoai::route_give_back(&w, fo).map(|_| ());
+                    if std::env::var_os("AG_TRACE").is_some() {
+                        eprintln!("[ab11] {i} route given back: state {}, path state {} points {}", fo.route.state, fo.path.state, fo.path.points.len());
+                    }
+                    r
+                }
+                (1, Some(false)) | (2, _) => sim::gotoai::route_clear(&w, fo, false),
+                (1, None) => Err("the script's SIGNAL_3: whether the SEAL lives not known".into()),
+                _ => sim::gotoai::route_clear(&w, fo, true),
+            };
+            if let Err(e) = r {
+                err = Some(e);
+            }
+            false
+        });
+        if let Some(e) = err {
+            c.refused.get_or_insert(e);
+        }
+    }
+}
+
 /// Lane aigoto: SetAiMode(3)'s func_0056C080(invalid) on each controller's path (`Effect::Deploy`), taken off the
 /// effects; a failure refuses the controller.
 fn apply_deploys(ctls: &mut [Option<sim::aitask::Ctl>], f: &mut FollowFree, seals: &[FreeSeal], maps: Option<&sim::aimap::AiMaps>) {
@@ -2366,10 +2422,10 @@ impl sim::aitask::Host for TaskHost<'_> {
         }
         Some(self.follow.followers.get(&s).is_none_or(|f| sim::gotoai::path_free(&f.path)))
     }
-    /// Lane aigoto: func_00555890, m_route's state: none -- the constructor's, and only func_005556A0 makes a route
-    /// (its callers, func_005558D0 and func_0055E3B0, are not written: each refuses where reached).
+    /// Lane aigoto: func_00555890, m_route's state (lane aibody11: the follower's `route`, the constructor's none for a
+    /// controller never moved; func_005558D0 and func_005558A0 write it). func_0055E3B0 is not written.
     fn ai_5bc(&mut self, s: usize) -> Option<i8> {
-        (self.seals.get(s)?.team & 2 == 0).then_some(0)
+        (self.seals.get(s)?.team & 2 == 0).then(|| self.follow.followers.get(&s).map_or(0, |f| f.route.state as i8))
     }
     /// Lane aigoto: func_0054F6E0(seal, true, true, true) from the body the viewer ticks: its state or its top blend's
     /// on a ladder (5), anim type 46 or one of the three climb anim types current on top. No body: not computed.
@@ -2521,6 +2577,7 @@ impl MHost<'_> {
             _ => sim::aitask::end(ty, &mut block, &c, &mut h).map(|_| true),
         };
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
+        apply_routes(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         apply_deploys(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
         f.apply_seq(z);
