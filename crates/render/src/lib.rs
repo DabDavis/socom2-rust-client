@@ -1084,7 +1084,12 @@ impl GpuGs {
             let uniform = if self.last_ctx == Some(ckey) {
                 self.uniforms.len() as u32 - 1
             } else {
-                self.uniforms.push(self.uniform(c, mode, ci));
+                // (lane vujit2) a new context (the GS's registers written again) whose uniform is the last one's
+                // shares it, so its draws join the last batch: --play's SEALs had made one draw call a triangle
+                let u = self.uniform(c, mode, ci);
+                if self.uniforms.last().is_none_or(|l| bytemuck::bytes_of(l) != bytemuck::bytes_of(&u)) {
+                    self.uniforms.push(u);
+                }
                 self.last_ctx = Some(ckey);
                 self.uniforms.len() as u32 - 1
             };
