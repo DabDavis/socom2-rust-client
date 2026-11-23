@@ -476,6 +476,36 @@ read what the one ahead wrote, but a worker must prove it per launch: each launc
 plan, statically; memory quadwords and XGKICK ranges dynamically) checked by value against the true start, its
 writes merged in order, a failed check rerun in order.
 
+**Lane vujit5: the second VU1 worker measured -- it does not pay; the per-launch cost cut.** Built what such a
+worker needs to be exact and asked it the question first: `Vu1::run_tracked` and `vu::Track` (`core/track.rs`)
+record a launch's (or a run of launches') read-before-write set -- data memory by the word as its block loop runs
+(`tc::run_tracked`: the handlers untouched), registers by each plan's static summary of its pairs, the MAC/clip flag
+reads by which instance they read, CLIP's shift by how many have run -- and `valid()`/`commit()` lay a run made from
+a guessed start over the true one only when every value it read is the truth's (a write outside its set, or one left
+at the guess's value where guess and truth differ, refuses). VIF1's unpack writes can be logged (`Vu1::wlog`);
+`step_limit` stops a guessed run sooner. Held: the fuzz `tracked_runs_commit_only_what_they_read` (200,000 programs,
+30,867 guesses committed, 0 wrong -- it found ELENG reading xyz whatever its dest field; planted gaps in the read set
+are caught) and `VU_BENCH_TRACKED=1` (all 131,275 tracked recorded launches from their exact start committed and
+equal). **What M51's `--play` stream allows** (`VU1_SPEC=1`, `VU1_SPEC=frame`, `VU1_SEQ=frame#`): the stream is
+pc-0 dispatches of 37-82 pairs setting VIs and pair 873's renderer of ~6,000 resumed by MSCNT after them (every launch
+ends at 873); from the launch before's start 0 of ~2,500 launches a frame would commit (VI reads), from the chain
+before's start (pc-0/1656 launches and the 873 after) 0 of ~330 (vi9, vi11, vf1-4, quadwords 40-130, 424, 720), from
+the frame before's start ~1% of a frame's pairs run before the first refusal (quadwords 240-279, read in the first
+~100 launches of every frame, last written in the frame before). The state flows launch to launch: a pool would
+re-run nearly everything in order. Value prediction of those few registers and quadwords is the only way on. The
+VIF1 feed outside the runs is ~5 of ~76 ms a frame (`VU1_REPORT`), so pipelining it would give at most that.
+**Per launch** (the collision's VU0 launches; VU1's 52-pair ones): each launch's first plan by pc (`Plans::entry`,
+no Sig lookup), Sig's compare by hand (it was a memcmp call), the 1 KB ready array zeroed only after a run stepped
+pairs: `vu --example tiny` (a 4-pair launch) 686 -> 434 instructions (callgrind); VU1's mission launches +0.3%
+(b-mission's first 4,000: 295.4 M -> 296.3 M). Measured `--play` at load 11-15 (interleaved, M51 seed 37: the box
+was never quiet): `--bench 600` 8.5 / 6.9 -> 10.8 / 6.6 fps, `--full-pad --skip-cam --bench 900` 8.6 / 13.5 -> 7.4
+/ 14.7 -- noise at that load. Held: every run (938.39, -145.59, 859.50) md5 15e1b0b6... and (973.02, -140.82,
+1113.65) md5 a3661d3d... (master 48a88e7's own: other lanes moved the full-pad PNG from e0dea47f), `identity.sh
+check` 103/103 against master 48a88e7's build (and with `VIEW_VU_THREAD=1`), vu tests, the fuzz at
+VU_FUZZ_N=200000, every recorded launch trusted and untrusted (0 wrong). **Next:** the interpreter per pair (~60
+instructions, a quarter of it the block loop: run_as's chain ~7, the Mop loop ~4.5, `Sig::take` 2-3% from the
+pair path) or a predictor for the few carried values before any worker pool.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
