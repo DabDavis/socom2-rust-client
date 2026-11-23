@@ -439,6 +439,38 @@ GS memory after each of 60 `--sync-all` frames (`PLAY_MEM_HASH=1`) and the same 
 frame) 0 differ; `--play --bench 600` M51 seed 37 (938.39, -145.59, 859.50), md5 15e1b0b6...;
 `--full-pad --skip-cam --bench 900` (973.02, -140.82, 1113.65), md5 e0dea47f... -- every run equal to master.
 
+**Lane vujit4: sync() fixed, VU1 counted, the collision's VU0 launches cheaper.** `GpuGs::sync()` now marks
+only the buffers it wrote back as current (vujit3's find: M51's bw-4 depth view kept stale depth over the sync's
+write-back; now it merges its 512 blocks after each sync). No output moved: `--play --sync-all` 30 frames' GS
+memory (`PLAY_MEM_HASH`) and PNG equal master's, `SOCOM_GPU_WRITEBACK=1`'s and the lazy run's; op 19 (`client
+--test image`, M51 + MP1) the same against the port's frames before and after (CPU model 100% exact, GPU within 8
+on 100%, PSNR unchanged); `identity.sh` runs no mission, so its references stand.
+
+What VU1 does a frame (`VU1_REPORT=100`, M51 `--play` seed 37, frames 200-300): 2,525 launches, 4.33 M pairs;
+93% of them in one program (resumed at pair 873: 712 launches of ~5,700 pairs, 17,000 XGKICKs of ~7.6 qw), pair
+0 (1,492 launches of 52 pairs) and pair 1656 (321 of 688) the rest -- against 0.48 M pairs in the map viewer's
+M51 inside view. ~70 ms a frame at load 7 (16 ns a pair): still the bound. The pairs are spread flat (`VU1_DUMP`:
+the hottest 100 pairs hold 47%, 500 hold 90%), so no one loop to specialise; the interpreter's own cost per pair
+is ~60 instructions, a third of it block dispatch. Made cheaper: whole-quadword LQ/SQ and xyzw upper writes
+without the select, one exponent-255 test per FMAC op, OPMULA/OPMSUB and WAITQ compiled (they went through the
+whole-pair fallback), a reloaded micro word no change, and `Vu1::set_micro_trusted` (no per-run re-check of
+every plan's pairs). callgrind, b-mission's first 4,000 launches: 322.2 M -> 295.2 M instructions (-8.4%).
+**The simulation** (gdb samples of `--play`): ~70% of it is `sim::collide`'s VU0 polygon programs under the
+followers' collision batches -- launches of a few pairs, where the trusted plans and the compiled cross products
+count most: 16.5/19.2 -> 11.9/14.3 ms a frame.
+
+Measured (interleaved, M51 seed 37, load 3-7): `--play --bench 600` 17.4 / 14.4 -> 22.9 / 18.5 fps;
+`--full-pad --skip-cam --bench 900` 22.9 / 13.6 -> 25.0 / 19.7 fps. Held: every run (938.39, -145.59, 859.50) md5
+15e1b0b6... and (973.02, -140.82, 1113.65) md5 e0dea47f..., as master; `identity.sh check` 103/103 against
+master e5e8170's build (and with `VIEW_VU_THREAD=1`); `tests/threaded.rs` 0 differ; vu tests, the fuzz at
+VU_FUZZ_N=200000, float_hw, every recorded launch trusted and untrusted (0 wrong); the sim's collision-reading
+record tests (below). **Next: a second VU1 worker.** `VU1_SPEC=1` runs each launch a launch early (the launch
+before's registers and memory, VIF1's writes since): the packets differ on only 8% of the pair-873 launches, the
+end registers on 74% (registers the launch does not write keep the stale start's) -- so launches mostly do not
+read what the one ahead wrote, but a worker must prove it per launch: each launch's read set (registers per
+plan, statically; memory quadwords and XGKICK ranges dynamically) checked by value against the true start, its
+writes merged in order, a failed check rerun in order.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
