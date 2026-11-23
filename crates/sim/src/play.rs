@@ -208,6 +208,23 @@ pub enum Half {
     Mid(Box<Mid>),
 }
 
+/// (lane pplayer18) A tick split after its PreTick (entity_pre_tick): `Done` a frame that ends there (the controllers
+/// off at PreTick), `Pre` the state for the Tick.
+pub enum PreHalf {
+    Done(Frame),
+    Pre(Box<PreMid>),
+}
+
+/// (lane pplayer18) The tick's state after PreTick.
+pub struct PreMid {
+    out: Frame,
+    g: record::Gate,
+    feed: FireFeed,
+    hips: Option<P>,
+    head: Option<P>,
+    body_dead: bool,
+}
+
 /// (lane ai13) The tick's state at CollidePlayers.
 pub struct Mid {
     out: Frame,
@@ -1555,6 +1572,38 @@ impl Player {
     }
 
     fn tick_a(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<Half> {
+        match self.tick_pre(st, col, vu0, inp)? {
+            PreHalf::Done(out) => Ok(Half::Done(out)),
+            PreHalf::Pre(p) => self.tick_rest(st, col, vu0, inp, *p),
+        }
+    }
+
+    /// (lane pplayer18) The frame's PreTick alone (the scheduler's entity_pre_tick, priority 1.0): `PreHalf::Pre` to
+    /// be finished by [`Player::tick_first_rest`] once the passes between it and entity_tick (4.6) ran -- the
+    /// mission's CZAnims (3.0: the walk, which may switch the controllers off and set the menu state) among them.
+    pub fn tick_first_pre(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<PreHalf> {
+        let ladders = col.ladder_hits;
+        let out = self.tick_pre(st, col, vu0, inp);
+        self.ladder_met |= col.ladder_hits != ladders;
+        match out? {
+            PreHalf::Done(out) => Ok(PreHalf::Done(self.tick_after(st, col, vu0, inp, out)?)),
+            p => Ok(p),
+        }
+    }
+
+    /// (lane pplayer18) The frame from the Tick on (entity_tick) to CollidePlayers, after [`Player::tick_first_pre`]:
+    /// `inp` the Tick's input (its `switch` as the walk left it); as [`Player::tick_first`] from there.
+    pub fn tick_first_rest(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, pre: PreMid) -> R<Half> {
+        let ladders = col.ladder_hits;
+        let out = self.tick_rest(st, col, vu0, inp, pre);
+        self.ladder_met |= col.ladder_hits != ladders;
+        match out? {
+            Half::Done(out) => Ok(Half::Done(self.tick_after(st, col, vu0, inp, out)?)),
+            m => Ok(m),
+        }
+    }
+
+    fn tick_pre(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input) -> R<PreHalf> {
         let cx = st.cx;
         let dt = inp.dt;
         let mut out = Frame::default();
@@ -1605,16 +1654,6 @@ impl Player {
         let s = &mut self.body;
         s.iszooming = self.zoom.iszooming;
         s.m_2e0 = dt;
-        let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
-            if let Some(d) = cx.draws.borrow_mut().take() {
-                if let Some(l) = d.live {
-                    *rand = l;
-                }
-                if d.made != d.same || !d.queue.is_empty() {
-                    out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));
-                }
-            }
-        };
         let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
             Some(match &inp.draws {
                 Some(d) => d[p].clone(),
@@ -1694,7 +1733,7 @@ impl Player {
             // PostPreTick runs for every entity (CEntity::PrePostTickAll): m_258's bit 0 set
             self.m258 = true;
             out.e = self.snap();
-            return Ok(Half::Done(out));
+            return Ok(PreHalf::Done(out));
         }
         // lane pplayer2: the controller's PreTick on the kit (mrun's order): the hot swaps inside
         // `m_menustate != 1`, the reload asked, the trigger by the Fire button, the weapon state
@@ -1840,6 +1879,34 @@ impl Player {
             [s.m_23c, s.m_240, s.m_244] = cuts;
         }
         out.a = Some(self.snap());
+        Ok(PreHalf::Pre(Box::new(PreMid { out, g, feed, hips, head, body_dead })))
+    }
+
+    /// (lane pplayer18) The Tick half of [`Player::tick_a`] (entity_tick on).
+    fn tick_rest(&mut self, st: &Statics, col: &mut Collide, vu0: &mut Vu0, inp: &Input, pre: PreMid) -> R<Half> {
+        let PreMid { mut out, g, feed, hips, head, body_dead } = pre;
+        let cx = st.cx;
+        let dt = inp.dt;
+        let keep = |rand: &mut crate::ai::Lcg, out: &mut Frame| {
+            if let Some(d) = cx.draws.borrow_mut().take() {
+                if let Some(l) = d.live {
+                    *rand = l;
+                }
+                if d.made != d.same || !d.queue.is_empty() {
+                    out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));
+                }
+            }
+        };
+        let draws = |p: usize, rand: &mut crate::ai::Lcg| -> Option<crate::machine::Draws> {
+            Some(match &inp.draws {
+                Some(d) => d[p].clone(),
+                None => {
+                    let mut d = crate::machine::Draws::default();
+                    d.live = Some(*rand);
+                    d
+                }
+            })
+        };
         // (lane aibody19) the scheduler's anims (CZAnim at priority 3.0: after entity_pre_tick 1.0 and weapon_pre_tick,
         // before CAiEventTick 4.5 and entity_tick 4.6 -- st_core.cpp's AddTask list) between this body's PreTick and Tick
         Self::walk_anims_run(&mut self.body, cx)?;

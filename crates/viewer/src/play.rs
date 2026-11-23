@@ -63,6 +63,13 @@ pub struct Play {
     /// (lane ai13) a tick parked at CollidePlayers ([`Play::step_with`], [`Play::resume`]): its input, pad states,
     /// state at the split and whether it was the frame's last
     pub parked: Option<(Input, Vec<u8>, Box<sim::play::Mid>, bool)>,
+    /// (lane pplayer18) park each tick after the player's PreTick ([`Play::step_with`], [`Play::resume_pre`]): the
+    /// scheduler's passes between entity_pre_tick (1.0) and entity_tick (4.6) -- the mission's CZAnims at 3.0, the
+    /// walk -- run by the caller there (st_core.cpp's AddTask list)
+    pub split_pre: bool,
+    /// (lane pplayer18) a tick parked after PreTick: its input, pad states, the PreTick's state (Err: the frame ended
+    /// there, whole) and whether it was the frame's last
+    pub parked_pre: Option<(Input, Vec<u8>, Result<Box<sim::play::PreMid>, sim::play::Frame>, bool)>,
     /// (lane ai14) the down probes asked this frame with the bodies near (`Frame::down_chars`), for the frame's end
     pub down_chars: Vec<(sim::collide::Set, Vec<([u32; 3], Vec<u8>)>)>,
     /// The follow camera's yaw behind the SEAL (eased).
@@ -179,7 +186,9 @@ impl Pad {
                 _ => 128,
             }
         };
-        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), 128];
+        // (lane pplayer18) F / V the right stick's y (the pitch: controller.rdr's look axis, raw[3] -- the keyboard had none,
+        // so a window run's rounds went into the ground): F the stick up (0), V down (255)
+        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), axis(held(K::KeyF), held(K::KeyV))];
         let (light, hard) = (held(K::KeyC), held(K::KeyZ));
         d[btn::TRIANGLE] = light || hard;
         d[btn::R1] = held(K::Space);
@@ -241,7 +250,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -255,7 +264,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -379,7 +388,22 @@ impl Play {
             } else if self.ticks == 1 && !self.player.look.lean {
                 self.player.first_tick_done();
             }
-            let r = match self.player.tick_first(&st, &mut col, &mut self.vu0, &inp) {
+            let first = if self.split_pre {
+                match self.player.tick_first_pre(&st, &mut col, &mut self.vu0, &inp) {
+                    Ok(sim::play::PreHalf::Pre(pm)) => {
+                        self.parked_pre = Some((inp, state, Ok(pm), last));
+                        return;
+                    }
+                    Ok(sim::play::PreHalf::Done(o)) => {
+                        self.parked_pre = Some((inp, state, Err(o), last));
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.player.tick_first(&st, &mut col, &mut self.vu0, &inp)
+            };
+            let r = match first {
                 Ok(sim::play::Half::Done(o)) => Ok(o),
                 Ok(sim::play::Half::Mid(mut m)) => match collide(&mut self.player, st.cx, &mut m) {
                     Ok(true) => {
@@ -398,6 +422,46 @@ impl Play {
                 return;
             }
         }
+    }
+
+    /// (lane pplayer18) A tick parked after the player's PreTick ([`Play::split_pre`]) finished, once the passes before
+    /// entity_tick ran (the walk): the Tick on the controllers' switch as the walk left it (`ctrl_switch`: a film's
+    /// SetEnabled), `collide` at CollidePlayers, the tick's end. Whether a tick was parked.
+    #[allow(clippy::type_complexity)]
+    pub fn resume_pre(
+        &mut self,
+        world: &gamez::world::World,
+        assets: &gamez::world::Assets,
+        effects: Option<[f32; 16]>,
+        collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<bool, &'static str>,
+    ) -> bool {
+        let Some((mut inp, state, pm, last)) = self.parked_pre.take() else { return false };
+        inp.switch = self.ctrl_switch;
+        let cx = self.setup.ctx();
+        let st = self.setup.statics(&cx);
+        let mut col = sim::collide::Collide::new(world, assets);
+        col.materials = Some(&self.setup.mats);
+        col.own = Some(self.child);
+        let r = match pm {
+            Err(o) => Ok(o),
+            Ok(pm) => match self.player.tick_first_rest(&st, &mut col, &mut self.vu0, &inp, *pm) {
+                Ok(sim::play::Half::Done(o)) => Ok(o),
+                Ok(sim::play::Half::Mid(mut m)) => match collide(&mut self.player, st.cx, &mut m) {
+                    Ok(true) => {
+                        self.parked = Some((inp, state, m, last));
+                        return true;
+                    }
+                    Ok(false) => self.player.tick_second(&st, &mut col, &mut self.vu0, &inp, *m),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
+        };
+        drop(col);
+        drop(st);
+        drop(cx);
+        self.tick_end(r, state, last, world, assets, effects);
+        true
     }
 
     /// (lane ai13) A tick parked at CollidePlayers by [`Play::step_with`]'s hook (Ok(true)) finished: `collide` run on
@@ -430,6 +494,17 @@ impl Play {
     fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
         match r {
             Ok(o) => {
+                // (lane pplayer18) PP18_SNAP=FROM:TO: the tick's a / b snapshots and the top's tfrac (hex), a DEBUG print
+                if let Some((f0, f1)) = std::env::var("PP18_SNAP").ok().and_then(|v| {
+                    let (a, b) = v.split_once(':')?;
+                    Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+                }) && (f0..=f1).contains(&self.ticks)
+                {
+                    let hx = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
+                    let sn = |s: &Option<sim::play::Snap>| s.as_ref().map(|s| format!("velM {} velW {} sthr {}", hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)));
+                    let top = self.player.body.stack.top().map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
+                    eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), top, self.tick_dt.unwrap_or(0.0).to_bits());
+                }
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
                 if let Some(d) = o.down_chars.clone() {
@@ -568,6 +643,17 @@ impl Play {
     /// (lane pworld8) func_00592CA0 on the player's pad (CleanupCamera): CPad::Flush(false) -- every button KEY_UP and
     /// `m_held` cleared, the sticks' `m_210`/`m_220` cleared and CPad::Tick(1/30) on the pad as it reads now (`raw`)
     /// -- then the buttons 9, 8, 6, 7 set KEY_UP (already). `m_click` (-3 each) has no consumer here.
+    /// (lane pplayer18) CSealCtrl::StopRumbler on the player's pad (PlayCamera, hud_missioncams.cpp): CPad::Tick(0) on
+    /// the pad as it reads now, then CInput::Flush -- every button KEY_UP (the next tick's states from up: a release
+    /// across it is not seen). CPad::Flush's stick fields are not modelled here (the controllers are off while the
+    /// film plays; its CleanupCamera's flush follows).
+    pub fn stop_rumbler(&mut self, raw: [u8; 4]) {
+        self.player.pad.tick(raw, 0.0);
+        self.prev = [false; 16];
+        // (the frame's CHUD::Tick after it reads the flushed pad: no cross rising)
+        self.cross_rising = false;
+    }
+
     pub fn pad_flush(&mut self, raw: [u8; 4]) {
         self.prev = [false; 16];
         self.player.pad.tick(raw, 1.0 / 30.0);

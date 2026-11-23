@@ -2612,6 +2612,31 @@ impl Free {
         }
     }
 
+    /// (lane pplayer18) CSealCtrlAi::SetAiEnabled(on, false) (seal_ai.cpp 0x574830; the films' PlayCamera and
+    /// CleanupCamera): every AI-driven SEAL's throttles let go (StopThrottles(false)); off, PushAiState(AI_STATE_SUSPENDED,
+    /// 1), the state's SetFlags(0x10 | 1, 0) -- no alarm -- and m_active, StateTick(0.0333); on, PopAiState(18) and
+    /// OrientParts (the body's parts: the host's). CAiGroup::EndCameras: no group camera here. Each body's host parts after
+    /// (`suspend_effects`), as SetSnoozing's.
+    pub fn set_ai_enabled(&mut self, on: bool, rand: &mut dyn FnMut() -> i32) {
+        let Some(c) = self.ai_consts else { return };
+        for i in 0..self.ctls.len() {
+            let top = on_top_of(&self.follow, i);
+            let bits = self.follow.followers.get(&i).map(|f| (f.stance, f.bit2));
+            let mtw = self.follow.mtw.get(&i).copied();
+            let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else { continue };
+            if on {
+                let _ = k.pop_suspended(&c, top);
+            } else if k.push_suspended(&c, top, bits, mtw).is_some() {
+                if let Some(x) = k.suspended.as_mut() {
+                    x.flags = 0x10 | 1;
+                    x.active = true;
+                }
+                k.suspended_tick(0.0333);
+            }
+            suspend_effects(k, &mut self.follow, i, rand);
+        }
+    }
+
     /// Lane aistate2's refusal: every controller that could be the pass's candidate (an awake AI outside the player's and
     /// the leader's bands, a dozing one beyond 200 of both) refused with `why`; the others go on (no candidate, no call).
     fn snooze_refuse(&mut self, player: [f32; 3], why: &str) {
@@ -3666,7 +3691,15 @@ impl crate::mzanim::Mission {
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
     pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, target: &dyn Fn(usize) -> Result<TargetView, String>) {
         if let Some(f) = self.free.as_mut() {
-            f.ai_enabled = self.film.as_ref().is_none_or(|m| m.ai_enabled);
+            let en = self.film.as_ref().is_none_or(|m| m.ai_enabled);
+            // (lane pplayer18) a film's SetAiEnabled (PlayCamera: false; CleanupCamera: true) on every AI SEAL
+            // OPT-IN (PP18_AI_ENABLE=1): pushed, 26 of m51's controllers refuse at the pop (func_005F6350(3): the script's
+            // stance saves) and 9 at their next PreTick (a suspended AI awake: not written) -- the AI's side to write first
+            if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").is_ok_and(|v| v == "1") {
+                let r = &mut self.ps.rand;
+                f.set_ai_enabled(en, &mut || r.next());
+            }
+            f.ai_enabled = en;
             let r = &mut self.ps.rand;
             f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, target, &mut || r.next());
         }
@@ -4150,6 +4183,9 @@ pub struct Film {
     pub cam_hold: Vec<bool>,
     /// func_00592CA0 due on the player's pad
     pub pad_flush: bool,
+    /// (lane pplayer18) PlayCamera's StopRumbler on the owner's controller (hud_missioncams.cpp): the pad ticked at dT 0,
+    /// then CInput::Flush (every button KEY_UP) -- the caller's
+    pub stop_rumbler: bool,
     /// PlayCamera's films played (the anim's name), skips, clean-ups, refusals by the game's rule
     pub played: Vec<String>,
     pub skips: usize,
@@ -4177,6 +4213,7 @@ impl Default for Film {
             pause_for_frame: 0,
             cam_hold: vec![],
             pad_flush: false,
+            stop_rumbler: false,
             played: vec![],
             skips: 0,
             cleanups: 0,
@@ -4246,6 +4283,7 @@ impl Film {
         self.cam_hold.push(true);
         self.last_menu = self.menu;
         self.menu = 5;
+        self.stop_rumbler = true;
     }
 
     /// HudTick while a camera plays (`running`: its anim still on the scheduler): `Some(true)` the anim to be stopped
