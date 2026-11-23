@@ -2282,6 +2282,11 @@ impl Free {
                                 }
                                 fo.bit2 = Some(bit2);
                             }
+                            // (lane aibody16) the follow uncovered: CAiSFollow::OnSignal(3)'s host part (after func_005F6350(3))
+                            suspend_effects(k, &mut self.follow, i, rand);
+                            if let Some(e) = &k.refused {
+                                return Err(e.clone());
+                            }
                         } else {
                             k.sshotat = Some(st);
                             k.stack_timer += dt;
@@ -2350,12 +2355,20 @@ impl Free {
                             Some(cv)
                         } else if let Some(cv) = k.rush_covered.as_mut().filter(|cv| cv.stance.is_none()) {
                             Some(cv)
+                        } else if let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) {
+                            Some(cv)
                         } else {
                             k.script.as_mut().and_then(|sc| sc.covered.as_mut()).filter(|cv| cv.stance.is_none())
                         };
                         if let Some(cv) = cv {
                             cv.stance = bits.map(|b| b.0);
                             cv.bit2 = bits.and_then(|b| b.1);
+                        }
+                        // (lane aibody16) a follow covered: CAiSFollow::OnSignal(2)'s host part at once (the path flag, the
+                        // collision, bit 2)
+                        suspend_effects(k, &mut self.follow, i, rand);
+                        if let Some(e) = &k.refused {
+                            return Err(e.clone());
                         }
                         let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
                         let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand, order: None };

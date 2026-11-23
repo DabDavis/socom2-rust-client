@@ -54,6 +54,8 @@ pub struct Weapon {
     /// optimal range (the constructor's 50 .. 1000; `optimal_range`'s two reals only when the first is below the
     /// second) and `hard_min` (the tag present) -- CAiWepHint::GetWeaponAccuracy's.
     pub ai_range: (f32, f32, bool),
+    /// (lane aibody16) Sound_Radius as read (0 without it: zwep_reader.cpp), unscaled
+    pub sound_radius: f32,
     /// `IconTextureName` ("NOT FOUND" absent; lane hud): the texture the weapon list's Hookup
     /// looks up (`m_icon` only when a loaded library has it) -- the HUD's item icon.
     pub icon: Option<Vec<u8>>,
@@ -270,6 +272,7 @@ impl Weapons {
                     reload_after_shot: rdr::findtag(e, b"ReloadAfterShot").is_some(),
                     recoil_pct: real(b"RecoilPct", 0.0),
                     max_range: real(b"Maximum_Range", 0.0),
+                    sound_radius: real(b"Sound_Radius", 0.0),
                     ai_range: {
                         let mut r = (50.0f32, 1000.0f32, false);
                         if let Some(a) = rdr::findtag(e, b"ai_params").and_then(|f| f.value()) {

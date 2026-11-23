@@ -1016,6 +1016,18 @@ impl Ctl {
                 self.effects.push(Effect::StackSignal(2));
                 self.own_signal_goal(2);
             }
+            // (lane aibody16) the follow covered by the shot-at push (Road4 behind Road3): func_005F6350(2)'s saves (the
+            // stance and bit 2 the caller's, from the host), the own part, CAiSFollow::OnSignal(2) (seal_aifollow.cpp):
+            // SetAiMode(1) -- AiStateIs(FOLLOW) still: 6 --, the host's path flag, SetDoAiMapCollide(true) and SetAiBit2's
+            // part ([`Effect::FollowSignal`]`(2)`, the caller's to apply at once); its m_master = 0 makes the next
+            // CheckMaster's UpdatePhase(0), which OnSignal(3)'s own UpdatePhase(0) has done before it
+            Some(stack::FOLLOW) if state == stack::SHOTAT => {
+                self.follow_covered = Some(Covered { stance: None, bit2: None, mode: self.mode, speed: self.speed });
+                self.effects.push(Effect::StackSignal(2));
+                self.own_signal_goal(2);
+                self.set_ai_mode(c, 1, on_top);
+                self.effects.push(Effect::FollowSignal(2));
+            }
             Some(t) => {
                 self.refuse(format!("CAiStateStack::Push: SIGNAL_2 to state {t} (its OnSignal not written)"));
                 return None;
@@ -1583,6 +1595,39 @@ impl Ctl {
                         crate::goal::clear_goal(&mut self.goal, 0);
                     }
                     self.splan = self.covered_plan.take();
+                    if let Some(st) = self.stack.as_mut() {
+                        st.update(false);
+                    }
+                    Ok((stance, bit2))
+                })();
+                match r {
+                    Ok(x) => match &self.refused {
+                        Some(e) => Err(e.clone()),
+                        None => Ok(Some(x)),
+                    },
+                    Err(e) => {
+                        self.refuse(e.clone());
+                        Err(e)
+                    }
+                }
+            }
+            // (lane aibody16) the follow the shot-at state covered: func_005F6350(3) from SIGNAL_2's saves (the stance and
+            // bit 2 handed back, SetAiMode(mode), func_00570F90(speed)), the own part, CAiSFollow::OnSignal(3): SetAiMode(6),
+            // the host's path flag, UpdatePhase(0) and SetDoAiMapCollide(false) ([`Effect::FollowSignal`]`(3)`)
+            Some(crate::stack::FOLLOW) if self.follow_covered.is_some() => {
+                let r = (|| -> Result<(i32, bool), String> {
+                    let cov = self.follow_covered.take().ok_or("func_005F6350(3): the follow's saves not kept")?;
+                    let (Some(stance), Some(bit2)) = (cov.stance, cov.bit2) else {
+                        return Err("func_005F6350(3): the stance and bit 2 saved not known (the host's stance words at the push)".into());
+                    };
+                    self.set_ai_mode(c, cov.mode, top);
+                    if !self.speed_factor(c, cov.speed) {
+                        return Err("func_00570F90: data_0066AD00 / data_00650020 not read".into());
+                    }
+                    self.effects.push(Effect::StackSignal(3));
+                    self.own_signal_goal(3);
+                    self.set_ai_mode(c, 6, top);
+                    self.effects.push(Effect::FollowSignal(3));
                     if let Some(st) = self.stack.as_mut() {
                         st.update(false);
                     }
