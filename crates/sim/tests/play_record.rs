@@ -1146,6 +1146,14 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
                 aim_point: if std::env::var("PLAY_CAM_AIMNOW").is_ok_and(|v| v == "1") { p.aim.point } else { aim_before },
                 fp_no_pullback: p.fp_no_pullback(st.cx),
             });
+            if std::env::var("PP19_TOP").is_ok_and(|v| v == "1") {
+                println!("[pp19] top {n0} {:?}", p.body.stack.top().map(|t| (t.anim_type, t.tfrac)));
+            }
+            if let (Some(k), Some(fl)) = (std::env::var("PP19_FL").ok().and_then(|v| v.parse::<usize>().ok()), fl.as_ref())
+                && k == n0 as usize
+            {
+                println!("[pp19] fl {fl:?} cam {:?}", (c.mode, c.matrix));
+            }
             match fl {
                 None => cam_refused = Some((n, "no skeleton root")),
                 Some(fl) => {

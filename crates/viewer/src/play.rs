@@ -33,6 +33,9 @@ mod btn {
 /// defaults, read by nothing here).
 const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
 
+/// (lane pplayer19) `--pad-rec`'s frame being played (the debug prints' key).
+pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 pub struct Play {
     /// (lane aibody5) zVid.frameNumber at the seed record's start frame: the run's frame parity (EventTick's alternate
     /// return reads `(frameNumber ^ id) & 1`) -- a run parameter as the seed's rand is
@@ -88,6 +91,16 @@ pub struct Play {
     /// The casts made (SetAimPointW calls by CheckDIShoot) and the last reticle point.
     pub casts: u64,
     pub reticle: Option<[f32; 3]>,
+    /// (lane pplayer19) `--pad-rec`: the record's CheckDIShoot camera this frame (its Ac line: eye, matrix, mid plane,
+    /// `_AutoAim`, reticule) and, with `rec_feed` (PADREC_AIM=1), the cast run from it in place of this side's camera
+    pub rec_cam: Option<([f32; 3], [f32; 16], f32, bool, i32)>,
+    pub rec_feed: bool,
+    /// (lane pplayer19) `--pad-rec`: the record's PickVariant draws for the player's PreTick and Tick this frame (its
+    /// `Vb`/`V` brackets), checked pick by pick -- the viewer's stream is not the record's there (the overlay's 4,096
+    /// a frame and the particles' draws are not run in a live bench); PADREC_DRAWS=0: the live stream's
+    pub rec_draws: Option<[sim::machine::Draws; 2]>,
+    /// (lane pplayer19) this tick's cast as run: the eye, matrix and mid plane handed CheckDIShoot and its SetAimPointW points
+    pub cast_seen: Option<([f32; 3], [f32; 16], f32, Vec<Option<[f32; 3]>>)>,
     /// (lane pplayer10) The pause menu (`sim::pause`: CZPauseTest -- START opens it, the world stops)
     /// and the options its lines toggle (from the image's: the DEPLOY path stores none).
     pub pause: sim::pause::Pause,
@@ -250,7 +263,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -264,7 +277,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -351,6 +364,9 @@ impl Play {
                 }
             }
             let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, tdt);
+            if let Some(d) = self.rec_draws.take() {
+                inp.draws = Some(d);
+            }
             inp.options = Some((self.opts.pitch_factor, sim::play::IMAGE_OPTIONS.1));
             // (lane pworld8) the controllers' switch (a mission film's SetEnabled(false))
             inp.ticks = self.ctrl_switch;
@@ -494,6 +510,10 @@ impl Play {
     fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
         match r {
             Ok(o) => {
+                // (lane pplayer19) a record's PickVariant draws (`--pad-rec`) not met as the port made them
+                if let Some(d) = o.draws_diff.as_ref() {
+                    eprintln!("[padrec] tick {}: the player's PickVariant against the record's: {d}", self.ticks);
+                }
                 // (lane pplayer18) PP18_SNAP=FROM:TO: the tick's a / b snapshots and the top's tfrac (hex), a DEBUG print
                 if let Some((f0, f1)) = std::env::var("PP18_SNAP").ok().and_then(|v| {
                     let (a, b) = v.split_once(':')?;
@@ -572,8 +592,13 @@ impl Play {
                 // (0x200) -- the same STAND-IN as m_targetSum: none seen (the AI's sense not computed),
                 // so it answers none (no record's target list ever holds a seen target either)
                 let assist = sim::shoot::assist(&sim::shoot::AssistCam { w2screen: [0.0; 16], mat: m, fog_near: 0.0, fog_far: 0.0 }, &[], 0, false, None, None).map(|t| Some(t.1));
-                let sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: Some(assist.flatten()) };
-                self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)
+                let mut sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: Some(assist.flatten()) };
+                if let (true, Some((f, mat, mid, aa, ret))) = (self.rec_feed, self.rec_cam) {
+                    (sc.from, sc.mat, sc.mid_plane, sc.auto_aim, sc.reticule) = (f, mat, mid, aa, ret);
+                }
+                let o = self.player.check_di_shoot(&st, &mut col, &mut self.vu0, &lim, &sc)?;
+                self.cast_seen = Some((sc.from, sc.mat, sc.mid_plane, o.calls.iter().map(|c| c.pt).collect()));
+                Ok(o)
             })();
             match cast {
                 Ok(o) => {
@@ -778,6 +803,11 @@ impl Play {
         // (lane pplayer8) FTSTick's view change (the zoom's last tick set the view), the camera, then
         // CameraZoom::Tick on the player's zoom state; a transition's aim pitch written back (the
         // controller's m_130, RotateHead)
+        if let Some(k) = std::env::var("PP19_FL").ok().and_then(|v| v.parse::<u64>().ok())
+            && PADREC_FRAME.load(std::sync::atomic::Ordering::Relaxed) == k
+        {
+            eprintln!("[pp19] fl {f:?} cam {:?}", (cam.mode, cam.matrix));
+        }
         cam.fts_tick(&f.node);
         let mut col = sim::collide::Collide::new(world, assets);
         let mut w = sim::camera::CollideWorld { col: &mut col, vu0: b };

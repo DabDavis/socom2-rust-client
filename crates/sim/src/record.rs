@@ -502,7 +502,7 @@ pub enum ShootLine {
     Exit { blocked: bool, autoaimed: bool, last: Option<HitLine>, action: Option<HitLine> },
 }
 
-fn shoot_line(kind: char, t: &[&str]) -> Option<ShootLine> {
+pub fn shoot_line(kind: char, t: &[&str]) -> Option<ShootLine> {
     let f = |i: usize| hexf(t.get(i)?);
     let v3 = |i: usize| Some([f(i)?, f(i + 1)?, f(i + 2)?]);
     let word = |i: usize| t.get(i).copied();
@@ -638,7 +638,7 @@ fn aim_state(t: &[&str], i: &mut usize) -> Option<AimState> {
     })
 }
 
-fn aim_line(kind: char, t: &[&str]) -> Option<AimLine> {
+pub fn aim_line(kind: char, t: &[&str]) -> Option<AimLine> {
     let mut l = AimLine {
         kind,
         ..Default::default()

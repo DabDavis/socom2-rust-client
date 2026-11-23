@@ -20,6 +20,17 @@ pub struct Frame {
     pub thr: Option<[u32; 4]>,
     /// (lane pplayer18) PADREC_SEAL=ID (the record's id: census + 2): that SEAL's place and quat after the frame
     pub other: Option<([u32; 3], [u32; 4])>,
+    /// (lane pplayer19) the camera's CheckDIShoot entry this frame (`[sim] Ac`: its eye, matrix, mid plane, `_AutoAim`,
+    /// the reticule) and the SetAimPointW calls after the player's `e` line (`[sim] Ap`: the point, normal, keep)
+    pub cam: Option<sim::record::ShootLine>,
+    pub aps: Vec<(Option<[f32; 3]>, Option<[f32; 3]>, bool)>,
+    /// the `[sim] e` lines seen this frame (the Ap lines after the last are the camera's)
+    pub e_seen: bool,
+    /// (lane pplayer19) the player's top blend after its Tick (the `e` line's `top`: the anim type, its tfrac's bits)
+    pub top: Option<(i32, u32)>,
+    /// (lane pplayer19) the player's PickVariant calls (`[sim] Vb` .. `[sim] V kind result`, the `[rand]` draws between),
+    /// each with the phase lines seen before it (0 PreTick, 1 Tick)
+    pub variants: Vec<sim::record::Variant>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -31,6 +42,19 @@ pub struct PadRec {
     pub frame0: u32,
     pub hits: Vec<Hit>,
     pending_thr: Option<[u32; 4]>,
+    /// (lane pplayer19) the frame's a..Ap lines precede its I line (the port prints the pad's read at the frame's end)
+    pending: Pending,
+}
+
+#[derive(Default)]
+struct Pending {
+    cam: Option<sim::record::ShootLine>,
+    aps: Vec<(Option<[f32; 3]>, Option<[f32; 3]>, bool)>,
+    e_seen: bool,
+    top: Option<(i32, u32)>,
+    variants: Vec<sim::record::Variant>,
+    phase: usize,
+    vb: Option<Vec<i32>>,
 }
 
 fn hexf(s: &str) -> Option<f32> {
@@ -41,7 +65,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], pending_thr: None };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], pending_thr: None, pending: Pending::default() };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -55,6 +79,7 @@ impl PadRec {
             let l = String::from_utf8_lossy(&buf);
             let l = l.trim_end_matches(['\n', '\r']);
             if let Some(x) = l.strip_prefix("[sim] F ") {
+                pr.pending = Pending::default();
                 let t: Vec<&str> = x.split_whitespace().collect();
                 frame = t.first().and_then(|v| v.parse().ok()).unwrap_or(0);
                 dt = t.get(2).and_then(|v| hexf(v)).unwrap_or(f32::NAN);
@@ -75,7 +100,11 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![] });
+                let p = std::mem::take(&mut pr.pending);
+                if let Some(f) = pr.frames.last_mut() {
+                    (f.cam, f.aps, f.e_seen, f.top, f.variants) = (p.cam, p.aps, p.e_seen, p.top, p.variants);
+                }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
                 let t: Vec<&str> = x.split_whitespace().collect();
@@ -98,7 +127,40 @@ impl PadRec {
                     f.vel = at("velW").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?]));
                     f.quat = at("quat").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?, h(i, 4)?]));
                 }
+            } else if l == "[sim] Vb" {
+                pr.pending.vb = Some(vec![]);
+            } else if let Some(x) = l.strip_prefix("[rand] ")
+                && let Some(v) = pr.pending.vb.as_mut()
+            {
+                if let Some(r) = x.split(' ').nth(1).and_then(|r| r.parse().ok()) {
+                    v.push(r);
+                }
+            } else if let Some(x) = l.strip_prefix("[sim] V ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                if let (Some(rand), Some(kind), Some(result)) = (pr.pending.vb.take(), t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok())) {
+                    let phase = pr.pending.phase;
+                    pr.pending.variants.push(sim::record::Variant { phase, rand, kind, result });
+                }
+            } else if let Some(x) = l.strip_prefix("[sim] e ") {
+                pr.pending.phase += 1;
+                let f = &mut pr.pending;
+                f.e_seen = true;
+                let t: Vec<&str> = x.split_whitespace().collect();
+                f.top = t.iter().position(|w| *w == "top").and_then(|i| Some((t.get(i + 1)?.parse().ok()?, hexf(t.get(i + 3)?)?.to_bits())));
+            } else if let Some(x) = l.strip_prefix("[sim] Ac ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                pr.pending.cam = sim::record::shoot_line('c', &t);
+            } else if let Some(x) = l.strip_prefix("[sim] Ap ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                if pr.pending.e_seen
+                    && let Some(a) = sim::record::aim_line('p', &t)
+                {
+                    pr.pending.aps.push((a.pt, a.norm, a.keep));
+                }
+            } else if l.starts_with("[sim] b ") || l.starts_with("[sim] c ") || l.starts_with("[sim] d ") {
+                pr.pending.phase += 1;
             } else if let Some(x) = l.strip_prefix("[sim] a ") {
+                pr.pending.phase += 1;
                 // (the player's: the frame's first a line, the I line after it)
                 let t: Vec<&str> = x.split_whitespace().collect();
                 if let Some(i) = t.iter().position(|w| *w == "thr") {
