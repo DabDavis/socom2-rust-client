@@ -615,10 +615,20 @@ impl Scene {
         self.hear.player_foot = p.foot[1].filter(|(t, _)| *t == p.ticks).map(|(_, x)| x);
         // (lane aibody15) each driven AI body's the same (its own last tick's PrePostTick reading)
         self.hear.ai_foot = self.followers.iter().filter(|x| x.refused.is_none()).filter_map(|x| Some((x.idx, x.play.foot[1].filter(|(t, _)| *t == x.play.ticks)?.1))).collect();
-        let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
+        // (lane aibody17, lane loop's finding) CHUD::PauseGame -- the pause menu, a pop-up, CCoreState's fade: the
+        // scheduler does not run, so no entity's PreTickAll either -- the target lists, the AIs' sensing and hearing
+        // pass (SensorChance's draws on the game's stream), UpdateLODFlags; they had run on every paused frame. The
+        // state the frame starts in, as the step's tick reads it (`Play::step_with`: a paused tick runs the menus only)
+        let paused0 = p.paused();
+        let seen = if paused0 { None } else { self.collide_seen(&mut p.player, p.child, &p.setup.mats) };
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
-            self.lod_frame(p);
+            if paused0 {
+                // the paused frames still render (the world behind the menu): the next tick reads the last of them
+                self.lod.renders = Some(self.pipe.renders);
+            } else {
+                self.lod_frame(p);
+            }
         }
         // (lane sense4) the player's m_targetSum, computed while no enemy came within its sight range (`tlist.rs`)
         p.target_sum_live = Some(self.player_target_sum(p));
