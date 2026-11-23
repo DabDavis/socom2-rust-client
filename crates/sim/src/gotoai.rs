@@ -471,7 +471,7 @@ pub fn mode3(
         }
     }
     if trace() {
-        eprintln!("[ag] {} mode3: here {here:?} path {} state {} goal {goal:?} thr {:?} alerted {}", al.me, f.path.points.len(), f.path.state, f.thr, after.alerted);
+        eprintln!("[ag] {} mode3: here {here:?} path {} state {} goal {goal:?} thr {:?} alerted {} pos {:?} leg {:?} -> {:?} tol {}", al.me, f.path.points.len(), f.path.state, f.thr, after.alerted, body.pos, f.leg.leg_from, f.leg.leg_to, f.leg.path_tolerance);
     }
     let out = finish(c, maps, f, body, al, i, if after.alerted { 4 } else { 3 }, goal, fudge, fudge_w.unwrap_or([0.0; 3]), dt)?;
     Ok((out, after))
