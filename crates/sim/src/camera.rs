@@ -766,6 +766,16 @@ impl Camera {
         }
     }
 
+    /// (lane loop) The mode [`Camera::fts_tick`] leaves this frame (the view the zoom's last tick set): whether the
+    /// tether -- and so GetTetherCamPoints' death camera -- runs.
+    pub fn mode_after_fts(&self) -> u8 {
+        if self.ctrl_view != self.save_view {
+            if self.ctrl_view == VIEW_FIRST { MODE_FP } else { MODE_TETHER }
+        } else {
+            self.mode
+        }
+    }
+
     /// GetFirstPersonCamPos (the camera on the SEAL it follows): the skeleton root's place, then --
     /// not prone -- lifted 4.4 and pulled 2.5 back unless `fp_no_pullback`; prone, lifted by the
     /// camera matrix's [2][1] and scaled by `m_1344`; moved aside by the peek.
@@ -948,57 +958,60 @@ impl Camera {
             down = z.state < z.prev;
         }
         let zm = &mut self.zoom;
-        if !alive {
-            zm.goal = 1.0;
-            zm.goal_hit = true;
-            zm.increment = 1e8;
-            return;
-        }
-        self.lens_zoom.push((up || down, z.state));
-        let range = z.range;
-        // HandleNewZoom's lens block on a change (also when no lens effect plays nor is held: the
-        // lens effects' anims are not modelled, and re-run on the same state it adds the same --
-        // SeeFarther(false) puts the kept bases back before the state's SeeFarther(true) takes them):
-        // the sight pushed out by the state's factor -- night vision (3), the binoculars (4), a
-        // weapon's zoom (5-12) -- else the bases (0). The thermal view's and the other lens effects,
-        // the kit's NVG/binoculars switches and reticule: not modelled (the HUD's and the renderer's)
-        if up || down {
-            let f = self.see_factors;
-            self.see_farther = match z.state {
-                3 => f.map(|f| f.nvg),
-                4 => f.map(|f| f.binocs),
-                5..=12 => f.map(|f| f.weapzoom),
-                _ => Some(0.0),
-            };
-            if self.lens_hold == 0 {
-                self.see_note = self.see_farther;
-            }
-        }
-        if up {
-            // HandleZoomIn(range, 0)
-            if zm.goal == 1.0 && range == 1.0 {
-                if !zm.iszoom && zm.current == 1.0 {
-                    zm.oldview = self.ctrl_view;
-                    self.ctrl_view = VIEW_THIRD;
-                }
-            } else if range != 0.0 {
-                zm.goal = range;
+        // HandleNewZoom (its own return on a dead SEAL: Tick's step and OnGoal still run -- thezoom.cpp)
+        'handle: {
+            if !alive {
+                zm.goal = 1.0;
                 zm.goal_hit = true;
-                zm.increment = 3.0 * range;
-                if !zm.iszoom && zm.current == 1.0 {
-                    zm.iszoom = true;
-                    zm.oldview = self.ctrl_view;
-                    self.ctrl_view = VIEW_FIRST;
+                zm.increment = 1e8;
+                break 'handle;
+            }
+            self.lens_zoom.push((up || down, z.state));
+            let range = z.range;
+            // HandleNewZoom's lens block on a change (also when no lens effect plays nor is held: the
+            // lens effects' anims are not modelled, and re-run on the same state it adds the same --
+            // SeeFarther(false) puts the kept bases back before the state's SeeFarther(true) takes them):
+            // the sight pushed out by the state's factor -- night vision (3), the binoculars (4), a
+            // weapon's zoom (5-12) -- else the bases (0). The thermal view's and the other lens effects,
+            // the kit's NVG/binoculars switches and reticule: not modelled (the HUD's and the renderer's)
+            if up || down {
+                let f = self.see_factors;
+                self.see_farther = match z.state {
+                    3 => f.map(|f| f.nvg),
+                    4 => f.map(|f| f.binocs),
+                    5..=12 => f.map(|f| f.weapzoom),
+                    _ => Some(0.0),
+                };
+                if self.lens_hold == 0 {
+                    self.see_note = self.see_farther;
                 }
             }
-        } else if down && zm.goal != 1.0 {
-            let mut rate = 3.0 * zm.goal;
-            if zm.increment > rate {
-                rate = zm.increment;
+            if up {
+                // HandleZoomIn(range, 0)
+                if zm.goal == 1.0 && range == 1.0 {
+                    if !zm.iszoom && zm.current == 1.0 {
+                        zm.oldview = self.ctrl_view;
+                        self.ctrl_view = VIEW_THIRD;
+                    }
+                } else if range != 0.0 {
+                    zm.goal = range;
+                    zm.goal_hit = true;
+                    zm.increment = 3.0 * range;
+                    if !zm.iszoom && zm.current == 1.0 {
+                        zm.iszoom = true;
+                        zm.oldview = self.ctrl_view;
+                        self.ctrl_view = VIEW_FIRST;
+                    }
+                }
+            } else if down && zm.goal != 1.0 {
+                let mut rate = 3.0 * zm.goal;
+                if zm.increment > rate {
+                    rate = zm.increment;
+                }
+                zm.increment = rate;
+                zm.goal = if range == 0.0 { 1.0 } else { range };
+                zm.goal_hit = true;
             }
-            zm.increment = rate;
-            zm.goal = if range == 0.0 { 1.0 } else { range };
-            zm.goal_hit = true;
         }
         if zm.goal == zm.current && zm.goal_hit {
             // OnGoal
@@ -1059,9 +1072,10 @@ impl Camera {
         if dying && dead.is_none() {
             return Err("the death camera (the player's state 8): no GetDeadCamPoints given");
         }
-        if dying && self.mode != MODE_TETHER {
-            return Err("the death camera in a mode but the tether: not written");
-        }
+        // (lane loop) the death camera is the tether's alone (GetTetherCamPoints: SetDeathState(1), GetDeadCamPoints and
+        // its UpdateDeathCamState): a player down in first person -- zoomed, a scope -- keeps APFirstPersonCam, untouched,
+        // until CameraZoom's dead arm (goal 1 at 1e8 a second: OnGoal's third-person view) has FTSTick put the tether up
+        // (the caller holds the death camera's state machine until then: `mode_after_fts`); the other modes refuse below
         let goal = if f.state == 8 || f.state == 2 {
             0.0
         } else if f.desired_peek == -1 {

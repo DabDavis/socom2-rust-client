@@ -108,6 +108,16 @@ pub struct Play {
     pub hud_flashes: Vec<[f32; 4]>,
     pub end_fade: sim::endfade::EndFade,
     pub end_mission: bool,
+    /// (lane loop) CMission's m_state (1 running, 4 aborted), the `mission_abort` valve the pause menu's yes set
+    /// (main.rs writes it into the mission's valves), `nofade` (the valve's value 1, main.rs's), CCoreState's fade
+    /// (`m_c8`: 1 s while running) and its EndMission (the mission no longer running and the fade out: main.rs ends it)
+    pub mission_state: u8,
+    pub abort_valve: Option<u16>,
+    pub nofade: bool,
+    pub core_fade: f32,
+    pub core_end: bool,
+    /// (lane loop) EndMission with `mission_abort` at 2: CExitState::Init's theGame.Pop(1) -- no exit screen.
+    pub exit_popped: bool,
     /// (lane ai31) CExitState::Init's numbers at EndMission (`sim::sealstats::exit_stats` over the live counters):
     /// the UI variables, the career, whether the mission succeeded -- the exit screen's (the window's switch)
     pub exit: Option<(sim::sealstats::ExitOut, sim::sealstats::Career, bool)>,
@@ -170,6 +180,13 @@ impl Pad {
         d[btn::R1] = held(K::Space);
         d[btn::CIRCLE] = held(K::KeyR);
         d[btn::START] = held(K::F1);
+        // (lane loop) the d-pad and the cross as the front end's keys (the arrows, Enter): the pause menu's lines,
+        // its yes/no panel, the zoom (UP/DOWN), the pop-ups
+        d[4] = held(K::ArrowUp);
+        d[5] = held(K::ArrowDown);
+        d[3] = held(K::ArrowLeft);
+        d[2] = held(K::ArrowRight);
+        d[btn::CROSS] = held(K::Enter) || held(K::NumpadEnter);
         // lane pplayer2: the hot swaps (L1 the rifle, L2 the pistol)
         d[btn::L1] = held(K::Digit1);
         d[btn::L2] = held(K::Digit2);
@@ -219,7 +236,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -233,7 +250,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -263,6 +280,18 @@ impl Play {
         while self.acc >= 1.0 / 60.0 {
             self.acc -= 1.0 / 60.0;
             let last = self.acc < 1.0 / 60.0;
+            // (lane loop) CCoreState::Tick: the mission not running (offline, no hold -- the death camera's m_fc bit:
+            // the abort's state change only here) fades the screen m_c0 (1 s) and then EndMission; nothing else
+            // ticks (no input, no tasks, no HUD)
+            if self.mission_state != 1 {
+                self.core_fade -= 1.0 / 60.0;
+                if self.core_fade < 0.0 && !self.core_end {
+                    eprintln!("[play] tick {}: the core state's fade out: EndMission (the mission aborted, valve {:?})", self.ticks, self.abort_valve);
+                    self.core_end = true;
+                }
+                continue;
+            }
+            self.core_fade = 1.0;
             let cx = self.setup.ctx();
             let st = self.setup.statics(&cx);
             let mut col = sim::collide::Collide::new(world, assets);
@@ -289,6 +318,20 @@ impl Play {
                 Self::pause_tick(&mut self.pause, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
                 Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, &mut state);
                 continue;
+            }
+            // (lane loop) the scheduler's CMission::Tick on the outcome valves: the abort's (the pause menu's yes, set
+            // in its HUD tick, read by the next tick's task) -- OnMissionComplete(MISSION_ABORTED) offline: the state
+            // 4, and with `nofade` at 1 EndMission at once (else CCoreState's fade). The other valves (complete,
+            // failure, timeout: the scripts') are not read here
+            if let Some(v) = self.pause.abort.take() {
+                self.abort_valve = Some(v);
+            }
+            if self.mission_state == 1 && self.abort_valve.is_some_and(|v| v != 0) {
+                self.mission_state = 4;
+                eprintln!("[play] tick {}: CMission::Tick: mission_abort {:?} -- OnMissionComplete(MISSION_ABORTED)", self.ticks, self.abort_valve);
+                if self.nofade {
+                    self.core_end = true;
+                }
             }
             let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, 1.0 / 60.0);
             inp.options = Some((self.opts.pitch_factor, sim::play::IMAGE_OPTIONS.1));
@@ -463,7 +506,8 @@ impl Play {
 
     /// (lane pworld10) CHUD::PauseGame: the pause menu or a message pop-up up (both set the menu state 3).
     pub fn paused(&self) -> bool {
-        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some())
+        // (lane loop) and CCoreState's fade (the mission no longer running): no tasks at all
+        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some()) || self.mission_state != 1
     }
 
     /// (lane pworld10) hudTickScorePopup's pop-up part (CHUD::Tick's last call, after the pause menu's).
@@ -541,6 +585,29 @@ impl Play {
     /// (lane pplayer8) The game camera's mode and zoom (`None` when not run).
     pub fn cam_mode(&self) -> Option<(u8, f32)> {
         self.cam.as_ref().map(|c| (c.0.mode, c.0.zoom.current))
+    }
+
+    /// (lane loop) Whether this frame's camera tick runs the tether (GetTetherCamPoints: the death camera's
+    /// SetDeathState and UpdateDeathCamState are its): not while first person stays up (no camera: yes).
+    /// (lane loop) CZSealBody::OnDeath for the local player, its parts this side keeps: CEntity::OnDeath's m_isAlive
+    /// cleared; m_iszooming cleared, SetCurZoomState(0) (which sets it again: the player), appCamera->SetZoom(1). Not
+    /// modelled (said): the kit's lens effects / NVG / binoculars, SeeFarther(false), SetLensFx(1), the heartbeats, the
+    /// rumble, the weapon timer, the headset, the unit's DEATH message and the cry (CSealCtrl::OnDeath), RefreshTeamValves.
+    pub fn on_death(&mut self) {
+        self.player.body.alive = false;
+        self.player.zoom.iszooming = false;
+        self.player.zoom.set_none(true);
+        if let Some(c) = self.cam.as_mut() {
+            c.0.zoom.aspect = c.0.zoom.vid_aspect;
+        }
+    }
+
+    pub fn cam_dbg(&self) -> String {
+        self.cam.as_ref().map_or("no camera".into(), |c| format!("mode {} last {} view {} save {} zoom {:?} alive {}", c.0.mode, c.0.last_mode, c.0.ctrl_view, c.0.save_view, c.0.zoom, self.player.body.alive))
+    }
+
+    pub fn death_cam_runs(&self) -> bool {
+        self.cam.as_ref().is_none_or(|c| c.0.mode_after_fts() == sim::camera::MODE_TETHER)
     }
 
     pub fn game_camera(&self) -> Option<[f32; 16]> {

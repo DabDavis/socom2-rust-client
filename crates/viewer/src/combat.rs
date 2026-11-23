@@ -118,6 +118,8 @@ pub struct Combat {
     pub refused: std::collections::BTreeMap<String, usize>,
     /// (lane combat4) the player's free-walk index when its body is among the victims (entity id 2).
     pub player: Option<usize>,
+    /// (lane loop) CB_PLAYER_WEAK's one application
+    pub weak_done: bool,
     /// (lane combat4) the player's non-fatal damaging hits not yet given their flinch (UpdateHealth's location).
     pub player_flinches: Vec<usize>,
     /// (lane combat4) the player killed: OnDeath's valve shut (`Mission::kill`), the rest refused (the death
@@ -197,6 +199,7 @@ impl Combat {
         let player_idx = seals.iter().position(|s| s.player).filter(|&i| victims[i].is_some());
         eprintln!("[combat] the player as a target: {player_idx:?}");
         Combat {
+            weak_done: false,
             victims,
             hit: Default::default(),
             weapons: Default::default(),
@@ -518,6 +521,16 @@ impl Combat {
                     max_range: k.max_range,
                     detonated: false,
                 };
+                // (lane loop) CB_PLAYER_WEAK=1 -- a harness switch, NOT the game (the port's PLAT_CB_PLAYER_WEAK, record
+                // cb-die-1's): at the player's first hit, before it, its armour zeroed and its six values halved
+                if Some(i) == self.player && std::env::var("CB_PLAYER_WEAK").is_ok_and(|v| v == "1") && !self.weak_done {
+                    self.weak_done = true;
+                    v.health.armor = [0.0; 6];
+                    for x in v.health.ffc.iter_mut() {
+                        *x *= 0.5;
+                    }
+                    eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
+                }
                 let alive = v.health.alive;
                 match damage::on_weapon_hit(v, &shot, Some(&h.node), self.key) {
                     Ok(o) => {
@@ -580,7 +593,7 @@ impl Combat {
                             self.death_cam = Some(dc);
                             self.killer = o.killed_by;
                             self.killer_idx = own;
-                            self.refuse("the player's death: the HUD's flashes and pipe blends, OnDeath's local-player arm: not written");
+                            self.refuse("the player's death: OnDeath's local-player arm past main.rs's (the lens effects, heartbeats, rumble, headset, unit message, cry): not written");
                             continue;
                         }
                         if alive && !v.health.alive {

@@ -778,6 +778,11 @@ impl Scene {
         // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
         let death_k = sim::deathcam::DeathK::read(&|a| self.ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
+            // (lane loop) SetHealth's OnDeath on the player (its local arm: the zoom put back, m_isAlive cleared)
+            if cb.player_dead && p.player.body.alive {
+                p.on_death();
+                eprintln!("[combat] the player's OnDeath: m_isAlive cleared, the zoom state 0, SetZoom(1) (its lens effects, heartbeats, rumble, headset, unit message, cry: not modelled)");
+            }
             if let (Some(w), Some(da)) = (cb.player_death.take(), cb.death_anims.as_ref()) {
                 let cx = p.setup.ctx();
                 let b = &mut p.player.body;
@@ -799,6 +804,34 @@ impl Scene {
                     Err(e) => eprintln!("[combat] the player: the fall refused: {e}"),
                 }
             }
+            // (lane loop) the pause menu's abort: its valve written into the mission's (the scripts and the exit screen
+            // read it), `nofade` read; CCoreState's EndMission once its fade is out -- CExitState::Init on the mission
+            // state 4 (MISSION_ABORTED), or with the valve at 2 theGame.Pop(1): no exit screen
+            p.nofade = mz.z.valve_by_name(b"nofade").is_some_and(|v| mz.z.valves[v].value == 1);
+            // (CMission::Init's Create("mission_abort", VALVE_PERM): made here when the mission's walk has none -- its
+            // place in the valve list the only difference)
+            if let Some(v) = p.abort_valve {
+                let i = mz.z.valve_create(b"mission_abort", 1);
+                if mz.z.valves[i].value != v {
+                    mz.z.set_valve(i, v as i32);
+                    eprintln!("[combat] the pause menu's yes: mission_abort {v}");
+                }
+            }
+            if p.core_end && !p.end_mission {
+                p.end_mission = true;
+                if p.abort_valve == Some(2) {
+                    eprintln!("[combat] EndMission (the restart, valve 2): CExitState::Init's theGame.Pop(1) -- no exit screen, the mission again");
+                    p.exit_popped = true;
+                } else {
+                    eprintln!("[combat] EndMission (aborted): the exit screen");
+                    // (lane loop) the mission's db name (computed_start's: `--mission` leaves a path in self.maps)
+                    let db = self.hud.db.clone().unwrap_or_else(|| self.maps[self.map].clone());
+                    match exit_numbers(&mut self.files, &db, cb, mz, p.mission_state) {
+                        Ok(e) => p.exit = Some(e),
+                        Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
+                    }
+                }
+            }
             // (lane ai31) the "MissionFadeToEnd" task (CMission::FadeToEndMissionTick: the scheduler's, each frame, ahead of
             // the death camera: its first pass the frame after the camera's FadeToEndMission -- cb-die-1's EndMission frame,
             // hud_death)
@@ -809,12 +842,13 @@ impl Scene {
                 }
                 Some(sim::endfade::Ev::EndMission) => {
                     eprintln!(
-                        "[combat] the end fade: EndMission -- refused: the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar, `FE_EXIT=1 FE_START=dlgExitState.rdr`) -- its ExitOnStart's SetCareerStatsUIVars and func_001F21B0's Stat* read the SEALs' mission counters and the career (CCareerStats::AddMission's ratings): not kept here"
+                        "[combat] the end fade: EndMission -- the exit screen (CExitState: dlgExitState.rdr under run/extzanim.zar)"
                     );
                     p.end_mission = true;
                     // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
-                    let db = self.maps[self.map].clone();
-                    match exit_numbers(&mut self.files, &db, cb, mz) {
+                    // (lane loop) the mission's db name (computed_start's: `--mission` leaves a path in self.maps)
+                    let db = self.hud.db.clone().unwrap_or_else(|| self.maps[self.map].clone());
+                    match exit_numbers(&mut self.files, &db, cb, mz, 3) {
                         Ok(e) => p.exit = Some(e),
                         Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
                     }
@@ -823,7 +857,13 @@ impl Scene {
             }
             // the killer's world child: the victims' (FreeSeal's `child` is never filled)
             let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
-            if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
+            // (lane loop) held while the camera stays in first person (the player down zoomed: the tether, and with it
+            // SetDeathState(1), comes up once CameraZoom's dead arm has turned the view back)
+            let dc_runs = p.death_cam_runs();
+            if !dc_runs && cb.death_cam.as_ref().is_some_and(|d| d.state == 1) {
+                eprintln!("[combat] the death camera: held, first person still up ({})", p.cam_dbg());
+            }
+            if let (Some(dc), Some(k), true) = (cb.death_cam.as_mut(), death_k, dc_runs) {
                 // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
                 // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
                 let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
@@ -3179,6 +3219,36 @@ fn main() {
                 pad.down[10] = true;
             }
             }
+            // (lane loop) PLAY_ZOOM=FRAME: UP tapped at FRAME (the zoom in: first person) -- a death zoomed
+            if std::env::var("PLAY_ZOOM").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| (f..f + 2).contains(&k)) {
+                pad.down[4] = true;
+            }
+            // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
+            // default, the abort: its question sets mission_abort 1, the exit screen; 1 the restart: 2, the mission again), CROSS, LEFT to
+            // yes, CROSS (each a 2-frame tap)
+            if let Some((f0, line)) = std::env::var("PLAY_ABORT").ok().and_then(|v| {
+                let mut it = v.split(':');
+                Some((it.next()?.parse::<u32>().ok()?, it.next().map_or(Some(2), |l| l.parse::<u32>().ok())?))
+            }) && k >= f0
+            {
+                let c = k - f0;
+                let tap = |at: u32| (at..at + 2).contains(&c);
+                if tap(0) {
+                    pad.down[0] = true;
+                }
+                for i in 0..line {
+                    if tap(30 + 20 * i) {
+                        pad.down[5] = true;
+                    }
+                }
+                let after = 30 + 20 * line + 20;
+                if tap(after) || tap(after + 40) {
+                    pad.down[9] = true;
+                }
+                if tap(after + 20) {
+                    pad.down[3] = true;
+                }
+            }
             // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
             if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
                 && k + t >= n
@@ -3194,6 +3264,11 @@ fn main() {
             if let Some(e) = p.exit.take() {
                 eprintln!("[play] EndMission at frame {k}: the exit screen");
                 exit_out = Some(e);
+                last = Some(s.frame_m(&m, &mut t));
+                break;
+            }
+            if p.exit_popped {
+                eprintln!("[play] EndMission at frame {k}: the restart's valve 2 -- CExitState::Init's theGame.Pop(1) (OnReplayMission's: the mission again) -- refused: the replay is not written headless");
                 last = Some(s.frame_m(&m, &mut t));
                 break;
             }
@@ -3377,6 +3452,7 @@ fn exit_numbers(
     db: &str,
     cb: &combat::Combat,
     mz: &client::mzanim::Mission,
+    m18: u8,
 ) -> Result<(sim::sealstats::ExitOut, sim::sealstats::Career, bool), String> {
     use gamez::rdr;
     let db = db.to_ascii_lowercase();
@@ -3384,7 +3460,7 @@ fn exit_numbers(
     let z = files
         .open(&format!("{dir}/{db}/readerm.zar"))
         .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
-        .ok_or("the mission's readerm.zar")?;
+        .ok_or_else(|| format!("the mission's readerm.zar ({dir}/{db})"))?;
     // (ZAnimLoad's neighbour in CMission's open: zrdr_read("hudobjectives.rdr") -> LoadObjectiveCams)
     let mission = z.root.find(b"hudobjectives.rdr").and_then(|k| z.fetch(k)).and_then(rdr::create).ok_or("hudobjectives.rdr")?;
     let valve = |n: Option<&[u8]>| n.map(|n| mz.z.valve_by_name(n).map_or(0, |v| mz.z.valves[v].value));
@@ -3407,7 +3483,7 @@ fn exit_numbers(
     let alarm = mz.z.valve_by_name(b"scoring_alarm").map(|v| mz.z.valves[v].value);
     let mut career = sim::sealstats::Career::default();
     let out = sim::sealstats::exit_stats(
-        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18: 3, alarm },
+        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18, alarm },
         &mut career,
     );
     let success = mz.z.valve_by_name(b"mission_complete").is_some_and(|v| mz.z.valves[v].value != 0);
