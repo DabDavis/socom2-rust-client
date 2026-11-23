@@ -502,7 +502,9 @@ was never quiet): `--bench 600` 8.5 / 6.9 -> 10.8 / 6.6 fps, `--full-pad --skip-
 / 14.7 -- noise at that load. Held: every run (938.39, -145.59, 859.50) md5 15e1b0b6... and (973.02, -140.82,
 1113.65) md5 a3661d3d... (master 48a88e7's own: other lanes moved the full-pad PNG from e0dea47f), `identity.sh
 check` 103/103 against master 48a88e7's build (and with `VIEW_VU_THREAD=1`), vu tests, the fuzz at
-VU_FUZZ_N=200000, every recorded launch trusted and untrusted (0 wrong). **Next:** the interpreter per pair (~60
+VU_FUZZ_N=200000, every recorded launch trusted and untrusted (0 wrong), `tests/threaded.rs` pass, the sim's
+record tests that run the collision (collide, rayframe, body, aibody, play, ladder_disc, probe_bodies, hitbox, sight,
+follow_tick, plan) pass. **Next:** the interpreter per pair (~60
 instructions, a quarter of it the block loop: run_as's chain ~7, the Mop loop ~4.5, `Sig::take` 2-3% from the
 pair path) or a predictor for the few carried values before any worker pool.
 
