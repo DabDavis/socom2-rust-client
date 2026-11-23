@@ -1460,7 +1460,14 @@ impl Player {
                 return Err("ai::ANIMATE: the walk read the top blend before this body's PreTick changed it (the walk runs after entity_pre_tick)");
             }
         }
-        for (anim, stance) in std::mem::take(&mut s.walk_anims) {
+        for op in std::mem::take(&mut s.walk_anims) {
+            let (anim, stance) = match op {
+                crate::machine::WalkOp::Anim(a, st) => (a, st),
+                crate::machine::WalkOp::Bind(set, keep) => {
+                    s.bind_anim_set(cx, set, keep)?;
+                    continue;
+                }
+            };
             let top = s.stack.top().ok_or("ai::ANIMATE: func_00555170's top blend none (the game reads through it)")?.anim_type as i32;
             if !walk_push_asked(top, anim) {
                 s.walk_pushed.1 += 1;
@@ -1747,6 +1754,9 @@ impl Player {
             // (lane pplayer7) the kit's first PreTick: CZKit::FirstFrame's ChangeItemModel(now) --
             // the parts moved at the creation (`aipose::kit_first_frame`), the stack taken over to the hand
             if let Some(h) = self.first_frame.take() {
+                // (lane aibody20) ChangeToRifleMode / ChangeToPistolMode leave `m_item` 1 / 2 before func_0057D5E0's
+                // remap (the Informant's binoculars: the pistol's arm, item 2 -- pw2a's first ka line)
+                s.item = h;
                 s.take_over(cx, h)?;
             }
             s.kit_pre_tick(cx)?;
@@ -2740,8 +2750,8 @@ impl Setup {
         Ctx {
             motion: &self.motion,
             sets: &self.sets,
-            set: self.set,
-            moves: self.move_blends(),
+            set: std::cell::Cell::new(self.set),
+            moves: std::cell::Cell::new(self.move_blends()),
             types: self.types.clone(),
             slack: self.slack.0,
             slack_t: self.slack.1,

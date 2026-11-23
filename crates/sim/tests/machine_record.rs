@@ -99,8 +99,8 @@ fn machine_records() {
         let cx = machine::Ctx {
             motion: &motion,
             sets: &sets,
-            set,
-            moves: sets.move_blends(set, &motion, csl),
+            set: std::cell::Cell::new(set),
+            moves: std::cell::Cell::new(sets.move_blends(set, &motion, csl)),
             types,
             slack,
             slack_t,

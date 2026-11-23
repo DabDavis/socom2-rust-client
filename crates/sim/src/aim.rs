@@ -416,16 +416,22 @@ impl Aim {
     /// `AimWeapon()` (OVL2 0x5A8790): the rifle's or the pistol's part in space, its x axis the
     /// aim's direction; any other item straight ahead.
     pub fn aim_weapon(&mut self, vu0: &mut Vu0, parts: &Parts, item: u8) -> R<()> {
-        let name = match item {
-            1 => "rifle",
-            2 => "pistol",
+        // (lane aibody20) `m_item_gear[m_item].m_part`: the slot's part by its id (AddWeapon's rifle 28, pistol 29 --
+        // `kit_first_frame`'s), not by its node's name: an unarmed SEAL's parts have no node (the Informant's pistol,
+        // item 2 after its binoculars' FirstFrame) and PartInSpace reads the part's own pose all the same. A slot
+        // with no part at all returns before writing the CQuat (refused).
+        let id = match item {
+            1 => crate::pose::N - 4,
+            2 => crate::pose::N - 3,
             4 => return Err("AimWeapon with the launcher (its gear part): not written"),
             _ => {
                 self.dir = [0.0, 0.0, -1.0];
                 return Ok(());
             }
         };
-        let id = crate::pose::named(parts, name).ok_or("AimWeapon: the gear part's name")?;
+        if parts.part(id).is_none() {
+            return Err("AimWeapon: no gear part (PartInSpace leaves the CQuat unwritten)");
+        }
         let (_, q) = parts.part_in_space(vu0, id, None)?;
         self.dir = vu0.apply(&Quat(q), [1.0, 0.0, 0.0]).ok_or("CQuat::Apply")?;
         Ok(())

@@ -369,8 +369,8 @@ fn pose_free() {
         let cx = sim::machine::Ctx {
             motion: &motion,
             sets: &sets,
-            set,
-            moves: sets.move_blends(set, &motion, csl),
+            set: std::cell::Cell::new(set),
+            moves: std::cell::Cell::new(sets.move_blends(set, &motion, csl)),
             types: rec.types.clone(),
             slack,
             slack_t,
@@ -568,7 +568,7 @@ fn pose_free() {
         let m2 = motion_with(&mut files, &rec, false);
         let cx2 = sim::machine::Ctx {
             motion: &m2,
-            moves: sets.move_blends(set, &m2, csl),
+            moves: std::cell::Cell::new(sets.move_blends(set, &m2, csl)),
             types: rec.types.clone(),
             picks: Default::default(),
             draws: Default::default(),
