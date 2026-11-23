@@ -1301,6 +1301,9 @@ impl Scene {
                     None => {
                         // STAND-IN, said: CSealCtrlAi::Tick's throttles not given (lane ai15's) -- zero, an idle enemy
                         self.ab.idle += 1;
+                        let e = self.ab.idle_by.entry(x.name.clone()).or_default();
+                        e.0 += 1;
+                        e.1 = x.play.player.frames;
                         if let Some(Some(e)) = refused.get(x.idx) {
                             self.ab.ctl_refused += 1;
                             if self.ab.said.insert(x.idx) {
@@ -1508,6 +1511,7 @@ impl Scene {
                 fl.iter().filter(|x| x.refused.is_some()).count(), l.calls, l.drawn, l.walked, l.ctl_differ,
                 l.refused.as_ref().map_or(String::new(), |r| format!("; refused: {r}"))
             );
+            eprintln!("[ab25] frame {}: the idle frames by body (count, last): {:?}", x.play.player.frames, a.idle_by);
             if let Some(l) = self.tlive.as_ref() {
                 eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
                 eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
@@ -1768,6 +1772,8 @@ pub(crate) struct AbCounts {
     pub ticked: usize,
     pub driven: usize,
     pub idle: usize,
+    /// (lane aibody25) the idle frames by body name, and the last frame each was idle
+    pub idle_by: std::collections::BTreeMap<String, (usize, usize)>,
     pub ctl_refused: usize,
     pub asleep: usize,
     /// (lane aistate3) func_0057D710 made on the bodies (ai::SETANIMSET's weapon kind)
