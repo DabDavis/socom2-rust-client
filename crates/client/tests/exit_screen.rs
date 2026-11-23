@@ -3,14 +3,16 @@
 //!
 //! 1. `sim::sealstats::exit_stats` (func_001F21B0 and its four ratings, CCareerStats::AddMission) on the inputs the
 //!    port printed at func_001F21B0's entry (`[st] X` / `S`, socom-port modules/port_trace_stats.cpp, record
-//!    ai31-die-1: cb-die-1's pad and PLAT_CB_PLAYER_WEAK=1, PLAT_ST_TRACE=1) -- every UI variable it sets against
+//!    ai31-die-1: cb-die-1's pad and PLAT_CB_PLAYER_WEAK=1 -- which needs PLAT_CB_TRACE=1, its hook --, PLAT_ST_TRACE=1, SIM=2;
+//!    its screen is cb-die-1's, frame 8853) -- every UI variable it sets against
 //!    the `[st] U` lines, the career's thirteen words against `[st] C`.
 //! 2. The screen: `ui::fe::Frontend::exit_from_disc` with those variables and that career (SetCareerStatsUIVars),
 //!    ticked and walked by `client::front` with its packets tapped -- each frame's C2DString / C2DBitmap draws
 //!    (`[hd] s r` / `[hd] b m`, port_trace_hud.cpp) against cb-die-1's, frame by frame (a frame starts at its
 //!    db_back.tif). The dT: the virtual clock's field (1/60 s) by default, `EXIT_DT` to try another.
 //! Records: `EXIT_LEAVES` (default ~/.cache/socom-combat/cb-die-1), `EXIT_STATS` (default
-//! ~/.cache/socom-combat/ai31-die-1). Control: `EXIT_NEG=1` drops the career's mission (AddMission not run).
+//! ~/.cache/socom-combat/ai31-die-1). Controls `EXIT_NEG=1`: m_18 2 (60 / 48 overall), the Stat* variables not set (every number leaf), Shot without
+//! its other-side count.
 use sim::sealstats::{self, Career, ExitIn, ObjCount, ObjCounts, SealStats, StatSeal, Stats, Var};
 
 fn hexf(s: &str) -> f32 {
@@ -109,7 +111,8 @@ fn exit_stats_record() {
     let r = stat_record(&log).expect("no [st] X line");
     let mut career = Career::default();
     let out = sealstats::exit_stats(
-        &ExitIn { stats: &r.input, counts: r.counts, timer: r.timer, m18: r.m18, alarm: r.alarm },
+        // control EXIT_NEG=1: a single-player game's m_18 (2: the career taken up, the overall raised to 60)
+        &ExitIn { stats: &r.input, counts: r.counts, timer: r.timer, m18: if std::env::var_os("EXIT_NEG").is_some() { 2 } else { r.m18 }, alarm: r.alarm },
         &mut career,
     );
     let mut bad = 0;
@@ -123,9 +126,6 @@ fn exit_stats_record() {
     println!("{} UI variables, {bad} differ; {} SEALs, timer {}", r.vars.len(), r.input.seals.len(), r.timer);
     assert!(r.vars.len() >= 20);
     assert_eq!(bad, 0);
-    if std::env::var_os("EXIT_NEG").is_some() {
-        career = Career::default();
-    }
     assert_eq!(career.words(), r.career, "the career's words");
 }
 
@@ -318,7 +318,8 @@ fn exit_screen_record() {
 
 /// The record's `[st] E` events replayed through `sim::sealstats` from zeroed counters (each SEAL as the X/S lines
 /// list it) -- every counter and score against the `[st] S` lines at func_001F21B0's entry. The 0x20 counter
-/// (seal_ai.cpp's `m_count[16] += 2 / 3`, a direct write with no call) is taken from the record and said.
+/// (seal_ai.cpp's `m_count[16] += 2 / 3`, a direct write with no call) and the kit's round tallies are taken from
+/// the record and said. Control EXIT_NEG=1: Shot without its other-side count (the player's 0x0a).
 #[test]
 fn stat_events_record() {
     let dir = std::env::var("EXIT_STATS").unwrap_or_else(|_| home(".cache/socom-combat/ai31-die-1"));
@@ -371,10 +372,16 @@ fn stat_events_record() {
     }
     let mut bad = 0;
     for (a, b) in st.seals.iter_mut().zip(&r.input.seals) {
-        if a.stats.count[16] != b.stats.count[16] {
-            println!("SEAL {}: 0x20 (the direct write) {} from the record", b.id, b.stats.count[16]);
-            a.stats.count[16] = b.stats.count[16];
+        // untraced: 0x20 (a direct write) and CZKit::Fire's tallies 0x2a / 0x2e / 0x30 (IncrGrenadesUsed /
+        // IncrPrimaryRoundsFired / IncrSecondaryRoundsFired, not hooked) -- each said, taken from the record; the
+        // rounds' must equal the Shot events here (one projectile a fire)
+        for (k, what) in [(16, "0x20 (the direct write)"), (21, "0x2a"), (23, "0x2e"), (24, "0x30")] {
+            if a.stats.count[k] != b.stats.count[k] {
+                println!("SEAL {}: {what} {} from the record", b.id, b.stats.count[k]);
+                a.stats.count[k] = b.stats.count[k];
+            }
         }
+        assert_eq!(b.stats.count[23] + b.stats.count[24] + b.stats.count[21], b.stats.count[4], "SEAL {}: rounds vs shots", b.id);
         if a.stats.count != b.stats.count || a.stats.score != b.stats.score {
             bad += 1;
             println!("SEAL {}: ours {:?} {} record {:?} {}", b.id, a.stats.count, a.stats.score, b.stats.count, b.stats.score);

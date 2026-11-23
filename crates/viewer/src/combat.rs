@@ -337,6 +337,9 @@ impl Combat {
                     [d[0] / len, d[1] / len, d[2] / len]
                 }
             };
+            if let Some(pi) = self.stats.player {
+                self.stats.seals[pi].stats.round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
+            }
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
                 Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
                 Err(e) => self.refuse(e),
@@ -376,6 +379,7 @@ impl Combat {
         };
         // (lane ai31) the AI's fire: one Shot (a round here is one fire: the AI's weapons fire one projectile)
         self.stats.shot(owner);
+        self.stats.seals[owner].stats.round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
         match sim::round::Round::launch(&rk, from, dir, carrier) {
             Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
             Err(e) => self.refuse(e),

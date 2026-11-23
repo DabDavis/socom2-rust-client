@@ -49,6 +49,21 @@ impl SealStats {
     pub fn death(&mut self) {
         self.count[9] = self.count[9].wrapping_add(1);
     }
+    /// CZKit::Fire's tally per projectile (seal_kit.cpp): a primary's round IncrPrimaryRoundsFired(1) (0x2e), else a
+    /// secondary's IncrSecondaryRoundsFired(1) (0x30), else a grenade (id type 121) IncrGrenadesUsed(1) (0x2a) --
+    /// `primary` / `secondary` CZWeapon::IsPrimaryType / IsSecondaryType of the item's type.
+    pub fn round_fired(&mut self, primary: bool, secondary: bool, id_type: u8) {
+        let k = if primary {
+            23
+        } else if secondary {
+            24
+        } else if id_type == 121 {
+            21
+        } else {
+            return;
+        };
+        self.count[k] = self.count[k].wrapping_add(1);
+    }
     /// `CSealStats::IncrTimesSeen` (0x5451E0).
     pub fn times_seen(&mut self, n: i32) {
         self.count[15] = self.count[15].wrapping_add(n as u16);

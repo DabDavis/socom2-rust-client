@@ -3220,7 +3220,8 @@ fn main() {
 /// (lane ai31) CExitState::Init's numbers: hudobjectives.rdr's HUD_OBJECTIVES (CMission's LoadObjectiveCams) (each NAMEd one: VALVE, DISPLAY_VALVE,
 /// ISSECONDARY, ISBONUS) counted on the mission's valves (func_001F38F0: a valve not made reads 0, as Set's Create
 /// makes it), then func_001F21B0 on the live counters (`Combat::stats`), the mission's clock (m_timer), a single-player
-/// game (m_18 2) and the scoring_alarm valve; the career a new game's (zero: the front end's own is not carried).
+/// game (m_18: 3 at the exit offline -- record ai31-die-1's `[st] X`: so the career is not taken up and the overall
+/// rating not raised to 60) and the scoring_alarm valve; the career a new game's (zero: the front end's own is not carried).
 /// Success: `mission_complete` set.
 fn exit_numbers(
     files: &mut gamez::files::Files,
@@ -3257,7 +3258,7 @@ fn exit_numbers(
     let alarm = mz.z.valve_by_name(b"scoring_alarm").map(|v| mz.z.valves[v].value);
     let mut career = sim::sealstats::Career::default();
     let out = sim::sealstats::exit_stats(
-        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18: 2, alarm },
+        &sim::sealstats::ExitIn { stats: &cb.stats, counts: sim::sealstats::count_objectives(&objs), timer: clock, m18: 3, alarm },
         &mut career,
     );
     let success = mz.z.valve_by_name(b"mission_complete").is_some_and(|v| mz.z.valves[v].value != 0);
