@@ -69,6 +69,8 @@ static PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 /// (lane loop2) F11: the next presented frame read back off the window's surface texture (what the window is
 /// handed: the blit's output) into `shots_dir()` -- the window checked where the display cannot be photographed
 /// (Xvfb: no DRI3, lavapipe presents black)
+/// zvid_fade at rest: the picture alone (PMODE 0x62)
+const NO_FADE: [u32; 4] = [0, 0, 0, 255];
 static GRAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Scene {
@@ -130,6 +132,9 @@ struct Scene {
     /// (lane loop2) The mission played again (the exit screen's ReplayMission, the pause menu's restart): the stream
     /// and the valves the next start takes (`Scene::replay_state`).
     replay: Option<Replay>,
+    /// (lane loop2) CCoreState::Tick's `hide`: the camera's entity (the player) taken out of RenderWorld while the
+    /// camera is in first person (`m_camera_mode == 3`) -- the world child to hide, set by each play frame.
+    hide_child: Option<usize>,
     /// Lane pworld5: the `--mission` AI SEALs' bodies computed with no record (`aibody.rs`).
     ai_bodies: Option<aibody::Bodies>,
     /// Lane combat: `--play`'s shots at the mission's SEALs (`combat.rs`).
@@ -247,6 +252,7 @@ impl Scene {
             rec_has_wt: false,
             mz: None,
             replay: None,
+            hide_child: None,
             ai_bodies: None,
             combat: None,
             followers: Vec::new(),
@@ -580,6 +586,20 @@ impl Scene {
     }
 
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
+    /// (lane loop2) CCoreState::Tick around RenderWorld: `pEntNode->SetActive(false)` while `hide`, its old state back
+    /// after (`on` false: hide, giving the old flag; true: put back).
+    fn hide_camera_entity(&mut self, back: Option<bool>) -> Option<bool> {
+        let i = self.hide_child?;
+        let n = self.world.as_mut()?.tree.children.get_mut(i)?;
+        let was = n.flags() & gamez::node::F_ACTIVE != 0;
+        let f = n.flags() & !gamez::node::F_ACTIVE;
+        match back {
+            None => n.set_flags(f),
+            Some(a) => n.set_flags(if a { f | gamez::node::F_ACTIVE } else { f }),
+        }
+        Some(was)
+    }
+
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
@@ -1174,6 +1194,9 @@ impl Scene {
             }
             return client::camera::Fly::looking(eye, [c[0], c[1] + 10.0, c[2]]).matrix();
         }
+        // (lane loop2) CCoreState::Tick's `hide = appCamera->m_camera_mode == 3`: the followed entity (the player's
+        // body) out of this frame's RenderWorld; the control's `[0x221] == 5` arm not read (said)
+        self.hide_child = p.cam.as_ref().filter(|c| c.0.mode == 3).map(|_| p.child);
         // (lane aibody3) AB_CAM=NAME: a camera on the census SEAL of that name (its driven body's place), from the
         // player's side -- AB_CAM_UP above the player, looking at the SEAL's chest
         if let Ok(name) = std::env::var("AB_CAM") {
@@ -1247,7 +1270,11 @@ impl Scene {
     fn frame_only_m(&mut self, m: &[f32; 16], t: &mut Times) -> FrameStats {
         // (lane hud) `--play`'s computed HUD: RenderWorld, the HUD, the swap (on this thread)
         if let Some(leaves) = self.hud_leaves.take() {
+            let was = self.hide_camera_entity(None);
             let st = self.pipe.render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+            if was.is_some() {
+                self.hide_camera_entity(was);
+            }
             self.draw_hud(&leaves, (st.world_result & 1) as usize);
             self.pipe.swap(true, true);
             t.pkt += st.t_pkt;
@@ -3581,7 +3608,8 @@ mod window {
     /// write-back rounds it (floor(+1e-3), clamped) -- the picture `sync` + read-out would give.
     const BLIT: &str = r#"
 @group(0) @binding(0) var img: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> rect: vec4<u32>;
+struct R { r: vec4<u32>, fade: vec4<u32> };
+@group(0) @binding(1) var<uniform> u: R;
 struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let x = f32((i << 1u) & 2u);
@@ -3592,9 +3620,15 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
+    let rect = u.r;
     let p = vec2<u32>(min(v.uv * vec2<f32>(rect.zw), vec2<f32>(rect.zw) - 1.0)) + rect.xy;
     let c = textureLoad(img, vec2<i32>(p), 0);
-    return vec4<f32>(clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0, 1.0);
+    let px = clamp(floor(c.rgb + 0.001), vec3<f32>(0.0), vec3<f32>(255.0));
+    // the CRTC's merge (zVid_Swap with zvid_fade's alpha under 255: PMODE ALP << 8 | 0xE1 -- circuit 1 blended with
+    // BGCOLOR by ALP); 255: the picture alone
+    let a = f32(u.fade.x) / 255.0;
+    let bg = vec3<f32>(f32(u.fade.y), f32(u.fade.z), f32(u.fade.w));
+    return vec4<f32>(floor(px * a + bg * (1.0 - a)) / 255.0, 1.0);
 }
 "#;
 
@@ -3741,7 +3775,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             let changed = f.fe.screens.len() != screens;
             if let Some((r, _)) = f.picture() {
                 let scene = self.scene.as_ref().unwrap();
-                present(&mut self.gfx.as_ref().unwrap().lock().unwrap(), &mut scene.gpu.lock().unwrap(), &f.pipe.gs.mem, r);
+                present(&mut self.gfx.as_ref().unwrap().lock().unwrap(), &mut scene.gpu.lock().unwrap(), &f.pipe.gs.mem, r, NO_FADE);
             }
             match out {
                 ui::fe::Outcome::Continue => {}
@@ -3901,9 +3935,12 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 // shown from the GS thread once it has drawn the frame (this thread goes on to
                 // the next frame's packets meanwhile)
                 let (gfx, gpu) = (self.gfx.clone().unwrap(), scene.gpu.clone());
+                // (lane loop2) CCoreState::Tick's CVideo::Fade(m_c8 * m_c4, 0, 0, 0) while the mission is not running
+                // (the abort's second): zvid_fade's alpha (unsigned)(255 t)
+                let fade = self.play.as_ref().filter(|p| p.mission_state != 1).map_or(NO_FADE, |p| [0, 0, 0, (255.0 * p.core_fade.max(0.0)) as u32]);
                 scene.pipe.after_gs(Box::new(move |gs| {
                     let t0 = std::time::Instant::now();
-                    present(&mut gfx.lock().unwrap(), &mut gpu.lock().unwrap(), &gs.mem, r);
+                    present(&mut gfx.lock().unwrap(), &mut gpu.lock().unwrap(), &gs.mem, r, fade);
                     PRESENT_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }));
             }
@@ -3933,11 +3970,12 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 
     /// The displayed buffer `r` into the window: the GPU's buffer when it holds the picture, else
     /// memory's read-out (the same values).
-    fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect) {
+    /// `fade`: zvid_fade (CVideo::Fade's r, g, b and 255 t), [0, 0, 0, 255] for none.
+    fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect, fade: [u32; 4]) {
         let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
         let view = match direct {
             Some(v) => {
-                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h, fade[3], fade[0], fade[1], fade[2]]));
                 v
             }
             None => {
@@ -3975,7 +4013,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         depth_or_array_layers: 1,
                     },
                 );
-                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h]));
+                gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[0, 0, r.w, r.h, fade[3], fade[0], fade[1], fade[2]]));
                 tex.create_view(&Default::default())
             }
         };
@@ -4139,7 +4177,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             });
             let rect = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rect"),
-                size: 16,
+                size: 32,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
