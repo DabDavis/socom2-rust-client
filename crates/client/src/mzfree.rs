@@ -1500,7 +1500,7 @@ impl Free {
                         // SetAiMode(1)), so func_00567690's first frame reads the heap's word (_new's malloc) -- taken
                         // as 0, as the heap's other unwritten words here: rec25a's frame 1 holds it, every awake idle AI
                         // glancing at its first frame (its ScanTick's SetGoalDir(1) on the glance's map direction)
-                        m_3fc: Some(0.0),
+                        m_3fc: if std::env::var_os("AB21_OLD").is_some() { None } else { Some(0.0) },
                         ..Default::default()
                     };
                     // lane aistate: InitAiBrain's params and courage
@@ -1894,13 +1894,14 @@ impl Free {
                         // CreepTick on the controller's goal -- the Informant's turn to ai::LOOKAT's goal direction (rec25a
                         // 879-917: thr[2] from thg -2), whose step (16, the pistol's 98) is ai::ANIMATE's top -- on the
                         // constructor's path words (`gotoai::mover`, the leg in mode 1)
-                        if k.mode == 1 && !self.follow.followers.contains_key(&i) {
+                        // AB21_OLD (a negative control, not the game): neither, as before lane aibody21
+                        if k.mode == 1 && !self.follow.followers.contains_key(&i) && std::env::var_os("AB21_OLD").is_none() {
                             let pos = self.follow.bodies.get(&i).map_or(self.seals[i].pos, |b| b.pos);
                             let mut m = sim::gotoai::mover(maps.and_then(|m| m.location(pos)));
                             m.leg.mode = 1;
                             self.follow.followers.insert(i, m);
                         }
-                        if k.mode == 3 || k.mode == 1 {
+                        if k.mode == 3 || (k.mode == 1 && self.follow.followers.contains_key(&i)) {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
