@@ -3178,6 +3178,10 @@ fn main() {
                 pad.down[10] = true;
             }
             }
+            // (lane loop) PLAY_ZOOM=FRAME: UP tapped at FRAME (the zoom in: first person) -- a death zoomed
+            if std::env::var("PLAY_ZOOM").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|f| (f..f + 2).contains(&k)) {
+                pad.down[4] = true;
+            }
             // (lane loop) PLAY_ABORT=FRAME[:LINE]: the pause menu's abort route -- START at FRAME, DOWN to LINE (2 by
             // default: its question sets mission_abort 1, the exit screen; 1 sets 2, no exit screen), CROSS, LEFT to
             // yes, CROSS (each a 2-frame tap)
