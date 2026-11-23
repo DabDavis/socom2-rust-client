@@ -287,6 +287,10 @@ pub enum Effect {
     /// Lane aibody12: CZKit::Reload on the AI's body's kit (CAiSReload's Virtual14) -- the host's, before the body's
     /// next tick
     KitReload,
+    /// (lane aibody15) func_00571010(ai, func_00609530(kind), pri, state) past its band test: func_00609530's draw (the
+    /// mission's, taken where the game takes it; `None` for a list of one) and func_00571150 on the body -- the host's,
+    /// which writes the word ([`Ctl::sound`]) by its answer
+    OrderAnim { draw: Option<i32>, kind: u8, pri: u32, band: i32, state: i32 },
 }
 
 /// Lane ai7: the sequence calls of [`Effect::Seq`].
@@ -458,6 +462,9 @@ pub struct Ctl {
     pub sreload: Option<crate::sreload::SReload>,
     /// (lane aibody14) CAiSShotAt's words once CSealCtrlAi::Tick pushed it (`sim::shotat`)
     pub sshotat: Option<crate::shotat::ShotAt>,
+    /// (lane aibody15) m_sound, m_sound_time, m_sound_priority (0x75C-0x764): the anim func_00571010 made, read by
+    /// func_005712F0 (the ramp's hold at PreTick's end)
+    pub sound: crate::hold::Word,
     pub tp_covered: Option<Covered>,
     pub covered_plan: Option<crate::splan::Plan>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
@@ -580,6 +587,7 @@ impl Default for Ctl {
             rush_covered: None,
             sreload: None,
             sshotat: None,
+            sound: crate::hold::Word::default(),
             tp_covered: None,
             covered_plan: None,
             stack_timer: 0.0,

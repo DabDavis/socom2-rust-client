@@ -424,6 +424,8 @@ pub struct Free {
     /// (lane aibody14) CSealCtrlAi::Tick's SHOTAT pushes made / refused (CanPushAiState false: the alert at m_724)
     pub shotat_pushes: u32,
     pub shotat_refused: u32,
+    /// (lane aibody15) the order anims asked of the bodies (func_00571010 past its band test)
+    pub order_anims: u32,
 }
 
 /// (lane ai28) What the AIs' carried looks did.
@@ -542,6 +544,8 @@ struct ShotHost<'a> {
     aware: u8,
     timer: f32,
     rand: &'a mut dyn FnMut() -> i32,
+    /// (lane aibody15) func_00571010(ai, func_00609530(0), 2, 11) asked: func_00609530's draw, the band
+    order: Option<(Option<i32>, i32)>,
 }
 
 impl sim::shotat::Host for ShotHost<'_> {
@@ -575,8 +579,12 @@ impl sim::shotat::Host for ShotHost<'_> {
     fn seal_pos(&self) -> [f32; 3] {
         [0.0; 3]
     }
+    /// (lane aibody15) func_00609530(0)'s `rand() % 5` drawn here (list 0 holds five), func_00571010's band test (level 2)
+    /// by the caller, func_00571150 on the body by the host
     fn order_anim(&mut self) -> Result<(), String> {
-        Err("func_00571010(ai, func_00609530(0), 2, 11): the order anim not written live".into())
+        let d = (self.rand)();
+        self.order = Some((Some(d), self.aware as i32));
+        Ok(())
     }
     fn play_ai_sound(&mut self, _: i32, _: f32, _: i32) -> Result<(), String> {
         Err("PlayAiSound: not asked by the push".into())
@@ -1996,11 +2004,19 @@ impl Free {
                     };
                     if pushed {
                         let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
-                        let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand };
+                        let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand, order: None };
                         let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
                         k.sshotat = Some(s);
                         k.stack_timer = 0.0;
                         let _ = sim::shotat::rfloat_chance(0.15, &mut h);
+                        // (lane aibody15) func_00571010's band test (the priority 2's level): past it, func_00571150 on
+                        // the body (the host's, before the body's next tick: it writes the word)
+                        if let Some((draw, band)) = h.order
+                            && band <= 2
+                        {
+                            k.effects.push(sim::aitask::Effect::OrderAnim { draw, kind: 0, pri: 2, band, state: 11 });
+                            self.order_anims += 1;
+                        }
                         self.shotat_pushes += 1;
                     } else {
                         let delay = c.aware_delay();

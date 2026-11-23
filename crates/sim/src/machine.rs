@@ -1337,6 +1337,29 @@ impl Body {
         Ok(true)
     }
 
+    /// (lane aibody15) func_00571150's body side (seal_ai.cpp, OVL2 0x571150) after the AI's word is forgotten: the state 11
+    /// (stateDone) the SEAL's own GetStance(true); never while in the fall's anims (0x3DEED0/D8), on a ladder
+    /// (func_0054F6E0(1, 1, 1)), dead, for none, or with the anim already the top blend's (func_005712F0 over a word just
+    /// made none: the top alone); the CQB falls (76, 79, 80: the SEAL killed, DEATH_CQB) refused; any other -- ClearToBase,
+    /// the anim pushed in the state (func_00588BC0(anim, state, 0, 0)) -- answers true whether the push took it or not.
+    pub fn ai_anim(&mut self, cx: &Ctx, anim: i32, state: i32) -> R<bool> {
+        let state = if state == 11 { self.get_stance(cx, true)? } else { state };
+        let held = self.is_current(cx, cx.t("EED0")) || self.is_current(cx, cx.t("EED8"));
+        let top = self.on_ladder(cx)?;
+        if !self.alive || top || held || anim == -1 {
+            return Ok(false);
+        }
+        if self.top().ok().is_some_and(|b| b.anim_type as i32 == anim) {
+            return Ok(false);
+        }
+        if matches!(anim, 76 | 79 | 80) {
+            return Err("func_00571150: a CQB fall (76, 79, 80: the SEAL killed, DEATH_CQB) not written");
+        }
+        self.clear_to_base(cx, false)?;
+        self.push(cx, anim, state, false)?;
+        Ok(true)
+    }
+
     /// `ClearStack(count, prone)`: popped down to `count`, twelve at most; the top's control
     /// cleared and the peek's stance none.
     fn clear_stack(&mut self, cx: &Ctx, count: usize, prone: bool) -> R<()> {

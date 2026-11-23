@@ -91,6 +91,38 @@ pub fn made(k: &Consts, w: &mut Word, anim: i32, pri: u32, band: i32, clock: f32
     w.pri = (pri & !0xff) | band as u32;
 }
 
+/// (lane aibody15) func_00609530's four lists (seal_airesponse.cpp: filled on the first call from the AnimTypes statics
+/// 0x3DF010.., by the record's `T` names -- the OVL1 address's last four hex digits).
+pub const ORDER_LISTS: [&[&str]; 4] = [
+    &["F010", "F018", "F020", "F028", "F030"],
+    &["F048", "F050", "F058", "F060", "F068"],
+    &["EFB0"],
+    &["EFC8", "EFB8", "EFD8", "F008", "F000"],
+];
+
+/// (lane aibody15) func_00609530(kind): PickAnim -- `rand() % count` (RandIndex(count - 1): no draw for a list of one), the
+/// type the static holds. A static InitializeAnimNames does not define is refused (never a type of our own).
+pub fn pick_order(types: &std::collections::HashMap<String, i32>, kind: usize, draw: &mut dyn FnMut() -> i32) -> Result<i32, String> {
+    let l = ORDER_LISTS.get(kind).ok_or("func_00609530: a kind past its four lists")?;
+    let i = if l.len() == 1 { 0 } else { (draw() % l.len() as i32) as usize };
+    types.get(l[i]).copied().ok_or_else(|| format!("func_00609530: AnimTypes static 0x3D{} not among InitializeAnimNames'", l[i]))
+}
+
+/// (lane aibody15) func_00571010(ai, anim, pri, state)'s controller side: the band against the priority's level -- `None`
+/// when above it (nothing called), else func_00571150 asked (`play`: its body side, the word forgotten first) and, made,
+/// the word set ([`made`]).
+pub fn order(k: &Consts, w: &mut Word, anim: i32, pri: u32, band: i32, clock: f32, play: impl FnOnce() -> Result<bool, String>) -> Result<Option<bool>, String> {
+    if band > (pri & 0xff) as i32 {
+        return Ok(None);
+    }
+    w.anim = -1;
+    let r = play()?;
+    if r {
+        made(k, w, anim, pri, band, clock);
+    }
+    Ok(Some(r))
+}
+
 /// A line this module reads.
 #[derive(Clone, Debug)]
 enum Ev {

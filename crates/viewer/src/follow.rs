@@ -832,6 +832,10 @@ impl Scene {
         let mut sprays: std::collections::HashMap<usize, f32> = Default::default();
         let mut teleports: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
         let mut reload_fx: std::collections::HashMap<usize, Vec<Option<u32>>> = Default::default();
+        let mut orders: std::collections::HashMap<usize, Vec<(Option<i32>, u8, u32, i32, i32)>> = Default::default();
+        // (lane aibody15) the AI anim word's constants (data_0064FE50, the bands) and the game clock (theMission's m_timer)
+        let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
+        let clock = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0.0, |f| f.follow.clock);
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             for (j, c) in f.ctls.iter_mut().enumerate() {
                 let Some(c) = c.as_mut() else { continue };
@@ -873,6 +877,11 @@ impl Scene {
                         reload_fx.entry(j).or_default().push(None);
                         false
                     }
+                    // (lane aibody15) func_00571010 past its band test: func_00571150 on the body
+                    sim::aitask::Effect::OrderAnim { draw, kind, pri, band, state } => {
+                        orders.entry(j).or_default().push((*draw, *kind, *pri, *band, *state));
+                        false
+                    }
                     _ => true,
                 });
             }
@@ -910,6 +919,71 @@ impl Scene {
                 if let Err(e) = r {
                     x.refused.get_or_insert(format!("CAiSReload's body side: {e}"));
                 }
+            }
+            // (lane aibody15) func_0056C550's hold (PreTick's end, before this frame's Tick asked anything): func_005712F0(ai,
+            // m_sound) -- the word's anim on top of the body's blends, not past its time (nor, priority bit 8, the band
+            // past its level): all four throttles 0, the ramp not run (the controller's ramp words zeroed too); not held,
+            // the word forgotten
+            let mut thr_held = false;
+            if let (Some(hk), Some(f)) = (hk.as_ref(), self.mz.as_mut().and_then(|m| m.free.as_mut()))
+                && let Some(Some(c)) = f.ctls.get_mut(x.idx)
+                && c.sound.anim != -1
+            {
+                let top = x.play.player.body.stack.top().map_or(-1, |b| b.anim_type as i32);
+                let (anim, aware) = (c.sound.anim, c.aware.decay.value);
+                if sim::hold::holds(hk, &mut c.sound, anim, top, clock, aware, false) {
+                    thr_held = true;
+                    self.ab.order_held += 1;
+                    if let Some(fo) = f.follow.followers.get_mut(&x.idx) {
+                        fo.thr = [0.0; 4];
+                    }
+                } else {
+                    c.sound.anim = -1;
+                }
+            }
+            // (lane aibody15) the order anims this frame's Tick asked (CAiSShotAt::OnSignal(0)'s func_00571010(ai,
+            // func_00609530(0), 2, 11)): func_00609530's pick (its draw the controller's, in place), then func_00571150 --
+            // the word forgotten, `Body::ai_anim` (ClearToBase and the push; its pops' weighted picks drawn here, at the
+            // body's turn, as the flinch's), made: the word set (data_0064FE50 past the clock, the band in the priority)
+            for (draw, kind, pri, band, state) in orders.remove(&x.idx).unwrap_or_default() {
+                let r = (|| -> Result<bool, String> {
+                    let hk = hk.as_ref().ok_or("data_0064FE50 / the alert bands (OVL2) not read")?;
+                    let mut d = draw;
+                    let anim = sim::hold::pick_order(&x.play.setup.types, kind as usize, &mut || d.take().unwrap_or(0))?;
+                    let mz = self.mz.as_mut().ok_or("no mission")?;
+                    let mut word = mz.free.as_ref().and_then(|f| f.ctls.get(x.idx)?.as_ref()).map(|c| c.sound).ok_or("the controller")?;
+                    let b = &mut x.play.player.body;
+                    let cx = x.play.setup.ctx();
+                    let made = sim::hold::order(hk, &mut word, anim, pri, band, clock, || {
+                        *cx.draws.borrow_mut() = Some(sim::machine::Draws::from_stream(sim::ai::Lcg(0)));
+                        let dry = b.clone().ai_anim(&cx, anim, state);
+                        let n = cx.draws.borrow().as_ref().map_or(0, |d| d.taken);
+                        let r = dry.and_then(|_| {
+                            let v: Vec<i32> = (0..n).map(|_| mz.draw()).collect();
+                            *cx.draws.borrow_mut() = Some(sim::machine::Draws::values(b.weapon_id, &v));
+                            b.ai_anim(&cx, anim, state)
+                        });
+                        *cx.draws.borrow_mut() = None;
+                        r.map_err(|e| e.to_string())
+                    })?;
+                    if let Some(Some(c)) = mz.free.as_mut().map(|f| f.ctls.get_mut(x.idx).map(|c| c.as_mut())).flatten() {
+                        c.sound = word;
+                    }
+                    eprintln!("[ab] {}: the order anim {anim} (band {band}): made {made:?}", x.name);
+                    Ok(made == Some(true))
+                })();
+                match r {
+                    Ok(true) => self.ab.orders_made += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        let e = format!("func_00571150 (the order anim): {e}");
+                        eprintln!("[ab] {}: its body refused: {e}", x.name);
+                        x.refused = Some(e);
+                    }
+                }
+            }
+            if x.refused.is_some() {
+                continue;
             }
             if let Some(m) = teleports.remove(&x.idx) {
                 // (lane aibody10) CZSealBody::TeleportTo(const CMatrix *) (seal.cpp 0x546CF0) on the body's words, held
@@ -1023,6 +1097,8 @@ impl Scene {
                         ([0.0; 4], None, [0.0; 3], [0.0; 3])
                     }
                 };
+                // (lane aibody15) the hold: the throttles 0 (the stance asked and the fudges are PostTick's and Tick's)
+                let d = if thr_held { ([0.0; 4], d.1, d.2, d.3) } else { d };
                 x.play.ai_drive = Some(d);
                 self.ab.ticked += 1;
             } else {
@@ -1033,7 +1109,7 @@ impl Scene {
                     }
                     continue;
                 };
-                x.play.ai_drive = Some((o.thr, o.stance, o.fudge_m, o.fudge_w));
+                x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, o.stance, o.fudge_m, o.fudge_w));
                 if x.play.player.frames % 60 == 0 {
                     eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
                 }
@@ -1453,6 +1529,9 @@ pub(crate) struct AbCounts {
     /// (lane aibody12) CZKit::Reload asked by the reload state: began, refused by the kit (busy, no magazine)
     pub reloads: usize,
     pub reloads_not: usize,
+    /// (lane aibody15) the order anims made on a body (func_00571150 true) and the frames the word held the throttles
+    pub orders_made: usize,
+    pub order_held: usize,
     pub said: std::collections::BTreeSet<usize>,
 }
 
