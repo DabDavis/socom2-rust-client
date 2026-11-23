@@ -71,3 +71,46 @@ fn image_by_rows_is_image_by_pixels() {
     assert!(a.xfers_skipped > 0, "no transfer skipped: the repeat is not exercised");
     eprintln!("{pieces} pieces equal; {} transfers skipped", a.xfers_skipped);
 }
+
+/// `LocalMem::wr_row` (the GPU back end's write-backs) against `wr` pixel by pixel: random rows of every format it
+/// takes (the others refused, nothing written), drawing or not, watched blocks -- memory, generations, counters.
+#[test]
+fn wr_row_is_wr_by_pixels() {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut r = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let psms = [0x00u32, 0x01, 0x02, 0x0A, 0x30, 0x31, 0x32, 0x3A, 0x13];
+    let (mut a, mut b) = (gs::mem::LocalMem::new(), gs::mem::LocalMem::new());
+    let mut taken = 0;
+    for case in 0..5000 {
+        let psm = psms[(r() % psms.len() as u64) as usize];
+        let (bp, bw) = ((r() % 0x4000) as u32, (1 + r() % 16) as u32);
+        let x = (r() % 2000) as i32;
+        let y = (r() % 2048) as i32;
+        let n = (1 + r() % 48).min(2048 - x as u64) as usize;
+        let vals: Vec<u32> = (0..n).map(|_| r() as u32).collect();
+        let drawing = case % 3 != 0;
+        let k = (r() % 16384) as u32;
+        for m in [&mut a, &mut b] {
+            m.drawing = drawing;
+            if case % 4 == 0 {
+                m.watch(k);
+                m.watch_fb(k);
+            }
+        }
+        if a.wr_row(psm, bp, bw, x, y, &vals) {
+            taken += 1;
+            for (i, &v) in vals.iter().enumerate() {
+                b.wr(psm, bp, bw, x + i as i32, y, v);
+            }
+        }
+        assert!(a.bytes == b.bytes, "case {case}: memory (psm {psm:x})");
+        assert!(a.blkgen == b.blkgen && a.trx_gen == b.trx_gen && a.drawn == b.drawn, "case {case}: generations");
+        assert!((a.trx_epoch, a.fb_epoch, a.watch_epoch) == (b.trx_epoch, b.fb_epoch, b.watch_epoch), "case {case}: counters");
+    }
+    assert!(taken > 2500, "wr_row took {taken}");
+}

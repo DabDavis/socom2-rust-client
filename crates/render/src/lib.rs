@@ -700,19 +700,31 @@ impl GpuGs {
         if self.bufs[i].kind == BufKind::Color {
             let data = self.read_color(i, y0 as u32, (y1 - y0 + 1) as u32);
             let b = &self.bufs[i];
+            // (lane vujit2) by row runs (`LocalMem::wr_row`: the same stores and touches as `wr` pixel by pixel)
+            let mut row = Vec::with_capacity((x1 - x0 + 1) as usize);
             for y in y0..=y1 {
-                for x in x0..=x1 {
+                row.clear();
+                row.extend((x0..=x1).map(|x| {
                     let o = (((y - y0) as u32 * b.w + x as u32) * 4) as usize;
-                    mem.wr(b.psm, b.bp, b.bw, x, y, value_of(b.psm, &data[o..o + 4]));
+                    value_of(b.psm, &data[o..o + 4])
+                }));
+                if !mem.wr_row(b.psm, b.bp, b.bw, x0, y, &row) {
+                    for (x, &v) in (x0..=x1).zip(&row) {
+                        mem.wr(b.psm, b.bp, b.bw, x, y, v);
+                    }
                 }
             }
         } else {
             let data = self.read_depth(i);
             let b = &self.bufs[i];
+            let mut row = Vec::with_capacity((x1 - x0 + 1) as usize);
             for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let z = (data[(y as u32 * b.w + x as u32) as usize] as f64 * 4294967296.0).round() as u32;
-                    mem.wr(b.psm, b.bp, b.bw, x, y, z);
+                row.clear();
+                row.extend((x0..=x1).map(|x| (data[(y as u32 * b.w + x as u32) as usize] as f64 * 4294967296.0).round() as u32));
+                if !mem.wr_row(b.psm, b.bp, b.bw, x0, y, &row) {
+                    for (x, &v) in (x0..=x1).zip(&row) {
+                        mem.wr(b.psm, b.bp, b.bw, x, y, v);
+                    }
                 }
             }
         }
@@ -858,7 +870,8 @@ impl GpuGs {
     fn texture_for(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &DrawCtx) -> Option<Arc<Texture>> {
         let t = &ctx.tex;
         let key = (t.tbp, t.tbw, t.psm, t.tw, t.th);
-        let blocks = self.tex_blocks.entry(key).or_insert_with(|| gs::tex::blocks(t)).clone();
+        // (lane vujit2) borrowed, not cloned per kick
+        let blocks = self.tex_blocks.entry(key).or_insert_with(|| gs::tex::blocks(t));
         let mut hit = Vec::new();
         for (j, b) in self.bufs.iter().enumerate() {
             if !b.dirty {

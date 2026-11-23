@@ -438,6 +438,27 @@ impl LocalMem {
         true
     }
 
+    /// (lane vujit2) [`LocalMem::wr`] of the row `y`'s pixels `x..x + vals.len()` (`x + len <= 2048`): by
+    /// [`LocalMem::put_row`] for the formats it takes, each block touched as many times as `wr` would (false, nothing
+    /// written: a format it does not take).
+    pub fn wr_row(&mut self, psm: u32, bp: u32, bw: u32, x: i32, y: i32, vals: &[u32]) -> bool {
+        use psm::*;
+        let (mut acc, mut none) = ((u32::MAX, 0u32), None);
+        let n = vals.len() as i32;
+        let v = |i: i32| vals[i as usize];
+        let ok = match psm {
+            CT32 => self.put_row::<CT32>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            Z32 => self.put_row::<Z32>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            CT16 => self.put_row::<CT16>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            CT16S => self.put_row::<CT16S>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            Z16 => self.put_row::<Z16>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            Z16S => self.put_row::<Z16S>(bp, bw, x, y, n, v, &mut acc, &mut none),
+            _ => false,
+        };
+        self.touch_n(acc.0, acc.1);
+        ok
+    }
+
     /// `n` [`LocalMem::touch`]es of a block at once (the counters as n single ones leave them).
     pub fn touch_n(&mut self, block: u32, n: u32) {
         if n == 0 {
