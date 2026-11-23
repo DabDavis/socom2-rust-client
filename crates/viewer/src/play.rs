@@ -180,6 +180,13 @@ impl Pad {
         d[btn::R1] = held(K::Space);
         d[btn::CIRCLE] = held(K::KeyR);
         d[btn::START] = held(K::F1);
+        // (lane loop) the d-pad and the cross as the front end's keys (the arrows, Enter): the pause menu's lines,
+        // its yes/no panel, the zoom (UP/DOWN), the pop-ups
+        d[4] = held(K::ArrowUp);
+        d[5] = held(K::ArrowDown);
+        d[3] = held(K::ArrowLeft);
+        d[2] = held(K::ArrowRight);
+        d[btn::CROSS] = held(K::Enter) || held(K::NumpadEnter);
         // lane pplayer2: the hot swaps (L1 the rifle, L2 the pistol)
         d[btn::L1] = held(K::Digit1);
         d[btn::L2] = held(K::Digit2);
