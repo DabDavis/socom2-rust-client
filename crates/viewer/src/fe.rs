@@ -44,7 +44,12 @@ impl FrontEnd {
         let ovl = overlay::overlays(&mut disc).map_err(|e| format!("the overlays: {e}"))?;
         let mut pipe = Pipeline::new(&ovl)?;
         pipe.gs.rasterize = true;
-        let front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl)?;
+        let mut front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl)?;
+        if exit {
+            // (CExitState::Init's GetStringTables()->Load("UIX"): the stats screen's labels)
+            let mut f = iso::Iso::open(iso).map(gamez::files::Files::new).map_err(|e| e.to_string())?;
+            front.tables.load(&mut f, "UIX", 0);
+        }
         // (lane ai31) FE_EXIT=1: the stats screen's front end (CExitState::Init's archives, anims and table)
         let mut fe = if exit { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
         setup(&mut fe);
