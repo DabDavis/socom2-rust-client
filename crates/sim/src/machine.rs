@@ -836,6 +836,55 @@ impl Body {
         Ok(())
     }
 
+    /// `func_00584B00` (seal_body.cpp, lane pplayer11): whether the SEAL may dive -- not in the 0x3DEF08
+    /// anim, carrying nobody, in water no deeper than 2 (ShallowWater), not changing weapons
+    /// (IsChangingWeapons(true)), `m_velM` at 30 or more, as func_00589900 allows.
+    pub fn dive_may(&self, cx: &Ctx) -> R<bool> {
+        if self.is_current(cx, cx.t("EF08")) || self.fall.carry {
+            return Ok(false);
+        }
+        if self.inwater && !(self.waterdepth <= 2.0) {
+            return Ok(false);
+        }
+        if self.is_changing_weapons(cx, true)? {
+            return Ok(false);
+        }
+        let v = self.vel_m;
+        if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 900.0 {
+            return Ok(false);
+        }
+        self.can_go_on(cx)
+    }
+
+    /// `func_0057E540` (seal_body.cpp, lane pplayer11): the dive -- nothing while the 0x3DEF08 anim
+    /// plays; else the blends popped to one (ClearStack(1, true)'s walk), the crouch bit cleared, anim
+    /// 26 and the 0x3DEF08 anim pushed in state 2, the body in the air (BodySetState(6): the player's
+    /// OnStateChange is CSealCtrl's empty one), m_1350 the level velocity, m_velM 0, m_1360 0.2, m_1364
+    /// 0, airborne, bit 9 set and 10 cleared, m_fac the root's height `root_y`, the desired state prone
+    /// (func_00588B40's tell: online only).
+    pub fn dive(&mut self, cx: &Ctx, root_y: f32) -> R<()> {
+        let ef08 = cx.t("EF08");
+        if self.is_current(cx, ef08) {
+            return Ok(());
+        }
+        self.clear_stack(cx, 1, true)?;
+        self.bit_21c_2 = false;
+        self.push(cx, 26, 2, false)?;
+        self.push(cx, ef08, 2, false)?;
+        self.stack.state = 6;
+        let v = self.fall.vel_w;
+        self.fall.m_1350 = [v[0], 0.0, v[2]];
+        self.vel_m = [0.0; 3];
+        self.fall.m_1360 = 0.2;
+        self.fall.m_1364 = 0.0;
+        self.airborne = true;
+        self.fall.bit9 = true;
+        self.fall.bit10 = false;
+        self.fall.m_fac = root_y;
+        self.desired_state = PRONE;
+        Ok(())
+    }
+
     /// `func_0059B440`: the fall stepped against the ground's hit (lane S8) -- gravity into m_133c
     /// (0.8 of it under 0x3DEF50: refused), m_alt dropped by it; out of the 0x3DEF08 anim (refused)
     /// and without bit 9 (held: refused), on or under the ground the speed handed back and the SEAL
@@ -850,7 +899,26 @@ impl Body {
         f.m_alt -= f.m_133c * self.m_2e0;
         let dist = if touch { f.ground_touch } else { 0.0 };
         if self.is_current(cx, cx.t("EF08")) {
-            return Err("the fall step under 0x3DEF08 (the landing's hold): not written");
+            // (lane pplayer11) the dive's air: once m_1360 has run out, above the touch distance bit 9
+            // (unless bit 10); without bit 9 the speed handed in (the larger kept in m_1364 with bit 10),
+            // gravity's 98.1 a second more, at the ground, airborne unless asked to touch
+            let f = &mut self.fall;
+            if !(f.m_1360 <= 0.0) {
+                return Ok(());
+            }
+            if !f.bit10 && !(f.m_alt <= hit.0 + dist) {
+                f.bit9 = true;
+            }
+            if !f.bit9 {
+                if f.bit10 && !(*speed <= f.m_1364) {
+                    f.m_1364 = *speed;
+                }
+                f.m_133c = *speed;
+                f.m_133c += 9.81f32 * 10.0 * self.m_2e0;
+                self.airborne = !touch;
+                f.m_alt = hit.0;
+            }
+            return Ok(());
         }
         let f = &mut self.fall;
         if f.bit9 {
@@ -970,7 +1038,11 @@ impl Body {
                 return Ok(());
             }
             if self.is_current(cx, cx.t("EF08")) {
-                return Err("the 0x3DEF08 anim's landing (func_00580360): not written");
+                // (lane pplayer11) func_00580360: the jump flag cleared, the fall's damage at 1.2 times
+                // the speed (the player neither invincible nor remote)
+                self.fall.jumped = false;
+                self.falling_damage(1.2 * speed)?;
+                return Ok(());
             }
             self.fall.m_135c = 0.4;
             if self.stack.state != 8 && self.top()?.state != 8 {
@@ -1021,6 +1093,22 @@ impl Body {
         if sev != 0 {
             return Err("a landing's damage (HandleFallingDamage: health, adrenaline): not written");
         }
+        self.landing_anim(cx, speed)
+    }
+
+    /// `HandleFallingDamage(speed)` (lane pplayer11, for func_00580360): the grade by the landing
+    /// speeds (none in states 8 and 10); any damage refused (the adrenaline, the six values, the
+    /// health) -- a graded-none landing changes nothing the sim keeps (its sound not played here).
+    fn falling_damage(&mut self, speed: f32) -> R<()> {
+        let ls = self.fall.land_speed;
+        let st = self.stack.state;
+        if !(st == 8 || st == 10 || speed <= ls[0]) {
+            return Err("a landing's damage (HandleFallingDamage: health, adrenaline): not written");
+        }
+        Ok(())
+    }
+
+    fn landing_anim(&mut self, cx: &Ctx, speed: f32) -> R<()> {
         let anim = if speed > self.fall.land_hard_fall_rate {
             11
         } else {
@@ -2601,8 +2689,16 @@ impl Body {
             self.action_jump = false;
             self.jump(cx, env)?;
         }
-        if self.is_current(cx, cx.t("EF08")) {
-            return Err("the 0x3DEF08 anim's landing: not written");
+        // (lane pplayer11) the dive's end: the 0x3DEF08 anim on the ground with its slide spent -- popped,
+        // bits 9 and 10 cleared, func_00580360's landing on m_1364, m_1364 0
+        let m = self.fall.m_1350;
+        if self.is_current(cx, cx.t("EF08")) && !self.airborne && m[0] * m[0] + m[1] * m[1] + m[2] * m[2] == 0.0 {
+            self.pop(cx)?;
+            self.fall.bit9 = false;
+            self.fall.bit10 = false;
+            self.fall.jumped = false;
+            self.falling_damage(1.2 * self.fall.m_1364)?;
+            self.fall.m_1364 = 0.0;
         }
         if self.fall.gravity != 0.0 {
             // lane S8: PostCheckDIDown, its fall step and its landing (the fall's state the

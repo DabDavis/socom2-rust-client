@@ -1505,7 +1505,27 @@ impl Player {
                 s.desired_state = st;
             }
         } else if inp.ticks {
-            s.desired_state = crate::stance::tick(&mut self.btn, &sb, g.menustate != 0, inp.state.get(6).copied().unwrap_or(0), inp.held)?;
+            // (lane pplayer11) a hard press running: func_00584B00 asked and the dive (func_0057E540) taken on
+            // the body -- m_velW the last tick's, m_root's height the last pose's
+            let root_y = self.ps.parts.id("skel_root").and_then(|i| self.ps.parts.part(i)).map(|p| p.pos[1]);
+            let vel_w = self.vel_w;
+            let mut dive = || -> Result<bool, &'static str> {
+                if !s.dive_may(cx)? {
+                    return Ok(false);
+                }
+                s.fall.vel_w = vel_w;
+                s.dive(cx, root_y.ok_or("the dive's m_fac: no posed root")?)?;
+                Ok(true)
+            };
+            let d = crate::stance::tick_dive(
+                &mut self.btn,
+                &sb,
+                g.menustate != 0,
+                inp.state.get(6).copied().unwrap_or(0),
+                inp.held,
+                &mut dive,
+            )?;
+            s.desired_state = d;
         }
         out.desired_state = s.desired_state;
         // lane pplayer2: the controller's jump (CSealCtrl::PreTick, seal_control.cpp): with jump and
