@@ -317,6 +317,46 @@ memory hashes on six maps against master's build) and `tests/threaded.rs` (all 3
 now the frame's bound on the heavy views (MP1's 2.5 M instruction pairs a frame); the next step
 there is a compiler of planned blocks, not more interpretation.
 
+**Lane vujit: the planned blocks compiled** (`crates/vu/src/core/tc.rs`). Each planned block's Mops
+are compiled, when the plan is made, to threaded code: every Mop becomes a handler chosen for it --
+a function specialised by const generics on everything the Mop interpreter decided per Mop at run
+time (the op, the operand source VF/broadcast/Q/I, where the result goes, whether it is deferred
+past its lower op, whether a VI write keeps its old value for the block's branch) -- with its
+fields and its dest's lane mask resolved; a block runs as a loop of indirect calls, and blocks
+chain without leaving that loop while the next plan is the one cached for this exit and already
+checked in this run. Stores go by the lane mask (one select on the quadword), and an XGKICK's
+packet is copied as a run of quadwords. Each handler is the old `run_mops` arm word for word (it is
+replaced), the arithmetic `float::hw`'s inline assembly under the run's MXCSR guard. Why threaded
+code and not a JIT: it is plain Rust (wasm and phones run it; no code is generated from the disc's
+microcode at run time or at build time), and the measurement says a JIT has little left to take --
+the hot handler (MADDA with a broadcast, 75 instructions) is now almost all the VU's own semantics
+(three exponent-255 clamps, the MAC flags and their timed ring entry, the dest select); dispatch
+and field loads are ~10 of them. Merging the three clamp tests into one was measured too: 0.7%,
+not kept.
+
+Measured: callgrind (`--toggle-collect='*Vu1*run_as*'`, `vu --example bench` on b-mission's first
+3,000 launches) 305.7 M instructions on master, 238.2 M now (-22%; under valgrind the run's FTZ is
+not emulated, so its "wrong" count there is valgrind's, the counts stand); wall-clock interleaved,
+b-mission 79 -> 97 M pairs/s and c-mission-late 81 -> 98 at a quiet moment (the box's load swings
+it 2x). `identity.sh bench` (interleaved, load 5-8): VIF1+VU1 per frame MP2 inside 21.3 -> 16.2
+ms, M51 inside 11.4-11.7 -> 9.5-10.3, MP1 inside 25.6-26.3 -> 22.4-24.0; frames/s MP2 inside 42 ->
+47, M51 inside 52-54 -> 58-59, MP1 inside 34 -> 36-37, M51 default 59 -> 66. The GS thread is now
+the bound on M51 and MP2 (GS ms >= VU ms). Held: `identity.sh check` 103 of 103 files equal
+against master abae831's build, `tests/threaded.rs` all 34 maps 0 differ, the vu tests with
+`VU_FUZZ_N=100000` 0 differ, all 140,000 recorded launches of the three recordings equal
+(`vu --example bench`, which checks every launch), `--play --bench 600` on M51 (SOCOM_SEED=37)
+the same final position (938.39, -145.59, 859.50) and the same last-frame PNG as master.
+
+**`--play` M51 is not VU1-bound alone** (gdb sampled in a loop, 40 samples of the main thread,
+this build): VU1 ~42%, the GS ~30% -- **on the main thread**: the mission's frame goes through
+`Pipeline::render_world` and the HUD's `fifo_load_phase0`/`feed_vif`, each of which `settle()`s
+and feeds the GS synchronously (only `world_frame`, the viewer's map path, queues to the GS thread)
+-- the packets and VIF walk ~15%, the simulation ~10% (its own `[play]` figure 20-30 ms a frame on
+this loaded box; it calls VU0 through this crate too: `di_hit`'s run_as). Wall-clock --play
+numbers here are load noise (4.0-6.5 fps for either build, the identical simulation's own ms
+moving 20 -> 32 with it). Next: the mission frame on the GS thread (render_world + the HUD + swap
+queued as `world_frame` does: the frame would cost max(VU, GS) as in the viewer), then the sim.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10

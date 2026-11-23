@@ -13,6 +13,8 @@ use crate::float as fl;
 use crate::float::hw as fh;
 use crate::tables::*;
 
+mod tc;
+
 /// Data memory, in quadwords.
 pub const MEMQ: usize = 1024;
 /// Micro memory, in instruction pairs.
@@ -965,12 +967,13 @@ fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
 
 fn kick(mem: &[u32; MEMQ * 4], q: u32, kicks: &mut Vec<GifPacket>) {
     let n = kick_length(mem, q);
-    let data = (0..n)
-        .map(|k| {
-            let a = ((q + k) as usize & (MEMQ - 1)) * 4;
-            [mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]
-        })
-        .collect();
+    let (qs, _) = mem.as_chunks::<4>();
+    let q0 = q as usize & (MEMQ - 1);
+    let data = if q0 + n as usize <= MEMQ {
+        qs[q0..q0 + n as usize].to_vec()
+    } else {
+        (0..n).map(|k| qs[(q0 + k as usize) & (MEMQ - 1)]).collect()
+    };
     kicks.push(GifPacket { qw: q, data });
 }
 
@@ -1857,7 +1860,7 @@ fn run_block<const NEAR: bool, const COV: bool>(
 /// A planned block's work as a list of small operations (Mop), each one thing with its fields
 /// resolved: the visibility events, the common lower and upper ops on their own (a pair's NOP
 /// halves gone; its lower op first when it writes no VF the upper op reads), the VI history
-/// entries a branch reads, and every other pair whole ([`exec`]). Run by [`run_mops`], held to
+/// entries a branch reads, and every other pair whole ([`exec`]). Compiled to threaded code by [`tc`], held to
 /// [`run_block`] (the same plan pair by pair) by the replay and the fuzz.
 #[derive(Clone, Copy, Default)]
 struct Mop {
@@ -2160,242 +2163,6 @@ fn compile_pair(o: &Op, pp: &PairPlan, pc: usize, out: &mut Vec<Mop>) {
     }
 }
 
-/// A planned block's Mops (round toward zero: the planted rounding change runs [`run_block`]).
-/// The branch target, or -1.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn run_mops(
-    mops: &[Mop],
-    dec: &[Op; MICROP],
-    st: &mut VuState,
-    mem: &mut [u32; MEMQ * 4],
-    r: &mut Timing,
-    model: &Model,
-    kicks: &mut Vec<GifPacket>,
-) -> i32 {
-    let c0 = r.cycle;
-    let mut target = -1;
-    // the last VI write's value before it (the history entry's), the VI it wrote
-    let mut before = 0u16;
-    let qa = |base: i32| ((base & (MEMQ as i32 - 1)) * 4) as usize;
-    let m4 = |m: &[u32; MEMQ * 4], a: usize| [m[a], m[a + 1], m[a + 2], m[a + 3]];
-    // a deferred upper op's result, and whether it makes MAC flags
-    let mut pend = ([0u32; 4], false);
-    // the VI values a conditional branch may read instead of the current ones (`M_IB`), by its
-    // history entry + 1, modulo 4
-    let mut saved = [0u16; 4];
-    for m in mops {
-        let (a, b, c) = (m.a as usize, m.b as usize, m.c as usize);
-        macro_rules! viw {
-            ($k:expr, $v:expr) => {{
-                let v = $v as u32;
-                let k = $k & 15;
-                if k != 0 {
-                    before = st.vi[k] as u16;
-                    st.vi[k] = v & 0xFFFF;
-                    if m.g != 0 {
-                        saved[m.g as usize & 3] = before;
-                    }
-                }
-            }};
-        }
-        macro_rules! vfw {
-            ($t:expr, $v:expr) => {{
-                let (t, v) = ($t & 31, $v);
-                st.vf[t] = sel4(&LANES[m.e as usize & 15], v, st.vf[t]);
-            }};
-        }
-        // an upper op's result: its MAC flags, its write
-        macro_rules! uwrite {
-            ($out:expr, $mac:expr) => {{
-                let out: [u32; 4] = $out;
-                let d = m.e as u32;
-                if $mac {
-                    st.mac = mac_of(&out, d);
-                    let n = r.nmac;
-                    r.mac[n & (NFLAG - 1)] = FlagInst {
-                        vis: c0 + m.cyc + model.flag_delay,
-                        v: st.mac,
-                    };
-                    r.nmac += 1;
-                }
-                let l = &LANES[d as usize & 15];
-                if m.f == UW_ACC {
-                    st.acc = sel4(l, out, st.acc);
-                } else if m.f == UW_VF {
-                    let k = m.g as usize & 31;
-                    st.vf[k] = sel4(l, out, st.vf[k]);
-                }
-            }};
-        }
-        macro_rules! upper {
-            ($f:expr, $mac:expr) => {{
-                let x = st.vf[a & 31];
-                let y = match m.c {
-                    BS_BC => [st.vf[b & 31][m.d as usize & 3]; 4],
-                    BS_Q => [st.q; 4],
-                    BS_I => [st.i; 4],
-                    _ => st.vf[b & 31],
-                };
-                let acc = st.acc;
-                let out: [u32; 4] = $f(acc, x, y);
-                if m.imm != 0 {
-                    pend = (out, $mac);
-                } else {
-                    uwrite!(out, $mac);
-                }
-            }};
-        }
-        match m.kind {
-            M_PAIR => {
-                let q = m.imm as usize & (MICROP - 1);
-                r.cycle = c0 + m.cyc;
-                let (t, h) = exec::<false>(&dec[q], st, mem, r, model, q as i32, kicks, m.stall);
-                if m.a != 0 {
-                    r.push_hist(h);
-                }
-                if t >= 0 {
-                    target = t;
-                }
-            }
-            M_EVQ => st.q = r.q_next,
-            M_EVP => st.p = r.p_next,
-            M_HIST => {
-                let k = m.a as u32;
-                r.push_hist(ViHist::new(k, if k != 0 { before } else { 0 }, m.stall, m.b != 0));
-            }
-            M_UADD => upper!(|_, x, y| fh::add4(x, y), true),
-            M_USUB => upper!(|_, x, y| fh::sub4(x, y), true),
-            M_UMUL => upper!(|_, x, y| fh::mul4(x, y), true),
-            M_UMADD => upper!(fh::madd4, true),
-            M_UMSUB => upper!(fh::msub4, true),
-            M_UMAX => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::max(x[k], y[k])), false),
-            M_UMINI => upper!(|_, x: [u32; 4], y: [u32; 4]| std::array::from_fn(|k| fl::min(x[k], y[k])), false),
-            M_LQ => vfw!(b, m4(mem, qa(sx16(st.vi[a & 15]) + m.imm))),
-            M_SQ => memw(mem, qa(sx16(st.vi[a & 15]) + m.imm), m.e as u32, &st.vf[b & 31]),
-            M_LQI => {
-                let base = st.vi[a & 15];
-                if m.f != 0 {
-                    vfw!(b, m4(mem, qa(base as i32)));
-                }
-                viw!(a, base.wrapping_add(1));
-            }
-            M_SQI => {
-                let base = st.vi[a & 15];
-                memw(mem, qa(base as i32), m.e as u32, &st.vf[b & 31]);
-                viw!(a, base.wrapping_add(1));
-            }
-            M_ILW => viw!(b, mem[qa(sx16(st.vi[a & 15]) + m.imm) + (c & 3)] & 0xFFFF),
-            M_ILWR => viw!(b, mem[qa(st.vi[a & 15] as i32) + (c & 3)] & 0xFFFF),
-            M_ISW => memw(mem, qa(sx16(st.vi[a & 15]) + m.imm), m.e as u32, &[st.vi[b & 15] & 0xFFFF; 4]),
-            M_ISWR => memw(mem, qa(st.vi[a & 15] as i32), m.e as u32, &[st.vi[b & 15] & 0xFFFF; 4]),
-            M_IADDIU => viw!(b, st.vi[a & 15].wrapping_add(m.imm as u32)),
-            M_ISUBIU => viw!(b, st.vi[a & 15].wrapping_sub(m.imm as u32)),
-            M_IADDI => viw!(b, st.vi[a & 15].wrapping_add(m.imm as u32)),
-            M_IADD => viw!(c, st.vi[a & 15].wrapping_add(st.vi[b & 15])),
-            M_ISUB => viw!(c, st.vi[a & 15].wrapping_sub(st.vi[b & 15])),
-            M_IAND => viw!(c, st.vi[a & 15] & st.vi[b & 15]),
-            M_IOR => viw!(c, st.vi[a & 15] | st.vi[b & 15]),
-            M_MOVE => vfw!(b, st.vf[a & 31]),
-            M_MR32 => {
-                let s = st.vf[a & 31];
-                vfw!(b, [s[1], s[2], s[3], s[0]]);
-            }
-            M_MFIR => vfw!(b, [sx16(st.vi[a & 15]) as u32; 4]),
-            M_MTIR => viw!(b, st.vf[a & 31][c & 3] & 0xFFFF),
-            M_XGKICK => kick(mem, st.vi[a & 15] & (MEMQ as u32 - 1), kicks),
-            M_DIV => r.q_next = fh::div(st.vf[a & 31][c & 3], st.vf[b & 31][m.d as usize & 3]),
-            M_LOI => st.i = m.imm as u32,
-            M_UCVT => {
-                let x = st.vf[a & 31];
-                let out: [u32; 4] = match m.b {
-                    U_ABS => x.map(|v| v & 0x7FFF_FFFF),
-                    U_FTOI => fh::ftoi4(x, m.c as u32),
-                    _ => fh::itof4(x, m.c as u32),
-                };
-                if m.imm != 0 {
-                    pend = (out, false);
-                } else {
-                    uwrite!(out, false);
-                }
-            }
-            M_UWRITE => uwrite!(pend.0, pend.1),
-            M_FMAND | M_FMOR | M_FMEQ => {
-                r.cycle = c0 + m.cyc;
-                let mm = r.flag_get(true);
-                let s = st.vi[a & 15];
-                viw!(
-                    b,
-                    match m.kind {
-                        M_FMAND => mm & s,
-                        M_FMOR => mm | s,
-                        _ => (mm == (s & 0xFFFF)) as u32,
-                    }
-                );
-            }
-            M_FCGET | M_FCAND | M_FCEQ | M_FCOR => {
-                r.cycle = c0 + m.cyc;
-                let cl = r.flag_get(false);
-                let w = m.imm as u32;
-                match m.kind {
-                    M_FCGET => viw!(b, cl & 0xFFF),
-                    M_FCAND => viw!(1, (cl & w & 0xFF_FFFF) != 0),
-                    M_FCEQ => viw!(1, cl == w & 0xFF_FFFF),
-                    _ => viw!(1, ((cl | w) & 0xFF_FFFF) == 0xFF_FFFF),
-                }
-            }
-            M_B => target = m.imm,
-            M_BAL => {
-                target = m.imm;
-                viw!(b, m.cyc);
-            }
-            M_JR => target = st.vi[a & 15] as i32,
-            M_JALR => {
-                target = st.vi[a & 15] as i32;
-                viw!(b, m.cyc);
-            }
-            _ => {
-                // M_IB: IBEQ IBNE IBLTZ IBGTZ IBLEZ IBGEZ, `branch_vi_delay` with its history
-                // entries settled by the plan
-                let br = Branch {
-                    name: m.c,
-                    it: b & 15,
-                    is_: a & 15,
-                    ..Default::default()
-                };
-                let taken = if m.f == 255 && m.g == 255 {
-                    cond_eval(&br, &st.vi)
-                } else {
-                    let mut vals = st.vi;
-                    let (mut regs, mut n) = ([0usize; 2], 0);
-                    if m.d != 0 && br.it != 0 {
-                        regs[n] = br.it;
-                        n += 1;
-                    }
-                    if br.is_ != 0 {
-                        regs[n] = br.is_;
-                        n += 1;
-                    }
-                    for (k, &j) in [m.f, m.g].iter().enumerate().take(n) {
-                        if j != 255 {
-                            vals[regs[k]] = if m.e != 0 {
-                                saved[(j as usize + 1) & 3]
-                            } else {
-                                r.hist(j as usize).before()
-                            } as u32;
-                        }
-                    }
-                    cond_eval(&br, &vals)
-                };
-                if taken {
-                    target = m.imm;
-                }
-            }
-        }
-    }
-    target
-}
-
 /// The most ready times ahead a block's start may carry and still be planned.
 const SIG_MAX: usize = 40;
 /// The longest block planned (pairs, its delay slot among them).
@@ -2511,6 +2278,8 @@ struct Plans {
     plans: Vec<Plan>,
     pool: Vec<PairPlan>,
     mops: Vec<Mop>,
+    /// The Mops compiled ([`tc`]), index for index.
+    tis: Vec<tc::Ti>,
     by_pc: Vec<Vec<u32>>,
     /// Dropped, to be cleared at the next run (`load_micro` comes a word at a time).
     stale: bool,
@@ -2528,6 +2297,7 @@ impl Plans {
             plans: Vec::new(),
             pool: Vec::new(),
             mops: Vec::new(),
+            tis: Vec::new(),
             by_pc: vec![Vec::new(); MICROP],
             stale: false,
             unplannable: vec![false; MICROP],
@@ -2551,6 +2321,7 @@ impl Plans {
             self.plans.clear();
             self.pool.clear();
             self.mops.clear();
+            self.tis.clear();
             for v in &mut self.by_pc {
                 v.clear();
             }
@@ -2724,6 +2495,8 @@ impl Plans {
             }
         }
         let mlen = self.mops.len() as u32 - moff;
+        self.tis.truncate(moff as usize);
+        tc::compile(&self.mops[moff as usize..], &mut self.tis);
         let id = self.plans.len() as u32;
         self.plans.push(Plan {
             start: start as u16,
@@ -2862,7 +2635,7 @@ impl Vu1 {
                     let Plans {
                         plans: all,
                         pool,
-                        mops: allm,
+                        tis,
                         run,
                         ..
                     } = &mut *plans;
@@ -2882,15 +2655,69 @@ impl Vu1 {
                         }
                         plans.clear();
                     } else if steps as usize + len <= MAX_STEPS as usize {
+                        if coverage.is_none() && !NEAR {
+                            // the compiled blocks, chained: while the next block's plan is the one
+                            // cached for this exit and already checked in this run, it runs here
+                            // (the general path above makes, finds and checks the others)
+                            let mut cx = tc::Ctx {
+                                st: state,
+                                mem,
+                                c0: 0,
+                                r,
+                                model: &model,
+                                kicks: &mut kicks,
+                                dec,
+                                target: -1,
+                                before: 0,
+                                pend: ([0; 4], false),
+                                saved: [0; 4],
+                            };
+                            let mut id = id;
+                            loop {
+                                let plan = &mut all[id as usize];
+                                plan.checked = *run;
+                                let (start, len) = (plan.start as usize, plan.len as usize);
+                                steps += len as u32;
+                                let (c0, t0) = (cx.r.cycle, cx.r.t);
+                                cx.c0 = c0;
+                                cx.target = -1;
+                                cx.before = 0;
+                                cx.pend = ([0; 4], false);
+                                cx.saved = [0; 4];
+                                let target = tc::run(&tis[plan.moff as usize..(plan.moff + plan.mlen) as usize], &mut cx);
+                                let r = &mut *cx.r;
+                                r.t = t0 + plan.dt;
+                                r.cycle = c0 + plan.dcycle;
+                                r.qp = plan.exit.qp as i32;
+                                r.pp = plan.exit.pp as i32;
+                                r.hbase = r.hhead; // a microVU block starts after every delay slot
+                                let last = ((start + len - 1) & (MICROP - 1)) as i32;
+                                if plan.ends {
+                                    pc = last;
+                                    break 'run;
+                                }
+                                pc = if target >= 0 { target } else { last + 1 } & (MICROP as i32 - 1);
+                                sig = None;
+                                prev = Some(id);
+                                let p = pc as usize;
+                                let next = plan.succ.iter().find(|e| e.1 != 0 && e.0 as usize == p).map(|e| e.1 - 1);
+                                match next {
+                                    Some(n)
+                                        if all[n as usize].checked == *run
+                                            && steps as usize + all[n as usize].len as usize <= MAX_STEPS as usize =>
+                                    {
+                                        id = n
+                                    }
+                                    _ => continue 'run,
+                                }
+                            }
+                        }
                         plan.checked = *run;
                         steps += len as u32;
                         let (c0, t0) = (r.cycle, r.t);
                         let pairs = &pool[plan.off as usize..plan.off as usize + len];
                         let target = match coverage {
-                            None if !NEAR => {
-                                let mops = &allm[plan.moff as usize..(plan.moff + plan.mlen) as usize];
-                                run_mops(mops, dec, state, mem, r, &model, &mut kicks)
-                            }
+                            None if !NEAR => unreachable!(),
                             None => run_block::<NEAR, false>(pairs, start, dec, state, mem, r, &model, &mut kicks, &mut []),
                             Some(c) => run_block::<NEAR, true>(pairs, start, dec, state, mem, r, &model, &mut kicks, c),
                         };
