@@ -1264,7 +1264,9 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
-            if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref()) {
+            if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
+                && self.ab.frame_said.insert(x.idx)
+            {
                 eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
             }
             if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
@@ -1695,6 +1697,8 @@ pub(crate) struct AbCounts {
     pub orders_made: usize,
     pub order_held: usize,
     pub said: std::collections::BTreeSet<usize>,
+    /// (lane aibody19) the driven bodies whose refused frame was said
+    pub frame_said: std::collections::BTreeSet<usize>,
 }
 
 /// (lane aibody2) the AI controllers awake and not refused now (the sightings' candidates).
