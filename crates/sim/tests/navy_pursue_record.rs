@@ -6,6 +6,8 @@
 //! line (`[ai] <id> Q 12 ... b <0x264's word>`, the host's bit order: bit 1 m_navyseal, 16 m_aibit16, 17 m_aibit17),
 //! as InitAiBrain left them -- the client's push takes navy = the team's bit 1 and Bit16OnlyT = navy
 //! (`Free::pursue_push`), so the word must say the same: checked too.
+//! Held (6 records): 25 pushes (14 Navy), 25 the words; Bit16OnlyT = navy on 23, the other 2 s36-hold's Navy SEALs under
+//! the player's hold order (bit 16 clear: the orders are not run record-free, so the client's rule holds without them).
 //! Control (PURSUE_NEG=1): Bit16OnlyT false on every push -- the Navy pushes must part.
 //! SOCOM_NPURSUE_RECS overrides the list (s37-meet: Navy AIs 3 and 4 push PURSUE once each).
 mod common;
@@ -27,7 +29,7 @@ fn navy_pursue_record() {
     });
     common::require_records("navy_pursue_record", &recs);
     let neg = std::env::var("PURSUE_NEG").is_ok_and(|v| v == "1");
-    let (mut pushes, mut navy_pushes, mut held, mut team_same) = (0, 0, 0, 0);
+    let (mut pushes, mut navy_pushes, mut held, mut team_same, mut ordered) = (0, 0, 0, 0, 0);
     let mut bad = vec![];
     for dir in recs.split(':') {
         let log = format!("{dir}/run.log");
@@ -61,16 +63,27 @@ fn navy_pursue_record() {
                         word.insert(id, b);
                     }
                 }
-                (Some("P"), Some("+"), Some("12")) if t.get(5) == Some(&"r") && t.get(6) == Some(&"1") => {
+                // AttackTick's push passes flags 0 (the rush's passes 2, its own words: not this push)
+                (Some("P"), Some("+"), Some("12")) if t.get(4) == Some(&"0") && t.get(5) == Some(&"r") && t.get(6) == Some(&"1") => {
                     let Some(&b) = word.get(&id) else {
                         bad.push(format!("{dir} frame {frame} SEAL {id}: a PURSUE push with no Q line before it"));
                         continue;
                     };
                     wait.insert(id, (frame, b));
                 }
-                (Some("U"), _, _) => {
+                // (`U tg ...` is another line: the target's words)
+                (Some("U"), Some(x), _) if x.parse::<u32>().is_ok() => {
                     let Some((f, b)) = wait.remove(&id) else { continue };
-                    let Some(u) = sim::pursue::parse_u(&t[2..]) else {
+                    // U <phase> <m_flags> <m_active> <m_time> <m_phaseTime> <m_timer> ... (the entry's words)
+                    let hf = |i: usize| t.get(i).and_then(|x| sim::record::hexf(x));
+                    let (Some(ph), Some(fl), Some(ac), Some(tm), Some(pt), Some(tr)) = (
+                        t.get(2).and_then(|x| x.parse::<u32>().ok()),
+                        t.get(3).and_then(|x| u32::from_str_radix(x, 16).ok()),
+                        t.get(4).map(|x| *x == "1"),
+                        hf(5),
+                        hf(6),
+                        hf(7),
+                    ) else {
                         bad.push(format!("{dir} frame {frame} SEAL {id}: the U line not parsed"));
                         continue;
                     };
@@ -83,12 +96,16 @@ fn navy_pursue_record() {
                     // the client's: Bit16OnlyT = navy (InitAiBrain's bits, no order rewriting them record-free)
                     if bit16_only == navy {
                         team_same += 1;
+                    } else if navy && !bit16_only {
+                        // s36-hold's: bit 16 cleared under the player's orders (not run record-free)
+                        println!("{dir} frame {f} SEAL {id}: bits 16/17 {} {} (word {b:x}: the orders') -- Bit16OnlyT false", b >> 16 & 1, b >> 17 & 1);
+                        ordered += 1;
                     } else {
                         bad.push(format!("{dir} frame {f} SEAL {id}: the word {b:x}'s Bit16OnlyT {bit16_only} is not navy {navy}"));
                     }
                     let l = sim::pursue::Live::begin(navy, bit16_only && !neg);
                     let ours = (l.m.phase, l.m.flags, l.m.active, l.m.time, l.phase_time, l.timer);
-                    let rec = (u.before.phase, u.before.flags, u.before.active, u.before.time, u.phase_time, u.timer);
+                    let rec = (ph, fl, ac, tm, pt, tr);
                     if ours == rec {
                         held += 1;
                     } else {
@@ -105,7 +122,7 @@ fn navy_pursue_record() {
             println!("{dir} SEAL {id}: pushed at frame {f}, never ticked");
         }
     }
-    println!("[ab] navy_pursue_record neg {neg}: {pushes} PURSUE pushes ({navy_pushes} by a Navy SEAL), {held} the push's words, Bit16OnlyT = navy on {team_same}");
+    println!("[ab] navy_pursue_record neg {neg}: {pushes} PURSUE pushes ({navy_pushes} by a Navy SEAL), {held} the push's words, Bit16OnlyT = navy on {team_same}, not under the orders on {ordered}");
     for b in bad.iter().take(20) {
         println!("  {b}");
     }
