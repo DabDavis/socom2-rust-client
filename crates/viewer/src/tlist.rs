@@ -1078,6 +1078,20 @@ impl Live {
     }
 
     /// The own target as a line's `tg` group (the react test's and `current`'s reads).
+    /// (lane ai28) func_0060A5B0 on the AI's own target: m_last_pos from its entity's place (no entity: nothing).
+    pub(crate) fn update_last_pos(&mut self, census: usize) {
+        let Some(o) = self.own.get(&census) else { return };
+        let ent = o.t.ent;
+        if ent == 0 {
+            return;
+        }
+        if let Some(pos) = self.census_of(ent).and_then(|c| self.ins.get(c)).map(|s| s.pos)
+            && let Some(o) = self.own.get_mut(&census)
+        {
+            o.t.last_pos = pos;
+        }
+    }
+
     pub(crate) fn own_tg(&self, census: usize) -> sim::target::Tg {
         let o = self.own.get(&census).copied().unwrap_or_default();
         let t = o.t;

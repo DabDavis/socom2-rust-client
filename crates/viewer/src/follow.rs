@@ -594,8 +594,13 @@ impl Scene {
             let nm = String::from_utf8_lossy(&name).into_owned();
             let enemy = free_team(self, idx) & 2 == 0;
             match r {
-                Ok(play) => {
+                Ok(mut play) => {
                     eprintln!("[ai9] {nm}: its body made {} (census {idx}, child {child})", if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" });
+                    // (lane ai28) an enemy's m_look as CZSealBody's constructor makes it (CLook::CLook: straight ahead, done)
+                    // -- its controller's ScanTick writes it from here on (a Navy SEAL's look stays the follow's)
+                    if enemy && std::env::var_os("AI28_NOLOOK").is_none() {
+                        play.player.ai_look = Some(sim::pose::LookState::new());
+                    }
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
@@ -1138,6 +1143,7 @@ impl Scene {
                 );
             }
         }
+        self.scan_ticks(&mut fl);
         for x in fl.iter().filter(|x| x.refused.is_none()) {
             if let Some(ch) = self.chars.as_mut()
                 && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == x.play.child)
@@ -1153,6 +1159,91 @@ impl Scene {
             }
         }
         self.followers = fl;
+    }
+
+    /// (lane ai28) Each awake enemy's PostTick's CSealCtrlAi::Tick head: the gate (m_aibit21 -- InitAiBrain's true, no
+    /// writer clears it -- and the top state's CanScan: CAiSFlee and CAiSRescued no, CAiSAction by its m_84 -- not
+    /// carried: refused --, any other and the empty stack's _unknown yes), then CSealCtrl::ScanTick on the controller's
+    /// carried look (`sim::scan`, held to lane S19's lines) from the body as its Tick left it: its quaternion, its head
+    /// (GetHeadParams: the head part through the node's matrix), the body's SetLookDir on its own CLook
+    /// (`LookState::seal_set_look_dir`: CanHeadLook, CLook::SetLookDir), SetGoalDir(1) on the controller's goal, the
+    /// draws on the game's stream, the shared side data_00650DD0. ai_slice0 is not carried: a look whose flags are 0
+    /// (ScanTick then runs only on the slice's turn) refuses.
+    fn scan_ticks(&mut self, fl: &mut [Follower]) {
+        let Some(m) = self.mz.as_mut() else { return };
+        let Some(f) = m.free.as_mut() else { return };
+        let Some(sk) = f.scan else { return };
+        let dt = 1.0f32 / 60.0;
+        for x in fl.iter_mut().filter(|x| x.refused.is_none() && x.enemy) {
+            let i = x.idx;
+            let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
+            if k.refused.is_some() || k.asleep || k.snoozing || k.look.is_none() || !x.play.player.body.alive {
+                continue;
+            }
+            let r = (|| -> Result<sim::scan::Out, String> {
+                let top = k.stack.as_ref().ok_or("ScanTick's gate: the state stack not computed")?.kinds.first().copied();
+                let can = match top {
+                    Some(15) | Some(17) => false,
+                    Some(sim::stack::ACTION) => return Err("ScanTick's gate: CAiSAction::CanScan (its m_84) not carried".into()),
+                    _ => true,
+                };
+                if !can {
+                    return Ok(sim::scan::Out::default());
+                }
+                let l = k.look.as_mut().unwrap();
+                if l.flags == 0 {
+                    return Err("ScanTick: ai_slice0 (the frame's slice) not carried and the look's flags 0".into());
+                }
+                let pl = &mut x.play.player;
+                let src = crate::collide::BodySrc::of(x.play.child, pl, false);
+                let vu0 = &mut x.play.vu0;
+                let (head, _) = src.part_w(vu0, "head")?;
+                let cx = x.play.setup.ctx();
+                let chl = sim::mrun::can_head_look(&cx, &pl.body)?;
+                let lim = x.play.setup.aim_lim;
+                let inp = sim::scan::In { slice: false, quat: pl.quat, head, side: f.scan_side, reach: 0.0, dt, settled: true };
+                let body_look = pl.ai_look.as_mut().ok_or("ScanTick: the body's look (CLook) not made")?;
+                let mut n = 0usize;
+                let rand = &mut m.ps.rand;
+                let mut rd = || {
+                    n += 1;
+                    rand.next()
+                };
+                let mut d = sim::goal::LiveDraws { rand: &mut rd, used: 0 };
+                let mut settle = |v: &mut sim::body::Vu0, dir: [f32; 3], rate: f32| body_look.seal_set_look_dir(v, &lim, chl, dir, rate);
+                let o = sim::scan::scan_tick_with(l, &inp, &sk, vu0, &mut d, sim::scan::Neg::default(), &mut settle)?;
+                f.look_counts.draws += n;
+                Ok(o)
+            })();
+            match r {
+                Ok(o) => {
+                    let k = f.ctls[i].as_mut().unwrap();
+                    if o.ran {
+                        f.look_counts.scans += 1;
+                        f.scan_side = o.side;
+                        k.look_mode = k.look.map(|l| l.mode as u8);
+                    }
+                    if o.look_dir.is_some() {
+                        f.look_counts.scan_look_dirs += 1;
+                    }
+                    if let Some(dir) = o.goal_dir {
+                        // SetGoalDir((GOAL_TYPE)1, &dir, false): the facing the node matrix's -row 2
+                        let q = x.play.player.quat;
+                        let mm = sim::throw::node_matrix(&q.0, x.play.player.pos);
+                        sim::goal::set_goal_dir(&mut k.goal, 1, Some(dir), false, [-mm[8], -mm[10]]);
+                        f.look_counts.scan_goal_dirs += 1;
+                    }
+                    f.look_counts.scan_clears += o.cleared as usize;
+                }
+                Err(e) => {
+                    eprintln!("[ai28] {}: ScanTick refused: {e}", x.name);
+                    let k = f.ctls[i].as_mut().unwrap();
+                    k.look = None;
+                    k.look_mode = None;
+                    k.refused.get_or_insert(format!("CSealCtrlAi::Tick's ScanTick: {e}"));
+                }
+            }
+        }
     }
 
     /// (lane ai14) The down probes asked this frame with the bodies near in their batch: the records' batch meets

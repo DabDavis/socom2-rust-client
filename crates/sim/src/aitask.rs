@@ -360,6 +360,10 @@ pub struct Ctl {
     pub entity_on: bool,
     /// m_look_mode (`None`: not known -- LOOKAT's look refuses the walk)
     pub look_mode: Option<u8>,
+    /// (lane ai28) CSealCtrl's look and scan words (m_look_*: seal_look.cpp's CSealLook view) carried live --
+    /// InitAiBrain's ClearLook(AIL_ALL) (`mstart::made`'s brain look) on; `None`: not carried. Kept with `look_mode`
+    /// (its `mode`) by [`Ctl::look_set`].
+    pub look: Option<crate::goal::Look>,
     /// Lane ai5: InGroup (`m_group != 0`, ai_group.cpp 0x60E6E0): the constructor's SetGroup(0) leaves it false;
     /// only ai::GROUP's Begin (CTGroup::Begin -> CAiGroup::AddMember -> SetGroup(this), not run here: the walk
     /// refuses it, [`group_unrun`]) puts an AI in one, and RemoveMember / the death's SetGroup(0) take it out.
@@ -515,6 +519,7 @@ impl Default for Ctl {
             stack: None,
             entity_on: true,
             look_mode: None,
+            look: None,
             group: Some(false),
             params: Default::default(),
             effects: Vec::new(),
@@ -550,6 +555,16 @@ impl Default for Ctl {
 }
 
 impl Ctl {
+    /// (lane ai28) One call of CSealCtrl's look (seal_look.cpp) on the carried words, its draws (SetDefaultLookParams'
+    /// Rfloats) from the game's stream at the call; `look_mode` kept with the words. Not carried: refused.
+    pub fn look_call(&mut self, k: &crate::goal::LookConsts, look: i32, op: &crate::goal::LookOp, rand: &mut dyn FnMut() -> i32) -> Result<bool, String> {
+        let l = self.look.as_mut().ok_or("the AI's look (CSealCtrl's m_look_*) not carried")?;
+        let mut d = crate::goal::LiveDraws { rand, used: 0 };
+        let r = crate::goal::look_call(l, k, look, op, &mut d)?;
+        self.look_mode = Some(l.mode as u8);
+        Ok(r)
+    }
+
     /// lane aibody6: the takes [`Ctl::weapon_kind`] just asked (func_0058C5D0 -> func_0057D710, inside its caller's
     /// frame) given their GetScript draws from the game's stream `rand` now -- the caller's, right after the call, with
     /// no draw between. A take with no plan is left undrawn (the body refuses its weighted pick); a plan's failure refuses.
@@ -2147,6 +2162,8 @@ fn goto_setup(block: &mut [u8], c: &Consts, s: usize, h: &mut dyn Host) -> Resul
     let ai = h.ctl(s).unwrap();
     if ai.look_mode == Some(3) {
         ai.look_mode = Some(0);
+        // (lane ai28) its words (SetDefaultLookParams' draws) not made here: the carried look let go
+        ai.look = None;
     }
     Ok(ok)
 }
@@ -2415,6 +2432,8 @@ fn tick2(ty: u16, block: &mut [u8], dt: &mut f32, c: &Consts, h: &mut dyn Host) 
                         block[0x18] |= 0x40;
                         let ai = h.ctl(s).unwrap();
                         ai.look_mode = Some(3);
+                        // (lane ai28) the look's words this writes are the effect's (not made on the carried words): let go
+                        ai.look = None;
                         ai.effects.push(Effect::Look { kind, dir, rate, flags, timer });
                     }
                 }
