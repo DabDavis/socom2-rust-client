@@ -266,6 +266,10 @@ pub struct In<'a> {
     pub rand: Option<&'a dyn Fn() -> i32>,
     /// (lane aibody15) the occupied cells (the line walk's met test, func_00569AA0's), None: CreepTick's line walk refused
     pub occupied: Option<&'a dyn Fn(crate::aimap::Loc) -> bool>,
+    /// (lane aibody24) PreTick's Navy arm (seal_ai.cpp 7494): IsNavySeal under PURSUE or TARGET with func_005FD3E0(the
+    /// player) false -- `follow` and `walk` false: mode 3 creeps (CreepTick(dT, false)) instead of PathFollowTick, modes
+    /// 1 and 4 creep without the walk
+    pub still: bool,
 }
 
 /// What a frame left beyond the body's [`Out`].
@@ -375,6 +379,9 @@ pub fn mode3(
         // mode 4: CreepTick(dT, walk = false)
         after.alerted = true;
         goal = creep_goal(c, f, body, i, 4, false, dt);
+    } else if i.still {
+        // (lane aibody24) the Navy arm's follow false: CreepTick(dT, walk = false) in mode 3
+        goal = creep_goal(c, f, body, i, 3, false, dt);
     } else if f.path.is_planning() {
         // PathFollowTick on a plan under way: StopThrottles(false), CreepTick(dT, true)
         f.thr = [0.0; 4];
@@ -524,9 +531,9 @@ pub fn mode1(
             if f.goal.is_some() {
                 return Err("func_00567690's CreepTick: the controller's goal (ScanTick's SetGoalDir(1)) and the walk's point at once (one m_goal in the game: not merged here)".into());
             }
-            creep_ctl(c, f, g, body, i, mode, !alert_r, false, dt)?.0
+            creep_ctl(c, f, g, body, i, mode, !alert_r && !i.still, false, dt)?.0
         }
-        _ => creep_goal(c, f, body, i, mode, !alert_r, dt),
+        _ => creep_goal(c, f, body, i, mode, !alert_r && !i.still, dt),
     };
     finish(c, maps, f, body, al, i, mode, goal, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)
 }
@@ -544,7 +551,7 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
         f.here = Some(l);
     }
     let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
-    let walk = !alert_r;
+    let walk = !alert_r && !i.still;
     let (thg, mode1) = creep_ctl_walk(c, maps, f, goal, body, i, 4, walk, dt)?;
     let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;
     Ok((out, mode1))

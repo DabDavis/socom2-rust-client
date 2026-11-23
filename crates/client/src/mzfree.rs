@@ -2029,14 +2029,16 @@ impl Free {
                     }
                     // the mode's frame (OnSignal(0)'s mode 4: CreepTick on the controller's goal; 1 once it is gone) on the
                     // body's path words, as the script's GOTO frames
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
+                    // (lane aibody24) a Navy SEAL's too: PreTick's mode switch is the enemy's, its Navy arm in goto_frame
+                    // (func_005FD3E0 on the player)
+                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
-                    } else if k.refused.is_none() && navy {
-                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame (the follow's) not written".into());
+                    } else if k.refused.is_none() && navy && !self.follow.bodies.contains_key(&i) {
+                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame without a body".into());
                     }
                 }
                 // lane aibody12: the reload AttackTick pushed (CAiStateStack::Tick: its own stack first -- the hide plan's frame
@@ -3028,7 +3030,15 @@ fn goto_frame(
     let draw = || (rc.borrow_mut())();
     let occ_w = f.occupied.clone();
     let occ_f = move |l: sim::aimap::Loc| occ_w.contains(&l);
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f) };
+    // (lane aibody24) PreTick's Navy arm: under PURSUE or TARGET, func_005FD3E0(the player) false holds the follow and
+    // the walk (AB24_NAVY_WALK=1 the control: the arm skipped)
+    let still = if seals[i].team & 2 != 0 && (top == sim::stack::PURSUE || top == sim::stack::TARGET) && std::env::var_os("AB24_NAVY_WALK").is_none() {
+        let fo = f.followers.get(&i).ok_or("the Navy arm: no path words")?;
+        !player_sees_point(f, seals, maps, &body, k, fo)?
+    } else {
+        false
+    };
+    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
     let _ = aware;
     let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
@@ -3098,6 +3108,59 @@ fn goto_frame(
             Err(e)
         }
     }
+}
+
+/// (lane aibody24) func_005FD3E0(ai, ftsGetPlayer()) (seal_aifollow.cpp, OVL2 0x5FD3E0): no player, true; else
+/// func_005FD150(ai, player, true, |m_posW - player's m_posW|) -- `sim::tick::sight` on what it reads (held by
+/// tick_record's M lines, callers 1 and 2): the AI's SEAL in state 4 (func_00569530), the player's cell inside
+/// (func_005561C0 on its m_mapLocValid: 40 deep, else 100), its weapon state 2 halving it, its node's -row 2, and the
+/// point FollowMode(ai) sends the AI to (func_005FD460: mode 3 the planned path's last cell's centre, 4 and 5 the
+/// controller's m_goal_pos while valid, any other none).
+fn player_sees_point(
+    f: &FollowFree,
+    seals: &[FreeSeal],
+    maps: &sim::aimap::AiMaps,
+    body: &sim::followai::Body,
+    k: &sim::aitask::Ctl,
+    fo: &sim::followai::Follower,
+) -> Result<bool, String> {
+    if !seals.iter().any(|s| s.player) {
+        return Ok(true);
+    }
+    let (epos, _, row2) = f.master.ok_or("func_005FD3E0: the player's place not given")?;
+    let (_, ws, _) = f.master_body.ok_or("func_005FD3E0: the player's body state not given")?;
+    let loc = f.valid.ok_or("func_005FD3E0: the player's m_mapLocValid not known (the creation's invalid cell)")?;
+    let inside = match maps.map(loc.map) {
+        None => false,
+        Some(mp) => mp.cell(loc).ok_or("func_005FD3E0: the player's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0,
+    };
+    let d = [body.pos[0] - epos[0], body.pos[1] - epos[1], body.pos[2] - epos[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let fm = k.mode as i32;
+    let point = match fm {
+        6 => return Err("func_005FD3E0: FollowMode 6 under PURSUE/TARGET (the follow state's m_7c/m_7d) not carried".into()),
+        3 if !fo.path.points.is_empty() && fo.path.state == sim::aipath::COMPLETE => maps.cell_center(fo.path.points[fo.path.points.len() - 1].loc),
+        4 | 5 if k.goal.pos_valid => Some(k.goal.pos),
+        4 | 5 if fo.goal.is_some() => return Err("func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into()),
+        _ => None,
+    };
+    let m = sim::tick::SightLine {
+        e: 1,
+        b: true,
+        dist,
+        caller: 2,
+        st4: Some(body.state == 4),
+        cell_inside: inside,
+        weapon_state: ws,
+        dir: [-row2[0], -row2[1], -row2[2]],
+        follow_mode: fm,
+        has_point: point.is_some(),
+        point: point.unwrap_or([0.0; 3]),
+        spos: body.pos,
+        epos,
+        ..Default::default()
+    };
+    Ok(sim::tick::sight(&sim::tick::SightConsts::default(), &m))
 }
 
 /// `sim::aitask::Host` over the walk with no record: the SEALs are the census's (an entity's id its place), the
