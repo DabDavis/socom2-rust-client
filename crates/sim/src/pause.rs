@@ -74,6 +74,9 @@ pub struct Pause {
     pub question: i8,
     /// (lane loop) the `mission_abort` valve's value a yes set this tick (the caller takes it: CMission::Tick reads it).
     pub abort: Option<u16>,
+    /// (lane pplayer13) a line chosen this tick (HandleSelectionInput's cross on a line, the question's panel not
+    /// up): its `m_flag3` -- every line's -- zeroes the blink clock (data_003DC418; the HUD's `PauseDraw`).
+    pub chosen: bool,
 }
 
 /// Offline `m_flag0` by line (Init's table).
@@ -82,7 +85,7 @@ const FLAG0: [bool; 12] = [true, true, true, true, false, false, true, true, tru
 impl Pause {
     /// CHUD::Init's `Init` and ReInit: the first selectable line, the delay restarted.
     pub fn new(no_auto_aim: Option<i32>) -> Pause {
-        let mut p = Pause { open: false, sel: 0, since: 0.0, aborted: false, old_menu: 0, move_t: 0.0, move_ok: false, no_auto_aim, panel: false, yes: false, question: -1, abort: None };
+        let mut p = Pause { open: false, sel: 0, since: 0.0, aborted: false, old_menu: 0, move_t: 0.0, move_ok: false, no_auto_aim, panel: false, yes: false, question: -1, abort: None, chosen: false };
         let mut s: i8 = -1;
         loop {
             s += 1;
@@ -109,6 +112,7 @@ impl Pause {
     /// it), the controller's input switch and menu state, the camera (its zoom held and given back) and the
     /// options. Err: a line chosen whose effect is not written.
     pub fn hud_tick(&mut self, state: &mut [u8], input: bool, menu: &mut i32, cam: Option<&mut Camera>, opt: &mut Options, dt: f32) -> Result<(), &'static str> {
+        self.chosen = false;
         if !self.open {
             // TickOffState
             if self.since < 2.0 {
@@ -232,6 +236,7 @@ impl Pause {
                 }
                 _ => return Err("the pause menu's fire mode / tactical map swap (the controls' layout): not written"),
             }
+            self.chosen = true;
             // m_flag4: RESUME's line closes
             if self.sel == 0 {
                 self.close(state, menu, cam)?;

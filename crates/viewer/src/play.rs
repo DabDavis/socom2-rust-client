@@ -528,18 +528,30 @@ impl Play {
         let before = (pause.open, pause.sel, *opts);
         // (lane pplayer12) the drawn part: OpenPauseMenu's bar at the first line, then HudTick's slide and pulse (the
         // slide on the line selected before the input)
-        let (was_open, sel_before) = (pause.open, pause.sel.max(0) as usize);
+        let (was_open, sel_before, panel_before) = (pause.open, pause.sel.max(0) as usize, pause.panel);
         if let Err(e) = pause.hud_tick(state, true, menu, cam, opts, 1.0 / 60.0) {
             eprintln!("[play] tick {ticks}: the pause menu refused: {e}");
             *refused = Some(e);
         }
+        // (lane pplayer13) every HudTick: the question's panel, the close's fade, the blink
         if pause.open && !was_open {
             if draw.line_y.iter().all(Option::is_none) {
                 draw.init(&client::hudpause::SELECTABLE);
             }
-            draw.open();
-        } else if pause.open {
-            draw.tick(sel_before, pause.sel.max(0) as usize, pause.panel, 1.0 / 60.0);
+            draw.open(sel_before, 1.0 / 60.0);
+        } else {
+            draw.tick(&client::hudpause::TickIn {
+                open_before: was_open,
+                open: pause.open,
+                sel_before,
+                sel: pause.sel.max(0) as usize,
+                panel_before,
+                panel: pause.panel,
+                yes: pause.yes,
+                question: pause.question,
+                chosen: pause.chosen,
+                dt: 1.0 / 60.0,
+            });
         }
         if before != (pause.open, pause.sel, *opts) {
             eprintln!("[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})", if pause.open { "open" } else { "closed" }, pause.sel, opts);

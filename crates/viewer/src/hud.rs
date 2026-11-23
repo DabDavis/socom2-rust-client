@@ -46,6 +46,8 @@ pub struct Hud {
     said: std::collections::BTreeSet<&'static str>,
     /// (lane ai31) `data_00408F08`: the HUD owner's m_socom2_e1_4 as the last CHUD::Tick left it
     owner_up: bool,
+    /// (lane pplayer13) the pause menu's title: mission.rdr's description (`client::hudpause::mission_name`)
+    pause_title: Option<Vec<u8>>,
 }
 
 /// (lane ai31) The player dead: what CHUD::Tick's dead arm and the flashes read -- the killer's display name (its
@@ -203,6 +205,8 @@ impl Hud {
                     for n in names {
                         self.tables.load(files, &n, 0);
                     }
+                    // (lane pplayer13) OpenPauseMenu's TranslateString(func_002A42A0(&theMission))
+                    self.pause_title = extra.as_ref().map(|m| client::hudpause::mission_name(m, &self.tables));
                 }
                 Ok((hud, wl))
             })();
@@ -340,7 +344,7 @@ impl Hud {
         // (lane pplayer12) the pause menu (CZPauseTest::Draw in the HUD's phase): the lines' texts OpenPauseMenu's --
         // GetString's for the plain lines and the options' -- the mission's name (func_002A42A0, asm only) refused
         if let Some((pz, d, o)) = live.as_ref().and_then(|l| l.pause)
-            && pz.open
+            && d.drawn(pz.open)
             && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
         {
             let g = |id: i32| Some(self.tables.string(id).to_vec());
@@ -359,16 +363,13 @@ impl Hud {
                 None,
                 None,
             ];
-            if self.said.insert("pause title") {
-                eprintln!("[hud] said: the pause menu's mission name (func_002A42A0: asm only) not drawn");
+            if self.pause_title.is_none() && self.said.insert("pause title") {
+                eprintln!("[hud] refused: the pause menu's title (no mission.rdr read: no database)");
             }
             let n0 = leaves.len();
-            let r = d.leaves(&lines, None, pz.sel.max(0) as usize, pz.panel, &font, "font_text_01", &mut leaves);
+            d.leaves(&lines, self.pause_title.as_deref(), pz.panel, pz.question, &font, "font_text_01", &mut leaves);
             if self.said.insert("pause leaves") {
-                eprintln!("[hud] the pause menu drawn: {} leaves (bar {:?})", leaves.len() - n0, d.bar_y);
-            }
-            if r.is_none() && self.said.insert("pause question") {
-                eprintln!("[hud] refused: the pause menu's question panel (m_panel2's tree): not written");
+                eprintln!("[hud] the pause menu drawn: {} leaves (bar {:?}, title {:?})", leaves.len() - n0, d.bar_y, self.pause_title.as_ref().map(|t| String::from_utf8_lossy(t)));
             }
         }
         // (lane hud6) the open pop-up's items (CHudPopups::Draw), last
