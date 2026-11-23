@@ -118,6 +118,10 @@ pub struct Scene {
     pub mission_rdr: Option<Box<dyn FnMut(&[u8], &[u8]) -> Option<gamez::rdr::Value>>>,
     /// The UI variables (`theUIVarManager`).
     pub uivars: crate::equip::UiVars,
+    /// (lane ai31) The single-player career as `CCareerStats::SetUIVars` prints it (theMission +0x1950: the
+    /// thirteen numbers in its order, and m_kills for the valve sp_career_kills) -- the caller's (`sim::sealstats`'s
+    /// `Career`, taken up by the exit screen's func_001F21B0); None: SetCareerStatsUIVars refused.
+    pub career: Option<(Vec<Vec<u8>>, i32)>,
     /// `CZWeapon::m_listWeapons` (zweapon.rdr; empty when not given).
     pub weapons: crate::equip::Weapons,
     /// A character type's weapons (`CCharacterType::GetByNameMod(name)->m_weapons`), by name.
@@ -450,6 +454,20 @@ impl Host for Scene {
             // the mission's memory, the options' store)
             b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
             | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" | b"FADEALLSOUNDS" | b"STOPALLSOUNDS" => true,
+            // (lane ai31) CCareerStats::SetUIVars (fts_mission.cpp, OVL1 0x2A3BC0): SPCareerStats a temporary list of
+            // the thirteen numbers as strings (a CRdrEditor's push(0), addstringnode x13, pop), the valve
+            // sp_career_kills -- GetByName, not made -- set to the kills
+            b"SETCAREERSTATSUIVARS" => {
+                let Some((list, kills)) = self.career.clone() else {
+                    z.refused.get_or_insert("SetCareerStatsUIVars: the career (CCareerStats) not given".into());
+                    return Some(true);
+                };
+                self.uivars.add(b"SPCareerStats", Some(crate::equip::UiValue::List(list)), crate::equip::UIVL_TEMPORARY);
+                if let Some(v) = z.valve_by_name(b"sp_career_kills") {
+                    z.set_valve(v, kills);
+                }
+                true
+            }
             b"MC_CHANGED" => {
                 // HasChanged(1, &slot): an unchanged card
                 let v = z.valve_create(b"mc_changed_slot", 1);
@@ -684,6 +702,7 @@ impl Frontend {
                 mission: None,
                 mission_rdr: None,
                 uivars: crate::equip::UiVars::default(),
+                career: None,
                 weapons: crate::equip::Weapons::default(),
                 char_weapons: Box::new(|_| None),
                 loadouts: crate::equip::Loadouts::new(),

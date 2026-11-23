@@ -263,6 +263,8 @@ impl Front {
                     // %f: the host's printf
                     ui::equip::UiValue::Real(_) => None,
                     ui::equip::UiValue::Str(s) => Some(s.clone()),
+                    // (lane ai31) a list's Format (SPCareerStats): not written
+                    ui::equip::UiValue::List(_) => None,
                 };
             }
             let mut m = vars.borrow_mut();
