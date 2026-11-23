@@ -543,6 +543,12 @@ impl Play {
         self.cam.as_ref().map(|c| (c.0.mode, c.0.zoom.current))
     }
 
+    /// (lane loop) Whether this frame's camera tick runs the tether (GetTetherCamPoints: the death camera's
+    /// SetDeathState and UpdateDeathCamState are its): not while first person stays up (no camera: yes).
+    pub fn death_cam_runs(&self) -> bool {
+        self.cam.as_ref().is_none_or(|c| c.0.mode_after_fts() == sim::camera::MODE_TETHER)
+    }
+
     pub fn game_camera(&self) -> Option<[f32; 16]> {
         self.last_cam
     }

@@ -790,7 +790,13 @@ impl Scene {
             }
             // the killer's world child: the victims' (FreeSeal's `child` is never filled)
             let killer_child = cb.killer_idx.and_then(|i| cb.child_of(i));
-            if let (Some(dc), Some(k)) = (cb.death_cam.as_mut(), death_k) {
+            // (lane loop) held while the camera stays in first person (the player down zoomed: the tether, and with it
+            // SetDeathState(1), comes up once CameraZoom's dead arm has turned the view back)
+            let dc_runs = p.death_cam_runs();
+            if !dc_runs && cb.death_cam.as_ref().is_some_and(|d| d.state == 1) {
+                eprintln!("[combat] the death camera: held, first person still up");
+            }
+            if let (Some(dc), Some(k), true) = (cb.death_cam.as_mut(), death_k, dc_runs) {
                 // (lane ai30) the SEAL followed (the player's id 2, or the killer's) and its look; then GetDeadCamPoints'
                 // turns for the camera's tick (deathview_record on cb-die-1: 613/613)
                 let bc = if cb.dc_follow.is_some() { cb.killer } else { Some(2) };
