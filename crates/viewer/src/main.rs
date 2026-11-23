@@ -66,6 +66,10 @@ static HOOK_NS: AtomicU64 = AtomicU64::new(0);
 /// GPU waited for (`--bench --nosync`), the present (the window).
 static SYNC_NS: AtomicU64 = AtomicU64::new(0);
 static PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+/// (lane loop2) F11: the next presented frame read back off the window's surface texture (what the window is
+/// handed: the blit's output) into `shots_dir()` -- the window checked where the display cannot be photographed
+/// (Xvfb: no DRI3, lavapipe presents black)
+static GRAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Scene {
     files: gamez::files::Files,
@@ -3696,7 +3700,10 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                     let start = String::from_utf8_lossy(&screen).into_owned();
                     eprintln!("[fe] CloseAndSwitch: the menus on {start}");
                     match fe::FrontEnd::new_with(&self.iso, false, &start, &mut |f| fe::carry_valves(f, &valves)) {
-                        Ok(f) => self.fe = Some(f),
+                        Ok(mut f) => {
+                            on_gpu(&mut f, &self.scene.as_ref().unwrap().gpu);
+                            self.fe = Some(f);
+                        }
                         Err(e) => {
                             eprintln!("[fe] the menus: {e}");
                             self.fe = None;
@@ -3754,7 +3761,10 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 if let Some((stats, career, success)) = p.exit.take() {
                     eprintln!("[play] EndMission: the exit screen");
                     match fe::FrontEnd::exit(&self.iso, &self.fe_valves, &stats, &career, success) {
-                        Ok(f) => {
+                        Ok(mut f) => {
+                            // (the mission's frames in flight on the GS thread first: their present would follow)
+                            scene.pipe.settle();
+                            on_gpu(&mut f, &scene.gpu);
                             self.fe = Some(f);
                             self.window.as_ref().unwrap().request_redraw();
                             return;
@@ -3803,12 +3813,22 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         }
     }
 
+    /// The front end's GS drawn on the GPU back end, as the map's is (the present shows the GPU's buffer; memory's
+    /// read-out where it holds none). (lane loop2) EVERY front end the window makes -- the first, the exit screen's
+    /// and the menus CloseAndSwitch opens: the later two drew into their own memory (the soft rasteriser) while the
+    /// present took the GPU's buffer at the same FBP -- the mission's last frame, shown on after EndMission.
+    fn on_gpu(f: &mut fe::FrontEnd, gpu: &Arc<Mutex<render::GpuGs>>) {
+        let g = gpu.clone();
+        f.pipe.gs.rasterize = false;
+        f.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+            g.lock().unwrap().kick(mem, clut, kind, ctx, v);
+        }));
+    }
+
     /// The displayed buffer `r` into the window: the GPU's buffer when it holds the picture, else
     /// memory's read-out (the same values).
     fn present(gfx: &mut Gfx, gpu: &mut render::GpuGs, mem: &gs::mem::LocalMem, r: gs::display::DisplayRect) {
-        let direct = gpu
-            .drawn_color(r.fbp, r.fbw, r.psm)
-            .map(|(t, _)| t.create_view(&Default::default()));
+        let direct = gpu.drawn_color(r.fbp, r.fbw, r.psm).map(|(t, _)| t.create_view(&Default::default()));
         let view = match direct {
             Some(v) => {
                 gpu.queue.write_buffer(&gfx.rect, 0, bytemuck_u32(&[r.dbx, r.dby, r.w, r.h]));
@@ -3898,6 +3918,18 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([enc.finish()]);
+        if GRAB.swap(false, Ordering::Relaxed) && gfx.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            let (w, h) = (gfx.config.width, gfx.config.height);
+            let px = gpu.readback(&frame.texture, wgpu::TextureAspect::All, w, 4, 0, h);
+            let bgra = matches!(gfx.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+            let rgba: Vec<u8> = px.chunks(4).flat_map(|c| if bgra { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] }).collect();
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+            let p = shots_dir().join(format!("window_{}_{:03}.png", t.as_secs(), t.subsec_millis()));
+            match save_png(&p, w, h, &rgba) {
+                Ok(()) => eprintln!("[window] wrote {} (the surface as presented)", p.display()),
+                Err(e) => eprintln!("[window] {e}"),
+            }
+        }
         gpu.queue.present(frame);
     }
 
@@ -3933,7 +3965,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
             let caps = surface.get_capabilities(&gpu.adapter);
             let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
             let config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC),
                 format,
                 width: size.width.max(1),
                 height: size.height.max(1),
@@ -4016,13 +4048,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                 }
             }
             if let Some(f) = self.fe.as_mut() {
-                // the front end's GS draws on the GPU back end, as the map's does (the present shows
-                // the GPU's buffer; memory's read-out where it holds none)
-                let g = scene.gpu.clone();
-                f.pipe.gs.rasterize = false;
-                f.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
-                    g.lock().unwrap().kick(mem, clut, kind, ctx, v);
-                }));
+                on_gpu(f, &scene.gpu);
             }
             eprintln!("{} on {}", self.map, scene.gpu.lock().unwrap().adapter_name);
             self.scene = Some(scene);
@@ -4057,6 +4083,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
                         if !event.repeat {
                             match k {
                                 KeyCode::Escape => el.exit(),
+                                KeyCode::F11 => GRAB.store(true, Ordering::Relaxed),
                                 _ if self.fe.is_some() => {}
                                 KeyCode::BracketLeft => self.switch(-1),
                                 KeyCode::BracketRight => self.switch(1),
