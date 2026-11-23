@@ -94,8 +94,8 @@ pub(crate) struct Live {
     /// (lane aibody12) AttackTick's RELOAD pushes CanPushAiState allowed this pass (`Free::reload_push`, after the
     /// sensing pass with the TARGET/PURSUE ones)
     pub reload_pushes: Vec<usize>,
-    /// (lane aibody12) ChooseWeapon's calls live (kept the weapon in hand, found none)
-    pub choose_counts: [usize; 2],
+    /// (lane aibody12) ChooseWeapon's calls live (took an item, found none; lane aibody17: of the first, a change of item)
+    pub choose_counts: [usize; 3],
     /// (lane ai18) AttackTick's exits counted: the spray, the let-go, out (no item), on past the head (the gate)
     pub attack_counts: [usize; 4],
     /// (lane ai18) AttackTicks skipped with no body made (its let-go's draws missing from the stream)
@@ -135,6 +135,17 @@ pub(crate) struct PlayerSight {
     /// the first ENEMY take (frame, target): from then m_targetSum and the squads' Notify(0) are refused -- the player's
     /// take is OPEN (tests/player_sight_record.rs: the records' visibility parts from ours by an exact x2 at first)
     pub enemy_take: Option<(u32, usize)>,
+}
+
+/// (lane aibody17) ChooseWeapon's change of item (seal_ai.cpp 0x563470): `CZKit::SetCurItemByIndex(best)` on the AI body's
+/// kit ([`sim::kit::Body::set_cur_item`]: the item, its wait, ChangeItemModel's request, a fire mode cycled in when it
+/// has none). Refused: a body whose m_zoomstate is 3 (the night-scope branch reads CWorld's m_night_mission and the
+/// forced settings -- an AI body is never zoomed by its controller, so this is not met).
+pub(crate) fn ai_change_item(play: &mut crate::play::Play, b: usize) -> Result<(), String> {
+    if play.player.zoom.state == 3 {
+        return Err("ChooseWeapon's SetCurItemByIndex on a body in zoom state 3 (the night scope's branch): not written".into());
+    }
+    play.player.body.set_cur_item(b as i32).map_err(|e| format!("ChooseWeapon's SetCurItemByIndex({b}): {e}"))
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -823,7 +834,12 @@ impl Live {
             }
             match sim::sreload::choose_weapon(&items) {
                 Some(b) if b as i32 != kit.selected => {
-                    return Err(format!("ChooseWeapon: item {b} over the one in hand -- SetCurItemByIndex and func_00565D30 (the AI's look at its weapon's change) not written"));
+                    // (lane aibody17) the change: SetCurItemByIndex(best) on the body's kit, func_00565D30, SetTrigger(false)
+                    ai_change_item(play, b)?;
+                    self.d30(census, play, tg, &mut *i.rand, i.navy).map_err(|e| format!("ChooseWeapon's {e}"))?;
+                    play.player.body.kit.set_trigger(false);
+                    self.choose_counts[0] += 1;
+                    self.choose_counts[2] += 1;
                 }
                 Some(_) => {
                     kit.set_trigger(false);
@@ -832,6 +848,7 @@ impl Live {
                 None => self.choose_counts[1] += 1,
             }
         }
+        let kit = &mut play.player.body.kit;
         // CurMagHasAmmo (an AI's infinite ammunition: none -- the cheat is the player's)
         if !kit.cur_mag_has_ammo(false) {
             if !kit.cur_item_has_ammo() {
@@ -958,6 +975,54 @@ impl Live {
     /// game's stream; the trigger let go and the aim dropped when the aim is not ok; the timer run out:
     /// func_00565D30 refused; WillFireWeapon with the trigger up (0 or 3: the burst count cleared, no shot), with it
     /// down refused (the weapon-up Weight and CanFire on the AI body).
+    /// func_00565D30 (seal_ai.cpp, OVL2 0x565D30: `sim::airand::d30_case`, held by airand_record's Aw lines) then the two
+    /// rolled -- the timer's end in AttackTick's tail and ChooseWeapon's change of item. Its inputs: the item's GetIDType and
+    /// m_maxfiremode, its m_ai_params' ends (GetWeaponEffectiveRange), func_0060A850 on the own target and its GetRange
+    /// (sqrtf(m_distSq): the cache at m_dist, when set, holds that same root -- Update clears bit 0 whenever the vector
+    /// changes), m_navyseal. m_6c0 (the count it sets: data_006501F0 / F8) has no reader in the decomp: listed, not carried.
+    fn d30(&mut self, census: usize, play: &mut crate::play::Play, tg: sim::target::Tg, rand: &mut dyn FnMut() -> i32, navy: bool) -> Result<(), String> {
+        let kit = &mut play.player.body.kit;
+        let w = kit.cur().ok_or("func_00565D30: the item in hand")?;
+        let mode = kit.fire_modes.get(kit.selected.max(0) as usize).copied().ok_or("func_00565D30: the item's fire mode")?;
+        let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
+        let c = sim::airand::D30Case {
+            id: w.id_type as i32,
+            max_mode: w.max_fire_mode,
+            mode0: mode,
+            min_range: w.ai_range.0,
+            max_range: w.ai_range.1,
+            valid: tg.valid,
+            dist_sq,
+            dist: dist_sq.sqrt(),
+            tflags: 0,
+            navy,
+        };
+        let mut tr = self.attack.get(&census).ok_or("func_00565D30: the AI's trigger words (m_734..m_748) not made")?.tr;
+        let choice = sim::airand::d30_case(&c, Default::default());
+        let new_mode = match choice {
+            sim::airand::D30Choice::None => None,
+            sim::airand::D30Choice::Fixed([a, b, c2, d], m) => {
+                tr.set_times(a, b, c2, d, &mut G(&mut *rand));
+                Some(m)
+            }
+            sim::airand::D30Choice::Chance([a, b, c2, d]) => {
+                let burst = sim::airand::chance(0.5, &mut G(&mut *rand));
+                tr.set_times(a, b, c2, d, &mut G(&mut *rand));
+                Some(if burst { sim::airand::BURST } else { sim::airand::AUTOFIRE })
+            }
+        };
+        if let Some(m) = new_mode {
+            kit.set_cur_fire_mode(m);
+            self.attack_unapplied.insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
+        }
+        tr.roll(&mut G(&mut *rand));
+        self.attack.get_mut(&census).unwrap().tr = tr;
+        if std::env::var_os("AI26_TRACE").is_some() {
+            eprintln!("[ai26] {census} func_00565D30: {choice:?} mode {new_mode:?} -> m_744 {} m_748 {}", tr.m744, tr.m748);
+        }
+        Ok(())
+    }
+
     fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, tg: sim::target::Tg) -> Result<bool, String> {
         let kit = &play.player.body.kit;
         let tc = self.census_of(tg.ent).ok_or("the tail: the own target a turret (its GetTargetPosW)")?;
@@ -1070,51 +1135,9 @@ impl Live {
             self.attack_counts_tail[1] += 1;
         }
         if o.timer_out {
-            // (lane ai26) func_00565D30 (seal_ai.cpp, OVL2 0x565D30: `sim::airand::d30_case`, held by airand_record's Aw
-            // lines) then the two rolled. Its inputs: the item's GetIDType and m_maxfiremode, its m_ai_params' ends
-            // (GetWeaponEffectiveRange), func_0060A850 on the own target and its GetRange (sqrtf(m_distSq): the cache at
-            // m_dist, when set, holds that same root -- Update clears bit 0 whenever the vector changes). m_6c0 (the
-            // count it sets: data_006501F0 / F8) has no reader in the decomp: listed, not carried.
-            let kit = &mut play.player.body.kit;
-            let w = kit.cur().ok_or("func_00565D30: the item in hand")?;
-            let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
-            let c = sim::airand::D30Case {
-                id: w.id_type as i32,
-                max_mode: w.max_fire_mode,
-                mode0: mode,
-                min_range: w.ai_range.0,
-                max_range: w.ai_range.1,
-                valid: tg.valid,
-                dist_sq,
-                dist: dist_sq.sqrt(),
-                tflags: 0,
-                navy: false,
-            };
-            let rand = &mut *i.rand;
-            let mut tr = self.attack[&census].tr;
-            let choice = sim::airand::d30_case(&c, Default::default());
-            let new_mode = match choice {
-                sim::airand::D30Choice::None => None,
-                sim::airand::D30Choice::Fixed([a, b, c2, d], m) => {
-                    tr.set_times(a, b, c2, d, &mut G(&mut *rand));
-                    Some(m)
-                }
-                sim::airand::D30Choice::Chance([a, b, c2, d]) => {
-                    let burst = sim::airand::chance(0.5, &mut G(&mut *rand));
-                    tr.set_times(a, b, c2, d, &mut G(&mut *rand));
-                    Some(if burst { sim::airand::BURST } else { sim::airand::AUTOFIRE })
-                }
-            };
-            if let Some(m) = new_mode {
-                kit.set_cur_fire_mode(m);
-                self.attack_unapplied.insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
-            }
-            tr.roll(&mut G(&mut *rand));
-            self.attack.get_mut(&census).unwrap().tr = tr;
+            // (lane ai26) func_00565D30 then the two rolled ([`Live::d30`])
+            self.d30(census, play, tg, &mut *i.rand, i.navy)?;
             self.attack_counts_callout[2] += 1;
-            if std::env::var_os("AI26_TRACE").is_some() {
-                eprintln!("[ai26] {census} func_00565D30: {choice:?} mode {new_mode:?} -> m_744 {} m_748 {}", tr.m744, tr.m748);
-            }
         }
         // WillFireWeapon (AttackTick's return): the body's kit with its weapon-up's Weight and CanFire
         let cx = play.setup.ctx();

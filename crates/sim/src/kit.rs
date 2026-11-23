@@ -1086,7 +1086,7 @@ impl Body {
 
     /// `CZKit::SetCurItemByIndex(index)`: the same item only checks its reticle; else the item
     /// selected and ChangeItemModel's request by the new item's fire class.
-    pub(crate) fn set_cur_item(&mut self, index: i32) -> R<()> {
+    pub fn set_cur_item(&mut self, index: i32) -> R<()> {
         let i = self.kit.wrap(index);
         if i == -1 || i == self.kit.selected {
             return Ok(());

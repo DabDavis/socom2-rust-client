@@ -155,6 +155,9 @@ fn main() {
             }
             best = best.min(secs);
         }
+        if std::env::var_os("VU_BENCH_TRACKED").is_some() {
+            tracked(&micros, &launches, vu.plans_trusted());
+        }
         let n = launches.len() as f64;
         let pf = per_field(f);
         println!(
@@ -170,4 +173,83 @@ fn main() {
             pf
         );
     }
+}
+
+/// (lane vujit5) `VU_BENCH_TRACKED=1`: every launch run tracked ([`Vu1::run_tracked`]) from its recorded start
+/// (must commit, and be the recording) and from a guess -- the launch before's start registers and memory, what
+/// changed since that launch ended laid over -- committed only when [`vu::Track::valid`] passes, then held to
+/// the recording: registers, memory, end pc, clocks, packets.
+fn tracked(micros: &[Vec<u32>], launches: &[Prepared], trusted: bool) {
+    let mut vu = Vu1::new();
+    vu.set_micro_trusted(trusted);
+    let mut cur = usize::MAX;
+    let (mut exact_ok, mut exact_bad, mut untracked) = (0u64, 0u64, 0u64);
+    let (mut g_ok, mut g_wrong) = (0u64, 0u64);
+    let mut refused = std::collections::BTreeMap::<String, u64>::new();
+    let same = |vu: &Vu1, r: &vu::RunResult, l: &Prepared| {
+        !r.runaway
+            && r.end_pc == l.end_pc
+            && r.cycle == l.cycle
+            && r.t == l.t
+            && r.kicks.len() == l.kicks.len()
+            && r.kicks
+                .iter()
+                .zip(&l.kicks)
+                .all(|(a, (q, w))| a.qw == *q && a.data.len() * 4 == w.len() && a.data.iter().flatten().eq(w.iter()))
+            && vu.state == l.after
+            && vu.mem == l.mem_after
+    };
+    let mut trk = vu::Track::new();
+    for (k, l) in launches.iter().enumerate() {
+        if l.micro_idx != cur {
+            vu.micro.copy_from_slice(&micros[l.micro_idx]);
+            vu.code_changed();
+            cur = l.micro_idx;
+        }
+        // the exact start
+        trk.reset();
+        vu.state = l.before;
+        vu.mem.copy_from_slice(&l.mem);
+        let Ok(r) = vu.run_tracked(l.pc, &mut trk) else { continue };
+        if !trk.ok {
+            untracked += 1;
+        } else {
+            let (mut cs, mut cm) = (l.before, l.mem.clone());
+            let ok = trk.valid(&l.before, &l.mem, &l.before, &l.mem).and_then(|_| trk.commit(&l.before, &l.mem, &vu.state, &vu.mem, &mut cs, &mut cm));
+            let ok = ok.is_ok() && cs == l.after && cm == l.mem_after && same(&vu, &r, l);
+            if ok { exact_ok += 1 } else { exact_bad += 1 }
+        }
+        // the guess: the launch before's start
+        if k == 0 || launches[k - 1].micro_idx != l.micro_idx {
+            continue;
+        }
+        let p = &launches[k - 1];
+        let mut gs = p.before;
+        (gs.top, gs.itop, gs.tpc) = (l.before.top, l.before.itop, l.before.tpc);
+        let mut gm = p.mem.clone();
+        for i in 0..gm.len() {
+            if l.mem[i] != p.mem_after[i] {
+                gm[i] = l.mem[i];
+            }
+        }
+        trk.reset();
+        vu.state = gs;
+        vu.mem.copy_from_slice(&gm);
+        let Ok(r) = vu.run_tracked(l.pc, &mut trk) else { continue };
+        let (mut cs, mut cm) = (l.before, l.mem.clone());
+        match trk.valid(&gs, &gm, &l.before, &l.mem).and_then(|_| trk.commit(&gs, &gm, &vu.state, &vu.mem, &mut cs, &mut cm)) {
+            Ok(()) => {
+                let s = vu.state;
+                let mem = vu.mem.clone();
+                (vu.state, vu.mem) = (cs, cm.clone());
+                let ok = same(&vu, &r, l);
+                (vu.state, vu.mem) = (s, mem);
+                if ok { g_ok += 1 } else { g_wrong += 1 }
+            }
+            Err(e) => *refused.entry(format!("{e:?}")).or_default() += 1,
+        }
+    }
+    println!(
+        "  tracked: exact starts {exact_ok} committed and equal, {exact_bad} NOT, {untracked} untracked; the launch before's start: {g_ok} committed and equal, {g_wrong} WRONG; refused {refused:?}"
+    );
 }

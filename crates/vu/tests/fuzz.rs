@@ -429,3 +429,122 @@ fn a_planted_change_is_caught() {
     println!("a fault planted in the block plans: {differ} of 2000 programs differ");
     assert!(differ > 5, "the planted plan fault was not caught");
 }
+
+/// (lane vujit5) A tracked run ([`Vu1::run_tracked`]) from a guess -- the true start with a few registers'
+/// lanes and memory words changed -- committed onto the true start only when [`vu::Track::valid`] passes,
+/// must be the true run: every register, data memory, every packet, the end pc, steps and clocks. Two
+/// launches in a row, the sets accumulated (a segment). The guess equal to the truth must pass whenever
+/// the run stayed tracked. `VU_FUZZ_N` programs (default 10,000).
+#[test]
+fn tracked_runs_commit_only_what_they_read() {
+    let n: u64 = std::env::var("VU_FUZZ_N").ok().and_then(|s| s.parse().ok()).unwrap_or(10_000);
+    let mut rng = Rng(0x7EAC_4ED5);
+    let enc = lower_encodings();
+    let (mut tried, mut passed, mut wrong, mut untracked, mut same_refused) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut refusals = std::collections::BTreeMap::new();
+    let mut first = Vec::new();
+    for k in 0..n {
+        let np = 8 + rng.below(56);
+        let micro = program(&mut rng, np, &enc);
+        let st = state(&mut rng, np);
+        let mem = memory(&mut rng);
+        // the guess: none, or a few lanes / words changed
+        let (mut gs, mut gm) = (st, mem.clone());
+        let exact = rng.chance(20);
+        if !exact {
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(5) {
+                    0 => gs.vf[1 + rng.below(31) as usize][rng.below(4) as usize] ^= 1 << rng.below(32),
+                    1 => gs.vi[1 + rng.below(15) as usize] ^= 1 << rng.below(16),
+                    2 => match rng.below(6) {
+                        0 => gs.acc[rng.below(4) as usize] ^= 1 << rng.below(32),
+                        1 => gs.q ^= 1 << rng.below(32),
+                        2 => gs.p ^= 1 << rng.below(32),
+                        3 => gs.i ^= 1 << rng.below(32),
+                        4 => gs.mac ^= 1 << rng.below(8),
+                        _ => gs.clip ^= 1 << rng.below(24),
+                    },
+                    // most where the programs' VIs point (quadwords below ~80), some anywhere
+                    _ => {
+                        let i = if rng.chance(80) { rng.below(320) } else { rng.below(4096) };
+                        gm[i as usize] ^= 1 << rng.below(32)
+                    }
+                }
+            }
+        }
+        let mk = |s: VuState, m: &[u32]| {
+            let mut v = Vu1::new();
+            v.micro.copy_from_slice(&micro);
+            v.code_changed();
+            v.mem.copy_from_slice(m);
+            v.state = s;
+            v
+        };
+        let (mut t, mut g) = (mk(st, &mem), mk(gs, &gm));
+        let mut trk = vu::Track::new();
+        let mut pc = 0;
+        let mut res = Vec::new();
+        let mut bad = false;
+        for _ in 0..2 {
+            let (a, b) = (t.run(pc), g.run_tracked(pc, &mut trk));
+            match (a, b) {
+                (Ok(a), Ok(b)) if !a.runaway => res.push((a, b)),
+                _ => {
+                    bad = true;
+                    break;
+                }
+            }
+            pc = t.state.tpc;
+            if g.state.tpc != pc {
+                break; // the guess went elsewhere: the second launch is not the same launch
+            }
+        }
+        if bad || res.is_empty() {
+            continue;
+        }
+        tried += 1;
+        if !trk.ok {
+            untracked += 1;
+            continue;
+        }
+        let (mut cs, mut cm) = (st, mem.clone());
+        let ok = trk.valid(&gs, &gm, &st, &mem).and_then(|_| trk.commit(&gs, &gm, &g.state, &g.mem, &mut cs, &mut cm));
+        match ok {
+            Err(e) => {
+                *refusals.entry(format!("{e:?}")).or_insert(0u64) += 1;
+                if exact {
+                    same_refused += 1;
+                }
+            }
+            Ok(()) => {
+                passed += 1;
+                let same = res.iter().all(|(a, b)| a == b) && cs == t.state && cm == t.mem;
+                if !same {
+                    wrong += 1;
+                    if first.len() < 4 {
+                        first.push(format!(
+                            "program {k}: results equal {}, state equal {}, mem equal {}; reads {:?}; state words differ {:?} (committed, true, guess, start)",
+                            res.iter().all(|(a, b)| a == b),
+                            cs == t.state,
+                            cm == t.mem,
+                            trk.r,
+                            (0..STATE_WORDS)
+                                .filter(|&i| cs.to_words()[i] != t.state.to_words()[i])
+                                .map(|i| (i, cs.to_words()[i], t.state.to_words()[i], gs.to_words()[i], st.to_words()[i]))
+                                .collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "{n} programs: {tried} ran, {untracked} untracked, {passed} committed ({wrong} wrong), {same_refused} exact guesses refused; refused {refusals:?}"
+    );
+    for f in &first {
+        println!("{f}");
+    }
+    assert_eq!(wrong, 0, "a committed tracked run differs from the true run");
+    assert_eq!(same_refused, 0, "an exact guess was refused");
+    assert!(passed > tried / 10, "too few runs committed to hold anything");
+}

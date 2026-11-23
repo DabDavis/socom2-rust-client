@@ -43,6 +43,55 @@ pub(super) fn run(tis: &[Ti], cx: &mut Ctx) -> i32 {
     cx.target
 }
 
+/// (lane vujit5) [`run`] for a tracked run ([`Vu1::run_tracked`]): each Mop's data memory access and flag read
+/// recorded in `k` before its handler runs (the handlers themselves stay as the untracked run has them).
+pub(super) fn run_tracked(tis: &[Ti], cx: &mut Ctx, k: &mut Track) -> i32 {
+    for t in tis {
+        let m = &t.m;
+        let vi = |r: u8| cx.st.vi[r as usize & 15];
+        let lanes = (t.lanes[0] & 1 | (t.lanes[1] & 1) << 1 | (t.lanes[2] & 1) << 2 | (t.lanes[3] & 1) << 3) as u8;
+        match m.kind {
+            M_LQ => k.mread(qa(sx16(vi(m.a)) + m.imm) >> 2, lanes),
+            M_SQ => k.mwrite(qa(sx16(vi(m.a)) + m.imm) >> 2, lanes),
+            M_LQI if m.f != 0 => k.mread(qa(vi(m.a) as i32) >> 2, lanes),
+            M_SQI => k.mwrite(qa(vi(m.a) as i32) >> 2, lanes),
+            M_ILW => k.mread(qa(sx16(vi(m.a)) + m.imm) >> 2, 1 << (m.c & 3)),
+            M_ILWR => k.mread(qa(vi(m.a) as i32) >> 2, 1 << (m.c & 3)),
+            M_ISW => k.mwrite(qa(sx16(vi(m.a)) + m.imm) >> 2, lanes),
+            M_ISWR => k.mwrite(qa(vi(m.a) as i32) >> 2, lanes),
+            M_XGKICK => {
+                // the length walk reads only quadwords of the packet it measures (at most MEMQ of them)
+                let q = vi(m.a) & (MEMQ as u32 - 1);
+                let n = (kick_length(cx.mem, q) as usize).min(MEMQ);
+                for i in 0..n {
+                    k.mread(q as usize + i, 15);
+                }
+            }
+            M_FMAND | M_FMOR | M_FMEQ => {
+                cx.r.cycle = cx.c0 + m.cyc;
+                k.mac_read(cx.r.flag_src(true));
+            }
+            M_FCGET | M_FCAND | M_FCEQ | M_FCOR => {
+                cx.r.cycle = cx.c0 + m.cyc;
+                k.clip_read(cx.r.flag_src(false));
+            }
+            M_PAIR => {
+                // a whole pair's memory access is not seen here
+                let q = m.imm as usize & (MICROP - 1);
+                if matches!(
+                    cx.dec[q].lname,
+                    L_LQ | L_SQ | L_LQI | L_LQD | L_SQI | L_SQD | L_ILW | L_ILWR | L_ISW | L_ISWR | L_XGKICK
+                ) {
+                    k.ok = false;
+                }
+            }
+            _ => {}
+        }
+        (t.h)(cx, t);
+    }
+    cx.target
+}
+
 #[inline(always)]
 fn qa(base: i32) -> usize {
     ((base & (MEMQ as i32 - 1)) * 4) as usize
