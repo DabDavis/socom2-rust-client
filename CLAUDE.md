@@ -372,6 +372,10 @@ that cannot fail will lie).
   - Mops: `lo()` fills `e` with the lower op's dest bits; a Mop kind that reads `e` for something
     else must clear it (M_IB read random dests as "use the slots" until the fuzz caught it). The
     fuzz (`VU_FUZZ_N`) catches what the replay's 3 programs never reach: run it after any Mop change.
+  - Mops run compiled (`core/tc.rs`: a handler per Mop, chosen when the plan is made). A new Mop
+    kind or field needs its handler and its `handler()` pick; the replay's `coverage` runs take
+    `run_block`, not tc -- tc is held by the fuzz and by `vu --example bench` (every recorded
+    launch checked). Blocks chain inside tc only through a plan already checked in this run.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies
