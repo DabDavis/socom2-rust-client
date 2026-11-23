@@ -1,0 +1,110 @@
+//! (lane pplayer17) `--pad-rec DIR`: the viewer driven by a port record's own pad -- each mission frame's `[sim] I` line
+//! (the KEY_STATEs and the sticks' raw bytes the player's controller read) and its `[sim] F` dT (the port's virtual
+//! clock: its frames are not 1/60) -- from the mission's first frame, so the viewer's whole frame (the player, the
+//! followers, `Combat::land`) runs on the input the record ran on. Its rounds' hits are then compared with the record's
+//! `[cb] H` lines (frame, victim, shooter, in order) and each victim's death (`[cb] h .. alive 0`) with the viewer's.
+//! The record read only through `gamez::runlog::open`, line by line (a record runs to 800 MB).
+
+/// A frame's input: its dT, the buttons down (KEY_STATE 1 or 2), the sticks' raw bytes.
+pub struct Frame {
+    pub dt: f32,
+    pub down: [bool; 16],
+    pub raw: [u8; 4],
+}
+
+/// A hit: (frame, victim id, shooter id, the victim alive after it).
+pub type Hit = (u32, u32, u32, bool);
+
+pub struct PadRec {
+    pub frames: Vec<Frame>,
+    /// zVid.frameNumber at the first frame (the AIs' EventTick parity: `SOCOM_FRAME0`)
+    pub frame0: u32,
+    pub hits: Vec<Hit>,
+}
+
+fn hexf(s: &str) -> Option<f32> {
+    sim::record::hexf(s)
+}
+
+impl PadRec {
+    pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
+        use std::io::BufRead;
+        let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![] };
+        let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
+        // the H line waits for its h line (the victim's health after it)
+        let mut open_hit: Option<(u32, u32, u32)> = None;
+        for l in r.lines() {
+            let l = l.map_err(|e| e.to_string())?;
+            if let Some(x) = l.strip_prefix("[sim] F ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                frame = t.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+                dt = t.get(2).and_then(|v| hexf(v)).unwrap_or(f32::NAN);
+                if !in_mission {
+                    pr.frame0 = t.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    in_mission = true;
+                }
+            } else if let Some(x) = l.strip_prefix("[sim] I ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                let state: Vec<u8> = t.first().map_or(vec![], |s| s.bytes().map(|c| (c as char).to_digit(16).unwrap_or(0) as u8).collect());
+                let raw = t.iter().position(|w| *w == "raw").and_then(|i| Some([t.get(i + 1)?.parse().ok()?, t.get(i + 2)?.parse().ok()?, t.get(i + 3)?.parse().ok()?, t.get(i + 4)?.parse().ok()?]));
+                let (Some(raw), true) = (raw, state.len() == 16) else { return Err(format!("frame {frame}: an I line unread: {l}")) };
+                if pr.frames.len() as u32 != frame {
+                    return Err(format!("frame {frame}: its I line after {} frames", pr.frames.len()));
+                }
+                let mut down = [false; 16];
+                for (d, s) in down.iter_mut().zip(&state) {
+                    *d = *s == 1 || *s == 2;
+                }
+                pr.frames.push(Frame { dt, down, raw });
+            } else if let Some(x) = l.strip_prefix("[cb] H ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                let v = t.first().and_then(|v| v.parse().ok());
+                let sh = t.iter().position(|w| *w == "sh").and_then(|i| t.get(i + 1)?.parse().ok());
+                if let (Some(v), Some(sh)) = (v, sh) {
+                    open_hit = Some((frame, v, sh));
+                }
+            } else if let Some(x) = l.strip_prefix("[cb] h ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                let alive = t.iter().position(|w| *w == "alive").and_then(|i| t.get(i + 1)).is_none_or(|a| *a != "0");
+                if let Some((f, v, sh)) = open_hit.take()
+                    && t.first().and_then(|x| x.parse::<u32>().ok()) == Some(v)
+                {
+                    pr.hits.push((f, v, sh, alive));
+                }
+            }
+        }
+        if pr.frames.is_empty() {
+            return Err(format!("{}: no mission frame's I line", dir.display()));
+        }
+        Ok(pr)
+    }
+
+    pub fn pad(&self, k: usize) -> Option<crate::play::Pad> {
+        // the port's pad script presses at full pressure (no `pressure` command: 255)
+        self.frames.get(k).map(|f| crate::play::Pad { down: f.down, raw: f.raw, pressure: 1.0 })
+    }
+
+    /// The comparison over the frames both ran (`upto`): each frame's hits in order, then each victim's death frame.
+    /// The lines said; Err with the first difference.
+    pub fn compare(&self, ours: &[Hit], upto: u32) -> Result<String, String> {
+        let rec: Vec<&Hit> = self.hits.iter().filter(|h| h.0 < upto).collect();
+        let deaths = |v: &mut dyn Iterator<Item = &Hit>| -> Vec<(u32, u32)> {
+            let mut seen = std::collections::BTreeSet::new();
+            v.filter(|h| !h.3 && seen.insert(h.1)).map(|h| (h.0, h.1)).collect()
+        };
+        let (rd, od) = (deaths(&mut rec.iter().copied()), deaths(&mut ours.iter()));
+        let same = rec.iter().zip(ours).take_while(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3).count();
+        let said = format!(
+            "{} record hits, {} the viewer's, {same} the same in order; the deaths (frame, victim): record {rd:?}, viewer {od:?}",
+            rec.len(),
+            ours.len()
+        );
+        if same == rec.len() && same == ours.len() && rd == od && !rec.is_empty() {
+            Ok(said)
+        } else {
+            let at = |v: Option<&&Hit>| v.map(|h| format!("{h:?}")).unwrap_or("none".into());
+            Err(format!("{said}; the first difference: record {} viewer {}", at(rec.get(same)), at(ours.get(same).as_ref())))
+        }
+    }
+}

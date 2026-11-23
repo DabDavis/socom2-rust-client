@@ -50,6 +50,7 @@ mod hud;
 mod lod;
 mod mission;
 mod pad;
+mod padrec;
 mod play;
 mod tlist;
 mod world;
@@ -111,6 +112,8 @@ struct Scene {
     /// (lane aibody3) the sensor rays' frame: the frame's dT, mission.rdr's vision and SensorTick's constants, the
     /// map's materials (func_0060B120's opacities), the world's light grid (EntityLight)
     sn4_dt: f32,
+    /// (lane pplayer17) `--pad-rec`: every SEAL ticks once a frame on the frame's dT (the port record's), not 1/60
+    replay_dt: bool,
     /// (lane aibody7) the player's view as its PreTick reads it: the camera's matrix (its last SetMatrix: the previous
     /// frame's; None without the game camera), m_zoom_range, IsUsingItem(190) (the binoculars or a scope)
     pview: Option<(Option<[f32; 16]>, f32, bool)>,
@@ -242,6 +245,7 @@ impl Scene {
             weapon_overrides: false,
             aimaps: None,
             sn4_dt: 0.0,
+            replay_dt: false,
             pview: None,
             snooze_limits: None,
             sight_k: None,
@@ -3138,6 +3142,17 @@ fn main() {
             let (mut cycle, mut pop_frames) = (0u32, 0u32);
             // (lane aibody17) `PLAY_STATE_DUMP=path`: each tick's simulation state, a line a frame (`Scene::state_dump`)
             let mut dump = StateDump::open();
+            // (lane pplayer17) `--pad-rec DIR`: the port record's own pad and dT frame by frame (`padrec.rs`), the hits
+            // compared at the end
+            let padrec = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(|d| padrec::PadRec::read(std::path::Path::new(d)).unwrap_or_else(|e| panic!("[padrec] {e}")));
+            let mut rec_hits: Vec<padrec::Hit> = vec![];
+            let mut rec_ran = 0u32;
+            if let Some(r) = padrec.as_ref() {
+                s.replay_dt = true;
+                p.frame0 = r.frame0;
+                s.hear.frame0 = Some(r.frame0);
+                eprintln!("[padrec] {} frames, zVid.frameNumber {} at the first; {} hits in the record", r.frames.len(), r.frame0, r.hits.len());
+            }
             for k in 0..n {
                 let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
                 if skip_cam {
@@ -3425,6 +3440,13 @@ fn main() {
                         pad.down[3] = true;
                     }
                 }
+                let mut frame_dt = 1.0 / 60.0;
+                if let Some(r) = padrec.as_ref() {
+                    let Some(rp) = r.pad(k as usize) else { break };
+                    pad = rp;
+                    frame_dt = r.frames[k as usize].dt;
+                    p.tick_dt = Some(frame_dt);
+                }
                 // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
                 if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
                     && k + t >= n
@@ -3433,9 +3455,18 @@ fn main() {
                     pad.raw[2] = std::env::var("AI9_TURN_RAW").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
                 }
                 let t0 = std::time::Instant::now();
-                let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
+                let m = s.play_frame(&mut p, &pad, frame_dt);
                 sim_s += t0.elapsed().as_secs_f64();
                 s.state_dump(&p, k, &mut dump);
+                if padrec.is_some() {
+                    rec_ran = k + 1;
+                    if let Some(cb) = s.combat.as_mut() {
+                        for (v, sh, alive) in cb.hit_log.drain(..) {
+                            eprintln!("[padrec] frame {k}: hit {v} by {sh} alive {}", alive as u8);
+                            rec_hits.push((k, v, sh, alive));
+                        }
+                    }
+                }
                 // (lane pplayer11) EndMission: as the full pad's
                 if let Some(e) = p.exit.take() {
                     eprintln!("[play] EndMission at frame {k}: the exit screen");
@@ -3516,6 +3547,15 @@ fn main() {
             s.world_report();
             print_times(&t, wall);
             eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
+            if let Some(r) = padrec.as_ref() {
+                match r.compare(&rec_hits, rec_ran) {
+                    Ok(said) => eprintln!("[padrec] HELD over {rec_ran} frames: {said}"),
+                    Err(said) => {
+                        eprintln!("[padrec] DIFFER over {rec_ran} frames: {said}");
+                        std::process::exit(3);
+                    }
+                }
+            }
             if let (Some(out), Some((_, w, h, rgba))) = (pos("--out").and_then(|i| args.get(i + 1)), last) {
                 // --out FILE.png, or a directory: play_<map>.png in it
                 let mut p = PathBuf::from(out);
