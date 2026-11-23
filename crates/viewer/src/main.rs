@@ -2827,7 +2827,8 @@ fn main() {
                     // (past the stick's dead zone: cb-shoot-1's 25% did not turn; 50 at least while 0.7 degrees off)
                     let dev = if err.abs() < 0.7 { 0.0 } else { (err.abs() * 12.0).clamp(50.0, 118.0) * err.signum() };
                     pad.raw[2] = (128.0 - dev) as u8;
-                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 {
+                    // (lane aibody12) `AB_PAD_STAND=1`: the player fires from where it stands (behind its cover), never walks
+                    if (tx * tx + tz * tz).sqrt() > 150.0 && err.abs() < 20.0 && std::env::var("AB_PAD_STAND").is_err() {
                         pad.raw[1] = 0;
                     }
                     shoot_frames += 1;
@@ -2841,7 +2842,7 @@ fn main() {
                     }
                 }
             }
-            if hold && k % 300 == 0 {
+            if (hold || shoot_pad) && k % 300 == 0 {
                 let (pl, cb) = (s.combat.as_ref().and_then(|c| c.player), s.combat.as_ref());
                 eprintln!(
                     "[ab10] hold frame {k}: rounds {} hits {} deaths {} the player's health {:?} hud_cam {} refused {:?}",
@@ -2853,7 +2854,7 @@ fn main() {
                     p.refused
                 );
             }
-            if hold && k % 300 == 0 {
+            if (hold || shoot_pad) && k % 300 == 0 {
                 eprintln!(
                     "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}",
                     s.ab.reloads,
