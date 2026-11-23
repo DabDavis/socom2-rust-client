@@ -580,6 +580,8 @@ impl Scene {
         // (lane aibody14) the player's footstep this frame's EventTicks read: the last tick's PrePostTick (the frame
         // before's; the bound where none is recorded for it)
         self.hear.player_foot = p.foot[1].filter(|(t, _)| *t == p.ticks).map(|(_, x)| x);
+        // (lane aibody15) each driven AI body's the same (its own last tick's PrePostTick reading)
+        self.hear.ai_foot = self.followers.iter().filter(|x| x.refused.is_none()).filter_map(|x| Some((x.idx, x.play.foot[1].filter(|(t, _)| *t == x.play.ticks)?.1))).collect();
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {

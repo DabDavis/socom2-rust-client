@@ -49,6 +49,8 @@ pub(crate) struct Hearing {
     /// (lane aibody14) the player's func_00550A80 reading the frame's EventTicks read (the tick before this frame's
     /// one: `Play::foot`); None where this frame did not run exactly one player tick after it -- the bound then
     pub player_foot: Option<([f32; 2], [f32; 3], Option<f32>)>,
+    /// (lane aibody15) each driven AI body's (census place) footstep reading, as the player's
+    pub ai_foot: std::collections::HashMap<usize, ([f32; 2], [f32; 3], Option<f32>)>,
     /// (lane aibody14) frames whose player footstep was exact / only bounded
     pub foot_exact: u64,
     pub foot_bound: u64,
@@ -227,8 +229,11 @@ impl crate::Scene {
                 // tick before's PrePostTick reading; m_invisible the player's false -- m_vehicleFilter's 0x2000, none
                 // in the records); an AI's still the bound (its body's reading not carried here)
                 if let Some(mut e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
-                    if s.player && s.alive && matches!(e.range_sq, Range::AtMost(_)) {
-                        match (h.player_foot, h.stealth_noise) {
+                    // (lane aibody15) an awake AI's from its own body's reading (m_invisible: the mission's filter's
+                    // 0x2000 / InitAiBrain's theMission+0x140, 0 offline)
+                    let reading = if s.player { h.player_foot } else { h.ai_foot.get(&j).copied() };
+                    if s.alive && matches!(e.range_sq, Range::AtMost(_)) {
+                        match (reading, h.stealth_noise) {
                             (Some((thr, vel, soil)), Some(sn)) => {
                                 let r = aievent::foot_range(&k, thr, vel, soil, false, sn)?;
                                 e.range_sq = Range::Exact(r * r);
