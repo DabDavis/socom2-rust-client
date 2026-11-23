@@ -360,6 +360,17 @@ that cannot fail will lie).
     while it runs -- `settle()` before touching `gs` (or what the kick hook shares) outside
     `after_gs`. The kick hook runs on that thread: the viewer's GpuGs is `Arc<Mutex>`, not
     `Rc<RefCell>`. One frame in flight at most.
+  - (lane vujit2) In a threaded pipeline the mission's calls queue too: `render_world`, `fifo_phase`,
+    `fifo_load_phase0`, `ztest_on_write`, `feed_vif`, `feed_path3` and `swap` start the GS thread instead of
+    settling, a frame ends at `swap`'s flip and RenderWorld waits for all but the last frame sent. Anything that
+    reads GS memory (a read-back, `gs.mem`, the GpuGs) settles first; the stand-in GS answers only `rasterize`. Do
+    not add a `settle()` to `--play`'s per-frame path: it serialises the simulation with the GS again.
+  - `Pipeline::set_vu_threaded` (on for `--play`, `VIEW_VU_THREAD=1` for the map viewer): VIF1/VU1 on a third
+    thread between the packets and the GS. Everything for the GS then goes through that thread (`to_gs`), in
+    order; `FrameStats`' VIF/VU counts and times are not counted while it runs; `keep_kicks`/`kick_probe` keep
+    VIF1/VU1 on the caller's thread. `tests/threaded.rs` holds both stages (`THREAD_MAPS=all`).
+  - The GPU back end's write-backs and merges read back only the rows they use; a write-back is not a choice
+    (the float colour on the GPU is not memory's: skipping one changes later blends).
   - The transfer skip (`Gs::image`): a whole transfer is skipped only when every block it last
     wrote still has the generation it left and none is held by a GPU buffer (`watch_fb`: a write
     there makes `render` re-read memory over its draws). Whole loads never repeat (the buffers
