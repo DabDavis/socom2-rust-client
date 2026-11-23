@@ -533,7 +533,7 @@ impl sim::starget::Host for TargetHost<'_> {
 }
 
 /// AI_STATE_SHOTAT (ai_states.h)
-const SHOTAT: i32 = 19;
+const SHOTAT: i32 = sim::stack::SHOTAT;
 
 /// Lane aibody14: what the shot-at state's push (CAiSShotAt::OnSignal(0)) reads of its AI -- the controller's stance
 /// (the follower's words), GetAiAware, the stack's clock, the mission's rand; the order anim is refused by name.

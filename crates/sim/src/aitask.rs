@@ -954,7 +954,8 @@ impl Ctl {
                 return None;
             }
         }
-        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD {
+        // (lane aibody14) SHOTAT's OnSignal(0) is the caller's (`sim::shotat::ShotAt::begin` on its host, mzfree's push)
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD && state != stack::SHOTAT {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
