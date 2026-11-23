@@ -22,6 +22,8 @@ pub(super) struct Ctx<'a> {
     pub before: u16,
     pub pend: ([u32; 4], bool),
     pub saved: [u16; 4],
+    /// (lane vujit5) a tracked run's sets ([`Vu1::run_tracked`]): data memory recorded here
+    pub trk: Option<&'a mut Track>,
 }
 
 type H = fn(&mut Ctx, &Ti);
@@ -52,6 +54,23 @@ fn qa(base: i32) -> usize {
 fn memw_l(mem: &mut [u32; MEMQ * 4], a: usize, lanes: &[u32; 4], v: &[u32; 4]) {
     let q: &mut [u32; 4] = (&mut mem[a..a + 4]).try_into().unwrap();
     *q = sel4(lanes, *v, *q);
+}
+/// (lane vujit5) A tracked run's memory reads and writes (word index `a`, lanes x bit 0).
+#[inline(always)]
+fn lmask(l: &[u32; 4]) -> u8 {
+    (l[0] & 1 | (l[1] & 1) << 1 | (l[2] & 1) << 2 | (l[3] & 1) << 3) as u8
+}
+#[inline(always)]
+fn tr_r(cx: &mut Ctx, a: usize, m: u8) {
+    if let Some(k) = cx.trk.as_deref_mut() {
+        k.mread(a >> 2, m);
+    }
+}
+#[inline(always)]
+fn tr_w(cx: &mut Ctx, a: usize, m: u8) {
+    if let Some(k) = cx.trk.as_deref_mut() {
+        k.mwrite(a >> 2, m);
+    }
 }
 #[inline(always)]
 fn m4(m: &[u32; MEMQ * 4], a: usize) -> [u32; 4] {
@@ -199,6 +218,14 @@ fn uwrite_pend<const W: u8>(cx: &mut Ctx, t: &Ti) {
 fn pair(cx: &mut Ctx, t: &Ti) {
     let m = &t.m;
     let q = m.imm as usize & (MICROP - 1);
+    if let Some(k) = cx.trk.as_deref_mut()
+        && matches!(
+            cx.dec[q].lname,
+            L_LQ | L_SQ | L_LQI | L_LQD | L_SQI | L_SQD | L_ILW | L_ILWR | L_ISW | L_ISWR | L_XGKICK
+        )
+    {
+        k.ok = false;
+    }
     cx.r.cycle = cx.c0 + m.cyc;
     let (tg, h) = exec::<false>(&cx.dec[q], cx.st, cx.mem, cx.r, cx.model, q as i32, cx.kicks, m.stall);
     if m.a != 0 {
@@ -219,28 +246,35 @@ fn hist(cx: &mut Ctx, t: &Ti) {
     cx.r.push_hist(ViHist::new(k, if k != 0 { cx.before } else { 0 }, t.m.stall, t.m.b != 0));
 }
 fn lq(cx: &mut Ctx, t: &Ti) {
-    let v = m4(cx.mem, qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm));
+    let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    tr_r(cx, a, lmask(&t.lanes));
+    let v = m4(cx.mem, a);
     vfw(cx, t, t.m.b as usize, v);
 }
 /// (lane vujit4) `lq` / `sq` with every lane in the dest: the quadword moved whole.
 fn lq_f(cx: &mut Ctx, t: &Ti) {
-    let v = m4(cx.mem, qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm));
+    let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    tr_r(cx, a, 15);
+    let v = m4(cx.mem, a);
     cx.st.vf[t.m.b as usize & 31] = v;
 }
 fn sq_f(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    tr_w(cx, a, 15);
     let v = cx.st.vf[t.m.b as usize & 31];
     let q: &mut [u32; 4] = (&mut cx.mem[a..a + 4]).try_into().unwrap();
     *q = v;
 }
 fn sq(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    tr_w(cx, a, lmask(&t.lanes));
     let v = cx.st.vf[t.m.b as usize & 31];
     memw_l(cx.mem, a, &t.lanes, &v);
 }
 fn lqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     let base = cx.st.vi[t.m.a as usize & 15];
     if t.m.f != 0 {
+        tr_r(cx, qa(base as i32), lmask(&t.lanes));
         let v = m4(cx.mem, qa(base as i32));
         vfw(cx, t, t.m.b as usize, v);
     }
@@ -249,25 +283,32 @@ fn lqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
 fn sqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     let base = cx.st.vi[t.m.a as usize & 15];
     let v = cx.st.vf[t.m.b as usize & 31];
+    tr_w(cx, qa(base as i32), lmask(&t.lanes));
     memw_l(cx.mem, qa(base as i32), &t.lanes, &v);
     viw::<SAVE>(cx, t, t.m.a as usize, base.wrapping_add(1));
 }
 fn ilw<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
-    let v = cx.mem[qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm) + (t.m.c as usize & 3)] & 0xFFFF;
+    let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
+    tr_r(cx, a, 1 << (t.m.c & 3));
+    let v = cx.mem[a + (t.m.c as usize & 3)] & 0xFFFF;
     viw::<SAVE>(cx, t, t.m.b as usize, v);
 }
 fn ilwr<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
-    let v = cx.mem[qa(cx.st.vi[t.m.a as usize & 15] as i32) + (t.m.c as usize & 3)] & 0xFFFF;
+    let a = qa(cx.st.vi[t.m.a as usize & 15] as i32);
+    tr_r(cx, a, 1 << (t.m.c & 3));
+    let v = cx.mem[a + (t.m.c as usize & 3)] & 0xFFFF;
     viw::<SAVE>(cx, t, t.m.b as usize, v);
 }
 fn isw(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
     let v = cx.st.vi[t.m.b as usize & 15] & 0xFFFF;
+    tr_w(cx, a, lmask(&t.lanes));
     memw_l(cx.mem, a, &t.lanes, &[v; 4]);
 }
 fn iswr(cx: &mut Ctx, t: &Ti) {
     let a = qa(cx.st.vi[t.m.a as usize & 15] as i32);
     let v = cx.st.vi[t.m.b as usize & 15] & 0xFFFF;
+    tr_w(cx, a, lmask(&t.lanes));
     memw_l(cx.mem, a, &t.lanes, &[v; 4]);
 }
 const I_ADDI: u8 = 0; // IADDIU, IADDI: is + imm into it
@@ -311,7 +352,15 @@ fn mtir<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     viw::<SAVE>(cx, t, t.m.b as usize, v);
 }
 fn xgkick(cx: &mut Ctx, t: &Ti) {
-    kick(cx.mem, cx.st.vi[t.m.a as usize & 15] & (MEMQ as u32 - 1), cx.kicks);
+    let q = cx.st.vi[t.m.a as usize & 15] & (MEMQ as u32 - 1);
+    if let Some(k) = cx.trk.as_deref_mut() {
+        // the length walk reads only quadwords of the packet it measures (at most MEMQ of them)
+        let n = (kick_length(cx.mem, q) as usize).min(MEMQ);
+        for i in 0..n {
+            k.mread(q as usize + i, 15);
+        }
+    }
+    kick(cx.mem, q, cx.kicks);
 }
 fn div(cx: &mut Ctx, t: &Ti) {
     let m = &t.m;

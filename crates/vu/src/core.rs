@@ -14,6 +14,8 @@ use crate::float::hw as fh;
 use crate::tables::*;
 
 mod tc;
+mod track;
+pub use track::{R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, RegSet, Refusal, Track};
 
 /// Data memory, in quadwords.
 pub const MEMQ: usize = 1024;
@@ -2284,6 +2286,8 @@ struct Plan {
     ends: bool,
     /// The plans run next, by start pc (plan index + 1; 0: none): their `sig` is this `exit`.
     succ: [(u16, u32); 2],
+    /// (lane vujit5) its registers read and written, for a tracked run
+    sum: track::RegSum,
 }
 
 /// The plans, kept across launches: dropped when the code changes (`load_micro`,
@@ -2522,6 +2526,7 @@ impl Plans {
         let mlen = self.mops.len() as u32 - moff;
         self.tis.truncate(moff as usize);
         tc::compile(&self.mops[moff as usize..], &mut self.tis);
+        let sum = track::block(dec, start, &self.pool[off as usize..off as usize + len]);
         let id = self.plans.len() as u32;
         self.plans.push(Plan {
             start: start as u16,
@@ -2536,6 +2541,7 @@ impl Plans {
             dcycle: r.cycle,
             ends,
             succ: [(0, 0); 2],
+            sum,
         });
         self.by_pc[start].push(id);
         Some(id)
@@ -2595,9 +2601,20 @@ impl Vu1 {
     /// afresh, Q/P/MAC/clip carried in from the registers. `tpc` is left at the pc it stopped at.
     pub fn run(&mut self, pc: u32) -> Result<RunResult, VuError> {
         if self.model.round_nearest {
-            self.run_as::<true>(pc)
+            self.run_as::<true>(pc, None)
         } else {
-            self.run_as::<false>(pc)
+            self.run_as::<false>(pc, None)
+        }
+    }
+
+    /// (lane vujit5) [`Vu1::run`] with its read and write sets added to `trk` ([`Track`]): data memory by
+    /// the word, registers by the blocks run. A run that leaves the compiled blocks (a pair stepped, the
+    /// coverage or the planted rounding) clears `trk.ok`.
+    pub fn run_tracked(&mut self, pc: u32, trk: &mut Track) -> Result<RunResult, VuError> {
+        if self.model.round_nearest {
+            self.run_as::<true>(pc, Some(trk))
+        } else {
+            self.run_as::<false>(pc, Some(trk))
         }
     }
 
@@ -2606,7 +2623,7 @@ impl Vu1 {
     /// (the step's own timing, every pair the port's loop). Between the two the timing changes
     /// form: in blocks it is a [`Sig`] (the ready array then holds no time ahead of the clock),
     /// by pairs the ready array itself.
-    fn run_as<const NEAR: bool>(&mut self, pc: u32) -> Result<RunResult, VuError> {
+    fn run_as<const NEAR: bool>(&mut self, pc: u32, mut trk: Option<&mut Track>) -> Result<RunResult, VuError> {
         // the port's MXCSR for the run (the arithmetic is the host unit's, `float::hw`); the
         // planted round-to-nearest control keeps the host's own and the software forms
         let _rtz = (!NEAR).then(fh::Rtz::new);
@@ -2707,6 +2724,7 @@ impl Vu1 {
                                 before: 0,
                                 pend: ([0; 4], false),
                                 saved: [0; 4],
+                                trk: trk.as_deref_mut(),
                             };
                             let mut id = id;
                             loop {
@@ -2720,6 +2738,9 @@ impl Vu1 {
                                 cx.before = 0;
                                 cx.pend = ([0; 4], false);
                                 cx.saved = [0; 4];
+                                if let Some(k) = cx.trk.as_deref_mut() {
+                                    k.fold(&plan.sum);
+                                }
                                 let target = tc::run(&tis[plan.moff as usize..(plan.moff + plan.mlen) as usize], &mut cx);
                                 let r = &mut *cx.r;
                                 r.t = t0 + plan.dt;
@@ -2750,6 +2771,9 @@ impl Vu1 {
                         }
                         plan.checked = *run;
                         steps += len as u32;
+                        if let Some(k) = trk.as_deref_mut() {
+                            k.ok = false;
+                        }
                         let (c0, t0) = (r.cycle, r.t);
                         let pairs = &pool[plan.off as usize..plan.off as usize + len];
                         let target = match coverage {
@@ -2782,6 +2806,9 @@ impl Vu1 {
             }
 
             // ---- by pairs, the port's loop, to the next block start ----
+            if let Some(k) = trk.as_deref_mut() {
+                k.ok = false;
+            }
             let (mut branch_to, mut in_delay_next, mut end_after) = (-1i32, false, false);
             loop {
                 let p = pc as usize & (MICROP - 1);
