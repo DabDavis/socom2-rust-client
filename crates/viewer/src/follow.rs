@@ -10,6 +10,8 @@ pub(crate) struct Follower {
     pub name: String,
     pub play: crate::play::Play,
     pub refused: Option<String>,
+    /// (lane aibody25) CAiSScript's m_78: the set its OnSignal(2) kept aside
+    pub script_m78: Option<usize>,
     /// (lane aibody) an AI SEAL the follow does not drive (an enemy): its throttles and stance its controller's
     /// (`Scene::enemy_drive`, lane ai15's), zero while none is given (an idle enemy)
     pub enemy: bool,
@@ -792,7 +794,7 @@ impl Scene {
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None, enemy, take_sets: None });
+                    self.followers.push(Follower { idx, name: nm, play, refused: None, script_m78: None, enemy, take_sets: None });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -1055,6 +1057,16 @@ impl Scene {
                         walk_anims.entry(j).or_default().push(Err((n.clone(), *keep)));
                         false
                     }
+                    // (lane aibody25) CAiSScript::OnSignal(2)/(3)'s own binds (m_530 with the set kept aside; m_78 back):
+                    // an empty name in the walk's slot, `keep` true for the aside
+                    sim::aitask::Effect::ScriptSetAside => {
+                        walk_anims.entry(j).or_default().push(Err((vec![], true)));
+                        false
+                    }
+                    sim::aitask::Effect::ScriptSetBack => {
+                        walk_anims.entry(j).or_default().push(Err((vec![], false)));
+                        false
+                    }
                     _ => true,
                 });
             }
@@ -1216,8 +1228,27 @@ impl Scene {
                 self.ab.stances += 1;
             }
             // (lane aibody19) the walk's ANIMATE on this body: pushed in its frame after PreTick (`walk_anims_run`)
-            let wa = walk_anims.remove(&x.idx).unwrap_or_default();
+            let mut wa = walk_anims.remove(&x.idx).unwrap_or_default();
             let wt = top_reads.remove(&x.idx);
+            // (lane aibody25) the script's own binds on a held body (the film's SetAiEnabled pushes and pops the suspended
+            // state while PreTick returns early): BindAnimSet of the set already bound does nothing (bind_anim_set's first
+            // test) -- taken here; another set on a held body is refused below as before
+            if sleep.get(x.idx).copied().flatten() == Some(true) {
+                let cur = x.play.setup.set;
+                let set530 = x.play.player.body.set_530;
+                wa.retain(|w| match w {
+                    Err((n, aside)) if n.is_empty() => {
+                        let to = if *aside {
+                            x.script_m78 = Some(cur);
+                            set530
+                        } else {
+                            x.script_m78.take()
+                        };
+                        to != Some(cur) && to.is_some() || (*aside && to.is_none())
+                    }
+                    _ => true,
+                });
+            }
             if !wa.is_empty() || wt.is_some() {
                 if sleep.get(x.idx).copied().flatten() == Some(true) {
                     let e = "ai::ANIMATE on a sleeping body (its frame keeps dT only: the push not run)".to_string();
@@ -1231,6 +1262,29 @@ impl Scene {
                         Ok((a, st)) => {
                             eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
                             ops.push(sim::machine::WalkOp::Anim(*a, *st));
+                        }
+                        // (lane aibody25) the script's own binds: m_78 = m_animset, BindAnimSet(m_530); later BindAnimSet(m_78)
+                        Err((n, aside)) if n.is_empty() => {
+                            let b = &x.play.player.body;
+                            let to = if *aside {
+                                x.script_m78 = Some(x.play.setup.set);
+                                b.set_530
+                            } else if b.alive {
+                                x.script_m78.take()
+                            } else {
+                                x.script_m78 = None;
+                                None
+                            };
+                            match to {
+                                Some(set) => {
+                                    eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}", x.name, x.play.player.frames, if *aside { 2 } else { 3 });
+                                    ops.push(sim::machine::WalkOp::Bind(set, false));
+                                }
+                                None if *aside => {
+                                    x.refused.get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
+                                }
+                                None => {}
+                            }
                         }
                         Err((n, keep)) => match x.play.setup.sets.find(n) {
                             Some(set) => {
