@@ -980,6 +980,8 @@ impl Ctl {
             // (lane ai27) CAiSRush::OnSignal(0): its SetStance(STAND) and draws are the caller's (`rush::Rush::begin`)
         } else if state == stack::RELOAD {
             // (lane aibody12) CAiSReload::OnSignal: empty
+        } else if state == stack::SHOTAT {
+            // (lane aibody14) CAiSShotAt::OnSignal(0): the caller's (`shotat::ShotAt::begin`: the stance, the wait, the order anim)
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);
