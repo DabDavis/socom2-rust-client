@@ -834,7 +834,17 @@ impl Scene {
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
             );
             occ.extend(maps.location(p.pos));
+            // (lane aibody16) row 0, m_state, m_inside; UpdateAiMapLoc's m_mapLocValid (a traversable cell found)
+            f.follow.ai_more.insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
+            if let Some(l) = maps.location(p.pos)
+                && maps.map(l.map).and_then(|x| x.cell(l)).is_some_and(sim::aimap::Map::traversable)
+            {
+                f.follow.ai_valid.insert(fl.idx, l);
+            }
         }
+        let live: std::collections::BTreeSet<usize> = self.followers.iter().filter(|x| x.refused.is_none()).map(|x| x.idx).collect();
+        f.follow.ai_more.retain(|k, _| live.contains(k));
+        f.follow.ai_valid.retain(|k, _| live.contains(k));
         f.follow.occupied = occ;
         f.follow.master_body = Some(master_body(play));
         // lane aigoto2: every AI body's the same words (an AI master's, read by its followers)

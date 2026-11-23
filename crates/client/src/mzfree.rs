@@ -1197,7 +1197,13 @@ impl sim::rush::Host for RushHost<'_> {
     fn seal(&self, id: u32) -> Result<Option<sim::rush::TargetSeal>, String> {
         let Some(s) = self.seals.get(id as usize) else { return Ok(None) };
         if !s.player {
-            return Err("the rush's target an AI SEAL: its stance, m_inside and node row 0 not carried".into());
+            // (lane aibody16) an AI SEAL: its driven body's place, row 0, state and m_inside, its m_mapLocValid carried
+            let id = id as usize;
+            let pos = self.follow.bodies.get(&id).map(|b| b.pos).ok_or("the rush's AI SEAL target: its body not ticked")?;
+            let (row0, stance, inside) = *self.follow.ai_more.get(&id).ok_or("the rush's AI SEAL target: its body's row 0 / stance not kept")?;
+            let inside = inside.ok_or("the rush's AI SEAL target: its m_inside (not kept until its ground's flag-26 stand)")?;
+            let loc = *self.follow.ai_valid.get(&id).ok_or("the rush's AI SEAL target: its m_mapLocValid never found (the creation's invalid cell)")?;
+            return Ok(Some(sim::rush::TargetSeal { alive: s.alive, team: s.team, loc, pos, prone: stance == 2, inside, heading: row0 }));
         }
         let (pos, _, _) = self.follow.master.ok_or("the rush: the player's m_posW not yet kept")?;
         let loc = self.follow.valid.ok_or("the rush: the player's m_mapLocValid (the creation's invalid cell)")?;
@@ -1374,6 +1380,11 @@ pub struct FollowFree {
     pub rush_g: Option<sim::rush::Globals>,
     /// lane ai27: the player's node row 0, GetStance(false) and m_inside (None: not kept yet) as its last tick left them
     pub player_more: Option<([f32; 3], i32, Option<bool>)>,
+    /// (lane aibody16) each driven AI body's node row 0, m_state and m_inside as its last tick left them, and its
+    /// m_mapLocValid (CZSealBody::UpdateAiMapLoc, seal_env.cpp: the cell it stands in, kept when traversable) carried
+    /// over the frames its body is ticked -- a rush's AI SEAL target ([`RushHost`]); a body not ticked is dropped
+    pub ai_more: BTreeMap<usize, ([f32; 3], i32, Option<bool>)>,
+    pub ai_valid: BTreeMap<usize, sim::aimap::Loc>,
     pub consts: Option<sim::followtick::Consts>,
     /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
     pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
