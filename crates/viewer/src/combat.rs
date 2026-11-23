@@ -108,6 +108,9 @@ pub struct Combat {
     pub hits: u32,
     pub rounds: u32,
     pub kills: Vec<String>,
+    /// (lane pplayer17) each hit landed since the caller last drained it: (the victim's census index, the
+    /// shooter's id, the victim alive after it) -- `--pad-rec`'s comparison with the record's `[cb] H` / `h`
+    pub hit_log: Vec<(u32, u32, bool)>,
     /// (lane combat2) the rounds fired this frame, cast at the next (their PreTick's ray), with the item and class.
     pending: Vec<Queued>,
     /// (lane pplayer13) the rays registered this frame (CZProjectile::PreTick, pass c), their impacts walked by
@@ -229,6 +232,7 @@ impl Combat {
             hits: 0,
             rounds: 0,
             kills: vec![],
+            hit_log: vec![],
             pending: vec![],
             landing: vec![],
             unperturbed: 0,
@@ -576,6 +580,7 @@ impl Combat {
                             self.stats.first_hit(own, i);
                         }
                         self.stats.seals[i].health = v.health.health;
+                        self.hit_log.push((i as u32, shooter, v.health.alive));
                         self.stats.seals[i].alive = v.health.alive;
                         if alive && !v.health.alive {
                             // HandleKiller(killer): the credit; the victim's anim set taken as not data_0044D400's

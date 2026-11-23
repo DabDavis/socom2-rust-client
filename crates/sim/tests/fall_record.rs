@@ -49,6 +49,9 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
     let pick = common::caller(dir, "_ZN12CAnimTypeRec11PickVariantEi", "83c2c92");
     let death_pick = format!("[rand] {} ", common::caller(dir, "func_005A0950", "8440171"));
     let pick_pfx = format!("[rand] {pick} ");
+    // (lane pplayer17) FindRandomDamageAnim's own rand() % n where its list has more than one (cb-die-1's teammate 4 hit
+    // standing mid-stance-change: where 2 stand is [160, 163]) -- named only by a record's callers.txt ("-": none)
+    let damage_pick = common::caller(dir, "_ZN10CZSealBody20FindRandomDamageAnimE15DAMAGE_LOCATIONPb", "-");
     for l in r.split(b'\n') {
         let l = l.unwrap();
         if l.starts_with(b"[cb] H ") {
@@ -61,7 +64,7 @@ fn lines_of(log: &str) -> (String, Vec<Kill>) {
             // 8485d4e before UpdateHealth -- not the flinch's, whose lists here are all single)
             let v = String::from_utf8_lossy(v);
             let mut w = v.split_whitespace();
-            if let (Some(a), Some(x)) = (w.next().filter(|a| *a == pick), w.next().and_then(|x| x.parse().ok())) {
+            if let (Some(a), Some(x)) = (w.next().filter(|a| *a == pick || *a == damage_pick), w.next().and_then(|x| x.parse().ok())) {
                 let _ = a;
                 since_h.push(x);
             }
@@ -389,7 +392,8 @@ fn fall_record() {
     // pistol hits the player crouched, 3 frames in cb-shoot-3 and 5 in cb-shoot-1, its own `[sim] k*` lines the stacks)
     println!("flinches: {fl_same} of {fl_n} frames' stacks after the hits bit for bit; {fl_refused} refused; control (no flinch) {fl_neg}");
     assert!(fl_n > 0, "a non-fatal hit on a posed SEAL");
-    // (lane combat5: cb-die-1's teammate 4 hit while its stance changes -- FindRandomDamageAnim there refused)
+    // (lane combat5: cb-die-1's teammate 4 hit while its stance changes -- FindRandomDamageAnim there refused; lane
+    // pplayer17: written, its blend 17 forward at 0.19 -> stand, the draw 1150912749 % 2 -> 163, the port's)
     assert_eq!(fl_same + fl_refused, fl_n, "the flinches");
     assert!(fl_same > fl_refused, "most flinches held");
     assert_eq!(fl_neg + fl_quiet, fl_n, "the control (no flinch) must break every flinch frame that pushed one");

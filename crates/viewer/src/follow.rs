@@ -1247,7 +1247,7 @@ impl Scene {
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
             if sleep.get(x.idx).copied().flatten() == Some(true) {
-                x.play.player.asleep_tick(1.0 / 60.0);
+                x.play.player.asleep_tick(if self.replay_dt { self.sn4_dt } else { 1.0 / 60.0 });
                 self.ab.asleep += 1;
                 continue;
             }
@@ -1331,6 +1331,7 @@ impl Scene {
             }
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
+            x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
                 && self.ab.frame_said.insert(x.idx)
@@ -1599,7 +1600,7 @@ impl Scene {
         let Some(m) = self.mz.as_mut() else { return };
         let Some(f) = m.free.as_mut() else { return };
         let Some(sk) = f.scan else { return };
-        let dt = 1.0f32 / 60.0;
+        let dt = if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 };
         for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
             let i = x.idx;
             let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
