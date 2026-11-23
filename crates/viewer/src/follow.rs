@@ -1351,6 +1351,11 @@ impl Scene {
             if let (Some(cb), Some(h)) = (self.combat.as_mut(), x.play.player.body.fall_health) {
                 cb.set_victim_health(x.idx, h);
             }
+            // (lane pplayer12) a follower's fatal landing: its credit, its kind and its death as the walk's not written
+            if std::mem::take(&mut x.play.player.body.fall_death) {
+                eprintln!("[ai9] {}: refused: a follower killed by its landing (func_00547AA0's credit, Mission::kill): not written", x.name);
+                x.refused = Some("a follower killed by its landing: not written".into());
+            }
             self.collide.counts = counts;
             if let Some(e) = x.play.refused {
                 eprintln!("[ai9] {}: its body refused: {e}", x.name);

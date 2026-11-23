@@ -606,7 +606,7 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     let mut cam_refused: Option<(usize, &'static str)> = None;
     let mut cam_after: Option<sim::camera::Camera> = None;
     let mut cam_prev_mat: Option<[f32; 16]> = None;
-    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid", "hd.ret", "hd.recoil"];
+    let names = ["thr", "a.sthr", "b.velM", "b.nextQuat", "b.nextVelW", "b.f44", "c.f44", "d.gunner", "d.quat", "e.pos", "e.quat", "e.velW", "e.st", "e.alt", "draws", "e.altPos", "e.altNorm", "e.altFlags", "e.h1100", "down", "rays", "e.firepos", "pose.d", "look", "down.chars", "e.fall", "aim", "cast", "fire", "assist", "e.m1344", "gate", "cut", "ws", "zs", "cz", "cam.fp", "cam.tether", "cam.probes", "cam.mid", "hd.ret", "hd.recoil", "hp"];
     let mut cmp: Vec<Cmp> = names.iter().map(|_| Cmp::default()).collect();
     let mut ran = 0;
     let mut ticked = 0;
@@ -615,6 +615,9 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
     CAST_N.with(|c| c.set((0, 0)));
     let mut prev_ac: Option<([f32; 3], [f32; 16], f32, bool, bool, i32)> = None;
     let (mut prev_scoped, mut next_scoped): (Option<bool>, Option<bool>) = (None, None);
+    // (lane pplayer12) the record's health going into the frame and at its end
+    let mut hp_in: Option<sim::record::Hp> = rec.frames[..=first].iter().rev().find_map(|f| f.hp);
+    let mut hp_out = hp_in;
     for f in &rec.frames[first..] {
         let n0 = f.n;
         prev_scoped = next_scoped.take().or(prev_scoped);
@@ -639,7 +642,12 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             dt: f.dt,
             ticks: a.do_post_tick == Some(true),
             switch: f.phases[1].as_ref().is_some_and(|b| b.switch == Some(true)),
-            draws: Some([sim::machine::Draws::of(&f.variants, 0), sim::machine::Draws::of(&f.variants, 1)]),
+            draws: Some([sim::machine::Draws::of(&f.variants, 0), {
+                // (lane pplayer12) HandleLanding's plain rand() draws, the record's
+                let mut d = sim::machine::Draws::of(&f.variants, 1);
+                d.raw = f.landing_rand.iter().copied().collect();
+                d
+            }]),
             probes: companions(f, 3, 2),
             down: companions(f, 4, 1),
             // the HUD's and the pause menu's state the controller is handed (SetMenuState): the a
@@ -708,6 +716,22 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
         // feed's SetAimPointW calls run inside `tick` here, after the camera in the game);
         // FirstToThirdPersonTransition reads it (PLAY_CAM_AIMNOW=1: this frame's, the control)
         let aim_before = p.aim.point;
+        // (lane pplayer12) the harness's lift (the port's PLAT_SIM_LIFT, NOT the game: TeleportTo(pos + H up, NULL) at
+        // the frame's start); the health going in the record's (`Hp`: as it last changed), HandleFallingDamage's
+        // reads (PLAY_HP=0: none -- a hurting landing refused, the control)
+        if let Some(h) = f.lift {
+            let mut q = p.pos;
+            q[1] += h;
+            p.teleport_pos(q);
+            println!("frame {n0}: the harness's lift by {h} to {q:?}");
+        }
+        let hp_rec = |x: &sim::record::Hp| sim::damage::Health { ffc: x.ffc, max: x.max, armor: [0.0; 6], health: x.health, alive: x.alive };
+        if !std::env::var("PLAY_HP").is_ok_and(|v| v == "0") {
+            p.body.fall_health = hp_in.as_ref().map(hp_rec);
+        }
+        if let Some(x) = &f.hp {
+            hp_out = Some(*x);
+        }
         let o = match p.tick(st, col, vu0, &inp) {
             Ok(o) => o,
             Err(why) => {
@@ -810,6 +834,17 @@ fn run_one(dir: &str, rec: &record::Record, st: &Statics, col: &mut sim::collide
             }
         }
         cmp[14].check(n, o.draws_diff.is_none(), || o.draws_diff.clone().unwrap_or_default());
+        // (lane pplayer12) the health the tick leaves (HandleFallingDamage) against the record's at the frame's end
+        if let (Some(mine), Some(t)) = (p.body.fall_health.take(), hp_out) {
+            let same = mine.ffc.map(f32::to_bits) == t.ffc.map(f32::to_bits) && mine.health.to_bits() == t.health.to_bits() && mine.alive == t.alive;
+            cmp[42].check(n, same, || format!("{:?} {} {} the port's {:?} {} {}", mine.ffc, mine.health, mine.alive, t.ffc, t.health, t.alive));
+            if std::mem::take(&mut p.body.fall_death) {
+                let ok = !t.alive && t.killer == 2 && t.kind == 253;
+                println!("frame {n0}: the player killed by its landing (the port's killer {} kind {})", t.killer, t.kind);
+                cmp[42].check(n, ok, || format!("a fall's death here, the port's killer {} kind {} alive {}", t.killer, t.kind, t.alive));
+            }
+        }
+        hp_in = hp_out;
         if let Some(t) = a.thr {
             cmp[0].check(n, bits(&o.thr) == bits(&t), || format!("{:?} the port's {:?}", o.thr, t));
         }
