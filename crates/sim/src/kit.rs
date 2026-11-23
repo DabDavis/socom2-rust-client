@@ -1490,7 +1490,9 @@ impl Body {
                 w.seq[3] = x * w.times[2];
                 w.state = 18;
             }
-            _ => return Err("SetWeaponState with a state the switch does not name"),
+            // (lane aibody16) the switch has no default (seal_weapon.cpp): any other state -- func_00565B80's 0 --
+            // writes nothing
+            _ => {}
         }
         Ok(())
     }

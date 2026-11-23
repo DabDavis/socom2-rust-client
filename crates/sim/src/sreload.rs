@@ -221,6 +221,21 @@ pub fn choose_weapon_hint(items: &[Option<(u8, i32, f32, bool, f32)>], mode: u32
 mod tests {
     use super::*;
 
+    /// (lane aibody16) the Navy hint's mode 1 against AttackTick's mode 0 (the control): a quiet weapon (sound radius
+    /// under 100) loses only the m_2 dock (0.2), a loud one 0.4 -- so at equal accuracy the quiet one wins under mode 1
+    /// and the first under mode 0.
+    #[test]
+    fn hint_mode_1() {
+        let items = [Some((62u8, 3, 1.0f32, true, 400.0f32)), Some((16u8, 3, 1.0f32, true, 50.0f32))];
+        assert_eq!(choose_weapon_hint(&items, 0), Some(0));
+        assert_eq!(choose_weapon_hint(&items, 1), Some(1));
+        // a thrown item and an empty one never taken
+        let items = [Some((121u8, 3, 1.0f32, true, 0.0f32)), Some((16u8, 1, 0.5f32, false, 0.0f32)), Some((62u8, 1, 0.5f32, true, 400.0f32))];
+        // 62: 0.5 - 0.2 (loud) - 0.2 (no auto) - 0.2 (no burst: the score under 0, m_2 skipped) held to 0, still over -1
+        assert_eq!(choose_weapon_hint(&items, 1), Some(2));
+        assert_eq!(choose_weapon(&[Some((62, 3, 0.7, true))]), Some(0));
+    }
+
     struct H {
         draws: Vec<i32>,
         log: Vec<String>,
