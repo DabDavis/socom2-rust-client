@@ -402,6 +402,43 @@ depth on the GPU while nothing on the CPU reads it: what reads it must be found 
 transfers again (the world buffer reloaded whole every frame), the GPU back end's per-kick
 bookkeeping; a 30 fps `--play` needs the GS thread under 33 ms on this box.
 
+**Lane vujit3: the GS thread's write-backs gone, its per-kick bookkeeping lighter.** Who read the two buffers
+written back every frame (`GS_DEBUG=1`, `GS_DEBUG_BT` while finding it): M51's 256x256 pass (FBW 4) tests the
+scene's Z16S depth through a bw-4 view of the same memory (ZTST GEQUAL with ZMSK: ZBUF takes FRAME's FBW), so
+its depth buffer -- another GPU buffer over the same blocks -- forced the 640x448 depth's write-back and its own
+whole re-read every frame; and seven PSMT8 textures (CLUT) read the 256x256 CT16 target that pass draws. Now
+(`crates/render`, `alias.wgsl`): a depth buffer only tested takes another depth buffer's blocks of its format by a
+GPU copy (`alias_copy`: the stored Z is the drawn value, so the copy is what the write-back and the merge gave),
+and a texture over one colour buffer's draws is decoded by a compute pass (`gpu_texture`: each texel's bits out of
+the pixel's value as `value_of` stores it, then gs::tex::texel's CLUT/TEXA; the texels outside the drawn rectangle
+from memory). The source buffer stays unwritten until something on the CPU reads it (`sync`, a texture case the
+GPU path does not take). M51 `--play`: write-backs 4 a frame -> 0 (only the last frame's sync), no read-back
+stalls mid-frame. Then the per-kick bookkeeping (gdb samples of the GS thread: a quarter SipHash): FxHash for the
+per-kick maps (`gs::fx`), the buffers meeting a buffer or a texture kept as a list while nothing moves
+(`GpuGs::epoch`), the passes without an allocation, a merge whose changed blocks cover every row it touches reads
+nothing back (the 256x256 target is under the texture loads: 512 blocks re-read a frame), the CLUT's hash kept per
+CLUT load. The world texture buffer's reload re-uploads nothing on the GPU side already (`Stats::uploads`: 103
+textures in 120 `--play` frames): the CPU decode cache keys on the bytes.
+
+Measured (the box shared, load 15-40): `identity.sh bench` master -> this, interleaved at load ~19 (frames/s;
+the GPU back end's kick ms): MP2 inside 18-22 -> 20 (5.9/4.3 -> 3.3), M51 inside 22-25 -> 25-28 (5.7-6.0 ->
+2.8-3.1), MP1 inside 14-20 -> 19-23 (10.7/7.5 -> 4.2/3.0; GS ms 36/27 -> 19/17), MP2 default 30-32 -> 36-37 (GS
+20-22 -> 14-15), M51 / MP1 default unchanged (51-53 / 77-84 against 51-56 / 71-74, noise). `--play`: the GS
+thread no longer bounds it -- sampled, it now waits on its queue a third of the time and **VIF1/VU1 is the bound**
+(its thread busy every sample; ~70 ms CPU a frame at load 20, the GS thread's 50-75) with the main thread
+waiting in `render_world`. So --play's wall clock barely moved at this load: `--bench 600` 5.1/5.6 -> 5.6/5.5
+fps, `--full-pad --skip-cam --bench 900` 6.6/7.2 -> 6.4/6.6 (interleaved, load ~20); at load ~40 4.3 -> 5.2;
+14 fps once on a quieter moment. A window run (Xvfb :99, the present on the GS thread) gives 3-5 fps for either
+build at load ~15. **Next**: VU1 -- one thread runs every launch; the launches between two GS-ordering points
+are independent programs on their own VU memory images only where the microcode's double buffer allows, so a
+second VU1 worker needs that proven first; the simulation (~35-55 ms a frame on this box) after that.
+Held: `SOCOM_GPU_VERIFY=1` checks every copy and decode against the write-back's result (M51 `--play` 30
+frames: 29 copies, 210 decodes, 0 differ); `SOCOM_GPU_WRITEBACK=1` (the old path) and the new one give the same
+GS memory after each of 60 `--sync-all` frames (`PLAY_MEM_HASH=1`) and the same PNG; `identity.sh check`
+103/103 against master d4cb488's build (and with `VIEW_VU_THREAD=1`); `tests/threaded.rs` (with the mission
+frame) 0 differ; `--play --bench 600` M51 seed 37 (938.39, -145.59, 859.50), md5 15e1b0b6...;
+`--full-pad --skip-cam --bench 900` (973.02, -140.82, 1113.65), md5 e0dea47f... -- every run equal to master.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
