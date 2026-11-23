@@ -38,6 +38,11 @@ struct Queued {
     owner: Option<usize>,
 }
 
+/// (lane pplayer14) `LAND_EARLY=1`: the negative control of `Combat::land`'s place (the pre-pplayer13 order).
+pub fn land_early() -> bool {
+    std::env::var_os("LAND_EARLY").is_some_and(|v| v == "1")
+}
+
 /// (lane pplayer13) a round's ray as PreTick registered it: the round, its hits against the bodies as they stood, each
 /// hit's SEAL (free-walk index) and node.
 struct Landing {
@@ -289,9 +294,16 @@ impl Combat {
         // (the noises last 0.1 s, CAiEvent's duration: the hearing takes them -- `hear_pool` -- the AIs' Fire noises queued
         // in their tick and the impacts' after it heard on the next frame; lane pplayer13: no longer cleared here, which
         // dropped the AI's Fire noises queued after the last hearing)
-        let _ = &mz;
-        if std::env::var_os("P13_CLEAR").is_some() { self.noises.clear(); self.passes.clear(); }
+        // (lane pplayer14) `LAND_EARLY=1`, the negative control (NOT the game): the order before -- the frame's noises
+        // cleared here and the rounds landed at once (main.rs), an AI victim reacting in its round's frame
+        if land_early() {
+            self.noises.clear();
+            self.passes.clear();
+        }
         self.cast(p, world, assets);
+        if land_early() {
+            self.land(p, mz);
+        }
         let kit = &p.player.body.kit;
         let n = kit.shots.saturating_sub(self.last_shots);
         self.last_shots = kit.shots;

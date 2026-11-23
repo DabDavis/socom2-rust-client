@@ -903,6 +903,10 @@ impl Scene {
             let live = self.tlive.as_ref();
             cb.ai_attack(&|i| live?.seen(i, me?));
         }
+        // (lane pplayer14) the negative control: the rounds landed before the AIs' tick, as before lane pplayer13
+        if combat::land_early() {
+            self.combat_land(p);
+        }
         // (lane combat5) the player's death: FindRandomDeathAnim (its stance as GetStance gives it, the deaths' table)
         // and func_005A2490 on its own machine, the ClearToBase picks on the mission's stream (counted by a dry run);
         // then the death camera's state machine (sim::deathcam) each frame, its effects logged -- the view refused
