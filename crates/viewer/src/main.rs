@@ -559,6 +559,39 @@ impl Scene {
     }
 
     /// One `--play` frame's simulation: the pad into the player's ticks, the SEAL posed.
+    /// (lane aibody17) The tick's simulation state for `PLAY_STATE_DUMP` (a bench run twice must write the same lines):
+    /// the game's stream, the player, every census SEAL (place, alive, its controller's words hashed), every follower
+    /// body, the combat counters.
+    fn state_dump(&self, p: &play::Play, k: u32, d: &mut StateDump) {
+        let Some(w) = d.out.as_mut() else { return };
+        let h = |s: String| s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let mut line = format!(
+            "{k} seed {:?} player {:?} m {:?} st {} item {}",
+            self.mz.as_ref().and_then(|m| m.seed),
+            p.player.pos,
+            p.player.node_matrix(),
+            p.player.body.stack.state,
+            p.player.body.item
+        );
+        if let Some(c) = self.combat.as_ref() {
+            line += &format!(" cb {} {} {}", c.rounds, c.hits, c.deaths.len());
+        }
+        if let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) {
+            for (i, x) in f.seals.iter().enumerate() {
+                let ctl = f.ctls.get(i).and_then(|c| c.as_ref()).map(|c| h(format!("{c:?}")));
+                let hp = self.combat.as_ref().and_then(|c| c.health_of(i));
+                line += &format!(" | {i} {:?} {} {hp:?} {ctl:x?}", x.pos, x.alive);
+                if d.full {
+                    line += &format!(" {:?}", f.ctls.get(i));
+                }
+            }
+        }
+        for x in &self.followers {
+            line += &format!(" || {} {:?} {:?} {} {}", x.idx, x.play.player.pos, x.play.player.node_matrix(), x.play.player.body.stack.state, x.play.player.body.item);
+        }
+        let _ = std::io::Write::write_all(w, (line + "\n").as_bytes());
+    }
+
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
@@ -2891,6 +2924,8 @@ fn main() {
         let shot_dir: Option<PathBuf> = pos("--out").and_then(|i| args.get(i + 1)).map(PathBuf::from).filter(|p| p.is_dir());
         let mut exit_out = None;
         let (mut cycle, mut pop_frames) = (0u32, 0u32);
+        // (lane aibody17) `PLAY_STATE_DUMP=path`: each tick's simulation state, a line a frame (`Scene::state_dump`)
+        let mut dump = StateDump::open();
         for k in 0..n {
             let mut pad = play::Pad { down: [false; 16], raw: [128; 4], pressure: 0.2 };
             if skip_cam {
@@ -3091,6 +3126,7 @@ fn main() {
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
                 sim_s += t0.elapsed().as_secs_f64();
+                s.state_dump(&p, k, &mut dump);
                 // (lane pplayer11) EndMission: the run's last frame, the exit screen after the loop
                 if let Some(e) = p.exit.take() {
                     eprintln!("[play] EndMission at frame {k}: the exit screen");
@@ -3153,6 +3189,7 @@ fn main() {
             let t0 = std::time::Instant::now();
             let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);
             sim_s += t0.elapsed().as_secs_f64();
+            s.state_dump(&p, k, &mut dump);
             // (lane pplayer11) EndMission: as the full pad's
             if let Some(e) = p.exit.take() {
                 eprintln!("[play] EndMission at frame {k}: the exit screen");
@@ -3404,6 +3441,19 @@ fn kit_weapons(ovl: &overlay::Overlays, wl: &ui::equip::Weapons) -> Vec<sim::kit
                 num_zoom: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.1).unwrap_or(0),
             })
             .collect()
+}
+
+/// (lane aibody17) `PLAY_STATE_DUMP=path` (`PLAY_STATE_FULL=1`: every controller's words written out, not hashed).
+struct StateDump {
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    full: bool,
+}
+
+impl StateDump {
+    fn open() -> StateDump {
+        let out = std::env::var_os("PLAY_STATE_DUMP").map(|p| std::io::BufWriter::new(std::fs::File::create(&p).unwrap_or_else(|e| panic!("PLAY_STATE_DUMP: {e}"))));
+        StateDump { out, full: std::env::var_os("PLAY_STATE_FULL").is_some() }
+    }
 }
 
 /// (lane pplayer7) The record-free `--play`'s loadout: M51's as a new game's DEPLOY leaves it (the rifle 62,
