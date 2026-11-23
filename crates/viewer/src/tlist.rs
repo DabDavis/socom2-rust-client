@@ -1023,6 +1023,39 @@ impl Live {
         Ok(())
     }
 
+    /// (lane aibody16/18) A Navy SEAL's SetTarget ChooseWeapon(CAiWepHint(range), m_mode 1) on its body's kit
+    /// ([`sim::sreload::choose_weapon_hint`]): in hand, SetTrigger(false); none, nothing; another item -- (lane aibody18)
+    /// the change as AttackTick's (`ai_change_item`: SetCurItemByIndex), func_00565D30 on the own target as SetTarget
+    /// just left it (its draws on `rand`, the pass's stream at the SetTarget: the caller runs this right after the
+    /// ShareTarget that queued it), then SetTrigger(false).
+    pub(crate) fn navy_choose_run(&mut self, census: usize, range: f32, play: &mut crate::play::Play, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
+        let kit = &mut play.player.body.kit;
+        let mut items = Vec::with_capacity(kit.weapons.len());
+        for (n, w) in kit.weapons.iter().enumerate() {
+            items.push(match w {
+                Some(w) if !w.known => return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", w.id)),
+                Some(w) => Some((w.id, w.max_fire_mode, w.ai_accuracy(range, false), kit.item_has_ammo(n), w.sound_radius)),
+                None => None,
+            });
+        }
+        match sim::sreload::choose_weapon_hint(&items, 1) {
+            Some(b) if b as i32 != kit.selected => {
+                ai_change_item(play, b)?;
+                let tg = self.own_tg(census);
+                self.d30(census, play, tg, rand, true).map_err(|e| format!("ChooseWeapon's {e}"))?;
+                play.player.body.kit.set_trigger(false);
+                self.choose_counts[0] += 1;
+                self.choose_counts[2] += 1;
+            }
+            Some(_) => {
+                kit.set_trigger(false);
+                self.choose_counts[0] += 1;
+            }
+            None => self.choose_counts[1] += 1,
+        }
+        Ok(())
+    }
+
     fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, tg: sim::target::Tg) -> Result<bool, String> {
         let kit = &play.player.body.kit;
         let tc = self.census_of(tg.ent).ok_or("the tail: the own target a turret (its GetTargetPosW)")?;

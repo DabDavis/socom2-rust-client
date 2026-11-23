@@ -546,7 +546,19 @@ impl Scene {
                         // (lane aibody16) Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's
                         // SetTarget (its ChooseWeapon queued) applied; refused, every Navy AI's sightings stop
                         for t in told {
-                            if let Err(e) = live.player_notify(me, t, clock) {
+                            let r = live.player_notify(me, t, clock).and_then(|_| {
+                                // (lane aibody18) each Navy SEAL's SetTarget ChooseWeapon run where the ShareTarget made it --
+                                // inside the player's PostTick, func_00565D30's draws on the pass's stream in the squads' order
+                                for (c, range) in std::mem::take(&mut live.navy_choose) {
+                                    let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
+                                    let mut rb = rnd.borrow_mut();
+                                    let r = rb.as_mut().ok_or("ChooseWeapon: the game's rand not read")?;
+                                    let mut rd = || r.next();
+                                    live.navy_choose_run(c, range, &mut x.play, &mut rd).map_err(|e| format!("a Navy SEAL's SetTarget (census {c}): {e}"))?;
+                                }
+                                Ok(())
+                            });
+                            if let Err(e) = r {
                                 for &m in &awake {
                                     if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
                                         live.sight_lost.entry(m).or_insert_with(|| format!("the player's sighting of census {t} told the squads (CSealUnit::Notify(0) -> ShareTarget): {e}"));
@@ -561,7 +573,8 @@ impl Scene {
             live.rays_post_tick();
             // (lane aibody16) the Navy SEALs' SetTarget ChooseWeapon(CAiWepHint(range), m_mode 1) on each body's kit, as
             // the pass queued them: the best item ([`sim::sreload::choose_weapon_hint`]); in hand, SetTrigger(false); another
-            // refused (SetCurItemByIndex and func_00565D30, the AI's look at its weapon's change, not written); none: false
+            // refused -- (lane aibody18) the player's sightings' are run at their ShareTarget (Live::navy_choose_run); what
+            // is left here came from another SetTarget (EnemyCallout's share) and its func_00565D30 draws would land late; none: false
             for (c, range) in std::mem::take(&mut live.navy_choose) {
                 let r = (|| -> Result<(), String> {
                     let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
