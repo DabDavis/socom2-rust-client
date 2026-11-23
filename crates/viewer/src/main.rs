@@ -1697,10 +1697,14 @@ impl Scene {
         // differs from the template's: Player::start moves it rigidly) with the first tick's height as for any SEAL
         let mut player = player;
         if let Ok(v) = std::env::var("AB_PLACE")
-            && let Some((name, dist)) = v.split_once(':')
+            && let Some((name, rest)) = v.split_once(':')
+            && let Some((dist, dir)) = Some(rest.split_once(':').map_or((rest, None), |(a, b)| (a, Some(b))))
             && let Ok(dist) = dist.parse::<f32>()
             && let Some((pos, quat, k)) = player
         {
+            // (lane aibody22) `AB_PLACE=NAME:DIST:DX,DZ`: the facing given in world x, z instead of the SEAL's spawn facing
+            // (Road3's frame-1 glance turns it to (0, 0, -1), away from the spawn-facing place)
+            let dir: Option<[f32; 2]> = dir.and_then(|d| d.split_once(',')).and_then(|(x, z)| Some([x.parse().ok()?, z.parse().ok()?]));
             let target = out.iter().find_map(|o| match o {
                 sim::mstart::Outcome::Placed(t) if t.name == name.as_bytes() => Some((t.pos, t.quat)),
                 _ => None,
@@ -1708,7 +1712,14 @@ impl Scene {
             match target {
                 Some((tp, tq)) => {
                     let m = sim::throw::node_matrix(&tq, tp);
-                    let p = [tp[0] - m[8] * dist, tp[1], tp[2] - m[10] * dist];
+                    let (fx, fz) = match dir {
+                        Some([x, z]) => {
+                            let n = (x * x + z * z).sqrt();
+                            (x / n, z / n)
+                        }
+                        None => (-m[8], -m[10]),
+                    };
+                    let p = [tp[0] + fx * dist, tp[1], tp[2] + fz * dist];
                     let (dx, dz) = (tp[0] - p[0], tp[2] - p[2]);
                     let base = dx.atan2(dz);
                     let q = [0.0, std::f32::consts::PI]

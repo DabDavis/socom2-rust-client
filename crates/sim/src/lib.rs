@@ -77,6 +77,7 @@ pub mod shoot;
 pub mod shotat;
 pub mod splan;
 pub mod sreload;
+pub mod sevent;
 pub mod starget;
 pub mod snake;
 pub mod script;
