@@ -770,15 +770,14 @@ impl Scene {
             // read it), `nofade` read; CCoreState's EndMission once its fade is out -- CExitState::Init on the mission
             // state 4 (MISSION_ABORTED), or with the valve at 2 theGame.Pop(1): no exit screen
             p.nofade = mz.z.valve_by_name(b"nofade").is_some_and(|v| mz.z.valves[v].value == 1);
-            if let Some(v) = p.abort_valve
-                && let Some(i) = mz.z.valve_by_name(b"mission_abort")
-                && mz.z.valves[i].value != v
-            {
-                mz.z.set_valve(i, v as i32);
-                eprintln!("[combat] the pause menu's yes: mission_abort {v}");
-            }
-            if p.abort_valve.is_some() && mz.z.valve_by_name(b"mission_abort").is_none() && !p.end_mission {
-                eprintln!("[combat] the pause menu's yes: the mission has no mission_abort valve (CMission::Init's: not made here)");
+            // (CMission::Init's Create("mission_abort", VALVE_PERM): made here when the mission's walk has none -- its
+            // place in the valve list the only difference)
+            if let Some(v) = p.abort_valve {
+                let i = mz.z.valve_create(b"mission_abort", 1);
+                if mz.z.valves[i].value != v {
+                    mz.z.set_valve(i, v as i32);
+                    eprintln!("[combat] the pause menu's yes: mission_abort {v}");
+                }
             }
             if p.core_end && !p.end_mission {
                 p.end_mission = true;
@@ -787,7 +786,8 @@ impl Scene {
                     p.exit_popped = true;
                 } else {
                     eprintln!("[combat] EndMission (aborted): the exit screen");
-                    let db = self.maps[self.map].clone();
+                    // (lane loop) the mission's db name (computed_start's: `--mission` leaves a path in self.maps)
+                    let db = self.hud.db.clone().unwrap_or_else(|| self.maps[self.map].clone());
                     match exit_numbers(&mut self.files, &db, cb, mz, p.mission_state) {
                         Ok(e) => p.exit = Some(e),
                         Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
@@ -808,7 +808,8 @@ impl Scene {
                     );
                     p.end_mission = true;
                     // (lane ai31) CExitState::Init: the objectives counted, func_001F21B0 over the SEALs' counters
-                    let db = self.maps[self.map].clone();
+                    // (lane loop) the mission's db name (computed_start's: `--mission` leaves a path in self.maps)
+                    let db = self.hud.db.clone().unwrap_or_else(|| self.maps[self.map].clone());
                     match exit_numbers(&mut self.files, &db, cb, mz, 3) {
                         Ok(e) => p.exit = Some(e),
                         Err(e) => eprintln!("[combat] the exit screen's numbers refused: {e}"),
@@ -3413,7 +3414,7 @@ fn exit_numbers(
     let z = files
         .open(&format!("{dir}/{db}/readerm.zar"))
         .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
-        .ok_or("the mission's readerm.zar")?;
+        .ok_or_else(|| format!("the mission's readerm.zar ({dir}/{db})"))?;
     // (ZAnimLoad's neighbour in CMission's open: zrdr_read("hudobjectives.rdr") -> LoadObjectiveCams)
     let mission = z.root.find(b"hudobjectives.rdr").and_then(|k| z.fetch(k)).and_then(rdr::create).ok_or("hudobjectives.rdr")?;
     let valve = |n: Option<&[u8]>| n.map(|n| mz.z.valve_by_name(n).map_or(0, |v| mz.z.valves[v].value));

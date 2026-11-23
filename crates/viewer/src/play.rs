@@ -499,7 +499,8 @@ impl Play {
 
     /// (lane pworld10) CHUD::PauseGame: the pause menu or a message pop-up up (both set the menu state 3).
     pub fn paused(&self) -> bool {
-        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some())
+        // (lane loop) and CCoreState's fade (the mission no longer running): no tasks at all
+        self.pause.open || self.popups.as_ref().is_some_and(|p| p.open.is_some()) || self.mission_state != 1
     }
 
     /// (lane pworld10) hudTickScorePopup's pop-up part (CHUD::Tick's last call, after the pause menu's).
