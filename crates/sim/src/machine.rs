@@ -1108,6 +1108,9 @@ impl Body {
     /// side keeps (a held part, a change on top, a ladder refused, as `die`'s).
     fn handle_landing(&mut self, cx: &Ctx, speed: f32) -> R<()> {
         let mut sev = self.falling_damage(speed)?;
+        if std::env::var_os("LAND_DBG").is_some() {
+            eprintln!("[land] speed {speed} sev {sev} land_speed {:?} hard {}", self.fall.land_speed, self.fall.land_hard_fall_rate);
+        }
         if !self.alive {
             sev = 3;
         }
