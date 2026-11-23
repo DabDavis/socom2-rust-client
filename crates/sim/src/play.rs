@@ -279,6 +279,11 @@ pub struct Snap {
 /// at the end), the controller's throttles, the step's and the ground's values.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
+    /// (lane aibody14) func_00550A80's reading at PrePostTick's start (`aievent::foot_range`'s inputs): the controller's
+    /// throttles 0 and 1, m_velW (the LAST frame's m_next_velw: func_005483D0 writes it after), and the soil --
+    /// m_last_altitude's polygon's MaterialEx (its raw material byte, the first past the table) STEALTH_FACTOR, None
+    /// with no polygon. Held by tests/foot_record.rs (phase c of the frame before the Q line's).
+    pub foot: ([f32; 2], P, Option<f32>),
     /// (lane ai14) the down probe asked with the bodies near in its batch (`Mid::chars`): the set as asked (no hits)
     /// and the hits it met, each (point's bits, node name) -- for the caller to ask again on the frame's end bodies
     pub down_chars: Option<(Set, Vec<([u32; 3], Vec<u8>)>)>,
@@ -2061,6 +2066,7 @@ impl Player {
         let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars } = mid;
         let cx = st.cx;
         let dt = inp.dt;
+        out.foot = ([out.thr[0], out.thr[1]], self.vel_w, (self.alt.flags != 0).then(|| st.mats.ex(((self.alt.flags >> 10) & 0xFF) as usize).stealth_factor));
         // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
         // the kit's Tick and the next PreTick read it)
         self.m258 = true;

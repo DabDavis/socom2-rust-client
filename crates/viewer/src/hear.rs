@@ -44,6 +44,14 @@ pub(crate) struct Hearing {
     /// (lane aibody5) zVid.frameNumber at the seed's start frame (Play::frame0); theMission's ambient_noise
     pub frame0: Option<u32>,
     pub ambient: Option<f32>,
+    /// (lane aibody14) theMission's ai_params.stealth_noise (func_00550A80's factor)
+    pub stealth_noise: Option<f32>,
+    /// (lane aibody14) the player's func_00550A80 reading the frame's EventTicks read (the tick before this frame's
+    /// one: `Play::foot`); None where this frame did not run exactly one player tick after it -- the bound then
+    pub player_foot: Option<([f32; 2], [f32; 3], Option<f32>)>,
+    /// (lane aibody14) frames whose player footstep was exact / only bounded
+    pub foot_exact: u64,
+    pub foot_bound: u64,
     /// (lane aibody5) each AI's own event (SEAL_AI_PARAMS' CAiEvent at 0x628): kind, duration, place
     pub own: std::collections::BTreeMap<usize, (u8, f32, [f32; 3])>,
     /// (lane aibody5) the seen bits: (running event id, census place)
@@ -53,10 +61,10 @@ pub(crate) struct Hearing {
     pub taken: std::collections::BTreeMap<u8, u64>,
     pub awares: u64,
     pub owns: u64,
-    /// (lane aibody5) HandleEvent's draws this frame (the sensing's draws in the same frame refuse: their order)
+    /// (lane aibody5) HandleEvent's draws this frame
     pub drew: u32,
-    /// (lane aibody5) the sensing's draws this frame (follow.rs's write-back)
-    pub sense_drew: u64,
+    /// (lane aibody14) this frame's walks' inputs as the pool's part left them: zVid.frameNumber, dT, func_005750D0(6)
+    pub cur: Option<(u32, f32, f32)>,
     /// (lane aibody5) the AIs heard to react (frame, census, kind) for the bench
     pub reacted: Vec<(u32, usize, u8)>,
     /// (lane aibody10) the player's m_event_time[AIE_HELPME] (CreateAiEvent's rate), the HELPMEs made, the
@@ -127,21 +135,20 @@ impl handle::World for Wld<'_> {
 impl crate::Scene {
     /// The frame's hearing (before the world tick's AI pass): the noises drained into the pool, the SEALs' own events,
     /// each controller's EventTick. `dt` the frame's.
-    pub(crate) fn hear_frame(&mut self, dt: f32) {
+    pub(crate) fn hear_pool(&mut self, dt: f32) {
         let mut h = std::mem::take(&mut self.hear);
         if h.k.is_none() {
             h.k = aievent::Consts::new(&self.ovl.zsealetc);
         }
         h.drew = 0;
+        h.cur = None;
         let noises = self.combat.as_mut().map(|c| std::mem::take(&mut c.noises)).unwrap_or_default();
         let passes = self.combat.as_mut().map(|c| std::mem::take(&mut c.passes)).unwrap_or_default();
         let r: Result<(), String> = (|| {
             let k = h.k.ok_or("the footstep's constants (OVL2 0x64FCA0/0x64FCA8) not read")?;
             let frame0 = h.frame0.ok_or("zVid.frameNumber's parity (no seed record's start frame)")?;
-            let ambient = h.ambient.ok_or("theMission's ambient_noise (mission.rdr) not read")?;
-            let maps = self.aimaps.as_ref().ok_or("the AI maps not read")?;
+            h.ambient.ok_or("theMission's ambient_noise (mission.rdr) not read")?;
             let m = self.mz.as_mut().ok_or("no mission")?;
-            let rand = &mut m.ps.rand;
             let f = m.free.as_mut().ok_or("no free walk")?;
             let live = self.tlive.as_mut().ok_or("the target lists not set up")?;
             let clock = f.follow.clock;
@@ -211,160 +218,24 @@ impl crate::Scene {
             h.pool.persist.clear();
             for (j, s) in live.ins.iter().enumerate() {
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
-                // (lane aibody6) the footstep's exact range (`aievent::foot_range`) is not held to the records (tests/
-                // foot_record.rs: the moves' starts part): the bound stays
-                if let Some(e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
+                // (lane aibody14) the player's footstep exact (`aievent::foot_range`, held by tests/foot_record.rs: the
+                // tick before's PrePostTick reading; m_invisible the player's false -- m_vehicleFilter's 0x2000, none
+                // in the records); an AI's still the bound (its body's reading not carried here)
+                if let Some(mut e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
+                    if s.player && s.alive && matches!(e.range_sq, Range::AtMost(_)) {
+                        match (h.player_foot, h.stealth_noise) {
+                            (Some((thr, vel, soil)), Some(sn)) => {
+                                let r = aievent::foot_range(&k, thr, vel, soil, false, sn)?;
+                                e.range_sq = Range::Exact(r * r);
+                                h.foot_exact += 1;
+                            }
+                            _ => h.foot_bound += 1,
+                        }
+                    }
                     h.pool.persist.push(e);
                 }
             }
-            let delay = consts.aware_delay();
-            for j in 0..f.ctls.len() {
-                let Some(c) = f.ctls[j].as_mut() else { continue };
-                if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins[j].alive {
-                    continue;
-                }
-                let id = live.seal_id(j);
-                let team = teams[j];
-                let awake = !(c.asleep || c.snoozing);
-                let own = h.own.entry(j).or_insert((0, 0.0, [0.0; 3]));
-                aievent::own_tick(&mut own.1, dt);
-                let own_now = *own;
-                if (fnum ^ id) & 1 == 0 {
-                    continue;
-                }
-                let top = match c.stack.as_ref() {
-                    Some(s) => s.kinds.first().copied(),
-                    None => {
-                        h.lost.insert(j, "hearing: the AI's state stack not computed (HandleEvent's Virtual34)".into());
-                        continue;
-                    }
-                };
-                let navy = team & 2 != 0;
-                let ai = handle::Ai {
-                    id,
-                    index: j as u32,
-                    team,
-                    mode4: false,
-                    navy,
-                    pos: live.ins[j].pos,
-                    own: (own_now.0, own_now.1),
-                    top,
-                    band: c.aware.band(),
-                    bit16: false,
-                    bit17: false,
-                };
-                let tent = live.own.get(&j).map_or(0, |o| o.t.ent);
-                // (lane aibody6) the own target the sightings keep (`tlist::Own`: SetTarget's copy, OnSetVisible's flags and
-                // m_time_lost_sight), on the clock the sightings read (theMission's m_time: `Follow::clock`)
-                let gone = live.valid(tent).then(|| {
-                    let t = live.own_tg(j);
-                    (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
-                });
-                let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0 };
-                let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
-                let mut unwritten: Option<String> = None;
-                let seen = |e: &Event| h.seen.contains(&(e.id, j));
-                let mask = aievent::event_mask(team, !c.asleep, false);
-                let mut calls = 0u64;
-                let mut took: Option<u8> = None;
-                let res = aievent::event_walks_judged(&h.pool, ai.pos, id, mask, row6, awake, &seen, &mut |met| {
-                    let owner = live.census_of(met.ev.owner).filter(|&o| o < live.ins.len()).map(|o| handle::Owner { team: teams[o], seal: true, player: live.ins[o].player });
-                    calls += 1;
-                    let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w)?;
-                    if met.bounded && (out.taken || !out.fx.is_empty() || out.unwritten.is_some()) {
-                        return Err(format!(
-                            "hearing: a footstep of census {:?} within its range's bound ({:.1} away): its exact range not computed",
-                            live.census_of(met.ev.owner),
-                            met.dist_sq.sqrt()
-                        ));
-                    }
-                    for x in out.fx {
-                        fx.push((x, met.ev.id, met.persist, met.ev.ty));
-                    }
-                    if let Some(u) = out.unwritten {
-                        unwritten = Some(u);
-                    }
-                    if out.taken {
-                        took = Some(met.ev.ty);
-                    }
-                    Ok(out.taken)
-                });
-                h.walks += 1;
-                h.calls += calls;
-                h.drew += w.draws;
-                let mut r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
-                if r.is_ok() && w.draws > 0 && h.sense_drew > 0 {
-                    r = Err(format!(
-                        "hearing: HandleEvent drew from rand in a frame the sensing drew {} times: the per-AI order of the draws (each AI's PreTick) not measured",
-                        h.sense_drew
-                    ));
-                }
-                if let Err(why) = r {
-                    eprintln!("[ab5] {}: its hearing stops being computed: {why}", String::from_utf8_lossy(&f.seals[j].name));
-                    if !awake {
-                        c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
-                    }
-                    h.lost.insert(j, why);
-                    continue;
-                }
-                if let Some(t) = took {
-                    *h.taken.entry(t).or_default() += 1;
-                    h.reacted.push((h.frames, j, t));
-                }
-                // the effects, in order
-                let who = sim::aware::Who { asleep15: c.asleep && c.params.get(&14).is_some_and(|v| *v != 0), alive: true };
-                for (x, eid, persist, ty) in fx {
-                    let e: Result<(), String> = match x {
-                        Fx::Mark if persist => Err(format!("a persistent event of kind {ty} marked (its seen bit kept across frames: not here)")),
-                        Fx::Mark => {
-                            h.seen.insert((eid, j));
-                            Ok(())
-                        }
-                        Fx::Unmark => {
-                            h.seen.remove(&(eid, j));
-                            Ok(())
-                        }
-                        Fx::Queue => Err("the event queue (CAiEventQ::Create) not modelled".into()),
-                        Fx::Aware(b) => {
-                            h.awares += 1;
-                            c.aware.set_band(who, b, -1.0, navy, delay).map_err(|e| e.to_string())
-                        }
-                        Fx::Own { ty, pos, duration } => {
-                            h.owns += 1;
-                            h.own.insert(j, (ty, duration, pos));
-                            Ok(())
-                        }
-                        Fx::Flag400(o) => {
-                            if let Some(oc) = live.census_of(o)
-                                && live.in_list(j, o) == Some(true)
-                            {
-                                live.slots.entry((j, oc)).or_default().flags |= 0x400;
-                            }
-                            Ok(())
-                        }
-                        // (lane aibody12) HandleEvent's AIE_WEPHIT seen: func_00572240(this, the event's owner, 0) --
-                        // data_0064FDD8 added to m_underfire, m_724 the owner's GetTargetPosW (spinehi), m_730, ScaleRange
-                        Fx::Take(o) => (|| -> Result<(), String> {
-                            let oc = live.census_of(o).ok_or("func_00572240: the event's owner not in the census")?;
-                            let pos = spot(oc)?;
-                            c.take_alert(&consts, o, pos, 0.0)
-                        })(),
-                    };
-                    if let Err(why) = e {
-                        h.lost.insert(j, format!("hearing: {why}"));
-                        if !awake {
-                            c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
-                        }
-                        break;
-                    }
-                }
-                // EventTick's look: awake, the target not held, the own event lasting -- SetLookPosW(5) (a follower's look
-                // is its follow frame's: refused; a terrorist's look is not followed here)
-                let own = h.own[&j];
-                if awake && navy && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
-                    h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)) over the follow's look".into());
-                }
-            }
+            h.cur = Some((fnum, dt, row6));
             Ok(())
         })();
         if let Err(e) = r
@@ -376,6 +247,173 @@ impl crate::Scene {
         self.hear = h;
     }
 }
+
+/// (lane aibody14) CSealCtrlAi::EventTick for the AI at census `j`, where the decomp runs it: inside SensorPreTick
+/// (seal_sensors.cpp 1722: AttackTick, the callout's SensorChance, **EventTick**, then the sightings), per AI in entity
+/// order (a dozing or sleeping AI's in PreTick's own branch, seal_ai.cpp 7444) -- the sensing pass calls it with the
+/// pass's rand (`rand`) and its controller (`c`: a copy, the alertness the pass's own, written back after the pass).
+/// The pool as `Scene::hear_pool` left it this frame. A refusal is kept in `h.lost`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hear_ai(
+    h: &mut Hearing,
+    j: usize,
+    c: &mut sim::aitask::Ctl,
+    f: &client::mzfree::Free,
+    live: &mut crate::tlist::Live,
+    maps: &sim::aimap::AiMaps,
+    rand: &mut client::particles::Rand,
+    spot: &mut dyn FnMut(usize) -> Result<[f32; 3], String>,
+) {
+    let Some((fnum, dt, row6)) = h.cur else { return };
+    let (Some(ambient), Some(consts)) = (h.ambient, f.ai_consts) else { return };
+    if h.lost.contains_key(&usize::MAX) {
+        return;
+    }
+    let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
+    let clock = f.follow.clock;
+    let delay = consts.aware_delay();
+    if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins.get(j).is_some_and(|s| s.alive) {
+        return;
+    }
+        if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins[j].alive {
+            return;
+        }
+        let id = live.seal_id(j);
+        let team = teams[j];
+        let awake = !(c.asleep || c.snoozing);
+        let own = h.own.entry(j).or_insert((0, 0.0, [0.0; 3]));
+        aievent::own_tick(&mut own.1, dt);
+        let own_now = *own;
+        if (fnum ^ id) & 1 == 0 {
+            return;
+        }
+        let top = match c.stack.as_ref() {
+            Some(s) => s.kinds.first().copied(),
+            None => {
+                h.lost.insert(j, "hearing: the AI's state stack not computed (HandleEvent's Virtual34)".into());
+                return;
+            }
+        };
+        let navy = team & 2 != 0;
+        let ai = handle::Ai {
+            id,
+            index: j as u32,
+            team,
+            mode4: false,
+            navy,
+            pos: live.ins[j].pos,
+            own: (own_now.0, own_now.1),
+            top,
+            band: c.aware.band(),
+            bit16: false,
+            bit17: false,
+        };
+        let tent = live.own.get(&j).map_or(0, |o| o.t.ent);
+        // (lane aibody6) the own target the sightings keep (`tlist::Own`: SetTarget's copy, OnSetVisible's flags and
+        // m_time_lost_sight), on the clock the sightings read (theMission's m_time: `Follow::clock`)
+        let gone = live.valid(tent).then(|| {
+            let t = live.own_tg(j);
+            (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
+        });
+        let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0 };
+        let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
+        let mut unwritten: Option<String> = None;
+        let seen = |e: &Event| h.seen.contains(&(e.id, j));
+        let mask = aievent::event_mask(team, !c.asleep, false);
+        let mut calls = 0u64;
+        let mut took: Option<u8> = None;
+        let res = aievent::event_walks_judged(&h.pool, ai.pos, id, mask, row6, awake, &seen, &mut |met| {
+            let owner = live.census_of(met.ev.owner).filter(|&o| o < live.ins.len()).map(|o| handle::Owner { team: teams[o], seal: true, player: live.ins[o].player });
+            calls += 1;
+            let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w)?;
+            if met.bounded && (out.taken || !out.fx.is_empty() || out.unwritten.is_some()) {
+                return Err(format!(
+                    "hearing: a footstep of census {:?} within its range's bound ({:.1} away): its exact range not computed",
+                    live.census_of(met.ev.owner),
+                    met.dist_sq.sqrt()
+                ));
+            }
+            for x in out.fx {
+                fx.push((x, met.ev.id, met.persist, met.ev.ty));
+            }
+            if let Some(u) = out.unwritten {
+                unwritten = Some(u);
+            }
+            if out.taken {
+                took = Some(met.ev.ty);
+            }
+            Ok(out.taken)
+        });
+        h.walks += 1;
+        h.calls += calls;
+        h.drew += w.draws;
+        let r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
+        if let Err(why) = r {
+            eprintln!("[ab5] {}: its hearing stops being computed: {why}", String::from_utf8_lossy(&f.seals[j].name));
+            if !awake {
+                c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
+            }
+            h.lost.insert(j, why);
+            return;
+        }
+        if let Some(t) = took {
+            *h.taken.entry(t).or_default() += 1;
+            h.reacted.push((h.frames, j, t));
+        }
+        // the effects, in order
+        let who = sim::aware::Who { asleep15: c.asleep && c.params.get(&14).is_some_and(|v| *v != 0), alive: true };
+        for (x, eid, persist, ty) in fx {
+            let e: Result<(), String> = match x {
+                Fx::Mark if persist => Err(format!("a persistent event of kind {ty} marked (its seen bit kept across frames: not here)")),
+                Fx::Mark => {
+                    h.seen.insert((eid, j));
+                    Ok(())
+                }
+                Fx::Unmark => {
+                    h.seen.remove(&(eid, j));
+                    Ok(())
+                }
+                Fx::Queue => Err("the event queue (CAiEventQ::Create) not modelled".into()),
+                Fx::Aware(b) => {
+                    h.awares += 1;
+                    c.aware.set_band(who, b, -1.0, navy, delay).map_err(|e| e.to_string())
+                }
+                Fx::Own { ty, pos, duration } => {
+                    h.owns += 1;
+                    h.own.insert(j, (ty, duration, pos));
+                    Ok(())
+                }
+                Fx::Flag400(o) => {
+                    if let Some(oc) = live.census_of(o)
+                        && live.in_list(j, o) == Some(true)
+                    {
+                        live.slots.entry((j, oc)).or_default().flags |= 0x400;
+                    }
+                    Ok(())
+                }
+                // (lane aibody12) HandleEvent's AIE_WEPHIT seen: func_00572240(this, the event's owner, 0) --
+                // data_0064FDD8 added to m_underfire, m_724 the owner's GetTargetPosW (spinehi), m_730, ScaleRange
+                Fx::Take(o) => (|| -> Result<(), String> {
+                    let oc = live.census_of(o).ok_or("func_00572240: the event's owner not in the census")?;
+                    let pos = spot(oc)?;
+                    c.take_alert(&consts, o, pos, 0.0)
+                })(),
+            };
+            if let Err(why) = e {
+                h.lost.insert(j, format!("hearing: {why}"));
+                if !awake {
+                    c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
+                }
+                break;
+            }
+        }
+        // EventTick's look: awake, the target not held, the own event lasting -- SetLookPosW(5) (a follower's look
+        // is its follow frame's: refused; a terrorist's look is not followed here)
+        let own = h.own[&j];
+        if awake && navy && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
+            h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)) over the follow's look".into());
+        }
+    }
 
 /// (lane aibody10) CZSealBody::HandleWeaponEvent (OVL2 0x5A4F80) for one round: every SEAL's controller's
 /// OnWeaponEvent in entity order -- CSealCtrlAi's (seal_ai.cpp 0x5729F0): awake (neither m_aibit8 nor 9) and alive,

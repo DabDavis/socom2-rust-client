@@ -133,6 +133,13 @@ pub trait Host {
     fn clear_718(&mut self) {}
 }
 
+/// (lane aibody14) CSealCtrl::Chance(c) on the host's stream (`Rfloat(0, 1) <= c`, as `airand::chance`): PlayAiSound's
+/// chance below 1 -- the push's order sound 13 at 0.15.
+pub fn rfloat_chance(c: f32, h: &mut dyn Host) -> bool {
+    let r = 4.656_613e-10f32 * h.rand(Draw::React) as f32;
+    0.0f32 + 1.0f32 * r <= c
+}
+
 /// The state's words (CAiState's that it uses, and its own).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ShotAt {

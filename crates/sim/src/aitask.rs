@@ -456,6 +456,8 @@ pub struct Ctl {
     /// or pursuit's func_005F6350(2) saves while the reload covers it; the covered target's own plan (its own stack,
     /// not ticked while covered) kept aside while the reload's hide plan takes [`Ctl::splan`]
     pub sreload: Option<crate::sreload::SReload>,
+    /// (lane aibody14) CAiSShotAt's words once CSealCtrlAi::Tick pushed it (`sim::shotat`)
+    pub sshotat: Option<crate::shotat::ShotAt>,
     pub tp_covered: Option<Covered>,
     pub covered_plan: Option<crate::splan::Plan>,
     /// lane ai22: m_stateStack.m_timer (zeroed by a push's SIGNAL_0, run by dT by each running stack tick) -- kept
@@ -577,6 +579,7 @@ impl Default for Ctl {
             srush: None,
             rush_covered: None,
             sreload: None,
+            sshotat: None,
             tp_covered: None,
             covered_plan: None,
             stack_timer: 0.0,
@@ -951,7 +954,8 @@ impl Ctl {
                 return None;
             }
         }
-        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD {
+        // (lane aibody14) SHOTAT's OnSignal(0) is the caller's (`sim::shotat::ShotAt::begin` on its host, mzfree's push)
+        if state != stack::FOLLOW && state != stack::TARGET && state != stack::PURSUE && state != stack::RUSH && state != stack::RELOAD && state != stack::SHOTAT {
             self.refuse(format!("CAiStateStack::Push: state {state}'s SIGNAL_0 (its OnSignal and Tick not written)"));
             return None;
         }
@@ -976,6 +980,8 @@ impl Ctl {
             // (lane ai27) CAiSRush::OnSignal(0): its SetStance(STAND) and draws are the caller's (`rush::Rush::begin`)
         } else if state == stack::RELOAD {
             // (lane aibody12) CAiSReload::OnSignal: empty
+        } else if state == stack::SHOTAT {
+            // (lane aibody14) CAiSShotAt::OnSignal(0): the caller's (`shotat::ShotAt::begin`: the stance, the wait, the order anim)
         } else {
             self.set_ai_mode(c, 6, None);
             self.effects.push(Effect::RouteEnd);

@@ -125,6 +125,15 @@ impl Scene {
             if was && let Some(r) = &live.refused {
                 eprintln!("[sn4] the target lists stop: {r}");
             }
+        }
+        // (lane aibody14) the hearing's pool this frame (weapon_pre_tick's impacts, the event task's ageing, the fire, the
+        // SEALs' own events) on the places just taken; each AI's EventTick then runs inside its SensorPreTick below
+        if self.mz.is_some() && self.tlive.is_some() {
+            self.hear_pool(self.sn4_dt);
+        }
+        let f = self.mz.as_ref()?.free.as_ref()?;
+        let mut heard: Vec<(usize, sim::aitask::Ctl)> = vec![];
+        if let Some(live) = self.tlive.as_mut() {
             // each awake AI's sightings while computable (none asked: `Live::ai_sight`), the camera's reach the world's
             // m_mid_plane plus SeeFarther's factor (the player's scope)
             let far = self.sn4_far;
@@ -215,11 +224,49 @@ impl Scene {
             let muzzle = |item: u8| combat.and_then(|c| c.muzzle(item));
             let sense_k = sim::airand::SensorConsts::new(&self.ovl.zsealetc);
             let grenade_k = sim::airand::GrenadeConsts::new(&self.ovl.zsealetc);
-            // CSealCtrlAi::SensorPreTick (ai_pre_tick) for each awake AI, in the census's order
-            for &j in &awake {
+            // (lane aibody14) EventTick's GetTargetPosW (func_00572240's take): spinehi on a VU0 of its own
+            let mut hear_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
+            let mut hspot = |c: usize| -> Result<[f32; 3], String> {
+                let vu0 = hear_vu0.as_mut().ok_or("the VU0 microcode")?;
+                let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
+                Ok(b.part_w(vu0, "spinehi")?.0)
+            };
+            // (lane aibody14) the AI's EventTick on a copy of its controller (its alertness the pass's), the pass's rand
+            macro_rules! event_tick {
+                ($j:expr) => {
+                    if let Some(Some(c0)) = f.ctls.get($j) {
+                        let mut c = c0.clone();
+                        if let Some(a) = aws.get(&$j) {
+                            c.aware = *a;
+                        }
+                        let mut rb = rnd.borrow_mut();
+                        match (rb.as_mut(), self.aimaps.as_ref()) {
+                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot),
+                            _ => {
+                                self.hear.lost.entry($j).or_insert_with(|| "hearing: the game's rand or the AI maps not read".into());
+                            }
+                        }
+                        drop(rb);
+                        if let Some(a) = aws.get_mut(&$j) {
+                            *a = c.aware;
+                        }
+                        heard.push(($j, c));
+                    }
+                };
+            }
+            // CSealCtrlAi::PreTick for each AI in the census's (entity) order: a dozing or sleeping AI's EventTick alone
+            // (PreTick's own branch), an awake one's SensorPreTick (AttackTick, the callout, EventTick, the sightings)
+            for j in 0..f.seals.len() {
+                if !awake.contains(&j) {
+                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing)) {
+                        event_tick!(j);
+                    }
+                    continue;
+                }
                 let s = &f.seals[j];
                 let k = f.ctls[j].as_ref().unwrap();
                 if live.sight_lost.contains_key(&j) {
+                    event_tick!(j);
                     continue;
                 }
                 // (lane ai18) AttackTick, SensorPreTick's first call: its trigger words seeded from the making
@@ -301,6 +348,7 @@ impl Scene {
                         eprintln!("[ai26] {}: {e} (frame {})", String::from_utf8_lossy(&s.name), live.frames);
                     }
                 }
+                event_tick!(j);
                 let k = f.ctls[j].as_ref().unwrap();
                 let team = client::mzfree::loaded_team(s);
                 let navy = team & 2 != 0;
@@ -504,17 +552,20 @@ impl Scene {
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
             reloads_out = std::mem::take(&mut live.reload_pushes);
-            aws_out = Some((aws, rnd.into_inner()));
+            aws_out = Some((aws, rnd.into_inner(), std::mem::take(&mut heard)));
         }
         // (lane aibody4) the alertness the reactions left and the rand after their draws, written back
-        self.hear.sense_drew = 0;
-        if let (Some((aws, rnd)), Some(m)) = (aws_out, self.mz.as_mut()) {
+        if let (Some((aws, rnd, heard)), Some(m)) = (aws_out, self.mz.as_mut()) {
             if let Some(r) = rnd {
-                // (lane aibody5) the sensing's draws this frame: the hearing's in the same frame refuse (their order)
-                self.hear.sense_drew = r.draws.wrapping_sub(m.ps.rand.draws);
                 m.ps.rand = r;
             }
             if let Some(f) = m.free.as_mut() {
+                // (lane aibody14) the controllers the EventTicks worked on (their alertness the pass's, put back below)
+                for (j, c) in heard {
+                    if let Some(slot) = f.ctls.get_mut(j) {
+                        *slot = Some(c);
+                    }
+                }
                 for (j, a) in aws {
                     if let Some(Some(k)) = f.ctls.get_mut(j) {
                         k.aware = a;
@@ -1159,8 +1210,8 @@ impl Scene {
                 // the AIs whose hearing is refused
                 let h = &self.hear;
                 eprintln!(
-                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
-                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.passes, h.helpmes,
+                    "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {}, player footstep exact {} bounded {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
+                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.foot_exact, h.foot_bound, h.passes, h.helpmes,
                     &h.reacted[h.reacted.len().saturating_sub(12)..], h.lost.len(),
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value))).collect::<Vec<_>>())
                 );

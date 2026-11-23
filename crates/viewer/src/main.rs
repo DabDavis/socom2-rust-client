@@ -346,6 +346,13 @@ impl Scene {
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::handle::ambient_noise(&m))
         })();
+        // (lane aibody14) theMission's ai_params.stealth_noise (the footstep's factor)
+        self.hear.stealth_noise = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::aievent::stealth_noise(&m))
+        })();
         // (lane aibody7) theMission's AI limits (the snoozer's)
         self.snooze_limits = (|| {
             let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
@@ -570,6 +577,9 @@ impl Scene {
             self.followers_setup();
         }
         self.pview = Some((p.cam.as_ref().map(|c| c.0.matrix), p.player.zoom.range, p.player.zoom.scope() || p.player.zoom.binocs()));
+        // (lane aibody14) the player's footstep this frame's EventTicks read: the last tick's PrePostTick (the frame
+        // before's; the bound where none is recorded for it)
+        self.hear.player_foot = p.foot[1].filter(|(t, _)| *t == p.ticks).map(|(_, x)| x);
         let seen = self.collide_seen(&mut p.player, p.child, &p.setup.mats);
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {
@@ -2979,11 +2989,13 @@ fn main() {
             }
             if (hold || shoot_pad) && k % 300 == 0 {
                 eprintln!(
-                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger)",
+                    "[ab12] hold frame {k}: the AIs' reloads begun {} (the kit refused {}), reload states done {}; the AI bodies' reloads made {} (aibody13: with CZKit::Tick's own on the empty click, seal_kit.cpp's Reload under a held trigger); SHOTAT pushed {} refused {}",
                     s.ab.reloads,
                     s.ab.reloads_not,
                     s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.reloads_done),
-                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>()
+                    s.followers.iter().map(|x| x.play.player.body.kit.reloads_made).sum::<u32>(),
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_pushes),
+                    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.shotat_refused)
                 );
             }
             if full && !popup_up {
