@@ -1466,15 +1466,33 @@ impl Body {
 
     /// Lane combat3: FindRandomDamageAnim's stance (seal_env.cpp): GetStance(false) -- stand, crouch, prone kept,
     /// any other refused (idle/carry stand, dead and the rest func_0057DBB0's: not written); a stance change's blend
-    /// (17, 19, 25) refused (its fraction picks: not met); `m_desiredState` set to it (the SEAL not idle or carrying).
+    /// (17, 19, 25) by its fraction (lane pplayer17); `m_desiredState` set to it (the SEAL not idle or carrying).
     /// Stunned refused.
     pub fn damage_stance(&mut self, cx: &Ctx) -> R<usize> {
         let st = self.get_stance(cx, false)?;
         if !(0..3).contains(&st) {
             return Err("FindRandomDamageAnim's stance other than stand, crouch, prone: not written");
         }
+        let mut st = st;
+        // (lane pplayer17) a stance change's blend (17, 19, 25: IsCurrentBlend): the top blend's fraction against a
+        // half -- forward (flag 0x20 clear) under 0.5, or backward over it -- takes the stance the anim names for that
+        // end (17 stand / crouch back, 19 crouch / prone back, 25 stand / prone back); else GetStance's kept
         if [17, 19, 25].iter().any(|&t| self.is_current(cx, t)) {
-            return Err("FindRandomDamageAnim during a stance change's blend: not written");
+            let top = self.top()?;
+            let back = top.flags & 0x20 != 0;
+            let late = if back { top.tfrac > 0.5 } else { top.tfrac < 0.5 };
+            // FLINCH_BLEND_NEG=1: the negative control (NOT the game) -- GetStance's stance kept on the blend
+            if late && !std::env::var("FLINCH_BLEND_NEG").is_ok_and(|v| v == "1") {
+                if self.is_current(cx, 17) {
+                    st = if back { CROUCH } else { STAND };
+                }
+                if self.is_current(cx, 19) {
+                    st = if back { PRONE } else { CROUCH };
+                }
+                if self.is_current(cx, 25) {
+                    st = if back { PRONE } else { STAND };
+                }
+            }
         }
         if self.stunned {
             return Err("FindRandomDamageAnim stunned: not written");

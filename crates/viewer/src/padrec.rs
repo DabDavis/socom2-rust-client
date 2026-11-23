@@ -10,6 +10,10 @@ pub struct Frame {
     pub dt: f32,
     pub down: [bool; 16],
     pub raw: [u8; 4],
+    /// the player controller's menu state after the frame (`ms`: the mission cameras' 4/5, the pop-ups')
+    pub ms: Option<i32>,
+    /// the player's place after the frame (`[sim] S <the player's id>`: its bits)
+    pub pos: Option<[u32; 3]>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -34,8 +38,15 @@ impl PadRec {
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
-        for l in r.lines() {
-            let l = l.map_err(|e| e.to_string())?;
+        let mut r = r;
+        let mut buf = vec![];
+        loop {
+            buf.clear();
+            if r.read_until(b'\n', &mut buf).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            let l = String::from_utf8_lossy(&buf);
+            let l = l.trim_end_matches(['\n', '\r']);
             if let Some(x) = l.strip_prefix("[sim] F ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 frame = t.first().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -56,7 +67,18 @@ impl PadRec {
                 for (d, s) in down.iter_mut().zip(&state) {
                     *d = *s == 1 || *s == 2;
                 }
-                pr.frames.push(Frame { dt, down, raw });
+                let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None });
+            } else if let Some(x) = l.strip_prefix("[sim] S ") {
+                // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
+                let t: Vec<&str> = x.split_whitespace().collect();
+                if t.first() == Some(&"2")
+                    && let Some(i) = t.iter().position(|w| *w == "pos")
+                    && let Some(f) = pr.frames.last_mut()
+                {
+                    let g = |k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
+                    f.pos = (|| Some([g(1)?, g(2)?, g(3)?]))();
+                }
             } else if let Some(x) = l.strip_prefix("[cb] H ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 let v = t.first().and_then(|v| v.parse().ok());

@@ -3147,6 +3147,11 @@ fn main() {
             let padrec = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(|d| padrec::PadRec::read(std::path::Path::new(d)).unwrap_or_else(|e| panic!("[padrec] {e}")));
             let mut rec_hits: Vec<padrec::Hit> = vec![];
             let mut rec_ran = 0u32;
+            let mut ms_agreed = true;
+            let mut pos_parted = false;
+            if padrec.is_some() && s.tlive.as_ref().is_some_and(|l| l.seal_id(0) != 2) {
+                eprintln!("[padrec] the player's entity id is not 2: the place comparison reads the wrong SEAL");
+            }
             if let Some(r) = padrec.as_ref() {
                 s.replay_dt = true;
                 p.frame0 = r.frame0;
@@ -3458,10 +3463,27 @@ fn main() {
                 let m = s.play_frame(&mut p, &pad, frame_dt);
                 sim_s += t0.elapsed().as_secs_f64();
                 s.state_dump(&p, k, &mut dump);
-                if padrec.is_some() {
+                if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    // the player's place against the record's (its bits): the first frame they part said
+                    if !pos_parted
+                        && let Some(rp) = r.frames[k as usize].pos
+                        && rp != p.player.pos.map(f32::to_bits)
+                    {
+                        pos_parted = true;
+                        eprintln!("[padrec] frame {k}: the player's place parts from the record's: {:?} / {:?}", p.player.pos, rp.map(f32::from_bits));
+                    }
+                    // the menu state against the record's (the mission cameras', the pop-ups'): each change of agreement said
+                    let agree = r.frames[k as usize].ms == Some(p.player.gate.menustate);
+                    if agree != ms_agreed {
+                        ms_agreed = agree;
+                        eprintln!("[padrec] frame {k}: the menu state {} the record's ({} / {:?})", if agree { "agrees with" } else { "differs from" }, p.player.gate.menustate, r.frames[k as usize].ms);
+                    }
+                    // the victim's entity id (the census place after the turrets: `tlist::Live::seal_id`)
+                    let turrets = s.tlive.as_ref().map(|l| l.seal_id(0));
                     if let Some(cb) = s.combat.as_mut() {
                         for (v, sh, alive) in cb.hit_log.drain(..) {
+                            let v = v + turrets.unwrap_or_else(|| panic!("[padrec] a hit with no target lists (the entity ids)"));
                             eprintln!("[padrec] frame {k}: hit {v} by {sh} alive {}", alive as u8);
                             rec_hits.push((k, v, sh, alive));
                         }
