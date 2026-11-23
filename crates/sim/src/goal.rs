@@ -265,7 +265,7 @@ impl Look {
 
 /// What the look reads beyond its words (OVL2 data): `CAiTimer::infinite` (0x65A858) and the closest a
 /// point looked at may be, squared, in the ground plane (data_00650DA0).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LookConsts {
     pub infinite: f32,
     pub min_dist_sq: f32,

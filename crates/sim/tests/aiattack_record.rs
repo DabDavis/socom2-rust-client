@@ -85,6 +85,7 @@ fn kit_weapons(disc: iso::Iso) -> Vec<sim::kit::KitWeapon> {
             recoil_pct: w.recoil_pct,
             max_range: 0.0,
             ai_range: w.ai_range,
+            sound_radius: 0.0,
             zoom_modes: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.0).unwrap_or_default(),
             num_zoom: sim::kit::KitWeapon::zoom_from(&w.zoom_modes).map(|z| z.1).unwrap_or(0),
         })

@@ -543,16 +543,14 @@ impl Scene {
                 match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
                     Ok(told) => {
                         // a seen enemy's Notify(0) (CSealCtrl::OnSetTargetVisible, every visible take, no m_UnitsSeenBy gate):
-                        // Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's SetTarget (ChooseWeapon)
-                        // and the pointing (PointsOut on the player's controller) not live: from the first enemy take every
-                        // Navy AI's sightings are refused
+                        // (lane aibody16) Alpha's DistributeNotify -> ShareTarget over squads 2, 3 and 1 -- the Navy's
+                        // SetTarget (its ChooseWeapon queued) applied; refused, every Navy AI's sightings stop
                         for t in told {
-                            // DistributeNotify walks the player's squad's units: the Navy SEALs (team bit 1)
-                            for &m in &awake {
-                                if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
-                                    live.sight_lost.entry(m).or_insert_with(|| {
-                                        format!("the player's ray at census {t} answered: a sighting tells the squads (CSealUnit::Notify(0) -> DistributeNotify -> ShareTarget: the Navy's SetTarget and the pointing) -- not computed")
-                                    });
+                            if let Err(e) = live.player_notify(me, t, clock) {
+                                for &m in &awake {
+                                    if m != me && seals.get(m).is_some_and(|x| x.0 & 2 != 0) {
+                                        live.sight_lost.entry(m).or_insert_with(|| format!("the player's sighting of census {t} told the squads (CSealUnit::Notify(0) -> ShareTarget): {e}"));
+                                    }
                                 }
                             }
                         }
@@ -561,6 +559,41 @@ impl Scene {
                 }
             }
             live.rays_post_tick();
+            // (lane aibody16) the Navy SEALs' SetTarget ChooseWeapon(CAiWepHint(range), m_mode 1) on each body's kit, as
+            // the pass queued them: the best item ([`sim::sreload::choose_weapon_hint`]); in hand, SetTrigger(false); another
+            // refused (SetCurItemByIndex and func_00565D30, the AI's look at its weapon's change, not written); none: false
+            for (c, range) in std::mem::take(&mut live.navy_choose) {
+                let r = (|| -> Result<(), String> {
+                    let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
+                    let kit = &mut x.play.player.body.kit;
+                    let mut items = Vec::with_capacity(kit.weapons.len());
+                    for (n, w) in kit.weapons.iter().enumerate() {
+                        items.push(match w {
+                            Some(w) if !w.known => return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", w.id)),
+                            Some(w) => Some((w.id, w.max_fire_mode, w.ai_accuracy(range, false), kit.item_has_ammo(n), w.sound_radius)),
+                            None => None,
+                        });
+                    }
+                    match sim::sreload::choose_weapon_hint(&items, 1) {
+                        Some(b) if b as i32 != kit.selected => {
+                            Err(format!("ChooseWeapon: item {b} over the one in hand -- SetCurItemByIndex and func_00565D30 (the AI's look at its weapon's change) not written"))
+                        }
+                        Some(_) => {
+                            kit.set_trigger(false);
+                            live.choose_counts[0] += 1;
+                            Ok(())
+                        }
+                        None => {
+                            live.choose_counts[1] += 1;
+                            Ok(())
+                        }
+                    }
+                })();
+                if let Err(e) = r {
+                    eprintln!("[ab16] census {c}: a Navy SEAL's SetTarget refused: {e}");
+                    live.sight_lost.entry(c).or_insert(format!("a Navy SEAL's SetTarget: {e}"));
+                }
+            }
             // (lane aibody8) EnemyCallout's share is applied at the call (Live::share_target); `told` kept for the bench
             pushes_out = (std::mem::take(&mut live.target_pushes), live.frames as u32);
             reloads_out = std::mem::take(&mut live.reload_pushes);
@@ -801,7 +834,17 @@ impl Scene {
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
             );
             occ.extend(maps.location(p.pos));
+            // (lane aibody16) row 0, m_state, m_inside; UpdateAiMapLoc's m_mapLocValid (a traversable cell found)
+            f.follow.ai_more.insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
+            if let Some(l) = maps.location(p.pos)
+                && maps.map(l.map).and_then(|x| x.cell(l)).is_some_and(sim::aimap::Map::traversable)
+            {
+                f.follow.ai_valid.insert(fl.idx, l);
+            }
         }
+        let live: std::collections::BTreeSet<usize> = self.followers.iter().filter(|x| x.refused.is_none()).map(|x| x.idx).collect();
+        f.follow.ai_more.retain(|k, _| live.contains(k));
+        f.follow.ai_valid.retain(|k, _| live.contains(k));
         f.follow.occupied = occ;
         f.follow.master_body = Some(master_body(play));
         // lane aigoto2: every AI body's the same words (an AI master's, read by its followers)
@@ -1324,6 +1367,7 @@ impl Scene {
                     x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.set_targets, l.unapplied,
                     self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value))).collect::<Vec<_>>())
                 );
+                eprintln!("[ab16] frame {}: the Navy's SetTarget by ShareTarget/SensorTick {:?} (ChooseWeapon kept {}, none {})", x.play.player.frames, l.navy_set, l.choose_counts[0], l.choose_counts[1]);
                 // (lane aibody7) the player's own sightings
                 let ps = &l.player;
                 eprintln!(

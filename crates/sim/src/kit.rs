@@ -243,6 +243,9 @@ pub struct KitWeapon {
     pub max_range: f32,
     /// (lane ai19) `m_ai_params`: the optimal range's two ends and `hard_min` ([`KitWeapon::ai_accuracy`]).
     pub ai_range: (f32, f32, bool),
+    /// (lane aibody16) `m_soundradius` (Sound_Radius by WorldScaled: zwep_reader.cpp's SetSoundRadius) -- ChooseWeapon's
+    /// hint mode 1 test (func_00563BC0 under 100)
+    pub sound_radius: f32,
     /// (lane pplayer8) `m_zoommode`: the weapon's zoom levels (`NumZoomModes` of them; the first
     /// [`MAX_ZOOM`] kept -- the zoom states reach WEAPONDEF8, eight) and how many.
     pub zoom_modes: [f32; MAX_ZOOM],
@@ -1487,7 +1490,9 @@ impl Body {
                 w.seq[3] = x * w.times[2];
                 w.state = 18;
             }
-            _ => return Err("SetWeaponState with a state the switch does not name"),
+            // (lane aibody16) the switch has no default (seal_weapon.cpp): any other state -- func_00565B80's 0 --
+            // writes nothing
+            _ => {}
         }
         Ok(())
     }
