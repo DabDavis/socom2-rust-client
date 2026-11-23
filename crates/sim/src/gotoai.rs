@@ -598,7 +598,8 @@ fn creep_ctl(c: &followai::Consts, f: &mut Follower, goal: &mut crate::goal::Goa
             mode,
             alert: i.aware,
             look_mode: if i.look9 { 9 } else { 0 },
-            navy_seal: false,
+            // (lane aibody21) IsNavySeal: the leg's 0x264 bit 2 (a Navy SEAL's mode-4 frame under the shot-at state)
+            navy_seal: f.leg.bits & 2 != 0,
         };
         let o = crate::ai::creep(c.ai, &ci, dt);
         goal.pos_valid = o.pos_valid;

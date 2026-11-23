@@ -2354,14 +2354,14 @@ impl Free {
                     if let Err(e) = r {
                         k.refused.get_or_insert(format!("CAiSShotAt: {e}"));
                     }
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
+                    // (lane aibody21) a Navy SEAL's too: CSealCtrlAi::PreTick's mode 4 is CreepTick(dT, walk) for any AI (the
+                    // Navy test there is PURSUE's and TARGET's alone), on the follow's words (its leg's 0x264 bits)
+                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
                         if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
                             k.refused.get_or_insert(e);
                         }
-                    } else if k.refused.is_none() && navy && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
-                        k.refused.get_or_insert("the shot-at state on a Navy SEAL: its mode frame (the follow's) not written".into());
                     }
                 }
                 Some(t) => {
