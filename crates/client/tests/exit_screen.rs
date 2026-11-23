@@ -224,6 +224,10 @@ fn exit_screen_record() {
     let mut disc = oracle::disc().expect("the disc");
     let ovl = overlay::overlays(&mut disc).expect("the overlays");
     let mut pipe = client::pipeline::Pipeline::new(&ovl).unwrap();
+    // EXIT_PNG=FILE: the frame EXIT_PNG_AT (default 200) drawn and written (game-derived: keep it out of the repository)
+    let png = std::env::var("EXIT_PNG").ok();
+    let png_at: usize = std::env::var("EXIT_PNG_AT").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
+    pipe.gs.rasterize = png.is_some();
     let mut front = client::front::Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl).expect("the front end's state");
     // (CExitState::Init's GetStringTables()->Load("UIX"): the screen's labels)
     front.tables.load(&mut gamez::files::Files::new(oracle::disc().unwrap()), "UIX", 0);
@@ -269,6 +273,17 @@ fn exit_screen_record() {
         front.draw.tap = Some(vec![]);
         front.frame(&menu, &fe.s.design, &client::front::Live::of(&fe), true, &mut pipe);
         let ours = our_leaves(&front.draw.tap.take().unwrap());
+        if let Some(path) = png.as_ref().filter(|_| k == png_at) {
+            pipe.settle();
+            let mut z = pipe.zvid.clone();
+            z.swap(true, false);
+            let r = gs::display::rect(&z.privr).expect("the display");
+            let rgb = gs::display::read_rgb(&pipe.gs.mem, &r);
+            let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), r.w, r.h);
+            e.set_color(png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+            println!("wrote {path}");
+        }
         let n = want.len().max(ours.len());
         let mut fb = 0;
         for i in 0..n {
