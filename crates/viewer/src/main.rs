@@ -343,6 +343,13 @@ impl Scene {
             let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
             Some(sim::handle::ambient_noise(&m))
         })();
+        // (lane aibody14) theMission's ai_params.stealth_noise (the footstep's factor)
+        self.hear.stealth_noise = (|| {
+            let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
+            let z = gamez::zar::Zar::open(&f, 0, 1)?;
+            let m = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)?;
+            Some(sim::aievent::stealth_noise(&m))
+        })();
         // (lane aibody7) theMission's AI limits (the snoozer's)
         self.snooze_limits = (|| {
             let f = self.files.open(&format!("run/sp/{db}/readerm.zar"))?;
@@ -557,6 +564,7 @@ impl Scene {
         // CollidePlayers between their halves against the followers as their last tick left them
         self.sn4_far = (|| Some(sim::play::world_mid_plane(self.world.as_ref()?)? + p.cam.as_ref()?.0.see_farther?))();
         self.sn4_dt = dt;
+        let ticks0 = p.ticks;
         // lane ai9: the followers' bodies made once the walk runs free -- (lane aibody7) before the first frame's
         // PreTickAll, as every SEAL is in the game (the player's first SensorPreTick perceives its teammates)
         if !self.followers_tried && self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("AI9_FOLLOW").map_or(true, |v| v != "0") {
@@ -993,6 +1001,11 @@ impl Scene {
                     g.owner_alive = p.player.body.alive;
                 }
             }
+            // (lane aibody14) the player's footstep the hearing reads: the tick before this frame's one
+            self.hear.player_foot = match p.foot {
+                [Some((a, x)), Some((b, _))] if b == a + 1 && b == ticks0 + 1 && p.ticks == b => Some(x),
+                _ => None,
+            };
             self.world_tick(dt, last);
             if let Some(m) = self.mz.as_mut() {
                 p.popups = m.popups.take();

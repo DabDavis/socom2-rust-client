@@ -44,6 +44,14 @@ pub(crate) struct Hearing {
     /// (lane aibody5) zVid.frameNumber at the seed's start frame (Play::frame0); theMission's ambient_noise
     pub frame0: Option<u32>,
     pub ambient: Option<f32>,
+    /// (lane aibody14) theMission's ai_params.stealth_noise (func_00550A80's factor)
+    pub stealth_noise: Option<f32>,
+    /// (lane aibody14) the player's func_00550A80 reading the frame's EventTicks read (the tick before this frame's
+    /// one: `Play::foot`); None where this frame did not run exactly one player tick after it -- the bound then
+    pub player_foot: Option<([f32; 2], [f32; 3], Option<f32>)>,
+    /// (lane aibody14) frames whose player footstep was exact / only bounded
+    pub foot_exact: u64,
+    pub foot_bound: u64,
     /// (lane aibody5) each AI's own event (SEAL_AI_PARAMS' CAiEvent at 0x628): kind, duration, place
     pub own: std::collections::BTreeMap<usize, (u8, f32, [f32; 3])>,
     /// (lane aibody5) the seen bits: (running event id, census place)
@@ -211,9 +219,20 @@ impl crate::Scene {
             h.pool.persist.clear();
             for (j, s) in live.ins.iter().enumerate() {
                 let ai_asleep = f.ctls.get(j).and_then(|c| c.as_ref()).is_some_and(|c| c.asleep || c.snoozing);
-                // (lane aibody6) the footstep's exact range (`aievent::foot_range`) is not held to the records (tests/
-                // foot_record.rs: the moves' starts part): the bound stays
-                if let Some(e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
+                // (lane aibody14) the player's footstep exact (`aievent::foot_range`, held by tests/foot_record.rs: the
+                // tick before's PrePostTick reading; m_invisible the player's false -- m_vehicleFilter's 0x2000, none
+                // in the records); an AI's still the bound (its body's reading not carried here)
+                if let Some(mut e) = aievent::own_event(&k, live.seal_id(j), s.pos, s.alive, ai_asleep, true) {
+                    if s.player && s.alive && matches!(e.range_sq, Range::AtMost(_)) {
+                        match (h.player_foot, h.stealth_noise) {
+                            (Some((thr, vel, soil)), Some(sn)) => {
+                                let r = aievent::foot_range(&k, thr, vel, soil, false, sn)?;
+                                e.range_sq = Range::Exact(r * r);
+                                h.foot_exact += 1;
+                            }
+                            _ => h.foot_bound += 1,
+                        }
+                    }
                     h.pool.persist.push(e);
                 }
             }
