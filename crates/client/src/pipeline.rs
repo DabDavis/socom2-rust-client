@@ -290,10 +290,80 @@ struct ToGs<'a> {
     keep: Option<&'a mut Kicks>,
     st: &'a mut FrameStats,
     t_gs: f64,
+    /// (lane vujit4) `VU1_REPORT=N`: the VU1 thread's launches counted per program
+    prof: Option<&'a mut VuProf>,
+}
+
+/// (lane vujit4) `VU1_REPORT=N` (the VU1 thread, `--play`): per program (start pair, its first words) the
+/// launches, pairs, packets and time, printed every N frames; the VIF1 feed's whole time beside them.
+#[derive(Default)]
+struct VuProf {
+    every: u64,
+    frames: u64,
+    feed_ns: u64,
+    cur: Option<(u64, std::time::Instant)>,
+    by: std::collections::HashMap<u64, [u64; 5]>,
+}
+
+impl VuProf {
+    fn new() -> Option<Self> {
+        let every = std::env::var("VU1_REPORT").ok()?.parse().ok()?;
+        Some(VuProf { every, ..Default::default() })
+    }
+    fn end_frame(&mut self) {
+        self.frames += 1;
+        if self.frames % self.every != 0 {
+            return;
+        }
+        let n = self.every as f64;
+        let mut v: Vec<_> = self.by.iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1[2]));
+        let run: u64 = v.iter().map(|e| e.1[2]).sum();
+        eprintln!(
+            "[vu1] frames {}: per frame VIF1 feed {:.2} ms, VU1 runs {:.2} ms, launches {:.0}, pairs {:.0}",
+            self.frames,
+            self.feed_ns as f64 / n / 1e6,
+            run as f64 / n / 1e6,
+            v.iter().map(|e| e.1[0]).sum::<u64>() as f64 / n,
+            v.iter().map(|e| e.1[1]).sum::<u64>() as f64 / n
+        );
+        for (k, c) in v.iter().take(16) {
+            eprintln!(
+                "[vu1]   pc {:4} key {:08x}: launches {:7.1} pairs {:9.0} ({:5.0}/launch) ms {:6.2} kicks {:6.1} qw {:7.0}",
+                **k >> 32,
+                **k as u32,
+                c[0] as f64 / n,
+                c[1] as f64 / n,
+                c[1] as f64 / c[0].max(1) as f64,
+                c[2] as f64 / n / 1e6,
+                c[3] as f64 / n,
+                c[4] as f64 / n
+            );
+        }
+        self.by.clear();
+        self.feed_ns = 0;
+    }
 }
 
 impl VifHost for ToGs<'_> {
+    fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
+        if let Some(p) = self.prof.as_mut() {
+            let a = (pc as usize & 2047) * 2;
+            let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+            p.cur = Some((((pc as u64) << 32) | k as u64, std::time::Instant::now()));
+        }
+    }
     fn after_launch(&mut self, _vu: &mut Vu1, r: Result<RunResult, VuError>) {
+        if let Some(p) = self.prof.as_mut()
+            && let (Some((k, t0)), Ok(r)) = (p.cur.take(), r.as_ref())
+        {
+            let e = p.by.entry(k).or_default();
+            e[0] += 1;
+            e[1] += r.steps as u64;
+            e[2] += t0.elapsed().as_nanos() as u64;
+            e[3] += r.kicks.len() as u64;
+            e[4] += r.kicks.iter().map(|k| k.data.len() as u64).sum::<u64>();
+        }
         self.st.launches += 1;
         let r = match r {
             Ok(r) => r,
@@ -580,6 +650,7 @@ impl Pipeline {
             keep,
             st,
             t_gs: 0.0,
+            prof: None,
         };
         self.vif.feed(words, &mut self.vu, &mut h);
         let t = h.t_gs;
@@ -778,21 +849,30 @@ impl Pipeline {
                     let vv = vv;
                     let (mut vif, mut vu) = vv.0;
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
+                    let mut prof = VuProf::new();
                     for m in vrx {
                         match m {
                             VMsg::Words(w) => {
+                                let t0 = prof.is_some().then(std::time::Instant::now);
                                 let mut h = ToGs {
                                     gs: Sink::Queue(&mut q),
                                     keep: None,
                                     st: &mut st,
                                     t_gs: 0.0,
+                                    prof: prof.as_mut(),
                                 };
                                 vif.feed(&w, &mut vu, &mut h);
+                                if let (Some(p), Some(t0)) = (prof.as_mut(), t0) {
+                                    p.feed_ns += t0.elapsed().as_nanos() as u64;
+                                }
                                 if !q.is_empty() {
                                     let _ = gtx.send(Msg::Cmds(std::mem::take(&mut q)));
                                 }
                             }
                             VMsg::Fwd(m) => {
+                                if let (Some(p), Msg::EndFrame) = (prof.as_mut(), &m) {
+                                    p.end_frame();
+                                }
                                 let _ = gtx.send(m);
                             }
                         }
