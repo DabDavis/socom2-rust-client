@@ -3217,7 +3217,7 @@ fn main() {
     window::run(iso_path, map, grey, texmgr, (front_end && play.is_none()) || fe_play, play, play_mission);
 }
 
-/// (lane ai31) CExitState::Init's numbers: mission.rdr's HUD_OBJECTIVES (each NAMEd one: VALVE, DISPLAY_VALVE,
+/// (lane ai31) CExitState::Init's numbers: hudobjectives.rdr's HUD_OBJECTIVES (CMission's LoadObjectiveCams) (each NAMEd one: VALVE, DISPLAY_VALVE,
 /// ISSECONDARY, ISBONUS) counted on the mission's valves (func_001F38F0: a valve not made reads 0, as Set's Create
 /// makes it), then func_001F21B0 on the live counters (`Combat::stats`), the mission's clock (m_timer), a single-player
 /// game (m_18 2) and the scoring_alarm valve; the career a new game's (zero: the front end's own is not carried).
@@ -3235,7 +3235,8 @@ fn exit_numbers(
         .open(&format!("{dir}/{db}/readerm.zar"))
         .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
         .ok_or("the mission's readerm.zar")?;
-    let mission = z.root.find(b"mission.rdr").and_then(|k| z.fetch(k)).and_then(rdr::create).ok_or("mission.rdr")?;
+    // (ZAnimLoad's neighbour in CMission's open: zrdr_read("hudobjectives.rdr") -> LoadObjectiveCams)
+    let mission = z.root.find(b"hudobjectives.rdr").and_then(|k| z.fetch(k)).and_then(rdr::create).ok_or("hudobjectives.rdr")?;
     let valve = |n: Option<&[u8]>| n.map(|n| mz.z.valve_by_name(n).map_or(0, |v| mz.z.valves[v].value));
     let mut objs = vec![];
     if let Some(list) = rdr::findtag(&mission, b"HUD_OBJECTIVES").and_then(|f| f.value()) {
