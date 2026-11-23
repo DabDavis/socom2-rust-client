@@ -3055,15 +3055,20 @@ fn main() {
                     pad.down[12] = true;
                 }
                 // (lane pplayer10) the pause menu: START opens it (the world stops), down three lines to
-                // the look's inversion, X twice (inverted and back), START closes it
-                if tap(1500) || tap(1580) {
+                // the look's inversion, X twice (inverted and back), START closes it. (lane pplayer11) up three
+                // lines before the close: the menu keeps its line between opens (m_sel), so the next cycle's
+                // downs went on to the abort line (v2's frame 5078)
+                if tap(1500) || tap(1597) {
                     pad.down[0] = true;
                 }
-                if tap(1520) || tap(1535) || tap(1550) {
+                if tap(1514) || tap(1527) || tap(1540) {
                     pad.down[5] = true;
                 }
-                if tap(1560) || tap(1570) {
+                if tap(1550) || tap(1558) {
                     pad.down[9] = true;
+                }
+                if tap(1563) || tap(1576) || tap(1589) {
+                    pad.down[4] = true;
                 }
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, 1.0 / 60.0);

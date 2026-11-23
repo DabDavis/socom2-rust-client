@@ -1359,7 +1359,7 @@ impl Scene {
 fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
     let player = &play.player;
     // GetMaxZMotion for the player's state (the move blends' fastest second speed: AnimSet::SetMaxMotion);
-    // prone and the rest are the body's (not read: None)
+    // prone the body's, the ladder not read (None), any other state 0
     let st = player.body.stack.state as i32;
     let su = &play.setup;
     let mb = su.sets.move_blends(su.set, &su.motion, su.csl);
@@ -1380,7 +1380,10 @@ fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
         0 => Some(max1(0)),
         1 => Some(max1(4)),
         2 => prone(),
-        _ => None,
+        // (lane pplayer11) GetMaxZMotion's default (the air of a jump or a dive, 6; the peek; the hang; dead): 0; the
+        // ladder's m_ladder_updn not read
+        5 => None,
+        _ => Some(0.0),
     };
     (st, player.body.kit.wep.as_ref().map_or(2, |w| w.state as i32), max_fwd)
 }
