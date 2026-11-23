@@ -823,7 +823,7 @@ impl Player {
         p.ai_look = rec.frames[at + 1..].iter().find_map(|f| f.pose('q')).and_then(|q| {
             let (quat0, cross) = q.look_q?;
             let l = &q.looks[0];
-            Some(crate::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done })
+            Some(crate::pose::LookState { curr_dir: l.curr_dir, quat0, cross, delta_t: l.delta_t, frac_t: l.frac_t, done: l.done, goal_dir: l.goal_dir, rate: l.rate })
         });
         Some(p)
     }

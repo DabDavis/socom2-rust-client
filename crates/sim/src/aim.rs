@@ -48,6 +48,14 @@ pub struct Limits {
     pub cos_prone_max_pitch: f32,
     pub cos_prone_min_pitch: f32,
     pub cos_prone_max_yaw: f32,
+    /// (lane ai28) the head's look limits (theCharacterDynamics +0x74..0x7C: `max_look_pitch`, `min_look_pitch`,
+    /// `max_look_yaw`) and their cosines (+0xAC..0xB4) -- CLook::SetLookDir's
+    pub look_up: f32,
+    pub look_down: f32,
+    pub look_yaw: f32,
+    pub cos_look_up: f32,
+    pub cos_look_down: f32,
+    pub cos_look_yaw: f32,
 }
 
 const DEG2RAD: f32 = 0.017453292;
@@ -65,6 +73,9 @@ impl Limits {
         let prone_max_pitch = get(b"prone_max_aim_pitch", 0.34906584);
         let prone_min_pitch = get(b"prone_min_aim_pitch", -0.34906584);
         let prone_max_yaw = get(b"prone_max_aim_yaw", 0.78539819);
+        let look_up = get(b"max_look_pitch", 1.5533431);
+        let look_down = get(b"min_look_pitch", -1.5533431);
+        let look_yaw = get(b"max_look_yaw", 1.5533431);
         Limits {
             max_pitch,
             min_pitch,
@@ -78,6 +89,12 @@ impl Limits {
             cos_prone_max_pitch: prone_max_pitch.sin(),
             cos_prone_min_pitch: prone_min_pitch.sin(),
             cos_prone_max_yaw: prone_max_yaw.cos(),
+            look_up,
+            look_down,
+            look_yaw,
+            cos_look_up: look_up.cos(),
+            cos_look_down: look_down.cos(),
+            cos_look_yaw: look_yaw.cos(),
         }
     }
 }

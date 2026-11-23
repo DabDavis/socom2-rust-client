@@ -1660,9 +1660,106 @@ pub struct LookState {
     pub delta_t: f32,
     pub frac_t: f32,
     pub done: bool,
+    /// (lane ai28) `m_goal_dir` and `m_rate` (SetDir's; LookTick reads neither)
+    pub goal_dir: [f32; 3],
+    pub rate: f32,
 }
 
 impl LookState {
+    /// (lane ai28) `CLook::CLook()` (OVL2 0x5AE450): straight ahead, done, the goal the direction, the rate 0 (the
+    /// start's quaternion, axis, time and fraction the heap's: 0 here -- read by nothing until SetDir writes them).
+    pub fn new() -> LookState {
+        LookState { curr_dir: [0.0, 0.0, -1.0], quat0: [0.0; 4], cross: [0.0; 3], delta_t: 0.0, frac_t: 0.0, done: true, goal_dir: [0.0, 0.0, -1.0], rate: 0.0 }
+    }
+
+    /// (lane ai28) `CLook::SetDir(dir, rate)` (OVL2 0x5AD9D0): nothing when it is the goal already; the start's
+    /// quaternion Align(-z, the current direction), the rate; a zero rate done at once; else the angle (the dot's
+    /// SafeAcos) over the rate the time, the goal, and the axis (the VU0 outer product of the current direction and
+    /// the goal) scaled to half the angle -- straight up when under 0.001 long.
+    pub fn set_dir(&mut self, dir: [f32; 3], rate: f32) {
+        if dir == self.goal_dir {
+            return;
+        }
+        self.quat0 = align([0.0, 0.0, -1.0], self.curr_dir);
+        self.rate = rate;
+        if rate == 0.0 {
+            self.frac_t = 1.0;
+            self.done = true;
+            return;
+        }
+        self.frac_t = 0.0;
+        self.done = false;
+        let c = self.curr_dir;
+        let d = dir[0] * c[0] + dir[1] * c[1] + dir[2] * c[2];
+        let angle = if d >= 1.0 {
+            0.0
+        } else if d <= -1.0 {
+            3.1415927
+        } else {
+            d.acos()
+        };
+        self.delta_t = angle / self.rate;
+        self.goal_dir = dir;
+        let r = [c[1] * dir[2] - dir[1] * c[2], c[2] * dir[0] - dir[2] * c[0], c[0] * dir[1] - dir[0] * c[1]];
+        let len = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        self.cross = if len < 0.001 {
+            let k = 0.5f32 * angle;
+            [0.0 * k, 1.0 * k, 0.0 * k]
+        } else {
+            let k = 0.5f32 * angle / len;
+            r.map(|v| v * k)
+        };
+    }
+
+    /// (lane ai28) `CLook::SetLookDir(seal, dir, rate)` (OVL2 0x5ADC70): the head's look (none: straight ahead,
+    /// taken whole); the goal already: true; a direction far enough ahead or behind in the ground plane and within the
+    /// yaw's cosine taken whole, else CalcGoalDir within the head's limits from the current direction; SetDir. The
+    /// eyes' turn after (SetEyeLookDir: m_eyelook, a drawn eye's -- read by no gameplay) is not made. Answers whether
+    /// it was taken whole.
+    pub fn set_look_dir(&mut self, vu0: &mut crate::body::Vu0, lim: &crate::aim::Limits, dir: Option<[f32; 3]>, rate: f32) -> R<bool> {
+        let mut r = false;
+        let mut dir = match dir {
+            Some(d) => d,
+            None => {
+                r = true;
+                [0.0, 0.0, -1.0]
+            }
+        };
+        if dir == self.goal_dir {
+            return Ok(true);
+        }
+        if !r {
+            let mut ok = true;
+            let len = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+            let c = if len != 0.0 { -dir[2] / len } else { 1.0 };
+            if dir[2] >= 0.0 {
+                if len < lim.cos_look_up {
+                    ok = false;
+                }
+            } else if len < lim.cos_look_down {
+                ok = false;
+            }
+            if c < lim.cos_look_yaw {
+                ok = false;
+            }
+            if ok {
+                r = true;
+            }
+        }
+        if !r {
+            let (rr, g) = crate::aim::calc_goal_dir(vu0, self.curr_dir, dir, lim.look_up, lim.look_down, -lim.look_yaw, lim.look_yaw)?;
+            r = rr;
+            dir = g;
+        }
+        self.set_dir(dir, rate);
+        Ok(r)
+    }
+
+    /// (lane ai28) `CZSealBody::SetLookDir(dir, rate)` (OVL2 0x5AE640): CLook::SetLookDir when the head may look
+    /// (`can_head_look`: CanHeadLook), else false.
+    pub fn seal_set_look_dir(&mut self, vu0: &mut crate::body::Vu0, lim: &crate::aim::Limits, can_head_look: bool, dir: [f32; 3], rate: f32) -> R<bool> {
+        if can_head_look { self.set_look_dir(vu0, lim, Some(dir), rate) } else { Ok(false) }
+    }
     /// `CLook::LookTick(dT)`: the fraction run up to 1 (done there), the direction -z turned by the start's
     /// quaternion times Exp of the axis scaled by quadW of the fraction.
     pub fn tick(&mut self, vu0: &mut crate::body::Vu0, dt: f32) -> R<()> {
