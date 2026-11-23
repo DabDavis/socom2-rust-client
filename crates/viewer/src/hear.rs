@@ -211,6 +211,25 @@ impl crate::Scene {
                     h.pool.create(ev(n, 0.1));
                 }
             }
+            // (lane pplayer16) the voices after the fires and before the impacts (`aievent::creation_rank`: the ids sense's
+            // and ab8's Q lists give each frame's events -- sn5-meet6A 4623 a voice 151 then an impact 152, ab8-pv 4326 a
+            // fire 88 then a voice 89; tests/hear_age_record.rs). `HEAR_VOICE_LATE=1`, the control: after the impacts
+            let voice_late = std::env::var_os("HEAR_VOICE_LATE").is_some();
+            let voices = std::mem::take(&mut live.voices);
+            let voice_dur = if voices.is_empty() { 0.0 } else { k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")? };
+            let voice_evs: Vec<Event> = voices
+                .iter()
+                .map(|&(c, pos)| Event { id: 0, ty: aievent::AIE_VOICE, duration: voice_dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) })
+                .collect();
+            let make_voices = |h: &mut Hearing, evs: &[Event]| {
+                for e in evs {
+                    h.pool.create(e.clone());
+                    h.voices += 1;
+                }
+            };
+            if !voice_late {
+                make_voices(&mut h, &voice_evs);
+            }
             // (lane aibody10) each round's HandleIntersections: its impacts' noises, then MakeWeaponEventCallbacks(1) --
             // every SEAL's OnWeaponEvent in entity order (CSealCtrlAi's; the player's CSealCtrl does nothing)
             let teams: Vec<u32> = live.ins.iter().map(|s| s.team).collect();
@@ -238,16 +257,11 @@ impl crate::Scene {
                 on_weapon_event(&mut h, f, live, &mut spot, &teams, player, clock, passes[pi])?;
                 pi += 1;
             }
+            if voice_late {
+                make_voices(&mut h, &voice_evs);
+            }
             for (c, ty, dur, pos) in std::mem::take(&mut live.ai_events) {
                 h.own.insert(c, (ty, dur, pos));
-            }
-            let voices = std::mem::take(&mut live.voices);
-            if !voices.is_empty() {
-                let dur = k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")?;
-                for (c, pos) in voices {
-                    h.pool.create(Event { id: 0, ty: aievent::AIE_VOICE, duration: dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) });
-                    h.voices += 1;
-                }
             }
             if late {
                 h.pool.tick(dt);

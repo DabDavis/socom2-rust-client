@@ -174,7 +174,7 @@ fn run(frs: &[Fr], regions: &HashMap<(Vec<u8>, usize), u32>, vu0: &mut sim::body
                     }
                 }
                 let low = ctl != Ctl::NoPitchHold && !*alive.get(bc).unwrap_or(&true);
-                let euler = c.look(dt, low)?;
+                let euler = c.look(dt, low, [0.0; 2])?;
                 let mut fl = followed(f, *bc, *alive.get(bc).unwrap_or(&true)).ok_or("the SEAL followed not in the record")?;
                 if *bc == 2
                     && let Some(a) = next_aim

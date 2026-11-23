@@ -472,7 +472,7 @@ impl Play {
             // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
             // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
             // the game's scheduler runs the anims before the camera; the earlier ticks' before it
-            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
+            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, &st.aim, world, assets, effects.as_ref(), 1.0 / 60.0) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
             Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
             Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state);
@@ -649,6 +649,7 @@ impl Play {
         pl: &mut Player,
         dead: &mut Option<DeadView>,
         cx: &sim::machine::Ctx,
+        aim: &sim::ctrl::AimLimits,
         world: &gamez::world::World,
         assets: &gamez::world::Assets,
         effects: Option<&[f32; 16]>,
@@ -694,9 +695,19 @@ impl Play {
         // (lane ai30) the death camera: GetDeadCamPoints' part main.rs's combat step ran this frame (the SEAL now
         // followed: another's node, or the player's own)
         let f_player = f.clone();
+        let pl_turn = &mut *pl;
         let mut step = || -> Result<sim::camera::DeadLook, &'static str> {
             let d = dead.take().ok_or("the death camera: no UpdateDeathCamState this frame (the combat step's)")?;
-            Ok(sim::camera::DeadLook { followed: d.other.unwrap_or_else(|| f_player.clone()), refollowed: d.refollowed, euler: d.euler })
+            // (lane pplayer16) the head turned (the player's: the camera's m_killed) before the look reads m_fwdlook
+            for &r in &d.head_turns {
+                pl_turn.dead_head_turn(aim, dt, r)?;
+            }
+            let followed = d.other.unwrap_or_else(|| {
+                let mut f = f_player.clone();
+                f.aim_pitch = pl_turn.ctrl.aim_pitch;
+                f
+            });
+            Ok(sim::camera::DeadLook { followed, refollowed: d.refollowed, euler: d.euler })
         };
         match cam.tick_dead(a, &f, &mut w, effects, dt, dt, &mut tr, Some(&mut step)) {
             Ok(m) => {
@@ -748,4 +759,7 @@ pub struct DeadView {
     pub other: Option<sim::camera::Followed>,
     pub refollowed: bool,
     pub euler: [f32; 3],
+    /// (lane pplayer16) UpdateDeathCamState's head turns of the killed player (func_00594600: TickAimPitch(dT, rate)),
+    /// made inside the camera's tick -- after GetThirdPersonCamPos read the head, before the look reads it.
+    pub head_turns: Vec<f32>,
 }

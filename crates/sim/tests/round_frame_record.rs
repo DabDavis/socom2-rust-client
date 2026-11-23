@@ -7,11 +7,20 @@
 //! last): the round lands after the SEALs' Tick of the frame after the fire. The viewer's order (`Combat::frame`'s
 //! ray, `Combat::land` after the followers' tick) follows this. Control ROUNDF_NEG=1: the ray asserted in the fire's
 //! frame -- must break.
+//!
+//! (lane pplayer16) The player's rounds the same: its fire (`[sim] Wf`, the player's CZKit::Fire in pass d -- cb-shoot-3 /
+//! cb-shoot-4: the player kills walker 6 in 17 hits) has its ray in pass c of N + 1 and its impacts after every SEAL in
+//! pass e of N + 1; and each victim's death there (UpdateHealth: `[cb] h <id> .. alive 0`, its death anim pushed) is
+//! first seen in the victim's next tick: its `[ai] <id> a` line of N + 2 holds the new top blend (state 8), its lines
+//! of N + 1 the old. (A flinch is not counted: WeaponHitAnim may not push -- the anim held -- so a later change is not
+//! its answer.) What `Combat::land` after the followers' tick
+//! does (LAND_EARLY=1, the viewer's control: the rounds landed before the SEALs' tick of N + 1 -- the answer seen a
+//! frame early).
 
 fn recs() -> Vec<String> {
     let h = std::env::var("HOME").unwrap();
     std::env::var("SOCOM_ROUNDF_RECS")
-        .unwrap_or_else(|_| ["ai17-die-1", "ai16-die-1", "ai31-die-1", "cb-die-1"].map(|r| format!("{h}/.cache/socom-combat/{r}")).join(":"))
+        .unwrap_or_else(|_| ["ai17-die-1", "ai16-die-1", "ai31-die-1", "cb-die-1", "cb-shoot-3", "cb-shoot-4"].map(|r| format!("{h}/.cache/socom-combat/{r}")).join(":"))
         .split(':')
         .map(String::from)
         .collect()
@@ -21,6 +30,9 @@ fn recs() -> Vec<String> {
 fn round_lands_after_the_seals_tick() {
     let neg = std::env::var("ROUNDF_NEG").is_ok_and(|v| v == "1");
     let (mut fires, mut matched, mut impacts, mut bad, mut unmatched) = (0, 0, 0, vec![], vec![]);
+    // (lane pplayer16) the player's fires; the victims' answers: (victim, the hit's frame) of each death and each top
+    // change after a hit, and the frame its new top was first seen
+    let (mut pfires, mut answers, mut answers_ok) = (0, 0, 0);
     for rec in recs() {
         let Ok(log) = gamez::runlog::read(format!("{rec}/run.log")) else {
             println!("SKIP: {rec}");
@@ -31,11 +43,26 @@ fn round_lands_after_the_seals_tick() {
         // the open fires: (fire position, frame); the impacts' frame and whether a SEAL's entry followed one
         let mut open: Vec<(String, u32)> = vec![];
         let mut last_impact: Option<(u32, usize)> = None;
+        // each SEAL's top blend (type, state) as its last `[ai] <id> a|e` line printed it, and the hits waiting for an
+        // answer: victim -> (the hit's frame, the top before)
+        let mut tops: std::collections::HashMap<u32, (String, String)> = Default::default();
+        let mut waiting: std::collections::HashMap<u32, (u32, (String, String))> = Default::default();
+        let mut dead: std::collections::HashSet<u32> = Default::default();
         for (ln, l) in log.lines().enumerate() {
             if let Some(r) = l.strip_prefix("[sim] F ") {
                 frame = r.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
                 pass = ' ';
                 last_impact = None;
+            } else if let Some(r) = l.strip_prefix("[sim] Wf ") {
+                // (lane pplayer16) the player's fire: `Wf <slot> <item> <fire position> <dir> ..`
+                pfires += 1;
+                if pass != 'c' && pass != 'd' {
+                    bad.push(format!("{rec}:{ln}: the player's fire in pass {pass:?}"));
+                }
+                let t: Vec<&str> = r.split_whitespace().collect();
+                if t.len() >= 5 {
+                    open.push((t[2..5].join(" "), frame));
+                }
             } else if let Some(r) = l.strip_prefix("[sim] ") {
                 let r = r.split_whitespace().next().unwrap_or("").as_bytes();
                 if r.len() == 1 && (b'a'..=b'e').contains(&r[0]) {
@@ -67,6 +94,40 @@ fn round_lands_after_the_seals_tick() {
                         bad.push(format!("{rec}:{ln}: the ray of a fire in frame {f}: frame {frame} pass {pass:?}"));
                     }
                 }
+            } else if let Some(r) = l.strip_prefix("[ai] ") {
+                let t: Vec<&str> = r.split_whitespace().collect();
+                if let (Some(id), Some(&("a" | "e"))) = (t.first().and_then(|x| x.parse::<u32>().ok()), t.get(1))
+                    && let Some(i) = t.iter().position(|w| *w == "top")
+                    && t.len() > i + 2
+                {
+                    let top = (t[i + 1].to_string(), t[i + 2].to_string());
+                    if let Some((f, before)) = waiting.get(&id).cloned()
+                        && top != before
+                    {
+                        // the victim's first line with its new top: the a line of the frame after the hit's (neg: the hit's)
+                        answers += 1;
+                        let want = if neg { f } else { f + 1 };
+                        if frame == want && t[1] == "a" {
+                            answers_ok += 1;
+                        } else {
+                            bad.push(format!("{rec}:{ln}: SEAL {id} killed in frame {f}: its top {before:?} -> {top:?} first seen frame {frame} line {}", t[1]));
+                        }
+                        waiting.remove(&id);
+                    }
+                    tops.insert(id, top);
+                }
+            } else if let Some(r) = l.strip_prefix("[cb] h ") {
+                // a hit's death (UpdateHealth: `alive 0` on a SEAL alive before): its death anim pushed there
+                let t: Vec<&str> = r.split_whitespace().collect();
+                if let (Some(v), Some(a)) = (t.first().and_then(|x| x.parse::<u32>().ok()), t.iter().position(|w| *w == "alive"))
+                    && t.get(a + 1) == Some(&"0")
+                    && !dead.contains(&v)
+                {
+                    dead.insert(v);
+                    if let Some(top) = tops.get(&v) {
+                        waiting.insert(v, (frame, top.clone()));
+                    }
+                }
             } else if l.starts_with("[cb] I ") || l.starts_with("[cb] H ") {
                 impacts += 1;
                 if pass != 'e' {
@@ -78,7 +139,9 @@ fn round_lands_after_the_seals_tick() {
         unmatched.extend(open.iter().map(|(_, f)| format!("{rec} frame {f}")));
     }
     println!("fires with no ray found (their tail not the fire position): {} {:?}", unmatched.len(), &unmatched[..unmatched.len().min(6)]);
-    println!("{fires} AI fires, {matched} rays matched to them, {impacts} impacts / hits; {} out of order: {:?}", bad.len(), &bad[..bad.len().min(5)]);
+    println!("(lane pplayer16) {pfires} player fires; the victims' deaths (their new top after the killing hit): {answers_ok} of {answers} first seen in the next frame's PreTick line");
+    assert!(pfires > 0 && answers > 0, "no player fire or no answer to a hit in the records");
+    println!("{fires} AI fires, {matched} rays matched to them, {impacts} impacts / hits; {} out of order: {:?}", bad.len(), &bad[..bad.len().min(12)]);
     assert!(matched > 0, "no AI fire's ray in the records");
     if neg {
         assert!(!bad.is_empty(), "the control agreed");

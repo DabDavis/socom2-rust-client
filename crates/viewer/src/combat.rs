@@ -625,7 +625,7 @@ impl Combat {
                                 Some(damage::Anim::Death(w)) => self.player_death = Some(w),
                                 a => self.refuse(&format!("the player's death: UpdateHealth's anim {a:?}")),
                             }
-                            let mut dc = sim::deathcam::DeathCam::default();
+                            let mut dc = sim::deathcam::DeathCam::reset();
                             dc.start();
                             self.death_cam = Some(dc);
                             self.killer = o.killed_by;
@@ -688,7 +688,7 @@ impl Combat {
         eprintln!("[combat] the player killed by its landing (func_00547AA0: its own credit, func_00547A90: kind 253)");
         self.player_dead = true;
         mz.kill(i);
-        let mut dc = sim::deathcam::DeathCam::default();
+        let mut dc = sim::deathcam::DeathCam::reset();
         dc.start();
         self.death_cam = Some(dc);
         self.killer = Some(2);

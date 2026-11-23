@@ -10,9 +10,9 @@
 //!
 //! What it changes outside itself comes back as [`Ev`] (the HUD's Flash, the pipe's blend, Follow, the sounds,
 //! the rumble, the end of the mission, the head turned); the caller does each. Refused (never guessed): the
-//! online arms (`theNetwork.m_9`: states 3 and 7's watch of the killer, the killed SEAL's controller), the
-//! player's stick taking the camera over (state 7: the turn and pitch throttles of the camera's own player
-//! controller -- [`DcIn::stick`] must be zero) and the button that ends the mission early (func_002C64E0).
+//! online arms (`theNetwork.m_9`: state 3's watch of the killer, state 7's ease, the killed SEAL's controller)
+//! and the button that ends the mission early (func_002C64E0). The player's stick taking the camera over (state 7:
+//! the turn and pitch throttles of the camera's own player controller, [`DcIn::stick`]) is offline's (lane pplayer16).
 
 /// The camera's statics (camera.cpp's externs, OVL1 data).
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +106,25 @@ pub enum Ev {
 }
 
 impl DeathCam {
+    /// (lane pplayer16) `CAppCamera::ResetDeathCam` (camera.cpp: the constructor's and the mission's): no death state,
+    /// the automatic death camera on (`m_auto_death_cam` 1: cb-die-1's / p12-lift-1's `[cb] Dc` lines' `au 1`), the
+    /// time and the turns nothing; the other fields as the camera's other writers leave them (unread until written).
+    pub fn reset() -> DeathCam {
+        let mut c = DeathCam::default();
+        c.reset_death_cam();
+        c
+    }
+
+    /// (lane pplayer16) `ResetDeathCam` on a camera that ran (EndMission's): the state, the automatic camera, the time
+    /// and the turns; the flash's, the timer's and the rumble's words kept as they were (`[cb] Dc`'s after EndMission).
+    pub fn reset_death_cam(&mut self) {
+        self.state = 0;
+        self.auto = true;
+        self.time = 0.0;
+        self.delta_rot = 0.0;
+        self.delta_aim = 0.0;
+    }
+
     /// SetDeathState(1) offline: the state and the time.
     pub fn start(&mut self) {
         self.state = 1;
@@ -225,9 +244,7 @@ impl DeathCam {
                 }
             }
         }
-        if self.state == 7 {
-            return Err("the death camera's state 7 (the stick's): not written");
-        }
+        // (lane pplayer16) state 7 (the stick's) has no timer arm: the rumble and the head turn below as any state's
         // the controller: the killed SEAL's (the button ending the mission after 5 s: refused, none pressed)
         let controller = self.killed.is_some() && i.controller;
         if controller && self.rumble_timer > 0.0 {
@@ -253,7 +270,22 @@ impl DeathCam {
             && i.bc.is_some()
             && i.bc_state == 8
         {
-            return Err("the death camera taken over by the stick (state 7): not written");
+            // (lane pplayer16) the stick takes the camera over (camera.cpp, offline): back on the killed SEAL from the
+            // killer's view, the automatic camera off, the frame counter let go, the mission's end in 5 s, the timers off
+            if self.state == 4 {
+                match self.killed {
+                    Some(id) => ev.push(Ev::Follow { id, part: None }),
+                    None => return Err("the death camera: Follow of no killed SEAL"),
+                }
+                self.followed();
+            }
+            self.auto = false;
+            self.state = 7;
+            ev.push(Ev::FcHold(false));
+            ev.push(Ev::FadeToEndMission(5.0));
+            self.timer = -1.0;
+            self.next_rumble_time = -1.0;
+            self.rumble_timer = -1.0;
         }
         if self.killed.is_some() && i.bc == self.killed && controller && (self.state == 6 || self.state == 2) {
             let x = i.fwdlook_x;
@@ -270,10 +302,17 @@ impl DeathCam {
     /// slow spin; 2 and 4 none; 3 and 7 refused), wrapped, the pitch held to -1..1 (-1..-0.2 when the SEAL now
     /// followed is not at net life 1 -- `pitch_low`: OnDeath sets NETLIFE_DOWN, PostMortemPreTick DEAD), and the
     /// euler SetRotate takes (DeltaAim about x, DeltaRot about y). Held by `deathview_record` (cb-die-1's `[cb] Dp`).
-    pub fn look(&mut self, dt: f32, pitch_low: bool) -> Result<[f32; 3], &'static str> {
+    /// `turn`: the camera's player controller's turn and pitch throttles (`m_throttle[2]`, `[3]`: the killed SEAL's
+    /// controller's when the camera's is not a player's) -- state 7's turn.
+    pub fn look(&mut self, dt: f32, pitch_low: bool, turn: [f32; 2]) -> Result<[f32; 3], &'static str> {
         match self.state {
+            // (lane pplayer16) the stick's turn at twice the throttles
+            7 => {
+                self.delta_rot += 2.0 * turn[0] * dt;
+                self.delta_aim += 2.0 * turn[1] * dt;
+            }
             6 => self.delta_rot += 0.8725 * dt,
-            3 | 7 => return Err("the death camera's look in state 3 / 7 (online, the stick): not written"),
+            3 => return Err("the death camera's look in state 3 (online: the killer watched): not written"),
             _ => {}
         }
         self.delta_rot = wrap_pi(self.delta_rot);

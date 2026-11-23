@@ -1045,6 +1045,13 @@ impl Camera {
         zm.aspect = zm.current * zm.vid_aspect;
     }
 
+    /// (lane pplayer16) ResetDeathCam's words of the camera (EndMission's): the death state off (`death_on`: the
+    /// state machine's own words are `deathcam::DeathCam::reset_death_cam`'s) and the short tether's saved length long.
+    pub fn reset_death_cam(&mut self) {
+        self.death_on = false;
+        self.save_short = 10000.0;
+    }
+
     /// `CAppCamera::Tick` in tether mode while the dynamics hold the camera: the peek eased (`t0_dt`:
     /// `*T0_COUNT * zSys.timerScale`, the hardware timer's seconds the game reads), APTeatherCam, the
     /// effects node's local matrix on top, SetMatrix. Returns the matrix (and sets it).
