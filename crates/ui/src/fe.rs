@@ -1124,10 +1124,26 @@ impl Frontend {
     /// models), each mission's mission.rdr out of its package's readerm.zar. `open` gives a fresh
     /// view of the disc (two are kept: the menu's and the missions').
     pub fn from_disc(open: &dyn Fn() -> Option<gamez::files::Files>) -> Option<Frontend> {
+        Self::from_disc_with(open, "RUN/UIZANIM.ZAR", &[], &[])
+    }
+
+    /// (lane ai31) The stats screen's front end, as `CExitState::Init` sets it up after the mission: the reader
+    /// archive `run/ui/readerx.zar` added (after the front end's), the screen's anims `run/extzanim.zar` (not
+    /// UIZANIM's: its scripts fade dlgExitState in), the UIX table loaded. The stats' UI variables
+    /// (func_001F21B0's `Stat*`, `TimeInGame`) are the caller's (`s.uivars`); the screen is `CExitMenu`'s
+    /// dlgExitState.rdr, drawn 2D only (Draw2dOnly).
+    pub fn exit_from_disc(open: &dyn Fn() -> Option<gamez::files::Files>) -> Option<Frontend> {
+        Self::from_disc_with(open, "RUN/EXTZANIM.ZAR", &[("readerx.zar", "run/ui")], &["UIX"])
+    }
+
+    fn from_disc_with(open: &dyn Fn() -> Option<gamez::files::Files>, zanim: &str, archives: &[(&str, &str)], extra_tables: &[&str]) -> Option<Frontend> {
         use crate::assets::RdrArchives;
         let mut files = open()?;
-        let sets = crate::zanim::load(&mut files, "RUN/UIZANIM.ZAR")?;
-        let arch = RdrArchives::front_end(&mut files);
+        let sets = crate::zanim::load(&mut files, zanim)?;
+        let mut arch = RdrArchives::front_end(&mut files);
+        for (n, p) in archives {
+            arch.add(&mut files, n, p);
+        }
         let mut eng = gamez::world::Engine::new();
         eng.load_world(&mut files, "ui")??;
         let shared = std::rc::Rc::new(std::cell::RefCell::new((eng, files)));
@@ -1200,6 +1216,9 @@ impl Frontend {
         // the font library
         fe.s.tables.load(&mut files3, "HudC", 0);
         fe.s.tables.load(&mut files3, "UIMn", 0);
+        for t in extra_tables {
+            fe.s.tables.load(&mut files3, t, 0);
+        }
         let fonts_rdr = crate::assets::RdrArchives::front_end(&mut files3).read("fonts.rdr")?;
         let libs = crate::assets::TexLibs::font_library(&mut files3);
         let mut cache: Vec<(Vec<u8>, Option<std::rc::Rc<crate::font::Font>>)> = vec![];

@@ -100,6 +100,11 @@ pub struct Play {
     /// (lane ai30) the death camera's look this frame (main.rs's combat step: UpdateDeathCamState, its Follow and the
     /// look's turns), for the camera's GetDeadCamPoints: taken by the camera's tick.
     pub dead_view: Option<DeadView>,
+    /// (lane ai31) CHUD::Flash's calls since the HUD's last frame (the death camera's, the end fade's: a, out, faded,
+    /// in), CMission's end fade, and whether it ended the mission (EndMission: the exit screen)
+    pub hud_flashes: Vec<[f32; 4]>,
+    pub end_fade: sim::endfade::EndFade,
+    pub end_mission: bool,
     pending: Option<Vec<u8>>,
 }
 
@@ -208,7 +213,7 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
@@ -222,7 +227,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, pending: None, parked: None, down_chars: vec![] })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, refused: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, pending: None, parked: None, down_chars: vec![] })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick

@@ -116,7 +116,7 @@ impl Text {
         Text { on: true, s }
     }
 
-    pub(crate) fn leaf(&self, face: &str) -> Leaf {
+    pub fn leaf(&self, face: &str) -> Leaf {
         let s = &self.s;
         Leaf::Str {
             reloc: false,
@@ -518,6 +518,11 @@ pub struct Hud {
     /// owner, off by CHUD::Off.
     pub team: Option<crate::hudteam::Team>,
     pub team_on: bool,
+    /// (lane ai31) CLetterBox, the piggyback lines and their clock, the death camera's flashes
+    /// (`crate::huddeath`).
+    pub letterbox: crate::huddeath::Letterbox,
+    pub piggy: crate::huddeath::Piggyback,
+    pub flashes: Vec<crate::huddeath::Flash>,
 }
 
 /// (lane hud4) What the reticle reads off the player's ticks since the HUD's last (`sim::play::Frame`'s
@@ -562,6 +567,9 @@ impl Hud {
             compass_on: true,
             team: None,
             team_on: true,
+            letterbox: Default::default(),
+            piggy: crate::huddeath::Piggyback::init(font),
+            flashes: vec![],
         }
     }
 
@@ -721,21 +729,63 @@ impl Hud {
 
     /// (lane hud3) CHUD::Tick's `data_00408F08 && !owner->m_socom2_e1_4` arm (the owner alive last
     /// Tick, not now): m_messages and m_messages3 off (off the network).
-    pub fn owner_died(&mut self) {
+    /// (lane ai31) `owner_is_player` (GetHUDOwner() == ftsGetPlayer(): the death camera may follow another SEAL, the
+    /// killer, which may die in turn): the piggyback lines' clock started again (`m_socom2_1a0e8 = 0`).
+    pub fn owner_died(&mut self, owner_is_player: bool) {
         for i in [0, 1] {
             if let Some(q) = self.queues.get_mut(i) {
                 q.on = false;
             }
+        }
+        if owner_is_player {
+            self.piggy.clock = 0.0;
+        }
+    }
+
+    /// (lane ai31) CHUD::Tick for the player dead, off the network, the owner the player (its `m_socom2_e1_4`
+    /// down): the piggyback clock; with no menu up SetupSpectatingText (`killed_by` GetString(0xec4f), `name` the
+    /// killer's display name -- `None`: no such entity), then Off() and AddLetterbox; the letterbox's Tick; and on
+    /// a frame the HUD's owner died (`owner_died`: data_00408F08 still up, the owner's flag down -- `Some(true)` the
+    /// owner the player) the owner-died arm. The rest of the Tick (the stance word's, the counts', the fade-in) draws
+    /// nothing once Off() ran: not run here.
+    pub fn dead_tick(&mut self, menu_none: bool, killed_by: &[u8], name: Option<&[u8]>, owner_died: Option<bool>, dt: f32) {
+        self.piggy.tick_clock(dt);
+        if menu_none {
+            self.piggy.spectating(killed_by, name);
+            self.off();
+            self.letterbox.add();
+        }
+        self.letterbox.tick(dt);
+        if let Some(p) = owner_died {
+            self.owner_died(p);
+        }
+    }
+
+    /// (lane ai31) `CHUD::Flash` (the death camera's): a flash added to m_FlashFXVector.
+    pub fn flash(&mut self, min: f32, color: [f32; 3], fadeout: f32, fade: f32, fadein: f32) {
+        self.flashes.push(crate::huddeath::Flash::new(min, color, fadeout, fade, fadein));
+    }
+
+    /// (lane ai31) CCoreState::Tick's `m_FlashFXVector.Tick(dT)` (after the HUD's phases, the game not paused).
+    pub fn tick_flashes(&mut self, dt: f32) {
+        for f in &mut self.flashes {
+            f.tick(dt);
         }
     }
 
     /// CHUD::Tick for a living player who owns the HUD, no menu up: On(), the stance word's tick,
     /// HideWeaponInfo's update, the elements' fade-in.
     pub fn tick(&mut self, o: Owner<'_>, dt: f32, size: &dyn Fn(&[u8]) -> Option<(i32, i32)>, translate: &dyn Fn(&[u8]) -> Vec<u8>) {
-        // On() (menu state none): the stance on, the counts On, m_messages and m_messages3 on
+        // (lane ai31) the piggyback lines' clock (stopped while alive unless a death started it)
+        self.piggy.tick_clock(dt);
+        // On() (menu state none): the stance on, the counts On, m_messages and m_messages3 on; RemoveLetterbox,
+        // the piggyback lines off
         if !self.menu_up {
             self.on(true, size);
+            self.letterbox.remove();
+            self.piggy.off();
         }
+        self.letterbox.tick(dt);
         // m_poseBitmap.Tick (lane hud5: a virtual call in r0001 -- PoseBitmap::Tick, the vtable 0x4056F0's
         // slot 12; the port's earlier records devirtualised it to C2D's empty Tick): the flag taken
         self.pose.tick(*o.stance_changed, o.desired_state, dt, translate);
@@ -793,7 +843,15 @@ impl Hud {
         }
         self.ammo.leaves(&self.face, &mut out);
         out.push(Leaf::Phase(14));
+        // (lane ai31) the letterbox (its bars while on) and the piggyback lines, ahead of the stance word (cb-die-1's
+        // phase 14)
+        self.letterbox.leaves(&mut out);
+        self.piggy.leaves(&self.face, &mut out);
         self.pose.leaves(&self.face, &mut out);
+        // (lane ai31) the flashes that are on, after the phases (CFlashFXVector::Draw)
+        for f in self.flashes.iter().filter(|f| f.bmp.on) {
+            out.push(f.bmp.leaf());
+        }
         out
     }
 }

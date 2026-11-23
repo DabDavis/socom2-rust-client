@@ -29,6 +29,7 @@ pub mod accuracy;
 pub mod aifire;
 pub mod damage;
 pub mod deathcam;
+pub mod endfade;
 pub mod aimap;
 pub mod aipath;
 pub mod alert;

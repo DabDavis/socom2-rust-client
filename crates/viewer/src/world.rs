@@ -55,6 +55,10 @@ impl Scene {
             let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
                 z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
             });
+            // (lane ai31) each entry's display name (the dead HUD's killer line)
+            if let Some(v) = v.as_ref() {
+                self.displays = sim::mstart::read_vehicles(v).into_iter().map(|e| (e.name, e.display)).collect();
+            }
             let c = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
                 .map(|r| gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default()));
             match (v, c) {

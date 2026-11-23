@@ -38,7 +38,8 @@ impl FrontEnd {
         let mut pipe = Pipeline::new(&ovl)?;
         pipe.gs.rasterize = true;
         let front = Front::new(gamez::files::Files::new(disc), &mut pipe, &ovl)?;
-        let fe = Frontend::from_disc(&open).ok_or("the front end's data")?;
+        // (lane ai31) FE_EXIT=1: the stats screen's front end (CExitState::Init's archives, anims and table)
+        let fe = if std::env::var_os("FE_EXIT").is_some() { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
         let mut s = FrontEnd {
             fe,
             front,
@@ -128,6 +129,9 @@ pub fn script(iso: &std::path::Path, script: &str, out: &std::path::Path) -> Res
         std::mem::swap(&mut z.render_buf, &mut z.display_buf);
         s.draw();
         s.pipe.gs.rasterize = false;
+        if std::env::var_os("FE_DEBUG").is_some() {
+            eprintln!("[fe] debug: refused {:?}; the fader {}; {} menu nodes", s.fe.z.refused, s.fe.s.fader_trans, s.fe.s.menu.nodes.len());
+        }
         let (r, rgb) = s.picture().ok_or("no display")?;
         let p = out.join(format!("fe_{frame:05}_{}.png", s.screen_name()));
         let rgba: Vec<u8> = rgb.chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
