@@ -479,6 +479,8 @@ pub enum UiValue {
     Int(i32),
     Real(f32),
     Str(Vec<u8>),
+    /// (lane ai31) a list of strings (CCareerStats::SetUIVars' SPCareerStats: `Set(&rdr)`)
+    List(Vec<Vec<u8>>),
 }
 
 /// `CUIVarManager`: the variables by name, each with its longevity (zui.h's UIVAR_LONGEVITY:
