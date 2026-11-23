@@ -1388,6 +1388,10 @@ pub struct FollowFree {
     /// (lane aibody19) the top blend's m_animType each driven body's ai::ANIMATE read this frame (state 4's wait:
     /// `bodies`' -- the frame's start), handed to the body's frame, which refuses when its PreTick changed it
     pub top_reads: BTreeMap<usize, i32>,
+    /// (lane aibody19) the driven bodies whose item in hand has its gear part on the model (CZSealBody::AimWeapon reads
+    /// m_item_gear[m_item].m_part: an anim's AimWeapon on a body without one is not the game's) -- the only bodies an
+    /// ai::ANIMATE is run on; another's top is not computed (the walk refuses)
+    pub walk_ok: std::collections::BTreeSet<usize>,
     pub consts: Option<sim::followtick::Consts>,
     /// the player's m_posW, m_velW and node matrix row 2 as its last tick left them
     pub master: Option<([f32; 3], [f32; 3], [f32; 3])>,
@@ -3179,6 +3183,9 @@ impl sim::aitask::Host for TaskHost<'_> {
     /// the viewer's followers_pre: its last Tick's) -- the walk (priority 3.0) runs after the body's PreTick, which the
     /// body's frame checks left it so (`sim::play::Player::walk_anims_run`); not driven: not computed.
     fn top_anim(&mut self, s: usize) -> Option<i32> {
+        if !self.follow.walk_ok.contains(&s) {
+            return None;
+        }
         let t = self.follow.bodies.get(&s)?.top_anim;
         self.follow.top_reads.insert(s, t);
         Some(t)

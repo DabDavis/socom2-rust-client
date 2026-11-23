@@ -828,6 +828,7 @@ impl Scene {
         let Some(m) = self.mz.as_mut() else { return };
         let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut()) else { return };
         f.follow.bodies.clear();
+        f.follow.walk_ok.clear();
         f.follow.mtw.clear();
         let mut occ: Vec<sim::aimap::Loc> = f.seals.iter().filter(|s| !s.player).filter_map(|s| maps.location(s.pos)).collect();
         occ.extend(maps.location(player.pos));
@@ -850,6 +851,15 @@ impl Scene {
                 fl.idx,
                 sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
             );
+            let gear = match p.body.item {
+                1 => sim::pose::named(&p.ps.parts, "rifle").is_some(),
+                2 => sim::pose::named(&p.ps.parts, "pistol").is_some(),
+                4 => false,
+                _ => true,
+            };
+            if gear {
+                f.follow.walk_ok.insert(fl.idx);
+            }
             occ.extend(maps.location(p.pos));
             // (lane aibody16) row 0, m_state, m_inside; UpdateAiMapLoc's m_mapLocValid (a traversable cell found)
             f.follow.ai_more.insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
@@ -998,7 +1008,7 @@ impl Scene {
                     }
                     // (a CQB anim or one of unknown kind refused its controller in the walk)
                     sim::aitask::Effect::PlayAnim { anim, cqb, stance } => {
-                        if *cqb == Some(false) {
+                        if *cqb == Some(false) && f.follow.walk_ok.contains(&j) {
                             walk_anims.entry(j).or_default().push((*anim, *stance));
                         }
                         false
@@ -1254,6 +1264,9 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+            if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref()) {
+                eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
+            }
             if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
                 x.refused = Some("ai::ANIMATE: the body's frame did not reach its Tick (the walk's push not run)".into());
             }
