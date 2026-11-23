@@ -1088,7 +1088,7 @@ impl Scene {
                 })
                 .unwrap_or_default();
             let maps = self.aimaps.as_ref().or_else(|| self.mz.as_ref().and_then(|m| m.aimaps.as_ref()));
-            let live = hud::Live { node: p.player.node_matrix(), maps, mates, popups: p.popups.as_ref() };
+            let live = hud::Live { node: p.player.node_matrix(), maps, mates, popups: p.popups.as_ref(), pause: Some((&p.pause, &p.pause_draw, p.opts)) };
             // (lane ai31) the player dead: the killer's display name (its free-walk SEAL's vehicles.rdr entry), the HUD's
             // owner (the death camera's followed SEAL: the killer while followed) and its life, the flashes since the last
             let flashes = std::mem::take(&mut p.hud_flashes);

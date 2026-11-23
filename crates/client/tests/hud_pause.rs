@@ -139,7 +139,7 @@ fn pause_menu_leaves() {
         }
         prev_sel = sel;
         let mut mine = vec![];
-        d.leaves(&lines, &title, sel, false, &font, "font_text_01", &mut mine);
+        d.leaves(&lines, Some(&title), sel, false, &font, "font_text_01", &mut mine);
         n += 1;
         leaves += rec.len();
         let ok = mine.len() == rec.len() && mine.iter().zip(rec).all(|(a, b)| same(a, b));

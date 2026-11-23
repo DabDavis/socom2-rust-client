@@ -23,6 +23,11 @@ const COLOR2: [f32; 3] = [11.0, 45.0, 64.0];
 const COLOR3: [f32; 3] = [35.0, 51.0, 56.0];
 const PULSE_TO: [f32; 3] = [52.0, 76.5, 84.0];
 
+/// The lines IsSelectable answers offline (the record p12-pause-1's drawn lines: RESUME, REPLAY MISSION, ABORT,
+/// INVERT PITCH, HELP, AIM ASSIST, VIBRATION, FIREMODE/TACMAP; voice modulation, run and talk and the two network
+/// lines off).
+pub const SELECTABLE: [bool; 12] = [true, true, true, true, false, false, true, true, true, true, false, false];
+
 /// One line: its text (none: never loaded, IsSelectable false) and whether it shows.
 #[derive(Clone, Debug, Default)]
 pub struct Line {
@@ -131,7 +136,7 @@ impl PauseDraw {
 
     /// CZPauseTest::Draw's leaves: `lines` the twelve lines' texts (None: not selectable), `title` the mission's
     /// name, `question` the question's (m_socom2_bdc: its leaves refused here -- None returned).
-    pub fn leaves(&self, lines: &[Option<Vec<u8>>; 12], title: &[u8], sel: usize, question: bool, font: &Font, face: &str, out: &mut Vec<Leaf>) -> Option<()> {
+    pub fn leaves(&self, lines: &[Option<Vec<u8>>; 12], title: Option<&[u8]>, sel: usize, question: bool, font: &Font, face: &str, out: &mut Vec<Leaf>) -> Option<()> {
         let mut bg = BitmapPoly::default();
         bg.set_rect(0.0, 0.0, W, H);
         bg.set_color(0.0, 0.0, 0.0);
@@ -148,7 +153,10 @@ impl PauseDraw {
         out.push(plain([170.0, 125.0, 470.0, 355.0], COLOR0, 100.0).leaf());
         out.push(plain([164.0, 56.0, 476.0, 106.0], COLOR1, 80.0).leaf());
         out.push(plain([170.0, 62.0, 470.0, 100.0], COLOR0, 100.0).leaf());
-        out.push(text(1.3, title, font, W / 2.0, 92.0, true, [128.0, 128.0, 64.0, 110.0]).leaf(face));
+        // (None: the caller has no mission name -- func_002A42A0's, the line left out)
+        if let Some(title) = title {
+            out.push(text(1.3, title, font, W / 2.0, 92.0, true, [128.0, 128.0, 64.0, 110.0]).leaf(face));
+        }
         let mut bar = BitmapPoly::default();
         bar.set_color(COLOR2[0], COLOR2[1], COLOR2[2]);
         bar.set_trans(100.0);

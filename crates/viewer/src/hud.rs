@@ -67,6 +67,8 @@ pub struct Live<'a> {
     pub mates: Vec<(Vec<u8>, [f32; 3])>,
     /// (lane hud6) the message pop-ups (lane pworld10's `client::popup`): the open one drawn
     pub popups: Option<&'a client::popup::Popups>,
+    /// (lane pplayer12) the pause menu, open: its state, its drawn state and the options its lines show
+    pub pause: Option<(&'a sim::pause::Pause, &'a client::hudpause::PauseDraw, sim::pause::Options)>,
 }
 
 /// The team panel's rows (CTeamNames::Init: team 2's unit -- the player, then able2 -- rows 0 and 1, team
@@ -335,6 +337,40 @@ impl Hud {
             eprintln!("[hud] refused: {r}");
         }
         let mut leaves = hud.leaves();
+        // (lane pplayer12) the pause menu (CZPauseTest::Draw in the HUD's phase): the lines' texts OpenPauseMenu's --
+        // GetString's for the plain lines and the options' -- the mission's name (func_002A42A0, asm only) refused
+        if let Some((pz, d, o)) = live.as_ref().and_then(|l| l.pause)
+            && pz.open
+            && let Some(font) = self.faces.get("font_text_01").cloned().flatten()
+        {
+            let g = |id: i32| Some(self.tables.string(id).to_vec());
+            let lines: [Option<Vec<u8>>; 12] = [
+                g(0xec60),
+                g(0xec62),
+                g(0xec61),
+                g(if o.pitch_factor < 0.0 { 0xec67 } else { 0xec68 }),
+                None,
+                None,
+                g(if o.help { 0xec65 } else { 0xec66 }),
+                g(if o.auto_aim { 0xec63 } else { 0xec64 }),
+                Some(if o.rumble { b"VIBRATION: ON".to_vec() } else { b"VIBRATION OFF".to_vec() }),
+                // (FireModeSwapIsOn: the swap is refused by sim::pause, so the default's)
+                Some(b"FIREMODE/TACMAP: DEFAULT".to_vec()),
+                None,
+                None,
+            ];
+            if self.said.insert("pause title") {
+                eprintln!("[hud] said: the pause menu's mission name (func_002A42A0: asm only) not drawn");
+            }
+            let n0 = leaves.len();
+            let r = d.leaves(&lines, None, pz.sel.max(0) as usize, pz.panel, &font, "font_text_01", &mut leaves);
+            if self.said.insert("pause leaves") {
+                eprintln!("[hud] the pause menu drawn: {} leaves (bar {:?})", leaves.len() - n0, d.bar_y);
+            }
+            if r.is_none() && self.said.insert("pause question") {
+                eprintln!("[hud] refused: the pause menu's question panel (m_panel2's tree): not written");
+            }
+        }
         // (lane hud6) the open pop-up's items (CHudPopups::Draw), last
         if let Some(pp) = live.and_then(|l| l.popups)
             && let Some(m) = pp.shown()
