@@ -274,3 +274,72 @@ fn exit_screen_record() {
     assert!(rec.len() > 500);
     assert_eq!(bad, 0);
 }
+
+/// The record's `[st] E` events replayed through `sim::sealstats` from zeroed counters (each SEAL as the X/S lines
+/// list it) -- every counter and score against the `[st] S` lines at func_001F21B0's entry. The 0x20 counter
+/// (seal_ai.cpp's `m_count[16] += 2 / 3`, a direct write with no call) is taken from the record and said.
+#[test]
+fn stat_events_record() {
+    let dir = std::env::var("EXIT_STATS").unwrap_or_else(|_| home(".cache/socom-combat/ai31-die-1"));
+    if !gamez::runlog::exists(format!("{dir}/run.log")) {
+        eprintln!("no record at {dir}: skipped");
+        return;
+    }
+    let log = String::from_utf8_lossy(&gamez::runlog::read(format!("{dir}/run.log")).unwrap()).into_owned();
+    let r = stat_record(&log).expect("no [st] X line");
+    let mut st = r.input.clone();
+    for s in &mut st.seals {
+        s.stats = SealStats::default();
+    }
+    let ix = |st: &Stats, id: &str| -> usize {
+        let id: u32 = id.parse().unwrap();
+        st.seals.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("SEAL {id} not in the list"))
+    };
+    let mut n = 0;
+    let neg = std::env::var_os("EXIT_NEG").is_some();
+    for l in log.lines().filter(|l| l.starts_with("[st] E ")) {
+        let w: Vec<&str> = l.split_ascii_whitespace().collect();
+        n += 1;
+        let o = ix(&st, w[3]);
+        match w[2] {
+            "Shot" => {
+                if neg {
+                    st.seals[o].stats.count[4] += 1;
+                } else {
+                    st.shot(o)
+                }
+            }
+            "Hit" => {
+                let (a, b) = (st.seals[ix(&st, w[4])].team, st.seals[ix(&st, w[5])].team);
+                st.seals[o].stats.hit(a, b)
+            }
+            "WasHit" => st.seals[o].stats.was_hit(),
+            "Kill" => st.kill(o),
+            "Death" => st.death(o),
+            "HeadShot" => st.seals[o].stats.head_shot(),
+            "Seen" => st.seals[o].stats.times_seen(w[5].parse().unwrap()),
+            "A2" => st.seals[o].stats.count[17] += w[5].parse::<u16>().unwrap(),
+            "C2" => st.seals[o].stats.count[18] += w[5].parse::<u16>().unwrap(),
+            "D3" | "DC" | "DT" => {
+                let s = &mut st.seals[o].stats;
+                s.count[match w[2] { "D3" => 12, "DC" => 10, _ => 11 }] += 1;
+                s.score -= 2;
+            }
+            e => panic!("event {e}"),
+        }
+    }
+    let mut bad = 0;
+    for (a, b) in st.seals.iter_mut().zip(&r.input.seals) {
+        if a.stats.count[16] != b.stats.count[16] {
+            println!("SEAL {}: 0x20 (the direct write) {} from the record", b.id, b.stats.count[16]);
+            a.stats.count[16] = b.stats.count[16];
+        }
+        if a.stats.count != b.stats.count || a.stats.score != b.stats.score {
+            bad += 1;
+            println!("SEAL {}: ours {:?} {} record {:?} {}", b.id, a.stats.count, a.stats.score, b.stats.count, b.stats.score);
+        }
+    }
+    println!("{n} events, {} SEALs, {bad} differ", st.seals.len());
+    assert!(n > 0);
+    assert_eq!(bad, 0);
+}

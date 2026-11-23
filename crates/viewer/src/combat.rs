@@ -113,6 +113,9 @@ pub struct Combat {
     pub death_cam: Option<sim::deathcam::DeathCam>,
     /// (lane ai29) the pickups (CPickup's list) and the death's kit drops done
     pub pickups: sim::pickup::Pickups,
+    /// (lane ai31) The SEALs' mission counters (`CSealStats`), in the free walk's order: each fire's Shot, each round's
+    /// first hit on a SEAL, each death's credit (HandleKiller) -- the exit screen's numbers (`sim::sealstats`).
+    pub stats: sim::sealstats::Stats,
 }
 
 impl Combat {
@@ -210,6 +213,21 @@ impl Combat {
                 .map_or(vec![], |b| b.iter().take_while(|&&c| c != 0).copied().collect()),
             refused: Default::default(),
             pickups: Default::default(),
+            stats: sim::sealstats::Stats {
+                seals: seals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| sim::sealstats::StatSeal {
+                        id: if s.player { 2 } else { i as u32 + 3 },
+                        team: s.team,
+                        alive: true,
+                        health: 1.0,
+                        ..Default::default()
+                    })
+                    .collect(),
+                player: seals.iter().position(|s| s.player),
+                kill_valve_steps: 0,
+            },
         }
     }
 
@@ -287,6 +305,12 @@ impl Combat {
                 None
             }
         };
+        // (lane ai31) CZKit's fire: CSealStats::Shot once per direct-fire shot, ahead of its projectiles
+        if let Some(pi) = self.stats.player {
+            for _ in 0..n {
+                self.stats.shot(pi);
+            }
+        }
         let quat = p.player.quat;
         let rk = sim::round::RoundK {
             muzzle: k.muzzle,
@@ -350,6 +374,8 @@ impl Combat {
             explosion_radius: k.radius,
             launcher: k.launcher(),
         };
+        // (lane ai31) the AI's fire: one Shot (a round here is one fire: the AI's weapons fire one projectile)
+        self.stats.shot(owner);
         match sim::round::Round::launch(&rk, from, dir, carrier) {
             Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
             Err(e) => self.refuse(e),
@@ -428,6 +454,8 @@ impl Combat {
             }
             self.key += 1;
             let mut echo = false;
+            // (lane ai31) the projectile's m_isfirsthit: its first SEAL hit counts (Hit / WasHit)
+            let mut first = true;
             for imp in imps {
                 let h = &s.hits[imp.hit];
                 // HandleImpact's noise (type 6) before the round echoes -- the echo as it stood before this impact
@@ -471,6 +499,25 @@ impl Combat {
                 match damage::on_weapon_hit(v, &shot, Some(&h.node), self.key) {
                     Ok(o) => {
                         self.hits += 1;
+                        if o.first_hit_counted && std::mem::take(&mut first) {
+                            self.stats.first_hit(own, i);
+                        }
+                        self.stats.seals[i].health = v.health.health;
+                        self.stats.seals[i].alive = v.health.alive;
+                        if alive && !v.health.alive {
+                            // HandleKiller(killer): the credit; the victim's anim set taken as not data_0044D400's
+                            // (the skipped set: not known here -- said), the head shot by the death's location,
+                            // an AI victim's tallies refused (func_00564CF0's mark, m_5c4: not kept) -- the stealth
+                            // counters stay as the record-free run leaves them
+                            let head = o.update.as_ref().is_some_and(|u| u.died == Some(damage::DeathType::Headshot));
+                            self.stats.killed(i, own, false, head, sim::sealstats::Tally::None);
+                            if Some(i) != self.player {
+                                *self
+                                    .refused
+                                    .entry("HandleKiller's AI tallies (func_00564CF0's mark, m_5c4) and the skipped anim set: not kept".into())
+                                    .or_default() += 1;
+                            }
+                        }
                         eprintln!(
                             "[combat] round {}: hit SEAL {} part {} -> loc {} damage {:?} health {} alive {}",
                             self.rounds,
