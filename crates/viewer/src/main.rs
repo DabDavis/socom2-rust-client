@@ -837,6 +837,92 @@ impl Scene {
         }
     }
 
+    /// (lane pplayer18) The mission's walk (the scheduler's CZAnims, priority 3.0) and what its films and pop-ups
+    /// read of the player and left: between the player's PreTick and Tick (`Play::resume_pre`), or after its step where
+    /// no tick ran this frame.
+    fn walk_run(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32, cross: bool) {
+        let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
+        // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
+        // until it has stood on a polygon flagged 26: the command refuses)
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
+            f.player_inside = p.player.inside;
+            // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
+            // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
+            // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
+            let night = self.world.as_ref().is_some_and(|w| w.night_mission);
+            f.lensfx.weapon = client::mzfree::WeaponLens::from_kit(&p.player.body.kit, night, self.weapon_overrides);
+            if let Some(c) = p.cam.as_mut() {
+                f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
+                f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
+            }
+        }
+        // lane ai8: what the followers' Ticks read of the player this frame
+        let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+        if let (Some(m), Some(r)) = (self.mz.as_mut(), row2)
+            && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
+        {
+            f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
+            // (lane ai27) what the rush reads of its target: the node's row 0, GetStance(false), m_inside
+            f.follow.player_more = Some(([r[0], r[1], r[2]], p.player.body.stack.state as i32, p.player.inside));
+        }
+        // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
+        if let Some(r) = row2 {
+            self.followers_pre(p, [r[8], r[9], r[10]]);
+        }
+        // (lane pworld8) the films' inputs: the player's menu state, input switch, life, zoom state, the cross
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+            f.menu = p.player.gate.menustate;
+            f.input_enabled = p.player.gate.input_enabled;
+            f.owner_alive = Some(p.player.body.alive);
+            f.zoom_state = Some(p.player.zoom.state as i32);
+            f.cross_rising = cross;
+        }
+        // (lane pworld10) the pop-ups lent to the walk (HUD_TRIGGER_POPUP: hudOpenPopup's state, the player's)
+        if let Some(m) = self.mz.as_mut() {
+            m.popups = p.popups.take();
+            if let Some(x) = m.popups.as_mut() {
+                let g = x.gate.get_or_insert(client::popup::Gate { menu: 0, owner_alive: true, help: None, abort: None });
+                g.menu = p.player.gate.menustate;
+                g.owner_alive = p.player.body.alive;
+            }
+        }
+        self.world_tick(dt, last);
+        if let Some(m) = self.mz.as_mut() {
+            p.popups = m.popups.take();
+            // (a film's menu state is written back below; without a film the pop-up's)
+            if m.film.is_none()
+                && let Some(g) = p.popups.as_ref().and_then(|x| x.gate)
+            {
+                p.player.gate.menustate = g.menu;
+            }
+            if let Some(x) = p.popups.as_ref().and_then(|x| x.shown()) {
+                if p.popups.as_ref().is_some_and(|y| y.opened.len() > self.popups_seen) {
+                    self.popups_seen = p.popups.as_ref().unwrap().opened.len();
+                    eprintln!("[play] tick {}: the pop-up {:?} opened (menu state {:?}: the world paused)", p.ticks, String::from_utf8_lossy(&x.text_id), p.popups.as_ref().and_then(|y| y.gate).map(|g| g.menu));
+                }
+            }
+        }
+        // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
+        // the camera's hold, the pad's flush
+        if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
+            p.player.gate.menustate = f.menu;
+            p.ctrl_switch = f.ctrl_switch;
+            p.cam_controlled = f.dynamics;
+            for h in std::mem::take(&mut f.cam_hold) {
+                if let Some(c) = p.cam.as_mut() {
+                    let r = if h { c.0.film_hold() } else { c.0.film_release() };
+                    if let Err(e) = r {
+                        eprintln!("[play] the film's camera: {e}");
+                        p.refused.get_or_insert(e);
+                    }
+                }
+            }
+            if std::mem::take(&mut f.pad_flush) {
+                p.pad_flush(pad.raw);
+            }
+        }
+    }
+
     fn play_frame(&mut self, p: &mut play::Play, pad: &play::Pad, dt: f32) -> [f32; 16] {
         // (lane pplayer4) camera_jiggle's node (the mission ZAnim's, the last walk's) on the camera
         let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
@@ -884,13 +970,16 @@ impl Scene {
         let ticked = p.ctrl_switch;
         let mut last_check = self.collide.player_check;
         let mut pc = None;
-        let (bodies, clean, person) = (&self.collide.bodies, &self.collide.clean, self.collide.person);
         let mut probe_n = 0usize;
-        let probes = &mut probe_n;
-        let mut hook = |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<bool, &'static str> {
+        // (lane pplayer18) made again for the Tick half after the walk (`Play::resume_pre`): the walk borrows the viewer
+        macro_rules! make_hook {
+            () => {{
+                let (bodies, clean, person) = (&self.collide.bodies, &self.collide.clean, self.collide.person);
+                let (probes, last_check, pc, seen, porder) = (&mut probe_n, &mut last_check, &mut pc, &seen, &porder);
+                move |pl: &mut sim::play::Player, cx: &sim::machine::Ctx, m: &mut sim::play::Mid| -> Result<bool, &'static str> {
             let (Some(k), Some(seen), Some(id)) = (k, seen.as_ref(), pid) else { return Ok(false) };
-            let check = pl.ctl_check_collision(cx, ticked, last_check)?;
-            last_check = check;
+            let check = pl.ctl_check_collision(cx, ticked, *last_check)?;
+            *last_check = check;
             let me = pl.collide_me(cx, m, id, check, true)?;
             let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
             let call = me.state != 8 && check && collide::moving(me.f44, k.stop_sq);
@@ -908,9 +997,11 @@ impl Scene {
             let mut at = pl.collide_other(false);
             at.ai = false;
             let reach = seen.iter().find(|s| s.id == id).map_or(f32::INFINITY, |s| s.reach);
-            pc = Some((me, o, collide::Seen { id, pos: at.pos, state: at.state, weight: Some(at.weight), ai: false, alive: pl.body.alive, reach }));
+            *pc = Some((me, o, collide::Seen { id, pos: at.pos, state: at.state, weight: Some(at.weight), ai: false, alive: pl.body.alive, reach }));
             Ok(false)
-        };
+                }
+            }};
+        }
         let w = self.world.as_ref().unwrap();
         // (lane pplayer12) PLAY_LIFT=T:H[,T:H] -- a harness switch, NOT the game (the port's PLAT_SIM_LIFT): at play tick T
         // the player teleported H units up (TeleportTo(pos, NULL)), so the game's fall and landing follow
@@ -926,7 +1017,29 @@ impl Scene {
         }
         // (lane pplayer11) the player's health in and out of its ticks (a landing's HandleFallingDamage)
         p.player.body.fall_health = self.combat.as_ref().and_then(|c| c.player_health());
-        p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        // (lane pplayer18) the walk -- the mission's CZAnims, priority 3.0 -- between the player's PreTick
+        // (entity_pre_tick 1.0) and its Tick (entity_tick 4.6), st_core.cpp's AddTask list: the tick parked after
+        // PreTick, the walk run, the Tick on what it left (m51bs's otc_init: the controllers off, the menu state 5)
+        let split = self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("PP18_WALK_AFTER").map_or(true, |v| v != "1");
+        p.split_pre = split;
+        {
+            let mut hook = make_hook!();
+            p.step_with(pad, dt, w, &self.engine.assets, effects, &mut hook);
+        }
+        p.split_pre = false;
+        let walked = p.parked_pre.is_some();
+        if walked {
+            if !p.paused() {
+                self.walk_run(p, pad, dt, cross);
+            }
+            let w = self.world.as_ref().unwrap();
+            let mut hook = make_hook!();
+            p.resume_pre(w, &self.engine.assets, effects, &mut hook);
+            // the window's further ticks of this frame (no record's dT): unsplit, as before
+            if p.tick_dt.is_none() && p.parked.is_none() {
+                p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
+            }
+        }
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
             if cb.player_health().is_some_and(|o| o.ffc != h.ffc) {
                 eprintln!("[play] tick {}: a landing's damage at speed {} (HandleFallingDamage): {:?} health {} alive {}", p.ticks, p.player.body.fall.speed, h.ffc, h.health, h.alive);
@@ -1166,91 +1279,14 @@ impl Scene {
         // frame's camera (camera_jiggle's effects are not yet handed to play.rs's camera: `Mission::camera_effects`)
         // (lane pworld10) CHUD::PauseGame (the pause menu or a pop-up: menu state 3): the scheduler -- the walk -- stops
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !p.paused() {
-            let last = self.mz.as_ref().and_then(|m| m.last_cam).unwrap_or_else(|| p.camera().matrix());
-            // (lane pplayer5) PLAYER_INDOORS: the player body's m_inside as its tick left it (`None`
-            // until it has stood on a polygon flagged 26: the command refuses)
-            if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
-                f.player_inside = p.player.inside;
-                // (lane pworld9) CameraZoom::Tick's lens block: the zoom ticks since the last walk (the walk takes them
-                // after its scheduler); the pause menu's HoldLensFx(2) / ReleaseLensFx(2) as the camera took them
-                // (lane pworld10) a weapon's zoom state's lens by the kit's goggles, the night, the mission's overrides
-                let night = self.world.as_ref().is_some_and(|w| w.night_mission);
-                f.lensfx.weapon = client::mzfree::WeaponLens::from_kit(&p.player.body.kit, night, self.weapon_overrides);
-                if let Some(c) = p.cam.as_mut() {
-                    f.lensfx.zoom.extend(std::mem::take(&mut c.0.lens_zoom));
-                    f.lensfx.pause.extend(std::mem::take(&mut c.0.lens_pause));
-                }
-            }
-            // lane ai8: what the followers' Ticks read of the player this frame
-            let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
-            if let (Some(m), Some(r)) = (self.mz.as_mut(), row2)
-                && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
-            {
-                f.player_place(maps, p.player.pos, p.player.vel_w, [r[8], r[9], r[10]]);
-                // (lane ai27) what the rush reads of its target: the node's row 0, GetStance(false), m_inside
-                f.follow.player_more = Some(([r[0], r[1], r[2]], p.player.body.stack.state as i32, p.player.inside));
-            }
-            // lane ai9: the followers' bodies as their AI reads them this frame (made before the frame's PreTickAll: below)
-            if let Some(r) = row2 {
-                self.followers_pre(p, [r[8], r[9], r[10]]);
-            }
-            // (lane pworld8) the films' inputs: the player's menu state, input switch, life, zoom state, the cross
-            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
-                f.menu = p.player.gate.menustate;
-                f.input_enabled = p.player.gate.input_enabled;
-                f.owner_alive = Some(p.player.body.alive);
-                f.zoom_state = Some(p.player.zoom.state as i32);
-                f.cross_rising = cross;
-            }
-            // (lane pworld10) the pop-ups lent to the walk (HUD_TRIGGER_POPUP: hudOpenPopup's state, the player's)
-            if let Some(m) = self.mz.as_mut() {
-                m.popups = p.popups.take();
-                if let Some(x) = m.popups.as_mut() {
-                    let g = x.gate.get_or_insert(client::popup::Gate { menu: 0, owner_alive: true, help: None, abort: None });
-                    g.menu = p.player.gate.menustate;
-                    g.owner_alive = p.player.body.alive;
-                }
-            }
-            self.world_tick(dt, last);
-            if let Some(m) = self.mz.as_mut() {
-                p.popups = m.popups.take();
-                // (a film's menu state is written back below; without a film the pop-up's)
-                if m.film.is_none()
-                    && let Some(g) = p.popups.as_ref().and_then(|x| x.gate)
-                {
-                    p.player.gate.menustate = g.menu;
-                }
-                if let Some(x) = p.popups.as_ref().and_then(|x| x.shown()) {
-                    if p.popups.as_ref().is_some_and(|y| y.opened.len() > self.popups_seen) {
-                        self.popups_seen = p.popups.as_ref().unwrap().opened.len();
-                        eprintln!("[play] tick {}: the pop-up {:?} opened (menu state {:?}: the world paused)", p.ticks, String::from_utf8_lossy(&x.text_id), p.popups.as_ref().and_then(|y| y.gate).map(|g| g.menu));
-                    }
-                }
+            if !walked {
+                self.walk_run(p, pad, dt, cross);
             }
             // lane ai9: the followers' bodies on their controllers' throttles
             self.followers_tick();
             self.followers_rounds();
             // (lane ai14) the down probes asked with bodies near, asked again on the frame's end bodies
             self.probe_recheck(p);
-            // (lane pworld8) what the walk's films left: the menu state, the controllers' switch, the camera's dynamics,
-            // the camera's hold, the pad's flush
-            if let Some(f) = self.mz.as_mut().and_then(|m| m.film.as_mut()) {
-                p.player.gate.menustate = f.menu;
-                p.ctrl_switch = f.ctrl_switch;
-                p.cam_controlled = f.dynamics;
-                for h in std::mem::take(&mut f.cam_hold) {
-                    if let Some(c) = p.cam.as_mut() {
-                        let r = if h { c.0.film_hold() } else { c.0.film_release() };
-                        if let Err(e) = r {
-                            eprintln!("[play] the film's camera: {e}");
-                            p.refused.get_or_insert(e);
-                        }
-                    }
-                }
-                if std::mem::take(&mut f.pad_flush) {
-                    p.pad_flush(pad.raw);
-                }
-            }
             // lane ai8: the player's PostTick (UpdateAiMapLoc: its cell, the snake path its followers lay their goals
             // beside) after the AIs' Ticks
             if let Some(m) = self.mz.as_mut()
