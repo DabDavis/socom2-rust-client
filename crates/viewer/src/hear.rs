@@ -103,6 +103,8 @@ struct Wld<'a> {
     gone: Option<(bool, f32)>,
     rand: &'a mut client::particles::Rand,
     draws: u32,
+    /// (lane aibody15) each census SEAL's answer to HandleEvent's comrade's shot, by its entity id
+    comrades: std::collections::HashMap<u32, Result<handle::Comrade, String>>,
 }
 
 impl handle::World for Wld<'_> {
@@ -129,6 +131,9 @@ impl handle::World for Wld<'_> {
     fn rand(&mut self) -> i32 {
         self.draws += 1;
         self.rand.next()
+    }
+    fn comrade(&self, owner: u32) -> Result<handle::Comrade, String> {
+        self.comrades.get(&owner).cloned().unwrap_or(Ok(handle::Comrade::NotSeal))
     }
 }
 
@@ -263,6 +268,7 @@ pub(crate) fn hear_ai(
     maps: &sim::aimap::AiMaps,
     rand: &mut client::particles::Rand,
     spot: &mut dyn FnMut(usize) -> Result<[f32; 3], String>,
+    aim: &dyn Fn(usize) -> Option<[f32; 3]>,
 ) {
     let Some((fnum, dt, row6)) = h.cur else { return };
     let (Some(ambient), Some(consts)) = (h.ambient, f.ai_consts) else { return };
@@ -315,7 +321,25 @@ pub(crate) fn hear_ai(
             let t = live.own_tg(j);
             (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
         });
-        let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0 };
+        // (lane aibody15) HandleEvent's comrade's shot reads the shooter: an AI's own target valid (func_0060A850(m_67c)) --
+        // the target's m_posW (its census place, the pass's); else the SEAL's m_1458 (its body's aim point)
+        let comrades = (0..live.ins.len())
+            .map(|o| {
+                let id = live.seal_id(o);
+                let r = (|| {
+                    if !live.ins[o].player {
+                        let ent = live.own.get(&o).map_or(0, |x| x.t.ent);
+                        if live.valid(ent) {
+                            let t = live.census_of(ent).filter(|&t| t < live.ins.len()).ok_or("HandleEvent's comrade's shot: the comrade's target not in the census")?;
+                            return Ok(handle::Comrade::Target(live.ins[t].pos));
+                        }
+                    }
+                    aim(o).map(handle::Comrade::Aim).ok_or_else(|| "HandleEvent's comrade's shot: the comrade's m_1458 (its body not posed)".to_string())
+                })();
+                (id, r)
+            })
+            .collect();
+        let mut w = Wld { maps, pos: ai.pos, ambient, gone, rand, draws: 0, comrades };
         let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
         let mut unwritten: Option<String> = None;
         let seen = |e: &Event| h.seen.contains(&(e.id, j));

@@ -216,6 +216,8 @@ pub(crate) struct BodySrc {
     pub stance: u32,
     /// (lane aibody3) `m_invisible` (SensorTick: a hidden SEAL is never seen) -- no live writer in --play
     pub invisible: bool,
+    /// (lane aibody15) `m_1458`, the aim point as the body's last PrePostTick left it (HandleEvent's comrade's shot)
+    pub aim: [f32; 3],
 }
 
 /// The item in hand's node (PostCreateSeal's name by its fire class: rifle, pistol, launcher; a grenade's or no
@@ -245,7 +247,7 @@ impl BodySrc {
 
     pub(crate) fn of(child: usize, pl: &sim::play::Player, satchel: bool) -> BodySrc {
         let look = pl.ai_look.map(|l| l.curr_dir).or(pl.look.look_done.then_some(pl.look.look_dir));
-        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel, look, vel_w: pl.vel_w, node_pos: pl.pos, stance: pl.body.stack.state as u32, invisible: false }
+        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel, look, vel_w: pl.vel_w, node_pos: pl.pos, stance: pl.body.stack.state as u32, invisible: false, aim: pl.aim.point }
     }
 }
 

@@ -77,6 +77,9 @@ pub struct Consts {
     /// lane aibody11: func_00572240's and Tick's under-fire data (data_0064FDD8, data_0064FDF0, data_0064FE48,
     /// data_00650058) and data_0064FDE8 (Tick's SHOTAT push: m_underfire past it), data_0064FDE0 (OnWeaponEvent's scale)
     pub under: Option<(crate::shotat::UnderK, f32, f32)>,
+    /// (lane aibody15) CSealCtrlAi::Tick's flee test: data_0064FE40 (the courage that makes the test the target's
+    /// range), data_00650060 (the threat's limit per courage), data_00650028 (m_targetThreat's DecayTick rate)
+    pub flee: Option<(f32, f32, f32)>,
     /// lane aistate2: data_0064FE60, the difficulty table (`float [8][8]`, by data_0066AFD8: column 0 the follow's,
     /// 1, 3 target_delay's scale, 4 visual_sens's, 5 SetAiAware's -1 delay, 7 the view range's)
     pub difficulty_table: Option<[[f32; 8]; 8]>,
@@ -134,6 +137,10 @@ impl Consts {
             courage: (|| {
                 let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
                 Some((f(0x0064_FE48)?, f(0x0065_0030)?))
+            })(),
+            flee: (|| {
+                let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
+                Some((f(0x0064_FE40)?, f(0x0065_0060)?, f(0x0065_0028)?))
             })(),
             under: (|| {
                 let f = |a: u32| zsealetc.at(a, 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
@@ -411,6 +418,11 @@ pub struct Ctl {
     pub view: Option<crate::sense::View>,
     /// m_courage (InitAiBrain's SetRange6F4(m_aiParams.courage); `None`: not set up)
     pub courage: Option<crate::aware::Decay>,
+    /// (lane aibody15) m_targetThreat (SensorTick's sides' threat its goal, DecayTick'd in Tick; LINEAR, the constructor's
+    /// zeros); `None` once a SensorTick's goal was not computed
+    pub target_threat: Option<crate::aware::Decay>,
+    /// (lane aibody15) m_aibit7 (fleeing: the flee test set it)
+    pub fleeing: bool,
     /// lane aibody11: m_underfire (the CAiDecay at 0x718: the constructor's and InitAiBrain's zeros), m_724 (the last
     /// alert's GetTargetPosW) and m_730 (its id; None the invalid id) -- func_00572240's words
     pub underfire: crate::aware::Decay,
@@ -567,6 +579,8 @@ impl Default for Ctl {
             aware: Default::default(),
             ai_params: None,
             courage: None,
+            target_threat: Some(crate::aware::Decay::default()),
+            fleeing: false,
             underfire: Default::default(),
             m724: [0.0; 3],
             m730: None,
@@ -677,6 +691,47 @@ impl Ctl {
         }
     }
 
+    /// (lane aibody15) CSealCtrlAi::Tick's flee test (seal_ai.cpp 7647, offline: data_0045A0C1 is theNetwork's online
+    /// byte, 0): not a Navy SEAL, not already fleeing (m_aibit7), not team bit 0x4000000; with the courage parameter
+    /// data_0064FE40 the test is the own target held and its word at 0x68C (refused: not carried); else, the courage not
+    /// the fixed 42, `data_00650060 * m_courage <= m_targetThreat` with the band at 3 or more; then, the stack not busy
+    /// (a flee 15, surrender 6 or hostage 23 on it), m_aibit7 set -- the flee itself (m_3e4, m_3e0 and the states that read
+    /// the bit) is refused by name. `held`: TargetHeld (None: not known).
+    pub fn flee_test(&mut self, c: &Consts, navy: bool, team: u32, held: Option<bool>) -> Result<(), String> {
+        if navy || self.fleeing || team & 0x0400_0000 != 0 {
+            return Ok(());
+        }
+        let (fe40, lim_k, _) = c.flee.ok_or("the flee test's data (data_0064FE40, data_00650060) not read")?;
+        let (fixed42, _) = c.courage.ok_or("data_0064FE48 not read")?;
+        let p = self.ai_params.ok_or("the flee test: m_aiParams not read")?;
+        let range = self.courage.ok_or("the flee test: m_courage not set up (InitAiBrain)")?.value;
+        let fixed = fe40 == p.courage;
+        let go = if fixed {
+            if held.ok_or("the flee test: TargetHeld not known")? {
+                return Err("the flee test (the courage data_0064FE40's): the own target's word at 0x68C not carried".into());
+            }
+            false
+        } else if fixed42 != range {
+            let lim = lim_k * range;
+            if self.aware.band() >= 3 {
+                let threat = self.target_threat.ok_or("the flee test: m_targetThreat lost (a SensorTick's goal not computed)")?.value;
+                lim <= threat
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if go {
+            let busy = self.stack.as_ref().ok_or("the flee test: the state stack not computed")?.kinds.iter().any(|&k| k == 15 || k == 6 || k == 23);
+            if !busy {
+                self.fleeing = true;
+                return Err("CSealCtrlAi::Tick's flee test set m_aibit7: the flee (m_3e4, m_3e0 and the states reading the bit) not written".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Lane aistate: CSealCtrlAi::Tick's alertness part (after PreTick's StateTick read the band): m_awareTimer's
     /// SetAiAware(m_awarePending, 0, 0) when it runs out, DecayTick(&m_aware, m_aiParams.aware_decay, dT),
     /// Saturate01, and at the Tick's end `m_5c8 += dT`. `who`: SetAiAware's guards (asleep with bit 15, alive).
@@ -696,6 +751,10 @@ impl Ctl {
         self.aware.tick(who, p.aware_decay, dt, navyseal);
         if let (Some(k), Some((_, rate))) = (self.courage.as_mut(), c.courage) {
             k.tick(rate, dt);
+        }
+        // (lane aibody15) DecayTick(&m_targetThreat, data_00650028, dT)
+        if let (Some(t), Some((_, _, rate))) = (self.target_threat.as_mut(), c.flee) {
+            t.tick(rate, dt);
         }
         // (lane aibody11) DecayTick(&m_underfire, data_00650058, dT) -- m_visrange, m_audiofactor, m_dicipline and
         // m_targetThreat's between it and m_courage's are other words
@@ -2971,7 +3030,7 @@ mod ai6_tests {
     use super::*;
 
     fn consts() -> Consts {
-        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
+        Consts { glance: 0.0, cqb: None, neg: Neg::default(), script_waits: Some([0.0, 1.0, 1.0, 1.0, 1.0]), courage: Some((42.0, -0.2)), flee: None, under: Some((crate::shotat::UnderK { amount: 2.5, courage_k: 0.9, courage_fixed: 42.0, rate: -0.15 }, 1.5, 2.0)), difficulty_table: None, difficulty: 1, kinds: None, speed_lo: None, cell: 0.1 }
     }
 
     #[test]

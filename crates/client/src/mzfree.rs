@@ -1985,6 +1985,15 @@ impl Free {
             // m_5c = m_724 and CSealCtrl::PlayAiSound(13, 0.15, AIE_NONE) (Chance(0.15)'s draw; the sound not modelled, no
             // event for AIE_NONE); refused, SetAiAware(DIRECTION, &m_724, -1) and the words cleared. The m_cone_vec /
             // m_cone_dot it also writes are the view cone's, made again by the next UpdateViewCone (`view_cone_ai`).
+            // (lane aibody15) Tick's flee test (seal_ai.cpp 7647: before DoReaction and the push) -- TargetHeld from the own
+            // target's view, read only with the courage data_0064FE40
+            if k.refused.is_none() {
+                let held = target(i).ok().map(|v| v.valid && v.held);
+                let team = self.seals.get(i).map_or(0, loaded_team);
+                if let Err(e) = k.flee_test(&c, navy, team, held) {
+                    k.refused.get_or_insert(e);
+                }
+            }
             if k.refused.is_none() {
                 let r = (|| -> Result<(), String> {
                     let (_, push_at, _) = c.under.ok_or("CSealCtrlAi::Tick: the under-fire data (data_0064FDD8..) not read")?;

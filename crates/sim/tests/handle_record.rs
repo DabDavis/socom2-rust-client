@@ -42,6 +42,10 @@ impl World for W<'_> {
     fn target_gone(&self, _: f32) -> Result<bool, String> {
         Ok(self.gone)
     }
+    // (lane aibody15) the comrade's shot's own event: its place and draw do not move the answer (taken either way)
+    fn comrade(&self, _: u32) -> Result<handle::Comrade, String> {
+        Ok(handle::Comrade::NotSeal)
+    }
     fn rand(&mut self) -> i32 {
         self.draw
     }

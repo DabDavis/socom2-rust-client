@@ -231,6 +231,8 @@ impl Scene {
                 let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
                 Ok(b.part_w(vu0, "spinehi")?.0)
             };
+            // (lane aibody15) each body's m_1458 (HandleEvent's comrade's shot)
+            let haim = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).map(|s| s.aim);
             // (lane aibody14) the AI's EventTick on a copy of its controller (its alertness the pass's), the pass's rand
             macro_rules! event_tick {
                 ($j:expr) => {
@@ -241,7 +243,7 @@ impl Scene {
                         }
                         let mut rb = rnd.borrow_mut();
                         match (rb.as_mut(), self.aimaps.as_ref()) {
-                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot),
+                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot, &haim),
                             _ => {
                                 self.hear.lost.entry($j).or_insert_with(|| "hearing: the game's rand or the AI maps not read".into());
                             }
@@ -354,7 +356,7 @@ impl Scene {
                 let navy = team & 2 != 0;
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
                 let r = match far {
                     Some(far) => {
                         let view = k.view;
@@ -496,7 +498,7 @@ impl Scene {
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw };
+                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
                 let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
@@ -569,6 +571,21 @@ impl Scene {
                 for (j, a) in aws {
                     if let Some(Some(k)) = f.ctls.get_mut(j) {
                         k.aware = a;
+                    }
+                }
+                // (lane aibody15) SensorTick's m_targetThreat.m_goal on the controllers (lost for good once not computed)
+                if let Some(live) = self.tlive.as_mut() {
+                    for (j, g) in std::mem::take(&mut live.threat_goal) {
+                        if let Some(Some(k)) = f.ctls.get_mut(j) {
+                            match g {
+                                Ok(g) => {
+                                    if let Some(t) = k.target_threat.as_mut() {
+                                        t.goal = g;
+                                    }
+                                }
+                                Err(_) => k.target_threat = None,
+                            }
+                        }
                     }
                 }
                 // (lane ai22) AttackTick's TARGET pushes on the controllers (before the goal its cone wrote after them)

@@ -263,7 +263,7 @@ fn kinds() -> Option<(Option<[i32; 7]>, Option<f32>)> {
 
 fn run(lines: &[&str], o: &Opts, k: (Option<[i32; 7]>, Option<f32>)) -> Out {
     let mut out = Out::default();
-    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, under: None, difficulty_table: None, difficulty: 1, kinds: k.0, speed_lo: k.1, cell: 0.1 };
+    let c = aitask::Consts { glance: 0.0, cqb: None, neg: o.neg, script_waits: None, courage: None, flee: None, under: None, difficulty_table: None, difficulty: 1, kinds: k.0, speed_lo: k.1, cell: 0.1 };
     // lane aistate3: m_speed ours after a SETANIMSET, held to the SEAL's next p line
     let mut speed_due: BTreeMap<usize, (f32, String)> = BTreeMap::new();
     // lane aistate3: per SEAL, its stack before the P lines printed since the last C line, and the last P's after

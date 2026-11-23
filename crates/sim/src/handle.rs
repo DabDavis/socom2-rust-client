@@ -17,8 +17,8 @@
 //! - WEPHIT: an enemy's hit seen (CanSeePoint): func_00572240 (`shotat::take`), true;
 //! - WEPFIRE: an enemy's shot: the target gone past 1 s or the band below DIRECTION -- SetAiAware(DIRECTION) and the
 //!   AI's own event a copy of the shot's for RandBetween(1, 4) s --, the shooter's CTarget flagged 0x400, true; a
-//!   comrade's: the target gone past 3 s -- SetAiAware(DIRECTION) and the own event at the comrade's target (an AI's)
-//!   or its m_1458 (the player's: refused) --, true;
+//!   comrade's: the target gone past 3 s -- SetAiAware(DIRECTION) and, a SEAL's, the own event for RandBetween(0.3, 0.5) s
+//!   at the comrade's AI target (its m_67c valid) or its m_1458 (lane aibody15) --, true;
 //! - CORPSE: func_00558AE0 (unwritten: the corpse's state), SetAiAware(GENERAL), own event 1-2 s, true;
 //! - HELPME (a pass-by's call): a comrade's -- not busy, the target gone past 3 s: the near-missed entity made the
 //!   target and PURSUE pushed (refused) --, true; an enemy's false;
@@ -77,6 +77,22 @@ pub trait World {
     fn target_gone(&self, limit: f32) -> Result<bool, String>;
     /// the game's rand()
     fn rand(&mut self) -> i32;
+    /// (lane aibody15) a comrade's shot's owner (HandleEvent's AIE_WEPFIRE, seal_aievent.cpp): not a SEAL; a SEAL whose AI
+    /// holds a valid target (func_0060A850(m_67c)) -- that target entity's m_posW; else the SEAL's m_1458 (its aim point)
+    fn comrade(&self, owner: u32) -> Result<Comrade, String> {
+        let _ = owner;
+        Err("HandleEvent's comrade's shot: the comrade's target and aim point not given".into())
+    }
+}
+
+/// (lane aibody15) What HandleEvent's comrade's shot reads of the shooter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Comrade {
+    NotSeal,
+    /// its AI's own target valid: the target's m_posW
+    Target([f32; 3]),
+    /// a SEAL otherwise (the player, or an AI with no valid target): its m_1458
+    Aim([f32; 3]),
 }
 
 /// What a call did besides its answer, in order.
@@ -274,12 +290,16 @@ pub fn handle_event(ai: &Ai, ev: &Event, seen: bool, owner: Option<Owner>, _dist
                 fx.push(Fx::Flag400(ev.owner));
                 taken = true;
             } else {
+                // (lane aibody15) the target gone past 3 s: SetAiAware(DIRECTION), and for a SEAL's shot the own event a copy
+                // of the shot's for RandBetween(0.3, 0.5) s at the comrade's AI target's m_posW (its m_67c valid), else at the
+                // SEAL's m_1458
                 if w.target_gone(3.0)? {
-                    unwritten = Some(
-                        "HandleEvent's comrade's shot: SetAiAware(DIRECTION) and the own event at the comrade's AI target (its m_67c) or the \
-                         player's m_1458 -- not modelled"
-                            .into(),
-                    );
+                    let at = w.comrade(ev.owner)?;
+                    fx.push(Fx::Aware(crate::aware::DIRECTION));
+                    if let Comrade::Target(p) | Comrade::Aim(p) = at {
+                        let d = rand_between(0.3, 0.5, w);
+                        fx.push(Fx::Own { ty: ev.ty, pos: p, duration: d });
+                    }
                 }
                 taken = true;
             }

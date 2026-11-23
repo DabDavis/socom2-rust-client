@@ -40,6 +40,8 @@ pub(crate) struct Live {
     last: Option<std::collections::HashMap<u32, Vec<sim::tlist::Tgt>>>,
     /// lane sense4: by census place, the AIs whose sightings stopped being computable (sticky; see [`Live::ai_sight`])
     pub sight_lost: std::collections::BTreeMap<usize, String>,
+    /// (lane aibody15) m_targetThreat.m_goal as each AI's SensorTick last wrote it (`Err`: an input not computed)
+    pub threat_goal: std::collections::BTreeMap<usize, Result<f32, String>>,
     /// lane sense5: the census SEALs as this frame's update read them (the hearing's places)
     pub ins: Vec<SealIn>,
     /// (lane aibody2) the AIs' cone tests made live (an enemy within range) and how many perceived nothing
@@ -229,6 +231,9 @@ pub(crate) struct Side<'a> {
     pub top: Option<i32>,
     /// (lane aibody8) one raw draw of the game's rand (Rfloat's)
     pub draw: &'a mut dyn FnMut() -> Option<i32>,
+    /// (lane aibody15) the AI's stack holds AI_STATE_STUNRESPONSE (m_stateStack.m_10's bit 28: a friend's threat not
+    /// summed); None: the stack not known
+    pub stun: Option<bool>,
 }
 
 /// A census SEAL as the lists read it this frame.
@@ -537,8 +542,15 @@ impl Live {
         let list: Vec<sim::tlist::Tgt> = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census)).cloned()).unwrap_or_default();
         let mut res = Ok(());
         let (mut best, mut seen_best) = (None, 0.0f32);
+        // (lane aibody15) the sides' threats (m_targetThreat's goal): the enemies seen or heard (0x100, 0x400) and the
+        // friends (negative) while the AI is not stunned -- SideThreat of each, summed, not below 0
+        let (mut most, mut sum_e, mut ne, mut least, mut sum_f, mut nf) = (0.0f32, 0.0f32, 0i32, 0.0f32, 0.0f32, 0i32);
+        let mut threat_why: Option<String> = None;
         for tg in &list {
-            let Some(j) = self.census_of(tg.id) else { continue };
+            let Some(j) = self.census_of(tg.id) else {
+                threat_why.get_or_insert_with(|| format!("a target list entry ({}) not a census SEAL (SensorPerceivable, its worth)", tg.id));
+                continue;
+            };
             let Some(s) = self.ins.get(j) else { continue };
             // SensorPerceivable: a living SEAL (the turrets' lists' entries are the turrets': not reached here)
             if !s.alive {
@@ -552,9 +564,33 @@ impl Live {
                     break;
                 };
                 let threat = sim::seen::threat(tg.dist_sq, true, flags, tg.vec, fwd);
+                if !(threat < 0.0) && flags & (0x100 | 0x400) != 0 {
+                    ne += 1;
+                    sum_e += threat;
+                    if threat > most {
+                        most = threat;
+                    }
+                }
                 if !(threat < 0.0) && flags & 0x200 != 0 && threat >= seen_best {
                     seen_best = threat;
                     best = Some((j, tg.vec, tg.dist_sq));
+                }
+            } else {
+                let threat = sim::seen::threat(tg.dist_sq, false, flags, tg.vec, [0.0; 3]);
+                if threat < 0.0 {
+                    match side.stun {
+                        Some(false) => {
+                            sum_f += threat;
+                            nf += 1;
+                            if threat < least {
+                                least = threat;
+                            }
+                        }
+                        Some(true) => {}
+                        None => {
+                            threat_why.get_or_insert_with(|| "a friend's threat: the AI's stack (STUNRESPONSE) not known".into());
+                        }
+                    }
                 }
             }
             if self.slots.get(&k).is_none_or(|sl| sl.ray == 0) {
@@ -609,6 +645,22 @@ impl Live {
         if let Err(e) = &res {
             self.sight_lost.insert(census, e.clone());
         }
+        let side_threat = |most: f32, sum: f32, n: i32, other: i32| -> f32 {
+            let k = if other < n { n / (other + 1) + 1 } else { 1 };
+            let mut r = most * k as f32;
+            r += if n > 0 { sum / n as f32 } else { most };
+            r
+        };
+        let goal = match (&res, threat_why) {
+            (Err(e), _) => Err(e.clone()),
+            (_, Some(w)) => Err(w),
+            _ => {
+                let mut sum = side_threat(most, sum_e, ne, nf);
+                sum += side_threat(least, sum_f, nf, ne);
+                Ok(if sum < 0.0 { 0.0 } else { sum })
+            }
+        };
+        self.threat_goal.insert(census, goal);
         res
     }
 
