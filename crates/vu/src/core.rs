@@ -967,12 +967,13 @@ fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
 
 fn kick(mem: &[u32; MEMQ * 4], q: u32, kicks: &mut Vec<GifPacket>) {
     let n = kick_length(mem, q);
-    let data = (0..n)
-        .map(|k| {
-            let a = ((q + k) as usize & (MEMQ - 1)) * 4;
-            [mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]
-        })
-        .collect();
+    let (qs, _) = mem.as_chunks::<4>();
+    let q0 = q as usize & (MEMQ - 1);
+    let data = if q0 + n as usize <= MEMQ {
+        qs[q0..q0 + n as usize].to_vec()
+    } else {
+        (0..n).map(|k| qs[(q0 + k as usize) & (MEMQ - 1)]).collect()
+    };
     kicks.push(GifPacket { qw: q, data });
 }
 

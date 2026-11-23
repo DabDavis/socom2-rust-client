@@ -47,6 +47,12 @@ pub(super) fn run(tis: &[Ti], cx: &mut Ctx) -> i32 {
 fn qa(base: i32) -> usize {
     ((base & (MEMQ as i32 - 1)) * 4) as usize
 }
+/// `memw` by the dest's lane mask (the lanes not written keep their words: the same memory).
+#[inline(always)]
+fn memw_l(mem: &mut [u32; MEMQ * 4], a: usize, lanes: &[u32; 4], v: &[u32; 4]) {
+    let q: &mut [u32; 4] = (&mut mem[a..a + 4]).try_into().unwrap();
+    *q = sel4(lanes, *v, *q);
+}
 #[inline(always)]
 fn m4(m: &[u32; MEMQ * 4], a: usize) -> [u32; 4] {
     [m[a], m[a + 1], m[a + 2], m[a + 3]]
@@ -180,7 +186,7 @@ fn lq(cx: &mut Ctx, t: &Ti) {
 fn sq(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
     let v = cx.st.vf[t.m.b as usize & 31];
-    memw(cx.mem, a, t.m.e as u32, &v);
+    memw_l(cx.mem, a, &t.lanes, &v);
 }
 fn lqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     let base = cx.st.vi[t.m.a as usize & 15];
@@ -193,7 +199,7 @@ fn lqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
 fn sqi<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
     let base = cx.st.vi[t.m.a as usize & 15];
     let v = cx.st.vf[t.m.b as usize & 31];
-    memw(cx.mem, qa(base as i32), t.m.e as u32, &v);
+    memw_l(cx.mem, qa(base as i32), &t.lanes, &v);
     viw::<SAVE>(cx, t, t.m.a as usize, base.wrapping_add(1));
 }
 fn ilw<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
@@ -207,12 +213,12 @@ fn ilwr<const SAVE: bool>(cx: &mut Ctx, t: &Ti) {
 fn isw(cx: &mut Ctx, t: &Ti) {
     let a = qa(sx16(cx.st.vi[t.m.a as usize & 15]) + t.m.imm);
     let v = cx.st.vi[t.m.b as usize & 15] & 0xFFFF;
-    memw(cx.mem, a, t.m.e as u32, &[v; 4]);
+    memw_l(cx.mem, a, &t.lanes, &[v; 4]);
 }
 fn iswr(cx: &mut Ctx, t: &Ti) {
     let a = qa(cx.st.vi[t.m.a as usize & 15] as i32);
     let v = cx.st.vi[t.m.b as usize & 15] & 0xFFFF;
-    memw(cx.mem, a, t.m.e as u32, &[v; 4]);
+    memw_l(cx.mem, a, &t.lanes, &[v; 4]);
 }
 const I_ADDI: u8 = 0; // IADDIU, IADDI: is + imm into it
 const I_SUBI: u8 = 1;
