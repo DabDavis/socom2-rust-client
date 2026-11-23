@@ -1200,13 +1200,9 @@ impl GpuGs {
                 self.writeback(mem, i);
             }
         }
-        self.seen_fb_epoch = mem.fb_epoch;
-        // what the merge would find now is the write-backs themselves
-        for b in self.bufs.iter_mut() {
-            for e in b.blocks.iter_mut() {
-                e.1 = mem.blkgen[e.0 as usize];
-            }
-        }
+        // (lane vujit4) each write-back marks only its own buffer current (`writeback`): a buffer over another's
+        // memory (M51's bw-4 depth view) or one under a transfer not yet merged takes memory's blocks at the next
+        // merge, as on the lazy path -- marking every buffer current here left them stale
     }
 
     // ---- textures -----------------------------------------------------------------------------
