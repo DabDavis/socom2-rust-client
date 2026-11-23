@@ -1629,6 +1629,10 @@ impl Free {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
+                follow_covered_push(k, &mut self.follow, i, p, bits);
+                if let Some(e) = &k.refused {
+                    return Err(e.clone());
+                }
                 Ok(p)
             }
             None => Err(k.refused.clone().unwrap_or_default()),
@@ -1663,6 +1667,10 @@ impl Free {
                 {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
+                }
+                follow_covered_push(k, &mut self.follow, i, p, bits);
+                if let Some(e) = &k.refused {
+                    return Err(e.clone());
                 }
                 Ok(p)
             }
@@ -3504,6 +3512,37 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
     });
     if let Some(e) = err {
         k.refused.get_or_insert(e);
+    }
+}
+
+/// (lane aibody24) A TARGET or PURSUE push over a follow (Road4 behind Road3): CAiStateStack::Push's SIGNAL_2 to the
+/// follow -- func_005F6350(2)'s saves (the controller's m_stance and m_aibit2, as the mover keeps them, taken before the
+/// push's SetAiBit2(false)) into [`sim::aitask::Ctl::follow_covered`], then CAiSFollow::OnSignal(2)'s host part at once
+/// (`suspend_effects`: the path flag, the collision, bit 2), as the shot-at push's. Before this the saves stayed unset
+/// and the pop back to the follow refused (func_005F6350(3)'s saved stance). The push leaves no StanceRestore, so no
+/// draw is asked: one asked refuses. AB24_FOLLOW_SAVES=1 the control (the saves left unset).
+fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, pushed: bool, bits: Option<(i32, Option<bool>)>) {
+    if !pushed {
+        return;
+    }
+    // the pushed state's SIGNAL_0 own part ClearGoal(GOAL_NONE): the game's one m_goal, so the follow's walk point (its
+    // hide goal, kind 3: `Follower::goal`) goes too -- else a Navy SEAL's mode-4 frame finds the follow's point held
+    if let Some(fo) = follow.followers.get_mut(&i) {
+        fo.goal = None;
+    }
+    if std::env::var_os("AB24_FOLLOW_SAVES").is_some() {
+        return;
+    }
+    let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) else { return };
+    cv.stance = bits.map(|b| b.0);
+    cv.bit2 = bits.and_then(|b| b.1);
+    let mut drew = false;
+    suspend_effects(k, follow, i, &mut || {
+        drew = true;
+        0
+    });
+    if drew {
+        k.refused.get_or_insert("CAiSFollow::OnSignal(2) under a TARGET/PURSUE push: a draw asked (not the push's)".into());
     }
 }
 
