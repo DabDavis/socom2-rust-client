@@ -124,7 +124,7 @@ impl Gate {
 impl Drop for Gate {
     /// Under `VU_NATIVE_CHECK=1`, what this gate checked (stderr): the live run's hold, counted.
     fn drop(&mut self) {
-        if let Some(h) = &self.handlers {
+        if let Some(h) = self.handlers.as_ref().filter(|h| h.launches > 0) {
             eprintln!("[vu native] VU_NATIVE_HANDLERS: {}", h.summary());
         }
         if self.check && (self.stats.checked > 0 || !self.stats.refused.is_empty()) {

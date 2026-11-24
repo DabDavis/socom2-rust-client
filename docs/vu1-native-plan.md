@@ -353,7 +353,8 @@ for the dispatch loop, one native body serves all of them.
    OPMULA/OPMSUB, state carried between entries 2 and 4) and it speeds up the simulation, which
    is ~70% VU0. Held by sim's record tests (collide, rayframe, body, aibody, play, ladder_disc,
    probe_bodies, hitbox, sight, follow_tick, plan) plus a VU0 native-vs-oracle fuzz.
-3. **Lane N2, the VU1 clip path:** tag 2 (1006-1048), 76/78 (1049, 1058), and subroutines
+3. **Lane N2, the VU1 clip path** (done, lane vu1clip: README's row; note tag 4 is 1058, tag 78 is 1092):
+   tag 2 (1006-1048), 76/78 (1049, 1058), and subroutines
    1731, 1874, 1882, 1684 and 1510. That is 20-35% of mission pairs and 62% on the maps,
    including both unplannable starts and the subtlest timing (FMAND at 1900/1903, DIV before a
    branch at 1907/1914).

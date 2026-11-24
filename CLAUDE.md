@@ -449,6 +449,15 @@ that cannot fail will lie).
     pair's stall, the FMAC a FMAND sees, a branch's OLD VI reads, Q/P pending -- the interpreter's own timing
     facts) and cite the pairs; compute everything (`vf00 + x` is not `x` under DAZ) and write every register
     the pairs write. Native `RunResult`s carry no clocks (`cycle`, `t`, `steps` 0).
+  - (lane vu1clip) **The VU1 clip path is native** (`native/vu1/clip.rs`: tags 2/76, 4/78). Until a whole list is
+    native, hold a VU1 handler PER INVOCATION: `native::check_handlers` (the interpreter stepped with `Vu1::snaps`, each
+    native handler run from its jump-table entry's machine, compared at its exit, pairs included) --
+    `tests/native_handlers.rs` on the recordings, `VU_NATIVE_HANDLERS=1` live. Every handler counts its pairs exactly
+    (`Cx::steps`: the gate's runaway refusal and the comparison need it). Traps: a branch reading vi08 two writes back
+    (`analyzeBranchVI`) reads a value from BEFORE both, and a stall on the pair between (1686 on an ILW) changes which;
+    a delay slot restarts the history; a branch can sit in a `bal`'s delay slot (1767). The gate's list walk is a
+    conservative filter (handlers move the cursor: 1053/1096); the fuzz holds a native run the gate refused to the
+    interpreter. A recording's FIRST snapshot can precede the micro load (a-frontend): take the image by its hash.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

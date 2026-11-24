@@ -573,6 +573,25 @@ pipeline (104-112, 8-14, 16-22, 40-46, 6, the lit and local-light tags, the pc-0
 `--play` itself differs run to run (the SEALs' start places at frame 0, the post samples, PNGs from frame 60-180,
 also under `--pad-rec`), so a `--play` change is held by in-run checks, not by PNGs against master.
 
+**Lane vu1clip (N2): the VU1 clip path native** (`vu::native::vu1::clip`): tags 2/76 (triangles: 1006-1057, the
+clipper 1731-1873, the closer 1874, the edge clipper 1882-1956) and 4/78 (line strips: 1058-1100, 1684-1730, 1510-1567;
+the plan's "78 = 1058" is tag 4's, 78 is 1092). The facts the code encodes: the FMANDs read the FMAC four pairs back;
+the plane tests' branches read vi08 from before the two pairs making the plane's bit -- in the triangle clipper a
+buffer address, so all five planes are always clipped whatever 27.x says; in the line clipper the previous plane's bit
+(the first: vi08 as entered, the ILW stall; 1713 after 1711's delay slot: 8); 1767/1791 branch inside a `bal`'s delay
+slot; 76/78 reset the list cursor from a list word's `.y` and the last primitive ends the launch from inside the
+handler (`b 872`). Native launches count pairs exactly (a would-be interpreter runaway refuses). The hold is per
+handler, since no list is all-native yet: `Vu1::snaps` + `native::check_handlers` run each native handler from the
+interpreter's machine at its jump-table entry and compare its exit (registers, memory, kicks, where it left, pairs
+run); `tests/native_handlers.rs` (recordings: 9,738 launches, tag 2 9,738 / tag 76 1,449 invocations equal; no tag 4
+recorded), `VU_NATIVE_HANDLERS=1` live (the 34-map sweep at 4 yaws, 2 frames: 33 maps with launches, 11,974 launches,
+tag 2 10,930 / 76 65,076 / 4 1,034 / 78 3,350 equal), the clip fuzz (50,000 shaped batches: 45,134 whole launches
+native and equal, 4,810 runaway refusals each an interpreter runaway, per handler 2: 4,482 / 4: 3,714 / 76: 1,684 /
+78: 4,187), five planted faults caught. Cost (`vu --example clip_bench`: b-mission's 4,314 tag-2 batches with the list
+cut to the clip path, 17.2 M pairs; callgrind): interpreter 1,167 M instructions (68 a pair), native 192 M (11 a
+pair), 6.1x. **Next (N3)**: the common pipeline -- once every handler of a list is native, turn VU1's gate on in the
+pipeline (only `VU_NATIVE_CHECK`/`VU_NATIVE_HANDLERS` turn it on now); each handler must count its pairs exactly.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
