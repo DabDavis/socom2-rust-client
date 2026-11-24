@@ -56,8 +56,16 @@ def harness(rec):
 def run(name, rec, extra, binary, outdir):
     env, notes = harness(rec)
     env.update(dict(x.split("=", 1) for x in extra if "=" in x))
+    if "SOCOM_SEED" not in env:
+        # without it the viewer seeds from the wall clock: every run a different stream -- refuse, never default
+        return name, None, "no seed: the record has no [rand] seed line (made without PLAT_RAND_TRACE=1) and the list gives no SOCOM_SEED", notes
     full = dict(os.environ)
-    full.setdefault("SOCOM_ISO", str(ROOT.parent / "SCUS-97275 (1.02).iso"))
+    if "SOCOM_ISO" not in full:
+        # the disc beside the checkout or any directory above it (a lane worktree sits deeper: lanes/<lane>/rust)
+        iso = next((d / "SCUS-97275 (1.02).iso" for d in ROOT.parents if (d / "SCUS-97275 (1.02).iso").exists()), None)
+        if iso is None:
+            return name, None, "no disc: set SOCOM_ISO (none named SCUS-97275 (1.02).iso above the checkout)", notes
+        full["SOCOM_ISO"] = str(iso)
     full.update(env)
     js = outdir / f"{name}.json"
     log = outdir / f"{name}.log"
