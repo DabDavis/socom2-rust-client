@@ -3765,7 +3765,9 @@ fn main() {
                                 eprintln!("[padrec] frame {k}: SEAL {id} not a driven follower here");
                             }
                             Some((op, oq)) => {
-                                if k % 50 == 0 || k < 4 {
+                                // (lane aibody26) PADREC_EVERY=N: every Nth frame (50)
+                                let every = std::env::var("PADREC_EVERY").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(50).max(1);
+                                if k % every == 0 || k < 4 {
                                     let rp = f32s(&rp);
                                     let d = ((op[0] - rp[0]).powi(2) + (op[1] - rp[1]).powi(2) + (op[2] - rp[2]).powi(2)).sqrt();
                                     eprintln!("[padrec] frame {k}: SEAL {id} off the record's place by {d} (ours {op:?} rec {rp:?}; quat ours {oq:?} rec {:?})", f32s(&rq));
