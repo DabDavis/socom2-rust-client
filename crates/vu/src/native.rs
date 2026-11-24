@@ -30,7 +30,8 @@
 //! panics at the first difference with both states ([`Gate`]). `tests/native_replay.rs` holds the
 //! recorded launches and `tests/native_fuzz.rs` the game's own microcode on random inputs.
 
-use crate::core::{GifPacket, MEMQ, RunResult, Vu1, VuError, VuState};
+use crate::core::{GifPacket, MEMQ, RunResult, Snaps, Vu1, VuError, VuState};
+use std::collections::BTreeMap;
 
 pub mod vu0;
 pub mod vu1;
@@ -101,6 +102,9 @@ pub struct Stats {
 pub struct Gate {
     cached: Option<(u64, Result<Image, Refusal>)>,
     check: bool,
+    /// `VU_NATIVE_HANDLERS=1`: every VU1 launch at 873 runs on the interpreter pair by pair and each
+    /// native handler it dispatched is compared ([`check_handlers`]); a difference panics.
+    pub handlers: Option<HandlerTally>,
     pub stats: Stats,
 }
 
@@ -109,6 +113,9 @@ impl Gate {
         Gate {
             cached: None,
             check: std::env::var("VU_NATIVE_CHECK").is_ok_and(|v| v == "1"),
+            handlers: std::env::var("VU_NATIVE_HANDLERS")
+                .is_ok_and(|v| v == "1")
+                .then(HandlerTally::default),
             stats: Stats::default(),
         }
     }
@@ -117,6 +124,9 @@ impl Gate {
 impl Drop for Gate {
     /// Under `VU_NATIVE_CHECK=1`, what this gate checked (stderr): the live run's hold, counted.
     fn drop(&mut self) {
+        if let Some(h) = &self.handlers {
+            eprintln!("[vu native] VU_NATIVE_HANDLERS: {}", h.summary());
+        }
         if self.check && (self.stats.checked > 0 || !self.stats.refused.is_empty()) {
             eprintln!(
                 "[vu native] VU_NATIVE_CHECK: {} launches native and equal to the interpreter; refused {:?}",
@@ -177,6 +187,24 @@ fn gated(vu: &mut Vu1, gate: &mut Gate, pc: u32) -> Option<Result<RunResult, VuE
         Ok(i) => i,
         Err(why) => return refuse(gate, why),
     };
+    if img == Image::Vu1R0001
+        && pc == vu1::LOOP
+        && vu1::names_native(&vu.mem)
+        && let Some(t) = gate.handlers.as_mut()
+    {
+        let wrong = t.wrong();
+        let r = check_handlers(vu, pc, t);
+        if t.launches.is_power_of_two() || t.launches % 20_000 == 0 {
+            eprintln!("[vu native] VU_NATIVE_HANDLERS: {}", t.summary());
+        }
+        if t.wrong() != wrong {
+            panic!(
+                "VU_NATIVE_HANDLERS: a native handler differs from the interpreter: {}",
+                t.first.last().unwrap()
+            );
+        }
+        return Some(r);
+    }
     if let Err(why) = covers(img, &vu.state, &vu.mem, pc) {
         return refuse(gate, why);
     }
@@ -257,13 +285,24 @@ pub fn difference(
         return Some(format!("registers: {}", reg_diff(st_want, st)));
     }
     if let Some(k) = mem_want.iter().zip(mem).position(|(a, b)| a != b) {
-        return Some(format!("data memory first at word {k} (qw {}): {:#010x} (native {:#010x})", k / 4, mem_want[k], mem[k]));
+        return Some(format!(
+            "data memory first at word {k} (qw {}): {:#010x} (native {:#010x})",
+            k / 4,
+            mem_want[k],
+            mem[k]
+        ));
     }
     if w.kicks.len() != kicks.len() {
         return Some(format!("{} kicks (native {})", w.kicks.len(), kicks.len()));
     }
     if let Some(k) = w.kicks.iter().zip(kicks).position(|(a, b)| a != b) {
-        return Some(format!("kick {k}: at qw {} of {} qw (native at {} of {})", w.kicks[k].qw, w.kicks[k].data.len(), kicks[k].qw, kicks[k].data.len()));
+        return Some(format!(
+            "kick {k}: at qw {} of {} qw (native at {} of {})",
+            w.kicks[k].qw,
+            w.kicks[k].data.len(),
+            kicks[k].qw,
+            kicks[k].data.len()
+        ));
     }
     None
 }
@@ -339,7 +378,9 @@ pub fn load_mpg_chain(vu: &mut Vu1, chain: &[u8]) -> u32 {
                     0 => 256,
                     n => n,
                 };
-                let Some(b) = chain.get(p + 4..p + 4 + num as usize * 8) else { break };
+                let Some(b) = chain.get(p + 4..p + 4 + num as usize * 8) else {
+                    break;
+                };
                 let words: Vec<u32> = b.chunks(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
                 vu.load_micro((c & 0xFFFF) * 8, &words);
                 loaded += num;
@@ -354,3 +395,134 @@ pub fn load_mpg_chain(vu: &mut Vu1, chain: &[u8]) -> u32 {
 /// `vu0_CodeSegment` in r0001's FTSCore (the port's symbol): the address `load_mpg_chain` reads VU0's
 /// microcode from.
 pub const VU0_CODE: u32 = 0x3D7540;
+
+/// (lane vu1clip) What the per-handler comparison met, by jump-table target (`884 + tag`).
+#[derive(Clone, Debug, Default)]
+pub struct HandlerTally {
+    /// Invocations whose exit (registers, memory, kicks, where it left and the pairs run) was the
+    /// interpreter's.
+    pub equal: BTreeMap<u32, u64>,
+    /// Invocations that differed.
+    pub wrong_by: BTreeMap<u32, u64>,
+    /// Invocations not compared, by reason (a timing a snapshot cannot carry, a runaway, a native refusal).
+    pub unproven: BTreeMap<String, u64>,
+    /// The first differences, described.
+    pub first: Vec<String>,
+    /// Launches run.
+    pub launches: u64,
+}
+
+impl HandlerTally {
+    pub fn wrong(&self) -> u64 {
+        self.wrong_by.values().sum()
+    }
+    pub fn summary(&self) -> String {
+        let name = |t: &u32| format!("tag {}", *t as i32 - vu1::TABLE as i32);
+        let eq: Vec<String> = self.equal.iter().map(|(t, n)| format!("{} {n}", name(t))).collect();
+        let wr: Vec<String> = self.wrong_by.iter().map(|(t, n)| format!("{} {n}", name(t))).collect();
+        format!(
+            "{} launches; handler invocations equal: [{}]; wrong: [{}]; not compared: {:?}",
+            self.launches,
+            eq.join(", "),
+            wr.join(", "),
+            self.unproven
+        )
+    }
+}
+
+/// (lane vu1clip) A VU1 launch on the interpreter, pair by pair, with every native handler it dispatches
+/// compared: the machine snapshotted at the handler's jump-table entry is run through the native handler
+/// ([`vu1::run_handler`]) and held to the interpreter's at the handler's exit (the next pass through 876,
+/// or the launch's end): every register, data memory, the kicks it made, where it left and the number of
+/// pairs it ran. The launch's result is the interpreter's (`vu` is left as the interpreter left it).
+/// Handlers entered with Q or P still in flight are not compared (the snapshot shows the old value).
+pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<RunResult, VuError> {
+    let mut at = vu1::native_targets();
+    at.push(876);
+    vu.snaps = Some(Snaps::at(&at));
+    let res = vu.run_interp(pc);
+    let snaps = vu.snaps.take().map(|s| s.taken).unwrap_or_default();
+    t.launches += 1;
+    let Ok(r) = &res else { return res };
+    for (i, e) in snaps.iter().enumerate() {
+        if e.pc == 876 {
+            continue;
+        }
+        let target = e.pc as u32;
+        let mut unproven = |why: &str| {
+            *t.unproven
+                .entry(format!("tag {}: {why}", target as i32 - vu1::TABLE as i32))
+                .or_default() += 1
+        };
+        if e.qp != 0 || e.pp != 0 {
+            unproven("Q or P in flight at entry");
+            continue;
+        }
+        let exit = snaps.get(i + 1);
+        if exit.is_none() && r.runaway {
+            unproven("the interpreter ran away");
+            continue;
+        }
+        if let Some(x) = exit
+            && (x.qp != 0 || x.pp != 0)
+        {
+            unproven("Q or P in flight at exit");
+            continue;
+        }
+        let (mut st, mut mem, mut kicks) = (e.state, e.mem.clone(), Vec::new());
+        let memr: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().unwrap();
+        let (got, steps) = vu1::run_handler(target, &mut st, memr, &mut kicks).expect("a native target");
+        let (want_next, want_st, want_mem, want_kicks, want_steps) = match exit {
+            Some(x) => (
+                vu1::Next::Loop,
+                &x.state,
+                &x.mem[..],
+                &r.kicks[e.kicks..x.kicks],
+                x.steps as u64 - e.steps as u64,
+            ),
+            None => (
+                vu1::Next::End(r.end_pc),
+                &vu.state,
+                &vu.mem[..],
+                &r.kicks[e.kicks..],
+                r.steps as u64 - e.steps as u64,
+            ),
+        };
+        let bad = match got {
+            Err(why) => {
+                unproven(&format!("native refused {why:?}"));
+                continue;
+            }
+            Ok(n) if n != want_next => Some(format!("left by {n:?} (interpreter {want_next:?})")),
+            Ok(_) if st != *want_st => Some(format!("registers: {}", reg_diff(want_st, &st))),
+            Ok(_) if mem[..] != *want_mem => {
+                let k = want_mem.iter().zip(&mem).position(|(a, b)| a != b).unwrap();
+                Some(format!(
+                    "data memory first at qw {} word {}: {:#010x} (native {:#010x})",
+                    k / 4,
+                    k % 4,
+                    want_mem[k],
+                    mem[k]
+                ))
+            }
+            Ok(_) if kicks[..] != *want_kicks => Some(format!("kicks: {} (interpreter {})", kicks.len(), want_kicks.len())),
+            Ok(_) if steps != want_steps => Some(format!("pairs run {steps} (interpreter {want_steps})")),
+            Ok(_) => None,
+        };
+        match bad {
+            None => *t.equal.entry(target).or_default() += 1,
+            Some(b) => {
+                *t.wrong_by.entry(target).or_default() += 1;
+                if t.first.len() < 8 {
+                    t.first.push(format!(
+                        "tag {} at launch step {}: {b}\n    entry {}",
+                        target as i32 - vu1::TABLE as i32,
+                        e.steps,
+                        show(&e.state)
+                    ));
+                }
+            }
+        }
+    }
+    res
+}

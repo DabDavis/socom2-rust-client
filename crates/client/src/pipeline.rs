@@ -764,7 +764,13 @@ impl Pipeline {
     /// true)`: the clear colour still the image's, black).
     pub fn new(ovl: &Overlays) -> Result<Pipeline, String> {
         let mut gs = Gs::new();
-        let (vif, vu) = vu1init::start(ovl, &mut vu::NoHost).map_err(|e| format!("VU1's start-up: {e:?}"))?;
+        let (vif, mut vu) = vu1init::start(ovl, &mut vu::NoHost).map_err(|e| format!("VU1's start-up: {e:?}"))?;
+        // (lane vu1clip) VU1's native gate, for the checks only so far (no recorded or live list is all native
+        // handlers yet): VU_NATIVE_CHECK=1 (whole native launches beside the interpreter) and
+        // VU_NATIVE_HANDLERS=1 (each native handler a launch dispatches, beside the interpreter)
+        if ["VU_NATIVE_CHECK", "VU_NATIVE_HANDLERS"].iter().any(|v| std::env::var(v).is_ok_and(|x| x == "1")) {
+            vu.set_native(true);
+        }
         let zvid = ZVid::new(ovl).ok_or("zVid's packets are not in the image")?;
         gs.gif_feed(3, &zvid.init_packet());
         let mut p = Pipeline {

@@ -30,21 +30,14 @@ fn vu0_native_runs_as_the_interpreter() {
     let t = vu0_fuzz(&mut vu, count(), 0x005E_ED0F_7E57, Some(&mut cov));
     t.print("VU0 native fuzz");
     // the pairs no launch reached (NOP/NOP pairs included): the paths the fuzz leaves unheld
-    let none: Vec<usize> = (0..418).filter(|&p| cov[p] == 0 && vu.micro[p * 2..p * 2 + 2] != [0x8000_033C, 0x2FF]).collect();
-    println!("VU0 pairs the interpreter ran: {} of 418; not reached (NOP/NOP left out): {none:?}", cov[..418].iter().filter(|&&c| c > 0).count());
+    let none: Vec<usize> = (0..418)
+        .filter(|&p| cov[p] == 0 && vu.micro[p * 2..p * 2 + 2] != [0x8000_033C, 0x2FF])
+        .collect();
+    println!(
+        "VU0 pairs the interpreter ran: {} of 418; not reached (NOP/NOP left out): {none:?}",
+        cov[..418].iter().filter(|&&c| c > 0).count()
+    );
     assert_eq!(t.wrong, 0);
-}
-
-fn vu1_image() -> Option<Vec<u32>> {
-    let dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/socom-vu"))?;
-    let f = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "vu1rec"))?;
-    let bytes = std::fs::read(f).ok()?;
-    for r in vu::rec::Reader::new(&bytes).ok()? {
-        if let Ok(vu::rec::Record::Snap(s)) = r {
-            return Some(s.micro);
-        }
-    }
-    None
 }
 
 #[test]
@@ -69,9 +62,14 @@ fn vu1_native_runs_as_the_interpreter() {
         // out-of-table values among them) -- the native set so far is the end command
         let n = rng.below(3);
         for k in 0..n {
+            // the clip path's tags rarely here: on random memory their counts run to tens of thousands
+            // (`vu1_clip_path_runs_as_the_interpreter` drives them with shaped data)
             let tag = match rng.below(4) {
                 0 => rng.next() & 0xFFFF,
-                _ => 2 * rng.below(61),
+                _ => match 2 * rng.below(61) {
+                    2 | 4 | 76 | 78 if rng.below(16) != 0 => 66,
+                    t => t,
+                },
             };
             vu.mem[(340 + k as usize) * 4] = tag;
         }
@@ -86,6 +84,40 @@ fn vu1_native_runs_as_the_interpreter() {
     t.print("VU1 native fuzz");
     assert_eq!(t.wrong, 0);
     assert!(t.native.get(&873).copied().unwrap_or(0) > 0, "no native VU1 launch was met");
+}
+
+/// (lane vu1clip) The clip path (tags 2/76, 4/78 and their subroutines) on shaped batches
+/// ([`clip_scene`]): triangles and line strips straddling, inside and outside each plane, degenerate ones,
+/// random plane bits and raw float patterns. Each launch whole (native against the interpreter, a native
+/// runaway refusal held to the interpreter's runaway), and every handler invocation in it compared alone
+/// ([`native::check_handlers`]). `VU_NATIVE_FUZZ_N` launches (default 50,000).
+#[test]
+fn vu1_clip_path_runs_as_the_interpreter() {
+    let Some(micro) = vu1_image() else {
+        println!("SKIP: no VU1 recording for the image");
+        return;
+    };
+    let mut vu = Vu1::new();
+    vu.micro.copy_from_slice(&micro);
+    vu.code_changed();
+    let mut cov = vec![0u64; 2048];
+    let n = count();
+    let (t, h) = vu1_clip_fuzz(&mut vu, n, 0x0C11_9A7E, Some(&mut cov));
+    t.print("VU1 clip-path fuzz (whole launches)");
+    println!("VU1 clip-path fuzz (each handler): {}", h.summary());
+    for f in &h.first {
+        println!("  WRONG {f}");
+    }
+    let ranges = [(886u32, 889u32), (960, 963), (1006, 1100), (1510, 1567), (1684, 1956)];
+    let none: Vec<u32> = ranges
+        .iter()
+        .flat_map(|&(a, b)| a..=b)
+        .filter(|&p| cov[p as usize] == 0 && vu.micro[p as usize * 2..p as usize * 2 + 2] != [0x8000_033C, 0x2FF])
+        .collect();
+    println!("clip-path pairs not reached (NOP/NOP left out): {none:?}");
+    assert_eq!(t.wrong, 0);
+    assert_eq!(h.wrong(), 0);
+    assert!(t.native.get(&873).copied().unwrap_or(0) > n / 2, "too few native launches");
 }
 
 /// The gate in [`Vu1::run`]: a VU0 image with native on runs native where it can and refuses the rest by
@@ -111,5 +143,8 @@ fn the_gate_refuses_another_image() {
     vu.load_micro(300 * 8, &[w ^ 1]);
     let _ = vu.run(2);
     let s = vu.native_stats().unwrap();
-    assert!(s.refused.keys().any(|r| matches!(r, Refusal::Image(_))), "a changed image must refuse: {s:?}");
+    assert!(
+        s.refused.keys().any(|r| matches!(r, Refusal::Image(_))),
+        "a changed image must refuse: {s:?}"
+    );
 }

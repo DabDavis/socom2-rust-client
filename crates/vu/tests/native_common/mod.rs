@@ -55,7 +55,10 @@ pub fn state(rng: &mut Rng) -> VuState {
 }
 
 pub fn count() -> u64 {
-    std::env::var("VU_NATIVE_FUZZ_N").ok().and_then(|s| s.parse().ok()).unwrap_or(50_000)
+    std::env::var("VU_NATIVE_FUZZ_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50_000)
 }
 
 #[derive(Default)]
@@ -87,7 +90,11 @@ pub fn both(vu: &mut Vu1, img: Image, pc: u32, t: &mut Tally) {
     let n = native::launch(img, &mut st, &mut mem, pc, &mut kicks);
     // the interpreter runs what the gate passes (a refused random list can run it away for millions of
     // pairs, packets piling up); a refused launch is held to refuse natively too
-    let want = if gate.is_ok() { vu.run_interp(pc) } else { Err(vu::VuError::BadOp { pc, low: 0, up: 0 }) };
+    let want = if gate.is_ok() {
+        vu.run_interp(pc)
+    } else {
+        Err(vu::VuError::BadOp { pc, low: 0, up: 0 })
+    };
     match (gate, n) {
         (Err(g), Err(_)) => {
             let k = match g {
@@ -96,13 +103,39 @@ pub fn both(vu: &mut Vu1, img: Image, pc: u32, t: &mut Tally) {
             };
             *t.refused.entry(k).or_default() += 1
         }
-        (Err(g), Ok(_)) => {
-            t.wrong += 1;
-            if t.first.len() < 8 {
-                t.first.push(format!("pc {pc}: the gate refused ({g:?}) but the launch ran"));
+        (Err(g), Ok(end)) => {
+            // the gate's pre-scan walks the list linearly, the clip path's handlers jump the cursor back
+            // (1053, 1096) or end the launch (1056, 1099) before the list's end: a refusal is
+            // conservative, never a licence -- a native run it would have refused must still be the
+            // interpreter's (run now, to the native code's own step bound)
+            let limit = vu.step_limit;
+            vu.step_limit = vu::core::MAX_STEPS;
+            let want = vu.run_interp(pc);
+            vu.step_limit = limit;
+            *t.refused
+                .entry(format!(
+                    "gate refused ({}), native ran",
+                    if matches!(g, Refusal::Handler { .. }) { "Handler" } else { "other" }
+                ))
+                .or_default() += 1;
+            if let Some(d) = native::difference(&want, &vu.state, &vu.mem, end, &kicks, &st, &mem) {
+                t.wrong += 1;
+                if t.first.len() < 8 {
+                    t.first
+                        .push(format!("pc {pc}: (the gate refused) {d}\n    start {}", native::show(&st0)));
+                }
             }
         }
-        (Ok(()), Err(why)) => *t.refused.entry(format!("mid-launch {why:?}")).or_default() += 1,
+        (Ok(()), Err(why)) => {
+            // a native runaway refusal is held to the interpreter's runaway (the pairs counted exactly)
+            if why == Refusal::Runaway && !matches!(want, Ok(ref w) if w.runaway) {
+                t.wrong += 1;
+                if t.first.len() < 8 {
+                    t.first.push(format!("pc {pc}: native refused as a runaway, the interpreter ended"));
+                }
+            }
+            *t.refused.entry(format!("mid-launch {why:?}")).or_default() += 1
+        }
         (Ok(()), Ok(end)) => {
             *t.native.entry(pc).or_default() += 1;
             if let Some(d) = native::difference(&want, &vu.state, &vu.mem, end, &kicks, &st, &mem) {
@@ -124,7 +157,6 @@ pub fn vu0_image() -> Option<Vu1> {
     native::load_mpg_chain(&mut vu, ovl.ftscore.at(native::VU0_CODE, 16 + qwc as usize * 16)?);
     Some(vu)
 }
-
 
 /// `n` VU0 launches at every stub-table entry from random starts (and the polygon's entry-2-then-4 sequence),
 /// native against the interpreter. With `cov`, the interpreter's per-pair coverage is summed there.
@@ -168,4 +200,178 @@ pub fn vu0_fuzz(vu: &mut Vu1, n: u64, seed: u64, cov: Option<&mut Vec<u64>>) -> 
         }
     }
     t
+}
+
+/// The recordings' VU1 micro image (`~/.cache/socom-vu`), if any: the first snapshot or MICRO record whose
+/// micro memory is r0001's image (a recording's first snapshot can precede the image's load).
+pub fn vu1_image() -> Option<Vec<u32>> {
+    let dir = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/socom-vu"))?;
+    let mut fs: Vec<_> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "vu1rec"))
+        .collect();
+    fs.sort();
+    for f in fs {
+        let bytes = std::fs::read(f).ok()?;
+        for r in vu::rec::Reader::new(&bytes).ok()? {
+            let m = match r {
+                Ok(vu::rec::Record::Snap(s)) => s.micro,
+                Ok(vu::rec::Record::Micro(m)) => m,
+                _ => continue,
+            };
+            if native::image(&m) == Ok(Image::Vu1R0001) {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// A float near the clip volume (-2..2), with the patterns that bite now and then: exact zeros of either
+/// sign, denormals, exponent 255, a value repeated (a vertex on a plane, a zero-length edge).
+pub fn coord(rng: &mut Rng) -> u32 {
+    match rng.below(24) {
+        0 => 0,
+        1 => 0x8000_0000,
+        2 => rng.next() & 0x807F_FFFF,
+        3 => rng.next() | 0x7F80_0000,
+        4 => rng.f(),
+        _ => ((rng.below(4001) as f32 - 2000.0) / 1000.0).to_bits(),
+    }
+}
+
+/// (lane vu1clip) A clip-path batch in VU1 memory, shaped as `CVisual::VuBatchProgram`'s: the list at qw 340
+/// (`kind` 0: tag 2, 76, 66 -- the triangles; 1: tag 4, 78, 66 -- the lines; their `.y` words the index after
+/// the batch's command, as VuCommand writes the count, now and then another index of the list), the batch at vi01 = TOP (its GIF tag, the line
+/// count at +1.x, the triangle list's offset and count at +2.xw, vertices from +4, three quadwords each),
+/// the planes' bits at 27.x, their points at 30/31 and normals at 32-36, a GIF tag at 423, and the matrix
+/// vf13-16. Counts are small, now and then 0 (the 16-bit wrap: tens of thousands of primitives -- a
+/// runaway the native code must refuse) or large.
+/// Whether the batch is bounded (its count neither wraps nor is redirected): the per-handler check's
+/// snapshots are taken only then.
+pub fn clip_scene(rng: &mut Rng, vu: &mut Vu1, kind: u32) -> bool {
+    vu.state = state(rng);
+    for r in 13..17 {
+        for c in 0..4 {
+            vu.state.vf[r][c] = coord(rng);
+        }
+    }
+    // vi08 as the command before left it: the line clipper's first plane test reads it (0 skips the plane)
+    if rng.below(2) == 0 {
+        vu.state.vi[8] = [0, 0, 4, 32][rng.below(4) as usize];
+    }
+    let top = 480 + rng.below(200);
+    vu.state.top = top;
+    for w in vu.mem.iter_mut() {
+        *w = if rng.below(8) == 0 { rng.next() } else { rng.f() };
+    }
+    let m = &mut vu.mem;
+    let q = |k: u32| (k as usize & 1023) * 4;
+    let count = |rng: &mut Rng| match rng.below(64) {
+        0 => 0,
+        1 => 20 + rng.below(40),
+        _ => 1 + rng.below(6),
+    };
+    // the list
+    let tags = if kind == 0 { [2, 76, 66] } else { [4, 78, 66] };
+    let mut bounded = true;
+    for (k, t) in tags.into_iter().enumerate() {
+        m[q(340 + k as u32)] = t;
+        // the cursor's reset word: now and then another of the list's commands (the batch again, the
+        // continuation, the end command at 343) -- never a random index: random memory dispatched as
+        // commands runs the other handlers away, kicking megabytes
+        m[q(340 + k as u32) + 1] = if rng.below(32) == 0 {
+            bounded = false;
+            rng.below(4)
+        } else {
+            1
+        };
+    }
+    m[q(343)] = 66;
+    // the planes
+    m[q(27)] = if rng.below(4) == 0 { rng.next() } else { rng.below(64) };
+    for p in 30..37 {
+        for c in 0..4 {
+            m[q(p) + c] = coord(rng);
+        }
+    }
+    // a GIF tag for 423's kick: a few registers' worth with EOP
+    m[q(423)] = 0x8000 | rng.below(4);
+    m[q(423) + 1] = (1 << 28) | (rng.below(3) << 26);
+    // the batch
+    let nvert = 1 + rng.below(24);
+    let base = top + 4;
+    for v in 0..nvert {
+        for k in 0..3 {
+            for c in 0..4 {
+                m[q(base + 3 * v + k) + c] = if k == 0 && c == 3 && rng.below(2) == 0 {
+                    0x3F80_0000
+                } else {
+                    coord(rng)
+                };
+            }
+        }
+        // a vertex now and then a copy of the one before (a degenerate edge)
+        if v > 0 && rng.below(10) == 0 {
+            for k in 0..12 {
+                m[q(base + 3 * v) + k] = m[q(base + 3 * v - 3) + k];
+            }
+        }
+    }
+    let ntri = count(rng);
+    let off = 4 + 3 * nvert + rng.below(4);
+    m[q(top + 2)] = off;
+    m[q(top + 2) + 3] = ntri;
+    m[q(top + 1)] = count(rng) | (rng.below(2) << 15);
+    // a strip of one segment wraps (vi12 = count - 1, decremented again after the segment)
+    let nline = m[q(top + 1)] & 0x7FFF;
+    bounded &= if kind == 0 { ntri != 0 } else { nline >= 2 };
+    for t in 0..ntri.min(64) {
+        let r = q(top + off + 2 * t);
+        for c in 0..3 {
+            m[r + c] = 3 * rng.below(nvert);
+        }
+        m[r + 3] = match rng.below(8) {
+            0 => rng.next() & 0xFFFF,
+            1 => 2,
+            _ => 1 | (rng.below(2) << 1),
+        };
+    }
+    bounded
+}
+
+/// (lane vu1clip) `n` clip-path launches ([`clip_scene`], triangles and lines alternately), each whole both
+/// ways ([`both`]) and, for a fifth of the bounded ones, each handler alone ([`native::check_handlers`]);
+/// with `cov`, the interpreter's per-pair coverage of those summed there.
+pub fn vu1_clip_fuzz(vu: &mut Vu1, n: u64, seed: u64, mut cov: Option<&mut Vec<u64>>) -> (Tally, native::HandlerTally) {
+    vu.step_limit = vu::core::MAX_STEPS;
+    vu.coverage = None;
+    let mut rng = Rng(seed);
+    let mut t = Tally::default();
+    let mut h = native::HandlerTally::default();
+    for k in 0..n {
+        let bounded = clip_scene(&mut rng, vu, (k % 2) as u32);
+        if std::env::var_os("VU_FUZZ_TRACE").is_some() {
+            eprintln!("clip fuzz launch {k} bounded {bounded}");
+        }
+        let (st0, mem0) = (vu.state, vu.mem.clone());
+        both(vu, Image::Vu1R0001, 873, &mut t);
+        if bounded && k % 5 == 0 {
+            vu.state = st0;
+            vu.mem.copy_from_slice(&mem0);
+            let _ = native::check_handlers(vu, 873, &mut h);
+            if let Some(c) = cov.as_deref_mut() {
+                vu.state = st0;
+                vu.mem.copy_from_slice(&mem0);
+                vu.coverage = Some(vec![0; 2048]);
+                let _ = vu.run_interp(873);
+                for (a, b) in c.iter_mut().zip(vu.coverage.take().unwrap()) {
+                    *a += b;
+                }
+            }
+        }
+    }
+    (t, h)
 }

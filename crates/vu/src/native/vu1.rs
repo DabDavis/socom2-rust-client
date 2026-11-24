@@ -6,13 +6,21 @@
 //!
 //! The cut-over (lane N0): a launch runs natively only when [`covers`] finds a native handler for every
 //! command its list names, up to the end command (tag 66), so a launch's timing is never split between
-//! the two engines. Native so far: the command loop (873-883) and the end command (tag 66: 950, `b 872`).
-//! The header (pc 0), the continuation at 1656 and every other handler refuse ([`Refusal::Entry`],
-//! [`Refusal::Handler`]) -- lanes N2-N4 add them. Held by `tests/native_fuzz.rs` (command lists of tag 66
-//! on random registers and memory, against the interpreter) and `tests/native_replay.rs`.
+//! the two engines. Native so far: the command loop (873-883), the end command (tag 66: 950, `b 872`) and
+//! (lane vu1clip, N2) the clip path, [`clip`]: tags 2/76 (triangles) and 4/78 (line strips) with their
+//! subroutines 1731/1874/1882 and 1684/1510. The header (pc 0), the continuation at 1656 and every other
+//! handler refuse ([`Refusal::Entry`], [`Refusal::Handler`]) -- lanes N3-N4 add them. Held by
+//! `tests/native_fuzz.rs`, `tests/native_plant.rs`, `tests/native_handlers.rs` (each handler on the
+//! recorded launches, alone: [`super::check_handlers`]) and `tests/native_replay.rs`.
+//!
+//! The pairs a launch runs are counted exactly (the interpreter's `steps`): a launch the interpreter would
+//! stop at [`MAX_STEPS`] refuses natively ([`Refusal::Runaway`]), and the per-handler comparison holds the
+//! count, so a handler that reaches the right state by another path still differs.
 
 use super::Refusal;
-use crate::core::{GifPacket, MEMQ, VuState};
+use crate::core::{GifPacket, MAX_STEPS, MEMQ, VuState};
+
+pub mod clip;
 
 /// The command loop's entry (MSCNT after the E bit at 872).
 pub const LOOP: u32 = 873;
@@ -30,28 +38,91 @@ const END: u32 = TABLE + 66;
 const MAX_COMMANDS: u32 = MEMQ as u32;
 
 /// What a handler leaves the loop to do.
-enum Next {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
     /// `b 876`: the next command.
-    #[allow(dead_code)]
     Loop,
     /// The launch ended at this pc (an E bit's delay slot).
     End(u32),
 }
 
-type Handler = fn(&mut VuState, &mut [u32; MEMQ * 4], &mut Vec<GifPacket>) -> Result<Next, Refusal>;
+/// A launch's machine as the handlers see it, and the pairs run so far: the interpreter's own count
+/// (`RunResult::steps`), kept exactly so that a launch the interpreter would stop as a runaway
+/// ([`MAX_STEPS`]) refuses here ([`Refusal::Runaway`]) and so the per-handler comparison can hold the
+/// path taken, not only the end state.
+pub struct Cx<'a> {
+    pub s: &'a mut VuState,
+    pub m: &'a mut [u32; MEMQ * 4],
+    pub k: &'a mut Vec<GifPacket>,
+    pub steps: u64,
+}
+
+type Handler = fn(&mut Cx) -> Result<Next, Refusal>;
 
 /// The native handler for a jump-table target (`884 + tag`, as `jr vi03` at 882 reaches it, masked to
 /// micro memory), if written.
 fn handler(target: u32) -> Option<Handler> {
     match target {
         END => Some(end),
+        clip::TAG2 => Some(clip::tag2),
+        clip::TAG76 => Some(clip::tag76),
+        clip::TAG4 => Some(clip::tag4),
+        clip::TAG78 => Some(clip::tag78),
         _ => None,
     }
 }
 
+/// The jump-table targets with a native handler (the end command's included).
+pub fn native_targets() -> Vec<u32> {
+    (0..61).map(|t| TABLE + 2 * t).filter(|&t| handler(t).is_some()).collect()
+}
+
+/// Whether the list at qw 340, walked as the dispatch walks it to the end command, names a command with a
+/// native handler other than the end command (the per-handler check's filter).
+pub fn names_native(mem: &[u32]) -> bool {
+    let mut vi14 = 0u32;
+    for _ in 0..MAX_COMMANDS {
+        let target = target_of(tag_at(mem, vi14));
+        vi14 = (vi14 + 1) & 0xFFFF;
+        if target == END {
+            return false;
+        }
+        if handler(target).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// One handler run from a mid-launch state at its jump-table entry (`884 + tag`, as the dispatch reaches
+/// it after 882's `jr vi03` and its delay slot) to where it leaves: `Next::Loop` at 876 (the pair not
+/// run), or the launch's end. The pairs it ran are returned beside. `None` for a target with no native
+/// handler. The per-handler comparison's entry (`native::check_handlers`).
+pub fn run_handler(
+    target: u32,
+    st: &mut VuState,
+    mem: &mut [u32; MEMQ * 4],
+    kicks: &mut Vec<GifPacket>,
+) -> Option<(Result<Next, Refusal>, u64)> {
+    let h = handler(target)?;
+    let _rtz = crate::float::hw::Rtz::new();
+    let mut cx = Cx {
+        s: st,
+        m: mem,
+        k: kicks,
+        steps: 0,
+    };
+    let r = h(&mut cx);
+    if let Ok(Next::End(pc)) = r {
+        cx.s.tpc = pc;
+    }
+    Some((r, cx.steps))
+}
+
 /// Tag 66: 950 `b 872`, its delay slot 951 (NOP/NOP), 872 the E bit (NOP/NOP) and its delay slot 873
 /// (NOP/NOP): nothing written; the run ends at 873.
-fn end(_st: &mut VuState, _mem: &mut [u32; MEMQ * 4], _k: &mut Vec<GifPacket>) -> Result<Next, Refusal> {
+fn end(cx: &mut Cx) -> Result<Next, Refusal> {
+    cx.steps += 4;
     Ok(Next::End(LOOP))
 }
 
@@ -69,10 +140,12 @@ fn target_of(tag: u32) -> u32 {
 
 /// Gate 2 for VU1: whether every routine a launch from `pc` needs is native. For the loop, the list from
 /// quadword 340 is walked as 876-882 walk it, each command's handler looked up, to the end command. The
-/// walk advances one quadword a command: exact while no native handler reads further quadwords of the
-/// list (a lane adding one that does must make the walk follow it, or a handler's argument word would be
-/// read as a tag -- never a wrong native run: an unknown target refuses here, and a mid-launch refusal
-/// runs the interpreter from the start).
+/// walk advances one quadword a command; the clip path's handlers move the cursor themselves (1053 and 1096
+/// reset it from a list word's `.y`, 1056 and 1099 end the launch before the end command), so the walk is a
+/// conservative filter, not the run's path: a list the game builds (`VuBatchProgram`: the reset word is the
+/// index after tag 2 or 4, inside the walked list) passes exactly when its commands are native; anything
+/// else the run meets that is not native refuses mid-launch, and a mid-launch refusal runs the interpreter
+/// from the start -- never a wrong native run.
 pub fn covers(_st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
     if pc != LOOP {
         return Err(Refusal::Entry { pc });
@@ -96,23 +169,37 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
     if pc != LOOP {
         return Err(Refusal::Entry { pc });
     }
+    let _rtz = crate::float::hw::Rtz::new();
+    let mut cx = Cx {
+        s: st,
+        m: mem,
+        k: kicks,
+        steps: 0,
+    };
     // 873 NOP/NOP (the delay slot an MSCNT resumes at); 874 xtop vi01; 875 iaddiu vi14, vi00, 0
-    st.vi[1] = st.top & 0xFFFF;
-    st.vi[14] = 0;
-    for _ in 0..MAX_COMMANDS {
+    cx.s.vi[1] = cx.s.top & 0xFFFF;
+    cx.s.vi[14] = 0;
+    cx.steps += 3;
+    // no count of commands bounds the loop (a clipped triangle's commands run once per triangle): the
+    // pairs do, every command costing at least ten
+    loop {
         // 876-883, the dispatch: no VI read here was written in the four pairs before a conditional
         // branch (jr is never delayed), so every value is the current one
-        let tag = tag_at(&*mem, st.vi[14]);
-        st.vi[5] = tag; // 876 ilw.x vi05, 340(vi14)
-        st.vi[4] = TABLE; // 877 iaddiu vi04, vi00, 884
-        st.vi[14] = (st.vi[14] + 1) & 0xFFFF; // 878 iaddiu vi14, vi14, 1
-        st.vi[3] = (tag + TABLE) & 0xFFFF; // 880 iadd vi03, vi05, vi04
+        let tag = tag_at(&*cx.m, cx.s.vi[14]);
+        cx.s.vi[5] = tag; // 876 ilw.x vi05, 340(vi14)
+        cx.s.vi[4] = TABLE; // 877 iaddiu vi04, vi00, 884
+        cx.s.vi[14] = (cx.s.vi[14] + 1) & 0xFFFF; // 878 iaddiu vi14, vi14, 1
+        cx.s.vi[3] = (tag + TABLE) & 0xFFFF; // 880 iadd vi03, vi05, vi04
         let target = target_of(tag); // 882 jr vi03 (883 NOP/NOP its delay slot)
+        cx.steps += 8;
         let h = handler(target).ok_or(Refusal::Handler { target })?;
-        match h(st, mem, kicks)? {
+        let next = h(&mut cx)?;
+        if cx.steps > MAX_STEPS as u64 {
+            return Err(Refusal::Runaway);
+        }
+        match next {
             Next::Loop => continue,
             Next::End(pc) => return Ok(pc),
         }
     }
-    Err(Refusal::Runaway)
 }

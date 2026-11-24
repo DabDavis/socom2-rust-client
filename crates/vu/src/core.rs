@@ -819,6 +819,11 @@ pub struct Vu1 {
     /// (lane vu1native) if set, a run goes pair by pair (the port's loop, no plans) and each pair's timing
     /// facts are appended here ([`TraceRow`]): `plan_dump`'s source. Slow; never on a product path.
     pub trace: Option<Vec<TraceRow>>,
+    /// (lane vu1clip) if set, a run goes pair by pair and, at each pair whose `pcs` entry is set, the state
+    /// BEFORE that pair runs is appended to `taken` ([`Snap`]): the per-handler comparison's source (a
+    /// native handler run from the snapshot at its entry, held to the snapshot at its exit). Slow; never on
+    /// a product path.
+    pub snaps: Option<Snaps>,
     /// (lane vu1native) bumped whenever micro memory changes through [`Vu1::load_micro`] or is declared
     /// changed ([`Vu1::code_changed`]): the native gate's cache key ([`crate::native`])
     micro_gen: u64,
@@ -826,6 +831,40 @@ pub struct Vu1 {
     pub(crate) native: Option<Box<crate::native::Gate>>,
     dec: Vec<Op>,
     plans: Plans,
+}
+
+/// (lane vu1clip) Where a run takes snapshots ([`Vu1::snaps`]) and the ones it took.
+#[derive(Clone, Debug)]
+pub struct Snaps {
+    /// A flag per pair (2048): snapshot before it runs.
+    pub pcs: Vec<bool>,
+    pub taken: Vec<Snap>,
+}
+
+impl Snaps {
+    pub fn at(pcs: &[u32]) -> Snaps {
+        let mut v = vec![false; MICROP];
+        for &p in pcs {
+            v[p as usize & (MICROP - 1)] = true;
+        }
+        Snaps { pcs: v, taken: Vec::new() }
+    }
+}
+
+/// (lane vu1clip) The machine before a pair ran, mid-launch: what a native handler starts from or must
+/// end at. The timing a snapshot cannot carry is recorded beside it: Q's and P's latencies left (a DIV in
+/// flight: `state.q` is still the old value).
+#[derive(Clone, Debug)]
+pub struct Snap {
+    pub pc: u16,
+    /// Pairs run so far in this launch.
+    pub steps: u32,
+    /// Kicks made so far in this launch.
+    pub kicks: usize,
+    pub qp: i32,
+    pub pp: i32,
+    pub state: VuState,
+    pub mem: Vec<u32>,
 }
 
 /// (lane vu1native) One pair as a traced run met it ([`Vu1::trace`]): the timing facts native code encodes.
@@ -1027,7 +1066,7 @@ fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
     }
 }
 
-fn kick(mem: &[u32; MEMQ * 4], q: u32, kicks: &mut Vec<GifPacket>) {
+pub(crate) fn kick(mem: &[u32; MEMQ * 4], q: u32, kicks: &mut Vec<GifPacket>) {
     let n = kick_length(mem, q);
     let (qs, _) = mem.as_chunks::<4>();
     let q0 = q as usize & (MEMQ - 1);
@@ -2626,6 +2665,7 @@ impl Vu1 {
             step_limit: MAX_STEPS,
             wlog: None,
             trace: None,
+            snaps: None,
             micro_gen: 0,
             native: None,
             dec: vec![Op::default(); MICROP],
@@ -2703,6 +2743,7 @@ impl Vu1 {
         if self.native.is_some()
             && self.coverage.is_none()
             && self.trace.is_none()
+            && self.snaps.is_none()
             && self.model == Model::default()
             && let Some(r) = crate::native::try_run(self, pc)
         {
@@ -2752,10 +2793,11 @@ impl Vu1 {
             dec,
             plans,
             trace,
+            snaps,
             ..
         } = self;
         // (lane vu1native) a traced run goes by pairs throughout: no plan, no block start taken
-        let stepping = trace.is_some();
+        let stepping = trace.is_some() || snaps.is_some();
         let max_steps = *step_limit;
         let mem: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().expect("data memory is 4096 words");
         let micro: &[u32; MICROP * 2] = micro.as_slice().try_into().expect("micro memory is 4096 words");
@@ -2967,6 +3009,19 @@ impl Vu1 {
                 let up = micro[p * 2 + 1];
                 let mut nxt = pc + 1;
                 let in_delay = in_delay_next;
+                if let Some(sn) = snaps.as_mut()
+                    && sn.pcs[p]
+                {
+                    sn.taken.push(Snap {
+                        pc: p as u16,
+                        steps,
+                        kicks: kicks.len(),
+                        qp: r.qp,
+                        pp: r.pp,
+                        state: *state,
+                        mem: mem.to_vec(),
+                    });
+                }
                 steps += 1;
                 if steps > max_steps {
                     runaway = true;

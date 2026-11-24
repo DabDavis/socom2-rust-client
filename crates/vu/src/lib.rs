@@ -28,5 +28,5 @@ pub mod rec;
 pub mod tables;
 pub mod vif;
 
-pub use crate::core::{GifPacket, Refusal, PlanInfo, RunResult, TraceRow, Track, Vu1, VuError, VuState, kick_length};
+pub use crate::core::{GifPacket, Refusal, PlanInfo, RunResult, Snap, Snaps, TraceRow, Track, Vu1, VuError, VuState, kick_length};
 pub use crate::vif::{NoHost, Vif1, VifHost};

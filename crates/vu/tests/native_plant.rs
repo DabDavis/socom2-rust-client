@@ -23,3 +23,30 @@ fn every_planted_fault_is_caught() {
     let t = vu0_fuzz(&mut vu, 20_000, 0x0123_4567_89AB, None);
     assert_eq!(t.wrong, 0, "the clean code after the plants");
 }
+
+/// (lane vu1clip) The clip path's planted faults (`vu::native::vu1::clip::PLANT`): the edge clipper's FMAND
+/// reading the wrong FMAC, the triangle clipper honouring 27.x's plane bits, the line clipper's first test
+/// reading vi08's new value, the branch-in-a-delay-slot skipping 1874's load, the end MAC one FMAC early --
+/// each must be caught by the clip-path fuzz (`native_fuzz.rs`).
+#[test]
+fn every_planted_clip_fault_is_caught() {
+    let Some(micro) = vu1_image() else {
+        println!("SKIP: no VU1 recording for the image");
+        return;
+    };
+    let mut vu = vu::Vu1::new();
+    vu.micro.copy_from_slice(&micro);
+    vu.code_changed();
+    for plant in 1..=5u8 {
+        vu::native::vu1::clip::PLANT.store(plant, Ordering::Relaxed);
+        let (t, h) = vu1_clip_fuzz(&mut vu, 2_000, 0x5EED_C11B, None);
+        println!(
+            "plant {plant}: {} of {:?} launches wrong; handlers wrong {:?}",
+            t.wrong, t.native, h.wrong_by
+        );
+        assert!(t.wrong > 0 && h.wrong() > 0, "planted clip fault {plant} not caught");
+    }
+    vu::native::vu1::clip::PLANT.store(0, Ordering::Relaxed);
+    let (t, h) = vu1_clip_fuzz(&mut vu, 2_000, 0x5EED_C11B, None);
+    assert_eq!(t.wrong + h.wrong(), 0, "the clean code after the plants");
+}
