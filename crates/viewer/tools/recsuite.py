@@ -113,6 +113,11 @@ def main():
             print(f"{n:<14} FAILED {said}")
             bad = True
             continue
+        if r["seal_frames"] == 0:
+            # made without SIM=2: no SEAL compared -- never counted as held
+            print(f"{n:<14} {r['frames']:>6}    n/a  NOT COMPARED: no [sim] S lines in the record (re-record it with SIM=2)")
+            bad = True
+            continue
         w, p = frame(r["first"]), frame(r["player_first"])
         b = base.get(n, {})
         bw, bp = b.get("world"), b.get("player")
