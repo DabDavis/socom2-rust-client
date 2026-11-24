@@ -116,6 +116,10 @@ struct Scene {
     /// (lane pplayer20) the video thread's brightness ring with no record (`live_post`): the sixteen samples
     /// (data_004A4560), the newest's place (data_004A45A0), the grid's phase (data_004B45D0, data_004B45D8)
     post_ring: ([f32; 16], i32, i32, i32),
+    /// (lane vu1native) the last frame's sample on its way from the GS thread: its ring slot, the answer
+    post_pending: Option<(i32, std::sync::mpsc::Receiver<f32>)>,
+    /// (lane vu1native) PP20_POST_VERIFY=1: the samples checked against the settled read so far
+    post_verified: u32,
     /// (lane pplayer17) `--pad-rec`: every SEAL ticks once a frame on the frame's dT (the port record's), not 1/60
     replay_dt: bool,
     /// (lane aibody7) the player's view as its PreTick reads it: the camera's matrix (its last SetMatrix: the previous
@@ -250,6 +254,8 @@ impl Scene {
             aimaps: None,
             sn4_dt: 0.0,
             post_ring: ([0.0; 16], 0, 0, 0),
+            post_pending: None,
+            post_verified: 0,
             replay_dt: false,
             pview: None,
             snooze_limits: None,
@@ -1461,6 +1467,14 @@ impl Scene {
     /// NOT bit-held: no record carries a live ring next to this side's frame; PP20_NO_POST=1 the control (none drawn).
     fn live_post(&mut self) {
         // (the GPU back end draws the passes too: its frame buffer as a texture, `tex_from_buffers`)
+        // the last frame's sample into its slot, before anything reads the ring
+        if let Some((slot, rx)) = self.post_pending.take() {
+            let br = rx.recv().expect("the GS thread's post sample");
+            if std::env::var("PP20_POST_LOG").is_ok_and(|v| v == "1") {
+                eprintln!("[pp20] post: last frame's sample {br}");
+            }
+            self.post_ring.0[slot as usize] = br;
+        }
         if std::env::var("PP20_NO_POST").is_ok_and(|v| v == "1") {
             return;
         }
@@ -1469,25 +1483,19 @@ impl Scene {
             m.effect.out[0] = 0;
             return;
         }
-        // the video thread's sample of this frame's world
-        self.pipe.settle();
-        self.gpu.lock().unwrap().sync(&mut self.pipe.gs.mem);
-        let (bp, mem) = (self.pipe.zvid.render_buf << 5, &self.pipe.gs.mem);
-        let (mut sum, mut weight) = ([0u32; 3], 0.0f32);
-        let mut px = |x: i32, y: i32| {
-            let c = mem.read_pixel(0, bp, 10, x & 0x7FF, y & 0x7FF);
-            weight += 256.0;
-            sum[0] += c & 0xFF;
-            sum[1] += (c >> 8) & 0xFF;
-            sum[2] += (c >> 16) & 0xFF;
-        };
-        let (ring, idx, ph_x, ph_y) = &mut self.post_ring;
+        // the video thread's sample of this frame's world: the grid's (or the cone's) pixels, chosen here, read
+        // on the GS thread after the frame's RenderWorld (`after_gs`, the stream's place a settle() reached) and
+        // collected at the next live_post, before its tick -- the first ring read that needs it. (lane vu1native:
+        // a settle() here restarted both pipeline threads every --play frame, serialising the simulation with
+        // the GS again, as CLAUDE.md warns, and VU1_REPORT saw only each frame's last VU1 thread.)
+        let mut pts: Vec<(i32, i32)> = Vec::new();
+        let (_, idx, ph_x, ph_y) = &mut self.post_ring;
         if m.effect.m_32 == 0 {
             let mut y = 1824 + *ph_y;
             while y < 2272 {
                 let mut x = 1728 + *ph_x;
                 while x < 2368 {
-                    px(x, y);
+                    pts.push((x, y));
                     x += 40;
                 }
                 y += 40;
@@ -1511,26 +1519,53 @@ impl Scene {
                 let mut ax = -lim;
                 while ax < lim {
                     let x = if ax < 0.0 { (hw * ax.cos()) as i32 } else { (640.0 - hw * ax.cos()) as i32 };
-                    px(x, y);
+                    pts.push((x, y));
                     ax += sx;
                 }
                 ay += sy;
             }
         }
-        let br = (0.4901f32 * sum[0] as f32 + 0.4657f32 * sum[1] as f32 + 0.0441f32 * sum[2] as f32) / weight;
+        let slot = *idx;
         // m_effect.Tick on the ring to the last frame (the target unset -- the level at or past m_4 with m_24 clear:
         // the stack's word in both builds -- refused: the colour's alpha held)
         let before = m.effect.out;
         let c0 = m.effect.color0;
         let dt = self.sn4_dt;
+        let (ring, idx, _, _) = &mut self.post_ring;
         if m.effect.tick_with(ring, *idx, dt, None, None).is_none() {
             m.effect.out = before;
         }
-        ring[*idx as usize] = br;
         *idx += 1;
         if *idx >= 16 {
             *idx = 0;
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (gpu, bp) = (self.gpu.clone(), self.pipe.zvid.render_buf << 5);
+        let verify = std::env::var("PP20_POST_VERIFY").is_ok_and(|v| v == "1");
+        let pts_v = if verify { pts.clone() } else { Vec::new() };
+        self.pipe.after_gs(Box::new(move |gs: &mut gs::Gs| {
+            gpu.lock().unwrap().sync(&mut gs.mem);
+            let _ = tx.send(post_sample(&gs.mem, bp, &pts));
+        }));
+        if verify {
+            // (lane vu1native) PP20_POST_VERIFY=1, the hold on the deferral: the old way -- settle, sync, read on this
+            // thread -- beside the GS thread's answer, at the same place in the stream; they must be equal
+            self.pipe.settle();
+            let got = rx.recv().expect("the GS thread's post sample");
+            self.gpu.lock().unwrap().sync(&mut self.pipe.gs.mem);
+            let want = post_sample(&self.pipe.gs.mem, bp, &pts_v);
+            assert_eq!(got.to_bits(), want.to_bits(), "PP20_POST_VERIFY: the deferred sample differs from the settled one");
+            self.post_verified += 1;
+            if self.post_verified % 100 == 0 {
+                eprintln!("[pp20] PP20_POST_VERIFY: {} samples equal to the settled read", self.post_verified);
+            }
+            let (tx, rx2) = std::sync::mpsc::channel();
+            let _ = tx.send(got);
+            self.post_pending = Some((slot, rx2));
+        } else {
+            self.post_pending = Some((slot, rx));
+        }
+        let br = f32::NAN; // this frame's sample arrives with the next frame (PP20_POST_LOG prints it there)
         if std::env::var("PP20_POST_LOG").is_ok_and(|v| v == "1") {
             eprintln!("[pp20] post: sample {br} kicked {before:08x?} next {:08x?} color0 {} {:08x} {:x}", m.effect.out, c0.m_0, c0.rgba, c0.reg);
         }
@@ -4872,4 +4907,19 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
         };
         el.run_app(&mut app).expect("the event loop");
     }
+}
+
+/// (lane pplayer20, moved by lane vu1native) The video thread's brightness sample: the render buffer's pixels at
+/// `pts` (PSMCT32, width 640: coordinates wrapped at 11 bits as the GS's), 0.4901 R + 0.4657 G + 0.0441 B over
+/// 256 a pixel.
+fn post_sample(mem: &gs::mem::LocalMem, bp: u32, pts: &[(i32, i32)]) -> f32 {
+    let (mut sum, mut weight) = ([0u32; 3], 0.0f32);
+    for &(x, y) in pts {
+        let c = mem.read_pixel(0, bp, 10, x & 0x7FF, y & 0x7FF);
+        weight += 256.0;
+        sum[0] += c & 0xFF;
+        sum[1] += (c >> 8) & 0xFF;
+        sum[2] += (c >> 16) & 0xFF;
+    }
+    (0.4901f32 * sum[0] as f32 + 0.4657f32 * sum[1] as f32 + 0.0441f32 * sum[2] as f32) / weight
 }

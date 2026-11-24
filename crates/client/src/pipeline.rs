@@ -263,7 +263,7 @@ enum VMsg {
 /// The VIF1/VU1 thread: where its work goes, the thread (which hands VIF1 and VU1 back when the channel closes).
 struct VuWorker {
     tx: std::sync::mpsc::Sender<VMsg>,
-    handle: std::thread::JoinHandle<AssertSend<(Vif1, Vu1)>>,
+    handle: std::thread::JoinHandle<AssertSend<(Vif1, Vu1, Option<VuProf>)>>,
 }
 
 /// The GS a frame's VIF1 output goes to: the pipeline's own, or the queue to the thread that
@@ -732,6 +732,10 @@ pub struct Pipeline {
     /// (lane vujit2) VIF1 and VU1 on a thread of their own too ([`Pipeline::set_vu_threaded`]), and that thread.
     vu_threaded: bool,
     vu_worker: Option<VuWorker>,
+    /// (lane vu1native) `VU1_REPORT`'s profile between VU1 threads: a thread ended by a `settle()` hands it back
+    /// and the next takes it on, so a report counts every frame however often the thread was restarted (it
+    /// was made afresh per thread: a frame that settled printed only its last spawn's launches).
+    vu_prof: Option<VuProf>,
     /// The archives' quadwords the VIF walk reads, kept across frames (`pkt::vif::Reads`: tied
     /// to one world; [`Pipeline::forget_reads`] if a world's archives are changed in place).
     reads: pkt::vif::Reads,
@@ -789,6 +793,7 @@ impl Pipeline {
             worker: None,
             vu_threaded: false,
             vu_worker: None,
+            vu_prof: None,
             reads: Default::default(),
             chars: CharState::default(),
             do_ui: false,
@@ -1080,25 +1085,27 @@ impl Pipeline {
             })
             .expect("the GS thread");
         if self.vu_threaded && !self.keep_kicks && self.kick_probe.is_none() {
-            let vv = AssertSend((std::mem::take(&mut self.vif), std::mem::replace(&mut self.vu, Vu1::new())));
+            let prof0 = self.vu_prof.take();
+            let vv = AssertSend((std::mem::take(&mut self.vif), std::mem::replace(&mut self.vu, Vu1::new()), prof0));
             let (vtx, vrx) = std::sync::mpsc::channel::<VMsg>();
             let gtx = tx.clone();
             let vh = std::thread::Builder::new()
                 .name("vu1".into())
                 .spawn(move || {
                     let vv = vv;
-                    let (mut vif, mut vu) = vv.0;
+                    let (mut vif, mut vu, prof0) = vv.0;
                     // (lane vujit4) on this thread micro memory changes only by VIF1's MPGs (load_micro)
                     vu.set_micro_trusted(true);
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
-                    let mut prof = VuProf::new();
-                    if prof.as_ref().is_some_and(|p| p.spec.is_some()) {
+                    // (lane vu1native) the profile the last thread handed back, else a new one
+                    let mut prof = prof0.or_else(VuProf::new);
+                    if prof.as_ref().is_some_and(|p| p.spec.is_some()) && vu.wlog.is_none() {
                         vu.wlog = Some(Vec::new());
                     }
                     // VU1_DUMP=path (with VU1_REPORT): micro memory and each pair's executions (the coverage
                     // run: block by block, not compiled) written at each report
                     let dump = std::env::var("VU1_DUMP").ok().filter(|_| prof.is_some());
-                    if dump.is_some() {
+                    if dump.is_some() && vu.coverage.is_none() {
                         vu.coverage = Some(vec![0; 2048]);
                     }
                     for m in vrx {
@@ -1137,7 +1144,7 @@ impl Pipeline {
                         }
                     }
                     vu.set_micro_trusted(false);
-                    AssertSend((vif, vu))
+                    AssertSend((vif, vu, prof))
                 })
                 .expect("the VU1 thread");
             self.vu_worker = Some(VuWorker { tx: vtx, handle: vh });
@@ -1160,7 +1167,7 @@ impl Pipeline {
         if let Some(v) = self.vu_worker.take() {
             drop(v.tx);
             let vv = v.handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
-            (self.vif, self.vu) = vv.0;
+            (self.vif, self.vu, self.vu_prof) = vv.0;
         }
         if let Some(w) = self.worker.take() {
             self.out = None;
