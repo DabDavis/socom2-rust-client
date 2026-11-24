@@ -552,6 +552,27 @@ follow_tick, plan) pass. **Next:** the interpreter per pair (~60
 instructions, a quarter of it the block loop: run_as's chain ~7, the Mop loop ~4.5, `Sig::take` 2-3% from the
 pair path) or a predictor for the few carried values before any worker pool.
 
+**Lane vu1native (N0, N1): the microprograms become native Rust, the interpreter their oracle** (the scope and
+order: `docs/vu1-native-plan.md`). N0: `vu::native` -- the API a hand-written microprogram keeps (VuState and
+data memory in; the end pc, the kicks and every register out, compared whole), its gates (the micro image's hash:
+r0001's VU1 and VU0 images, anything else refused; a routine for every part of the launch -- on VU1 the cut-over
+walks the command list and requires a native handler for each command to the end command; a mid-launch refusal
+reruns the interpreter from the start) and `VU_NATIVE_CHECK=1` (both engines, a panic at the first difference);
+`Vu1::trace` and `vu --example plan_dump` (each pair's stall, the FMAC a FMAND sees, a branch's OLD VI reads, Q/P
+pending); `tests/native_replay.rs` (every recorded launch offered: 0 native on VU1 yet), `native_fuzz.rs`. The
+§1.6 defect: the live post effect's per-frame `settle()` in `--play` (e88e756), now an `after_gs` read collected
+the next frame (`PP20_POST_VERIFY=1`: 599 samples equal to the settled read); VU1_REPORT keeps its profile across
+VU1-thread restarts (~2,500 launches, 3.2-4.6 M pairs a frame on M51). N1: all of VU0 native
+(`native/vu0.rs`): 1,000,000 fuzz launches and 8,990,996 live `--play` launches under the check equal, five
+planted faults caught; the sim record tests collide, rayframe, body, aibody, play, ladder_disc, probe_bodies,
+hitbox, sight, follow_tick and plan pass before and after (11 of 11), their output the same line for line (3,150 lines; two hash-map print orders aside); the collision
+26.94 G -> 7.73 G instructions (callgrind, s8-move-1). **Next (N2-N4)**: the VU1 clip path (tag 2, 76/78,
+1731/1874/1882/1684/1510: the clipper's branches read vi08's OLD value at 1749/1773/1797/1822), the common
+pipeline (104-112, 8-14, 16-22, 40-46, 6, the lit and local-light tags, the pc-0 header), then the rest
+(82/102/1656, the map passes, decals, the never-dispatched tags fuzz-held). **Not reproducible here**: master's
+`--play` itself differs run to run (the SEALs' start places at frame 0, the post samples, PNGs from frame 60-180,
+also under `--pad-rec`), so a `--play` change is held by in-run checks, not by PNGs against master.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
