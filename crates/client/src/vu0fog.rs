@@ -40,6 +40,10 @@ impl Vu0Fog {
                 _ => break,
             }
         }
+        // (lane vu1native) micro memory is written only above (load_micro); the fog routine runs as native Rust
+        // (vu::native::vu0's entry 0, held to the interpreter; VU_NATIVE_CHECK=1 runs both)
+        vu.set_micro_trusted(true);
+        vu.set_native(true);
         (loaded > 0).then_some(Vu0Fog { vu })
     }
 }

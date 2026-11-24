@@ -114,6 +114,18 @@ impl Gate {
     }
 }
 
+impl Drop for Gate {
+    /// Under `VU_NATIVE_CHECK=1`, what this gate checked (stderr): the live run's hold, counted.
+    fn drop(&mut self) {
+        if self.check && (self.stats.checked > 0 || !self.stats.refused.is_empty()) {
+            eprintln!(
+                "[vu native] VU_NATIVE_CHECK: {} launches native and equal to the interpreter; refused {:?}",
+                self.stats.checked, self.stats.refused
+            );
+        }
+    }
+}
+
 impl Default for Gate {
     fn default() -> Self {
         Self::new()

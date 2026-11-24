@@ -13,128 +13,11 @@
 //! `VU_NATIVE_FUZZ_N` launches per part (default 50,000);
 //! `cargo test --release -p vu --test native_fuzz -- --nocapture` for the counts.
 
-use std::collections::BTreeMap;
+use vu::Vu1;
 use vu::native::{self, Image, Refusal};
-use vu::{Vu1, VuState};
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        (self.0.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32
-    }
-    fn below(&mut self, n: u32) -> u32 {
-        self.next() % n
-    }
-    /// A float's bits: mostly ordinary magnitudes near 1 (where the routines' compares are live), and
-    /// the raw patterns the clamp and DAZ act on.
-    fn f(&mut self) -> u32 {
-        match self.below(16) {
-            0 => self.next() & 0x807F_FFFF,                 // exponent 0: denormals and +-0
-            1 => self.next() | 0x7F80_0000,                 // exponent 255
-            2 => (self.next() & 0x8000_0000) | 0x3F80_0000, // +-1
-            3 => self.next(),                               // anything
-            4 => 0,
-            _ => (self.next() & 0x80FF_FFFF) | ((self.below(24) + 115) << 23),
-        }
-    }
-}
-
-fn state(rng: &mut Rng) -> VuState {
-    let mut s = VuState::reset();
-    for r in 1..32 {
-        for c in 0..4 {
-            s.vf[r][c] = rng.f();
-        }
-    }
-    for r in 1..16 {
-        s.vi[r] = rng.next() & 0xFFFF;
-    }
-    s.acc = [rng.f(), rng.f(), rng.f(), rng.f()];
-    s.q = rng.f();
-    s.p = rng.f();
-    s.i = rng.f();
-    s.mac = rng.next() & 0xFF;
-    s.clip = rng.next() & 0xFF_FFFF;
-    s.status = rng.next() & 0xFFF;
-    s.top = rng.next() & 0x3FF;
-    s.itop = rng.next() & 0x3FF;
-    s.tpc = rng.next() & 2047;
-    s
-}
-
-fn count() -> u64 {
-    std::env::var("VU_NATIVE_FUZZ_N").ok().and_then(|s| s.parse().ok()).unwrap_or(50_000)
-}
-
-#[derive(Default)]
-struct Tally {
-    native: BTreeMap<u32, u64>,
-    refused: BTreeMap<String, u64>,
-    wrong: u64,
-    first: Vec<String>,
-}
-
-impl Tally {
-    fn print(&self, what: &str) {
-        println!("{what}: native launches by pc {:?}, {} wrong", self.native, self.wrong);
-        for (k, n) in &self.refused {
-            println!("  refused: {k}: {n}");
-        }
-        for f in &self.first {
-            println!("  WRONG {f}");
-        }
-    }
-}
-
-/// One launch both ways from the interpreter's current start; the interpreter's end is kept on `vu` (left
-/// at the start when the gate refuses).
-fn both(vu: &mut Vu1, img: Image, pc: u32, t: &mut Tally) {
-    let (st0, mem0) = (vu.state, vu.mem.clone());
-    let gate = native::covers(img, &st0, &mem0, pc);
-    let (mut st, mut mem, mut kicks) = (st0, mem0.clone(), Vec::new());
-    let n = native::launch(img, &mut st, &mut mem, pc, &mut kicks);
-    // the interpreter runs what the gate passes (a refused random list can run it away for millions of
-    // pairs, packets piling up); a refused launch is held to refuse natively too
-    let want = if gate.is_ok() { vu.run_interp(pc) } else { Err(vu::VuError::BadOp { pc, low: 0, up: 0 }) };
-    match (gate, n) {
-        (Err(g), Err(_)) => {
-            let k = match g {
-                Refusal::Handler { .. } => "Handler (any target)".to_string(),
-                g => format!("{g:?}"),
-            };
-            *t.refused.entry(k).or_default() += 1
-        }
-        (Err(g), Ok(_)) => {
-            t.wrong += 1;
-            if t.first.len() < 8 {
-                t.first.push(format!("pc {pc}: the gate refused ({g:?}) but the launch ran"));
-            }
-        }
-        (Ok(()), Err(why)) => *t.refused.entry(format!("mid-launch {why:?}")).or_default() += 1,
-        (Ok(()), Ok(end)) => {
-            *t.native.entry(pc).or_default() += 1;
-            if let Some(d) = native::difference(&want, &vu.state, &vu.mem, end, &kicks, &st, &mem) {
-                t.wrong += 1;
-                if t.first.len() < 8 {
-                    t.first.push(format!("pc {pc}: {d}\n    start {}", native::show(&st0)));
-                }
-            }
-        }
-    }
-}
-
-fn vu0_image() -> Option<Vu1> {
-    let mut d = oracle::disc()?;
-    let ovl = overlay::overlays_cached(&mut d, overlay::cache_dir().as_deref()).ok()?;
-    let tag = ovl.ftscore.at(native::VU0_CODE, 4)?;
-    let qwc = u32::from_le_bytes(tag.try_into().ok()?) & 0xFFFF;
-    let mut vu = Vu1::new();
-    native::load_mpg_chain(&mut vu, ovl.ftscore.at(native::VU0_CODE, 16 + qwc as usize * 16)?);
-    Some(vu)
-}
+mod native_common;
+use native_common::*;
 
 #[test]
 fn vu0_native_runs_as_the_interpreter() {
@@ -143,28 +26,12 @@ fn vu0_native_runs_as_the_interpreter() {
         return;
     };
     assert_eq!(native::image(&vu.micro), Ok(Image::Vu0R0001), "the VU0 image's hash");
-    vu.step_limit = 100_000;
-    let mut rng = Rng(0x005E_ED0F_7E57);
-    let mut t = Tally::default();
-    for k in 0..count() {
-        vu.state = state(&mut rng);
-        // the masks callers put in w: the box test's back-face word (vf4.w), the polygon's (vf2.w)
-        if rng.below(2) == 0 {
-            vu.state.vf[4][3] = [0, 0xE0, rng.next() & 0xFF][rng.below(3) as usize];
-            vu.state.vf[2][3] = [0, 0x3F80_0000, rng.next() & 0xFF, 0x30][rng.below(4) as usize];
-        }
-        let pc = 2 * (k as u32 % 9);
-        both(&mut vu, Image::Vu0R0001, pc, &mut t);
-        // the polygon's edge loop: entry 4 runs on what entry 2 (or the last 4) left
-        if pc == 2 {
-            for _ in 0..rng.below(4) {
-                vu.state.vf[4] = vu.state.vf[5];
-                vu.state.vf[5] = [rng.f(), rng.f(), rng.f(), rng.f()];
-                both(&mut vu, Image::Vu0R0001, 4, &mut t);
-            }
-        }
-    }
+    let mut cov = vec![0u64; 2048];
+    let t = vu0_fuzz(&mut vu, count(), 0x005E_ED0F_7E57, Some(&mut cov));
     t.print("VU0 native fuzz");
+    // the pairs no launch reached (NOP/NOP pairs included): the paths the fuzz leaves unheld
+    let none: Vec<usize> = (0..418).filter(|&p| cov[p] == 0 && vu.micro[p * 2..p * 2 + 2] != [0x8000_033C, 0x2FF]).collect();
+    println!("VU0 pairs the interpreter ran: {} of 418; not reached (NOP/NOP left out): {none:?}", cov[..418].iter().filter(|&&c| c > 0).count());
     assert_eq!(t.wrong, 0);
 }
 

@@ -436,6 +436,19 @@ that cannot fail will lie).
     instances and the VI history are read only below their counts). `vu --example tiny`: 686 -> 434
     instructions a 4-pair launch (callgrind). valgrind ignores the MXCSR: under callgrind the bench's "wrong"
     counts are valgrind's rounding, not the interpreter's -- count instructions there, check results natively.
+  - (lane vu1native) **The microprograms become native Rust** (`vu::native`; the plan and its order:
+    `docs/vu1-native-plan.md`). `Vu1::set_native(true)` (`sim::body::Vu0`, `client::vu0fog`) runs a launch as
+    hand-written Rust when micro memory hashes to an image it was written for (`native::image`: r0001's VU1 and
+    VU0 images; anything else `Refusal::Image`) and every routine the launch needs is native (VU1: every command
+    handler the list at qw 340 names, `vu1::covers`); otherwise the interpreter (`Vu1::run_interp`, the oracle).
+    **A difference against the interpreter is a bug in the native code until proven otherwise**: hold every
+    change with `tests/native_fuzz.rs` (the game's own images, random inputs; `VU_NATIVE_FUZZ_N`),
+    `tests/native_plant.rs` (planted faults the fuzz must catch), `tests/native_replay.rs` (every recorded
+    launch the gate takes) and `VU_NATIVE_CHECK=1` on a live run (both engines, a panic with both states at the
+    first difference). `VU_NATIVE=0` is the control. Write each routine from `vu --example plan_dump` (each
+    pair's stall, the FMAC a FMAND sees, a branch's OLD VI reads, Q/P pending -- the interpreter's own timing
+    facts) and cite the pairs; compute everything (`vf00 + x` is not `x` under DAZ) and write every register
+    the pairs write. Native `RunResult`s carry no clocks (`cycle`, `t`, `steps` 0).
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

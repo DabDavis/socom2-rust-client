@@ -193,7 +193,7 @@ pub fn turn_260(vel_r: [f32; 3], dt: f32) -> Quat {
 }
 
 /// The game's VU0 microcode (zMath_Init's `vu0_CodeSegment`, FTSCore 0x3D7540: a DMA tag, then VIF
-/// MPGs), on the `vu` crate's interpreter -- `CQuat::Apply`'s program at 0x50.
+/// MPGs), run as `vu::native::vu0`'s Rust, held to the `vu` crate's interpreter -- `CQuat::Apply`'s program at 0x50.
 pub struct Vu0 {
     vu: vu::Vu1,
 }
@@ -231,6 +231,9 @@ impl Vu0 {
         }
         // (lane vujit4) nothing here writes micro memory after this but through load_micro
         vu.set_micro_trusted(true);
+        // (lane vu1native) the routines run as native Rust (vu::native::vu0, held to the interpreter: the
+        // image gate refuses any other microcode; VU_NATIVE_CHECK=1 runs both, VU_NATIVE=0 the interpreter)
+        vu.set_native(true);
         (loaded > 0).then_some(Vu0 { vu })
     }
 
