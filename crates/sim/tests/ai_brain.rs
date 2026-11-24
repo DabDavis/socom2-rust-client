@@ -350,7 +350,7 @@ fn ai_brain_drive() {
                             ),
                         }
                         // lane S29: RouteLegBack in a PathFollowTick (func_0056C080 zeroes m_leg_dot: the next leg's pass test off)
-                        outln!(out, "{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}; on a plan copied in the frame (lane S36) {}; the ground's down probe (lane S36) missed {} (no last ground {}), not at our place {}; repels on another map {}; FollowRouteBacks before the move {}", d.pft_popped, d.pft_plan_copies, d.ground_misses, d.ground_miss_unplaced, d.ground_unprobed, d.repelled_other_map, d.follow_route_backs);
+                        outln!(out, "{dir} seal {id}: PathFollowTicks with a RouteLegBack (lane S29) {}; on a plan copied in the frame (lane S36) {}; the ground's down probe (lane S36) missed {} (no last ground {}), not at our place {}; repels on another map {}; FollowRouteBacks before the move {} (the last point {})", d.pft_popped, d.pft_plan_copies, d.ground_misses, d.ground_miss_unplaced, d.ground_unprobed, d.repelled_other_map, d.follow_route_backs, d.follow_route_backs_empty);
                         // lane S38: HandleSliding's slide down a steep ground, the slide's speed m_1340 carried ours
                         outln!(out, 
                             "{dir} seal {id}: HandleSliding (lane S38) slides {}; m_1340 ours {} (fed {} first {:?}); refused {:?}",
@@ -407,6 +407,7 @@ fn ai_brain_drive() {
                             ("the down probe's miss not answered (lane S36)", d.ground_misses, ai::Neg { ground_miss_kept: true, ..Default::default() }),
                             ("the repel asked of the first map (lane S36)", d.repelled_other_map, ai::Neg { repel_first_map: true, ..Default::default() }),
                             ("the alert tick's FollowRouteBack not done before the move (lane S36)", d.follow_route_backs, ai::Neg { follow_step_ignored: true, ..Default::default() }),
+                            ("FollowRouteBack's empty arm leaving m_leg_dot / m_strafe (lane aibody26)", d.follow_route_backs_empty, ai::Neg { route_back_empty_kept: true, ..Default::default() }),
                             ("HandleSliding left out (lane S38)", d.ground_slides, ai::Neg { ground_slide_off: true, ..Default::default() }),
                             ("the down probe asked from the place before the step (lane S38)", d.ground_misses, ai::Neg { probe_unstepped: true, ..Default::default() }),
                             ("the down probe's characters left out (ai2)", d.probe_char_hits_fed, ai::Neg { probe_chars_ignored: true, ..Default::default() }),

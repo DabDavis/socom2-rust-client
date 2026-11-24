@@ -373,7 +373,10 @@ pub fn mode3(
     aipath::tick_planner(c.plan, &w, &mut f.path).map_err(|e| format!("the planner: {e}"))?;
     let mut after = After::default();
     let mut fudge = [0.0f32; 3];
-    let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    if deploy_cleared && i.look9 {
+        return Err("FollowRouteBack's ClearLook(AIL_DEPLOY) on a deploying look: SetDefaultLookParams' draws not carried here".into());
+    }
     let goal;
     if alert_r {
         // mode 4: CreepTick(dT, walk = false)
@@ -507,7 +510,10 @@ pub fn mode1(
     if let Some(l) = maps.location(body.pos) {
         f.here = Some(l);
     }
-    let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    if deploy_cleared && i.look9 {
+        return Err("FollowRouteBack's ClearLook(AIL_DEPLOY) on a deploying look: SetDefaultLookParams' draws not carried here".into());
+    }
     let mode = if alert_r { 4 } else { 1 };
     if !alert_r {
         if !target && i.top != crate::stack::ACTION {
@@ -550,7 +556,10 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     if let Some(l) = maps.location(body.pos) {
         f.here = Some(l);
     }
-    let (alert_r, _collide, fudge_w) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    if deploy_cleared && i.look9 {
+        return Err("FollowRouteBack's ClearLook(AIL_DEPLOY) on a deploying look: SetDefaultLookParams' draws not carried here".into());
+    }
     let walk = !alert_r && !i.still;
     let (thg, mode1) = creep_ctl_walk(c, maps, f, goal, body, i, 4, walk, dt)?;
     let out = finish(c, maps, f, body, al, i, 4, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)?;

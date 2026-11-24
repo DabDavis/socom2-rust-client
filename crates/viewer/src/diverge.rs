@@ -186,11 +186,17 @@ impl Diverge {
     pub fn report(&self, name: &str, player: u32, out: Option<&std::path::Path>) {
         let firsts = self.firsts();
         match firsts.first() {
+            None if self.ids.is_empty() => eprintln!("[diverge] {name}: no difference in the menu state and the hits over {} frames (no SEAL compared)", self.frames),
             None => eprintln!("[diverge] {name}: HELD over {} frames (every SEAL, the menu state, the hits)", self.frames),
             Some(h) => eprintln!("[diverge] {name}: FIRST frame {} {}: ours {} rec {}", h.frame, h.what, h.ours, h.rec),
         }
         let pf = self.first_of(player);
+        if self.ids.is_empty() {
+            // a record made without SIM=2 lists no SEAL: nothing was compared -- never "held"
+            eprintln!("[diverge] {name}: NOT COMPARED: the record has no [sim] S lines (made without SIM=2; record it again)");
+        }
         match &pf {
+            None if !self.ids.contains(&player) => eprintln!("[diverge] {name}: the player (SEAL {player}) NOT COMPARED: the record does not list it"),
             None => eprintln!("[diverge] {name}: the player (SEAL {player}) HELD over {} frames", self.frames),
             Some(h) => eprintln!("[diverge] {name}: the player FIRST frame {} {}: ours {} rec {}", h.frame, h.what, h.ours, h.rec),
         }
@@ -224,9 +230,10 @@ impl Diverge {
             .map(|(k, w, f)| format!("{{\"frame\":{k},\"who\":{},\"fields\":[{}]}}", js(w), f.iter().map(|x| js(x)).collect::<Vec<_>>().join(",")))
             .collect();
         let s = format!(
-            "{{\"name\":{},\"frames\":{},\"player\":{player},\"seal_frames_held\":{held},\"seal_frames\":{of},\"first\":{},\"player_first\":{},\"entities\":[{}],\"firsts\":[{}],\"rand\":{},\"rand_parted_frames\":{}}}\n",
+            "{{\"name\":{},\"frames\":{},\"player\":{player},\"player_compared\":{},\"seal_frames_held\":{held},\"seal_frames\":{of},\"first\":{},\"player_first\":{},\"entities\":[{}],\"firsts\":[{}],\"rand\":{},\"rand_parted_frames\":{}}}\n",
             js(name),
             self.frames,
+            self.ids.contains(&player),
             firsts.first().map_or("null".into(), first),
             pf.as_ref().map_or("null".into(), first),
             ents.join(","),

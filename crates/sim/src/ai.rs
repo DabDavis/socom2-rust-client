@@ -1940,6 +1940,8 @@ pub struct DriveReport {
     pub pft_plan_copies: usize,
     /// lane S36: PathFollowTicks after the alert tick's FollowRouteBack (its follow step 3: the point popped)
     pub follow_route_backs: usize,
+    /// lane aibody26: of them, the path's last point popped (func_0056C080's first arm)
+    pub follow_route_backs_empty: usize,
     /// lane S36: the down probe from our place missing (the place back on the last ground), those with no last
     /// ground known, and frames with no down probe at our place in the record (none traced, or ours elsewhere)
     pub ground_misses: usize,
@@ -2098,6 +2100,8 @@ pub struct Neg {
     pub repel_first_map: bool,
     /// lane S36: the alert tick's follow step (FollowRouteBack) not done before the move
     pub follow_step_ignored: bool,
+    /// lane aibody26: FollowRouteBack's empty arm leaving m_leg_dot and m_strafe as they were
+    pub route_back_empty_kept: bool,
     /// lane S38: HandleSliding left out (the step not slid down a ground too steep)
     pub ground_slide_off: bool,
     /// lane S38: the down probe asked from the place before the step (the frame's start) in place of ours after it
@@ -2473,6 +2477,12 @@ pub fn drive_with(
                     pg_leg.leg_dot = 0.0;
                     pg_leg.strafe = 0.0;
                     pg_leg.strafe_time = 0.0;
+                } else if rest.is_empty() && !br.neg.route_back_empty_kept {
+                    // (lane aibody26) the path's last point popped: func_0056C080's first arm -- m_strafe and m_60c
+                    // (the union's m_leg_dot) zeroed, m_leg_cell the popped cell, ClearLook(AIL_DEPLOY); the leg kept
+                    r.follow_route_backs_empty += 1;
+                    pg_leg.leg_dot = 0.0;
+                    pg_leg.strafe = 0.0;
                 }
                 (p.path_len - 1, rest)
             } else if plan_copy && leg_reset {
