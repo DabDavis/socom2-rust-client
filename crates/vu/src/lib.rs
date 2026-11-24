@@ -10,6 +10,7 @@
 //! | [`core`] | `vu_core.inc`, `vu1.c` | the interpreter, its timing model; XGKICK's packet length walk |
 //! | [`vif`] | `vif.c` (VIF1) | MPG, UNPACK (masks, modes, the write cycle, TOPS), DIRECT, MSCAL/MSCNT |
 //! | [`rec`] | `vu1.c`'s recorder | the recording format, read |
+//! | [`native`] | -- | the disc's microprograms as hand-written Rust, held to [`core`] (the oracle) |
 //!
 //! ```no_run
 //! use vu::{NoHost, Vif1, Vu1};
@@ -22,9 +23,10 @@
 
 pub mod core;
 pub mod float;
+pub mod native;
 pub mod rec;
 pub mod tables;
 pub mod vif;
 
-pub use crate::core::{GifPacket, Refusal, RunResult, Track, Vu1, VuError, VuState, kick_length};
+pub use crate::core::{GifPacket, Refusal, PlanInfo, RunResult, TraceRow, Track, Vu1, VuError, VuState, kick_length};
 pub use crate::vif::{NoHost, Vif1, VifHost};

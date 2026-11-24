@@ -816,8 +816,46 @@ pub struct Vu1 {
     pub step_limit: u32,
     /// (lane vujit5) if set, VIF1's UNPACK writes into data memory are listed here (quadword, lanes x bit 0)
     pub wlog: Option<Vec<(u16, u8)>>,
+    /// (lane vu1native) if set, a run goes pair by pair (the port's loop, no plans) and each pair's timing
+    /// facts are appended here ([`TraceRow`]): `plan_dump`'s source. Slow; never on a product path.
+    pub trace: Option<Vec<TraceRow>>,
+    /// (lane vu1native) bumped whenever micro memory changes through [`Vu1::load_micro`] or is declared
+    /// changed ([`Vu1::code_changed`]): the native gate's cache key ([`crate::native`])
+    micro_gen: u64,
+    /// (lane vu1native) the native gate ([`Vu1::set_native`]): `None` runs every launch interpreted
+    pub(crate) native: Option<Box<crate::native::Gate>>,
     dec: Vec<Op>,
     plans: Plans,
+}
+
+/// (lane vu1native) One pair as a traced run met it ([`Vu1::trace`]): the timing facts native code encodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceRow {
+    /// The pair.
+    pub pc: u16,
+    /// Its issue cycle (after its stall), from the launch's start.
+    pub cycle: i32,
+    /// The cycles it stalled before issuing.
+    pub stall: i32,
+    /// The MAC instance its upper op pushed: the cycle it becomes visible to a flag read.
+    pub mac_push: Option<i32>,
+    /// The clip instance (CLIP) it pushed: likewise.
+    pub clip_push: Option<i32>,
+    /// A flag read (FMxxx: MAC, FCxxx: clip): the row of the pair whose instance it saw, or -1 for the
+    /// launch's start value (the registers' MAC/CLIP carried in).
+    pub flag_src: Option<isize>,
+    /// Q's latency left when it issued: a Q read (an upper op's `q` broadcast) sees the OLD Q while
+    /// this is above 0.
+    pub q_pending: i32,
+    /// P's likewise (MFP).
+    pub p_pending: i32,
+    /// Its upper op reads Q (an arithmetic op's `q` form).
+    pub reads_q: bool,
+    /// Its lower op reads P (MFP).
+    pub reads_p: bool,
+    /// A conditional branch: the VIs (a bit per register) it read as their value before a recent write
+    /// (`analyzeBranchVI`), and the target it took (-1: fell through).
+    pub branch: Option<(u16, i32)>,
 }
 
 impl Default for Vu1 {
@@ -2587,6 +2625,9 @@ impl Vu1 {
             ready_dirty: false,
             step_limit: MAX_STEPS,
             wlog: None,
+            trace: None,
+            micro_gen: 0,
+            native: None,
             dec: vec![Op::default(); MICROP],
             plans: Plans::new(),
         }
@@ -2603,7 +2644,30 @@ impl Vu1 {
             self.micro[a] = w;
             self.dec[a / 2].valid = false;
             self.plans.stale = true;
+            self.micro_gen = self.micro_gen.wrapping_add(1);
         }
+    }
+
+    /// (lane vu1native) Micro memory's generation: moves whenever it changed through [`Vu1::load_micro`] or
+    /// [`Vu1::code_changed`].
+    pub fn micro_gen(&self) -> u64 {
+        self.micro_gen
+    }
+
+    /// (lane vu1native) Native launches on or off ([`crate::native`]): with it on, [`Vu1::run`] runs a
+    /// launch as hand-written Rust when micro memory is an image native code was written for (its hash,
+    /// [`crate::native::micro_hash`]) and every routine the launch needs is native; otherwise (and for a
+    /// tracked, traced, coverage or planted-model run) the interpreter. `VU_NATIVE_CHECK=1` in the
+    /// environment (read here) runs the interpreter beside every native launch and panics on the first
+    /// difference with both states. `VU_NATIVE=0` keeps it off.
+    pub fn set_native(&mut self, on: bool) {
+        let off = std::env::var("VU_NATIVE").is_ok_and(|v| v == "0");
+        self.native = (on && !off).then(|| Box::new(crate::native::Gate::new()));
+    }
+
+    /// (lane vu1native) The native gate's counts so far ([`Vu1::set_native`]), if it is on.
+    pub fn native_stats(&self) -> Option<crate::native::Stats> {
+        self.native.as_ref().map(|g| g.stats.clone())
     }
 
     /// (lane vujit4) The caller's promise that micro memory changes only through [`Vu1::load_micro`] or with
@@ -2625,6 +2689,7 @@ impl Vu1 {
             d.valid = false;
         }
         self.plans.stale = true;
+        self.micro_gen = self.micro_gen.wrapping_add(1);
     }
 
     /// Data memory as bytes (little-endian), e.g. to compare.
@@ -2635,6 +2700,19 @@ impl Vu1 {
     /// A launch from instruction pair `pc` to its E bit's delay slot (`run`): the timing state
     /// afresh, Q/P/MAC/clip carried in from the registers. `tpc` is left at the pc it stopped at.
     pub fn run(&mut self, pc: u32) -> Result<RunResult, VuError> {
+        if self.native.is_some()
+            && self.coverage.is_none()
+            && self.trace.is_none()
+            && self.model == Model::default()
+            && let Some(r) = crate::native::try_run(self, pc)
+        {
+            return r;
+        }
+        self.run_interp(pc)
+    }
+
+    /// (lane vu1native) [`Vu1::run`] on the interpreter whatever the native gate says: the oracle.
+    pub fn run_interp(&mut self, pc: u32) -> Result<RunResult, VuError> {
         if self.model.round_nearest {
             self.run_as::<true>(pc, None)
         } else {
@@ -2673,8 +2751,11 @@ impl Vu1 {
             step_limit,
             dec,
             plans,
+            trace,
             ..
         } = self;
+        // (lane vu1native) a traced run goes by pairs throughout: no plan, no block start taken
+        let stepping = trace.is_some();
         let max_steps = *step_limit;
         let mem: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().expect("data memory is 4096 words");
         let micro: &[u32; MICROP * 2] = micro.as_slice().try_into().expect("micro memory is 4096 words");
@@ -2708,8 +2789,10 @@ impl Vu1 {
         let mut runaway = false;
         // the timing: the exit of the plan just run (`prev`), or a Sig of its own (`sig`), or
         // neither (in the ready array)
-        let mut sig = Some(Sig::NONE);
+        let mut sig = (!stepping).then_some(Sig::NONE);
         let mut prev: Option<u32> = None;
+        // (lane vu1native) a traced run's push rows: the MAC and clip instances by push count
+        let (mut mac_rows, mut clip_rows) = (Vec::<isize>::new(), Vec::<isize>::new());
         'run: loop {
             // ---- a block start: by plan ----
             if prev.is_some() || sig.is_some() {
@@ -2901,11 +2984,29 @@ impl Vu1 {
                 if !o.valid || o.low != low || o.up != up {
                     *o = Op::build(low, up);
                 }
+                // (lazily: the copy is the traced run's alone)
+                let before = if trace.is_some() {
+                    Some(TraceBefore {
+                        cycle: r.cycle,
+                        nmac: r.nmac,
+                        nclip: r.nclip,
+                        qp: r.qp,
+                        pp: r.pp,
+                        mac: r.mac,
+                        clip: r.clip,
+                    })
+                } else {
+                    None
+                };
                 let nb = if o.slow {
                     step::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)?
                 } else {
                     step_fast::<NEAR>(o, state, mem, r, &model, pc, &mut kicks)
                 };
+                if let (Some(tr), Some(b)) = (trace.as_mut(), before) {
+                    let row = tr.len() as isize;
+                    tr.push(trace_row(o, r, p, &b, nb, &mut mac_rows, &mut clip_rows, row));
+                }
                 if in_delay {
                     r.hbase = r.hhead; // a microVU block starts after every delay slot
                 }
@@ -2923,7 +3024,7 @@ impl Vu1 {
                 }
                 pc = nxt & (MICROP as i32 - 1);
                 // a block start: after a delay slot that is no branch itself, the run going on
-                if in_delay && !in_delay_next && branch_to < 0 && !end_after {
+                if in_delay && !in_delay_next && branch_to < 0 && !end_after && !stepping {
                     sig = Sig::take(r);
                     continue 'run;
                 }
@@ -2942,6 +3043,148 @@ impl Vu1 {
             runaway,
         })
     }
+}
+
+/// (lane vu1native) A block plan as [`Vu1::plans`] lists it: the block, the timing it was entered with and
+/// left with (ready times still ahead, Q's and P's latencies left), and each pair's stall, cycle after it
+/// (from the block's start) and whether Q (bit 0) or P (bit 1) became visible before it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanInfo {
+    pub start: u16,
+    pub len: u16,
+    /// Entered with: (ready times ahead, Q latency, P latency).
+    pub sig: (u8, u8, u8),
+    /// Left with, likewise.
+    pub exit: (u8, u8, u8),
+    pub dt: i32,
+    pub dcycle: i32,
+    pub ends: bool,
+    /// (stall, cycle after, events) per pair.
+    pub pairs: Vec<(i32, i32, u8)>,
+}
+
+impl Vu1 {
+    /// (lane vu1native) Every block plan made so far (`plan_dump`), and the block starts found unplannable.
+    pub fn plans(&self) -> (Vec<PlanInfo>, Vec<usize>) {
+        let ps = &self.plans;
+        let v = ps
+            .plans
+            .iter()
+            .map(|p| PlanInfo {
+                start: p.start,
+                len: p.len,
+                sig: (p.sig.n, p.sig.qp, p.sig.pp),
+                exit: (p.exit.n, p.exit.qp, p.exit.pp),
+                dt: p.dt,
+                dcycle: p.dcycle,
+                ends: p.ends,
+                pairs: ps.pool[p.off as usize..p.off as usize + p.len as usize]
+                    .iter()
+                    .map(|x| (x.stall, x.cyc, x.ev & (EV_Q | EV_P)))
+                    .collect(),
+            })
+            .collect();
+        let u = ps.unplannable.iter().enumerate().filter(|e| *e.1).map(|e| e.0).collect();
+        (v, u)
+    }
+}
+
+/// (lane vu1native) The timing as a traced pair found it.
+struct TraceBefore {
+    cycle: i32,
+    nmac: usize,
+    nclip: usize,
+    qp: i32,
+    pp: i32,
+    mac: [FlagInst; NFLAG],
+    clip: [FlagInst; NFLAG],
+}
+
+/// (lane vu1native) A traced pair's [`TraceRow`], from the timing before (`b`) and after its step: the
+/// flag read and the delayed branch reads settled as [`Timing::flag_get`] and
+/// [`Timing::branch_vi_delay`] settle them.
+#[allow(clippy::too_many_arguments)]
+fn trace_row(
+    o: &Op,
+    r: &Timing,
+    pc: usize,
+    b: &TraceBefore,
+    nb: i32,
+    mac_rows: &mut Vec<isize>,
+    clip_rows: &mut Vec<isize>,
+    row: isize,
+) -> TraceRow {
+    let stall = r.cycle - b.cycle - 1;
+    let issue = b.cycle + stall;
+    let left = |x: i32| if x > 0 { (x - 1 - stall).max(0) } else { 0 };
+    let mut t = TraceRow {
+        pc: pc as u16,
+        cycle: issue,
+        stall,
+        q_pending: left(b.qp),
+        p_pending: left(b.pp),
+        reads_q: o.uclass == UC_ARITH && o.ubs == BS_Q,
+        reads_p: o.lname == L_MFP,
+        ..Default::default()
+    };
+    let mac = matches!(o.lname, L_FMAND | L_FMOR | L_FMEQ);
+    let clip = matches!(o.lname, L_FCGET | L_FCAND | L_FCEQ | L_FCOR);
+    if mac || clip {
+        let (f, n, rows) = if mac { (&b.mac, b.nmac, &*mac_rows) } else { (&b.clip, b.nclip, &*clip_rows) };
+        let (mut best, mut src) = (-1, -1isize);
+        for k in n.saturating_sub(NFLAG)..n {
+            let e = f[k & (NFLAG - 1)];
+            if e.vis <= issue && e.vis >= best {
+                best = e.vis;
+                src = rows[k];
+            }
+        }
+        t.flag_src = Some(src);
+    }
+    if r.nmac > b.nmac {
+        t.mac_push = Some(r.mac[(r.nmac - 1) & (NFLAG - 1)].vis);
+        mac_rows.push(row);
+    }
+    if r.nclip > b.nclip {
+        t.clip_push = Some(r.clip[(r.nclip - 1) & (NFLAG - 1)].vis);
+        clip_rows.push(row);
+    }
+    if matches!(o.lname, L_IBEQ | L_IBNE | L_IBLTZ | L_IBGTZ | L_IBLEZ | L_IBGEZ) {
+        let (it, is_) = (o.lt as usize & 15, o.ls as usize & 15);
+        let mut regs = Vec::new();
+        if o.lkind == LK_IB2 && it != 0 {
+            regs.push(it);
+        }
+        if is_ != 0 {
+            regs.push(is_);
+        }
+        let mut mask = 0u16;
+        if stall == 0 {
+            // the history before this pair's own entry (pushed last): hist(i + 1) now
+            let nhist = (r.hhead.wrapping_sub(1).wrapping_sub(r.hbase) as usize).min(8);
+            for &reg in &regs {
+                let (mut j, mut i, mut cyc) = (-1i32, 0usize, 0i32);
+                while i < 4 && cyc < 4 && i < nhist {
+                    let h = r.hist(i + 1);
+                    if h.written() == reg as i32 {
+                        if h.reads_flags() {
+                            break;
+                        }
+                        j = i as i32;
+                    } else if i == 0 {
+                        break;
+                    }
+                    cyc += h.stall() + 1;
+                    i += 1;
+                }
+                if j >= 0 {
+                    mask |= 1 << reg;
+                }
+            }
+        }
+        t.branch = Some((mask, nb));
+    }
+    t
 }
 
 /// The planted rounding change (a negative control): the op rounded to nearest by the host.

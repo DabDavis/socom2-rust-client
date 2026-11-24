@@ -2061,6 +2061,10 @@ dependencies = [
 [[package]]
 name = "vu"
 version = "0.1.0"
+dependencies = [
+ "oracle",
+ "overlay",
+]
 
 [[package]]
 name = "walkdir"
