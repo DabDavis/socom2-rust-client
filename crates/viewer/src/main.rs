@@ -50,6 +50,7 @@ mod hud;
 mod lod;
 mod mission;
 mod pad;
+mod diverge;
 mod padrec;
 mod play;
 mod tlist;
@@ -3358,6 +3359,9 @@ fn main() {
             let mut rec_ran = 0u32;
             let mut ms_agreed = true;
             let mut pos_parted = false;
+            // (the recording suite) every SEAL, the draws, the menu state and the hits against the record (`diverge.rs`)
+            let mut dv = diverge::Diverge::default();
+            let mut draws_before = s.mz.as_ref().map_or(0, |m| m.ps.rand.draws);
             if padrec.is_some() && s.tlive.as_ref().is_some_and(|l| l.seal_id(0) != 2) {
                 eprintln!("[padrec] the player's entity id is not 2: the place comparison reads the wrong SEAL");
             }
@@ -3672,6 +3676,13 @@ fn main() {
                         [sim::machine::Draws::of(v, 0), sim::machine::Draws::of(v, 1)]
                     });
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
+                    if let Some(&h) = r.lifts.get(&k) {
+                        let mut q = p.player.pos;
+                        q[1] += h;
+                        p.player.teleport_pos(q);
+                        eprintln!("[padrec] frame {k}: the record's lift (NOT the game): the player lifted {h} to {q:?}");
+                    }
                 }
                 // (lane ai9) AI9_TURN=N: the last N frames the player stops and turns (the followers behind into view)
                 if let Some(t) = std::env::var("AI9_TURN").ok().and_then(|v| v.parse::<u32>().ok())
@@ -3686,6 +3697,21 @@ fn main() {
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    {
+                        let id = |c: usize| s.tlive.as_ref().map_or(c as u32 + 2, |l| l.seal_id(c));
+                        let mut ours = vec![diverge::Seal::of(id(0), &p.player)];
+                        ours.extend(s.followers.iter().map(|x| diverge::Seal::of(id(x.idx), &x.play.player)));
+                        dv.frame(k, &r.frames[k as usize].seals, &ours);
+                        let (n, last) = s.mz.as_ref().map_or((0, None), |m| {
+                            let rd = m.ps.rand;
+                            let n = rd.draws - draws_before;
+                            draws_before = rd.draws;
+                            (n as u32, (n > 0).then_some(((rd.state >> 32) & 0x7FFF_FFFF) as i32))
+                        });
+                        if let Some(rr) = r.rand.get(k as usize) {
+                            dv.rand(k, *rr, (n, last));
+                        }
+                    }
                     // (lane pplayer19) the cast's camera and its SetAimPointW points against the record's Ac / Ap lines
                     {
                         let f = &r.frames[k as usize];
@@ -3768,6 +3794,9 @@ fn main() {
                     let agree = r.frames[k as usize].ms == Some(p.player.gate.menustate);
                     if agree != ms_agreed {
                         ms_agreed = agree;
+                        if !agree {
+                            dv.other(k, "menu state", p.player.gate.menustate.to_string(), format!("{:?}", r.frames[k as usize].ms));
+                        }
                         eprintln!("[padrec] frame {k}: the menu state {} the record's ({} / {:?})", if agree { "agrees with" } else { "differs from" }, p.player.gate.menustate, r.frames[k as usize].ms);
                     }
                     // the victim's entity id (the census place after the turrets: `tlist::Live::seal_id`)
@@ -3862,6 +3891,14 @@ fn main() {
             s.world_report();
             print_times(&t, wall);
             eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
+            if let Some(r) = padrec.as_ref() {
+                if let Some((frame, ours, rec)) = r.first_hit_difference(&rec_hits, rec_ran) {
+                    dv.other(frame, "hits", ours, rec);
+                }
+                let dir = pos("--pad-rec").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_default();
+                let name = dir.file_name().map_or("record".into(), |n| n.to_string_lossy().into_owned());
+                dv.report(&name, s.tlive.as_ref().map_or(2, |l| l.seal_id(0)), pos("--diverge-out").and_then(|i| args.get(i + 1)).map(std::path::Path::new));
+            }
             if let Some(r) = padrec.as_ref() {
                 match r.compare(&rec_hits, rec_ran) {
                     Ok(said) => eprintln!("[padrec] HELD over {rec_ran} frames: {said}"),

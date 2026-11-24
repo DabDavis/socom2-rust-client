@@ -219,6 +219,11 @@ pub struct GpuGs {
     pipes: HashMap<PipeKey, wgpu::RenderPipeline>,
     bufs: Vec<Buf>,
     textures: HashMap<u64, TexEntry>,
+    /// the bytes `textures` holds on the GPU, and the budget (`SOCOM_GPU_TEX_MB`, default 512): past it the cache
+    /// is cleared. Every decode gets a new serial, so the cache only grows; a count cap (4,096) let one headless
+    /// viewer hold ~7 GB of VRAM and starve the desktop. A cleared entry is uploaded again from the same pixels.
+    tex_bytes: u64,
+    tex_budget: u64,
     dummy_tex: wgpu::BindGroup,
     verts: Vec<GpuVertex>,
     uniforms: Vec<CtxUniform>,
@@ -515,6 +520,8 @@ impl GpuGs {
             pipes: HashMap::default(),
             bufs: Vec::new(),
             textures: HashMap::default(),
+            tex_bytes: 0,
+            tex_budget: std::env::var("SOCOM_GPU_TEX_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20,
             verts: Vec::new(),
             uniforms: Vec::new(),
             batches: Vec::new(),
@@ -1211,9 +1218,12 @@ impl GpuGs {
         if !self.textures.contains_key(&t.serial) {
             self.stats.uploads += 1;
             self.stats.upload_bytes += t.px.len() as u64 * 4;
-            if self.textures.len() > 4096 {
+            let bytes = t.w as u64 * t.h as u64 * 4;
+            if self.textures.len() > 4096 || self.tex_bytes + bytes > self.tex_budget {
                 self.textures.clear();
+                self.tex_bytes = 0;
             }
+            self.tex_bytes += bytes;
             let size = wgpu::Extent3d {
                 width: t.w,
                 height: t.h,
@@ -1845,6 +1855,7 @@ impl GpuGs {
         self.flush();
         self.bufs.clear();
         self.textures.clear();
+        self.tex_bytes = 0;
         self.gtex.clear();
         self.gtex_serial.clear();
         self.tex_blocks.clear();

@@ -297,6 +297,32 @@ cargo test --release -p gamez --test oracle -- --nocapture    # ~50 s, disc-wide
 cargo test -p overlay -- --nocapture                           # ~14 s: both overlays from the disc, byte for byte
 ```
 
+### The recording suite: the simulation's first divergence, every record, every SEAL
+
+```bash
+crates/viewer/tools/recsuite.py            # every record in recsuite.list, -j 2: ~25 min; exit 1 on a regression
+crates/viewer/tools/recsuite.py --only cb-shoot-3     # one record (~4.5 min)
+crates/viewer/tools/recsuite.py --update   # write recsuite.baseline.json -- in the commit that earned it
+```
+
+Each port record (socom-port `tools/sim_record.sh`, SIM=2) is replayed through the viewer (`--pad-rec DIR
+--diverge-out FILE`) and every SEAL the record lists -- place, velW, quat, m_state, the top blend's anim and
+tfrac, as bits -- is compared frame by frame (`crates/viewer/src/diverge.rs`), with the menu state and the hits.
+The table gives each record's **held%** (the SEAL-frames held: every SEAL the record lists, counted to its own
+first difference -- the progress measure, which moves with every fix), **world** frame (the first anything parts:
+0 on every record while the film's AI freeze is opt-in), **player** frame (the player's own first) and **rows**
+(how many SEALs/comparisons part at all) against `recsuite.baseline.json`; any of them worse than the baseline is
+a regression. The per-record `.log` carries a `[diverge]` row per SEAL (its first frame and
+the fields parted then), the `.json` every (SEAL, field)'s first difference with both values. The record's harness
+switches come out of the record (the RTC seed, the port's weak player, its `[sim] L` lifts), never by hand.
+
+The shared rand stream is compared and reported apart, never the headline: the viewer runs neither the overlay's
+4,096 draws a frame nor the particles live, so it parts at frame 0 everywhere (the count shows how far off).
+
+**A lane's brief is the suite's earliest row**, and the lane's merge runs the suite: a lane that moves its own
+number and pulls another record's earlier has not finished. The records live in `~/.cache` (game-derived); the
+list and the baseline hold only names and frame numbers.
+
 The packets (`cargo test --release -p pkt --test oracle -- --nocapture`): `PKT_MAPS=all` (or
 "mp1,m51", the default), `PKT_PER_ATOM=0` for whole frames only, `PKT_VU=0` without the VU1 check
 (which runs the oracle with `PLAT_VU1=1`: the game's microcode, out of the oracle's snapshot at

@@ -31,6 +31,8 @@ pub struct Frame {
     /// (lane pplayer19) the player's PickVariant calls (`[sim] Vb` .. `[sim] V kind result`, the `[rand]` draws between),
     /// each with the phase lines seen before it (0 PreTick, 1 Tick)
     pub variants: Vec<sim::record::Variant>,
+    /// (the recording suite) every SEAL's `[sim] S` line after the frame (`diverge::Seal`)
+    pub seals: Vec<crate::diverge::Seal>,
 }
 
 /// A hit: (frame, victim id, shooter id, the victim alive after it).
@@ -41,6 +43,12 @@ pub struct PadRec {
     /// zVid.frameNumber at the first frame (the AIs' EventTick parity: `SOCOM_FRAME0`)
     pub frame0: u32,
     pub hits: Vec<Hit>,
+    /// (the recording suite) each mission frame's draws by its F number: the count and the last value
+    pub rand: Vec<(u32, Option<i32>)>,
+    /// the record's first `[rand] seed` (the RTC seed: the viewer's SOCOM_SEED)
+    pub seed: Option<u32>,
+    /// the port harness's lifts (`[sim] L <frame> <H> <y>`: PLAT_SIM_LIFT, NOT the game), by frame
+    pub lifts: std::collections::BTreeMap<u32, f32>,
     pending_thr: Option<[u32; 4]>,
     /// (lane pplayer19) the frame's a..Ap lines precede its I line (the port prints the pad's read at the frame's end)
     pending: Pending,
@@ -65,7 +73,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], pending_thr: None, pending: Pending::default() };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, pending: Pending::default() };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -78,11 +86,22 @@ impl PadRec {
             }
             let l = String::from_utf8_lossy(&buf);
             let l = l.trim_end_matches(['\n', '\r']);
+            // (the recording suite) a draw (`[rand] <caller..> <value>`; not a seed or state line): counted on its F
+            // frame, the last value kept -- before the chain below, which takes a PickVariant's draws
+            if in_mission && l.starts_with("[rand] ") && !l.starts_with("[rand] seed") && !l.starts_with("[rand] state")
+                && let Some(r) = pr.rand.get_mut(frame as usize)
+            {
+                r.0 += 1;
+                r.1 = l.rsplit(' ').next().and_then(|v| v.parse().ok()).or(r.1);
+            }
             if let Some(x) = l.strip_prefix("[sim] F ") {
                 pr.pending = Pending::default();
                 let t: Vec<&str> = x.split_whitespace().collect();
                 frame = t.first().and_then(|v| v.parse().ok()).unwrap_or(0);
                 dt = t.get(2).and_then(|v| hexf(v)).unwrap_or(f32::NAN);
+                if pr.rand.len() <= frame as usize {
+                    pr.rand.resize(frame as usize + 1, (0, None));
+                }
                 if !in_mission {
                     pr.frame0 = t.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
                     in_mission = true;
@@ -100,7 +119,7 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
                     (f.cam, f.aps, f.e_seen, f.top, f.variants) = (p.cam, p.aps, p.e_seen, p.top, p.variants);
@@ -108,6 +127,9 @@ impl PadRec {
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
                 let t: Vec<&str> = x.split_whitespace().collect();
+                if let (Some(s), Some(f)) = (crate::diverge::Seal::parse(&t), pr.frames.last_mut()) {
+                    f.seals.push(s);
+                }
                 let other = std::env::var("PADREC_SEAL").ok();
                 if other.as_deref().is_some_and(|o| t.first() == Some(&o))
                     && let Some(f) = pr.frames.last_mut()
@@ -126,6 +148,15 @@ impl PadRec {
                     let h = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
                     f.vel = at("velW").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?]));
                     f.quat = at("quat").and_then(|i| Some([h(i, 1)?, h(i, 2)?, h(i, 3)?, h(i, 4)?]));
+                }
+            } else if let Some(x) = l.strip_prefix("[rand] seed ") {
+                if pr.seed.is_none() {
+                    pr.seed = x.trim().parse().ok();
+                }
+            } else if let Some(x) = l.strip_prefix("[sim] L ") {
+                let t: Vec<&str> = x.split_whitespace().collect();
+                if let (Some(k), Some(h)) = (t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok())) {
+                    pr.lifts.insert(k, h);
                 }
             } else if l == "[sim] Vb" {
                 pr.pending.vb = Some(vec![]);
@@ -193,6 +224,22 @@ impl PadRec {
     pub fn pad(&self, k: usize) -> Option<crate::play::Pad> {
         // the port's pad script presses at full pressure (no `pressure` command: 255)
         self.frames.get(k).map(|f| crate::play::Pad { down: f.down, raw: f.raw, pressure: 1.0 })
+    }
+
+    /// (the recording suite) the first hit that parts (a hit in one list and not the other, in order, over the frames
+    /// both ran): its frame (the earlier side's) and both hits as text.
+    pub fn first_hit_difference(&self, ours: &[Hit], upto: u32) -> Option<(u32, String, String)> {
+        let rec: Vec<&Hit> = self.hits.iter().filter(|h| h.0 < upto).collect();
+        let same = rec.iter().zip(ours).take_while(|(a, b)| ***a == **b).count();
+        let (a, b) = (rec.get(same).copied(), ours.get(same));
+        let frame = match (a, b) {
+            (None, None) => return None,
+            (Some(a), Some(b)) => a.0.min(b.0),
+            (Some(a), None) => a.0,
+            (None, Some(b)) => b.0,
+        };
+        let s = |h: Option<&Hit>| h.map_or("none".into(), |h| format!("frame {} victim {} by {} alive {}", h.0, h.1, h.2, h.3 as u8));
+        Some((frame, s(b), s(a)))
     }
 
     /// The comparison over the frames both ran (`upto`): each frame's hits in order, then each victim's death frame.
