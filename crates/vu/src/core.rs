@@ -3,7 +3,7 @@
 //! [`Vu1::run`] runs a launch as the disc's microprograms written in Rust ([`crate::native`]).
 //!
 //! (lane vu1final) **The interpreter is the oracle, compiled only with the `oracle` feature**
-//! ([`interp`]: a port of socom2-native-port's `platform/vu_core.inc`, itself a C port of EQOA's
+//! (`interp`: a port of socom2-native-port's `platform/vu_core.inc`, itself a C port of EQOA's
 //! vusim.py in its console mode, bit-exact with PCSX2 on 22,591 captured launches, held to the port bit
 //! for bit on its recorded launches, `tests/replay.rs`). The product build links none of it: a launch
 //! the native code refuses there panics with the refusal ([`crate::native`]'s gate), since nothing is

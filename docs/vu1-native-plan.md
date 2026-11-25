@@ -5,8 +5,17 @@ microcode stops being interpreted at run time. Each microprogram becomes Rust ov
 state, and the interpreter (`crates/vu/src/core.rs` + `core/tc.rs`) stays only as the oracle the
 native code is held to, bit for bit, the way the client is held to the port's oracle.
 
-This is a scope. Nothing is implemented yet. Every number below is either measured (the method is
-given) or marked "not measured".
+**Done (2026-11-25, lanes N0-N5).** Every VU1 and VU0 launch the game makes runs as native Rust
+(`crates/vu/src/native/`), and the interpreter is compiled only with `vu`'s `oracle` feature (tests,
+the fuzz, the replays, the live checks, the benches): the product build links none of it and panics on a
+launch the native code refuses (README's lane vu1final row, CLAUDE.md's `vu` bullets). The final numbers:
+140,000 of 140,000 recorded launches whole native, 0 wrong; the release viewer's interpreter symbols 295 -> 0,
+text 15.07 -> 14.68 MB; `identity.sh` 103 of 103 against the pre-change build; `threaded.rs` 34 maps and the
+missions, 0 differ; the recording suite's nine gate records byte-identical; per VU1 launch (b-mission,
+callgrind) interpreter ~75.6 M a field (N3's) -> native 22.4 M with the oracle gate -> 18.3 M in the product.
+
+What follows is the scope as written before N0 (2026-11-24). Every number below is either measured (the
+method is given) or marked "not measured".
 
 How it was measured (2026-11-24, scratch tools only, nothing added to the repository):
 
@@ -366,7 +375,8 @@ for the dispatch loop, one native body serves all of them.
 5. **Lane N4, the rest** (done, lane vu1rest: README's row; 64 and 100 went to N3 beside tag 40; the passes tail
    into 752/847 through N3's handlers; 60/62 met live on M51 `--play`): the skinned mesh 82/102 + 1656, the map passes (48/50, 52/54, 114/116,
    64, 100), decals (70/72/4/80) and the never-dispatched tags, fuzz-held (§3).
-6. **Lane N5, removal:** the interpreter leaves the product build. CLAUDE.md's `vu` bullets and
+6. **Lane N5, removal** (done, lane vu1final: README's row; the start copy and the list pre-scan left the product
+   with it, the image cached by micro memory's write generation, a refusal a panic): the interpreter leaves the product build. CLAUDE.md's `vu` bullets and
    the README crate table are rewritten (the interpreter becomes "the oracle"). Final hold:
    `identity.sh check`, `tests/threaded.rs` over all 34 maps, and every recorded launch.
 

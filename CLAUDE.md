@@ -451,7 +451,7 @@ that cannot fail will lie).
     change with `tests/native_fuzz.rs` (the game's own images, random inputs; `VU_NATIVE_FUZZ_N`),
     `tests/native_plant.rs` (planted faults the fuzz must catch), `tests/native_replay.rs` (every recorded
     launch the gate takes) and `VU_NATIVE_CHECK=1` on a live run (both engines, a panic with both states at the
-    first difference). `VU_NATIVE=0` is the control. Write each routine from `vu --example plan_dump` (each
+    first difference). `VU_NATIVE=0` is the control (with the `oracle` feature only: lane vu1final). Write each routine from `vu --example plan_dump` (each
     pair's stall, the FMAC a FMAND sees, a branch's OLD VI reads, Q/P pending -- the interpreter's own timing
     facts) and cite the pairs; compute everything (`vf00 + x` is not `x` under DAZ) and write every register
     the pairs write. Native `RunResult`s carry no clocks (`cycle`, `t`, `steps` 0).
@@ -479,13 +479,33 @@ that cannot fail will lie).
     control): the header at pc 0 (`native/vu1/head.rs`) and the common pipeline (`native/vu1/pipe.rs`: tags 6-46, 64,
     84-88, 100, 104-112), with the clip path and N4's rest the whole table (140,000 of 140,000 recorded launches).
     The gate's list walk stops at tag 82 and at the cursor-stepping commands (`vu1::moves_cursor`: the passes, 68);
-    past them a command not native refuses mid-launch and the interpreter reruns the launch. Traps: within a pair the upper's operands are
+    past them a command not native refuses mid-launch and the interpreter reruns the launch (the oracle build; since lane vu1final the product has no gate 2 and panics on any refusal). Traps: within a pair the upper's operands are
     read before the lower writes (`itof15.w vf21, vf20 | lq vf20`) and its result lands after the lower's store
     (`itof4 vf21 | sq vf21`: the OLD vf21 stored); the I bit's LOI is set before its own pair's upper; MAC is folded
     from the newest FMAC once per handler (`Cx::fm`/`fa`, `Cx::flush`: MAX/MINI/ITOF/FTOI write none). A fuzz that
     runs the interpreter after a native mid-launch refusal on a list the run overwrote (a count with bit 15 set sweeps
     memory) kicks gigabytes: `native_common::both` compares only whole native runs and runaways, and
     `check_handlers` (a snapshot per command) only launches that ran whole native.
+  - (lane vu1final) **The interpreter is the oracle, not the product** (`vu`'s `oracle` feature; `client`'s and
+    `viewer`'s `oracle` features pass it on). `cargo build --release` links no interpreter (`core/interp.rs` with
+    `interp/{tc,track}.rs`, the planner, `tables`; `nm -C target/release/viewer | grep -c 'vu::core::interp\|run_interp'`
+    is 0): `Vu1::run` is `native::run_native` -- the image cached by `micro_gen` (the product writes micro memory
+    only by `load_micro`; a direct write needs `code_changed`), no list pre-scan, no start copy. **A launch the
+    native code refuses PANICS in the product** (the refusal, pc, micro hash, start registers; memory is as the
+    native code left it): there is nothing to rerun it on, and `after_launch` would only have counted an `Err`
+    (`vu_errors`) -- a silent wrong frame. `set_native(false)`, `VU_NATIVE=0`, `VU_NATIVE_CHECK=1`,
+    `VU_NATIVE_HANDLERS=1` panic there too ("build with the oracle feature"); `VU1_SPEC` and `VU1_DUMP`'s
+    coverage exist only in the oracle build. Every test enables the feature through a dev-dependency (`vu` by a
+    self dev-dependency), so `cargo test` is unchanged. The holds and how to run them:
+    `cargo test --release -p vu` (native_replay: every recorded launch through `native::launch`, plus the product
+    path's refusal; native_fuzz with N3's 100,000-pair limit; native_plant; native_rest; native_handlers; the
+    interpreter's own replay/fuzz); live, `cargo build --release -p viewer --features oracle` then
+    `VU_NATIVE_CHECK=1` / `VU_NATIVE_HANDLERS=1` (the oracle gate: pre-scan, 16 KB start copy, interpreter
+    fallback); `identity.sh check` against frames rendered by the build before the change (the shared Nov-15
+    references are stale: render a ref set with the old binary into a lane directory); `THREAD_MAPS=all cargo
+    test --release -p client --test threaded`; `recsuite.py --bin` the product viewer. Cost:
+    `vu --example frame_bench native|product|none` (`product` is the product's path, measurable from the oracle
+    build).
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

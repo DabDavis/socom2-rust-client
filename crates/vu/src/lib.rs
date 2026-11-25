@@ -1,16 +1,17 @@
-//! VU1 and VIF1 as socom2-native-port runs them: the game's own VU1 microcode interpreted, and
-//! the GIF packets it XGKICKs, for the renderer to draw. Each module names the port's file it
+//! VU1 (and VU0) and VIF1 as socom2-native-port runs them: the game's own microprograms as native Rust
+//! ([`native`]), and the GIF packets they XGKICK, for the renderer to draw. The interpreter they are held to is
+//! the oracle, compiled only with the `oracle` feature (lane vu1final): the product links none of it. Each module names the port's file it
 //! ports; every launch is held to the port's interpreter bit for bit on streams recorded from
 //! the port running the game (`PLAT_VU1_RECORD`, [`rec`]; `tests/replay.rs`).
 //!
 //! | module | the port's | what |
 //! |---|---|---|
 //! | [`float`] | `vu_core.inc`'s float helpers under its MXCSR | round toward zero, FTZ/DAZ, exponent 255 as FLT_MAX, in software |
-//! | [`tables`] | `vu_tables.h` (generated from EQOA's vudis.py) | the decode tables |
-//! | [`core`] | `vu_core.inc`, `vu1.c` | the interpreter, its timing model; XGKICK's packet length walk |
+//! | `tables` (oracle) | `vu_tables.h` (generated from EQOA's vudis.py) | the decode tables |
+//! | [`core`] | `vu_core.inc`, `vu1.c` | the machine; XGKICK's packet length walk; `core::interp` (oracle) the interpreter, its timing model |
 //! | [`vif`] | `vif.c` (VIF1) | MPG, UNPACK (masks, modes, the write cycle, TOPS), DIRECT, MSCAL/MSCNT |
 //! | [`rec`] | `vu1.c`'s recorder | the recording format, read |
-//! | [`native`] | -- | the disc's microprograms as hand-written Rust, held to [`core`] (the oracle) |
+//! | [`native`] | -- | the disc's microprograms as hand-written Rust, held to the interpreter (the oracle) |
 //!
 //! ```no_run
 //! use vu::{NoHost, Vif1, Vu1};
