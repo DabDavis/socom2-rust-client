@@ -78,6 +78,13 @@ fn vu1_native_runs_as_the_interpreter() {
             // (lane vu1rest) nor this lane's handlers (and the continuation a jump to 1656 lands in): they walk
             // random counts over random memory too -- `tests/native_rest.rs` drives them with shaped data
             let tag = if native::vu1::rest::is_rest((tag + 884) & 2047) { 66 } else { tag };
+            // (lane vu1pipe) nor a random word that aliases any native handler (the dispatch masks its target
+            // to micro memory: 0x0802 is tag 2): with the whole table native, what stays here is the end
+            // command and the targets no handler has (odd pcs: refused)
+            let tag = match (tag + 884) & 2047 {
+                t if t != 950 && native::vu1::native_targets().contains(&t) => 66,
+                _ => tag,
+            };
             vu.mem[(340 + k as usize) * 4] = tag;
         }
         vu.mem[(340 + n as usize) * 4] = (vu.mem[(340 + n as usize) * 4] & 0xFFFF_0000) | 66;
