@@ -358,10 +358,13 @@ for the dispatch loop, one native body serves all of them.
    1731, 1874, 1882, 1684 and 1510. That is 20-35% of mission pairs and 62% on the maps,
    including both unplannable starts and the subtlest timing (FMAND at 1900/1903, DIV before a
    branch at 1907/1914).
-4. **Lane N3, the common pipeline:** 104 (+106/108/110/112), 8/10/12/14, 16/18/20/22, 40/42/44/46
+4. **Lane N3, the common pipeline** (done, lane vu1pipe: README's row; the entries 84/86/88 are 187/200/203,
+   106/108/110 are 396/399/402, and 64 (813) joins 40's body at 754, so it and 100 (149) went with this lane):
+   104 (+106/108/110/112), 8/10/12/14, 16/18/20/22, 40/42/44/46
    (752/847/859/863), 6, 84/86/88 + 24/26/28/30, 32/34/36/38, the pc-0 header and the dispatch
    loop. After this lane, M51 runs whole launches native.
-5. **Lane N4, the rest:** the skinned mesh 82/102 + 1656, the map passes (48/50, 52/54, 114/116,
+5. **Lane N4, the rest** (done, lane vu1rest: README's row; 64 and 100 went to N3 beside tag 40; the passes tail
+   into 752/847 through N3's handlers; 60/62 met live on M51 `--play`): the skinned mesh 82/102 + 1656, the map passes (48/50, 52/54, 114/116,
    64, 100), decals (70/72/4/80) and the never-dispatched tags, fuzz-held (§3).
 6. **Lane N5, removal:** the interpreter leaves the product build. CLAUDE.md's `vu` bullets and
    the README crate table are rewritten (the interpreter becomes "the oracle"). Final hold:

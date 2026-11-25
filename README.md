@@ -69,7 +69,7 @@ requests with the decomp's functions over a pipe -- value for value, disc-wide.
 | `overlay` | the engine's two overlays (OVL1 `ftscore` at 0x1E7000, OVL2 `zsealetc` at 0x4C5380: all the engine's code, its VU1 microcode among it) decrypted off the player's disc by running the disc's own boot -- MAIN's crt0, `sceCdInit`, the loader's disc path (`0x1C59C0`), DNAS.BIN self-decrypting as it runs, MAIN's own inflate -- in an EE interpreter (eqoa-rust-client-vanilla's `dnas` CPU); syscalls, SIF RPC and the IOP's file server answered in HLE. `overlay::overlays(&mut iso)`; kept in the platform cache dir (`$SOCOM_CACHE`) | the decomp's `extracted/overlays/` (`decrypt_overlays.py`), byte for byte, and the r0001 digests |
 | `oracle` | the client side of the port's `build/oracle` (tests only) | -- |
 | `pkt` | a frame's per-visual VU packets: `vu0` the VU0 macro helpers (zmath_matrix, fov, the port's libvu0), `camera` CCamera's defaults / Load / Update / TestFOV / TestFOG, `spr` the scratchpad's packet ring and `CSPR::Kick`/`Copy`/`zSysFifoKick`, `frame` RenderAtom/RenderNode/RenderVisual/CAlpha::Render with NodeSetup, BuildNodeLocalLightList over the grid's lights, 0x3B6B20, VuUpdate and its builders, `vif` the kicks walked into the VIF1 stream; `frame::walk` `CPipe::RenderWorld` whole (`Frame::render_world`: the prelude's FOGCOL, z-write and texture-command packets, the grid's ordered walk over the frustum's hull, `RenderCell` and the clutter, `RenderAtom`/`PrepareAtom`, the mid plane, the landmarks, `CAlpha::Insert`'s depth order, the alpha buffer's frame list); `frame::chars` the characters (`RenderMesh`, `SaveDelayedNode`/`RenderDelayedNodes`, the sets' `TestFOV`, a clone's chain with its palette refs) | oracle ops 15, 17 |
-| `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats (in software, `float`; and on the host's SSE unit under the port's MXCSR for a run, `float::hw`: what `run` uses), planned blocks as Mops, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT. Lane vu1native: `native`, the game's microprograms as hand-written Rust behind an image gate (VU0 whole; VU1 the command loop and its end command so far), the interpreter their oracle (`VU_NATIVE_CHECK=1`); `examples/plan_dump.rs` the timing facts per pair | the port's recorded launches (`PLAT_VU1_RECORD`); native: `tests/native_fuzz.rs`, `native_plant.rs`, `native_replay.rs` |
+| `vu` | VU1 micro mode and VIF1, interpreted (the port's `vu_core.inc`, `vu1.c`, `vif.c`): the game's own VU1 microcode run as the port runs it -- the timing model, round-toward-zero/FTZ/DAZ floats (in software, `float`; and on the host's SSE unit under the port's MXCSR for a run, `float::hw`: what `run` uses), planned blocks as Mops, XGKICK's packets; MPG, UNPACK, DIRECT, MSCAL/MSCNT. Lane vu1native: `native`, the game's microprograms as hand-written Rust behind an image gate (VU0 whole; VU1 the header, the command loop, the clip path and the common pipeline -- on in the product, a launch naming anything else interpreted whole), the interpreter their oracle (`VU_NATIVE_CHECK=1`); `examples/plan_dump.rs` the timing facts per pair, `examples/frame_bench.rs` VU1's cost per recorded field | the port's recorded launches (`PLAT_VU1_RECORD`); native: `tests/native_fuzz.rs`, `native_plant.rs`, `native_replay.rs` |
 | `gs` | the Graphics Synthesizer on the CPU: `Gs::gif_feed` (gif.c's PACKED with A+D, REGLIST, IMAGE, PRE), the registers, 4 MiB of local memory with every PSM's swizzle (`mem`), host->local / local->local / local->host transfers, the CLUT load (CLD, CSM1 with the 8-bit swizzle, CSM2, CSA), texture decode (`tex`, TEXA), the vertex queue's kicks into `Draw`s with their resolved state, gs.c's rasteriser as the reference (`soft`), recordings (`record`) and the display read-out (`display`); a whole host->local transfer skipped when its blocks already hold what it writes (`skip_transfers`: the world's textures are sent every frame) | the port's gs.c, on fields recorded from the port (`PLAT_GS_RECORD`) |
 | `texmgr` | the texture manager (`ztex_manager.cpp`): the GS texture buffers a world's load sets up (`doSetupBuffers`, the default and shadow buffers, LoadWorld's walk of the libraries by render phase with each Hookup, the light/specular maps, `CPipe::Flush`), `Load(false)` (MakeChain / RelocateAll), `UpdateTextureSelects`, `Hookup`, the load chains as DMA tags with symbolic refs and as the GIF quadwords PATH3 gets (`TexManager::gif`, ready for `gs::Gs::gif_feed(3, ..)`), a texture's select with its relocated TEX0/MIPTBP (`TexManager::select`); a frame's alpha buffer (`dyn_list`, `with_mip_levels`, `set_dyn_list`, `add_dyn_tex`, `add_tex_list`); the character sets (`add_texture_asset_character`: AddTextureAssetCharacter, TexListHolds, AddMipLevels by phase, a set's own buffer) | oracle ops 16, 17, 25 |
 | `render` | the GS's draws on the GPU (wgpu 30, offscreen): `GpuGs` on the `Gs` kick hook, a buffer per FRAME/ZBUF region at the frame buffer's resolution, written back into GS memory when the game reads it; `gs.wgsl` is gs.c's pixel pipeline with the blend as dual-source blending; `drawn_color` for a presenter that shows the displayed buffer in place | the port's frames and gs.c's memory |
@@ -591,6 +591,56 @@ native and equal, 4,810 runaway refusals each an interpreter runaway, per handle
 cut to the clip path, 17.2 M pairs; callgrind): interpreter 1,167 M instructions (68 a pair), native 192 M (11 a
 pair), 6.1x. **Next (N3)**: the common pipeline -- once every handler of a list is native, turn VU1's gate on in the
 pipeline (only `VU_NATIVE_CHECK`/`VU_NATIVE_HANDLERS` turn it on now); each handler must count its pairs exactly.
+
+**Lane vu1rest (N4): the rest of VU1's command table native** (`vu::native::vu1::{maps, skin, rest}`; `rest.rs`'s doc
+accounts for all 61 jump-table entries by lane): the map passes 48/50 (detail), 52/54 (specular), 56/58 (light maps),
+60/62 (shadow maps), 118/120 (projected map); the skinned mesh 82 (one bone, ending at the E bit 1655), 102 (face
+normals) and the continuation at 1656 (`launch` takes pc 1656); 114/116, 70/72 (decal and line unpack), 80 (a strip
+rebuilt as a triangle list), 90, the tints 92-98, and 0/68/74 (the header again, the list restarted, the no-op). Tags
+64 and 100 are written by lane vu1pipe beside tag 40. **The passes tail into N3's code**: `jr vi06` to 752/847 (tags 40's
+and 42's bodies), run through that tag's own handler -- native whole once N3's are; until then a pass refuses at the
+jump (`Refusal::Jump`) and is held to the interpreter's machine AT the tail pc (`check_handlers`' `to_tail`). Tag 0's
+`b 0` needs the header's routine wired in `rest::tail`. Held: the recordings (`tests/native_handlers.rs`, now with every
+pc-1656 launch: 23,130 launches; 48 4,560, 50 529, 52 1,279, 82 1,547, 102 1,547, 114/116 6,368, pc 1656 6,006 equal;
+`native_replay` runs 4,459 recorded launches whole native, 0 wrong); live `VU_NATIVE_HANDLERS=1`, the 34-map sweep at 4
+yaws (2 frames; 33 maps with launches, 13,366 launches: 48 1,236, 50 10,968, 52 90, 54 1,440, 72 1,034, 114/116 14,126)
+and M51 `--play --full-pad` 400 frames (SOCOM_SEED=37: 241,320 launches; 82 32,533, 102 32,533, pc 1656 113,208, 48
+31,630, 50 89,639, 52 6,718, 54 19,866, **60 4 and 62 242 -- the shadow-map passes, live**); 0 wrong anywhere. **Fuzz-held
+only** (no sample reached them): 0, 56/58, 68, 70, 74, 80, 90, 92-98, 118/120 -- `tests/native_rest.rs`, batches shaped
+as vis_vu.cpp builds them (50,000 launches: 25,247 whole native and equal, every invocation compared alone -- 0 2,752, 56
+3,109, 58 3,185, 68 69,526, 70 3,661, 80 2,331, 90 4,328, 92-98 3,050-4,044, 118 3,198, 120 3,075 -- every pair of the lane's
+ranges reached); five planted faults caught. Cost (`vu --example skin_bench`: 7,553 recorded skinned
+starts, 3.17 M pairs, callgrind less the copies): interpreter 149.3 M instructions (47 a pair), native 35.1 M (11 a pair),
+4.3x. **N5 must know**: wire `rest::tail`'s pc 0 to the header; the per-handler check's `to_tail` path goes away once
+752/847 are native (the passes are then compared whole at 876).
+
+**Lane vu1pipe (N3): VU1 native in the product** (`vu::native::vu1::{head, pipe}`; `client::Pipeline::new` turns
+the gate on, `VU_NATIVE=0` the control): the object header at pc 0 (0-148) and the common pipeline -- tags 104/106/
+108/110/112 (the batch's vertices to floats), 8/10/12/14 (through the camera, 1/w by DIV), 16/18/20/22 (fog),
+24/26/28/30 (lit), 32/34/36/38 (local lights: ERLENG/MFP), 84/86/88 (colour), 6 (back faces: 739's FMAND sees
+735's MAC), 40/64 and 42/44/46 (the kicks), 100. A launch whose list names anything else (82/102 and 1656, the
+map passes 48/50/52/54/114/116, decals, tints) runs on the interpreter whole. The facts encoded (`plan_dump` over the
+recordings): no delayed branch VI in these ranges; Q (466/476) and P (605) always the new values; the upper's
+operands read before its pair's lower writes and its result landing after the lower's store. MAC is folded from
+the newest FMAC once per handler (`Cx::fm`/`fa`/`flush`). Held: `native_handlers` (33,643 recorded launches, every
+handler invocation equal: tag 104 29,915, 6 20,442, 8 22,358, 40 20,265, 16 19,075, 24 13,445, 84 13,445, 100
+6,368, 112 2,181, 64 2,093, 10/18/42 1,449 each); `native_replay` **124,030 of 140,000 recorded launches whole
+native, 0 wrong** (was 0; refused: 1656 6,006, tags 48/50/82/114); the live sweep (33 maps x 4 yaws, 2 frames;
+MP71 draws nothing) `VU_NATIVE_HANDLERS=1` 33,642 launches every invocation equal (tags 6-44, 84-88, 100, 104
+reached; 14/22/30/36/38/46/106-112 not), `VU_NATIVE_CHECK=1` 81,160 whole native launches equal (refused 3,960:
+48/50/72/114); M51 `--play --full-pad` 1,500 frames under `VU_NATIVE_CHECK=1`: 2,763,077 VU1 launches native and
+equal, 721,090 interpreted (1656 446,190, 82 130,620, 48 90,734, 50 39,308, 114 14,238); the pipeline fuzz
+(`vu1_pipeline_runs_as_the_interpreter`, shaped batches and headers: 50,000 launches, 49,071 whole native equal,
+371 runaway refusals each an interpreter runaway; 11,071 launches handler by handler equal; every pipeline pair
+reached but 750, unreachable) and five planted faults caught. The suite gate: `recsuite.py --only
+cb-shoot-3,cb-shoot-4,cb-die-1,corpseC` byte-identical to aibody26's JSON (4 of 4); `identity.sh check` against the
+same binary at `VU_NATIVE=0` 103 of 103 equal; `client/tests/threaded.rs` (all 34 maps) 0 differ. Cost
+(`vu --example frame_bench`, every recorded launch through `Vu1::run`, callgrind): b-mission 75.8 M -> 41.1 M
+instructions a field, c-mission-late 107.5 M -> 61.5 M (1.8x: the launches still interpreted are ~35% of the
+interpreter's cost; on the native launches alone 4.7x, 3.5x with the gate's start copy); wall clock 14.5 -> 6.6 ms
+a field. FPS_LINE **Next (N4)**: 82/102 + 1656 (the skinned mesh: most of what M51 still interprets), the map passes
+48/50/52/54/114/116 (72 on the maps), then the never-dispatched tags fuzz-held; the gate's 16 KB start copy per
+native launch (only a mid-launch refusal reads it) is the next per-launch cost.
 
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to

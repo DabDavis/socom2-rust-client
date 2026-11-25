@@ -65,14 +65,15 @@ fn recorded_handlers_run_natively_as_interpreted() {
                 }
                 Record::Launch(l) => {
                     rec::apply(&mut shadow, &l.mem_before);
-                    if l.pc & 2047 == 873
+                    // (lane vu1rest) and every launch at 1656: the skinned mesh's continuation is native
+                    let pc = l.pc & 2047;
+                    if (pc == 873 && native::vu1::names_native(&shadow) || pc == native::vu1::SKIN)
                         && t.launches < max
                         && native::image(&vu.micro) == Ok(native::Image::Vu1R0001)
-                        && native::vu1::names_native(&shadow)
                     {
                         vu.state = l.before;
                         vu.mem.copy_from_slice(&shadow);
-                        let r = native::check_handlers(&mut vu, 873, &mut t).expect("the launch");
+                        let r = native::check_handlers(&mut vu, pc, &mut t).expect("the launch");
                         assert_eq!(
                             vu.state, l.after,
                             "{name}: launch {}: the stepped run differs from the recording",
@@ -89,6 +90,9 @@ fn recorded_handlers_run_natively_as_interpreted() {
         println!("{name}: {} (stepped runs equal to the recording: {matched})", t.summary());
         for (k, n) in t.equal {
             *all.equal.entry(k).or_default() += n;
+        }
+        for (k, n) in t.to_tail {
+            *all.to_tail.entry(k).or_default() += n;
         }
         for (k, n) in t.wrong_by {
             *all.wrong_by.entry(k).or_default() += n;

@@ -7,8 +7,13 @@ mod native_common;
 use native_common::*;
 use std::sync::atomic::Ordering;
 
+/// (lane vu1pipe) The plants are process-wide statics and the clip path's and the pipeline's fuzzes run each
+/// other's handlers: the tests that plant take this lock (cargo runs tests on threads).
+static PLANTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn every_planted_fault_is_caught() {
+    let _one = PLANTING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut vu) = vu0_image() else {
         println!("SKIP: no disc");
         return;
@@ -30,6 +35,7 @@ fn every_planted_fault_is_caught() {
 /// each must be caught by the clip-path fuzz (`native_fuzz.rs`).
 #[test]
 fn every_planted_clip_fault_is_caught() {
+    let _one = PLANTING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(micro) = vu1_image() else {
         println!("SKIP: no VU1 recording for the image");
         return;
@@ -57,6 +63,7 @@ fn every_planted_clip_fault_is_caught() {
 /// fuzz (`native_fuzz.rs`), whole launches and handler by handler.
 #[test]
 fn every_planted_pipeline_fault_is_caught() {
+    let _one = PLANTING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(micro) = vu1_image() else {
         println!("SKIP: no VU1 recording for the image");
         return;

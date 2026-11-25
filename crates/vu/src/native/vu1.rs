@@ -202,6 +202,11 @@ type Handler = fn(&mut Cx) -> Result<Next, Refusal>;
 /// The native handler for a jump-table target (`884 + tag`, as `jr vi03` at 882 reaches it, masked to
 /// micro memory), if written.
 fn handler(target: u32) -> Option<Handler> {
+    // (lane vu1rest) the map passes, the skinned mesh, decals, tints and the never-built tags; and the
+    // continuation at SKIN, the code an MSCNT (or a jump) resumes at
+    if let Some(h) = rest::handler(target) {
+        return Some(h);
+    }
     match target {
         END => Some(end),
         clip::TAG2 => Some(clip::tag2),
@@ -245,7 +250,11 @@ fn handler(target: u32) -> Option<Handler> {
 
 /// The jump-table targets with a native handler (the end command's included).
 pub fn native_targets() -> Vec<u32> {
-    (0..61).map(|t| TABLE + 2 * t).filter(|&t| handler(t).is_some()).collect()
+    (0..61)
+        .map(|t| TABLE + 2 * t)
+        .chain([SKIN])
+        .filter(|&t| handler(t).is_some())
+        .collect()
 }
 
 /// Whether the list at qw 340, walked as the dispatch walks it to the end command, names a command with a
@@ -319,30 +328,53 @@ fn target_of(tag: u32) -> u32 {
 /// index after tag 2 or 4, inside the walked list) passes exactly when its commands are native; anything
 /// else the run meets that is not native refuses mid-launch, and a mid-launch refusal runs the interpreter
 /// from the start -- never a wrong native run.
-pub fn covers(_st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
+pub fn covers(st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
+    let mut vi14 = 0u32; // 875 iaddiu vi14, vi00, 0
     if pc == HEAD {
+        // (lane vu1pipe) the header runs no command
         return Ok(());
     }
-    if pc != LOOP {
+    if pc == SKIN {
+        // (lane vu1rest) the continuation: another bone (vi05 bit 2 clear) ends at 1655 again; the last
+        // goes on with the list from the cursor as it stands
+        if handler(SKIN).is_none() {
+            return Err(Refusal::Entry { pc });
+        }
+        if st.vi[5] & 4 == 0 {
+            return Ok(());
+        }
+        vi14 = st.vi[14];
+    } else if pc != LOOP {
         return Err(Refusal::Entry { pc });
     }
-    let mut vi14 = 0u32; // 875 iaddiu vi14, vi00, 0
     for _ in 0..MAX_COMMANDS {
         let target = target_of(tag_at(mem, vi14));
         vi14 = (vi14 + 1) & 0xFFFF;
         if handler(target).is_none() {
             return Err(Refusal::Handler { target });
         }
-        if target == END {
+        // (lane vu1pipe) tag 82 always ends the launch at its E bit (1655): what follows in the list is the
+        // continuation's at 1656, walked by that launch's own gate. The map passes step the cursor past their
+        // own layer quadwords (`vi14 += 8 / 11 / 6 + 3 / 12 / 14` per layer, by the command's `.z`) and tag 68
+        // sends it back to 0, so the walk cannot follow them by one quadword a command: from there the run
+        // itself is the check (a command not native refuses mid-launch, and the interpreter reruns the launch
+        // from its start).
+        if target == END || target == skin::TAG82 || moves_cursor(target) {
             return Ok(());
         }
     }
     Err(Refusal::Runaway)
 }
 
+/// Whether a command moves the list's cursor by its own data (the map passes, tag 68's restart).
+fn moves_cursor(target: u32) -> bool {
+    use maps::*;
+    matches!(target, TAG48 | TAG50 | TAG52 | TAG54 | TAG56 | TAG58 | TAG60 | TAG62 | TAG118 | TAG120 | rest::TAG68)
+}
+
 /// A launch from `pc`: the end pc (the E bit's delay slot), the kicks appended in program order.
 pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut Vec<GifPacket>) -> Result<u32, Refusal> {
-    if pc != LOOP && pc != HEAD {
+    if pc != LOOP && pc != SKIN && pc != HEAD {
         return Err(Refusal::Entry { pc });
     }
     let _rtz = crate::float::hw::Rtz::new();
@@ -358,10 +390,21 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
         cx.flush();
         return Ok(end);
     }
-    // 873 NOP/NOP (the delay slot an MSCNT resumes at); 874 xtop vi01; 875 iaddiu vi14, vi00, 0
-    cx.s.vi[1] = cx.s.top & 0xFFFF;
-    cx.s.vi[14] = 0;
-    cx.steps += 3;
+    if pc == SKIN {
+        // (lane vu1rest) the skinned mesh's continuation (`skin::resume`): another bone ends the launch at
+        // 1655 again; the last goes on to the next command, the cursor as the launch before left it
+        let h = handler(SKIN).ok_or(Refusal::Entry { pc })?;
+        let next = h(&mut cx);
+        cx.flush();
+        if let Next::End(end) = next? {
+            return Ok(end);
+        }
+    } else {
+        // 873 NOP/NOP (the delay slot an MSCNT resumes at); 874 xtop vi01; 875 iaddiu vi14, vi00, 0
+        cx.s.vi[1] = cx.s.top & 0xFFFF;
+        cx.s.vi[14] = 0;
+        cx.steps += 3;
+    }
     // no count of commands bounds the loop (a clipped triangle's commands run once per triangle): the
     // pairs do, every command costing at least ten
     loop {
@@ -387,3 +430,9 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
         }
     }
 }
+
+// (lane vu1rest, N4) the rest of the table: the map passes, the skinned mesh, and the small handlers with the
+// registry and helpers they share (`rest`'s table accounts for every jump-table entry)
+pub mod maps;
+pub mod rest;
+pub mod skin;
