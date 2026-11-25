@@ -110,3 +110,20 @@ fn recorded_launches_run_natively_as_recorded() {
     }
     assert_eq!(wrong, 0, "native launches differ from the recording");
 }
+
+/// (lane vu1final) The product's launch path ([`native::run_native`], what `Vu1::run` is without the `oracle`
+/// feature, where a refusal panics) refuses an image it was not written for before touching anything: the
+/// refusal and no start registers (the launch never began), the registers and memory as they were.
+#[test]
+fn product_path_refuses_an_unknown_image_untouched() {
+    let mut vu = vu::Vu1::new();
+    vu.micro[0] = 0x1234_5678;
+    vu.mem[7] = 42;
+    let st0 = vu.state;
+    match native::run_native(&mut vu, 873) {
+        Err((Refusal::Image(h), None)) => assert_eq!(h, native::micro_hash(&vu.micro)),
+        r => panic!("expected an image refusal, got {:?}", r.map(|r| r.end_pc)),
+    }
+    assert_eq!(vu.state, st0);
+    assert_eq!(vu.mem[7], 42);
+}

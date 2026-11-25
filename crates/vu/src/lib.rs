@@ -25,8 +25,11 @@ pub mod core;
 pub mod float;
 pub mod native;
 pub mod rec;
+#[cfg(feature = "oracle")]
 pub mod tables;
 pub mod vif;
 
-pub use crate::core::{GifPacket, Refusal, PlanInfo, RunResult, Snap, Snaps, TraceRow, Track, Vu1, VuError, VuState, kick_length};
+pub use crate::core::{GifPacket, RunResult, Vu1, VuError, VuState, kick_length};
+#[cfg(feature = "oracle")]
+pub use crate::core::{PlanInfo, Refusal, Snap, Snaps, TraceRow, Track};
 pub use crate::vif::{NoHost, Vif1, VifHost};

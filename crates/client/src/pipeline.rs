@@ -306,9 +306,11 @@ struct VuProf {
     /// VU1_SPEC=1: each launch also run from the launch before it's starting registers and memory (with the
     /// VIF1 writes between) -- whether it would have given the same output a launch early. Per program: tried,
     /// equal.
+    #[cfg(feature = "oracle")]
     spec: Option<Box<SpecExp>>,
 }
 
+#[cfg(feature = "oracle")]
 struct SpecExp {
     vu: Vu1,
     /// (lane vujit5) chains: a launch at another pc than 873 after one at 873 starts one. The chain before's
@@ -337,6 +339,8 @@ struct SpecExp {
 impl VuProf {
     fn new() -> Option<Self> {
         let every = std::env::var("VU1_REPORT").ok()?.parse().ok()?;
+        // (lane vu1final) VU1_SPEC runs the interpreter (tracked runs): the oracle build's only
+        #[cfg(feature = "oracle")]
         let spec = std::env::var_os("VU1_SPEC").map(|_| {
             Box::new(SpecExp {
                 vu: Vu1::new(),
@@ -358,10 +362,14 @@ impl VuProf {
                 by: Default::default(),
             })
         });
-        Some(VuProf { every, spec, ..Default::default() })
+        #[cfg(feature = "oracle")]
+        return Some(VuProf { every, spec, ..Default::default() });
+        #[cfg(not(feature = "oracle"))]
+        Some(VuProf { every, ..Default::default() })
     }
     fn end_frame(&mut self) {
         self.frames += 1;
+        #[cfg(feature = "oracle")]
         if let Some(sp) = self.spec.as_mut() {
             sp.frame_mark = true;
         }
@@ -393,6 +401,7 @@ impl VuProf {
                 c[4] as f64 / n
             );
         }
+        #[cfg(feature = "oracle")]
         if let Some(sp) = self.spec.as_mut() {
             let mut v: Vec<_> = sp.by.iter().collect();
             v.sort();
@@ -415,6 +424,7 @@ impl VuProf {
     }
 }
 
+#[cfg(feature = "oracle")]
 impl SpecExp {
     /// The chain ended: its tracked run from the guess checked against the truth.
     fn close(&mut self) {
@@ -578,6 +588,7 @@ impl VifHost for ToGs<'_> {
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
             let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+            #[cfg(feature = "oracle")]
             if let Some(sp) = p.spec.as_mut() {
                 sp.before_launch(vu, pc);
             }
@@ -598,6 +609,7 @@ impl VifHost for ToGs<'_> {
             e[3] += r.kicks.len() as u64;
             e[4] += r.kicks.iter().map(|k| k.data.len() as u64).sum::<u64>();
         }
+        #[cfg(feature = "oracle")]
         if let Some(sp) = self.prof.as_mut().and_then(|p| p.spec.as_mut())
             && let Ok(r) = r.as_ref()
         {
@@ -1105,12 +1117,16 @@ impl Pipeline {
                     let (mut q, mut st) = (Vec::new(), FrameStats::default());
                     // (lane vu1native) the profile the last thread handed back, else a new one
                     let mut prof = prof0.or_else(VuProf::new);
+                    #[cfg(feature = "oracle")]
                     if prof.as_ref().is_some_and(|p| p.spec.is_some()) && vu.wlog.is_none() {
                         vu.wlog = Some(Vec::new());
                     }
                     // VU1_DUMP=path (with VU1_REPORT): micro memory and each pair's executions (the coverage
                     // run: block by block, not compiled) written at each report
+                    // (lane vu1final) the coverage is the interpreter's: the oracle build's only
+                    #[cfg(feature = "oracle")]
                     let dump = std::env::var("VU1_DUMP").ok().filter(|_| prof.is_some());
+                    #[cfg(feature = "oracle")]
                     if dump.is_some() && vu.coverage.is_none() {
                         vu.coverage = Some(vec![0; 2048]);
                     }
@@ -1136,6 +1152,7 @@ impl Pipeline {
                             VMsg::Fwd(m) => {
                                 if let (Some(p), Msg::EndFrame) = (prof.as_mut(), &m) {
                                     p.end_frame();
+                                    #[cfg(feature = "oracle")]
                                     if let (Some(d), Some(c)) = (&dump, vu.coverage.as_ref())
                                         && p.frames % p.every == 0
                                     {

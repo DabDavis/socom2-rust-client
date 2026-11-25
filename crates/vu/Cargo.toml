@@ -1,13 +1,20 @@
 [package]
 name = "vu"
-description = "VU1 micro mode and VIF1, interpreted: the game's own microcode run as the native port runs it, bit for bit"
+description = "VU1 and VU0 micro mode and VIF1: the game's own microprograms as native Rust, held bit for bit to the port's interpreter (the oracle feature)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# (lane vu1final) The interpreter (core::interp, the tables, the planner, the tracked runs): the native code's
+# oracle. Off in the product; every test, the fuzz, the replays, the live checks (VU_NATIVE_CHECK,
+# VU_NATIVE_HANDLERS, VU_NATIVE=0) and the benches turn it on.
+oracle = []
+
 [dependencies]
 
 [dev-dependencies]
+vu = { path = ".", features = ["oracle"] }
 oracle.workspace = true
 overlay.workspace = true

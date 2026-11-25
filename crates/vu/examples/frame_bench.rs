@@ -2,11 +2,12 @@
 //! EVERY recorded launch of a recording (`PLAT_VU1_RECORD`) from its recorded start through [`Vu1::run`] with
 //! the native gate on (`native`: a launch whose list names a handler not native yet falls back to the
 //! interpreter, as in the product) or off (`interp`), or only the start copied (`none`, the harness's own cost
-//! to subtract). Outside the measured loop every launch is checked against the recording (end pc, registers,
+//! to subtract). (lane vu1final) `product`: the product build's path ([`vu::native::run_native`]: no list
+//! pre-scan, no 16 KB start copy -- the oracle gate's `native` keeps both for its interpreter rerun). Outside the measured loop every launch is checked against the recording (end pc, registers,
 //! memory, kicks), so a fast wrong engine cannot report a cost.
 //!
 //! ```text
-//! frame_bench native|interp|none [FILE.vu1rec [N]]   (default ~/.cache/socom-vu/b-mission.vu1rec, its first
+//! frame_bench native|product|interp|none [FILE.vu1rec [N]]   (default ~/.cache/socom-vu/b-mission.vu1rec, its first
 //!                                                    N launches: default 10,000)
 //! valgrind --tool=callgrind --toggle-collect='*frame_bench*launches*' target/release/examples/frame_bench native
 //! ```
@@ -30,7 +31,9 @@ fn launches(vu: &mut Vu1, starts: &[Start], mode: &str) -> u64 {
     for l in starts {
         vu.state = l.st;
         vu.mem.copy_from_slice(&l.mem);
-        if mode != "none" {
+        if mode == "product" {
+            s += vu::native::run_native(vu, l.pc).unwrap().kicks.len() as u64;
+        } else if mode != "none" {
             s += vu.run(l.pc).unwrap().kicks.len() as u64;
         }
     }
@@ -83,17 +86,17 @@ fn main() {
         }
     }
     vu.set_micro_trusted(true);
-    vu.set_native(mode == "native");
+    vu.set_native(mode == "native" || mode == "product");
     // the check, outside the measured loop
     if std::env::var_os("FRAME_BENCH_NOCHECK").is_none() && mode != "none" {
         for (l, (end, after, mem, kicks)) in starts.iter().zip(&wants) {
             vu.state = l.st;
             vu.mem.copy_from_slice(&l.mem);
-            let r = vu.run(l.pc).unwrap();
+            let r = if mode == "product" { vu::native::run_native(&mut vu, l.pc).unwrap() } else { vu.run(l.pc).unwrap() };
             assert!(r.end_pc == *end && vu.state == *after && vu.mem == *mem && r.kicks == *kicks, "a launch differs from the recording");
         }
         println!("{mode}: {} launches equal to the recording", starts.len());
-        vu.set_native(mode == "native");
+        vu.set_native(mode == "native" || mode == "product");
     }
     let t0 = std::time::Instant::now();
     let mut s = 0;

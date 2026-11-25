@@ -2064,6 +2064,7 @@ version = "0.1.0"
 dependencies = [
  "oracle",
  "overlay",
+ "vu",
 ]
 
 [[package]]
