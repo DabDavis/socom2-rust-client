@@ -477,8 +477,9 @@ that cannot fail will lie).
     away (counts of 65,535): the random-list fuzz maps them to 66.
   - (lane vu1pipe) **VU1 runs native in the product** (`client::Pipeline::new`: `set_native(true)`; `VU_NATIVE=0` the
     control): the header at pc 0 (`native/vu1/head.rs`) and the common pipeline (`native/vu1/pipe.rs`: tags 6-46, 64,
-    84-88, 100, 104-112) besides the clip path; a launch whose list names anything else (82/102 and 1656, the map
-    passes 48-62/114-120, decals, tints) runs on the interpreter whole. Traps: within a pair the upper's operands are
+    84-88, 100, 104-112), with the clip path and N4's rest the whole table (140,000 of 140,000 recorded launches).
+    The gate's list walk stops at tag 82 and at the cursor-stepping commands (`vu1::moves_cursor`: the passes, 68);
+    past them a command not native refuses mid-launch and the interpreter reruns the launch. Traps: within a pair the upper's operands are
     read before the lower writes (`itof15.w vf21, vf20 | lq vf20`) and its result lands after the lower's store
     (`itof4 vf21 | sq vf21`: the OLD vf21 stored); the I bit's LOI is set before its own pair's upper; MAC is folded
     from the newest FMAC once per handler (`Cx::fm`/`fa`, `Cx::flush`: MAX/MINI/ITOF/FTOI write none). A fuzz that
