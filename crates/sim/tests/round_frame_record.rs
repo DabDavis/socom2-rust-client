@@ -14,7 +14,7 @@
 //! first seen in the victim's next tick: its `[ai] <id> a` line of N + 2 holds the new top blend (state 8), its lines
 //! of N + 1 the old. (A flinch is not counted: WeaponHitAnim may not push -- the anim held -- so a later change is not
 //! its answer.) What `Combat::land` after the followers' tick
-//! does (LAND_EARLY=1, the viewer's control: the rounds landed before the SEALs' tick of N + 1 -- the answer seen a
+//! does (the viewer's LAND_EARLY=1 control, deleted at lane switches: the rounds landed before the SEALs' tick of N + 1 -- the answer seen a
 //! frame early).
 
 fn recs() -> Vec<String> {
