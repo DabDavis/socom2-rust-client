@@ -71,12 +71,17 @@ fn vu1_native_runs_as_the_interpreter() {
                     t => t,
                 },
             };
+
+            // (lane vu1rest) nor this lane's handlers (and the continuation a jump to 1656 lands in): they walk
+            // random counts over random memory too -- `tests/native_rest.rs` drives them with shaped data
+            let tag = if native::vu1::rest::is_rest((tag + 884) & 2047) { 66 } else { tag };
             vu.mem[(340 + k as usize) * 4] = tag;
         }
         vu.mem[(340 + n as usize) * 4] = (vu.mem[(340 + n as usize) * 4] & 0xFFFF_0000) | 66;
         let pc = match rng.below(8) {
             0 => 0,
-            1 => 1656,
+            // (lane vu1rest) 1656 is native: `tests/native_rest.rs` drives it with shaped bones
+            1 if !native::vu1::rest::is_rest(1656) => 1656,
             _ => 873,
         };
         both(&mut vu, Image::Vu1R0001, pc, &mut t);

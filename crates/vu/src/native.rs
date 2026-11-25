@@ -188,8 +188,7 @@ fn gated(vu: &mut Vu1, gate: &mut Gate, pc: u32) -> Option<Result<RunResult, VuE
         Err(why) => return refuse(gate, why),
     };
     if img == Image::Vu1R0001
-        && pc == vu1::LOOP
-        && vu1::names_native(&vu.mem)
+        && (pc == vu1::LOOP && vu1::names_native(&vu.mem) || pc == vu1::SKIN && vu1::native_targets().contains(&vu1::SKIN))
         && let Some(t) = gate.handlers.as_mut()
     {
         let wrong = t.wrong();
@@ -404,6 +403,9 @@ pub struct HandlerTally {
     pub equal: BTreeMap<u32, u64>,
     /// Invocations that differed.
     pub wrong_by: BTreeMap<u32, u64>,
+    /// (lane vu1rest) Of `equal`, the invocations compared only to their tail (a map pass's `jr vi06` to
+    /// 752/847 while the code there is not native: the body to the jump).
+    pub to_tail: BTreeMap<u32, u64>,
     /// Invocations not compared, by reason (a timing a snapshot cannot carry, a runaway, a native refusal).
     pub unproven: BTreeMap<String, u64>,
     /// The first differences, described.
@@ -417,8 +419,18 @@ impl HandlerTally {
         self.wrong_by.values().sum()
     }
     pub fn summary(&self) -> String {
-        let name = |t: &u32| format!("tag {}", *t as i32 - vu1::TABLE as i32);
-        let eq: Vec<String> = self.equal.iter().map(|(t, n)| format!("{} {n}", name(t))).collect();
+        let name = |t: &u32| match *t {
+            vu1::SKIN => "pc 1656".to_string(),
+            t => format!("tag {}", t as i32 - vu1::TABLE as i32),
+        };
+        let eq: Vec<String> = self
+            .equal
+            .iter()
+            .map(|(t, n)| match self.to_tail.get(t) {
+                Some(b) => format!("{} {n} ({b} to the tail)", name(t)),
+                None => format!("{} {n}", name(t)),
+            })
+            .collect();
         let wr: Vec<String> = self.wrong_by.iter().map(|(t, n)| format!("{} {n}", name(t))).collect();
         format!(
             "{} launches; handler invocations equal: [{}]; wrong: [{}]; not compared: {:?}",
@@ -436,19 +448,29 @@ impl HandlerTally {
 /// or the launch's end): every register, data memory, the kicks it made, where it left and the number of
 /// pairs it ran. The launch's result is the interpreter's (`vu` is left as the interpreter left it).
 /// Handlers entered with Q or P still in flight are not compared (the snapshot shows the old value).
+/// (lane vu1rest) A handler whose last jump leads to code with no native handler yet (a map pass's `jr vi06`
+/// into tag 40's or 42's body, tag 0's `b 0`) is compared at that jump instead ([`vu1::rest::run_body`], the
+/// snapshot at the tail pc; counted in `to_tail`); a launch at 1656 compares its continuation
+/// (`handler(SKIN)`) from the launch's start.
 pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<RunResult, VuError> {
     let mut at = vu1::native_targets();
     at.push(876);
+    // (lane vu1rest) the tails a pass leaves for (752, 847: tags 40's and 42's bodies; 0: the header), where
+    // a pass whose tail is not native is compared
+    at.extend([0, 752, 847]);
     vu.snaps = Some(Snaps::at(&at));
     let res = vu.run_interp(pc);
     let snaps = vu.snaps.take().map(|s| s.taken).unwrap_or_default();
     t.launches += 1;
     let Ok(r) = &res else { return res };
     for (i, e) in snaps.iter().enumerate() {
-        if e.pc == 876 {
+        let target = e.pc as u32;
+        // an entry: a native handler's jump-table target (or the continuation at 1656, a launch's start)
+        if matches!(target, 0 | 752 | 847 | 876) || (target == vu1::SKIN && i != 0) {
             continue;
         }
-        let target = e.pc as u32;
+        // a handler whose last jump leads to code not native yet is compared to that jump
+        let tail = vu1::rest::tail_of(target).filter(|&p| !vu1::rest::tail_native(p));
         let mut unproven = |why: &str| {
             *t.unproven
                 .entry(format!("tag {}: {why}", target as i32 - vu1::TABLE as i32))
@@ -458,7 +480,8 @@ pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<Run
             unproven("Q or P in flight at entry");
             continue;
         }
-        let exit = snaps.get(i + 1);
+        // its exit: the next pass through 876 (or its tail), none when the launch ended inside it
+        let exit = snaps[i + 1..].iter().find(|x| x.pc as u32 == tail.unwrap_or(876));
         if exit.is_none() && r.runaway {
             unproven("the interpreter ran away");
             continue;
@@ -471,8 +494,25 @@ pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<Run
         }
         let (mut st, mut mem, mut kicks) = (e.state, e.mem.clone(), Vec::new());
         let memr: &mut [u32; MEMQ * 4] = mem.as_mut_slice().try_into().unwrap();
-        let (got, steps) = vu1::run_handler(target, &mut st, memr, &mut kicks).expect("a native target");
+        let (got, steps) = match tail {
+            Some(_) => {
+                let (r, n) = vu1::rest::run_body(target, &mut st, memr, &mut kicks).expect("a pass");
+                (r.map(vu1::Next::End), n)
+            }
+            None => vu1::run_handler(target, &mut st, memr, &mut kicks).expect("a native target"),
+        };
+        if tail.is_some() && exit.is_none() {
+            unproven("the interpreter never reached the tail");
+            continue;
+        }
         let (want_next, want_st, want_mem, want_kicks, want_steps) = match exit {
+            Some(x) if tail.is_some() => (
+                vu1::Next::End(x.pc as u32),
+                &x.state,
+                &x.mem[..],
+                &r.kicks[e.kicks..x.kicks],
+                x.steps as u64 - e.steps as u64,
+            ),
             Some(x) => (
                 vu1::Next::Loop,
                 &x.state,
@@ -510,7 +550,12 @@ pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<Run
             Ok(_) => None,
         };
         match bad {
-            None => *t.equal.entry(target).or_default() += 1,
+            None => {
+                *t.equal.entry(target).or_default() += 1;
+                if tail.is_some() {
+                    *t.to_tail.entry(target).or_default() += 1;
+                }
+            }
             Some(b) => {
                 *t.wrong_by.entry(target).or_default() += 1;
                 if t.first.len() < 8 {

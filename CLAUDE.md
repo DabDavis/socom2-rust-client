@@ -458,6 +458,17 @@ that cannot fail will lie).
     a delay slot restarts the history; a branch can sit in a `bal`'s delay slot (1767). The gate's list walk is a
     conservative filter (handlers move the cursor: 1053/1096); the fuzz holds a native run the gate refused to the
     interpreter. A recording's FIRST snapshot can precede the micro load (a-frontend): take the image by its hash.
+  - (lane vu1rest) **The rest of VU1's table is native** (`native/vu1/{maps,skin,rest}.rs`; `rest.rs`'s doc
+    accounts for all 61 jump-table entries by lane). The map passes end in `jr vi06` INTO tags 40's/42's bodies (752,
+    847) and tag 0 in `b 0` (the header): a pass runs its tail through that tag's own handler (its `b`/NOP table pair
+    uncounted), so it is native whole only once those are; until then it refuses at the tail (`Refusal::Jump`) and
+    `check_handlers` holds its body to the interpreter's machine AT the tail pc (`to_tail` counts). The skinned mesh's
+    continuation is `handler(SKIN)` (1656: an MSCNT, or a dispatch that jumps there) and `launch` takes pc 1656; its
+    list goes on from the cursor the launch before left. Traps: 1260 writes vf27.w from both halves (the upper lands
+    last); 1291's FMAND reads 1287's MAC; tag 52's second loop pass kicks qw 32 (1289 clobbers vi05). Light, shadow
+    and projected maps, tints, decals (70), 80, 90, 98, 0, 68, 74 never ran in a sample: `tests/native_rest.rs` (shaped
+    from vis_vu.cpp's builders) is their only hold. A random command list over random memory runs these handlers
+    away (counts of 65,535): the random-list fuzz maps them to 66.
 - `pkt` (op 17, `Frame::render_world`) -- RenderWorld whole. Its traps:
   - **Op 15's walk is not the decomp's in two places**: RenderVisual's `opacity` is ONE variable
     across a node's visuals (DrawLOD's fade carries to the next visual; op 15's oracle walk copies

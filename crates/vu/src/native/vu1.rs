@@ -62,6 +62,11 @@ type Handler = fn(&mut Cx) -> Result<Next, Refusal>;
 /// The native handler for a jump-table target (`884 + tag`, as `jr vi03` at 882 reaches it, masked to
 /// micro memory), if written.
 fn handler(target: u32) -> Option<Handler> {
+    // (lane vu1rest) the map passes, the skinned mesh, decals, tints and the never-built tags; and the
+    // continuation at SKIN, the code an MSCNT (or a jump) resumes at
+    if let Some(h) = rest::handler(target) {
+        return Some(h);
+    }
     match target {
         END => Some(end),
         clip::TAG2 => Some(clip::tag2),
@@ -74,7 +79,11 @@ fn handler(target: u32) -> Option<Handler> {
 
 /// The jump-table targets with a native handler (the end command's included).
 pub fn native_targets() -> Vec<u32> {
-    (0..61).map(|t| TABLE + 2 * t).filter(|&t| handler(t).is_some()).collect()
+    (0..61)
+        .map(|t| TABLE + 2 * t)
+        .chain([SKIN])
+        .filter(|&t| handler(t).is_some())
+        .collect()
 }
 
 /// Whether the list at qw 340, walked as the dispatch walks it to the end command, names a command with a
@@ -146,11 +155,21 @@ fn target_of(tag: u32) -> u32 {
 /// index after tag 2 or 4, inside the walked list) passes exactly when its commands are native; anything
 /// else the run meets that is not native refuses mid-launch, and a mid-launch refusal runs the interpreter
 /// from the start -- never a wrong native run.
-pub fn covers(_st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
-    if pc != LOOP {
+pub fn covers(st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
+    let mut vi14 = 0u32; // 875 iaddiu vi14, vi00, 0
+    if pc == SKIN {
+        // (lane vu1rest) the continuation: another bone (vi05 bit 2 clear) ends at 1655 again; the last
+        // goes on with the list from the cursor as it stands
+        if handler(SKIN).is_none() {
+            return Err(Refusal::Entry { pc });
+        }
+        if st.vi[5] & 4 == 0 {
+            return Ok(());
+        }
+        vi14 = st.vi[14];
+    } else if pc != LOOP {
         return Err(Refusal::Entry { pc });
     }
-    let mut vi14 = 0u32; // 875 iaddiu vi14, vi00, 0
     for _ in 0..MAX_COMMANDS {
         let target = target_of(tag_at(mem, vi14));
         vi14 = (vi14 + 1) & 0xFFFF;
@@ -166,7 +185,7 @@ pub fn covers(_st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
 
 /// A launch from `pc`: the end pc (the E bit's delay slot), the kicks appended in program order.
 pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut Vec<GifPacket>) -> Result<u32, Refusal> {
-    if pc != LOOP {
+    if pc != LOOP && pc != SKIN {
         return Err(Refusal::Entry { pc });
     }
     let _rtz = crate::float::hw::Rtz::new();
@@ -176,10 +195,19 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
         k: kicks,
         steps: 0,
     };
-    // 873 NOP/NOP (the delay slot an MSCNT resumes at); 874 xtop vi01; 875 iaddiu vi14, vi00, 0
-    cx.s.vi[1] = cx.s.top & 0xFFFF;
-    cx.s.vi[14] = 0;
-    cx.steps += 3;
+    if pc == SKIN {
+        // (lane vu1rest) the skinned mesh's continuation (`skin::resume`): another bone ends the launch at
+        // 1655 again; the last goes on to the next command, the cursor as the launch before left it
+        let h = handler(SKIN).ok_or(Refusal::Entry { pc })?;
+        if let Next::End(end) = h(&mut cx)? {
+            return Ok(end);
+        }
+    } else {
+        // 873 NOP/NOP (the delay slot an MSCNT resumes at); 874 xtop vi01; 875 iaddiu vi14, vi00, 0
+        cx.s.vi[1] = cx.s.top & 0xFFFF;
+        cx.s.vi[14] = 0;
+        cx.steps += 3;
+    }
     // no count of commands bounds the loop (a clipped triangle's commands run once per triangle): the
     // pairs do, every command costing at least ten
     loop {
@@ -203,3 +231,9 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
         }
     }
 }
+
+// (lane vu1rest, N4) the rest of the table: the map passes, the skinned mesh, and the small handlers with the
+// registry and helpers they share (`rest`'s table accounts for every jump-table entry)
+pub mod maps;
+pub mod rest;
+pub mod skin;
