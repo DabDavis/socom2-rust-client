@@ -1041,18 +1041,17 @@ impl Scene {
         // (lane pplayer18) the walk -- the mission's CZAnims, priority 3.0 -- between the player's PreTick
         // (entity_pre_tick 1.0) and its Tick (entity_tick 4.6), st_core.cpp's AddTask list: the tick parked after
         // PreTick, the walk run, the Tick on what it left (m51bs's otc_init: the controllers off, the menu state 5)
-        let split = self.mz.as_ref().is_some_and(|m| m.free.is_some()) && std::env::var("PP18_WALK_AFTER").map_or(true, |v| v != "1");
+        let split = self.mz.as_ref().is_some_and(|m| m.free.is_some());
         p.split_pre = split;
         // (lane pplayer19) PickVariant's rand() is the game's one stream: the player's draws taken from the world's
-        // (the walk's and the AIs') at its place in the frame, not a stream of its own (PP19_OWN_RAND=1: the old own stream)
-        let shared_rand = std::env::var("PP19_OWN_RAND").map_or(true, |v| v != "1");
+        // (the walk's and the AIs') at its place in the frame, not a stream of its own
         let rand_in = |p: &mut play::Play, mz: &Option<client::mzanim::Mission>| {
-            if shared_rand && let Some(m) = mz.as_ref() {
+            if let Some(m) = mz.as_ref() {
                 p.player.rand = sim::ai::Lcg(m.ps.rand.state);
             }
         };
         let rand_out = |p: &play::Play, mz: &mut Option<client::mzanim::Mission>, at: &str| {
-            if shared_rand && let Some(m) = mz.as_mut() {
+            if let Some(m) = mz.as_mut() {
                 let mut n = 0u64;
                 let mut g = sim::ai::Lcg(m.ps.rand.state);
                 let mut v = vec![];
@@ -1175,10 +1174,6 @@ impl Scene {
             let me = self.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.iter().position(|s| s.player));
             let live = self.tlive.as_ref();
             cb.ai_attack(&|i| live?.seen(i, me?));
-        }
-        // (lane pplayer14) the negative control: the rounds landed before the AIs' tick, as before lane pplayer13
-        if combat::land_early() {
-            self.combat_land(p);
         }
         // (lane combat5's player death and death camera: `combat_land` and `death_cam_step`, lane pplayer14)
         if let (Some(cb), Some(mz)) = (self.combat.as_mut(), self.mz.as_mut()) {
@@ -1338,8 +1333,7 @@ impl Scene {
         // closed by this frame's HUD tick (CHUD::Tick, after the scheduler) frees the NEXT frame's walk, and one opened by
         // this frame's walk leaves the rest of this frame's scheduler running: the frame's end state let the walk run on
         // the closing frame (cb-shoot-3: camera_jiggle a frame ahead 905-1168, the 1379 pop-up a frame early).
-        // PP20_PAUSE_END=1 the old read (the control)
-        let sched_paused = if std::env::var("PP20_PAUSE_END").is_ok_and(|v| v == "1") { p.paused() } else { paused0 };
+        let sched_paused = paused0;
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) && !sched_paused {
             if !walked {
                 self.walk_run(p, pad, dt, cross);
@@ -1366,15 +1360,15 @@ impl Scene {
         {
             // (lane pplayer19) camera_jiggle's node as THIS frame's walk left it (the scheduler's CZAnim 3.0 before the
             // camera's 12.0) -- the frame start's was the last walk's: the camera's sway a frame behind the record's Ac
-            // matrix (PP19_FX_BEFORE=1, the control)
-            let effects = if std::env::var("PP19_FX_BEFORE").is_ok_and(|v| v == "1") { effects } else { self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects()) };
+            // matrix
+            let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
             let w = self.world.as_ref().unwrap();
             p.finish(w, &self.engine.assets, effects);
         }
         // (lane pplayer18) CHUD::Tick after the frame's scheduler: the film's HudTick (CZHudMissionCams: the cross's skip,
         // CleanupCamera) on this frame's cross, so the next frame's PreTick reads what it left (`Mission::film_hud_tick`;
-        // PP18_HUD_IN_WALK=1 the old place, inside the next walk)
-        if std::env::var("PP18_HUD_IN_WALK").map_or(true, |v| v != "1") && !p.paused() {
+        // before lane pplayer18 it ran inside the next walk)
+        if !p.paused() {
             let ran = self.mz.as_mut().is_some_and(|m| {
                 if let Some(f) = m.film.as_mut() {
                     f.cross_rising = p.cross_rising;
@@ -1464,7 +1458,7 @@ impl Scene {
     /// (m_32) -- and rings 0.4901 R + 0.4657 G + 0.0441 B over 256 a pixel. The thread runs after the EE's tick, so
     /// the tick reads the samples to the last frame, and this frame's sample is the world as RenderWorld left it
     /// (the flush precedes the post kicks). The colours kicked are the last tick's (lane M13: rec21v's 6792).
-    /// NOT bit-held: no record carries a live ring next to this side's frame; PP20_NO_POST=1 the control (none drawn).
+    /// NOT bit-held: no record carries a live ring next to this side's frame.
     fn live_post(&mut self) {
         // (the GPU back end draws the passes too: its frame buffer as a texture, `tex_from_buffers`)
         // the last frame's sample into its slot, before anything reads the ring
@@ -1474,9 +1468,6 @@ impl Scene {
                 eprintln!("[pp20] post: last frame's sample {br}");
             }
             self.post_ring.0[slot as usize] = br;
-        }
-        if std::env::var("PP20_NO_POST").is_ok_and(|v| v == "1") {
-            return;
         }
         let Some(m) = self.mz.as_mut().filter(|m| m.free.is_some()) else { return };
         if !m.effect.on {
@@ -3706,10 +3697,10 @@ fn main() {
                     };
                     p.rec_feed = std::env::var("PADREC_AIM").is_ok_and(|v| v == "1");
                     p.cast_seen = None;
-                    p.rec_draws = std::env::var("PADREC_DRAWS").map_or(true, |v| v != "0").then(|| {
+                    p.rec_draws = {
                         let v = &r.frames[k as usize].variants;
-                        [sim::machine::Draws::of(v, 0), sim::machine::Draws::of(v, 1)]
-                    });
+                        Some([sim::machine::Draws::of(v, 0), sim::machine::Draws::of(v, 1)])
+                    };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
                     if let Some(&h) = r.lifts.get(&k) {

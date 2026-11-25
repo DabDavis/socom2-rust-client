@@ -1500,7 +1500,7 @@ impl Free {
                         // SetAiMode(1)), so func_00567690's first frame reads the heap's word (_new's malloc) -- taken
                         // as 0, as the heap's other unwritten words here: rec25a's frame 1 holds it, every awake idle AI
                         // glancing at its first frame (its ScanTick's SetGoalDir(1) on the glance's map direction)
-                        m_3fc: if std::env::var_os("AB21_OLD").is_some() { None } else { Some(0.0) },
+                        m_3fc: Some(0.0),
                         ..Default::default()
                     };
                     // lane aistate: InitAiBrain's params and courage
@@ -1648,10 +1648,7 @@ impl Free {
         let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
         // (lane aibody24) a Navy SEAL's Bit16OnlyT: m_aibit16 set, 17 clear -- InitAiBrain's (seal_ai.cpp 10416), as
         // AttackTick's hold-fire takes them (lane aibody16: the player's orders, ai::FIREMODE and the breach that rewrite
-        // them are not run record-free; SetTarget clears only 17). AB24_NAVY_PURSUE_OLD=1: the old refusal (the control)
-        if navy && std::env::var_os("AB24_NAVY_PURSUE_OLD").is_some() {
-            return Err("PURSUE on a Navy SEAL: Bit16OnlyT (m_aibit16, the player's orders) not carried".into());
-        }
+        // them are not run record-free; SetTarget clears only 17)
         let bits = stance_bits(&self.follow, i);
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_pursue(&c, top, navy, navy) {
@@ -1910,8 +1907,7 @@ impl Free {
                         // CreepTick on the controller's goal -- the Informant's turn to ai::LOOKAT's goal direction (rec25a
                         // 879-917: thr[2] from thg -2), whose step (16, the pistol's 98) is ai::ANIMATE's top -- on the
                         // constructor's path words (`gotoai::mover`, the leg in mode 1)
-                        // AB21_OLD (a negative control, not the game): neither, as before lane aibody21
-                        if k.mode == 1 && !self.follow.followers.contains_key(&i) && std::env::var_os("AB21_OLD").is_none() {
+                        if k.mode == 1 && !self.follow.followers.contains_key(&i) {
                             let pos = self.follow.bodies.get(&i).map_or(self.seals[i].pos, |b| b.pos);
                             let mut m = sim::gotoai::mover(maps.and_then(|m| m.location(pos)));
                             m.leg.mode = 1;
@@ -3073,8 +3069,8 @@ fn goto_frame(
     let occ_w = f.occupied.clone();
     let occ_f = move |l: sim::aimap::Loc| occ_w.contains(&l);
     // (lane aibody24) PreTick's Navy arm: under PURSUE or TARGET, func_005FD3E0(the player) false holds the follow and
-    // the walk (AB24_NAVY_WALK=1 the control: the arm skipped)
-    let still = if seals[i].team & 2 != 0 && (top == sim::stack::PURSUE || top == sim::stack::TARGET) && std::env::var_os("AB24_NAVY_WALK").is_none() {
+    // the walk
+    let still = if seals[i].team & 2 != 0 && (top == sim::stack::PURSUE || top == sim::stack::TARGET) {
         let fo = f.followers.get(&i).ok_or("the Navy arm: no path words")?;
         !player_sees_point(f, seals, maps, &body, k, fo)?
     } else {
@@ -3542,8 +3538,8 @@ fn suspend_effects(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usize, 
                 // ([`stance_bits`]). SetStanceDelayed(0, -1) on asked 0 draws nothing; SetAiBit2(false) leaves it.
                 // cb-shoot-3's `p` lines: every non-mover `stn 0 0` from frame 1 through both films' releases. Any
                 // other stance saved: PostTick's DoSetStance(m_stance_asked) on a stance not the asked one (the body
-                // stood up a frame later) is not carried -- refused. AB26_RESTORE_OLD=1 the old refusal.
-                None if *stance == 0 && !*bit2 && std::env::var_os("AB26_RESTORE_OLD").is_none() => {}
+                // stood up a frame later) is not carried -- refused.
+                None if *stance == 0 && !*bit2 => {}
                 None => {
                     err.get_or_insert("func_005F6350(3): SetStanceDelayed on the host's stance words (not kept)".to_string());
                 }
@@ -3572,9 +3568,6 @@ fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usi
     if let Some(fo) = follow.followers.get_mut(&i) {
         fo.goal = None;
     }
-    if std::env::var_os("AB24_FOLLOW_SAVES").is_some() {
-        return;
-    }
     let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) else { return };
     cv.stance = bits.map(|b| b.0);
     cv.bit2 = bits.and_then(|b| b.1);
@@ -3597,9 +3590,6 @@ fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usi
 fn stance_bits(follow: &FollowFree, i: usize) -> Option<(i32, Option<bool>)> {
     if let Some(f) = follow.followers.get(&i) {
         return Some((f.stance, f.bit2));
-    }
-    if std::env::var_os("AB25_STANCE_OLD").is_some() {
-        return None;
     }
     let b = follow.bodies.get(&i)?;
     matches!(b.state, 0..=2).then_some((b.state, Some(false)))
@@ -3732,8 +3722,8 @@ impl crate::mzanim::Mission {
             // body stops every enemy's sightings of it (4 rounds, no fight) -- the next piece before the default flips
             // (lane aibody26) ON BY DEFAULT: FollowRouteBack's end of path (func_0056C080's first arm) and the release's
             // restore for a controller with no mover written -- the s37 full-pad bench runs to 3600 with no refusal
-            // (7 rounds). PP18_AI_ENABLE=0 the old behaviour (the AI never frozen by a film)
-            if en != f.ai_enabled && std::env::var("PP18_AI_ENABLE").map_or(true, |v| v != "0") {
+            // (7 rounds)
+            if en != f.ai_enabled {
                 let r = &mut self.ps.rand;
                 f.set_ai_enabled(en, &mut || r.next());
             }
