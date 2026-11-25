@@ -18,6 +18,12 @@ pub struct Frame {
     pub vel: Option<[u32; 3]>,
     pub quat: Option<[u32; 4]>,
     pub thr: Option<[u32; 4]>,
+    /// (lane pdive) the stance button's pressure as the frame's PreTick read it (`[sim] a .. stance`'s third field,
+    /// `m_held[6]`): the pad script's `pressure` (a light press 40/255), which the I line does not carry
+    pub held: Option<f32>,
+    /// (lane pdive) HandleLanding's plain `rand()` draws this frame (`[rand] <ra> <value>` outside a PickVariant
+    /// bracket, `ra` within the `[sim] Y HandleLanding` address's function: `sim::record::Frame::landing_rand`'s rule)
+    pub landing_rand: Vec<i32>,
     /// (lane pplayer18) PADREC_SEAL=ID (the record's id: census + 2): that SEAL's place and quat after the frame
     pub other: Option<([u32; 3], [u32; 4])>,
     /// (lane pplayer19) the camera's CheckDIShoot entry this frame (`[sim] Ac`: its eye, matrix, mid plane, `_AutoAim`,
@@ -50,6 +56,8 @@ pub struct PadRec {
     /// the port harness's lifts (`[sim] L <frame> <H> <y>`: PLAT_SIM_LIFT, NOT the game), by frame
     pub lifts: std::collections::BTreeMap<u32, f32>,
     pending_thr: Option<[u32; 4]>,
+    /// (lane pdive) the record's `[sim] Y HandleLanding <address>`
+    handle_landing: Option<u32>,
     /// (lane pplayer19) the frame's a..Ap lines precede its I line (the port prints the pad's read at the frame's end)
     pending: Pending,
 }
@@ -63,6 +71,8 @@ struct Pending {
     variants: Vec<sim::record::Variant>,
     phase: usize,
     vb: Option<Vec<i32>>,
+    held: Option<f32>,
+    landing_rand: Vec<i32>,
 }
 
 fn hexf(s: &str) -> Option<f32> {
@@ -106,7 +116,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, pending: Pending::default() };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, handle_landing: None, pending: Pending::default() };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -152,10 +162,10 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
-                    (f.cam, f.aps, f.e_seen, f.top, f.variants) = (p.cam, p.aps, p.e_seen, p.top, p.variants);
+                    (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
                 }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
@@ -199,6 +209,16 @@ impl PadRec {
                 if let Some(r) = x.split(' ').nth(1).and_then(|r| r.parse().ok()) {
                     v.push(r);
                 }
+            } else if let Some(x) = l.strip_prefix("[rand] ")
+                && let Some(at) = pr.handle_landing
+                && let Some((ra, v)) = x.split_once(' ')
+                && let (Ok(ra), Ok(v)) = (u32::from_str_radix(ra, 16), v.parse::<i32>())
+                && ra.wrapping_sub(at) < 0x400
+            {
+                // (HandleLanding is 0x313 bytes in the port's -O0 build; the next function is LandingsOpen, no draw)
+                pr.pending.landing_rand.push(v);
+            } else if let Some(x) = l.strip_prefix("[sim] Y HandleLanding ") {
+                pr.handle_landing = u32::from_str_radix(x.trim(), 16).ok();
             } else if let Some(x) = l.strip_prefix("[sim] V ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 if let (Some(rand), Some(kind), Some(result)) = (pr.pending.vb.take(), t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok())) {
@@ -231,6 +251,9 @@ impl PadRec {
                     let h = |k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
                     pr.pending_thr = (|| Some([h(1)?, h(2)?, h(3)?, h(4)?]))();
                 }
+                if pr.pending.held.is_none() {
+                    pr.pending.held = t.iter().position(|w| *w == "stance").and_then(|i| hexf(t.get(i + 3)?));
+                }
             } else if let Some(x) = l.strip_prefix("[cb] H ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 let v = t.first().and_then(|v| v.parse().ok());
@@ -255,8 +278,10 @@ impl PadRec {
     }
 
     pub fn pad(&self, k: usize) -> Option<crate::play::Pad> {
-        // the port's pad script presses at full pressure (no `pressure` command: 255)
-        self.frames.get(k).map(|f| crate::play::Pad { down: f.down, raw: f.raw, pressure: 1.0 })
+        // the stance button's pressure the record's PreTick read (`m_held[6]`: sim_dive.pad's light press is
+        // `pressure triangle 40`); a record without the a line's stance group pressed at full pressure (the pad
+        // script's default, 255)
+        self.frames.get(k).map(|f| crate::play::Pad { down: f.down, raw: f.raw, pressure: f.held.unwrap_or(1.0) })
     }
 
     /// (the recording suite) the first hit that parts (a hit in one list and not the other, in order, over the frames

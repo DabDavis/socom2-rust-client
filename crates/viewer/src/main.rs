@@ -3753,7 +3753,10 @@ fn main() {
                     p.cast_seen = None;
                     p.rec_draws = {
                         let v = &r.frames[k as usize].variants;
-                        Some([sim::machine::Draws::of(v, 0), sim::machine::Draws::of(v, 1)])
+                        // (lane pdive) HandleLanding's plain rand() draws, the record's (play_record's rule)
+                        let mut tick = sim::machine::Draws::of(v, 1);
+                        tick.raw = r.frames[k as usize].landing_rand.iter().copied().collect();
+                        Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)

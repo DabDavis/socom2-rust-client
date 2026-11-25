@@ -29,9 +29,9 @@
  },
  "p11-dive-1": {
   "frames": 1812,
-  "held": 41.44,
-  "player": 950,
-  "rows": 24,
+  "held": 42.72,
+  "player": null,
+  "rows": 22,
   "world": 1
  },
  "p12-lift-1": {
@@ -43,9 +43,9 @@
  },
  "p14-lift-2": {
   "frames": 2496,
-  "held": 40.87,
-  "player": 1339,
-  "rows": 24,
+  "held": 42.12,
+  "player": null,
+  "rows": 22,
   "world": 1
  },
  "sn5-meet6A": {
