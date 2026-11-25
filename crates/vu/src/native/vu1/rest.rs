@@ -86,7 +86,7 @@ pub const BODY: u32 = 0x1000;
 /// outside that test); 1 the specular pass's FMAND (1291) reads the MAC of 1286 rather than 1287's; 2 the
 /// specular pass's `addx.w | mr32.w` on vf27 (1260) keeps the lower's result; 3 the skinned mesh's first
 /// path (1595) reads I before 1590's LOI; 4 the shadow pass's MINI on vf31 (1450) dropped; 5 tag 80's
-/// strip-to-list loop stores its flag word before the third index. Read where it bites.
+/// strip-to-list loop skips 311's step (the third offset the second's). Read where it bites.
 #[doc(hidden)]
 pub static PLANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -165,9 +165,7 @@ pub fn tail_native(pc: u32) -> bool {
 /// A handler's jump to `pc` (`from` the jumping pair): the code there run by its own native handler, or a
 /// refusal ([`Refusal::Jump`]) while there is none.
 pub(super) fn tail(cx: &mut Cx, from: u32, pc: u32) -> Result<Next, Refusal> {
-    let h = tail_target(pc)
-        .and_then(super::handler)
-        .ok_or(Refusal::Jump { from, to: pc })?;
+    let h = tail_target(pc).and_then(super::handler).ok_or(Refusal::Jump { from, to: pc })?;
     // that handler counts its jump-table pair (`b`, NOP/NOP), which this jump did not run
     cx.steps -= 2;
     h(cx)
@@ -704,10 +702,8 @@ pub fn tag80(cx: &mut Cx) -> Result<Next, Refusal> {
         m.svi(11, m.vi(11) + 3); // 307; 308, 309
         let v = m.vi(11);
         m.isw(2, 0, 1, v); // 310
-        m.svi(11, m.vi(11) + 3); // 311; 312, 313
-        if plant() == 5 {
-            let v = m.vi(6);
-            m.isw(2, 0, 3, v);
+        if plant() != 5 {
+            m.svi(11, m.vi(11) + 3); // 311; 312, 313
         }
         let v = m.vi(11);
         m.isw(2, 0, 2, v); // 314

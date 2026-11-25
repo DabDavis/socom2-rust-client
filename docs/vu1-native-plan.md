@@ -361,7 +361,8 @@ for the dispatch loop, one native body serves all of them.
 4. **Lane N3, the common pipeline:** 104 (+106/108/110/112), 8/10/12/14, 16/18/20/22, 40/42/44/46
    (752/847/859/863), 6, 84/86/88 + 24/26/28/30, 32/34/36/38, the pc-0 header and the dispatch
    loop. After this lane, M51 runs whole launches native.
-5. **Lane N4, the rest:** the skinned mesh 82/102 + 1656, the map passes (48/50, 52/54, 114/116,
+5. **Lane N4, the rest** (done, lane vu1rest: README's row; 64 and 100 went to N3 beside tag 40; the passes tail
+   into 752/847 through N3's handlers; 60/62 met live on M51 `--play`): the skinned mesh 82/102 + 1656, the map passes (48/50, 52/54, 114/116,
    64, 100), decals (70/72/4/80) and the never-dispatched tags, fuzz-held (§3).
 6. **Lane N5, removal:** the interpreter leaves the product build. CLAUDE.md's `vu` bullets and
    the README crate table are rewritten (the interpreter becomes "the oracle"). Final hold:

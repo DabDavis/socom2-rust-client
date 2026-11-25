@@ -592,6 +592,28 @@ cut to the clip path, 17.2 M pairs; callgrind): interpreter 1,167 M instructions
 pair), 6.1x. **Next (N3)**: the common pipeline -- once every handler of a list is native, turn VU1's gate on in the
 pipeline (only `VU_NATIVE_CHECK`/`VU_NATIVE_HANDLERS` turn it on now); each handler must count its pairs exactly.
 
+**Lane vu1rest (N4): the rest of VU1's command table native** (`vu::native::vu1::{maps, skin, rest}`; `rest.rs`'s doc
+accounts for all 61 jump-table entries by lane): the map passes 48/50 (detail), 52/54 (specular), 56/58 (light maps),
+60/62 (shadow maps), 118/120 (projected map); the skinned mesh 82 (one bone, ending at the E bit 1655), 102 (face
+normals) and the continuation at 1656 (`launch` takes pc 1656); 114/116, 70/72 (decal and line unpack), 80 (a strip
+rebuilt as a triangle list), 90, the tints 92-98, and 0/68/74 (the header again, the list restarted, the no-op). Tags
+64 and 100 are written by lane vu1pipe beside tag 40. **The passes tail into N3's code**: `jr vi06` to 752/847 (tags 40's
+and 42's bodies), run through that tag's own handler -- native whole once N3's are; until then a pass refuses at the
+jump (`Refusal::Jump`) and is held to the interpreter's machine AT the tail pc (`check_handlers`' `to_tail`). Tag 0's
+`b 0` needs the header's routine wired in `rest::tail`. Held: the recordings (`tests/native_handlers.rs`, now with every
+pc-1656 launch: 23,130 launches; 48 4,560, 50 529, 52 1,279, 82 1,547, 102 1,547, 114/116 6,368, pc 1656 6,006 equal;
+`native_replay` runs 4,459 recorded launches whole native, 0 wrong); live `VU_NATIVE_HANDLERS=1`, the 34-map sweep at 4
+yaws (2 frames; 33 maps with launches, 13,366 launches: 48 1,236, 50 10,968, 52 90, 54 1,440, 72 1,034, 114/116 14,126)
+and M51 `--play --full-pad` 400 frames (SOCOM_SEED=37: 241,320 launches; 82 32,533, 102 32,533, pc 1656 113,208, 48
+31,630, 50 89,639, 52 6,718, 54 19,866, **60 4 and 62 242 -- the shadow-map passes, live**); 0 wrong anywhere. **Fuzz-held
+only** (no sample reached them): 0, 56/58, 68, 70, 74, 80, 90, 92-98, 118/120 -- `tests/native_rest.rs`, batches shaped
+as vis_vu.cpp builds them (50,000 launches: 25,247 whole native and equal, every invocation compared alone -- 0 2,752, 56
+3,109, 58 3,185, 68 69,526, 70 3,661, 80 2,331, 90 4,328, 92-98 3,050-4,044, 118 3,198, 120 3,075 -- every pair of the lane's
+ranges reached); five planted faults caught. Cost (`vu --example skin_bench`: 7,553 recorded skinned
+starts, 3.17 M pairs, callgrind less the copies): interpreter 149.3 M instructions (47 a pair), native 35.1 M (11 a pair),
+4.3x. **N5 must know**: wire `rest::tail`'s pc 0 to the header; the per-handler check's `to_tail` path goes away once
+752/847 are native (the passes are then compared whole at 876).
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10

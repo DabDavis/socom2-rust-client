@@ -25,7 +25,11 @@ fn native_run(pc: u32, st: &mut VuState, mem: &mut [u32; 4096], kicks: &mut Vec<
         st.tpc = end;
         return end;
     }
-    match vu1::run_handler(pc, st, mem, kicks).expect("a native handler").0.expect("not refused") {
+    match vu1::run_handler(pc, st, mem, kicks)
+        .expect("a native handler")
+        .0
+        .expect("not refused")
+    {
         Next::End(e) => e,
         Next::Loop => unreachable!("tag 82 ends the launch"),
     }
@@ -119,7 +123,10 @@ fn main() {
     vu.set_micro_trusted(true);
     if std::env::var_os("SKIN_BENCH_NOCHECK").is_none() {
         let mut pairs = 0u64;
-        let (a, b) = (starts.iter().filter(|s| s.0 == 966).count(), starts.iter().filter(|s| s.0 != 966).count());
+        let (a, b) = (
+            starts.iter().filter(|s| s.0 == 966).count(),
+            starts.iter().filter(|s| s.0 != 966).count(),
+        );
         for (pc, st, mem) in &starts {
             vu.state = *st;
             vu.mem.copy_from_slice(mem);

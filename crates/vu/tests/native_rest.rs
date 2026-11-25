@@ -214,31 +214,36 @@ fn rest_fuzz(vu: &mut Vu1, n: u64, seed: u64, kinds: &[u32], mut cov: Option<&mu
     for k in 0..n {
         let pc = scene(&mut rng, vu, kinds[k as usize % kinds.len()]);
         let (st0, mem0) = (vu.state, vu.mem.clone());
-        both(vu, Image::Vu1R0001, pc, &mut t);
-        // each handler alone on launches that end within 100,000 pairs (the stepped run snapshots every
-        // dispatch: a runaway's would be gigabytes)
+        // a probe: does the launch end within 100,000 pairs, kicking under a million words? A runaway (68
+        // restarting the list, a wrapped count, a store over a GIF tag a tail kicks) can pile up gigabytes of
+        // packets over the interpreter's 2 M pairs, both ways: such a launch is not run whole
+        vu.step_limit = 100_000;
+        let bounded = vu
+            .run_interp(pc)
+            .is_ok_and(|r| !r.runaway && r.kicks.iter().map(|k| k.data.len()).sum::<usize>() < 1 << 20);
+        vu.step_limit = vu::core::MAX_STEPS;
         vu.state = st0;
         vu.mem.copy_from_slice(&mem0);
-        vu.step_limit = 100_000;
-        let bounded = vu.run_interp(pc).is_ok_and(|r| !r.runaway);
         if bounded {
+            both(vu, Image::Vu1R0001, pc, &mut t);
             vu.state = st0;
             vu.mem.copy_from_slice(&mem0);
             let _ = native::check_handlers(vu, pc, &mut h);
         } else {
-            // a runaway (68 restarting the list, a wrapped count): its first 5,000 pairs stepped -- the
-            // invocations that leave within them compared, the last not
-            vu.state = st0;
-            vu.mem.copy_from_slice(&mem0);
+            *t.refused
+                .entry("(not run whole: over 100,000 pairs or 1 M kicked words)".into())
+                .or_default() += 1;
+            // its first 5,000 pairs stepped: the invocations that leave within them compared, the last not
             vu.step_limit = 5_000;
             let _ = native::check_handlers(vu, pc, &mut h);
         }
-        vu.step_limit = vu::core::MAX_STEPS;
+        vu.step_limit = 100_000;
         if let Some(c) = cov.as_deref_mut() {
             vu.state = st0;
             vu.mem.copy_from_slice(&mem0);
             vu.coverage = Some(vec![0; 2048]);
             let _ = vu.run_interp(pc);
+            vu.step_limit = vu::core::MAX_STEPS;
             for (a, b) in c.iter_mut().zip(vu.coverage.take().unwrap()) {
                 *a += b;
             }
@@ -282,7 +287,9 @@ fn vu1_rest_runs_as_the_interpreter() {
     assert_eq!(t.wrong, 0);
     assert_eq!(h.wrong(), 0);
     // every handler met and equal
-    for tag in [0u32, 48, 50, 52, 54, 56, 58, 60, 62, 68, 70, 72, 74, 80, 82, 90, 92, 94, 96, 98, 102, 114, 116, 118, 120] {
+    for tag in [
+        0u32, 48, 50, 52, 54, 56, 58, 60, 62, 68, 70, 72, 74, 80, 82, 90, 92, 94, 96, 98, 102, 114, 116, 118, 120,
+    ] {
         assert!(h.equal.get(&(884 + tag)).copied().unwrap_or(0) > 0, "tag {tag} never compared");
     }
     assert!(h.equal.get(&1656).copied().unwrap_or(0) > 0, "the continuation never compared");

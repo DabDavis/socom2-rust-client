@@ -473,7 +473,10 @@ pub fn check_handlers(vu: &mut Vu1, pc: u32, t: &mut HandlerTally) -> Result<Run
         let tail = vu1::rest::tail_of(target).filter(|&p| !vu1::rest::tail_native(p));
         let mut unproven = |why: &str| {
             *t.unproven
-                .entry(format!("tag {}: {why}", target as i32 - vu1::TABLE as i32))
+                .entry(match target {
+                    vu1::SKIN => format!("pc 1656: {why}"),
+                    t => format!("tag {}: {why}", t as i32 - vu1::TABLE as i32),
+                })
                 .or_default() += 1
         };
         if e.qp != 0 || e.pp != 0 {
