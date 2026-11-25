@@ -3708,6 +3708,21 @@ impl MHost<'_> {
 }
 
 impl crate::mzanim::Mission {
+    /// (lane aifirst) The film's SetAiEnabled where the game calls it: in the walk (PlayCamera / CleanupCamera, the
+    /// scheduler's 3.0), so the release's pops -- CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix), whose ToQuat
+    /// turns each SEAL's m_quat to the w >= 0 hemisphere -- land in the walk's frame (cb-shoot-3: frame 33), not at the
+    /// next frame's AI tick ([`Mission::ai_tick`] still applies a change not yet applied).
+    pub fn film_ai_enabled(&mut self) {
+        if let Some(f) = self.free.as_mut() {
+            let en = self.film.as_ref().is_none_or(|m| m.ai_enabled);
+            if en != f.ai_enabled {
+                let r = &mut self.ps.rand;
+                f.set_ai_enabled(en, &mut || r.next());
+                f.ai_enabled = en;
+            }
+        }
+    }
+
     /// Lane ai7: [`Free::ai_tick`] on the walk's anims (each awake AI's state frame, as far as computed).
     pub fn ai_tick(&mut self, dt: f32, sense: &dyn Fn(usize) -> Result<(), String>, target: &dyn Fn(usize) -> Result<TargetView, String>) {
         if let Some(f) = self.free.as_mut() {

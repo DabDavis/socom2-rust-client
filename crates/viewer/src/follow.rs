@@ -845,19 +845,70 @@ impl Scene {
             .collect::<Result<_, &str>>()?;
         let kit = sim::kit::Kit::created(&items, setup.kit_buttons.ok_or("the layout's buttons")?)?;
         let first_frame = made.items.first().map(|&i| if gamez::chars::fire_class(i) == 1 { 1 } else { 2 });
-        let quat = sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0;
+        // (lane aifirst) the body's m_quat is TeleportTo's (LoadVehicle's GetDirQuat), not its node's ToQuat: q and -q
+        // differ in bits (25 of cb-shoot-3's 36 AI SEALs at frame 0, 8 of them exactly -q); the node's only when the
+        // start was not computed here
+        let quat = self.census_quat.get(&name).copied().unwrap_or_else(|| {
+            sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0
+        });
         let pos = [node[12], node[13], node[14]];
         let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: true, first_frame };
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
         let mut p = crate::play::Play::created(setup, c, child, vu0, None)?;
         // (lane aibody) CZSealBody's IsAi tests (SmoothXZThrottles, CanInterrupt)
         p.player.body.ai = sim::machine::AiCtl(true);
+        // (lane aifirst) m_desiredState the body's constructor's stateStand (0): `Player::created`'s crouch (1) is
+        // CSealCtrl::OnMissionStart's, the player's controller's -- CSealCtrlAi::OnMissionStart (seal_ai.cpp, OVL2
+        // 0x573BD0) binds its anims and begins its tasks, no stance. With 1 every AI crouched on its first tick (st 1,
+        // the crouch anim 17) where cb-shoot-3's record stands each in anim 1
+        p.player.body.desired_state = 0;
         Ok(p)
     }
 
     /// Before the AI's frame: each follower's body as the walk's AI reads it (its place, row 2, its states), the
     /// player's state, and the SEALs' cells (the occupied cells).
+    /// (lane aifirst) The suspended state's pops made outside the AI's frame (the film's clean-up at the frame's end):
+    /// each `Effect::Teleport` taken off its controller and CZSealBody::TeleportTo(const CMatrix *) run on the body now
+    /// (with func_00525200's snake points cleared), as `followers_tick` does at the frame's start.
+    pub(crate) fn followers_teleports(&mut self) {
+        let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) else { return };
+        let mut tp: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
+        for (j, c) in f.ctls.iter_mut().enumerate() {
+            let Some(c) = c.as_mut() else { continue };
+            c.effects.retain(|e| match e {
+                sim::aitask::Effect::Teleport(m) => {
+                    tp.insert(j, *m);
+                    false
+                }
+                _ => true,
+            });
+        }
+        for j in tp.keys() {
+            if let Some(mf) = f.follow.ai_masters.get_mut(j) {
+                mf.snake.clear();
+            }
+        }
+        for x in self.followers.iter_mut().filter(|x| x.refused.is_none()) {
+            if let Some(m) = tp.remove(&x.idx) {
+                x.play.player.teleport_to(&m);
+                self.ab.teleports += 1;
+                eprintln!("[ab10] {}: woken (the suspended state's pop, the film's clean-up): TeleportTo {:?}", x.name, &m[12..15]);
+            }
+        }
+    }
+
+    /// (lane aifirst) Each controller's PreTick answer now: (held by the suspended arm, asleep or dozing or held, dozing
+    /// under the suspended state with its controller not refused) -- `Scene::pre_sleep`.
+    pub(crate) fn pre_sleep_now(&self) -> (Vec<bool>, Vec<Option<bool>>, Vec<bool>) {
+        let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else { return Default::default() };
+        let held = f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled))).collect();
+        let sleep = f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect();
+        let suspended = f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.snoozing && c.suspended.is_some() && c.refused.is_none())).collect();
+        (held, sleep, suspended)
+    }
+
     pub(crate) fn followers_pre(&mut self, play: &crate::play::Play, prow2: [f32; 3]) {
+        self.pre_sleep = Some(self.pre_sleep_now());
         let player = &play.player;
         let Some(m) = self.mz.as_mut() else { return };
         let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut()) else { return };
@@ -960,10 +1011,12 @@ impl Scene {
     pub(crate) fn followers_tick(&mut self) {
         let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
         let Some((outs, refused)) = outs else { return };
+        // (lane aifirst) the controllers' PreTick answers as the frame's PreTickAll saw them (`followers_pre`, before the
+        // walk): the walk's SLEEP (Bridge1_start's ai::SLEEP at frame 0) does not stop this frame's Tick -- m_doPostTick
+        // was PreTick's. Taken: a frame with no walk before it computes them now
+        let pre = self.pre_sleep.take().unwrap_or_else(|| self.pre_sleep_now());
         // (lane aibody9) the SEALs dozing under the suspended state, their controllers not refused
-        let suspended: Vec<bool> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| {
-            f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.snoozing && c.suspended.is_some() && c.refused.is_none())).collect()
-        });
+        let suspended: Vec<bool> = pre.2;
         // lane aigoto2: a follower behind an AI master: its start (m_76), step and the master's snake (points, on)
         let fol: std::collections::BTreeMap<usize, String> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(std::collections::BTreeMap::new(), |f| {
             f.ctls
@@ -978,8 +1031,7 @@ impl Scene {
                 .collect()
         });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
-        let held: Vec<bool> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled))).collect());
-        let sleep: Vec<Option<bool>> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(vec![], |f| f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect());
+        let (held, sleep) = (pre.0, pre.1);
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each

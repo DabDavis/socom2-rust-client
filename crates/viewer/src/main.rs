@@ -161,6 +161,10 @@ struct Scene {
     /// (lane aibody) the enemies' drives this frame (lane ai15 fills it: census -> throttles, stance, fudges)
     #[allow(dead_code)]
     pub(crate) enemy_drive: std::collections::HashMap<usize, follow::Drive>,
+    /// (lane aifirst) each controller's PreTick answer as the frame's PreTickAll saw it, before the walk (`followers_pre`):
+    /// (held by the suspended arm, asleep or dozing or held, dozing under the suspended state) -- CZSealBody::PreTick's
+    /// m_doPostTick, which the body's Tick obeys though the walk (priority 3.0, after PreTick's 1.0) puts it to sleep
+    pub(crate) pre_sleep: Option<(Vec<bool>, Vec<Option<bool>>, Vec<bool>)>,
     ab: follow::AbCounts,
     /// lane ai13: CollidePlayers live (`collide.rs`)
     collide: follow::CollideState,
@@ -168,6 +172,14 @@ struct Scene {
     tlive: Option<tlist::Live>,
     /// (lane ai18) each placed AI's SEAL_AI_PARAMS trigger by name (`sim::mstart::made` over its making's draws)
     ai_trig: std::collections::HashMap<Vec<u8>, Result<sim::airand::Trigger, String>>,
+    /// (lane aifirst) each placed SEAL's TeleportTo quaternion (LoadVehicle's GetDirQuat: the turn, then turned half
+    /// round -- w negative on most), by name: the body's m_quat as made, which the node's matrix only loses (ToQuat of
+    /// it answers the other sign, rounded otherwise)
+    census_quat: std::collections::HashMap<Vec<u8>, [f32; 4]>,
+    /// (lane aifirst) `--pad-rec`'s draws before the mission (`padrec::pre_draws`) and, once found, how many of them come
+    /// before LoadVehicles' first (the front end's): the mission's start takes the stream from there
+    pre_draws: Option<Vec<(u32, i32)>>,
+    seed_skip: Option<usize>,
     /// (lane ai28) each AI's look after InitAiBrain's ClearLook (mstart_made's draws), by name
     ai_brain: std::collections::HashMap<Vec<u8>, Result<sim::goal::Look, String>>,
     /// lane sense5: the AI event pool and the AIs' hearing
@@ -275,10 +287,14 @@ impl Scene {
             followers_tried: false,
             lod: Default::default(),
             enemy_drive: Default::default(),
+            pre_sleep: None,
             ab: Default::default(),
             collide: Default::default(),
             tlive: None,
             ai_trig: Default::default(),
+            census_quat: Default::default(),
+            pre_draws: None,
+            seed_skip: None,
             ai_brain: Default::default(),
             hear: Default::default(),
             sn4_far: None,
@@ -1379,6 +1395,13 @@ impl Scene {
             });
             if ran {
                 self.film_back(p, pad);
+                // (lane aifirst) CleanupCamera's SetAiEnabled(true) at once (CHUD::Tick, the frame's end): each suspended
+                // SEAL's pop -- CAiSSuspended::OnSignal(1)'s TeleportTo(&m_matrix) -- on its body this frame (cb-shoot-3:
+                // every asleep SEAL's m_quat ToQuat's at frame 33, w >= 0)
+                if let Some(m) = self.mz.as_mut() {
+                    m.film_ai_enabled();
+                }
+                self.followers_teleports();
             }
         }
         // the game's tether camera on the player (lane pworld's sim::camera), else the stand-in
@@ -1885,7 +1908,23 @@ impl Scene {
             None => {
                 let mut lcg = sim::ai::Lcg::srand(seed);
                 let s2 = lcg.rand() as u32;
-                sim::ai::Lcg::srand(s2)
+                let mut lcg = sim::ai::Lcg::srand(s2);
+                // (lane aifirst) a record's front end drew from the stream before LoadVehicles (cb-shoot-3: 8,046 draws, the
+                // menus' and the load screen's -- wall-clock paced, not the pad's): its start taken where the record's is
+                if self.seed_skip.is_none()
+                    && let Some(pre) = self.pre_draws.as_ref()
+                {
+                    let n = mstart_offset(&entries, maps, sim::ai::Lcg::srand(s2), pre);
+                    match n {
+                        Some(n) => eprintln!("[pw] the record's draws before LoadVehicles: {n} (the front end's; {} before the mission)", pre.len()),
+                        None => eprintln!("[pw] the record's draws before the mission ({}): LoadVehicles' not found in them -- the stream taken from the seed", pre.len()),
+                    }
+                    self.seed_skip = Some(n.unwrap_or(0));
+                }
+                for _ in 0..self.seed_skip.unwrap_or(0) {
+                    lcg.rand();
+                }
+                lcg
             }
         };
         let out = sim::mstart::load_vehicles(&entries, maps, 0, &mut lcg, &|_| true);
@@ -1896,6 +1935,7 @@ impl Scene {
         for o in &out {
             if let sim::mstart::Outcome::Placed(p) = o {
                 teams.push((p.teams, p.player));
+                self.census_quat.insert(p.name.clone(), p.quat);
                 // (lane ai18) SEAL_AI_PARAMS' CAiTrigger, rolled at the making (mstart_made's draws)
                 if !p.player {
                     let made = match lk.as_ref() {
@@ -3148,6 +3188,13 @@ fn main() {
                 });
                 let db = map.to_ascii_lowercase();
                 let crew = s.crew(&db, &loadout);
+                // (lane aifirst) `--pad-rec`: the record's draws before its mission, for where its LoadVehicles began
+                if let Some(d) = pos("--pad-rec").and_then(|i| args.get(i + 1)) {
+                    match padrec::pre_draws(std::path::Path::new(d)) {
+                        Ok(v) => s.pre_draws = Some(v),
+                        Err(e) => eprintln!("[pw] the record's draws before the mission not read: {e}"),
+                    }
+                }
                 match s.computed_start(&db, seed) {
                     Ok((seals, aim, _, teams, rand)) => {
                         s.mission_start(None, &seals, &[], &crew);
@@ -3336,6 +3383,13 @@ fn main() {
             .unwrap_or_else(|| if play_mission.is_some() { PathBuf::new() } else { play::default_seed() });
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
+        // (lane aifirst) `--pad-rec`: the record's draws before its mission, for where its LoadVehicles began
+        if let Some(d) = pos("--pad-rec").and_then(|i| args.get(i + 1)) {
+            match padrec::pre_draws(std::path::Path::new(d)) {
+                Ok(v) => s.pre_draws = Some(v),
+                Err(e) => eprintln!("[pw] the record's draws before the mission not read: {e}"),
+            }
+        }
         if let Some((_, l)) = &fe_deploy {
             // as the headless DEPLOY: LoadThreadEntry's doSetupBuffers reads no dyntex.rdr
             s.from_menus = true;
@@ -4915,4 +4969,72 @@ fn post_sample(mem: &gs::mem::LocalMem, bp: u32, pts: &[(i32, i32)]) -> f32 {
         sum[2] += (c >> 16) & 0xFF;
     }
     (0.4901f32 * sum[0] as f32 + 0.4657f32 * sum[1] as f32 + 0.0441f32 * sum[2] as f32) / weight
+}
+
+/// (lane aifirst) Where LoadVehicles' draws begin in a record's draws before the mission (`pre`: (caller, value) after
+/// the last seed): the first offset at which every draw the computed start makes lands on one call site per role --
+/// RandomIndex's draws on one, each k-th draw of an AI's making on one, each of the player's on one -- and its values
+/// are the stream's from `lcg` (`None`: no offset fits).
+fn mstart_offset(entries: &[sim::mstart::Entry], maps: &sim::aimap::AiMaps, lcg: sim::ai::Lcg, pre: &[(u32, i32)]) -> Option<usize> {
+    struct Roles {
+        g: sim::ai::Lcg,
+        next_randomize: bool,
+        roles: Vec<u32>,
+    }
+    impl sim::mstart::Rand for Roles {
+        fn rand(&mut self) -> i32 {
+            self.roles.push(if std::mem::take(&mut self.next_randomize) { u32::MAX } else { 0 });
+            self.g.rand()
+        }
+        fn randomize(&mut self) {
+            self.next_randomize = true;
+        }
+    }
+    let mut r = Roles { g: sim::ai::Lcg(0), next_randomize: false, roles: vec![] };
+    let out = sim::mstart::load_vehicles(entries, maps, 0, &mut r, &|_| true);
+    // the making's draws by entry: each placed SEAL's in order after its Randomize draws
+    let mut roles = r.roles;
+    let mut at = 0;
+    for o in &out {
+        let sim::mstart::Outcome::Placed(p) = o else {
+            while at < roles.len() && roles[at] == u32::MAX {
+                at += 1;
+            }
+            continue;
+        };
+        while at < roles.len() && roles[at] == u32::MAX {
+            at += 1;
+        }
+        for k in 0..p.draws.len() {
+            if let Some(x) = roles.get_mut(at + k) {
+                *x = if p.player { 0x100 + k as u32 } else { 0x200 + k as u32 };
+            }
+        }
+        at += p.draws.len();
+    }
+    let n = roles.len();
+    let mut g = lcg;
+    let stream: Vec<i32> = (0..pre.len()).map(|_| g.rand()).collect();
+    'off: for off in 0..=pre.len().checked_sub(n)? {
+        if pre[off..off + n].iter().zip(&stream[off..off + n]).any(|(a, b)| a.1 != *b) {
+            continue;
+        }
+        let mut site: std::collections::HashMap<u32, u32> = Default::default();
+        for (role, (caller, _)) in roles.iter().zip(&pre[off..off + n]) {
+            if *site.entry(*role).or_insert(*caller) != *caller {
+                continue 'off;
+            }
+        }
+        // and the sites told apart: RandomIndex's none of the making's, a making's first two draws two sites (a run of
+        // one site's draws -- the menus' 8,037 -- fits every role at once)
+        let r = site.get(&u32::MAX);
+        if r.is_some_and(|r| site.iter().any(|(k, c)| *k != u32::MAX && c == r)) {
+            continue;
+        }
+        if site.get(&0x200) == site.get(&0x201) || site.get(&0x100).is_some_and(|a| Some(a) == site.get(&0x101)) {
+            continue;
+        }
+        return Some(off);
+    }
+    None
 }

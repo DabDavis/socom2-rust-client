@@ -279,6 +279,8 @@ impl Scene {
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
             eprintln!("[pw] the walk: {e}");
         }
+        // (lane aifirst) the film's SetAiEnabled in the walk's frame (its pops' teleports this frame's bodies take)
+        m.film_ai_enabled();
         // lane pworld6: the camera's parameters as the walk's CAMERA_PARAMS left them, for the frame's RenderWorld
         if let Some(c) = &m.campar {
             world.camera = Some(Ok(c.params()));

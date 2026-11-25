@@ -2145,12 +2145,12 @@ impl Player {
         let next_quat = crate::body::next_quat(&self.quat, vel_r, dt);
         out.next_quat = next_quat.0;
         let mut next_velw = vu0.apply(&next_quat, s.vel_m).ok_or("the VU0 program at 0x50")?;
-        // (lane ai12) m_next_velw.Add(&ctrl->m_fudge_velW), then zeroed (seal.cpp's ComputeNextPosition)
-        if s.fudge_w != [0.0; 3] {
-            let fw = s.fudge_w;
-            next_velw = [next_velw[0] + fw[0], next_velw[1] + fw[1], next_velw[2] + fw[2]];
-            s.fudge_w = [0.0; 3];
-        }
+        // (lane ai12) m_next_velw.Add(&ctrl->m_fudge_velW), then zeroed (seal.cpp's ComputeNextPosition) -- (lane aifirst)
+        // always: the Apply's -0 plus the fudge's +0 is +0 (an AI standing turned 90 or 135 degrees: velW (0, -0, 0)
+        // where the record has +0)
+        let fw = s.fudge_w;
+        next_velw = [next_velw[0] + fw[0], next_velw[1] + fw[1], next_velw[2] + fw[2]];
+        s.fudge_w = [0.0; 3];
         out.next_velw = next_velw;
         let mut f44 = scale(next_velw, dt);
         let node_m = {
@@ -2328,7 +2328,17 @@ impl Player {
             blend_25: s.is_current(cx, 25),
             m_260: if self.ctl_ppt & 1 != 0 { [0.0, 0.0, 0.0, 1.0] } else { crate::body::turn_260(vel_r, dt).0 },
         };
-        let rays = crate::ppt::rays(&ps.parts, vu0, &pin)?;
+        // (lane aifirst) PostPreTick's check for a SEAL other than the player pushing (`IsPlayer() && PushOn()`: the
+        // player's rays as before): standing still (IsTiny(m_f44)) with no top anim to finish and m_wep_seq.Weight() 0
+        // asks none (m_ef4 -1) -- the AIs' first tick at a cell's centre against a wall (cb-shoot-3's Loft1, pushed 0.8
+        // off its place where the record asks no probe of any AI at frame 0). An AI's own gate (AiProbes:
+        // data_0044D4D0 bit 0 and CSealCtrlAi::m_268 bit 0) is not known here: taken as on (the records' moving AIs probe)
+        let still = f44.iter().all(|v| v.abs() < 0.0005);
+        let rays = if s.ai.0 && still && !notdone && crate::pose::quad_w(pin.wep_linear) == 0.0 {
+            vec![]
+        } else {
+            crate::ppt::rays(&ps.parts, vu0, &pin)?
+        };
         out.rays = rays.clone();
         (out.ppt_strafe, out.ppt_roll) = crate::ppt::crosswise(&pin);
         let mut sets: Vec<Set> = rays

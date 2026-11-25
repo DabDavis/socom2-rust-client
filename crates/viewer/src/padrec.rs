@@ -69,6 +69,39 @@ fn hexf(s: &str) -> Option<f32> {
     sim::record::hexf(s)
 }
 
+/// (lane aifirst) The record's draws after its last `[rand] seed` before the mission's first frame, as (caller, value):
+/// the front end's (the menus' and the load screen's: their count is the wall clock's, not the pad's) then the mission's
+/// start's (LoadVehicles). The viewer starts at the mission with no front end: `Scene::computed_start` finds where in
+/// these LoadVehicles begins (`mstart_offset`) and takes the stream from there.
+pub fn pre_draws(dir: &std::path::Path) -> Result<Vec<(u32, i32)>, String> {
+    use std::io::BufRead;
+    let mut r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut v = vec![];
+    let mut buf = vec![];
+    loop {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let l = String::from_utf8_lossy(&buf);
+        let l = l.trim_end_matches(['\n', '\r']);
+        if l.starts_with("[sim] F ") {
+            break;
+        }
+        if l.starts_with("[rand] seed") {
+            v.clear();
+        } else if let Some(x) = l.strip_prefix("[rand] ")
+            && !x.starts_with("state")
+        {
+            let t: Vec<&str> = x.split_whitespace().collect();
+            if let (Some(c), Some(val)) = (t.first().and_then(|c| u32::from_str_radix(c, 16).ok()), t.last().and_then(|v| v.parse().ok())) {
+                v.push((c, val));
+            }
+        }
+    }
+    Ok(v)
+}
+
 impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
