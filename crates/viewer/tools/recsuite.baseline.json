@@ -26,5 +26,40 @@
   "player": 1494,
   "rows": 39,
   "world": 0
+ },
+ "p11-dive-1": {
+  "frames": 1812,
+  "held": 1.42,
+  "player": 950,
+  "rows": 38,
+  "world": 0
+ },
+ "p12-lift-1": {
+  "frames": 1955,
+  "held": 2.7,
+  "player": null,
+  "rows": 36,
+  "world": 0
+ },
+ "p14-lift-2": {
+  "frames": 2496,
+  "held": 1.45,
+  "player": 1339,
+  "rows": 38,
+  "world": 0
+ },
+ "sn5-meet6A": {
+  "frames": 3663,
+  "held": 1.17,
+  "player": 1591,
+  "rows": 38,
+  "world": 0
+ },
+ "sn5-shoot": {
+  "frames": 1829,
+  "held": 2.21,
+  "player": 1497,
+  "rows": 38,
+  "world": 0
  }
 }
