@@ -88,8 +88,29 @@ pub fn both(vu: &mut Vu1, img: Image, pc: u32, t: &mut Tally) {
     let gate = native::covers(img, &st0, &mem0, pc);
     let (mut st, mut mem, mut kicks) = (st0, mem0.clone(), Vec::new());
     let n = native::launch(img, &mut st, &mut mem, pc, &mut kicks);
+    if std::env::var_os("VU_FUZZ_TRACE").is_some() {
+        eprintln!(
+            "  native {n:?}: {} kicks, {} qw",
+            kicks.len(),
+            kicks.iter().map(|k| k.data.len()).sum::<usize>()
+        );
+        if n.is_err() {
+            eprintln!(
+                "  list after: {:?} vi {:?}",
+                (340..346).map(|i| mem[i * 4]).collect::<Vec<_>>(),
+                st.vi
+            );
+        }
+    }
     // the interpreter runs what the gate passes (a refused random list can run it away for millions of
     // pairs, packets piling up); a refused launch is held to refuse natively too
+    // (lane vu1pipe) a native refusal mid-launch other than a runaway (a command not native: a list the run
+    // overwrote, as a count with bit 15 set sweeping memory does) is not compared: the product reruns the
+    // interpreter there, and on the garbage list it dispatches the interpreter can kick gigabytes
+    if gate.is_ok() && matches!(n, Err(w) if w != Refusal::Runaway) {
+        *t.refused.entry(format!("mid-launch {:?}", n.unwrap_err())).or_default() += 1;
+        return;
+    }
     let want = if gate.is_ok() {
         vu.run_interp(pc)
     } else {
@@ -367,6 +388,165 @@ pub fn vu1_clip_fuzz(vu: &mut Vu1, n: u64, seed: u64, mut cov: Option<&mut Vec<u
                 vu.mem.copy_from_slice(&mem0);
                 vu.coverage = Some(vec![0; 2048]);
                 let _ = vu.run_interp(873);
+                for (a, b) in c.iter_mut().zip(vu.coverage.take().unwrap()) {
+                    *a += b;
+                }
+            }
+        }
+    }
+    (t, h)
+}
+
+/// (lane vu1pipe) The pipeline's tags (`vu::native::vu1::pipe`), by family; the clip path's and the end
+/// command mixed in by the scene.
+pub const PIPE_TAGS: [u32; 31] = [
+    6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 64, 84, 86, 88, 100, 104, 106, 108, 110, 112,
+];
+
+/// (lane vu1pipe) A pipeline batch in VU1 memory, shaped as `VuBatchProgram`'s: random memory (floats, now and
+/// then raw words and small packed integers for the unpack), a list of 1-6 pipeline commands (sometimes a
+/// clip-path pair) ending in 66, the batch at TOP with small counts (+1.x, +2.z, +2.w; now and then 0, which
+/// wraps the 16-bit counts: a runaway both engines must agree on), triangle records with offsets into the batch,
+/// the kick buffers' addresses at 329, GIF tags at 330 / 423 / 112 that end, local lights at 400 with the
+/// count at the command's `.z`, and vi08/vi10 (the clipped polygon's buffer and count). For pc 0, a header:
+/// flags, a matrix choice and copy counts. Returns whether every count is bounded (no wrap).
+pub fn pipe_scene(rng: &mut Rng, vu: &mut Vu1, header: bool) -> bool {
+    vu.state = state(rng);
+    let top = 440 + rng.below(240);
+    vu.state.top = top;
+    for w in vu.mem.iter_mut() {
+        *w = match rng.below(16) {
+            0 => rng.next(),
+            1 => rng.below(64) | (rng.below(2) << 31),
+            2 => (rng.below(4096) as i32 - 2048) as u32,
+            _ => coord(rng),
+        };
+    }
+    let mut bounded = true;
+    // a count: small, now and then 0 (the 16-bit counts wrap: unbounded)
+    let count = |rng: &mut Rng, max: u32| match rng.below(96) {
+        0 => 0,
+        _ => 1 + rng.below(max),
+    };
+    let q = |k: u32| (k as usize & 1023) * 4;
+    let m = &mut vu.mem;
+    // GIF tags that end (NLOOP a few, EOP), so every kick has a bounded length
+    for at in [330u32, 423, 112] {
+        m[q(at)] = 0x8000 | rng.below(4);
+        m[q(at) + 1] = (1 << 28) | (rng.below(3) << 26);
+    }
+    m[q(112) + 3] = rng.below(2);
+    m[q(39) + 3] = rng.below(2);
+    m[q(329)] = [290, 300][rng.below(2) as usize];
+    m[q(329) + 1] = [290, 300][rng.below(2) as usize];
+    // the batch: +1.x the line count (and flags above bit 15), +2.x the triangle records' offset, +2.z the
+    // vertex count, +2.w the record count
+    let nv = count(rng, 8);
+    let nt = count(rng, 6);
+    let nl = count(rng, 6);
+    bounded &= nv != 0 && nt != 0 && nl != 0;
+    // +1.x's bit 15 above the line count (rare: a count of that word, the clipped polygon's, sweeps memory)
+    let flag = (rng.below(32) == 0) as u32;
+    m[q(top + 1)] = nl | (flag << 15);
+    let off = 4 + 3 * nv.max(2) + rng.below(4);
+    m[q(top + 2)] = off;
+    m[q(top + 2) + 2] = nv;
+    m[q(top + 2) + 3] = nt;
+    if flag != 0 {
+        bounded = false;
+    }
+    for t in 0..nt.min(16) {
+        let r = q(top + off + 2 * t);
+        for c in 0..3 {
+            m[r + c] = 3 * rng.below(nv.clamp(1, 8));
+        }
+        m[r + 3] = rng.below(4) | (rng.below(2) << 14);
+        // the records' second quadword: packed normals (ITOF15)
+        for c in 0..4 {
+            m[r + 4 + c] = (rng.below(65536) as i32 - 32768) as u32;
+        }
+    }
+    // local lights at 400: position and colour/range
+    for l in 0..4u32 {
+        for c in 0..4 {
+            m[q(400 + 2 * l) + c] = ((rng.below(4001) as f32 - 2000.0) / 100.0).to_bits();
+            m[q(401 + 2 * l) + c] = ((rng.below(1000) as f32) / 100.0).to_bits();
+        }
+    }
+    // the list
+    let n = 1 + rng.below(6);
+    let mut k = 0u32;
+    while k < n {
+        let tag = match rng.below(24) {
+            0 => {
+                // a clip-path pair now and then (its continuation's .y back to the command after it)
+                if k + 2 < n {
+                    m[q(340 + k)] = 2;
+                    m[q(341 + k)] = 76;
+                    m[q(341 + k) + 1] = k + 1;
+                    k += 2;
+                    continue;
+                }
+                66
+            }
+            _ => PIPE_TAGS[rng.below(PIPE_TAGS.len() as u32) as usize],
+        };
+        m[q(340 + k)] = tag;
+        let lights = count(rng, 3); // tag 32's light count (the others ignore .z)
+        bounded &= lights != 0;
+        m[q(340 + k) + 2] = lights;
+        k += 1;
+    }
+    m[q(340 + n)] = 66;
+    // the clipped polygon's buffer and count, and the line clipper's
+    vu.state.vi[8] = [40, 76, 150][rng.below(3) as usize];
+    vu.state.vi[10] = count(rng, 8);
+    bounded &= vu.state.vi[10] != 0;
+    if header {
+        let (a, b) = (count(rng, 6), count(rng, 6));
+        let m = &mut vu.mem;
+        m[q(top)] = rng.below(2);
+        m[q(top) + 1] = a;
+        m[q(top) + 2] = b;
+        m[q(top) + 3] = rng.below(16);
+    }
+    bounded
+}
+
+/// (lane vu1pipe) `n` pipeline launches ([`pipe_scene`]; a quarter of them headers at pc 0), each whole both
+/// ways ([`both`]) and, for the bounded ones at 873, a third of them handler by handler
+/// ([`native::check_handlers`]); with `cov`, the interpreter's per-pair coverage of those summed there.
+pub fn vu1_pipe_fuzz(vu: &mut Vu1, n: u64, seed: u64, mut cov: Option<&mut Vec<u64>>) -> (Tally, native::HandlerTally) {
+    vu.step_limit = vu::core::MAX_STEPS;
+    vu.coverage = None;
+    let mut rng = Rng(seed);
+    let mut t = Tally::default();
+    let mut h = native::HandlerTally::default();
+    for k in 0..n {
+        let header = k % 4 == 0;
+        let bounded = pipe_scene(&mut rng, vu, header);
+        let pc = if header { 0 } else { 873 };
+        if std::env::var_os("VU_FUZZ_TRACE").is_some() {
+            let list: Vec<u32> = (0..8).map(|i| vu.mem[(340 + i) * 4] & 0xFFFF).collect();
+            eprintln!("pipe fuzz launch {k} pc {pc} bounded {bounded} list {list:?}");
+        }
+        let (st0, mem0) = (vu.state, vu.mem.clone());
+        let n0 = t.native.values().sum::<u64>();
+        both(vu, Image::Vu1R0001, pc, &mut t);
+        // only launches that ran whole natively go on (a refused one's list can be garbage: stepped with a
+        // snapshot at every command, a runaway of it holds gigabytes)
+        let whole = t.native.values().sum::<u64>() > n0;
+        if whole && (bounded || header) && k % 3 == 0 {
+            if !header {
+                vu.state = st0;
+                vu.mem.copy_from_slice(&mem0);
+                let _ = native::check_handlers(vu, 873, &mut h);
+            }
+            if let Some(c) = cov.as_deref_mut() {
+                vu.state = st0;
+                vu.mem.copy_from_slice(&mem0);
+                vu.coverage = Some(vec![0; 2048]);
+                let _ = vu.run_interp(pc);
                 for (a, b) in c.iter_mut().zip(vu.coverage.take().unwrap()) {
                     *a += b;
                 }

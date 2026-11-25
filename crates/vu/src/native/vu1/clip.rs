@@ -40,12 +40,10 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use super::{Cx, LOOP, Next};
-use crate::core::{MAX_STEPS, kick};
+use super::{Cx, LOOP, Next, V, bc, mac_of, put};
+use crate::core::kick;
 use crate::float as fl;
 use crate::float::hw;
-
-type V = [u32; 4];
 
 const Z: u32 = 2;
 const W: u32 = 1;
@@ -71,103 +69,6 @@ pub static PLANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 
 fn plant() -> u8 {
     PLANT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// MAC's bits for a result on a dest (zero bits 3..0, sign bits 7..4, x first), as the interpreter's.
-#[inline(always)]
-fn mac_of(v: V, d: u32) -> u32 {
-    fl::mac4(v) & (d | d << 4)
-}
-
-#[inline(always)]
-fn bc(v: V, c: usize) -> V {
-    [v[c]; 4]
-}
-
-/// The lanes of `v` on dest `d` over `into`.
-#[inline(always)]
-fn put(into: &mut V, d: u32, v: V) {
-    for c in 0..4 {
-        if d & (8 >> c) != 0 {
-            into[c] = v[c];
-        }
-    }
-}
-
-/// A quadword address as the interpreter forms it (masked to data memory), in words.
-#[inline(always)]
-fn qa(base: i32) -> usize {
-    ((base & 1023) * 4) as usize
-}
-
-/// A VI as an address base (`sx16`).
-#[inline(always)]
-fn sx(v: u32) -> i32 {
-    v as u16 as i16 as i32
-}
-
-impl Cx<'_> {
-    #[inline(always)]
-    fn vi(&self, r: usize) -> u32 {
-        self.s.vi[r]
-    }
-    #[inline(always)]
-    fn set_vi(&mut self, r: usize, v: u32) {
-        debug_assert!(r != 0);
-        self.s.vi[r] = v & 0xFFFF;
-    }
-    #[inline(always)]
-    fn vf(&self, r: usize) -> V {
-        self.s.vf[r]
-    }
-    /// `ilw.c vit, imm(vis)`.
-    #[inline(always)]
-    fn ilw(&self, base: usize, imm: i32, c: usize) -> u32 {
-        self.m[qa(sx(self.s.vi[base]) + imm) + c] & 0xFFFF
-    }
-    /// `isw.c vit, imm(vis)` (one lane).
-    #[inline(always)]
-    fn isw(&mut self, base: usize, imm: i32, c: usize, v: u32) {
-        let a = qa(sx(self.s.vi[base]) + imm);
-        self.m[a + c] = v & 0xFFFF;
-    }
-    /// `lq.xyzw` from a quadword.
-    #[inline(always)]
-    fn lq(&self, base: usize, imm: i32) -> V {
-        let a = qa(sx(self.s.vi[base]) + imm);
-        [self.m[a], self.m[a + 1], self.m[a + 2], self.m[a + 3]]
-    }
-    /// `sq.dest` to a quadword.
-    #[inline(always)]
-    fn sq(&mut self, base: usize, imm: i32, d: u32, v: V) {
-        let a = qa(sx(self.s.vi[base]) + imm);
-        for c in 0..4 {
-            if d & (8 >> c) != 0 {
-                self.m[a + c] = v[c];
-            }
-        }
-    }
-    /// `lqi.xyzw vf, (vi++)`: the load, the VI stepped.
-    #[inline(always)]
-    fn lqi(&mut self, r: usize) -> V {
-        let a = qa(self.s.vi[r] as i32);
-        self.set_vi(r, self.s.vi[r] + 1);
-        [self.m[a], self.m[a + 1], self.m[a + 2], self.m[a + 3]]
-    }
-    /// `sqi.xyzw vf, (vi++)`.
-    #[inline(always)]
-    fn sqi(&mut self, r: usize, v: V) {
-        let a = qa(self.s.vi[r] as i32);
-        self.m[a..a + 4].copy_from_slice(&v);
-        self.set_vi(r, self.s.vi[r] + 1);
-    }
-    fn runaway(&self) -> Result<(), super::Refusal> {
-        if self.steps > MAX_STEPS as u64 {
-            Err(super::Refusal::Runaway)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------

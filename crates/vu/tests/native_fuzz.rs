@@ -59,7 +59,7 @@ fn vu1_native_runs_as_the_interpreter() {
             *w = if rng.below(4) == 0 { rng.next() } else { rng.f() };
         }
         // the list at qw 340: the end command alone, or after random tags (every table entry, odd ones and
-        // out-of-table values among them) -- the native set so far is the end command
+        // out-of-table values among them): what reaches a handler not native yet refuses
         let n = rng.below(3);
         for k in 0..n {
             // the clip path's tags rarely here: on random memory their counts run to tens of thousands
@@ -68,6 +68,9 @@ fn vu1_native_runs_as_the_interpreter() {
                 0 => rng.next() & 0xFFFF,
                 _ => match 2 * rng.below(61) {
                     2 | 4 | 76 | 78 if rng.below(16) != 0 => 66,
+                    // (lane vu1pipe) the pipeline's handlers walk random counts over random memory and
+                    // kick it (megabytes a launch): `vu1_pipeline_runs_as_the_interpreter` drives them
+                    t if PIPE_TAGS.contains(&t) => 66,
                     t => t,
                 },
             };
@@ -147,4 +150,46 @@ fn the_gate_refuses_another_image() {
         s.refused.keys().any(|r| matches!(r, Refusal::Image(_))),
         "a changed image must refuse: {s:?}"
     );
+}
+
+/// (lane vu1pipe) The common pipeline (tags 6-46, 64, 84-88, 100, 104-112) and the header at pc 0 on shaped
+/// batches ([`pipe_scene`]): whole launches native against the interpreter (a native runaway refusal held to
+/// the interpreter's runaway), and each handler invocation alone. `VU_NATIVE_FUZZ_N` launches (default
+/// 50,000). The pipeline's pairs no launch reached are printed: the paths the fuzz leaves unheld.
+#[test]
+fn vu1_pipeline_runs_as_the_interpreter() {
+    let Some(micro) = vu1_image() else {
+        println!("SKIP: no VU1 recording for the image");
+        return;
+    };
+    let mut vu = Vu1::new();
+    vu.micro.copy_from_slice(&micro);
+    vu.code_changed();
+    let mut cov = vec![0u64; 2048];
+    let n = count();
+    let (t, h) = vu1_pipe_fuzz(&mut vu, n, 0x91BE_11E5, Some(&mut cov));
+    t.print("VU1 pipeline fuzz (whole launches)");
+    println!("VU1 pipeline fuzz (each handler): {}", h.summary());
+    for f in &h.first {
+        println!("  WRONG {f}");
+    }
+    let ranges = [
+        (0u32, 154u32),
+        (187, 205),
+        (356, 871),
+        (890, 891),
+        (892, 931),
+        (948, 949),
+        (968, 973),
+        (984, 997),
+    ];
+    let none: Vec<u32> = ranges
+        .iter()
+        .flat_map(|&(a, b)| a..=b)
+        .filter(|&p| cov[p as usize] == 0 && vu.micro[p as usize * 2..p as usize * 2 + 2] != [0x8000_033C, 0x2FF])
+        .collect();
+    println!("pipeline pairs not reached (NOP/NOP left out): {none:?}");
+    assert_eq!(t.wrong, 0);
+    assert_eq!(h.wrong(), 0);
+    assert!(t.native.get(&873).copied().unwrap_or(0) > n / 2, "too few native launches");
 }
