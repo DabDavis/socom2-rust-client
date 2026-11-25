@@ -57,8 +57,9 @@ def run(name, rec, extra, binary, outdir):
     env, notes = harness(rec)
     env.update(dict(x.split("=", 1) for x in extra if "=" in x))
     if "SOCOM_SEED" not in env:
-        # without it the viewer seeds from the wall clock: every run a different stream -- refuse, never default
-        return name, None, "no seed: the record has no [rand] seed line (made without PLAT_RAND_TRACE=1) and the list gives no SOCOM_SEED", notes
+        # a record without PLAT_RAND_TRACE=1: no seed (the viewer would seed from the wall clock) and no draws for
+        # --pad-rec to feed the player's PickVariant (it refuses at frame 0) -- refuse, never default
+        return name, None, "refused: the record has no [rand] lines (made without PLAT_RAND_TRACE=1): no seed, and --pad-rec cannot feed the player's PickVariant draws", notes
     full = dict(os.environ)
     if "SOCOM_ISO" not in full:
         # the disc beside the checkout or any directory above it (a lane worktree sits deeper: lanes/<lane>/rust)
