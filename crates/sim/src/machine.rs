@@ -1481,8 +1481,7 @@ impl Body {
             let top = self.top()?;
             let back = top.flags & 0x20 != 0;
             let late = if back { top.tfrac > 0.5 } else { top.tfrac < 0.5 };
-            // FLINCH_BLEND_NEG=1: the negative control (NOT the game) -- GetStance's stance kept on the blend
-            if late && !std::env::var("FLINCH_BLEND_NEG").is_ok_and(|v| v == "1") {
+            if late {
                 if self.is_current(cx, 17) {
                     st = if back { CROUCH } else { STAND };
                 }
