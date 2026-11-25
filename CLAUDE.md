@@ -13,6 +13,12 @@ that cannot fail will lie).
   private strings, binaries and files over 2 MB. **Never commit game data** -- nothing off the
   disc, no dump, no decrypted overlay, no fixture cut from a game file; tests read the disc.
 - Toolchain: rustup in `~/.cargo`. Build with `TMPDIR=$HOME/.cache/tmp` (`/tmp` is small).
+- **A control switch lives for its lane only.** An env var that restores the old behaviour (or a
+  deliberately wrong variant) to prove a fix mattered is run during the lane, its result written in
+  the commit message, and the switch DELETED at merge -- only the default path stays. A negative
+  control that a test in `crates/*/tests` (or a script in `crates/*/tools`) sets on purpose is a
+  fixture and stays. (Lane switches deleted the 22 that had piled up; README's older rows still
+  name them as history.)
 - **The oracle is the reference, not the Go tools** (`go-zipper-tools` was written against MP1 and
   guesses: its ZAR TOC "layouts", its `i += 2` RDR pair walk). Read the decomp's function, write
   what it does -- including where it fails -- and add the op's comparison to `tests/oracle.rs`

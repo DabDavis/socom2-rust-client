@@ -490,9 +490,9 @@ impl Scene {
                 let group = k.group;
                 // (lane aibody24) the AI's m_aiParams as InitAiBrain leaves them (the difficulty's columns: visual_sens x
                 // column 4 -- 0.95 on m51, the records' sens 0x1.e66666p-2 = 0.475 grouped -- visual_range x column 7; a
-                // Navy SEAL's 1.25 + 0.1 x difficulty): the controller's, not the seal's merged ones. AB24_RAWSENS=1 the
-                // control (the merged params, 0.5: differs from every record's enemy sens)
-                let params = if std::env::var_os("AB24_RAWSENS").is_some() { s.ai_params } else { k.view.and(k.ai_params) };
+                // Navy SEAL's 1.25 + 0.1 x difficulty): the controller's, not the seal's merged ones (the merged params, 0.5,
+                // differ from every record's enemy sens)
+                let params = k.view.and(k.ai_params);
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let world = self.world.as_ref();
                 let mut inputs = |t: usize, d: f32, tail: [f32; 3], tip: [f32; 3]| -> Result<sim::sight::Inputs, String> {
@@ -762,8 +762,7 @@ impl Scene {
     /// the player's is, its kit as made, `Player::created` at its node's place, no aim (no camera casts for it).
     pub(crate) fn followers_start(&mut self, db: &str) {
         let Some(free) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else { return };
-        // (lane aibody) every AI SEAL a body to drive (AB_BODIES=0: the Navy SEALs alone, the enemies left to aibody.rs)
-        let enemies = std::env::var("AB_BODIES").map_or(true, |v| v != "0");
+        // (lane aibody) every AI SEAL a body to drive
         // each Navy AI SEAL's world child: its own, else the made SEAL of that name
         let named = |n: &[u8]| -> Option<usize> {
             let ch = self.chars.as_ref()?;
@@ -774,7 +773,7 @@ impl Scene {
             .seals
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.player && (s.team & 2 != 0 || enemies))
+            .filter(|(_, s)| !s.player)
             .filter_map(|(i, s)| Some((i, s.name.clone(), s.child.or_else(|| named(&s.name))?)))
             .collect();
         eprintln!("[ai9] {} Navy AI SEALs with a body to follow", cands.len());
@@ -788,9 +787,7 @@ impl Scene {
                     // (lane ai28) an enemy's m_look as CZSealBody's constructor makes it (CLook::CLook: straight ahead, done)
                     // -- its controller's ScanTick writes it from here on (lane aibody18: a Navy SEAL's too -- its controller
                     // is CSealCtrlAi, its Tick's ScanTick the same)
-                    if std::env::var_os("AI28_NOLOOK").is_none() {
-                        play.player.ai_look = Some(sim::pose::LookState::new());
-                    }
+                    play.player.ai_look = Some(sim::pose::LookState::new());
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }

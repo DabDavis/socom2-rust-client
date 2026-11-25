@@ -202,33 +202,23 @@ impl crate::Scene {
             // (lane pplayer15) every noise here the LAST frame made (this runs at its frame's start, the EventTicks'
             // place): its CAiEventTick (4.5, its dT) ran first -- `Pool::frame_start` --, then entity_tick's fires and
             // voices (4.6) and weapon_post_tick's impacts and OnWeaponEvent calls (8.0), all met at full duration
-            // (tests/hear_age_record.rs on sense's Q lists). `HEAR_AGE_LATE=1`, the control (NOT the game): the order
-            // before -- the impacts, the ageing by this frame's dT, the fires
-            let late = std::env::var_os("HEAR_AGE_LATE").is_some();
-            if !late {
-                h.pool.frame_start(h.prev_dt);
-                for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
-                    h.pool.create(ev(n, 0.1));
-                }
+            // (tests/hear_age_record.rs on sense's Q lists)
+            h.pool.frame_start(h.prev_dt);
+            for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
+                h.pool.create(ev(n, 0.1));
             }
             // (lane pplayer16) the voices after the fires and before the impacts (`aievent::creation_rank`: the ids sense's
             // and ab8's Q lists give each frame's events -- sn5-meet6A 4623 a voice 151 then an impact 152, ab8-pv 4326 a
-            // fire 88 then a voice 89; tests/hear_age_record.rs). `HEAR_VOICE_LATE=1`, the control: after the impacts
-            let voice_late = std::env::var_os("HEAR_VOICE_LATE").is_some();
+            // fire 88 then a voice 89; tests/hear_age_record.rs)
             let voices = std::mem::take(&mut live.voices);
             let voice_dur = if voices.is_empty() { 0.0 } else { k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")? };
             let voice_evs: Vec<Event> = voices
                 .iter()
                 .map(|&(c, pos)| Event { id: 0, ty: aievent::AIE_VOICE, duration: voice_dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) })
                 .collect();
-            let make_voices = |h: &mut Hearing, evs: &[Event]| {
-                for e in evs {
-                    h.pool.create(e.clone());
-                    h.voices += 1;
-                }
-            };
-            if !voice_late {
-                make_voices(&mut h, &voice_evs);
+            for e in voice_evs {
+                h.pool.create(e);
+                h.voices += 1;
             }
             // (lane aibody10) each round's HandleIntersections: its impacts' noises, then MakeWeaponEventCallbacks(1) --
             // every SEAL's OnWeaponEvent in entity order (CSealCtrlAi's; the player's CSealCtrl does nothing)
@@ -257,22 +247,11 @@ impl crate::Scene {
                 on_weapon_event(&mut h, f, live, &mut spot, &teams, player, clock, passes[pi])?;
                 pi += 1;
             }
-            if voice_late {
-                make_voices(&mut h, &voice_evs);
-            }
             for (c, ty, dur, pos) in std::mem::take(&mut live.ai_events) {
                 h.own.insert(c, (ty, dur, pos));
             }
-            if late {
-                h.pool.tick(dt);
-            }
             let live_ids: std::collections::HashSet<u32> = h.pool.inuse.iter().map(|e| e.id).collect();
             h.seen.retain(|(id, _)| live_ids.contains(id));
-            if late {
-                for n in noises.iter().filter(|n| n.kind == aievent::AIE_WEPFIRE) {
-                    h.pool.create(ev(n, 0.1));
-                }
-            }
             let consts = f.ai_consts.ok_or("the AI's constants not read")?;
             let row6 = consts.difficulty_table.map(|t| t[consts.difficulty as usize][6]).ok_or("func_005750D0(6): the difficulty table not read")?;
             // each SEAL's own event (func_00550A80), the corpse's kind kept (a corpse's event is judged unwritten)
