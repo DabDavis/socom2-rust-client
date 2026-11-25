@@ -765,12 +765,12 @@ impl Pipeline {
     pub fn new(ovl: &Overlays) -> Result<Pipeline, String> {
         let mut gs = Gs::new();
         let (vif, mut vu) = vu1init::start(ovl, &mut vu::NoHost).map_err(|e| format!("VU1's start-up: {e:?}"))?;
-        // (lane vu1clip) VU1's native gate, for the checks only so far (no recorded or live list is all native
-        // handlers yet): VU_NATIVE_CHECK=1 (whole native launches beside the interpreter) and
-        // VU_NATIVE_HANDLERS=1 (each native handler a launch dispatches, beside the interpreter)
-        if ["VU_NATIVE_CHECK", "VU_NATIVE_HANDLERS"].iter().any(|v| std::env::var(v).is_ok_and(|x| x == "1")) {
-            vu.set_native(true);
-        }
+        // (lane vu1pipe) VU1 native: a launch runs as hand-written Rust when the image is r0001's and every
+        // handler its list names is native (the header, the clip path, the common pipeline); any other (the
+        // skinned mesh's 82/102 and its continuation at 1656, the map passes, the decals) runs on the
+        // interpreter, the oracle. VU_NATIVE=0 the control; VU_NATIVE_CHECK=1 runs both and panics at a
+        // difference; VU_NATIVE_HANDLERS=1 holds each native handler of an interpreted launch.
+        vu.set_native(true);
         let zvid = ZVid::new(ovl).ok_or("zVid's packets are not in the image")?;
         gs.gif_feed(3, &zvid.init_packet());
         let mut p = Pipeline {

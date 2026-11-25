@@ -82,6 +82,14 @@ fn vu1_native_runs_as_the_interpreter() {
             1 => 1656,
             _ => 873,
         };
+        if pc == 0 {
+            // (lane vu1pipe) the header's copy counts (+0.y, +0.z) small: on random words they copy tens of
+            // thousands of quadwords, past this test's step limit (`vu1_pipeline_runs_as_the_interpreter` drives
+            // the header with shaped data)
+            let top = vu.state.top as usize & 1023;
+            vu.mem[top * 4 + 1] &= 0x3F;
+            vu.mem[top * 4 + 2] &= 0x3F;
+        }
         both(&mut vu, Image::Vu1R0001, pc, &mut t);
     }
     t.print("VU1 native fuzz");
