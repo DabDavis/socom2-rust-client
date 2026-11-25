@@ -11,7 +11,7 @@
 //! * the skinned mesh: 82 then 102 at 873, and the continuation at 1656 (another bone or the last);
 //! * the small ones: 70, 72, 80, 90, 92-98, 0, 68, 74, 114, 116 in random order.
 //!
-//! The light-map, shadow-map, projected-map, tint, decal (70), 80, 90, 98, 0, 68 and 74 handlers were never
+//! The light-map, projected-map, tint, decal (70), 80, 90, 98, 0, 68 and 74 handlers were never
 //! dispatched by a recording or a viewer run: they are held by this fuzz only. `VU_NATIVE_FUZZ_N` launches
 //! per kind (default 50,000); `cargo test --release -p vu --test native_rest -- --nocapture` for the counts.
 

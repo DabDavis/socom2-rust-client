@@ -23,9 +23,9 @@
 //! a VI the pair before wrote (1292's is written by a FMAND, which `analyzeBranchVI` never delays), and no
 //! DIV or ERLENG is in flight where a pass leaves.
 //!
-//! **Held**: 48 and 52 by the recordings and live; 50, 54, 114, 116 live where maps reach them; 56/58,
-//! 60/62, 118/120 are **fuzz-held only** -- no recording or viewer run met a light map, shadow map or
-//! projected map pass (`tests/native_rest.rs`).
+//! **Held**: 48, 50 and 52 by the recordings and live; 54 live; 60/62 (the shadow maps) live on M51 `--play`
+//! (a player's SEAL casts one: 4 and 242 invocations in 400 frames); 56/58 and 118/120 are **fuzz-held only**
+//! -- no recording or live run met a light-map or projected-map pass (`tests/native_rest.rs`).
 
 #![allow(clippy::needless_range_loop)]
 
@@ -620,7 +620,7 @@ fn projected(mut m: M) -> Result<u32, Refusal> {
 // ---------------------------------------------------------------------------------------------------
 // 60 / 62: the shadow maps
 
-/// 944 `b 1392`: 1392 `iaddiu vi03, vi01, 4`, 1393-1395. Fuzz-held only.
+/// 944 `b 1392`: 1392 `iaddiu vi03, vi01, 4`, 1393-1395.
 fn pass60(cx: &mut Cx) -> Result<u32, Refusal> {
     let mut m = M::new(cx);
     let s = m.vi(1) + 4;
@@ -628,7 +628,7 @@ fn pass60(cx: &mut Cx) -> Result<u32, Refusal> {
     shadow(m)
 }
 
-/// 946 `b 1472`: 1472 `iadd vi03, vi00, vi08`, 1473-1476 (`b 1396`). Fuzz-held only.
+/// 946 `b 1472`: 1472 `iadd vi03, vi00, vi08`, 1473-1476 (`b 1396`).
 fn pass62(cx: &mut Cx) -> Result<u32, Refusal> {
     let mut m = M::new(cx);
     let s = m.vi(8);
