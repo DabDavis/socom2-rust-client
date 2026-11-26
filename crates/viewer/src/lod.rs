@@ -121,6 +121,12 @@ impl Scene {
     }
 
     /// A census SEAL's flags as `sim::aipose::Lod` (the last UpdateLODFlags'; before any, the first frame's).
+    /// (lane aiframe1) UpdateLODFlags' m_animate_footsteps on this SEAL (`LOD_STEPS`); `None` never written by it (the
+    /// body's own value stands)
+    pub(crate) fn lod_steps(&self, census: usize) -> Option<bool> {
+        self.lod.flags.get(&census).map(|f| f & sim::tlist::LOD_STEPS != 0)
+    }
+
     pub(crate) fn lod_of(&self, census: usize) -> Result<sim::aipose::Lod, String> {
         if let Some(e) = &self.lod.refused {
             return Err(format!("UpdateLODFlags: {e}"));

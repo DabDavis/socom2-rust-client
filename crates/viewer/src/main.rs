@@ -165,6 +165,10 @@ struct Scene {
     /// (held by the suspended arm, asleep or dozing or held, dozing under the suspended state) -- CZSealBody::PreTick's
     /// m_doPostTick, which the body's Tick obeys though the walk (priority 3.0, after PreTick's 1.0) puts it to sleep
     pub(crate) pre_sleep: Option<(Vec<bool>, Vec<Option<bool>>, Vec<bool>)>,
+    /// (lane aiframe1) the controllers' outs this frame's walk dropped after their PreTick made them (StopThrottles: a
+    /// film's SetAiEnabled(false), a snooze's push) -- CZSealBody::PreTick (1.0) took the throttles before the walk
+    /// (3.0) zeroed them: the body's frame runs on them (`world_tick` fills it, `followers_tick` takes it)
+    pub(crate) walk_stopped: std::collections::BTreeMap<usize, sim::followai::Out>,
     ab: follow::AbCounts,
     /// lane ai13: CollidePlayers live (`collide.rs`)
     collide: follow::CollideState,
@@ -288,6 +292,7 @@ impl Scene {
             lod: Default::default(),
             enemy_drive: Default::default(),
             pre_sleep: None,
+            walk_stopped: Default::default(),
             ab: Default::default(),
             collide: Default::default(),
             tlive: None,

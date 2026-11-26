@@ -1717,6 +1717,17 @@ impl Free {
         rand: &mut dyn FnMut() -> i32,
     ) {
         let Some(c) = self.ai_consts else { return };
+        // (lane aiframe1) OnMissionStart's ActivateEx(1, true): the start anim activated AND PushAiState(AI_STATE_SCRIPT, 1)
+        // before the first frame -- the anim's commands first run in frame 0's walk, but its script state is on the stack
+        // for frame 0's PreTick (cb-shoot-3: every enemy's `Q 1` before `[sim] F 0`, frame 0's `p ... as 1` and `SS`;
+        // Road1's mode-1 glance and ScanTick turn it at frame 1). Pushed here for the activations the first walk takes
+        // (`pending`); that walk's `started` finds the stack no longer empty
+        let starting: Vec<usize> = self.pending.iter().filter(|(n, _)| n.ends_with("_start")).filter_map(|(n, _)| z.get_anim(n.as_bytes())).collect();
+        for (n, _) in self.pending.clone() {
+            if let Some(a) = z.get_anim(n.as_bytes()).filter(|a| starting.contains(a)) {
+                self.started(&n, a);
+            }
+        }
         // (lane ai27) the views kept for the walk's ai::STATE (the rush's SetTarget)
         self.views = (0..self.ctls.len()).map(|i| target(i)).collect();
         // lane ai11: CMission::Tick's m_timer += dT (a scheduler task ahead of the AIs')
@@ -1898,7 +1909,8 @@ impl Free {
                     let exists = |n: &str| a.is_some_and(|a| zz.seq_exists(a, n.as_bytes()));
                     // CZAnim::Running: the state, or a particle source (none of the walk's free path goes on past its
                     // anim: `sources_live` is false here)
-                    let running = a.map(|a| zz.anim_running(a));
+                    // (lane aiframe1) an anim the first walk activates is ActivateEx's: active since OnMissionStart
+                    let running = a.map(|a| zz.anim_running(a) || starting.contains(&a));
                     let inp = sim::aitask::ScriptIn { running, aware, exists: &exists, dt };
                     k.script_tick(&c, &inp);
                     // lane aigoto: the mode's frame for an enemy ai::GOTO moved (mode 3), or that walked its path out (1)
@@ -4393,6 +4405,18 @@ impl MHost<'_> {
         self.hud_cam = Some(name.clone());
         self.mcam.0 += 1;
         self.film.as_deref_mut().unwrap().play(&name);
+        // (lane aiframe1) CSealCtrlAi::SetAiEnabled(false, false) where PlayCamera calls it, inside the walk: every AI's
+        // suspension pushed and its script's anim paused (CAiSScript::OnSignal(2)'s func_00270BE0) before the anims after
+        // the film's run this walk -- cb-shoot-3 frame 1: Path1's aware-0 sequence (started by that frame's PreTick) held
+        // its ai::SETANIMSET until the release (frame 34, `aa 1 268 2`); applied after the walk, it ran at frame 1
+        if let Some(f) = self.free.as_deref_mut()
+            && f.ai_enabled
+        {
+            let r = &mut self.ps.rand;
+            f.set_ai_enabled(false, &mut || r.next());
+            f.ai_enabled = false;
+            f.apply_seq(z);
+        }
         // CameraZoom::HoldLensFx(1) (thezoom.cpp): the hold taken (the caller's camera: `cam_hold`, SeeFarther(false)),
         // the playing lens anim stopped, the first-person lens anim activated when not running, the blindplayer anims
         // paused (lane pworld9: `LensFx::hold_fx`), ResetLensColorsOnly (the lens colours white with no alpha, the light

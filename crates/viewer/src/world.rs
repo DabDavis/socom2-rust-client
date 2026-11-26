@@ -274,6 +274,9 @@ impl Scene {
         }
         let frames = self.ai_frames();
         self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));
+        // (lane aiframe1) the controllers' outs as their PreTicks left them (before the walk)
+        let pre_outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.follow.outs.clone()).unwrap_or_default();
+        self.walk_stopped.clear();
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
         if let Err(e) = m.tick_free(&mut world.tree, &mut self.engine.assets, dt, Some(cam)) {
@@ -281,6 +284,16 @@ impl Scene {
         }
         // (lane aifirst) the film's SetAiEnabled in the walk's frame (its pops' teleports this frame's bodies take)
         m.film_ai_enabled();
+        // (lane aiframe1) an out the walk dropped (StopThrottles after the controller's PreTick): the body's PreTick took it
+        // before the walk ran -- cb-shoot-3 frame 1: the woken enemies' mode-1 turn (thr[2] 1/15 from thg 2) stepped and
+        // turned their bodies (anim 16) though the film's SetAiEnabled(false) zeroed m_throttle in the same frame's walk
+        if let Some(f) = m.free.as_ref() {
+            for (i, o) in pre_outs {
+                if !f.follow.outs.contains_key(&i) {
+                    self.walk_stopped.insert(i, o);
+                }
+            }
+        }
         // lane pworld6: the camera's parameters as the walk's CAMERA_PARAMS left them, for the frame's RenderWorld
         if let Some(c) = &m.campar {
             world.camera = Some(Ok(c.params()));

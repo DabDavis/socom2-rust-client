@@ -1033,7 +1033,10 @@ impl Scene {
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
         let (held, sleep) = (pre.0, pre.1);
         let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
+        let steps: std::collections::HashMap<usize, Option<bool>> = self.followers.iter().map(|x| (x.idx, self.lod_steps(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
+        // (lane aiframe1) the outs this frame's walk dropped after the controllers' PreTick (`Scene::walk_stopped`)
+        let stopped = std::mem::take(&mut self.walk_stopped);
         // (lane aistate3) func_005605A0's body side the walk asked (ai::SETANIMSET): func_0058C5D0 -> func_0057D710 on each
         // SEAL's body, in order, before its tick (the walk ran ahead of the bodies this frame, as the controller's own words)
         let mut takes: std::collections::HashMap<usize, Vec<(i32, Option<Vec<i32>>)>> = Default::default();
@@ -1371,7 +1374,10 @@ impl Scene {
             }
             // (lane aibody) UpdateLODFlags' flags on this SEAL (the player's PreTick, this frame)
             match lod.get(&x.idx) {
-                Some(Ok(l)) => x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil)),
+                Some(Ok(l)) => {
+                    x.play.ai_lod = Some((l.interpolate, l.lean, l.recoil));
+                    x.play.player.ai_steps = steps.get(&x.idx).copied().flatten();
+                }
                 Some(Err(e)) => {
                     eprintln!("[ab] {}: its body refused: {e}", x.name);
                     x.refused = Some(e.clone());
@@ -1381,7 +1387,9 @@ impl Scene {
             }
             if x.enemy {
                 // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
-                let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w));
+                // (lane aiframe1) or the out the walk's StopThrottles dropped: the body's PreTick took its throttles first
+                let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w)).or_else(|| stopped.get(&x.idx).map(|o| (o.thr, None, o.fudge_m, o.fudge_w)));
+                x.play.ai_stopped = !outs.contains_key(&x.idx) && stopped.contains_key(&x.idx);
                 // (lane aibody9) a dozing SEAL under the suspended state: no Tick (PreTick's early return), so its
                 // throttles stay where CAiSSuspended::OnSignal(0)'s StopThrottles(false) left them -- zero -- its stance
                 // unasked and its fudge velocities the last Tick's
@@ -1438,14 +1446,22 @@ impl Scene {
                 x.play.ai_drive = Some(d);
                 self.ab.ticked += 1;
             } else {
-                let Some(o) = outs.get(&x.idx) else {
-                    if let Some(Some(e)) = refused.get(x.idx) {
-                        eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
-                        x.refused = Some(e.clone());
+                // (lane aiframe1) a follower its walk stopped this frame (the film's SetAiEnabled(false) after PreTick said
+                // tick): the body's Tick runs on the throttles its PreTick took (cb-shoot-3: the teammates' idle advanced at
+                // frame 1, their down probe asked)
+                let (o, was_stopped) = match (outs.get(&x.idx), stopped.get(&x.idx)) {
+                    (Some(o), _) => (o, false),
+                    (None, Some(o)) => (o, true),
+                    (None, None) => {
+                        if let Some(Some(e)) = refused.get(x.idx) {
+                            eprintln!("[ai9] {}: its controller refused: {e} (the body held)", x.name);
+                            x.refused = Some(e.clone());
+                        }
+                        continue;
                     }
-                    continue;
                 };
-                x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, o.stance, o.fudge_m, o.fudge_w));
+                x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, if was_stopped { None } else { o.stance }, o.fudge_m, o.fudge_w));
+                x.play.ai_stopped = was_stopped;
                 if x.play.player.frames % 60 == 0 {
                     eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
                 }
