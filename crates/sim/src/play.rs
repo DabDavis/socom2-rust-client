@@ -194,6 +194,9 @@ pub struct Input {
     /// (lane aibody2) An AI SEAL's aim as Tick_0's PitchAnim reads it (IsAi's branch: GetAP/GetFP, m_1464,
     /// the aim goal -- the controller's); `None` refuses PitchAnim when the weapon is up.
     pub ai_pitch: Option<crate::pose::AiPitch>,
+    /// (lane aiframe1) The AI's controller stopped after its PreTick (StopThrottles in the walk: a film's
+    /// SetAiEnabled(false)): `ai`'s throttles are PreTick's; PrePostTick's footstep reads m_throttle zeroed.
+    pub ai_stopped: bool,
 }
 
 /// (lane pplayer4) The world camera's `m_mid_plane` as LoadWorld leaves it: tag_CAMERA_PARAMS' word
@@ -279,7 +282,7 @@ pub struct ShootCam {
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
-        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None, ai_look: None, ai_pitch: None }
+        Input { raw, state, held, dt, ticks: true, switch: true, draws: None, probes: (vec![], 0), down: (vec![], 0), menu: None, fire: None, action_selection: 0, aim_points: None, aim_cam_z: None, shoot: None, options: Some(IMAGE_OPTIONS), ai: None, ai_look: None, ai_pitch: None, ai_stopped: false }
     }
 }
 
@@ -531,6 +534,11 @@ pub struct Player {
     pub cnp_last: Option<(P, f32, Quat, P, P, Option<f32>)>,
     /// (lane pplayer16) func_005483D0's gunner place as its last run left it (the `d` line's: held while dead).
     pub gunner_last: Option<P>,
+    /// (lane aiframe1) An AI body's m_animate_footsteps as the camera SEAL's UpdateLODFlags left it this frame (awake, within
+    /// 500 of it and among the first `data_0064FC78`; `None` the body's own UpdateLODFlags': true). It gates
+    /// ComputeNextPosition's foot pin (func_0054EA80) and PrePostTick's: the woken enemies far off turn in place
+    /// (cb-shoot-3's Road2/Road4/Informant had been pivoted on a foot, 0.007 off, at frame 1)
+    pub ai_steps: Option<bool>,
     /// (lane pplayer16) A negative control's switch: the dead body ticked as a living one (PreTick's post-mortem arm,
     /// Tick's early return and PrePostTick's m_f40 test not taken).
     pub ctl_dead_ticks: bool,
@@ -1042,6 +1050,7 @@ impl Player {
             ctl_pause_ctrl: false,
             cnp_last: None,
             gunner_last: None,
+            ai_steps: None,
             ctl_dead_ticks: false,
             cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
             ws: e.ws.clone().or(a.ws.clone()),
@@ -1209,6 +1218,7 @@ impl Player {
             ctl_pause_ctrl: false,
             cnp_last: None,
             gunner_last: None,
+            ai_steps: None,
             ctl_dead_ticks: false,
             cut: constructed_cut(),
             // the wall step's and the foot pin's state as the constructor leaves it: no aim or fire
@@ -2165,7 +2175,7 @@ impl Player {
         // (lane pplayer6) from a mission start m_animate_footsteps is UpdateLODFlags' own (the SEAL's:
         // true every PreTick); m_wep_seq the kit's (no weapon-up traced: still the seed's)
         if let (Some(ws), Some(along)) = (&self.ws, ps.along)
-            && (ws.animate_footsteps || self.gate_computed)
+            && self.ai_steps.unwrap_or(ws.animate_footsteps || self.gate_computed)
         {
             let pin = crate::pose::PinIn {
                 gate: top.flags & 0x40 != 0 && s.is_turning && s.stack.state == 0 && s.weapon_id == 0 && wlin.unwrap_or(ws.wep_linear_weight) == 0.0,
@@ -2251,7 +2261,7 @@ impl Player {
                 if self.gate_computed {
                     w.interp1 = s.stack.interp1;
                     w.is_turning = s.is_turning;
-                    w.animate_footsteps = true;
+                    w.animate_footsteps = self.ai_steps.unwrap_or(true);
                     w.weapon_id = s.weapon_id;
                     w.wep_linear_weight = wlin.unwrap_or(w.wep_linear_weight);
                 }
@@ -2292,7 +2302,7 @@ impl Player {
         let Mid { mut out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars, chars_far, chars, dead } = mid;
         let cx = st.cx;
         let dt = inp.dt;
-        out.foot = ([out.thr[0], out.thr[1]], self.vel_w, (self.alt.flags != 0).then(|| st.mats.ex(((self.alt.flags >> 10) & 0xFF) as usize).stealth_factor));
+        out.foot = (if inp.ai_stopped { [0.0; 2] } else { [out.thr[0], out.thr[1]] }, self.vel_w, (self.alt.flags != 0).then(|| st.mats.ex(((self.alt.flags >> 10) & 0xFF) as usize).stealth_factor));
         // PostPreTick's first writes: m_254 = -1, m_258's bit 0 set (the Tick's clears undone before
         // the kit's Tick and the next PreTick read it)
         self.m258 = true;
@@ -2331,10 +2341,15 @@ impl Player {
         // (lane aifirst) PostPreTick's check for a SEAL other than the player pushing (`IsPlayer() && PushOn()`: the
         // player's rays as before): standing still (IsTiny(m_f44)) with no top anim to finish and m_wep_seq.Weight() 0
         // asks none (m_ef4 -1) -- the AIs' first tick at a cell's centre against a wall (cb-shoot-3's Loft1, pushed 0.8
-        // off its place where the record asks no probe of any AI at frame 0). An AI's own gate (AiProbes:
-        // data_0044D4D0 bit 0 and CSealCtrlAi::m_268 bit 0) is not known here: taken as on (the records' moving AIs probe)
+        // off its place where the record asks no probe of any AI at frame 0).
+        // (lane aiframe1) An AI asks none at all: AiProbes is data_0044D4D0 bit 0 AND CSealCtrlAi::m_268 bit 0, and
+        // data_0044D4D0 is OVL1's bss (0x44D4D0, past OVL1's data at 0x408480) with no writer in the game -- 0. Every AI
+        // `[ai] N` line of every record (cb-*, sn*, corpseC: 200,000+) has m_ef4 -1, moving or not. Only the blend
+        // 0x3DEAD8 turns the check back on. (Taken as on before: an AI stepping on its turn, anim 16, was pushed off its
+        // place at frame 1 -- cb-shoot-3's Road2, Road4, Informant)
         let still = f44.iter().all(|v| v.abs() < 0.0005);
-        let rays = if s.ai.0 && still && !notdone && crate::pose::quad_w(pin.wep_linear) == 0.0 {
+        let ai_off = s.ai.0 && ibits & ib::EAD8 == 0;
+        let rays = if ai_off || (s.ai.0 && still && !notdone && crate::pose::quad_w(pin.wep_linear) == 0.0) {
             vec![]
         } else {
             crate::ppt::rays(&ps.parts, vu0, &pin)?
