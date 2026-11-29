@@ -3772,7 +3772,9 @@ fn player_sees_point(
         }
         4 | 5 if k.goal.pos_valid => Some(k.goal.pos),
         4 | 5 if fo.goal.is_some() => {
-            return Err("func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into());
+            return Err(
+                "func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into(),
+            );
         }
         _ => None,
     };

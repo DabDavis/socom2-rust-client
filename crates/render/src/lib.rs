@@ -798,6 +798,20 @@ impl GpuGs {
         Ok(me)
     }
 
+    /// (lane r0) The buffers this renderer holds, one line each: kind, bp, bw, psm, rows, draws (a census of the
+    /// frame's render targets).
+    pub fn census(&self) -> Vec<String> {
+        self.bufs
+            .iter()
+            .map(|b| {
+                format!(
+                    "{:?} bp {} bw {} psm {:#04x} rows {} draws {}",
+                    b.kind, b.bp, b.bw, b.psm, b.rows, b.draws
+                )
+            })
+            .collect()
+    }
+
     /// (lane gpuperf) a timestamp pair's begin, when profiling
     fn ts_begin(&self, enc: &mut wgpu::CommandEncoder, kind: &'static str) -> Option<u32> {
         self.prof.as_ref().and_then(|p| p.begin(enc, kind))

@@ -43,7 +43,10 @@ fn launches(vu: &mut Vu1, starts: &[Start], mode: &str) -> u64 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).cloned().unwrap_or_else(|| "native".into());
-    let file = args.get(2).cloned().unwrap_or_else(|| format!("{}/.cache/socom-vu/b-mission.vu1rec", std::env::var("HOME").unwrap()));
+    let file = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| format!("{}/.cache/socom-vu/b-mission.vu1rec", std::env::var("HOME").unwrap()));
     let limit: usize = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(10_000);
     let bytes = std::fs::read(&file).unwrap();
     let mut vu = Vu1::new();
@@ -92,8 +95,15 @@ fn main() {
         for (l, (end, after, mem, kicks)) in starts.iter().zip(&wants) {
             vu.state = l.st;
             vu.mem.copy_from_slice(&l.mem);
-            let r = if mode == "product" { vu::native::run_native(&mut vu, l.pc).unwrap() } else { vu.run(l.pc).unwrap() };
-            assert!(r.end_pc == *end && vu.state == *after && vu.mem == *mem && r.kicks == *kicks, "a launch differs from the recording");
+            let r = if mode == "product" {
+                vu::native::run_native(&mut vu, l.pc).unwrap()
+            } else {
+                vu.run(l.pc).unwrap()
+            };
+            assert!(
+                r.end_pc == *end && vu.state == *after && vu.mem == *mem && r.kicks == *kicks,
+                "a launch differs from the recording"
+            );
         }
         println!("{mode}: {} launches equal to the recording", starts.len());
         vu.set_native(mode == "native" || mode == "product");
@@ -106,5 +116,10 @@ fn main() {
     }
     let ms = t0.elapsed().as_secs_f64() * 1e3 / passes as f64 / fields.len() as f64;
     println!("{mode}: {ms:.2} ms a field (wall clock, {passes} passes)");
-    println!("{mode}: {} launches over {} fields ({s} kicks); gate {:?}", starts.len(), fields.len(), vu.native_stats());
+    println!(
+        "{mode}: {} launches over {} fields ({s} kicks); gate {:?}",
+        starts.len(),
+        fields.len(),
+        vu.native_stats()
+    );
 }

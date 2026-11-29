@@ -33,3 +33,4 @@ pub mod tick;
 pub mod vu0fog;
 pub mod vu1init;
 pub mod zvid;
+pub use vu::native::vu1::tag_census as vu1_tag_census;

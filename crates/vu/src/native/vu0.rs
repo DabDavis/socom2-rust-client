@@ -175,7 +175,12 @@ pub fn launch(st: &mut VuState, pc: u32) -> Result<u32, Refusal> {
     covers(pc)?;
     let _rtz = hw::Rtz::new();
     let plant = PLANT.load(std::sync::atomic::Ordering::Relaxed);
-    let mut m = M { s: st, last: None, prev: None, plant };
+    let mut m = M {
+        s: st,
+        last: None,
+        prev: None,
+        plant,
+    };
     let end = match pc {
         0 => fog(&mut m),
         2 => poly_first(&mut m),
@@ -556,12 +561,42 @@ struct Face {
 /// The box test's faces in the microcode's order: A 98-121, B 127-150, C 157-180, D 187-210, E 217-240,
 /// F 247-270.
 const FACES: [Face; 6] = [
-    Face { skip: 64, far: false, c: 1, bound: 160 },
-    Face { skip: 32, far: false, c: 2, bound: 192 },
-    Face { skip: 128, far: false, c: 0, bound: 96 },
-    Face { skip: 32, far: true, c: 2, bound: 192 },
-    Face { skip: 128, far: true, c: 0, bound: 96 },
-    Face { skip: 64, far: true, c: 1, bound: 160 },
+    Face {
+        skip: 64,
+        far: false,
+        c: 1,
+        bound: 160,
+    },
+    Face {
+        skip: 32,
+        far: false,
+        c: 2,
+        bound: 192,
+    },
+    Face {
+        skip: 128,
+        far: false,
+        c: 0,
+        bound: 96,
+    },
+    Face {
+        skip: 32,
+        far: true,
+        c: 2,
+        bound: 192,
+    },
+    Face {
+        skip: 128,
+        far: true,
+        c: 0,
+        bound: 96,
+    },
+    Face {
+        skip: 64,
+        far: true,
+        c: 1,
+        bound: 160,
+    },
 ];
 
 /// Entry 6 (pairs 83-277): `CBBox::GetIntersect` -- the segment vf1 -> vf2 against the box vf3 (min) / vf4
@@ -623,11 +658,19 @@ fn face(m: &mut M, f: &Face) -> Option<u32> {
     let t = hw::add4(m.vf(0), m.bc(0, 0)); // 103 addx.xyz vf30, vf00, vf00x
     m.fmac(30, XYZ, t);
     // 106 sub.xyz vf10, vf02, vf10 (the far faces: add)
-    let t = if f.far { hw::add4(m.vf(2), m.vf(10)) } else { hw::sub4(m.vf(2), m.vf(10)) };
+    let t = if f.far {
+        hw::add4(m.vf(2), m.vf(10))
+    } else {
+        hw::sub4(m.vf(2), m.vf(10))
+    };
     m.fmac(10, XYZ, t);
     let axis = 8 >> f.c;
     // 107 addw.y vf30, vf00, vf00w (the far faces: subw)
-    let t = if f.far { hw::sub4(m.vf(0), m.bc(0, 3)) } else { hw::add4(m.vf(0), m.bc(0, 3)) };
+    let t = if f.far {
+        hw::sub4(m.vf(0), m.bc(0, 3))
+    } else {
+        hw::add4(m.vf(0), m.bc(0, 3))
+    };
     m.fmac(30, axis, t);
     let t = hw::sub4(m.vf(10), m.vf(3)); // 110 sub.xyz vf11, vf10, vf03
     let lo = m.fmac(11, XYZ, t);
@@ -648,7 +691,11 @@ fn face(m: &mut M, f: &Face) -> Option<u32> {
     let v = mac_of(hi.0, hi.1) & m.s.vi[6]; // 120 fmand vi07, vi06: 116's MAC
     m.vi(7, v);
     // 121 addi.y vf30, vf00, i (the far faces: subi) | ibeq vi07, vi00, 274
-    let t = if f.far { hw::sub4(m.vf(0), m.i()) } else { hw::add4(m.vf(0), m.i()) };
+    let t = if f.far {
+        hw::sub4(m.vf(0), m.i())
+    } else {
+        hw::add4(m.vf(0), m.i())
+    };
     m.fmac(30, axis, t);
     if m.vs(7) != m.vs(0) {
         return None; // falls through to the next face (face F: 271, 272 b 276, 273)

@@ -3637,6 +3637,33 @@ fn shots_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/socom-view")
 }
 
+/// (lane r0) `VU1_TAGS=1`: the run's VU1 commands per frame by tag, and the GPU back end's buffers and texture
+/// counts (`[census]` lines: the native renderer's census, docs/native-render-scope.md R0).
+fn census_print(g: &render::GpuGs, frames: u64) {
+    if !std::env::var_os("VU1_TAGS").is_some_and(|v| v != "0") {
+        return;
+    }
+    let n = frames.max(1) as f64;
+    let tags = client::vu1_tag_census();
+    let line: Vec<String> = (0..128)
+        .filter(|&k| tags[k] != 0)
+        .map(|k| format!("{k}:{:.1}", tags[k] as f64 / n))
+        .collect();
+    eprintln!("[census] VU1 tags a frame {}", line.join(" "));
+    for b in g.census() {
+        eprintln!("[census] buffer {b}");
+    }
+    let st = &g.stats;
+    eprintln!(
+        "[census] a frame: gpu decodes {:.1}, textures from buffers (CPU) {:.1}, alias copies {:.1}, write-backs {:.1}, merges {:.1}",
+        st.gpu_decodes as f64 / n,
+        st.tex_from_buffers as f64 / n,
+        st.alias_copies as f64 / n,
+        st.writebacks as f64 / n,
+        st.merges as f64 / n
+    );
+}
+
 fn print_times(t: &Times, wall: f64) {
     let n = t.n.max(1) as f64;
     let hook = HOOK_NS.swap(0, Ordering::Relaxed) as f64 * 1e-9;
@@ -4782,6 +4809,7 @@ fn main() {
             s.world_report();
             print_times(&t, wall);
             eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
+            census_print(&s.gpu.lock().unwrap(), t.n as u64);
             if let Some(r) = padrec.as_ref() {
                 if let Some((frame, ours, rec)) = r.first_hit_difference(&rec_hits, rec_ran) {
                     dv.other(frame, "hits", ours, rec);
@@ -4916,6 +4944,7 @@ fn main() {
             "GS: transfers skipped (memory already as they leave it) {} ({} bytes)",
             g.xfers_skipped, g.xfers_skipped_bytes
         );
+        census_print(&s.gpu.lock().unwrap(), t.n as u64);
         return;
     }
     // --play [--seed DIR] (lane pplayer): the player SEAL on a live pad

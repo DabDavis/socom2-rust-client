@@ -75,6 +75,10 @@ fn main() {
         }
         let t0 = std::time::Instant::now();
         let s = launches(&mut vu, &starts, pc, native);
-        println!("entry {pc:2}: {n} launches {}: {:.1} ns a launch (sum {s})", if native { "native" } else { "interpreted" }, t0.elapsed().as_secs_f64() * 1e9 / n as f64);
+        println!(
+            "entry {pc:2}: {n} launches {}: {:.1} ns a launch (sum {s})",
+            if native { "native" } else { "interpreted" },
+            t0.elapsed().as_secs_f64() * 1e9 / n as f64
+        );
     }
 }

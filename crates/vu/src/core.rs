@@ -12,7 +12,7 @@
 #[cfg(feature = "oracle")]
 pub mod interp;
 #[cfg(feature = "oracle")]
-pub use interp::{Model, PlanInfo, R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, RegSet, Refusal, Snap, Snaps, TraceRow, Track};
+pub use interp::{Model, PlanInfo, R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, Refusal, RegSet, Snap, Snaps, TraceRow, Track};
 
 /// Data memory, in quadwords.
 pub const MEMQ: usize = 1024;

@@ -369,7 +369,10 @@ pub fn covers(st: &VuState, mem: &[u32], pc: u32) -> Result<(), Refusal> {
 /// Whether a command moves the list's cursor by its own data (the map passes, tag 68's restart).
 fn moves_cursor(target: u32) -> bool {
     use maps::*;
-    matches!(target, TAG48 | TAG50 | TAG52 | TAG54 | TAG56 | TAG58 | TAG60 | TAG62 | TAG118 | TAG120 | rest::TAG68)
+    matches!(
+        target,
+        TAG48 | TAG50 | TAG52 | TAG54 | TAG56 | TAG58 | TAG60 | TAG62 | TAG118 | TAG120 | rest::TAG68
+    )
 }
 
 /// A launch from `pc`: the end pc (the E bit's delay slot), the kicks appended in program order.
@@ -417,6 +420,9 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
         cx.s.vi[3] = (tag + TABLE) & 0xFFFF; // 880 iadd vi03, vi05, vi04
         let target = target_of(tag); // 882 jr vi03 (883 NOP/NOP its delay slot)
         cx.steps += 8;
+        if census_on() {
+            CENSUS[(tag & 127) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let h = handler(target).ok_or(Refusal::Handler { target })?;
         let next = h(&mut cx);
         cx.flush();
@@ -429,6 +435,17 @@ pub fn launch(st: &mut VuState, mem: &mut [u32; MEMQ * 4], pc: u32, kicks: &mut 
             Next::End(pc) => return Ok(pc),
         }
     }
+}
+
+/// (lane r0) `VU1_TAGS=1`: every command the dispatch runs, counted by tag (`tag_census`).
+static CENSUS: [std::sync::atomic::AtomicU64; 128] = [const { std::sync::atomic::AtomicU64::new(0) }; 128];
+fn census_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VU1_TAGS").is_some_and(|v| v != "0"))
+}
+/// The commands counted by tag since the last call (`VU1_TAGS=1`; all zero otherwise), and cleared.
+pub fn tag_census() -> [u64; 128] {
+    std::array::from_fn(|k| CENSUS[k].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 // (lane vu1rest, N4) the rest of the table: the map passes, the skinned mesh, and the small handlers with the

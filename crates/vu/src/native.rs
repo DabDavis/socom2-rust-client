@@ -41,9 +41,9 @@
 //! panics at the first difference with both states ([`Gate`]). `tests/native_replay.rs` holds the
 //! recorded launches and `tests/native_fuzz.rs` the game's own microcode on random inputs.
 
-use crate::core::{GifPacket, MEMQ, RunResult, Vu1, VuError, VuState};
 #[cfg(feature = "oracle")]
 use crate::core::Snaps;
+use crate::core::{GifPacket, MEMQ, RunResult, Vu1, VuError, VuState};
 #[cfg(feature = "oracle")]
 use std::collections::BTreeMap;
 
