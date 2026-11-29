@@ -292,6 +292,12 @@ struct ToGs<'a> {
     t_gs: f64,
     /// (lane vujit4) `VU1_REPORT=N`: the VU1 thread's launches counted per program
     prof: Option<&'a mut VuProf>,
+    /// (lane r1) `NATIVE_STATE_CHECK=1`: the native state model this feed is compared with, and a batch launch's
+    /// command list until its first kick that is not tag 100's re-kick of the select (330) or tag 10's of the
+    /// clipped polygon's GIF tag (423)
+    native: Option<&'a mut crate::native::state::Model>,
+    native_pending: Option<Vec<u32>>,
+    native_pc: u32,
 }
 
 /// (lane vujit4) `VU1_REPORT=N` (the VU1 thread, `--play`): per program (start pair, its first words) the
@@ -588,6 +594,10 @@ impl VifHost for ToGs<'_> {
         if crate::native::mesh::check::on() {
             crate::native::mesh::check::check_before(&vu.mem, vu.state.top, pc);
         }
+        self.native_pc = pc;
+        if pc == 873 && self.native.is_some() {
+            self.native_pending = Some((0..24).map(|i| vu.mem[(340 + i) * 4] & 0xFFFF).take_while(|&t| t != 66).collect());
+        }
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
             let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
@@ -638,9 +648,27 @@ impl VifHost for ToGs<'_> {
         }
         match &mut self.gs {
             Sink::Gs(gs) => {
+                if self.native_pc == 0
+                    && let Some(m) = self.native.as_mut()
+                {
+                    let k: Vec<(u32, Vec<u32>)> = r.kicks.iter().map(|p| (p.qw, p.data.as_flattened().to_vec())).collect();
+                    m.compare_header(&k);
+                }
                 for p in &r.kicks {
+                    // (lane r1) NATIVE_STATE_CHECK=1: the batch's state where its triangles start
+                    if p.qw != 330
+                        && p.qw != 423
+                        && let (Some(list), Some(m)) = (self.native_pending.take(), self.native.as_mut())
+                    {
+                        m.compare(&gs.regs, &list);
+                    }
                     gs.path1_kick();
                     gs.gif_feed(1, p.data.as_flattened());
+                }
+                if self.native_pending.take().is_some()
+                    && let Some(m) = self.native.as_mut()
+                {
+                    m.skip();
                 }
                 self.t_gs += t.elapsed().as_secs_f64();
                 if let Some(k) = self.keep.as_mut() {
@@ -707,6 +735,8 @@ pub fn groups_split<'f>(fr: &'f Frame, block: &'f [Vec<Q>]) -> (Vec<&'f [Vec<Q>]
 
 /// The engine's renderer state across frames.
 pub struct Pipeline {
+    /// (lane r1) `NATIVE_STATE_CHECK=1`'s model (made at the first one-thread feed)
+    native_state: Option<Box<crate::native::state::Model>>,
     pub vif: Vif1,
     pub vu: Vu1,
     pub gs: Gs,
@@ -811,6 +841,7 @@ impl Pipeline {
             renders: 0,
             rendered_refused: None,
             kick_probe: None,
+            native_state: None,
             threaded: false,
             queue: Vec::new(),
             out: None,
@@ -909,11 +940,22 @@ impl Pipeline {
             let _ = v.tx.send(VMsg::Words(words.to_vec()));
             return 0.0;
         }
+        // (lane r1) NATIVE_STATE_CHECK=1 (one thread): the native state model takes the words first
+        if crate::native::state::on() && self.out.is_none() && self.native_state.is_none() {
+            self.native_state = Some(Box::new(crate::native::state::Model::new(&self.vif, &self.vu, &self.gs.regs)));
+        }
         let keep = if self.keep_kicks { Some(&mut self.kicks) } else { None };
         let sink = if self.out.is_some() {
             Sink::Queue(&mut self.queue)
         } else {
             Sink::Gs(&mut self.gs)
+        };
+        let native = match self.native_state.as_deref_mut() {
+            Some(m) if self.out.is_none() => {
+                m.feed(words);
+                Some(m)
+            }
+            _ => None,
         };
         let mut h = ToGs {
             gs: sink,
@@ -921,6 +963,9 @@ impl Pipeline {
             st,
             t_gs: 0.0,
             prof: None,
+            native,
+            native_pending: None,
+            native_pc: 0,
         };
         self.vif.feed(words, &mut self.vu, &mut h);
         let t = h.t_gs;
@@ -945,6 +990,9 @@ impl Pipeline {
             self.queue.push(GsCmd::FeedQ(3, q));
             self.send();
         } else {
+            if let Some(m) = self.native_state.as_deref_mut() {
+                m.path3(q.as_flattened());
+            }
             self.gs.gif_feed(3, q.as_flattened());
         }
     }
@@ -1157,6 +1205,9 @@ impl Pipeline {
                                     st: &mut st,
                                     t_gs: 0.0,
                                     prof: prof.as_mut(),
+                                    native: None,
+                                    native_pending: None,
+                                    native_pc: 0,
                                 };
                                 vif.feed(&w, &mut vu, &mut h);
                                 if let (Some(p), Some(t0)) = (prof.as_mut(), t0) {

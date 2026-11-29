@@ -7,5 +7,9 @@
 //!   batch a run launches against VU memory after the native launch converted it; [`mesh::decode_view`] decodes
 //!   a visual's view at load (its chain replayed through VIF1 with no VU1 runs), and the same check finds every
 //!   live batch among the load-time ones.
+//! - [`state`] (R1b): the GS state a batch draws with, from a register-only GS fed the frame's non-VU1 GS
+//!   traffic and the texture selects' kicks; `NATIVE_STATE_CHECK=1` compares it with the exact GS's registers
+//!   at every batch's launch.
 
 pub mod mesh;
+pub mod state;
