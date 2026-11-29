@@ -218,6 +218,8 @@ pub struct LocalMem {
     /// into them
     fb_watched: Vec<bool>,
     pub fb_epoch: u64,
+    /// (lane r0) moved whenever a block is newly marked by [`LocalMem::watch_fb`]
+    pub fb_watch_gen: u64,
 }
 
 impl Default for LocalMem {
@@ -239,6 +241,7 @@ impl LocalMem {
             trx_epoch: 0,
             fb_watched: vec![false; NBLOCKS],
             fb_epoch: 0,
+            fb_watch_gen: 0,
         }
     }
     #[inline]
@@ -274,7 +277,11 @@ impl LocalMem {
     }
     /// Mark a block as held in a GPU buffer: a later write to it moves `fb_epoch`.
     pub fn watch_fb(&mut self, block: u32) {
-        self.fb_watched[(block as usize) & (NBLOCKS - 1)] = true;
+        let w = &mut self.fb_watched[(block as usize) & (NBLOCKS - 1)];
+        if !*w {
+            *w = true;
+            self.fb_watch_gen += 1;
+        }
     }
     /// Whether a GPU back end holds the block ([`LocalMem::watch_fb`]).
     pub fn is_fb_watched(&self, block: u32) -> bool {
@@ -379,7 +386,17 @@ impl LocalMem {
     /// out (`touch_n`) when the block changes, the new block listed into `blocks`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub fn put_row<const P: u32>(&mut self, bp: u32, bw: u32, x: i32, y: i32, n: i32, val: impl Fn(i32) -> u32, acc: &mut (u32, u32), blocks: &mut Option<&mut Vec<u32>>) -> bool {
+    pub fn put_row<const P: u32>(
+        &mut self,
+        bp: u32,
+        bw: u32,
+        x: i32,
+        y: i32,
+        n: i32,
+        val: impl Fn(i32) -> u32,
+        acc: &mut (u32, u32),
+        blocks: &mut Option<&mut Vec<u32>>,
+    ) -> bool {
         use psm::*;
         let (bwx, shift): (i32, u32) = match P {
             CT32 | Z32 => (8, 6),

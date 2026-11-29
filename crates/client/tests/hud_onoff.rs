@@ -93,13 +93,20 @@ fn hud_onoff() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = std::env::var("HUD_REC").unwrap_or(format!("{home}/.cache/socom-hud/hd4"));
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_onoff: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
+        assert_eq!(
+            std::env::var("SIM_ALLOW_SKIP").as_deref(),
+            Ok("1"),
+            "hud_onoff: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
+        );
         println!("SKIP: no {dir}/run.log");
         return;
     };
     let log = String::from_utf8_lossy(&log);
     let r = run(&log, true, true);
-    println!("{dir}: {} queue draws, {} differ ({} On, {} Off, {} owner-died arms); {:#?}", r.draws, r.differ, r.ons, r.offs, r.died, r.first);
+    println!(
+        "{dir}: {} queue draws, {} differ ({} On, {} Off, {} owner-died arms); {:#?}",
+        r.draws, r.differ, r.ons, r.offs, r.died, r.first
+    );
     let n = run(&log, true, false);
     println!("negative control (CHUD::Off's calls left out): {} differ", n.differ);
     assert!(r.draws > 0 && r.offs > 0);

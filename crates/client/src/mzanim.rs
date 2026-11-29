@@ -21,9 +21,9 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::mzfree::Free;
 use gamez::node::Node;
 use ui::exec::{self, Host, NodeId, Zanim};
-pub use crate::mzfree::Free;
 
 /// Where a node of the host's table is.
 #[derive(Clone, Debug, PartialEq)]
@@ -452,7 +452,15 @@ pub struct JVoice {
 /// sound pointer, timer, pause and voice) or `[ms] Ji` (the jukebox's own voice).
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsLine {
-    Seq { list: i32, idx: i32, current: i32, done: bool, fading: bool, n: usize, entry: Option<(u32, f32, f32, JVoice)> },
+    Seq {
+        list: i32,
+        idx: i32,
+        current: i32,
+        done: bool,
+        fading: bool,
+        n: usize,
+        entry: Option<(u32, f32, f32, JVoice)>,
+    },
     Voice(JVoice),
 }
 
@@ -478,7 +486,12 @@ fn jvoice(w: &[&str]) -> Option<JVoice> {
     if w.first() == Some(&"0") {
         return Some(JVoice::default());
     }
-    Some(JVoice { ptr: hexw(w.first()?)?, handle: hexw(w.get(1)?)?, flags: hexw(w.get(2)?)?, fade: f32::from_bits(hexw(w.get(3)?)?) })
+    Some(JVoice {
+        ptr: hexw(w.first()?)?,
+        handle: hexw(w.get(1)?)?,
+        flags: hexw(w.get(2)?)?,
+        fade: f32::from_bits(hexw(w.get(3)?)?),
+    })
 }
 
 fn js_line(w: &[&str]) -> Option<(char, JsLine)> {
@@ -488,7 +501,12 @@ fn js_line(w: &[&str]) -> Option<(char, JsLine)> {
         let entry = if w.get(8) == Some(&"-") || w.len() < 12 {
             None
         } else {
-            Some((hexw(w[8])?, f32::from_bits(hexw(w[9])?), f32::from_bits(hexw(w[10])?), jvoice(&w[11..]).unwrap_or_default()))
+            Some((
+                hexw(w[8])?,
+                f32::from_bits(hexw(w[9])?),
+                f32::from_bits(hexw(w[10])?),
+                jvoice(&w[11..]).unwrap_or_default(),
+            ))
         };
         return Some((
             when,
@@ -582,7 +600,8 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
     // lane M16: the run's traced draws so far, the overlays' quiet draws, whether every draw so far is
     // counted (until the first particle tick), whether the lines after it are placed yet, and the last seed
     let (mut abs, mut qcount, mut exact, mut resolved, mut seed_at) = (0u64, 0u64, true, false, None::<(u64, u32)>);
-    let f3 = |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
+    let f3 =
+        |w: &[&str], k: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(w.get(k + i).and_then(|x| hexw(x)).unwrap_or(0))) };
     loop {
         buf.clear();
         if rd.read_until(b'\n', &mut buf)? == 0 {
@@ -655,7 +674,13 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             let w: Vec<&str> = r.split(' ').collect();
             let nodes = aa_args(&w[1.min(w.len())..])
                 .into_iter()
-                .filter_map(|a| if let AaArg::Node(t, p, n, Some(m)) = a { Some((t, p, n, m)) } else { None })
+                .filter_map(|a| {
+                    if let AaArg::Node(t, p, n, Some(m)) = a {
+                        Some((t, p, n, m))
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             if let Some(t) = cur.task_nodes.last_mut() {
                 *t = nodes;
@@ -681,7 +706,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
         } else if let Some(r) = l.strip_prefix("[ms] Ab ") {
             let w: Vec<&str> = r.split(' ').collect();
             if w.len() >= 7 {
-                cur.ab.push((hexw(w[0]).unwrap_or(0), std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0)))));
+                cur.ab.push((
+                    hexw(w[0]).unwrap_or(0),
+                    std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0))),
+                ));
             }
         } else if let Some(r) = l.strip_prefix("[ms] Aa ") {
             let w: Vec<&str> = r.split(' ').collect();
@@ -708,7 +736,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 continue;
             }
             let mut it = r.splitn(4, ' ');
-            let (Some(d), Some(name), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+            let (Some(d), Some(name), Some(_), Some(rest)) = (it.next(), it.next(), it.next(), it.next()) else {
+                continue;
+            };
             let Ok(d) = d.parse::<usize>() else { continue };
             if tstack.len() <= d {
                 tstack.resize(d + 1, vec![]);
@@ -741,7 +771,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if let Some((n, v)) = r.rsplit_once(' ') {
                 // lane M14: SetDynamicLOD's (zVid_Swap's) change, seen before any task after the
                 // frame's world line: the frame's own swap (CCoreState: walk, swap, RenderWorld)
-                if n == "lodLevel" && !t_since_w && started && let Some(f) = out.last_mut() {
+                if n == "lodLevel"
+                    && !t_since_w
+                    && started
+                    && let Some(f) = out.last_mut()
+                {
                     f.lod_swap = v.parse().ok();
                 }
                 pending_v.push((n.to_string(), v.parse().unwrap_or(0)));
@@ -775,7 +809,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if w.len() >= 1 + 16 + 36 {
                 cur.cam = Some(std::array::from_fn(|k| f32::from_bits(hexw(w[1 + k]).unwrap_or(0))));
                 cur.cam_far = hexw(w[17 + 12]).map(f32::from_bits);
-                cur.cam_params = (0..36).map(|k| hexw(w[17 + k])).collect::<Option<Vec<u32>>>().and_then(|v| v.try_into().ok());
+                cur.cam_params = (0..36)
+                    .map(|k| hexw(w[17 + k]))
+                    .collect::<Option<Vec<u32>>>()
+                    .and_then(|v| v.try_into().ok());
             }
             has_t |= !cur.tasks.is_empty();
             cur.walked = if has_t { !cur.tasks.is_empty() } else { cur.wt.is_some() };
@@ -792,13 +829,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 continue;
             }
             let m: [u32; 16] = std::array::from_fn(|k| hexw(w[8 + k]).unwrap_or(0));
-            out.last_mut().unwrap().zinst.push((
-                w[0].parse().unwrap_or(0),
-                w[3].to_string(),
-                w[4] == "1",
-                hexw(w[5]).unwrap_or(0),
-                m,
-            ));
+            out.last_mut()
+                .unwrap()
+                .zinst
+                .push((w[0].parse().unwrap_or(0), w[3].to_string(), w[4] == "1", hexw(w[5]).unwrap_or(0), m));
         } else if let Some(r) = l.strip_prefix("[pt] M ") {
             if !started || out.is_empty() {
                 continue;
@@ -858,7 +892,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                 .collect();
         } else if let Some(r) = l.strip_prefix("[ms] Rg ") {
             let _ = r;
-            cur.census.push(Census { at: cur.lines.len(), ..Default::default() });
+            cur.census.push(Census {
+                at: cur.lines.len(),
+                ..Default::default()
+            });
         } else if let Some(r) = l.strip_prefix("[ms] Re ") {
             let w: Vec<&str> = r.split(' ').collect();
             if let (Some(c), true) = (cur.census.last_mut(), w.len() >= 9) {
@@ -875,7 +912,11 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
         } else if let Some(r) = l.strip_prefix("[ms] Rp ") {
             let w: Vec<&str> = r.split(' ').collect();
             if let (Some(c), true) = (cur.census.last_mut(), w.len() >= 5) {
-                c.pickups.push(RPickup { ty: w[0].parse().unwrap_or(0), weapon: w[1].parse().unwrap_or(-1), pos: f3(&w, 2) });
+                c.pickups.push(RPickup {
+                    ty: w[0].parse().unwrap_or(0),
+                    weapon: w[1].parse().unwrap_or(-1),
+                    pos: f3(&w, 2),
+                });
             }
         } else if let Some(r) = l.strip_prefix("[ms] Hw ") {
             // HandleWater runs in the SEAL's tick, a scheduler task like the particles' tick: the
@@ -904,7 +945,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             }
             zp_seen = true;
             let w: Vec<&str> = r.split(' ').collect();
-            let draws = w[0].split_once(':').and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+            let draws = w[0]
+                .split_once(':')
+                .and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
             if let (Some(d), Some(st)) = (draws, w.get(1).and_then(|x| u64::from_str_radix(x, 16).ok())) {
                 let callers = w[2..]
                     .iter()
@@ -996,7 +1039,8 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
                     cur.seed_at = seed_at;
                 }
                 abs += 1;
-                cur.rand.push([hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), hexw(w[2]).unwrap_or(0)]);
+                cur.rand
+                    .push([hexw(w[0]).unwrap_or(0), hexw(w[1]).unwrap_or(0), hexw(w[2]).unwrap_or(0)]);
                 cur.rand_v.push(w[4].parse().unwrap_or(-1));
                 cur.rand_at.push(cur.lines.len());
             }
@@ -1034,7 +1078,10 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
         } else if let Some(r) = l.strip_prefix("[ms] Zr ") {
             {
                 let w: Vec<&str> = r.split(' ').collect();
-                let d = w.get(1).and_then(|x| x.split_once(':')).and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+                let d = w
+                    .get(1)
+                    .and_then(|x| x.split_once(':'))
+                    .and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
                 let px: u64 = w.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
                 if exact {
                     if started && let Some(f) = out.last_mut() {
@@ -1071,7 +1118,9 @@ pub fn read_record(path: &std::path::Path, anims: &std::collections::HashSet<Str
             if w.len() < 4 {
                 continue;
             }
-            let draws = w[1].split_once(':').and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
+            let draws = w[1]
+                .split_once(':')
+                .and_then(|(h, l)| Some((u64::from_str_radix(h, 16).ok()? << 32) | u64::from_str_radix(l, 16).ok()?));
             if let (Some(d), Ok(st), Ok(px)) = (draws, u64::from_str_radix(w[2], 16), w[3].parse()) {
                 out.last_mut().unwrap().zr = Some((d, st, px));
             }
@@ -1164,7 +1213,10 @@ fn event_at(rec: &RecFrame, name: &str) -> Option<usize> {
         // a negative control: every act before the walk (lane M12's)
         return None;
     }
-    let l = rec.lines.iter().find(|l| l.anim == name && l.task.is_none_or(|t| rec.tasks.get(t).is_none_or(|x| x.0 != name)))?;
+    let l = rec
+        .lines
+        .iter()
+        .find(|l| l.anim == name && l.task.is_none_or(|t| rec.tasks.get(t).is_none_or(|x| x.0 != name)))?;
     l.task.map(|t| t + 1)
 }
 
@@ -1183,7 +1235,11 @@ pub fn fts_altitude_approx(maps: &sim::aimap::AiMaps, pos: [f32; 3], h: f32) -> 
     }
     let l2 = map.location(pos)?;
     let c2 = map.cell(l2)?;
-    let alt = if c2 >> 27 & 1 != 0 { bilinear_altitude(map, l2, pos)? } else { map.altitude(c2) };
+    let alt = if c2 >> 27 & 1 != 0 {
+        bilinear_altitude(map, l2, pos)?
+    } else {
+        map.altitude(c2)
+    };
     let ex = map.map_ex(loc)?;
     Some((alt, *ex.get(3)?))
 }
@@ -1201,7 +1257,11 @@ fn bilinear_altitude(map: &sim::aimap::Map, loc: sim::aimap::Loc, pos: [f32; 3])
     let (s0, fx) = if t[0] > 0.5 { (1i32, 1.5 - t[0]) } else { (-1, 0.5 + t[0]) };
     let (s1, fy) = if t[1] > 0.5 { (1i32, 1.5 - t[1]) } else { (-1, 0.5 + t[1]) };
     let at = |dx: i32, dy: i32| {
-        let l = sim::aimap::Loc { map: loc.map, x: (loc.x as i32 + dx) as u32 & 0x1fff, y: (loc.y as i32 + dy) as u32 & 0x1fff };
+        let l = sim::aimap::Loc {
+            map: loc.map,
+            x: (loc.x as i32 + dx) as u32 & 0x1fff,
+            y: (loc.y as i32 + dy) as u32 & 0x1fff,
+        };
         map.cell(l).filter(|c| c >> 25 & 1 == 0)
     };
     let mut sum = 0.0f32;
@@ -1240,7 +1300,10 @@ pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
     let hold = std::env::var("MZ_HOLD").unwrap_or_default();
     if m13 && hold == "drop" {
         let start = rec.iter().find(|f| f.walked).map_or(0, |f| f.frame);
-        return rec.windows(2).find(|w| w[0].frame > start + 100 && w[1].frame > w[0].frame + 1).map(|w| w[1].frame);
+        return rec
+            .windows(2)
+            .find(|w| w[0].frame > start + 100 && w[1].frame > w[0].frame + 1)
+            .map(|w| w[1].frame);
     }
     if m13 && hold != "shot" {
         return None;
@@ -1252,7 +1315,9 @@ pub fn hold_from(rec: &[RecFrame]) -> Option<u32> {
 /// weapon's muzzle flash -- from there the weapons' own particle sources, their rand draws and their
 /// instances run, none of which this side models.
 pub fn first_shot(rec: &[RecFrame]) -> Option<u32> {
-    rec.iter().find(|f| f.zinst.iter().any(|z| z.1.starts_with("muzzle_flash"))).map(|f| f.frame)
+    rec.iter()
+        .find(|f| f.zinst.iter().any(|z| z.1.starts_with("muzzle_flash")))
+        .map(|f| f.frame)
 }
 
 /// The valves as the front end's frames left them (`[fe] V`: each change at a menu frame's end,
@@ -1325,7 +1390,11 @@ pub struct PipeColor {
 
 impl Default for PipeColor {
     fn default() -> Self {
-        PipeColor { m_0: 0, rgba: 0x8080_8080, reg: 0x80_0000_00A8 }
+        PipeColor {
+            m_0: 0,
+            rgba: 0x8080_8080,
+            reg: 0x80_0000_00A8,
+        }
     }
 }
 
@@ -1369,7 +1438,11 @@ pub fn rgba_expr(rec: &[u8], off: usize, n: usize, t: f32) -> Option<[u8; 4]> {
 /// `zAnimAlphaExpr(alpha, expr, n, t)` (zanim_cmd_parse.cpp) over the record's keys (`ZANIM_EXPR_KEY`: t, v): the FIX
 /// byte it writes, `Ok(None)` at or before the first key (FIX left as it was); `Err` where a key is past the record.
 pub fn alpha_expr(rec: &[u8], off: usize, n: usize, t: f32) -> Result<Option<u8>, String> {
-    let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or("zAnimAlphaExpr: a key past the record".to_string());
+    let f = |o: usize| {
+        rec.get(o..o + 4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or("zAnimAlphaExpr: a key past the record".to_string())
+    };
     if t <= f(off)? {
         return Ok(None);
     }
@@ -1532,8 +1605,16 @@ impl PipeEffect {
     /// alpha expression over a local GsAlpha of 0x44 (8); done after its time. Refused: the RGBA expression at or before
     /// its first key (the caller's float uninitialised).
     pub fn blur_command(&mut self, rec: &[u8], cmd_timer: f32, dt: &mut f32) -> Result<bool, String> {
-        let w = |o: usize| rec.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("BLUR3D: the record ends before {o}"));
-        let h = |o: usize| rec.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| format!("BLUR3D: the record ends before {o}"));
+        let w = |o: usize| {
+            rec.get(o..o + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .ok_or_else(|| format!("BLUR3D: the record ends before {o}"))
+        };
+        let h = |o: usize| {
+            rec.get(o..o + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .ok_or_else(|| format!("BLUR3D: the record ends before {o}"))
+        };
         let flags = rec[4];
         let sel = rec[6];
         let mut alpha: u64 = 0x44;
@@ -1653,8 +1734,6 @@ pub fn brightness(ring: &[f32; 16], index: i32, n: u32) -> f32 {
         sum / n as f32
     }
 }
-
-
 
 /// What the record gave and this side computed.
 #[derive(Clone, Debug, Default)]
@@ -1865,8 +1944,16 @@ pub const SOUND_POST_TICK: f32 = 11.0;
 /// An act of the game's code on an anim, made at its place in the walk (lane M13).
 #[derive(Clone, Debug)]
 pub enum Deferred {
-    Stop { anim: usize, name: String },
-    Activate { anim: usize, name: String, args: Option<Vec<exec::Arg>>, bound: Option<u32> },
+    Stop {
+        anim: usize,
+        name: String,
+    },
+    Activate {
+        anim: usize,
+        name: String,
+        args: Option<Vec<exec::Arg>>,
+        bound: Option<u32>,
+    },
 }
 
 impl MHost<'_> {
@@ -1891,7 +1978,10 @@ impl MHost<'_> {
                 Deferred::Activate { anim, name, args, bound } => {
                     let c = z.activate(self, anim, args);
                     if std::env::var_os("MZ_ACTDBG").is_some() {
-                        eprintln!("[act] frame {}: {name} (base {anim}) -> {c:?}, state of base {}", self.rec.frame, z.anims[anim].state);
+                        eprintln!(
+                            "[act] frame {}: {name} (base {anim}) -> {c:?}, state of base {}",
+                            self.rec.frame, z.anims[anim].state
+                        );
                     }
                     if c.is_some() {
                         *self.stats.activated.entry(name).or_default() += 1;
@@ -2009,7 +2099,11 @@ impl Host for MHost<'_> {
     fn set_active(&mut self, n: NodeId, on: bool) {
         if let Some(x) = self.node_mut(n) {
             let f = x.flags();
-            x.set_flags(if on { f | gamez::node::F_ACTIVE } else { f & !gamez::node::F_ACTIVE });
+            x.set_flags(if on {
+                f | gamez::node::F_ACTIVE
+            } else {
+                f & !gamez::node::F_ACTIVE
+            });
         }
     }
     fn active(&self, n: NodeId) -> bool {
@@ -2102,7 +2196,9 @@ impl Host for MHost<'_> {
     fn ui_command(&mut self, z: &mut Zanim, _verb: Option<&[u8]>, _arg: Option<&[u8]>) -> Option<bool> {
         // lane pworld6: PlayMPEG computed (`mzfree::Mpeg`) in both walks when given (MZ_NC=mpegdone: done at once -- a
         // negative control)
-        if _verb == Some(b"PlayMPEG".as_slice()) && let Some(m) = self.mpeg.as_mut() {
+        if _verb == Some(b"PlayMPEG".as_slice())
+            && let Some(m) = self.mpeg.as_mut()
+        {
             return Some(m.play(_arg) || crate::particles::nc("mpegdone"));
         }
         // the mission's UI commands (PlayMPEG ...): the record's result
@@ -2134,7 +2230,11 @@ impl Host for MHost<'_> {
         out.into_iter().map(|p| self.nodes.id(Place::World(p))).collect()
     }
     fn new_node(&mut self, name: &[u8]) -> Option<NodeId> {
-        self.nodes.loose.push(Some(Node::new(gamez::node::Kind::Node, name.to_vec(), gamez::node::default_params())));
+        self.nodes.loose.push(Some(Node::new(
+            gamez::node::Kind::Node,
+            name.to_vec(),
+            gamez::node::default_params(),
+        )));
         let k = self.nodes.loose.len() - 1;
         Some(self.nodes.id(Place::Loose(k, vec![])))
     }
@@ -2143,7 +2243,9 @@ impl Host for MHost<'_> {
         Some(self.nodes.id(Place::Model(m)))
     }
     fn create_instance(&mut self, model: NodeId, copy: bool) -> Option<NodeId> {
-        let Some(Place::Model(m)) = self.nodes.places.get(model).cloned() else { return None };
+        let Some(Place::Model(m)) = self.nodes.places.get(model).cloned() else {
+            return None;
+        };
         let inst = self.assets.instance_of(m)?;
         let mname = self.assets.libs[m.0].models[m.1].node.name.clone();
         let mut name = mname;
@@ -2176,7 +2278,9 @@ impl Host for MHost<'_> {
         {
             return true;
         }
-        let Some(Place::Loose(k, p)) = self.nodes.places.get(n).cloned() else { return false };
+        let Some(Place::Loose(k, p)) = self.nodes.places.get(n).cloned() else {
+            return false;
+        };
         if !p.is_empty() {
             return false;
         }
@@ -2246,7 +2350,9 @@ impl Host for MHost<'_> {
             Some(Place::World(p)) if p.len() == 1 => {}
             _ => return Err("a node not the game's nor a world child".into()),
         }
-        let (Some(maps), Some(mats)) = (self.aimaps.as_deref(), self.materials) else { return Err("no AI maps or materials".into()) };
+        let (Some(maps), Some(mats)) = (self.aimaps.as_deref(), self.materials) else {
+            return Err("no AI maps or materials".into());
+        };
         // MZ_NC=noground: the ground's test answers none (a negative control: the node falls on)
         if std::env::var("MZ_NC").is_ok_and(|v| v == "noground") {
             return Ok(None);
@@ -2284,7 +2390,11 @@ impl Host for MHost<'_> {
         *k += 1;
         let Some(i) = self.rec.rand_at.iter().enumerate().filter(|x| *x.1 == z_line).nth(nth).map(|x| x.0) else {
             self.stats.motion_rand.2 += 1;
-            *self.stats.walk_rand_fed.entry(format!("no [rand] line ({})", self.rec.frame)).or_default() += 1;
+            *self
+                .stats
+                .walk_rand_fed
+                .entry(format!("no [rand] line ({})", self.rec.frame))
+                .or_default() += 1;
             return None;
         };
         let rec = self.rec.rand_v[i];
@@ -2306,14 +2416,22 @@ impl Host for MHost<'_> {
             } else {
                 self.stats.seed_eq.1 += 1;
             }
-            let mine = crate::particles::Rand { state: crate::tick::lcg_jump(seed, a0 + i as u64 - sc), draws: 0 }.next();
+            let mine = crate::particles::Rand {
+                state: crate::tick::lcg_jump(seed, a0 + i as u64 - sc),
+                draws: 0,
+            }
+            .next();
             if mine == rec {
                 self.stats.motion_rand.0 += 1;
                 self.stats.walk_rand_seed += 1;
             } else {
                 self.stats.motion_rand.1 += 1;
                 if self.stats.motion_first.len() < 10 {
-                    self.stats.motion_first.push(format!("frame {}: a walk draw before the stream at draw {}: {mine} here, {rec} the record's", self.rec.frame, a0 + i as u64));
+                    self.stats.motion_first.push(format!(
+                        "frame {}: a walk draw before the stream at draw {}: {mine} here, {rec} the record's",
+                        self.rec.frame,
+                        a0 + i as u64
+                    ));
                 }
             }
             self.note_walk_draw(1);
@@ -2328,34 +2446,61 @@ impl Host for MHost<'_> {
             return Some(rec);
         }
         // MZ_NC=randplace: the draw one place early (a negative control)
-        let back = if std::env::var("MZ_NC").is_ok_and(|v| v == "randplace") { 1 } else { 0 };
+        let back = if std::env::var("MZ_NC").is_ok_and(|v| v == "randplace") {
+            1
+        } else {
+            0
+        };
         let st = crate::tick::lcg_jump(self.ps.rand.state, ((i - pt) as u64).wrapping_sub(back));
         let mine = crate::particles::Rand { state: st, draws: 0 }.next();
         if std::env::var_os("MZ_RANDDBG").is_some() {
-            let mut r = crate::particles::Rand { state: crate::tick::lcg_jump(self.ps.rand.state, 0u64.wrapping_sub(200000)), draws: 0 };
+            let mut r = crate::particles::Rand {
+                state: crate::tick::lcg_jump(self.ps.rand.state, 0u64.wrapping_sub(200000)),
+                draws: 0,
+            };
             let hit = (0..400000i64).find(|_| r.next() == rec).map(|j| j - 200000);
-            eprintln!("[randdbg] frame {} line {z_line}: [rand] index {i} of {}, found at {hit:?} from this side's state (draws {})", self.rec.frame, self.rec.rand.len(), self.ps.rand.draws);
+            eprintln!(
+                "[randdbg] frame {} line {z_line}: [rand] index {i} of {}, found at {hit:?} from this side's state (draws {})",
+                self.rec.frame,
+                self.rec.rand.len(),
+                self.ps.rand.draws
+            );
         }
         if mine == rec {
             self.stats.motion_rand.0 += 1;
         } else {
             self.stats.motion_rand.1 += 1;
             if self.stats.motion_first.len() < 10 {
-                self.stats.motion_first.push(format!("frame {}: a walk draw at [rand] {i}: {mine} here, {rec} the record's", self.rec.frame));
+                self.stats.motion_first.push(format!(
+                    "frame {}: a walk draw at [rand] {i}: {mine} here, {rec} the record's",
+                    self.rec.frame
+                ));
             }
         }
         self.note_walk_draw(1);
         Some(mine)
     }
-    fn intersect(&mut self, z: &Zanim, _n: NodeId, from: [f32; 3], to: [f32; 3], _characters: bool) -> Result<Option<exec::WallHit>, String> {
+    fn intersect(
+        &mut self,
+        z: &Zanim,
+        _n: NodeId,
+        from: [f32; 3],
+        to: [f32; 3],
+        _characters: bool,
+    ) -> Result<Option<exec::WallHit>, String> {
         // lane M15: the record's `[di] I` line for this ray (the k-th before the command's line)
-        let Some(z_line) = self.cur_line(z) else { return Err("no command line".into()) };
+        let Some(z_line) = self.cur_line(z) else {
+            return Err("no command line".into());
+        };
         let k = self.di_used.entry(z_line).or_default();
         let nth = *k;
         *k += 1;
         let Some((_, d)) = self.rec.di.iter().filter(|x| x.0 == z_line).nth(nth) else {
             self.stats.motion_rays.2 += 1;
-            return Err(format!("frame {}: no [di] I line for the ray (a record without PLAT_DI_TRACE)", self.rec.frame));
+            return Err(format!(
+                "frame {}: no [di] I line for the ray (a record without PLAT_DI_TRACE)",
+                self.rec.frame
+            ));
         };
         let d = d.clone();
         let bits = |p: [f32; 3]| p.map(f32::to_bits);
@@ -2364,7 +2509,10 @@ impl Host for MHost<'_> {
         } else {
             self.stats.motion_rays.1 += 1;
             if self.stats.motion_first.len() < 10 {
-                self.stats.motion_first.push(format!("frame {}: a wall ray {from:?} -> {to:?} here, {:?} -> {:?} the record's", self.rec.frame, d.set.tail, d.set.tip));
+                self.stats.motion_first.push(format!(
+                    "frame {}: a wall ray {from:?} -> {to:?} here, {:?} -> {:?} the record's",
+                    self.rec.frame, d.set.tail, d.set.tip
+                ));
             }
         }
         let mut recn = d.set.clone();
@@ -2377,10 +2525,18 @@ impl Host for MHost<'_> {
             set.tip = to;
             set.hits.clear();
             // MZ_NC=nowalls: the world answers nothing (a negative control)
-            let r = if std::env::var("MZ_NC").is_ok_and(|v| v == "nowalls") { Ok(()) } else { w(&mut set) };
+            let r = if std::env::var("MZ_NC").is_ok_and(|v| v == "nowalls") {
+                Ok(())
+            } else {
+                w(&mut set)
+            };
             if r.is_ok() {
                 let same = |a: &sim::collide::Hit, b: &sim::collide::Hit| {
-                    bits(a.pos) == bits(b.pos) && bits(a.norm) == bits(b.norm) && a.flags == b.flags && a.index == b.index && a.node == b.node
+                    bits(a.pos) == bits(b.pos)
+                        && bits(a.norm) == bits(b.norm)
+                        && a.flags == b.flags
+                        && a.index == b.index
+                        && a.node == b.node
                 };
                 // the record's hits this world's in order and more: the rest on the mission's own
                 // nodes (a vehicle's, a character's -- not in LoadWorld's world): the record's
@@ -2396,10 +2552,25 @@ impl Host for MHost<'_> {
                 if d.hits.len() > set.hits.len() && k == set.hits.len() && !nowalls {
                     self.stats.motion_walls_mission += 1;
                     for h in &d.hits[k.min(d.hits.len())..] {
-                        *self.stats.motion_walls_nodes.entry(String::from_utf8_lossy(&h.node).into_owned()).or_default() += 1;
+                        *self
+                            .stats
+                            .motion_walls_nodes
+                            .entry(String::from_utf8_lossy(&h.node).into_owned())
+                            .or_default() += 1;
                     }
                     if std::env::var_os("MZ_WALLDBG").is_some() {
-                        eprintln!("[walldbg] frame {}: the record's hits {:?}, ours {:?}", self.rec.frame, d.hits.iter().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index, h.flags, h.pos)).collect::<Vec<_>>(), set.hits.iter().map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index)).collect::<Vec<_>>());
+                        eprintln!(
+                            "[walldbg] frame {}: the record's hits {:?}, ours {:?}",
+                            self.rec.frame,
+                            d.hits
+                                .iter()
+                                .map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index, h.flags, h.pos))
+                                .collect::<Vec<_>>(),
+                            set.hits
+                                .iter()
+                                .map(|h| (String::from_utf8_lossy(&h.node).into_owned(), h.index))
+                                .collect::<Vec<_>>()
+                        );
                     }
                 } else {
                     computed = Some(set.nearest().cloned());
@@ -2418,7 +2589,12 @@ impl Host for MHost<'_> {
                 } else {
                     self.stats.motion_walls.1 += 1;
                     if self.stats.motion_first.len() < 10 {
-                        self.stats.motion_first.push(format!("frame {}: a wall's answer {:?} here, {:?} the record's", self.rec.frame, h.as_ref().map(|x| (x.pos, x.norm, x.flags)), rec_hit.as_ref().map(|x| (x.pos, x.norm, x.flags))));
+                        self.stats.motion_first.push(format!(
+                            "frame {}: a wall's answer {:?} here, {:?} the record's",
+                            self.rec.frame,
+                            h.as_ref().map(|x| (x.pos, x.norm, x.flags)),
+                            rec_hit.as_ref().map(|x| (x.pos, x.norm, x.flags))
+                        ));
                     }
                 }
                 h
@@ -2426,14 +2602,20 @@ impl Host for MHost<'_> {
             None => {
                 self.stats.motion_walls.2 += 1;
                 rec_hit
-            }
-            // (the mission's own nodes: counted in motion_walls_mission as well as fed)
+            } // (the mission's own nodes: counted in motion_walls_mission as well as fed)
         };
         let Some(h) = hit else { return Ok(None) };
-        let Some(mats) = self.materials else { return Err("no materials".into()) };
+        let Some(mats) = self.materials else {
+            return Err("no materials".into());
+        };
         self.stats.motion_wall_hits += 1;
         let material = mats.of_poly((h.flags >> 10) & 0xFF) as u32;
-        Ok(Some(exec::WallHit { pos: h.pos, norm: h.norm, material, liquid: mats.ex(material as usize).liquid }))
+        Ok(Some(exec::WallHit {
+            pos: h.pos,
+            norm: h.norm,
+            material,
+            liquid: mats.ex(material as usize).liquid,
+        }))
     }
     fn motion_sound(&mut self, _z: &mut Zanim, _a: usize, _sound: usize, _at: [f32; 3], _vol: f32) {
         // the bounce's PlaySound3D: not modelled (its group's pick is a [rand] draw, fed by count)
@@ -2442,30 +2624,44 @@ impl Host for MHost<'_> {
     fn motion_after(&mut self, z: &Zanim, pc: usize) {
         // the command's velocity and acceleration (0x3C..0x54) against the record's [fe] R
         let Some(a) = z.cur_anim else { return };
-        let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else { return };
+        let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else {
+            return;
+        };
         let Some(e) = self.expected(z, &name) else { return };
         let Some((_, _, _, words)) = &e.r else { return };
         let words = words.clone();
         // lane M15: the whole record as the tick left it (every word but the header)
         let seq = &z.anims[a].seq;
-        let first = (1..words.len()).find(|&k| pc + 4 * k + 4 > seq.len() || u32::from_le_bytes(seq[pc + 4 * k..pc + 4 * k + 4].try_into().unwrap()) != words[k]);
+        let first = (1..words.len())
+            .find(|&k| pc + 4 * k + 4 > seq.len() || u32::from_le_bytes(seq[pc + 4 * k..pc + 4 * k + 4].try_into().unwrap()) != words[k]);
         match first {
             None => self.stats.motion_whole.0 += 1,
             Some(k) => {
                 self.stats.motion_whole.1 += 1;
                 if self.stats.motion_first.len() < 10 {
-                    let mine = seq.get(pc + 4 * k..pc + 4 * k + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-                    self.stats.motion_first.push(format!("frame {}: {name}'s OBJECT_MOTION record word {k:#x} after its tick: {mine:08x?} here, {:08x} the record's", self.rec.frame, words[k]));
+                    let mine = seq
+                        .get(pc + 4 * k..pc + 4 * k + 4)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    self.stats.motion_first.push(format!(
+                        "frame {}: {name}'s OBJECT_MOTION record word {k:#x} after its tick: {mine:08x?} here, {:08x} the record's",
+                        self.rec.frame, words[k]
+                    ));
                 }
             }
         }
-        let mine: Vec<u32> = (0..6).map(|k| u32::from_le_bytes(z.anims[a].seq[pc + 0x3C + 4 * k..pc + 0x40 + 4 * k].try_into().unwrap())).collect();
+        let mine: Vec<u32> = (0..6)
+            .map(|k| u32::from_le_bytes(z.anims[a].seq[pc + 0x3C + 4 * k..pc + 0x40 + 4 * k].try_into().unwrap()))
+            .collect();
         if words.get(15..21).is_some_and(|w| w == mine.as_slice()) {
             self.stats.motion_r.0 += 1;
         } else {
             self.stats.motion_r.1 += 1;
             if self.stats.motion_first.len() < 10 {
-                self.stats.motion_first.push(format!("frame {}: {name}'s OBJECT_MOTION after its tick: {mine:08x?} here, {:08x?} the record's", self.rec.frame, words.get(15..21)));
+                self.stats.motion_first.push(format!(
+                    "frame {}: {name}'s OBJECT_MOTION after its tick: {mine:08x?} here, {:08x?} the record's",
+                    self.rec.frame,
+                    words.get(15..21)
+                ));
             }
         }
     }
@@ -2489,11 +2685,15 @@ impl Host for MHost<'_> {
             }
             return;
         }
-        let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else { return };
+        let Some(name) = z.anim_name(a).map(|n| String::from_utf8_lossy(n).into_owned()) else {
+            return;
+        };
         let k = self.task_seen.entry(name.clone()).or_default();
         let nth = *k;
         *k += 1;
-        let Some(ti) = self.rec.tasks.iter().enumerate().filter(|t| t.1.0 == name).nth(nth).map(|t| t.0) else { return };
+        let Some(ti) = self.rec.tasks.iter().enumerate().filter(|t| t.1.0 == name).nth(nth).map(|t| t.0) else {
+            return;
+        };
         // lane M13: the game's acts the record shows before this task (after the one before it)
         self.fire_deferred(z, ti);
         self.task_prio = Some(z.anims[a].priority);
@@ -2548,13 +2748,29 @@ impl Host for MHost<'_> {
                     // the node's chain of local matrices (`[ms] T`, the trees before this walk) whose
                     // product is the task's world matrix: TransformToWorld through it (MZ_NC=nochain:
                     // through the world matrix)
-                    let chain = self.rec.chains.iter().chain(&self.rec.chains_next).find(|c| &c.1 == name && chain_product(&c.2).iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()));
+                    let chain = self
+                        .rec
+                        .chains
+                        .iter()
+                        .chain(&self.rec.chains_next)
+                        .find(|c| &c.1 == name && chain_product(&c.2).iter().zip(m).all(|(a, b)| a.to_bits() == b.to_bits()));
                     if std::env::var_os("MZ_CHAINDBG").is_some() && !name.starts_with(char::is_uppercase) {
-                        let cands: Vec<String> = self.rec.chains.iter().filter(|c| &c.1 == name).map(|c| {
-                            let pm = chain_product(&c.2);
-                            format!("{} {:08x?}", c.0, [pm[12].to_bits(), pm[13].to_bits(), pm[14].to_bits()])
-                        }).collect();
-                        eprintln!("[chain] frame {} {name} {:08x?}: {} -- {cands:?}", self.rec.frame, [m[12].to_bits(), m[13].to_bits(), m[14].to_bits()], chain.is_some());
+                        let cands: Vec<String> = self
+                            .rec
+                            .chains
+                            .iter()
+                            .filter(|c| &c.1 == name)
+                            .map(|c| {
+                                let pm = chain_product(&c.2);
+                                format!("{} {:08x?}", c.0, [pm[12].to_bits(), pm[13].to_bits(), pm[14].to_bits()])
+                            })
+                            .collect();
+                        eprintln!(
+                            "[chain] frame {} {name} {:08x?}: {} -- {cands:?}",
+                            self.rec.frame,
+                            [m[12].to_bits(), m[13].to_bits(), m[14].to_bits()],
+                            chain.is_some()
+                        );
                     }
                     match chain {
                         Some(c) if !std::env::var("MZ_NC").is_ok_and(|v| v == "nochain") => {
@@ -2589,7 +2805,11 @@ impl Host for MHost<'_> {
         // on_aware ...): a sequence the record runs from its first command this walk that runs
         // not here and no CALL_SEQUENCE of the anim's lines names
         if let Some(q) = self.queues.get(&name) {
-            let lines: Vec<&RecLine> = q.iter().map(|&i| &self.rec.lines[i]).filter(|l| l.task.is_none_or(|k| k == ti)).collect();
+            let lines: Vec<&RecLine> = q
+                .iter()
+                .map(|&i| &self.rec.lines[i])
+                .filter(|l| l.task.is_none_or(|k| k == ti))
+                .collect();
             let called: Vec<usize> = lines
                 .iter()
                 .filter(|l| l.ty == exec::ty::CALL_SEQUENCE)
@@ -2724,9 +2944,17 @@ impl Host for MHost<'_> {
             let rec = b[pc..pc + (u32::from_le_bytes(b[pc..pc + 4].try_into().unwrap()) >> 18) as usize].to_vec();
             let (name, node) = (rec[0xC], rec[0xD]);
             let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
-            let node_id = if flags & 0x30 != 0 { z.get_node(self, a, node as usize, false) } else { None };
+            let node_id = if flags & 0x30 != 0 {
+                z.get_node(self, a, node as usize, false)
+            } else {
+                None
+            };
             // node->TransformToWorld of the origin (lane M13: through each matrix in turn)
-            let node_world = if flags & 0x20 != 0 { node_id.and_then(|n| self.to_world(n, [0.0; 3])) } else { None };
+            let node_world = if flags & 0x20 != 0 {
+                node_id.and_then(|n| self.to_world(n, [0.0; 3]))
+            } else {
+                None
+            };
             let s = match self.sources.get(&(a, name)) {
                 Some(&s) => s,
                 None => {
@@ -2735,7 +2963,11 @@ impl Host for MHost<'_> {
                     if let Some(c) = self.campar.as_mut() {
                         let far = c.cam.p[pkt::camera::p::FAR];
                         if let Some(rf) = self.rec.cam_far {
-                            if rf.to_bits() == far.to_bits() { c.far_at_make.0 += 1 } else { c.far_at_make.1 += 1 }
+                            if rf.to_bits() == far.to_bits() {
+                                c.far_at_make.0 += 1
+                            } else {
+                                c.far_at_make.1 += 1
+                            }
                         }
                         self.ps.far = Some(far);
                     }
@@ -2748,7 +2980,15 @@ impl Host for MHost<'_> {
             let args = |t: u8| z.arg_pnt(a, t);
             let tex = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
             let model = |i: usize| z.name(a, i).map(<[u8]>::to_vec);
-            if let Err(e) = self.ps.command(s, &rec, &args, if flags & 0x10 != 0 { node_id } else { None }, node_world, &tex, &model) {
+            if let Err(e) = self.ps.command(
+                s,
+                &rec,
+                &args,
+                if flags & 0x10 != 0 { node_id } else { None },
+                node_world,
+                &tex,
+                &model,
+            ) {
                 z.refused.get_or_insert(e);
             }
             // lane pworld7: m_dyntexlist holds handles -- a name no library has (GetTexHandle null: M51's "NA") is not
@@ -2804,7 +3044,8 @@ impl Host for MHost<'_> {
             let film_menu = self.film.as_ref().map(|f| f.menu);
             let p = self.popups.as_deref_mut().unwrap();
             let Some(mut g) = p.gate else {
-                z.refused.get_or_insert("HUD_TRIGGER_POPUP: hudOpenPopup's state (client::popup::Gate) not given".into());
+                z.refused
+                    .get_or_insert("HUD_TRIGGER_POPUP: hudOpenPopup's state (client::popup::Gate) not given".into());
                 return Some(false);
             };
             // (a film's menu state, set by this walk, is the player's)
@@ -2912,7 +3153,10 @@ impl Host for MHost<'_> {
         }
         if (ty == 0x24 || ty == 0x23) && self.lens.as_ref().is_some_and(|l| l.dropped) && !self.feeds(z, ty) {
             // lane pworld8: the lens state dropped at a film's clean-up (mzfree::Lens::dropped)
-            z.refused.get_or_insert(format!("{}: the lens anims' state unknown (client::mzfree::LensFx refused)", if ty == 0x24 { "TRUE_COLOR_SCALE" } else { "SCALE_COLOR" }));
+            z.refused.get_or_insert(format!(
+                "{}: the lens anims' state unknown (client::mzfree::LensFx refused)",
+                if ty == 0x24 { "TRUE_COLOR_SCALE" } else { "SCALE_COLOR" }
+            ));
             return Some(false);
         }
         if (ty == 0x24 || ty == 0x37 || ty == 0x23) && self.lens.is_some() && !self.feeds(z, ty) {
@@ -2927,11 +3171,17 @@ impl Host for MHost<'_> {
                 let timer = z.cmd_timer();
                 self.lens.as_mut().unwrap().true_color_scale(&rec, timer, dt)
             } else {
-                let names: Vec<Option<Vec<u8>>> = (0..=u16::from_le_bytes([rec[4], rec[5]]) as usize).map(|i| z.name(a, i).map(|n| n.to_vec())).collect();
+                let names: Vec<Option<Vec<u8>>> = (0..=u16::from_le_bytes([rec[4], rec[5]]) as usize)
+                    .map(|i| z.name(a, i).map(|n| n.to_vec()))
+                    .collect();
                 let r = self.lens.as_mut().unwrap().message(&rec, |i| names.get(i).cloned().flatten());
                 if r.is_ok() {
                     // lane pworld11: which anim queued the line, and where
-                    eprintln!("[pw] MESSAGE {:?} from {} pc {pc:#x}", self.lens.as_ref().unwrap().messages.last().map(|m| &m.text), String::from_utf8_lossy(z.anim_name(a).unwrap_or(b"?")));
+                    eprintln!(
+                        "[pw] MESSAGE {:?} from {} pc {pc:#x}",
+                        self.lens.as_ref().unwrap().messages.last().map(|m| &m.text),
+                        String::from_utf8_lossy(z.anim_name(a).unwrap_or(b"?"))
+                    );
                 }
                 r
             };
@@ -3017,10 +3267,17 @@ pub fn mission_cams(files: &mut gamez::files::Files, db: &str) -> Result<Vec<(Ve
     let z = gamez::zar::Zar::open(&b, 0, 1).ok_or("readerm.zar")?;
     let key = z.root.find(b"missioncams.rdr").ok_or("no missioncams.rdr")?;
     let r = gamez::rdr::create(z.fetch(key).ok_or("missioncams.rdr's data")?).ok_or("missioncams.rdr")?;
-    let Some(gamez::rdr::Found::Value(cams)) = gamez::rdr::findtag(&r, b"MISSIONCAMS") else { return Err("no MISSIONCAMS".into()) };
-    let gamez::rdr::Data::Array(items) = &cams.data else { return Err("MISSIONCAMS not an array".into()) };
+    let Some(gamez::rdr::Found::Value(cams)) = gamez::rdr::findtag(&r, b"MISSIONCAMS") else {
+        return Err("no MISSIONCAMS".into());
+    };
+    let gamez::rdr::Data::Array(items) = &cams.data else {
+        return Err("MISSIONCAMS not an array".into());
+    };
     let s = |v: &gamez::rdr::Value, t: &[u8]| gamez::rdr::find_string(v, t).flatten().map(<[u8]>::to_vec);
-    Ok(items.iter().map(|c| (s(c, b"IDENTIFIER").unwrap_or_default(), s(c, b"ON_CALL_ANIMATION"))).collect())
+    Ok(items
+        .iter()
+        .map(|c| (s(c, b"IDENTIFIER").unwrap_or_default(), s(c, b"ON_CALL_ANIMATION")))
+        .collect())
 }
 
 /// Lane M17: the world's ground hits under a point (PLAYER_INDOORS's m_inside): `CGrid::GetAltitude`
@@ -3033,7 +3290,15 @@ pub fn disc_altitude(files: &mut gamez::files::Files, map: &str, ftscore: &overl
     let mut vu0 = sim::body::Vu0::new(ftscore)?;
     let mut col = sim::collide::Collide::new(world, &eng.assets);
     Some(Box::new(move |p: [f32; 3]| {
-        let mut s = sim::collide::Set { word0: 2, tail: p, tip: p, buf: 256, mask: u32::MAX, ignore: None, hits: vec![] };
+        let mut s = sim::collide::Set {
+            word0: 2,
+            tail: p,
+            tip: p,
+            buf: 256,
+            mask: u32::MAX,
+            ignore: None,
+            hits: vec![],
+        };
         col.refused = None;
         col.altitude(&mut vu0, &mut s, std::ptr::null());
         match col.refused.take() {
@@ -3075,7 +3340,15 @@ impl RStats {
         if l.map != r.loc.map {
             return;
         }
-        let gap = |v: i32, lo: i32, n: i32| if v < lo { lo - v } else if v >= lo + n { v - (lo + n) + 1 } else { 0 };
+        let gap = |v: i32, lo: i32, n: i32| {
+            if v < lo {
+                lo - v
+            } else if v >= lo + n {
+                v - (lo + n) + 1
+            } else {
+                0
+            }
+        };
         let d = gap(l.x as i32, r.loc.x as i32, r.dx as i32).max(gap(l.y as i32, r.loc.y as i32, r.dy as i32));
         if self.nearest.as_ref().is_none_or(|n| d < n.0) {
             self.nearest = Some((d, format!("{what} {d} cells from {}", r.name)));
@@ -3103,14 +3376,20 @@ impl MHost<'_> {
         let locs = &self.census[ci];
         *self.rstats.ticks.entry(kind).or_default() += 1;
         let subject = match kind {
-            1 => z.name(a, u16::from_le_bytes([rec[0x12], rec[0x13]]) as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default(),
+            1 => z
+                .name(a, u16::from_le_bytes([rec[0x12], rec[0x13]]) as usize)
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .unwrap_or_default(),
             _ => format!("{:#x}", w(0x10)),
         };
         *self.rstats.asked.entry(format!("{} {kind} {subject}", region.name)).or_default() += 1;
         let r = match kind {
             1 => {
                 let ni = u16::from_le_bytes([rec[0x12], rec[0x13]]) as usize;
-                let name = z.name(a, ni).map(|n| String::from_utf8_lossy(n).into_owned()).ok_or("INREGION: no entity name")?;
+                let name = z
+                    .name(a, ni)
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .ok_or("INREGION: no entity name")?;
                 match c.ents.iter().find(|e| e.name.eq_ignore_ascii_case(&name)) {
                     Some(e) => {
                         let l = locs[&e.id];
@@ -3158,7 +3437,11 @@ impl MHost<'_> {
         let r = r && !std::env::var("MZ_NC").is_ok_and(|v| v == "infalse");
         if r {
             self.rstats.true_ticks += 1;
-            *self.rstats.asked_true.entry(format!("{} {kind} {subject}", region.name)).or_default() += 1;
+            *self
+                .rstats
+                .asked_true
+                .entry(format!("{} {kind} {subject}", region.name))
+                .or_default() += 1;
         }
         Ok(r)
     }
@@ -3173,15 +3456,22 @@ impl MHost<'_> {
             return Some(self.free_cmd(z, ty, abs, dt));
         }
         let Some(e) = self.expected(z, anim).cloned() else {
-            z.refused.get_or_insert(format!("{anim} {seq} {pc} {ty:x}: the record has no more lines of the anim this walk"));
+            z.refused.get_or_insert(format!(
+                "{anim} {seq} {pc} {ty:x}: the record has no more lines of the anim this walk"
+            ));
             return Some(true);
         };
         if e.seq != seq || e.pc != pc || e.ty != ty {
-            z.refused.get_or_insert(format!("{anim} {seq} {pc} {ty:x} here, the record's next is {}", e.key()));
+            z.refused
+                .get_or_insert(format!("{anim} {seq} {pc} {ty:x} here, the record's next is {}", e.key()));
             return Some(true);
         }
         let tn = ui::zanim::cmd_name(ty).map(str::to_string).unwrap_or(format!("{ty:#x}"));
-        *self.stats.fed_by_anim.entry(format!("{tn} {}", anim.split('#').next().unwrap_or(anim))).or_default() += 1;
+        *self
+            .stats
+            .fed_by_anim
+            .entry(format!("{tn} {}", anim.split('#').next().unwrap_or(anim)))
+            .or_default() += 1;
         *self.stats.fed.entry(tn).or_default() += 1;
         if ty == 0x0A {
             // RANDOM_WEIGHT draws once (zAnimRandomWeightTick): after the jukebox when its task runs
@@ -3418,7 +3708,11 @@ impl ZStats {
 /// The rand census's callers this side computes, by name: RandomizeOverlay, WindOffset, the
 /// particles' (Source::Tick, Range::Get, an Instance's), the jukebox's PlayRandom.
 fn zc_computed(name: &str) -> bool {
-    name.starts_with("_ZN5CPipe16RandomizeOverlayEv") || name.starts_with("_ZL10WindOffset") || name.starts_with("_ZN8Particle") || name.starts_with("_ZNK8Particle") || name.starts_with("_ZN11CSndJukebox")
+    name.starts_with("_ZN5CPipe16RandomizeOverlayEv")
+        || name.starts_with("_ZL10WindOffset")
+        || name.starts_with("_ZN8Particle")
+        || name.starts_with("_ZNK8Particle")
+        || name.starts_with("_ZN11CSndJukebox")
 }
 
 impl Mission {
@@ -3431,7 +3725,14 @@ impl Mission {
         tree: &mut Node,
         assets: &mut gamez::world::Assets,
     ) -> Mission {
-        let typed: Vec<ui::exec::Valve> = valves.iter().map(|(n, v)| ui::exec::Valve { name: n.as_bytes().to_vec(), value: *v as u16, ty: 2 }).collect();
+        let typed: Vec<ui::exec::Valve> = valves
+            .iter()
+            .map(|(n, v)| ui::exec::Valve {
+                name: n.as_bytes().to_vec(),
+                value: *v as u16,
+                ty: 2,
+            })
+            .collect();
         Self::new_typed(mzanim, czanim, &typed, tree, assets)
     }
 
@@ -3527,7 +3828,11 @@ impl Mission {
             light_maps: Default::default(),
             seed: {
                 let c: u64 = std::env::var("MZ_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1_068_508_800);
-                let c = if std::env::var("MZ_NC").is_ok_and(|v| v == "seedclock") { c + 1 } else { c };
+                let c = if std::env::var("MZ_NC").is_ok_and(|v| v == "seedclock") {
+                    c + 1
+                } else {
+                    c
+                };
                 Some(sim::ai::Lcg::from_rtc(sim::ai::Lcg::bcd_of_unix(c)).1.0)
             },
             bound_anim: BTreeMap::new(),
@@ -3630,7 +3935,9 @@ impl Mission {
     }
 
     fn film_hud_tick_now(&mut self) -> Option<Vec<u8>> {
-        let (Some(f), Some(n)) = (self.film.as_mut(), self.hud_cam.clone()) else { return None };
+        let (Some(f), Some(n)) = (self.film.as_mut(), self.hud_cam.clone()) else {
+            return None;
+        };
         let running = !self.z.task_anims(&String::from_utf8_lossy(&n)).is_empty();
         match f.hud_tick(running) {
             Some(true) => return Some(n),
@@ -3651,7 +3958,9 @@ impl Mission {
     pub fn tick(&mut self, tree: &mut Node, assets: &mut gamez::world::Assets, rec: &RecFrame) -> Result<(), String> {
         // lane pworld10: a walk in the record means the game was not paused -- a pop-up up was closed by the HUD's tick
         // before it (hudTickScorePopup on the record's pad: the close fed by the walk's presence)
-        if rec.walked && let Some(p) = self.popups.as_mut() {
+        if rec.walked
+            && let Some(p) = self.popups.as_mut()
+        {
             p.fed_close();
             if let (Some(f), Some(g)) = (self.film.as_mut(), p.gate) {
                 f.menu = g.menu;
@@ -3726,7 +4035,13 @@ impl Mission {
             let now = crate::particles::nc("indoorsnow");
             let mut prev: Option<([f32; 3], bool)> = self.player_alt;
             for &(at, p0, poly0, ph) in &rec.sim_alt {
-                let use_ = if now { Some((p0, poly0)) } else if ph == b'b' { prev } else { None };
+                let use_ = if now {
+                    Some((p0, poly0))
+                } else if ph == b'b' {
+                    prev
+                } else {
+                    None
+                };
                 prev = Some((p0, poly0));
                 let Some((p, poly)) = use_ else {
                     inside_at.push((at, self.player_inside));
@@ -3741,7 +4056,12 @@ impl Mission {
                         Ok(hits) => match hits.iter().find(|h| h.pos.iter().zip(p).all(|(a, b)| a.to_bits() == b.to_bits())) {
                             Some(h) => {
                                 if std::env::var_os("MZ_INDOORSDBG").is_some() {
-                                    eprintln!("[indoors] frame {} at {at} {p:?} flags {:08x} node {}", rec.frame, h.flags, String::from_utf8_lossy(&h.node));
+                                    eprintln!(
+                                        "[indoors] frame {} at {at} {p:?} flags {:08x} node {}",
+                                        rec.frame,
+                                        h.flags,
+                                        String::from_utf8_lossy(&h.node)
+                                    );
                                 }
                                 self.istats.alt_found += 1;
                                 if h.flags >> 26 & 1 != 0 {
@@ -3753,7 +4073,8 @@ impl Mission {
                                 self.istats.alt_missing += 1;
                                 if self.istats.first_missing.is_none() {
                                     let ys: Vec<f32> = hits.iter().map(|h| h.pos[1]).collect();
-                                    self.istats.first_missing = Some(format!("frame {}: {p:?} not among the ground hits {ys:?}", rec.frame));
+                                    self.istats.first_missing =
+                                        Some(format!("frame {}: {p:?} not among the ground hits {ys:?}", rec.frame));
                                 }
                             }
                         },
@@ -3777,7 +4098,11 @@ impl Mission {
         let cam_indoors = if self.altitude.is_some() { id_of("CAMERA_INDOORS") } else { None };
         // lane M17: CZHudMissionCams::HudTick between the walks -- the camera cleared once its anim
         // no longer runs (the cross's skip and the three held frames: the pad's, not modelled)
-        let mission_cam = if self.missioncams.is_empty() { None } else { id_of("HUD_TRIGGER_MISSION_CAM") };
+        let mission_cam = if self.missioncams.is_empty() {
+            None
+        } else {
+            id_of("HUD_TRIGGER_MISSION_CAM")
+        };
         // HudTick: the cross rising (the controller's input on: taken as on) stops the anim -- the
         // record's stop, as the game's acts are here -- and holds three frames (m_pause_for_frame);
         // the held frames counted down; else the camera cleared once its anim no longer runs
@@ -3856,7 +4181,13 @@ impl Mission {
         for c in &rec.census {
             let mut locs = BTreeMap::new();
             for e in &c.ents {
-                let l = match self.aimaps.as_ref().and_then(|m| if nc_map0 { m.first.location(e.pos).filter(|&l| m.first.on_run(l)) } else { m.location(e.pos) }) {
+                let l = match self.aimaps.as_ref().and_then(|m| {
+                    if nc_map0 {
+                        m.first.location(e.pos).filter(|&l| m.first.on_run(l))
+                    } else {
+                        m.location(e.pos)
+                    }
+                }) {
                     Some(l) => {
                         self.ent_locs.insert(e.id, l);
                         l
@@ -3902,7 +4233,11 @@ impl Mission {
             .sources
             .iter()
             .filter(|(_, si)| {
-                self.source_ptr.get(si).is_some_and(|p| rec.pt.iter().any(|l| l.ptr == *p && l.before.get(75).is_some_and(|w| w & 0xFF != 0)))
+                self.source_ptr.get(si).is_some_and(|p| {
+                    rec.pt
+                        .iter()
+                        .any(|l| l.ptr == *p && l.before.get(75).is_some_and(|w| w & 0xFF != 0))
+                })
             })
             .map(|(k, _)| k.0)
             .collect();
@@ -4037,7 +4372,11 @@ impl Mission {
                 let want = rec.tasks.iter().filter(|t| t.0 == n).count();
                 // (a copy made in the last walk, lane M13: not fresh here)
                 let fresh: Vec<usize> = (0..rec.tasks.len())
-                    .filter(|&i| rec.tasks[i].0 == n && rec.task_state[i] == 2 && !rec.task_ptr.get(i).is_some_and(|p| self.pre_activated.contains(p)))
+                    .filter(|&i| {
+                        rec.tasks[i].0 == n
+                            && rec.task_state[i] == 2
+                            && !rec.task_ptr.get(i).is_some_and(|p| self.pre_activated.contains(p))
+                    })
                     .collect();
                 let old = want - fresh.len();
                 let ours = self.z.task_anims(n);
@@ -4103,12 +4442,17 @@ impl Mission {
                         // lane M15: the record's `[ms] Aa` names the SEAL's water node: the SEAL
                         // whose `[ms] Hw` holds that node (an old owner's entry may hold a copy at
                         // the same pointer: rec23s's bravo2 at frame 4986, the player's earlier copy)
-                        let by_node = rec.task_ptr.get(fi).and_then(|p| self.aa_pool.get(p)).filter(|x| x.anim == n).and_then(|x| {
-                            x.args.iter().find_map(|g| match g {
-                                AaArg::Node(_, np, _, _) => rec.hw.iter().find(|h| h.node == *np).map(|h| h.seal.clone()),
-                                _ => None,
-                            })
-                        });
+                        let by_node = rec
+                            .task_ptr
+                            .get(fi)
+                            .and_then(|p| self.aa_pool.get(p))
+                            .filter(|x| x.anim == n)
+                            .and_then(|x| {
+                                x.args.iter().find_map(|g| match g {
+                                    AaArg::Node(_, np, _, _) => rec.hw.iter().find(|h| h.node == *np).map(|h| h.seal.clone()),
+                                    _ => None,
+                                })
+                            });
                         let by_node = by_node.filter(|_| !std::env::var("MZ_NC").is_ok_and(|v| v == "hwowner"));
                         if let Some(seal) = by_node {
                             self.seal_args.insert(name.clone(), seal);
@@ -4133,17 +4477,30 @@ impl Mission {
                     let args = match args {
                         Some(x) => Some(x),
                         None if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") => None,
-                        None => rec.task_ptr.get(fi).and_then(|p| self.aa_pool.get(p)).filter(|x| x.anim == n).map(|x| {
-                            host.stats.aa_used += 1;
-                            aa_to_args(&x.args, &mut self.z, host.nodes)
-                        }),
+                        None => rec
+                            .task_ptr
+                            .get(fi)
+                            .and_then(|p| self.aa_pool.get(p))
+                            .filter(|x| x.anim == n)
+                            .map(|x| {
+                                host.stats.aa_used += 1;
+                                aa_to_args(&x.args, &mut self.z, host.nodes)
+                            }),
                     };
                     // lane M13: an activation the record's lines put after a task of the walk
                     // (its activation sequence's lines there) is made there
                     if nfresh == 1
                         && let Some(k) = event_at(rec, n)
                     {
-                        host.deferred.push((k, Deferred::Activate { anim: a, name: n.to_string(), args, bound }));
+                        host.deferred.push((
+                            k,
+                            Deferred::Activate {
+                                anim: a,
+                                name: n.to_string(),
+                                args,
+                                bound,
+                            },
+                        ));
                         continue;
                     }
                     if let Some(c) = self.z.activate(&mut host, a, args) {
@@ -4199,14 +4556,31 @@ impl Mission {
         // not activated again
         if !rec.tasks.is_empty() && !std::env::var("MZ_NC").is_ok_and(|v| v == "aalate") {
             for x in &rec.aa {
-                if x.copy == 0 || rec.task_ptr.contains(&x.copy) || called.contains(&x.anim) || x.anim.contains("ripple_anim") || !self.names.contains(&x.anim) {
+                if x.copy == 0
+                    || rec.task_ptr.contains(&x.copy)
+                    || called.contains(&x.anim)
+                    || x.anim.contains("ripple_anim")
+                    || !self.names.contains(&x.anim)
+                {
                     continue;
                 }
                 let Some(a) = self.z.get_anim(x.anim.as_bytes()) else { continue };
                 host.stats.aa_used += 1;
-                let args = if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") { None } else { Some(aa_to_args(&x.args, &mut self.z, host.nodes)) };
+                let args = if std::env::var("MZ_NC").is_ok_and(|v| v == "noargs") {
+                    None
+                } else {
+                    Some(aa_to_args(&x.args, &mut self.z, host.nodes))
+                };
                 self.pre_activated.insert(x.copy);
-                host.deferred.push((x.task, Deferred::Activate { anim: a, name: x.anim.clone(), args, bound: None }));
+                host.deferred.push((
+                    x.task,
+                    Deferred::Activate {
+                        anim: a,
+                        name: x.anim.clone(),
+                        args,
+                        bound: None,
+                    },
+                ));
                 host.stats.aa_late += 1;
             }
         }
@@ -4254,7 +4628,12 @@ impl Mission {
         self.hud_cam = host.hud_cam.take();
         let mc = host.mcam;
         self.istats.light_ticks += host.light_ticks;
-        self.istats.mcam = (self.istats.mcam.0 + mc.0, self.istats.mcam.1 + mc.1, self.istats.mcam.2 + mc.2, self.istats.mcam.3 + mc.3);
+        self.istats.mcam = (
+            self.istats.mcam.0 + mc.0,
+            self.istats.mcam.1 + mc.1,
+            self.istats.mcam.2 + mc.2,
+            self.istats.mcam.3 + mc.3,
+        );
         for (c, p) in std::mem::take(&mut host.fired) {
             if let (Some(c), Some(p)) = (c, p) {
                 self.bound_anim.insert(c, p);
@@ -4289,10 +4668,20 @@ impl Mission {
         let ord = mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
         self.stats.in_order += ord;
         if ord < theirs.len() && std::env::var_os("MZ_ORDERDBG").is_some() {
-            eprintln!("[order] frame {}: line {ord} here {:?}, the record's {:?}", rec.frame, mine.get(ord), theirs.get(ord));
+            eprintln!(
+                "[order] frame {}: line {ord} here {:?}, the record's {:?}",
+                rec.frame,
+                mine.get(ord),
+                theirs.get(ord)
+            );
         }
         if ord < theirs.len() && self.stats.order_first.is_none() {
-            self.stats.order_first = Some(format!("frame {}: line {ord} here {:?}, the record's {:?}", rec.frame, mine.get(ord), theirs.get(ord)));
+            self.stats.order_first = Some(format!(
+                "frame {}: line {ord} here {:?}, the record's {:?}",
+                rec.frame,
+                mine.get(ord),
+                theirs.get(ord)
+            ));
         }
         let mut per: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
         for l in &mine {
@@ -4400,7 +4789,13 @@ impl Mission {
     /// CSndGroup::PickSound and a frame above it CSndVocalQueueEntry::Play).
     fn vocal_picks(&self, rec: &RecFrame) -> u64 {
         let named = |a: u32, p: &str| self.zn.get(&a).is_some_and(|n| n.starts_with(p));
-        rec.rand.iter().filter(|r| named(r[0], "_ZN9CSndGroup9PickSound") && (named(r[1], "_ZN19CSndVocalQueueEntry") || named(r[2], "_ZN19CSndVocalQueueEntry"))).count() as u64
+        rec.rand
+            .iter()
+            .filter(|r| {
+                named(r[0], "_ZN9CSndGroup9PickSound")
+                    && (named(r[1], "_ZN19CSndVocalQueueEntry") || named(r[2], "_ZN19CSndVocalQueueEntry"))
+            })
+            .count() as u64
     }
 
     /// Lane M17: the frame's `[rand]` lines tallied by what makes them (`ZStats::rand_by_caller`).
@@ -4408,7 +4803,15 @@ impl Mission {
         for r in &rec.rand {
             let names: Vec<String> = r
                 .iter()
-                .map(|a| if *a == 0 { "-".to_string() } else { self.zn.get(a).map_or("?".to_string(), |n| n.split('<').next().unwrap_or(n).to_string()) })
+                .map(|a| {
+                    if *a == 0 {
+                        "-".to_string()
+                    } else {
+                        self.zn
+                            .get(a)
+                            .map_or("?".to_string(), |n| n.split('<').next().unwrap_or(n).to_string())
+                    }
+                })
                 .collect();
             let any = |p: &str| names.iter().any(|n| n.contains(p));
             let class = if any("zAnim") {
@@ -4422,7 +4825,11 @@ impl Mission {
             } else {
                 "fed"
             };
-            *self.zstats.rand_by_caller.entry(format!("{class} {}", names.join(" < "))).or_default() += 1;
+            *self
+                .zstats
+                .rand_by_caller
+                .entry(format!("{class} {}", names.join(" < ")))
+                .or_default() += 1;
         }
     }
 
@@ -4443,10 +4850,22 @@ impl Mission {
     fn jukebox_differs(j: &crate::jukebox::Jukebox, l: &JbLine, lines: &[JsLine], after: bool) -> Option<String> {
         let seq_line = lines.iter().find_map(|x| if let JsLine::Seq { .. } = x { Some(x) } else { None });
         let voice_line = lines.iter().find_map(|x| if let JsLine::Voice(v) = x { Some(v) } else { None });
-        if !after && (j.current as i32 != l.current || j.queued_mode as i32 != l.queued || j.sequence.is_some() != (l.sequence != 0) || j.instance.is_some() != (l.instance != 0)) {
+        if !after
+            && (j.current as i32 != l.current
+                || j.queued_mode as i32 != l.queued
+                || j.sequence.is_some() != (l.sequence != 0)
+                || j.instance.is_some() != (l.instance != 0))
+        {
             return Some(format!(
                 "current {} queued {} sequence {:?} voice {} here, {} {} {:x} {:x} the record's",
-                j.current, j.queued_mode, j.sequence, j.instance.is_some(), l.current, l.queued, l.sequence, l.instance
+                j.current,
+                j.queued_mode,
+                j.sequence,
+                j.instance.is_some(),
+                l.current,
+                l.queued,
+                l.sequence,
+                l.instance
             ));
         }
         if l.dt.is_none() {
@@ -4458,12 +4877,32 @@ impl Mission {
         }
         match (j.sequence, seq_line) {
             (None, None) => {}
-            (Some((li, ii)), Some(JsLine::Seq { list, idx, current, done, fading, n, entry })) => {
+            (
+                Some((li, ii)),
+                Some(JsLine::Seq {
+                    list,
+                    idx,
+                    current,
+                    done,
+                    fading,
+                    n,
+                    entry,
+                }),
+            ) => {
                 let q = &j.playlists[li][ii];
-                if li as i32 != *list || ii as i32 != *idx || q.current != *current || q.done != *done || q.fading != *fading || q.entries.len() != *n {
+                if li as i32 != *list
+                    || ii as i32 != *idx
+                    || q.current != *current
+                    || q.done != *done
+                    || q.fading != *fading
+                    || q.entries.len() != *n
+                {
                     return Some(format!(
                         "sequence {li}:{ii} at {} done {} fading {} of {} here, {list}:{idx} at {current} done {done} fading {fading} of {n} the record's",
-                        q.current, q.done, q.fading, q.entries.len()
+                        q.current,
+                        q.done,
+                        q.fading,
+                        q.entries.len()
                     ));
                 }
                 match (q.current_entry(), entry) {
@@ -4471,7 +4910,9 @@ impl Mission {
                     (Some((snd, t, p, v)), Some((sp, rt, rp, rv))) => {
                         let rvoice = rv.ptr != 0;
                         if snd != (*sp != 0) || t.to_bits() != rt.to_bits() || p.to_bits() != rp.to_bits() || v != rvoice {
-                            return Some(format!("entry sound {snd} timer {t} pause {p} voice {v} here, {sp:x} {rt} {rp} {rvoice} the record's"));
+                            return Some(format!(
+                                "entry sound {snd} timer {t} pause {p} voice {v} here, {sp:x} {rt} {rp} {rvoice} the record's"
+                            ));
                         }
                         if let Some(vv) = q.voices[q.current as usize].as_ref() {
                             if vv.pending != (rv.handle == 0xffff_ffff) || vv.fade.to_bits() != rv.fade.to_bits() {
@@ -4529,7 +4970,10 @@ impl Mission {
                 self.zstats.jb_cues.0 += 1;
             } else {
                 self.zstats.jb_cues.1 += 1;
-                let f = format!("frame {}: the cue Play({m}) {r:?} left current {} queued {} here, the record's {jp:?}", rec.frame, j.current, j.queued_mode);
+                let f = format!(
+                    "frame {}: the cue Play({m}) {r:?} left current {} queued {} here, the record's {jp:?}",
+                    rec.frame, j.current, j.queued_mode
+                );
                 self.zstats.note(f);
             }
         }
@@ -4548,7 +4992,9 @@ impl Mission {
     fn jukebox_frame(&mut self, rec: &RecFrame, a: Option<u64>) -> u64 {
         let mut total = 0;
         let nc_place = std::env::var("MZ_NC").is_ok_and(|v| v == "jbplace");
-        let mut place: Option<(u64, u64)> = a.filter(|_| self.jb_pending == 0).map(|a| (self.ps.rand.draws + a, crate::tick::lcg_jump(self.ps.rand.state, a)));
+        let mut place: Option<(u64, u64)> = a
+            .filter(|_| self.jb_pending == 0)
+            .map(|a| (self.ps.rand.draws + a, crate::tick::lcg_jump(self.ps.rand.state, a)));
         let mut prev_d1: Option<u64> = None;
         for (k, l) in rec.jb.iter().enumerate() {
             if self.jukebox.is_none() {
@@ -4560,7 +5006,10 @@ impl Mission {
                 }
                 let sizes: [u32; 4] = std::array::from_fn(|m| j.weights[m].len() as u32);
                 if sizes != l.weights {
-                    self.zstats.note(format!("frame {}: the playlists' sizes {sizes:?} here, {:?} the record's", rec.frame, l.weights));
+                    self.zstats.note(format!(
+                        "frame {}: the playlists' sizes {sizes:?} here, {:?} the record's",
+                        rec.frame, l.weights
+                    ));
                     self.zstats.jb_state.1 += 1;
                 }
                 j.stopped = l.stopped;
@@ -4602,7 +5051,10 @@ impl Mission {
                         self.zstats.jb_place_picks += self.pick_window as usize;
                     } else {
                         self.zstats.jb_place.1 += 1;
-                        self.zstats.note(format!("frame {}: the jukebox's first draw at {} here, {} the record's", rec.frame, p.0, l.d0));
+                        self.zstats.note(format!(
+                            "frame {}: the jukebox's first draw at {} here, {} the record's",
+                            rec.frame, p.0, l.d0
+                        ));
                     }
                     p
                 }
@@ -4612,10 +5064,16 @@ impl Mission {
                     if l.d1 > l.d0 {
                         self.zstats.jb_place_fed += 1;
                         if std::env::var_os("MZ_JBDBG").is_some() {
-                            eprintln!("[jb] frame {}: place fed (a {a:?}, pending {}, k {k}, prev {prev_d1:?} d0 {})", rec.frame, self.jb_pending, l.d0);
+                            eprintln!(
+                                "[jb] frame {}: place fed (a {a:?}, pending {}, k {k}, prev {prev_d1:?} d0 {})",
+                                rec.frame, self.jb_pending, l.d0
+                            );
                         }
                     }
-                    (l.d0, crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws)))
+                    (
+                        l.d0,
+                        crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws)),
+                    )
                 }
             };
             if nc_place {
@@ -4681,12 +5139,19 @@ impl Mission {
                             }
                         }
                         for (list, w) in &l.weights_after {
-                            let mine: Vec<u32> = j.weights.get(*list).map(|v| v.iter().map(|x| x.to_bits()).collect()).unwrap_or_default();
+                            let mine: Vec<u32> = j
+                                .weights
+                                .get(*list)
+                                .map(|v| v.iter().map(|x| x.to_bits()).collect())
+                                .unwrap_or_default();
                             if &mine == w {
                                 self.zstats.jb_weights.0 += 1;
                             } else {
                                 self.zstats.jb_weights.1 += 1;
-                                self.zstats.note(format!("frame {}: list {list}'s weights {mine:08x?} here, {w:08x?} the record's", rec.frame));
+                                self.zstats.note(format!(
+                                    "frame {}: list {list}'s weights {mine:08x?} here, {w:08x?} the record's",
+                                    rec.frame
+                                ));
                             }
                         }
                     }
@@ -4712,7 +5177,10 @@ impl Mission {
         let Some((_, _, callers)) = &rec.zp else { return };
         let zp = self.zp_others(callers);
         let zc = self.zp_others(&rec.zc);
-        self.zp_b = zp.iter().map(|(k, v)| (k.clone(), v.saturating_sub(zc.get(k).copied().unwrap_or(0)))).collect();
+        self.zp_b = zp
+            .iter()
+            .map(|(k, v)| (k.clone(), v.saturating_sub(zc.get(k).copied().unwrap_or(0))))
+            .collect();
         self.zp_pending.clear();
         self.jb_pending = 0;
     }
@@ -4738,13 +5206,22 @@ impl Mission {
         if rec.zr.is_some() {
             let zc = self.zp_others(&rec.zc);
             let mut nb = BTreeMap::new();
-            let keys: std::collections::BTreeSet<String> = zp.keys().chain(zc.keys()).chain(self.zp_b.keys()).chain(self.zp_pending.keys()).cloned().collect();
+            let keys: std::collections::BTreeSet<String> = zp
+                .keys()
+                .chain(zc.keys())
+                .chain(self.zp_b.keys())
+                .chain(self.zp_pending.keys())
+                .cloned()
+                .collect();
             for k in keys {
                 let g = |m: &BTreeMap<String, u64>| m.get(&k).copied().unwrap_or(0) as i64;
                 let ac = g(&zc) - g(&self.zp_b) - g(&self.zp_pending);
                 let bc = g(&zp) - ac;
                 if ac < 0 || bc < 0 {
-                    bad.push(format!("frame {}: {k}: {ac} draws before the wind, {bc} after the overlay", rec.frame));
+                    bad.push(format!(
+                        "frame {}: {k}: {ac} draws before the wind, {bc} after the overlay",
+                        rec.frame
+                    ));
                 }
                 a += ac.max(0) as u64;
                 b += bc.max(0) as u64;
@@ -4769,7 +5246,11 @@ impl Mission {
         // the jukebox's ticks since the last particle tick (frames without one -- a stretch the
         // scheduler skips -- hand theirs on)
         let jb = std::mem::take(&mut self.jb_pending);
-        let jb_rec: u64 = callers.iter().filter(|(a, _)| self.zn.get(a).is_some_and(|n| n.starts_with("_ZN11CSndJukebox"))).map(|x| x.1).sum();
+        let jb_rec: u64 = callers
+            .iter()
+            .filter(|(a, _)| self.zn.get(a).is_some_and(|n| n.starts_with("_ZN11CSndJukebox")))
+            .map(|x| x.1)
+            .sum();
         if jb == jb_rec {
             self.zstats.jb_window.0 += 1;
         } else {
@@ -4804,7 +5285,10 @@ impl Mission {
             let (db, ndb, ob, fb) = ai.window(mid, zd);
             if nda > a || ndb > b {
                 self.zstats.ai_split_bad += 1;
-                self.zstats.note(format!("frame {}: the AI's draws {nda} + {ndb}, the census's others {a} + {b}", rec.frame));
+                self.zstats.note(format!(
+                    "frame {}: the AI's draws {nda} + {ndb}, the census's others {a} + {b}",
+                    rec.frame
+                ));
             }
             a = (a as i64 + da).max(0) as u64;
             b = (b as i64 + db).max(0) as u64;
@@ -4840,7 +5324,10 @@ impl Mission {
             } else {
                 self.zstats.zr.1 += 1;
                 self.pstats.zr.1 += 1;
-                self.zstats.note(format!("frame {}: the overlay at draw {} here, {d} in the record", rec.frame, r.draws));
+                self.zstats.note(format!(
+                    "frame {}: the overlay at draw {} here, {d} in the record",
+                    rec.frame, r.draws
+                ));
                 r = crate::particles::Rand { state: st, draws: d };
             }
             r.state = crate::tick::lcg_jump(r.state, px);
@@ -4852,7 +5339,10 @@ impl Mission {
             self.zstats.zp.0 += 1;
         } else {
             self.zstats.zp.1 += 1;
-            self.zstats.note(format!("frame {}: the particle tick at draw {} here, {zd} in the record", rec.frame, r.draws));
+            self.zstats.note(format!(
+                "frame {}: the particle tick at draw {} here, {zd} in the record",
+                rec.frame, r.draws
+            ));
             r = crate::particles::Rand { state: zst, draws: zd };
         }
         self.ps.rand = r;
@@ -4887,7 +5377,10 @@ impl Mission {
         // lane M16: whether the record's [rand] lines carry their callers' callers (the port's frame
         // walk: rec24a's build answers 0 past the first return address on 105,385 of its 105,615
         // lines) -- the sound-group picks' split needs them
-        let (n, with) = rec.iter().flat_map(|f| f.rand.iter()).fold((0usize, 0usize), |a, r| (a.0 + 1, a.1 + usize::from(r[1] != 0)));
+        let (n, with) = rec
+            .iter()
+            .flat_map(|f| f.rand.iter())
+            .fold((0usize, 0usize), |a, r| (a.0 + 1, a.1 + usize::from(r[1] != 0)));
         self.rand_callers = n == 0 || 2 * with > n;
         // lane M17: PLAYER_INDOORS is computed only on a record with the player's altitude lines
         // (PLAT_SIM_TRACE=1: `[sim] a`-`e`); on one without, fed
@@ -4939,7 +5432,10 @@ impl Mission {
         // a negative control)
         let early = std::env::var("MZ_NC").is_ok_and(|v| v == "hwearly");
         let hw_after = rec.hw.iter().filter(|h| h.after_pt && !early).cloned().collect::<Vec<_>>();
-        let hw_now: Vec<HwLine> = std::mem::take(&mut self.hw_pending).into_iter().chain(rec.hw.iter().filter(|h| !h.after_pt || early).cloned()).collect();
+        let hw_now: Vec<HwLine> = std::mem::take(&mut self.hw_pending)
+            .into_iter()
+            .chain(rec.hw.iter().filter(|h| !h.after_pt || early).cloned())
+            .collect();
         for h in &hw_now {
             self.seal_mat.insert(h.seal.clone(), h.matrix);
         }
@@ -4959,18 +5455,29 @@ impl Mission {
             // a sound group's pick in the window (CSndGroup::PickSound): the vocal queue's, after the
             // jukebox in the sound task, or an AI's sound before it -- the census's caller is the same,
             // so the jukebox's place in such a window is the record's (fed, counted)
-            let picks = rec.zp.as_ref().is_some_and(|(_, _, c)| c.iter().any(|(a, n)| *n > 0 && self.zn.get(a).is_some_and(|x| x.starts_with("_ZN9CSndGroup"))));
+            let picks = rec.zp.as_ref().is_some_and(|(_, _, c)| {
+                c.iter()
+                    .any(|(a, n)| *n > 0 && self.zn.get(a).is_some_and(|x| x.starts_with("_ZN9CSndGroup")))
+            });
             // lane M13: the picks split by their callers (`[rand]`'s return addresses): the vocal
             // queue's (CSndVocalQueueEntry::Play) come after the jukebox in the sound task -- taken
             // off the draws before it; the rest (an AI's sound) before it. Counts by caller fed,
             // as every other caller's (MZ_NC=pickall: every pick before the jukebox)
             let split = !rec.rand.is_empty() && self.rand_callers;
-            let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") { self.vocal_picks(rec) } else { 0 };
+            let vq = if picks && split && !std::env::var("MZ_NC").is_ok_and(|v| v == "pickall") {
+                self.vocal_picks(rec)
+            } else {
+                0
+            };
             // lane M13: and the walk's draws in tasks after CSnd::PostTick's (an anim of priority 15:
             // a muzzle flash's RANDOM_WEIGHTs) come after the jukebox
             let late = std::mem::take(&mut self.after_jb);
             self.zstats.jb_walk_after += late;
-            let a = if chain && (!picks || split) { self.zp_split(rec).map(|x| x.0.saturating_sub(vq + late)) } else { None };
+            let a = if chain && (!picks || split) {
+                self.zp_split(rec).map(|x| x.0.saturating_sub(vq + late))
+            } else {
+                None
+            };
             if picks && split {
                 self.zstats.jb_picks_split += 1;
                 self.zstats.jb_vocal += vq;
@@ -5013,110 +5520,124 @@ impl Mission {
         if rec.zp.is_some() && !rec_rand && self.rand_chain && !self.zn.is_empty() {
             self.zp_window(rec);
         } else {
-        let start = match rec.zr {
-            Some((zd, zst, _)) => {
-                // the callers this path computes, by the record's names ([ms] Zn): the overlay, the
-                // wind, the particles' (a record without the names: the stream set at each overlay)
-                let computed = |a: &u32| self.zn.get(a).is_some_and(|n| zc_computed(n) && !n.starts_with("_ZN11CSndJukebox"));
-                let others: u64 = rec.zc.iter().filter(|x| !computed(&x.0)).map(|x| x.1).sum::<u64>().saturating_sub(std::mem::take(&mut self.others_after_overlay));
-                if !rec_rand && self.rand_chain && !self.zn.is_empty() {
-                    let d = self.ps.rand.draws + others;
-                    self.pstats.others_fed += others;
-                    Some((d, crate::tick::lcg_jump(self.ps.rand.state, others)))
-                } else {
-                    let n = 3 * ticks + back;
-                    // lane M16: the first overlay before any quiet draw -- the stream there the seed's
-                    // (computed from the RTC) stepped by the record's count; the record's where not
-                    let seeded = match (rec.zr_abs, rec.seed_at, self.seed) {
-                        (Some(za), Some((sc, sv)), Some(seed)) if !rec_rand => {
-                            let st = crate::tick::lcg_jump(seed, za - sc);
-                            if seed == u64::from(sv) {
-                                self.stats.seed_eq.0 += 1;
-                            } else {
-                                self.stats.seed_eq.1 += 1;
-                            }
-                            if (za, st) == (zd, zst) {
-                                self.pstats.rand_seeded += 1;
-                                Some((za - n, crate::tick::lcg_jump(st, n.wrapping_neg())))
-                            } else {
-                                self.pstats.note(format!("frame {}: the seed's stream at the first overlay: draw {za} state {st:016x}, the record's {zd} {zst:016x}", rec.frame));
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    seeded.or_else(|| {
-                        self.pstats.rand_fed += 1;
-                        Some((zd - n, crate::tick::lcg_jump(zst, n.wrapping_neg())))
-                    })
-                }
-            }
-            None => rec.pt.first().map(|f| {
-                // a paused stretch's particle tick: the record's place (the AI's and the jukebox's
-                // draws of the stretch are not split by frame)
-                self.pstats.rand_fed += 1;
-                self.rand_chain = false;
-                let n = 3 * ticks + back;
-                let st = crate::tick::lcg_jump(self.ps.rand.state, f.d0.wrapping_sub(self.ps.rand.draws));
-                (f.d0 - n, crate::tick::lcg_jump(st, n.wrapping_neg()))
-            }),
-        };
-        if let Some((d, st)) = start {
-            let dts = std::mem::take(&mut self.wind_dt);
-            let mut r = crate::particles::Rand { state: st, draws: d };
-            if self.ps.wind_known {
-                if dts.len() > 1 {
-                    self.pstats.note(format!("frame {}: {} wind ticks placed before draw {}", rec.frame, dts.len(), d + 3 * dts.len() as u64));
-                }
-                for dt in dts {
-                    if let Err(e) = self.ps.wind.tick(dt, &mut r) {
-                        self.pstats.note(format!("frame {}: the wind refused: {e}", rec.frame));
-                        self.ps.wind_known = false;
-                    }
-                }
-            } else {
-                for _ in 0..3 * dts.len() {
-                    r.next();
-                }
-            }
-            match rec.zr {
-                Some((zd, zst, px)) => {
-                    // the overlay's draws (CPipe::RandomizeOverlay: one per pixel)
-                    if r.draws == zd && r.state == zst {
-                        self.pstats.zr.0 += 1;
+            let start = match rec.zr {
+                Some((zd, zst, _)) => {
+                    // the callers this path computes, by the record's names ([ms] Zn): the overlay, the
+                    // wind, the particles' (a record without the names: the stream set at each overlay)
+                    let computed = |a: &u32| self.zn.get(a).is_some_and(|n| zc_computed(n) && !n.starts_with("_ZN11CSndJukebox"));
+                    let others: u64 = rec
+                        .zc
+                        .iter()
+                        .filter(|x| !computed(&x.0))
+                        .map(|x| x.1)
+                        .sum::<u64>()
+                        .saturating_sub(std::mem::take(&mut self.others_after_overlay));
+                    if !rec_rand && self.rand_chain && !self.zn.is_empty() {
+                        let d = self.ps.rand.draws + others;
+                        self.pstats.others_fed += others;
+                        Some((d, crate::tick::lcg_jump(self.ps.rand.state, others)))
                     } else {
-                        self.pstats.zr.1 += 1;
-                        self.pstats.note(format!("frame {}: {} draws here at the overlay, {zd} in the record", rec.frame, r.draws));
-                        r = crate::particles::Rand { state: zst, draws: zd };
+                        let n = 3 * ticks + back;
+                        // lane M16: the first overlay before any quiet draw -- the stream there the seed's
+                        // (computed from the RTC) stepped by the record's count; the record's where not
+                        let seeded = match (rec.zr_abs, rec.seed_at, self.seed) {
+                            (Some(za), Some((sc, sv)), Some(seed)) if !rec_rand => {
+                                let st = crate::tick::lcg_jump(seed, za - sc);
+                                if seed == u64::from(sv) {
+                                    self.stats.seed_eq.0 += 1;
+                                } else {
+                                    self.stats.seed_eq.1 += 1;
+                                }
+                                if (za, st) == (zd, zst) {
+                                    self.pstats.rand_seeded += 1;
+                                    Some((za - n, crate::tick::lcg_jump(st, n.wrapping_neg())))
+                                } else {
+                                    self.pstats.note(format!("frame {}: the seed's stream at the first overlay: draw {za} state {st:016x}, the record's {zd} {zst:016x}", rec.frame));
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        seeded.or_else(|| {
+                            self.pstats.rand_fed += 1;
+                            Some((zd - n, crate::tick::lcg_jump(zst, n.wrapping_neg())))
+                        })
                     }
-                    self.rand_chain = true;
-                    r.state = crate::tick::lcg_jump(r.state, px);
-                    r.draws += px;
-                    // others' draws between the overlay and the particle tick (an AI's: Zc lumps
-                    // them with the next window's) -- fed, and taken off the next window's
-                    if let Some(f) = rec.pt.first() {
-                        if f.d0 > r.draws && !rec_rand {
-                            let gap = f.d0 - r.draws;
-                            self.others_after_overlay = gap;
-                            self.pstats.others_fed += gap;
-                            r.state = crate::tick::lcg_jump(r.state, gap);
-                            r.draws += gap;
+                }
+                None => rec.pt.first().map(|f| {
+                    // a paused stretch's particle tick: the record's place (the AI's and the jukebox's
+                    // draws of the stretch are not split by frame)
+                    self.pstats.rand_fed += 1;
+                    self.rand_chain = false;
+                    let n = 3 * ticks + back;
+                    let st = crate::tick::lcg_jump(self.ps.rand.state, f.d0.wrapping_sub(self.ps.rand.draws));
+                    (f.d0 - n, crate::tick::lcg_jump(st, n.wrapping_neg()))
+                }),
+            };
+            if let Some((d, st)) = start {
+                let dts = std::mem::take(&mut self.wind_dt);
+                let mut r = crate::particles::Rand { state: st, draws: d };
+                if self.ps.wind_known {
+                    if dts.len() > 1 {
+                        self.pstats.note(format!(
+                            "frame {}: {} wind ticks placed before draw {}",
+                            rec.frame,
+                            dts.len(),
+                            d + 3 * dts.len() as u64
+                        ));
+                    }
+                    for dt in dts {
+                        if let Err(e) = self.ps.wind.tick(dt, &mut r) {
+                            self.pstats.note(format!("frame {}: the wind refused: {e}", rec.frame));
+                            self.ps.wind_known = false;
                         }
                     }
-                    self.ps.rand = r;
+                } else {
+                    for _ in 0..3 * dts.len() {
+                        r.next();
+                    }
                 }
-                None => self.ps.rand = r,
+                match rec.zr {
+                    Some((zd, zst, px)) => {
+                        // the overlay's draws (CPipe::RandomizeOverlay: one per pixel)
+                        if r.draws == zd && r.state == zst {
+                            self.pstats.zr.0 += 1;
+                        } else {
+                            self.pstats.zr.1 += 1;
+                            self.pstats.note(format!(
+                                "frame {}: {} draws here at the overlay, {zd} in the record",
+                                rec.frame, r.draws
+                            ));
+                            r = crate::particles::Rand { state: zst, draws: zd };
+                        }
+                        self.rand_chain = true;
+                        r.state = crate::tick::lcg_jump(r.state, px);
+                        r.draws += px;
+                        // others' draws between the overlay and the particle tick (an AI's: Zc lumps
+                        // them with the next window's) -- fed, and taken off the next window's
+                        if let Some(f) = rec.pt.first() {
+                            if f.d0 > r.draws && !rec_rand {
+                                let gap = f.d0 - r.draws;
+                                self.others_after_overlay = gap;
+                                self.pstats.others_fed += gap;
+                                r.state = crate::tick::lcg_jump(r.state, gap);
+                                r.draws += gap;
+                            }
+                        }
+                        self.ps.rand = r;
+                    }
+                    None => self.ps.rand = r,
+                }
             }
-        }
-        // the frame's particle tick: with [ms] Zp the stream is the record's there (the first
-        // frame's B draws: the walk's before the tick)
-        if let (Some((d, st, _)), false) = (&rec.zp, self.zn.is_empty()) {
-            if self.ps.rand.draws != *d || self.ps.rand.state != *st {
-                self.pstats.rand_fed += 1;
-                self.ps.rand = crate::particles::Rand { state: *st, draws: *d };
+            // the frame's particle tick: with [ms] Zp the stream is the record's there (the first
+            // frame's B draws: the walk's before the tick)
+            if let (Some((d, st, _)), false) = (&rec.zp, self.zn.is_empty()) {
+                if self.ps.rand.draws != *d || self.ps.rand.state != *st {
+                    self.pstats.rand_fed += 1;
+                    self.ps.rand = crate::particles::Rand { state: *st, draws: *d };
+                }
+                self.zp_start(rec);
             }
-            self.zp_start(rec);
-        }
         }
         // Particle::Render
         match self.ps.render(campos, &mut |_| None) {
@@ -5128,13 +5649,22 @@ impl Mission {
                 self.drawn = Some((rec.frame, self.ps.drawn(&el)));
                 let mut ok = el.len() == rec.pe.len();
                 if !ok {
-                    self.pstats.note(format!("frame {}: {} particles buffered here, {} in the record", rec.frame, el.len(), rec.pe.len()));
+                    self.pstats.note(format!(
+                        "frame {}: {} particles buffered here, {} in the record",
+                        rec.frame,
+                        el.len(),
+                        rec.pe.len()
+                    ));
                 }
                 for (i, (e, r)) in el.iter().zip(&rec.pe).enumerate() {
                     // lane M13: a rotated instance's angle the heap left (a slot new to the pool):
                     // the record's at its first draw (fed, counted; MZ_NC=angle0: taken as 0)
                     if ok && self.ps.sources[e.source].byte(off::DRAW_TYPE) == 1 && r.0 == 1 && self.ps.insts[e.inst].m10[0].is_none() {
-                        let w = if std::env::var("MZ_NC").is_ok_and(|v| v == "angle0") { 0 } else { r.3.get(6).copied().unwrap_or(0) };
+                        let w = if std::env::var("MZ_NC").is_ok_and(|v| v == "angle0") {
+                            0
+                        } else {
+                            r.3.get(6).copied().unwrap_or(0)
+                        };
                         self.ps.insts[e.inst].m10[0] = Some(w);
                         self.pstats.angle_fed += 1;
                     }
@@ -5156,10 +5686,8 @@ impl Mission {
                     for k in 0..4 {
                         mine.push((k < 3).then(|| it.pos[k].to_bits()));
                     }
-                    let eq = ty == r.0
-                        && src.i(off::TINT) == r.1
-                        && tex == r.2
-                        && mine.iter().zip(&r.3).all(|(a, b)| a.is_none_or(|a| a == *b));
+                    let eq =
+                        ty == r.0 && src.i(off::TINT) == r.1 && tex == r.2 && mine.iter().zip(&r.3).all(|(a, b)| a.is_none_or(|a| a == *b));
                     if eq {
                         self.pstats.elems.0 += 1;
                     } else {
@@ -5209,13 +5737,17 @@ impl Mission {
         let theirs: Vec<Option<usize>> = rec.pt.iter().map(|l| ptr_of.get(&l.ptr).copied()).collect();
         if theirs.iter().map(|x| x.unwrap_or(usize::MAX)).collect::<Vec<_>>() != order {
             self.pstats.list_bad += 1;
-            self.pstats.note(format!("frame {}: the source list {order:?} here, the record's {theirs:?}", rec.frame));
+            self.pstats.note(format!(
+                "frame {}: the source list {order:?} here, the record's {theirs:?}",
+                rec.frame
+            ));
         }
         for (l, s) in rec.pt.iter().zip(theirs) {
             let Some(s) = s else { continue };
             // the game's code stopped the source's anim after the walk (a SEAL out of the water:
             // its ripple's StopRipple), before this tick: the shut-off fed
-            if l.before.get(75).is_some_and(|w| w & 0xFF != 0) && self.ps.sources[s].byte(off::SHUTTING_OFF) == 0 && self.ps.live_source(s) {
+            if l.before.get(75).is_some_and(|w| w & 0xFF != 0) && self.ps.sources[s].byte(off::SHUTTING_OFF) == 0 && self.ps.live_source(s)
+            {
                 self.ps.shut_off(s);
                 self.pstats.shut_fed += 1;
             }
@@ -5225,12 +5757,23 @@ impl Mission {
             } else {
                 self.pstats.before.1 += 1;
                 let src = &self.ps.sources[s];
-                let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", src.w[o / 4], l.before[o / 4])).collect();
-                self.pstats.note(format!("frame {}: source {s} ({:x}) before its tick: {}", rec.frame, l.ptr, pairs.join(" ")));
+                let pairs: Vec<String> = d
+                    .iter()
+                    .map(|&o| format!("{o:x}:{:08x}/{:08x}", src.w[o / 4], l.before[o / 4]))
+                    .collect();
+                self.pstats.note(format!(
+                    "frame {}: source {s} ({:x}) before its tick: {}",
+                    rec.frame,
+                    l.ptr,
+                    pairs.join(" ")
+                ));
             }
             if self.ps.rand.draws != l.d0 {
                 self.pstats.draws.1 += 1;
-                self.pstats.note(format!("frame {}: source {s}: {} draws here before its tick, {} in the record", rec.frame, self.ps.rand.draws, l.d0));
+                self.pstats.note(format!(
+                    "frame {}: source {s}: {} draws here before its tick, {} in the record",
+                    rec.frame, self.ps.rand.draws, l.d0
+                ));
                 self.ps.rand.state = crate::tick::lcg_jump(self.ps.rand.state, l.d0.wrapping_sub(self.ps.rand.draws));
                 self.ps.rand.draws = l.d0;
             }
@@ -5238,7 +5781,9 @@ impl Mission {
             let node = self.ps.sources[s].node;
             if let Some(n) = node {
                 if let Some(Place::Named(k)) = self.nodes.places.get(n).cloned() {
-                    if k.starts_with(b"#seal") && let Some(seal) = self.seal_args.get(&k) {
+                    if k.starts_with(b"#seal")
+                        && let Some(seal) = self.seal_args.get(&k)
+                    {
                         // the SEAL's ripple node as its last HandleWater left it (`[ms] Hw`: fed)
                         match self.seal_mat.get(seal) {
                             Some(m) => {
@@ -5265,7 +5810,11 @@ impl Mission {
                                         if got == want {
                                             break;
                                         }
-                                        t = if got < want { f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { 1 } else { u32::MAX })) } else { f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { u32::MAX } else { 1 })) };
+                                        t = if got < want {
+                                            f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { 1 } else { u32::MAX }))
+                                        } else {
+                                            f32::from_bits(t.to_bits().wrapping_add(if t >= 0.0 { u32::MAX } else { 1 }))
+                                        };
                                     }
                                     m[12 + c] = t;
                                 }
@@ -5297,7 +5846,11 @@ impl Mission {
                             if self.pstats.node_bad <= 5 {
                                 let here: Vec<u32> = w.map(|w| w.iter().map(|x| x.to_bits()).collect()).unwrap_or_default();
                                 let there: Vec<u32> = m.iter().map(|x| x.to_bits()).collect();
-                                self.pstats.note(format!("frame {}: source {s}'s node {:?} here {here:08x?}, the record's {there:08x?}", rec.frame, self.nodes.places.get(n)));
+                                self.pstats.note(format!(
+                                    "frame {}: source {s}'s node {:?} here {here:08x?}, the record's {there:08x?}",
+                                    rec.frame,
+                                    self.nodes.places.get(n)
+                                ));
                             }
                         }
                     },
@@ -5308,7 +5861,8 @@ impl Mission {
             match self.ps.source_tick(s, dt, mtw) {
                 Err(e) => {
                     self.pstats.refused += 1;
-                    self.pstats.note(format!("frame {}: source {s} ({:x}) refused: {e}", rec.frame, l.ptr));
+                    self.pstats
+                        .note(format!("frame {}: source {s} ({:x}) refused: {e}", rec.frame, l.ptr));
                     self.resync(s, l);
                 }
                 Ok(()) => {
@@ -5317,7 +5871,10 @@ impl Mission {
                             self.pstats.draws.0 += 1;
                         } else {
                             self.pstats.draws.1 += 1;
-                            self.pstats.note(format!("frame {}: source {s} ({:x}): {} draws here after its tick, {} in the record", rec.frame, l.ptr, self.ps.rand.draws, d1));
+                            self.pstats.note(format!(
+                                "frame {}: source {s} ({:x}): {} draws here after its tick, {} in the record",
+                                rec.frame, l.ptr, self.ps.rand.draws, d1
+                            ));
                         }
                     }
                     if let Some(a) = &l.after {
@@ -5328,7 +5885,12 @@ impl Mission {
                             self.pstats.after.1 += 1;
                             let src = &self.ps.sources[s];
                             let pairs: Vec<String> = d.iter().map(|&o| format!("{o:x}:{:08x}/{:08x}", src.w[o / 4], a[o / 4])).collect();
-                            self.pstats.note(format!("frame {}: source {s} ({:x}) after its tick: {}", rec.frame, l.ptr, pairs.join(" ")));
+                            self.pstats.note(format!(
+                                "frame {}: source {s} ({:x}) after its tick: {}",
+                                rec.frame,
+                                l.ptr,
+                                pairs.join(" ")
+                            ));
                             self.resync(s, l);
                         }
                     } else if !shutting {
@@ -5378,7 +5940,14 @@ pub fn compare_instances_in(tree: &Node, detached: &std::collections::BTreeSet<u
         let nth = seen.entry(want[0].1.as_str()).or_default();
         let at = *nth;
         *nth += 1;
-        let Some(n) = tree.children.iter().enumerate().filter(|(i, c)| !detached.contains(i) && c.name == want[0].1.as_bytes()).map(|x| x.1).nth(at) else {
+        let Some(n) = tree
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| !detached.contains(i) && c.name == want[0].1.as_bytes())
+            .map(|x| x.1)
+            .nth(at)
+        else {
             bad.push(format!("{}: not made here", want[0].1));
             continue;
         };

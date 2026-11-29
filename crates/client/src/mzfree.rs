@@ -23,9 +23,40 @@ use ui::exec::{Arg, Zanim};
 /// `CSealCtrlAi::RegisterCommands`' names in its order: the ai set's ids from 0x201 (AddCmd: the set in the high
 /// byte, the place in the low). rec24a's `[fe] C` names agree for every id it ran (lane pworld2's check).
 pub const AI_CMDS: [&str; 34] = [
-    "COMM", "CREATE", "DEBUG", "DRAIN", "EVENT", "FIREMODE", "FIREWEAPON", "GOTO", "GROUP", "HOLD", "INSTATE", "INVIEW", "LOOKAT", "MACRO", "MAP",
-    "MOVE", "PAINT", "PARAM", "PURSUE", "ANIMATE", "INRANGE", "INREGION", "SELECT", "SETMODE", "SETANIMSET", "SIGNAL", "SOUND", "STANCE", "STATE",
-    "STOPALL", "TEAM", "TURRET", "VALVE", "WAIT",
+    "COMM",
+    "CREATE",
+    "DEBUG",
+    "DRAIN",
+    "EVENT",
+    "FIREMODE",
+    "FIREWEAPON",
+    "GOTO",
+    "GROUP",
+    "HOLD",
+    "INSTATE",
+    "INVIEW",
+    "LOOKAT",
+    "MACRO",
+    "MAP",
+    "MOVE",
+    "PAINT",
+    "PARAM",
+    "PURSUE",
+    "ANIMATE",
+    "INRANGE",
+    "INREGION",
+    "SELECT",
+    "SETMODE",
+    "SETANIMSET",
+    "SIGNAL",
+    "SOUND",
+    "STANCE",
+    "STATE",
+    "STOPALL",
+    "TEAM",
+    "TURRET",
+    "VALVE",
+    "WAIT",
 ];
 
 /// Lane pworld5: the core set's ids past the core's own table (`ui::zanim::cmd_name`) -- the systems' AddCmd calls in
@@ -61,7 +92,9 @@ pub const REGISTERED: [(u16, &str); 22] = [
 
 /// An AI command's name by id (`None`: not the ai set's).
 pub fn ai_cmd(ty: u16) -> Option<&'static str> {
-    (ty >> 8 == 2 && ty & 0xFF != 0).then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied()).flatten()
+    (ty >> 8 == 2 && ty & 0xFF != 0)
+        .then(|| AI_CMDS.get((ty & 0xFF) as usize - 1).copied())
+        .flatten()
 }
 
 /// A SEAL as the walk's census sees it (it stands where the mission's start put it: nothing moves it yet).
@@ -124,7 +157,8 @@ impl Mpeg {
         let was = self.alt;
         self.alt = !was;
         if !was {
-            self.films.push(film.map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default());
+            self.films
+                .push(film.map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default());
             self.calls.0 += 1;
         } else {
             self.calls.1 += 1;
@@ -207,7 +241,11 @@ impl WeaponLens {
         if !kit.on || kit.weapons.len() != kit.items.len() {
             return None;
         }
-        Some(WeaponLens { thermal: kit.weapons.iter().flatten().any(|w| w.id == 195), night, scoped })
+        Some(WeaponLens {
+            thermal: kit.weapons.iter().flatten().any(|w| w.id == 195),
+            night,
+            scoped,
+        })
     }
 }
 
@@ -298,7 +336,9 @@ impl LensFx {
             // lane pworld10: ZOOMSTATE_WEAPONDEF1-8 -- HasThermal(0) the thermal's; else the night mission or a scoped
             // mission's starlight the starlight scope's (Apply_LensEffects only without LensFxOn); else the scope's
             5..=12 => {
-                let w = self.weapon.ok_or_else(|| format!("HandleNewZoom: a weapon's zoom state {state}: the kit's thermal, the night, the overrides not given"))?;
+                let w = self.weapon.ok_or_else(|| {
+                    format!("HandleNewZoom: a weapon's zoom state {state}: the kit's thermal, the night, the overrides not given")
+                })?;
                 if w.thermal {
                     2
                 } else if w.night || w.scoped {
@@ -306,7 +346,9 @@ impl LensFx {
                         return Err("HandleNewZoom: a mission's weapon_overrides (the starlight by the item's class, CZWeapon::IsPrimary/IsSecondary) not written".into());
                     }
                     if !self.on {
-                        return Err("HandleNewZoom: the starlight scope's Apply_LensEffects without LensFxOn (the kit's) not written".into());
+                        return Err(
+                            "HandleNewZoom: the starlight scope's Apply_LensEffects without LensFxOn (the kit's) not written".into(),
+                        );
                     }
                     4
                 } else {
@@ -515,7 +557,9 @@ impl sim::starget::Host for TargetHost<'_> {
         Ok(self.maps.ok_or("the AI maps")?.location(pos).is_some())
     }
     fn m718(&self) -> Result<f32, String> {
-        self.v.m718.ok_or_else(|| "m_718: func_00572240's take (a round hit the AI) not carried".into())
+        self.v
+            .m718
+            .ok_or_else(|| "m_718: func_00572240's take (a round hit the AI) not carried".into())
     }
     /// lane ai23: func_005F0B30 / func_005F0990 (ai, pos, 5, 2, 2): func_005F0CD0's cell, then the plan pushed on the
     /// target's own stack (empty: CanPush's mask all ones) with the hide planner
@@ -524,7 +568,9 @@ impl sim::starget::Host for TargetHost<'_> {
         let maps = self.maps.ok_or("the AI maps")?;
         let here = self.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
         let sp = self.seal_pos.ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
-        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(false) };
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else {
+            return Ok(false);
+        };
         let mut plan = sim::splan::Plan::begin(None)?;
         sim::splan::hide_plan(c, maps, &mut plan, cell, hide, 5, 2, 2);
         self.pushed = Some(plan);
@@ -534,7 +580,8 @@ impl sim::starget::Host for TargetHost<'_> {
         Ok(())
     }
     fn path_free(&mut self) -> Result<bool, String> {
-        self.route_free.ok_or_else(|| "func_005629B0: the controller's path words not made".into())
+        self.route_free
+            .ok_or_else(|| "func_005629B0: the controller's path words not made".into())
     }
 }
 
@@ -733,7 +780,11 @@ impl sim::shotat::Host for ShotTickHost<'_> {
         if sound != 72 || event != 0 {
             return Err(format!("PlayAiSound({sound}, {chance}, {event}): not the reaction's"));
         }
-        let ok = if chance < 1.0 { 4.656_613e-10f32 * (self.rand)() as f32 <= chance } else { true };
+        let ok = if chance < 1.0 {
+            4.656_613e-10f32 * (self.rand)() as f32 <= chance
+        } else {
+            true
+        };
         if ok && !self.navy {
             self.fx.push(ShotFx::Voice);
         }
@@ -771,8 +822,14 @@ impl sim::shotat::Host for ShotTickHost<'_> {
         {
             self.fx.push(ShotFx::Event10(p));
         }
-        let who = sim::aware::Who { asleep15: false, alive: true };
-        self.k.aware.set_band(who, aware, time, self.navy, self.delay).map_err(|e| e.to_string())
+        let who = sim::aware::Who {
+            asleep15: false,
+            alive: true,
+        };
+        self.k
+            .aware
+            .set_band(who, aware, time, self.navy, self.delay)
+            .map_err(|e| e.to_string())
     }
     fn set_look_pos(&mut self, mode: u8, pos: [f32; 3]) -> Result<bool, String> {
         let at = self.body.as_ref().map(|b| b.pos).ok_or("SetLookPosW: the SEAL's place (no body)")?;
@@ -797,7 +854,11 @@ impl sim::shotat::Host for ShotTickHost<'_> {
     /// CSealCtrlAi::ChangeStanceDelayed (OVL2 0x563050) on the controller's words
     fn change_stance_delayed(&mut self, from: i32, to: i32, delay: f32) -> Result<(), String> {
         if self.fo.stance == from || self.fo.asked == from {
-            let d = if delay == -1.0 { 0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32) } else { delay };
+            let d = if delay == -1.0 {
+                0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32)
+            } else {
+                delay
+            };
             self.fo.asked = to;
             self.fo.m280 = d;
         }
@@ -806,7 +867,11 @@ impl sim::shotat::Host for ShotTickHost<'_> {
     /// CSealCtrlAi::SetStanceDelayed (OVL2) on the controller's words
     fn set_stance_delayed(&mut self, stance: i32, delay: f32) -> Result<(), String> {
         if stance != self.fo.asked {
-            let d = if delay == -1.0 { 0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32) } else { delay };
+            let d = if delay == -1.0 {
+                0.25 + (1.2f32 - 0.25) * (4.656_613e-10f32 * (self.rand)() as f32)
+            } else {
+                delay
+            };
             self.fo.asked = stance;
             self.fo.m280 = d;
         }
@@ -821,8 +886,14 @@ impl sim::shotat::Host for ShotTickHost<'_> {
         let (c, _) = self.plan_c.ok_or("the planners' tunings (OVL2) not read")?;
         let maps = self.maps.ok_or("the AI maps")?;
         let here = self.fo.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
-        let sp = self.body.as_ref().map(|b| b.pos).ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
-        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(()) };
+        let sp = self
+            .body
+            .as_ref()
+            .map(|b| b.pos)
+            .ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else {
+            return Ok(());
+        };
         let mut plan = sim::splan::Plan::begin(None)?;
         sim::splan::hide_plan(c, maps, &mut plan, cell, true, 5, 3, 4);
         self.pushed = Some(plan);
@@ -909,7 +980,9 @@ impl sim::sreload::Host for ReloadHost<'_> {
         let maps = self.maps.ok_or("the AI maps")?;
         let here = self.fo.here.ok_or("func_005F0CD0: the SEAL's m_mapLocValid never found")?;
         let sp = self.seal_pos.ok_or("func_005F0CD0: the SEAL's m_posW (its body not ticked)")?;
-        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else { return Ok(false) };
+        let Some(cell) = sim::splan::cell_for(c, maps, here, sp, pos)? else {
+            return Ok(false);
+        };
         let mut plan = sim::splan::Plan::begin(None)?;
         sim::splan::hide_plan(c, maps, &mut plan, cell, true, 5, -1, -1);
         self.pushed = Some(plan);
@@ -991,7 +1064,12 @@ struct PursueHost<'a> {
 impl PursueHost<'_> {
     fn fo(&mut self) -> Result<&mut sim::followai::Follower, String> {
         if !self.follow.followers.contains_key(&self.i) {
-            let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the pursuit: the SEAL's body not ticked")?;
+            let pos = self
+                .follow
+                .bodies
+                .get(&self.i)
+                .map(|b| b.pos)
+                .ok_or("the pursuit: the SEAL's body not ticked")?;
             self.follow.followers.insert(self.i, sim::gotoai::mover(self.maps.location(pos)));
         }
         Ok(self.follow.followers.get_mut(&self.i).unwrap())
@@ -1009,19 +1087,27 @@ impl sim::pursue::Host for PursueHost<'_> {
         self.v.held
     }
     fn underfire(&self) -> Result<f32, String> {
-        self.v.m718.ok_or_else(|| "m_underfire: func_00572240's take (a round hit the AI) not carried".into())
+        self.v
+            .m718
+            .ok_or_else(|| "m_underfire: func_00572240's take (a round hit the AI) not carried".into())
     }
     fn target_pos(&self) -> Result<[f32; 3], String> {
         self.v.pos.ok_or_else(|| "the pursuit: the target's entity (none)".into())
     }
     fn search(&mut self, pos: [f32; 3], look: bool) -> Result<(Option<sim::aimap::Loc>, i32), String> {
-        let here = self.fo()?.here.ok_or("func_0055F7F0 / F940: the SEAL's m_mapLocValid never found")?;
+        let here = self
+            .fo()?
+            .here
+            .ok_or("func_0055F7F0 / F940: the SEAL's m_mapLocValid never found")?;
         Ok(sim::pursue::search(self.maps, here, pos, sim::pursue::SEARCH_RADIUS, look))
     }
     fn set_route(&mut self, cell: sim::aimap::Loc) -> Result<bool, String> {
         let occ = self.follow.occupied.clone();
         let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
-        let w = sim::aipath::World { maps: self.maps, occupied: &occupied };
+        let w = sim::aipath::World {
+            maps: self.maps,
+            occupied: &occupied,
+        };
         let plan = self.plan;
         let fo = self.fo()?;
         let ok = sim::gotoai::set_route(plan, &w, fo, &[cell], sim::gotoai::enemy_route_type(false))?;
@@ -1044,7 +1130,11 @@ impl sim::pursue::Host for PursueHost<'_> {
         Ok(())
     }
     fn stance(&self) -> Result<i32, String> {
-        self.follow.followers.get(&self.i).map(|f| f.stance).ok_or_else(|| "the controller's m_stance (no mover words)".into())
+        self.follow
+            .followers
+            .get(&self.i)
+            .map(|f| f.stance)
+            .ok_or_else(|| "the controller's m_stance (no mover words)".into())
     }
     fn set_stance(&mut self, stance: i32) -> Result<(), String> {
         // SetStance: m_stance_asked, m_280 0, DoSetStance (as TaskHost::ai_stance)
@@ -1087,12 +1177,18 @@ impl sim::pursue::Host for PursueHost<'_> {
     }
     /// (lane aibody12) the body's m_desiredStance as its last tick left it (the viewer's follow body)
     fn desired_stance(&self) -> Result<i32, String> {
-        self.follow.bodies.get(&self.i).and_then(|b| b.desired_stance).ok_or_else(|| "the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
+        self.follow
+            .bodies
+            .get(&self.i)
+            .and_then(|b| b.desired_stance)
+            .ok_or_else(|| "the SEAL's m_desiredStance (the body's, the viewer's) not handed to the pursuit".into())
     }
     // (lane ai25) steps 5-7's reads that are carried; the look (m_look_*), m_mapLocValid, the path's search limit
     // and status and func_0060A5B0's write are the trait's refusals
     fn last_pos(&self) -> Result<[f32; 3], String> {
-        self.v.last_pos.ok_or_else(|| "the own target's m_last_pos: no target held".to_string())
+        self.v
+            .last_pos
+            .ok_or_else(|| "the own target's m_last_pos: no target held".to_string())
     }
     fn location(&self, pos: [f32; 3]) -> Result<Option<sim::aimap::Loc>, String> {
         Ok(self.maps.location(pos))
@@ -1107,7 +1203,12 @@ impl sim::pursue::Host for PursueHost<'_> {
         let lk = self.lk.ok_or("the look's constants not read")?;
         let (look, op) = match call {
             C::PosW(l, pos) => {
-                let at = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("SetLookPosW: the SEAL's place (no body)")?;
+                let at = self
+                    .follow
+                    .bodies
+                    .get(&self.i)
+                    .map(|b| b.pos)
+                    .ok_or("SetLookPosW: the SEAL's place (no body)")?;
                 (l, LookOp::Pos { pos, at })
             }
             C::DirR(l, dir, exact) => (l, LookOp::DirR { dir, exact }),
@@ -1129,11 +1230,19 @@ impl sim::pursue::Host for PursueHost<'_> {
         r
     }
     fn look_mode(&self) -> Result<i32, String> {
-        self.k.look.map(|l| l.mode as i32).ok_or_else(|| "the AI's look (CSealCtrl's m_look_*) not carried".to_string())
+        self.k
+            .look
+            .map(|l| l.mode as i32)
+            .ok_or_else(|| "the AI's look (CSealCtrl's m_look_*) not carried".to_string())
     }
     fn same_cell(&self, cell: sim::aimap::Loc) -> Result<bool, String> {
         // SameCell (seal_ai.cpp's inline): x and y alike
-        let here = self.follow.followers.get(&self.i).and_then(|f| f.here).ok_or("the SEAL's m_mapLocValid never found")?;
+        let here = self
+            .follow
+            .followers
+            .get(&self.i)
+            .and_then(|f| f.here)
+            .ok_or("the SEAL's m_mapLocValid never found")?;
         Ok(cell.x == here.x && cell.y == here.y)
     }
     fn set_search_limit(&mut self, v: u32) -> Result<(), String> {
@@ -1142,8 +1251,16 @@ impl sim::pursue::Host for PursueHost<'_> {
     }
     fn path_status(&self) -> Result<i8, String> {
         // func_00562960: 0 in path states 1-3 or a held 4 (func_005629B0 false), else m_status
-        let fo = self.follow.followers.get(&self.i).ok_or("func_00562960: the SEAL's path words not made")?;
-        Ok(if sim::gotoai::path_free(&fo.path) { fo.path.status as i8 } else { 0 })
+        let fo = self
+            .follow
+            .followers
+            .get(&self.i)
+            .ok_or("func_00562960: the SEAL's path words not made")?;
+        Ok(if sim::gotoai::path_free(&fo.path) {
+            fo.path.status as i8
+        } else {
+            0
+        })
     }
     fn update_last_pos(&mut self) -> Result<(), String> {
         // func_0060A5B0: m_last_pos = the target entity's m_posW (none: nothing) -- the own target's words are the
@@ -1176,7 +1293,12 @@ struct RushHost<'a> {
 impl RushHost<'_> {
     fn fo(&mut self) -> Result<&mut sim::followai::Follower, String> {
         if !self.follow.followers.contains_key(&self.i) {
-            let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the rush: the SEAL's body not ticked")?;
+            let pos = self
+                .follow
+                .bodies
+                .get(&self.i)
+                .map(|b| b.pos)
+                .ok_or("the rush: the SEAL's body not ticked")?;
             self.follow.followers.insert(self.i, sim::gotoai::mover(self.maps.location(pos)));
         }
         Ok(self.follow.followers.get_mut(&self.i).unwrap())
@@ -1184,7 +1306,10 @@ impl RushHost<'_> {
     fn world_drop(&mut self) -> Result<(), String> {
         let occ = self.follow.occupied.clone();
         let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
-        let w = sim::aipath::World { maps: self.maps, occupied: &occupied };
+        let w = sim::aipath::World {
+            maps: self.maps,
+            occupied: &occupied,
+        };
         let maps = self.maps;
         let _ = maps;
         let fo = self.fo()?;
@@ -1199,23 +1324,66 @@ impl sim::rush::Host for RushHost<'_> {
         if !s.player {
             // (lane aibody16) an AI SEAL: its driven body's place, row 0, state and m_inside, its m_mapLocValid carried
             let id = id as usize;
-            let pos = self.follow.bodies.get(&id).map(|b| b.pos).ok_or("the rush's AI SEAL target: its body not ticked")?;
-            let (row0, stance, inside) = *self.follow.ai_more.get(&id).ok_or("the rush's AI SEAL target: its body's row 0 / stance not kept")?;
+            let pos = self
+                .follow
+                .bodies
+                .get(&id)
+                .map(|b| b.pos)
+                .ok_or("the rush's AI SEAL target: its body not ticked")?;
+            let (row0, stance, inside) = *self
+                .follow
+                .ai_more
+                .get(&id)
+                .ok_or("the rush's AI SEAL target: its body's row 0 / stance not kept")?;
             let inside = inside.ok_or("the rush's AI SEAL target: its m_inside (not kept until its ground's flag-26 stand)")?;
-            let loc = *self.follow.ai_valid.get(&id).ok_or("the rush's AI SEAL target: its m_mapLocValid never found (the creation's invalid cell)")?;
-            return Ok(Some(sim::rush::TargetSeal { alive: s.alive, team: s.team, loc, pos, prone: stance == 2, inside, heading: row0 }));
+            let loc = *self
+                .follow
+                .ai_valid
+                .get(&id)
+                .ok_or("the rush's AI SEAL target: its m_mapLocValid never found (the creation's invalid cell)")?;
+            return Ok(Some(sim::rush::TargetSeal {
+                alive: s.alive,
+                team: s.team,
+                loc,
+                pos,
+                prone: stance == 2,
+                inside,
+                heading: row0,
+            }));
         }
         let (pos, _, _) = self.follow.master.ok_or("the rush: the player's m_posW not yet kept")?;
-        let loc = self.follow.valid.ok_or("the rush: the player's m_mapLocValid (the creation's invalid cell)")?;
-        let (row0, stance, inside) = self.follow.player_more.ok_or("the rush: the player's row 0 / stance not yet kept")?;
+        let loc = self
+            .follow
+            .valid
+            .ok_or("the rush: the player's m_mapLocValid (the creation's invalid cell)")?;
+        let (row0, stance, inside) = self
+            .follow
+            .player_more
+            .ok_or("the rush: the player's row 0 / stance not yet kept")?;
         let inside = inside.ok_or("the rush: the player's m_inside (not kept until its ground's flag-26 stand)")?;
-        Ok(Some(sim::rush::TargetSeal { alive: s.alive, team: s.team, loc, pos, prone: stance == 2, inside, heading: row0 }))
+        Ok(Some(sim::rush::TargetSeal {
+            alive: s.alive,
+            team: s.team,
+            loc,
+            pos,
+            prone: stance == 2,
+            inside,
+            heading: row0,
+        }))
     }
     fn own_target(&self) -> Result<Option<u32>, String> {
         Ok(self.v.seal.map(|s| s as u32))
     }
     fn target_gone(&self) -> Result<bool, String> {
-        Ok(if self.v.valid { if self.v.held { false } else { self.v.since > sim::starget::SIGHT_LOST } } else { true })
+        Ok(if self.v.valid {
+            if self.v.held {
+                false
+            } else {
+                self.v.since > sim::starget::SIGHT_LOST
+            }
+        } else {
+            true
+        })
     }
     fn target_held(&self) -> Result<bool, String> {
         Ok(self.v.held)
@@ -1225,9 +1393,18 @@ impl sim::rush::Host for RushHost<'_> {
     }
     fn me(&self) -> Result<(u32, sim::aimap::Loc, [f32; 3]), String> {
         let team = self.seals.get(self.i).map(|s| s.team).ok_or("the rush: the SEAL")?;
-        let fo = self.follow.followers.get(&self.i).ok_or("the rush: the controller's path words not made")?;
+        let fo = self
+            .follow
+            .followers
+            .get(&self.i)
+            .ok_or("the rush: the controller's path words not made")?;
         let here = fo.here.ok_or("the rush: the SEAL's m_mapLocValid never found")?;
-        let pos = self.follow.bodies.get(&self.i).map(|b| b.pos).ok_or("the rush: the SEAL's body not ticked")?;
+        let pos = self
+            .follow
+            .bodies
+            .get(&self.i)
+            .map(|b| b.pos)
+            .ok_or("the rush: the SEAL's body not ticked")?;
         Ok((team, here, pos))
     }
     fn stack_timer(&self) -> f32 {
@@ -1291,11 +1468,16 @@ impl sim::rush::Host for RushHost<'_> {
             script: None,
             own_rec: None,
         };
-        if !sim::stack::can_push(sim::stack::PURSUE, 2, &st, &pi, || sim::stack::own_can_push(st.top(), sim::stack::PURSUE, None))? {
+        if !sim::stack::can_push(sim::stack::PURSUE, 2, &st, &pi, || {
+            sim::stack::own_can_push(st.top(), sim::stack::PURSUE, None)
+        })? {
             return Ok(false);
         }
         let bits = self.follow.followers.get(&self.i).map(|f| (f.stance, f.bit2));
-        let r = self.k.push_pursue(self.c, self.top, false, false).ok_or_else(|| self.k.refused.clone().unwrap_or_default())?;
+        let r = self
+            .k
+            .push_pursue(self.c, self.top, false, false)
+            .ok_or_else(|| self.k.refused.clone().unwrap_or_default())?;
         if r {
             if let Some(cv) = self.k.rush_covered.as_mut() {
                 cv.stance = bits.map(|b| b.0);
@@ -1336,7 +1518,10 @@ fn plan_frame(
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let w = sim::aipath::World { maps, occupied: &occupied };
-    let fo = f.followers.get_mut(&i).ok_or("the plan's frame: the controller's path words not made")?;
+    let fo = f
+        .followers
+        .get_mut(&i)
+        .ok_or("the plan's frame: the controller's path words not made")?;
     if let Some(l) = maps.location(body.pos) {
         fo.here = Some(l);
     }
@@ -1494,7 +1679,11 @@ impl Free {
                     // lane ai11: m_look_mode AIL_NORMAL (0) -- CSealCtrl's constructor and InitAiBrain both ClearLook(AIL_ALL);
                     // kept known only while no unmodelled writer can run (`ai_tick`: an awake AI's PreTick, its target look)
                     let mut k = sim::aitask::Ctl {
-                        stack: Some(if s.team & 2 != 0 { sim::aitask::Ctl::created_stack(true) } else { Default::default() }),
+                        stack: Some(if s.team & 2 != 0 {
+                            sim::aitask::Ctl::created_stack(true)
+                        } else {
+                            Default::default()
+                        }),
                         look_mode: Some(0),
                         // (lane aibody21) m_3fc: CSealCtrlAi's constructor never writes it (mode 1 set directly, no
                         // SetAiMode(1)), so func_00567690's first frame reads the heap's word (_new's malloc) -- taken
@@ -1553,7 +1742,9 @@ impl Free {
     /// Lane ai7: the script's words with it (`Ctl::push_script`: m_58 the anim `a`, SetupAnimations' `<name>_start`).
     pub fn started(&mut self, anim: &str, a: usize) {
         let Some(name) = anim.strip_suffix("_start") else { return };
-        let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else { return };
+        let Some(i) = self.seals.iter().position(|s| s.name == name.as_bytes() && s.team & 2 == 0) else {
+            return;
+        };
         if let Some(Some(c)) = self.ctls.get_mut(i)
             && c.stack.as_ref().is_some_and(|st| st.kinds.is_empty())
         {
@@ -1614,16 +1805,14 @@ impl Free {
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_target(&c, top) {
             Some(p) => {
-                if p
-                    && let Some(sc) = k.script.as_mut()
+                if p && let Some(sc) = k.script.as_mut()
                     && let Some(cv) = sc.covered.as_mut()
                 {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
                 // (lane ai27) a rush covered: its saves the same
-                if p
-                    && let Some(cv) = k.rush_covered.as_mut()
+                if p && let Some(cv) = k.rush_covered.as_mut()
                     && cv.stance.is_none()
                 {
                     cv.stance = bits.map(|b| b.0);
@@ -1653,16 +1842,14 @@ impl Free {
         let k = self.ctls.get_mut(i).and_then(|k| k.as_mut()).ok_or("the AI's controller")?;
         match k.push_pursue(&c, top, navy, navy) {
             Some(p) => {
-                if p
-                    && let Some(sc) = k.script.as_mut()
+                if p && let Some(sc) = k.script.as_mut()
                     && let Some(cv) = sc.covered.as_mut()
                 {
                     cv.stance = bits.map(|b| b.0);
                     cv.bit2 = bits.and_then(|b| b.1);
                 }
                 // (lane ai27) a rush covered: its saves the same
-                if p
-                    && let Some(cv) = k.rush_covered.as_mut()
+                if p && let Some(cv) = k.rush_covered.as_mut()
                     && cv.stance.is_none()
                 {
                     cv.stance = bits.map(|b| b.0);
@@ -1694,7 +1881,10 @@ impl Free {
                     } else if let Some(cv) = k.rush_covered.as_mut().filter(|cv| cv.stance.is_none()) {
                         Some(cv)
                     } else {
-                        k.script.as_mut().and_then(|sc| sc.covered.as_mut()).filter(|cv| cv.stance.is_none())
+                        k.script
+                            .as_mut()
+                            .and_then(|sc| sc.covered.as_mut())
+                            .filter(|cv| cv.stance.is_none())
                     };
                     if let Some(cv) = cv {
                         cv.stance = bits.map(|b| b.0);
@@ -1722,7 +1912,12 @@ impl Free {
         // for frame 0's PreTick (cb-shoot-3: every enemy's `Q 1` before `[sim] F 0`, frame 0's `p ... as 1` and `SS`;
         // Road1's mode-1 glance and ScanTick turn it at frame 1). Pushed here for the activations the first walk takes
         // (`pending`); that walk's `started` finds the stack no longer empty
-        let starting: Vec<usize> = self.pending.iter().filter(|(n, _)| n.ends_with("_start")).filter_map(|(n, _)| z.get_anim(n.as_bytes())).collect();
+        let starting: Vec<usize> = self
+            .pending
+            .iter()
+            .filter(|(n, _)| n.ends_with("_start"))
+            .filter_map(|(n, _)| z.get_anim(n.as_bytes()))
+            .collect();
         for (n, _) in self.pending.clone() {
             if let Some(a) = z.get_anim(n.as_bytes()).filter(|a| starting.contains(a)) {
                 self.started(&n, a);
@@ -1773,17 +1968,21 @@ impl Free {
         for i in 0..self.ctls.len() {
             let navy = self.seals.get(i).is_some_and(|s| s.team & 2 != 0);
             // lane aigoto2: the AI master this controller follows, as its follow reads it
-            let am = self.ctls[i].as_ref().and_then(|k| k.follow_master).filter(|&m| self.seals.get(m).is_some_and(|s| !s.player)).map(|m| {
-                let mk = self.ctls.get(m).and_then(|x| x.as_ref());
-                (
-                    AiMaster {
-                        idx: m,
-                        speed: mk.map_or(1.0, |x| x.speed),
-                        hold: mk.and_then(|x| x.stack.as_ref()).map(|s| s.top() == sim::stack::HOLD),
-                    },
-                    mk.and_then(|x| x.refused.clone()),
-                )
-            });
+            let am = self.ctls[i]
+                .as_ref()
+                .and_then(|k| k.follow_master)
+                .filter(|&m| self.seals.get(m).is_some_and(|s| !s.player))
+                .map(|m| {
+                    let mk = self.ctls.get(m).and_then(|x| x.as_ref());
+                    (
+                        AiMaster {
+                            idx: m,
+                            speed: mk.map_or(1.0, |x| x.speed),
+                            hold: mk.and_then(|x| x.stack.as_ref()).map(|s| s.top() == sim::stack::HOLD),
+                        },
+                        mk.and_then(|x| x.refused.clone()),
+                    )
+                });
             let Some(k) = self.ctls[i].as_mut() else { continue };
             if k.refused.is_some() {
                 // lane aigoto: a refused enemy's frame is not run -- its last out is not this frame's
@@ -1911,7 +2110,12 @@ impl Free {
                     // anim: `sources_live` is false here)
                     // (lane aiframe1) an anim the first walk activates is ActivateEx's: active since OnMissionStart
                     let running = a.map(|a| zz.anim_running(a) || starting.contains(&a));
-                    let inp = sim::aitask::ScriptIn { running, aware, exists: &exists, dt };
+                    let inp = sim::aitask::ScriptIn {
+                        running,
+                        aware,
+                        exists: &exists,
+                        dt,
+                    };
                     k.script_tick(&c, &inp);
                     // lane aigoto: the mode's frame for an enemy ai::GOTO moved (mode 3), or that walked its path out (1)
                     if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) {
@@ -1929,7 +2133,20 @@ impl Free {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                            if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                            if let Err(e) = goto_frame(
+                                &mut self.follow,
+                                &self.seals,
+                                maps,
+                                i,
+                                k,
+                                &c,
+                                av,
+                                veh,
+                                dt,
+                                &mut *rand,
+                                self.scan.as_ref().map(|s| &s.look),
+                                &mut self.look_counts,
+                            ) {
                                 k.refused.get_or_insert(e);
                             }
                         } else {
@@ -1946,11 +2163,16 @@ impl Free {
                 // own params, snake path and cell, its body as the caller ticked it
                 Some(sim::stack::FOLLOW) if am.is_some() => {
                     let (a, mref) = am.unwrap();
-                    let name = self.seals.get(a.idx).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    let name = self
+                        .seals
+                        .get(a.idx)
+                        .map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
                     if let Some(r) = mref {
-                        k.refused.get_or_insert(format!("CAiSFollow::Tick: the master {name} refused ({r})"));
+                        k.refused
+                            .get_or_insert(format!("CAiSFollow::Tick: the master {name} refused ({r})"));
                     } else if !self.follow.bodies.contains_key(&i) || !self.follow.bodies.contains_key(&a.idx) {
-                        k.refused.get_or_insert(format!("CAiSFollow::Tick: the follower's or its master {name}'s body not ticked"));
+                        k.refused
+                            .get_or_insert(format!("CAiSFollow::Tick: the follower's or its master {name}'s body not ticked"));
                     } else if let Err(e) = follow_frame(
                         &mut self.follow,
                         &self.seals,
@@ -1967,7 +2189,18 @@ impl Free {
                     }
                 }
                 Some(sim::stack::FOLLOW) if self.follow.bodies.contains_key(&i) => {
-                    if let Err(e) = follow_frame(&mut self.follow, &self.seals, maps, i, k.group, k.stack.as_ref().map(|s| s.m10), None, dt, rand, k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look))) {
+                    if let Err(e) = follow_frame(
+                        &mut self.follow,
+                        &self.seals,
+                        maps,
+                        i,
+                        k.group,
+                        k.stack.as_ref().map(|s| s.m10),
+                        None,
+                        dt,
+                        rand,
+                        k.look.as_mut().zip(self.scan.as_ref().map(|s| &s.look)),
+                    ) {
                         k.refused.get_or_insert(e);
                     }
                 }
@@ -2018,7 +2251,10 @@ impl Free {
                         let pop = st.stack_tick(sub, dt, &mut h)?;
                         if let Some(p) = h.pushed.take() {
                             if trace {
-                                eprintln!("[ai23] seal {i} t {:.3}: the target's step 0 pushed CAiSPlan, goal {:?}", self.follow.clock, p.goals);
+                                eprintln!(
+                                    "[ai23] seal {i} t {:.3}: the target's step 0 pushed CAiSPlan, goal {:?}",
+                                    self.follow.clock, p.goals
+                                );
                             }
                             k.splan = Some(p);
                         }
@@ -2034,7 +2270,11 @@ impl Free {
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
                                 // func_005F6350(3)'s SetStanceDelayed(stance, -1) and SetAiBit2 on the mover's words
-                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                let fo = self
+                                    .follow
+                                    .followers
+                                    .get_mut(&i)
+                                    .ok_or("func_005F6350(3): the controller's stance words not made")?;
                                 if fo.asked != stance {
                                     let r = 4.656_613e-10f32 * rand() as f32;
                                     fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
@@ -2055,14 +2295,31 @@ impl Free {
                     // body's path words, as the script's GOTO frames
                     // (lane aibody24) a Navy SEAL's too: PreTick's mode switch is the enemy's, its Navy arm in goto_frame
                     // (func_005FD3E0 on the player)
-                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET)) {
+                    if k.refused.is_none()
+                        && self.follow.bodies.contains_key(&i)
+                        && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::TARGET))
+                    {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                        if let Err(e) = goto_frame(
+                            &mut self.follow,
+                            &self.seals,
+                            maps,
+                            i,
+                            k,
+                            &c,
+                            av,
+                            veh,
+                            dt,
+                            &mut *rand,
+                            self.scan.as_ref().map(|s| &s.look),
+                            &mut self.look_counts,
+                        ) {
                             k.refused.get_or_insert(e);
                         }
                     } else if k.refused.is_none() && navy && !self.follow.bodies.contains_key(&i) {
-                        k.refused.get_or_insert("the target state on a Navy SEAL: its mode frame without a body".into());
+                        k.refused
+                            .get_or_insert("the target state on a Navy SEAL: its mode frame without a body".into());
                     }
                 }
                 // lane aibody12: the reload AttackTick pushed (CAiStateStack::Tick: its own stack first -- the hide plan's frame
@@ -2072,18 +2329,42 @@ impl Free {
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sreload.ok_or("the reload's words (pushed before this side kept them)")?;
                         let v = target(i)?;
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() {
+                            plan_frame(&mut self.follow, maps, i, k, &c, dt)?
+                        } else {
+                            sim::starget::Sub::None
+                        };
                         let before = st.phase;
                         let seal_pos = self.follow.bodies.get(&i).map(|b| b.pos);
                         let plan_c = self.follow.ai9.as_ref().map(|a| a.plan.clone());
-                        let fo = self.follow.followers.get_mut(&i).ok_or("the reload: the controller's stance words not made")?;
+                        let fo = self
+                            .follow
+                            .followers
+                            .get_mut(&i)
+                            .ok_or("the reload: the controller's stance words not made")?;
                         let (pop, pushed) = {
-                            let mut h = ReloadHost { fo, k: &mut *k, v, maps, plan_c: plan_c.as_ref(), seal_pos, pushed: None, rand: &mut *rand };
+                            let mut h = ReloadHost {
+                                fo,
+                                k: &mut *k,
+                                v,
+                                maps,
+                                plan_c: plan_c.as_ref(),
+                                seal_pos,
+                                pushed: None,
+                                rand: &mut *rand,
+                            };
                             let pop = st.stack_tick(sub, dt, &mut h)?;
                             (pop, h.pushed.take())
                         };
                         if std::env::var("AI23_TRACE").is_ok() {
-                            eprintln!("[ab12] seal {i} t {:.3}: reload step {before} -> {} (flags {:x}, time {}), sub {sub:?}, plan pushed {}, pop {pop}", self.follow.clock, st.phase, st.flags, st.time, pushed.is_some());
+                            eprintln!(
+                                "[ab12] seal {i} t {:.3}: reload step {before} -> {} (flags {:x}, time {}), sub {sub:?}, plan pushed {}, pop {pop}",
+                                self.follow.clock,
+                                st.phase,
+                                st.flags,
+                                st.time,
+                                pushed.is_some()
+                            );
                         }
                         if let Some(p) = pushed {
                             k.splan = Some(p);
@@ -2099,7 +2380,11 @@ impl Free {
                             self.reloads_done += 1;
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
-                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                let fo = self
+                                    .follow
+                                    .followers
+                                    .get_mut(&i)
+                                    .ok_or("func_005F6350(3): the controller's stance words not made")?;
                                 if fo.asked != stance {
                                     let r = 4.656_613e-10f32 * rand() as f32;
                                     fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
@@ -2117,14 +2402,32 @@ impl Free {
                         k.refused.get_or_insert(format!("CAiSReload: {e}"));
                     }
                     // the mode's frame (the plan's CopyPlan: 3, the route walked; 1 standing) on the body's path words
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RELOAD)) {
+                    if k.refused.is_none()
+                        && !navy
+                        && self.follow.bodies.contains_key(&i)
+                        && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RELOAD))
+                    {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                        if let Err(e) = goto_frame(
+                            &mut self.follow,
+                            &self.seals,
+                            maps,
+                            i,
+                            k,
+                            &c,
+                            av,
+                            veh,
+                            dt,
+                            &mut *rand,
+                            self.scan.as_ref().map(|s| &s.look),
+                            &mut self.look_counts,
+                        ) {
                             k.refused.get_or_insert(e);
                         }
                     } else if k.refused.is_none() && navy {
-                        k.refused.get_or_insert("the reload on a Navy SEAL: its mode frame (the follow's) not written".into());
+                        k.refused
+                            .get_or_insert("the reload on a Navy SEAL: its mode frame (the follow's) not written".into());
                     }
                 }
                 // lane ai24: the pursuit AttackTick pushed (CAiStateStack::Tick: its own stack never pushed -- its Tick;
@@ -2169,14 +2472,21 @@ impl Free {
                                 st.m.flags,
                                 st.m.m5c,
                                 k.mode,
-                                self.follow.followers.get(&i).map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
+                                self.follow
+                                    .followers
+                                    .get(&i)
+                                    .map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
                             );
                         }
                         if pop {
                             k.spursue = None;
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
-                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                let fo = self
+                                    .follow
+                                    .followers
+                                    .get_mut(&i)
+                                    .ok_or("func_005F6350(3): the controller's stance words not made")?;
                                 if fo.asked != stance {
                                     let r = 4.656_613e-10f32 * rand() as f32;
                                     fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
@@ -2195,10 +2505,26 @@ impl Free {
                     }
                     // the mode's frame (3: the route walked; 1: standing) on the body's path words
                     // (lane aibody24) a Navy SEAL's too (PreTick's Navy arm in goto_frame)
-                    if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE)) {
+                    if k.refused.is_none()
+                        && self.follow.bodies.contains_key(&i)
+                        && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::PURSUE))
+                    {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                        if let Err(e) = goto_frame(
+                            &mut self.follow,
+                            &self.seals,
+                            maps,
+                            i,
+                            k,
+                            &c,
+                            av,
+                            veh,
+                            dt,
+                            &mut *rand,
+                            self.scan.as_ref().map(|s| &s.look),
+                            &mut self.look_counts,
+                        ) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -2213,7 +2539,11 @@ impl Free {
                         let maps = maps.ok_or("the rush: no AI maps")?;
                         let mut g = self.follow.rush_g.ok_or("the rush's globals (OVL2) not read")?;
                         let trace = std::env::var("AI23_TRACE").is_ok();
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, Some(maps), i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() {
+                            plan_frame(&mut self.follow, Some(maps), i, k, &c, dt)?
+                        } else {
+                            sim::starget::Sub::None
+                        };
                         let before = st.phase;
                         let top = on_top_of(&self.follow, i);
                         let (res, pushed, pursue) = if !st.active {
@@ -2221,7 +2551,19 @@ impl Free {
                         } else if sub == sim::starget::Sub::Running {
                             (sim::rush::AI_RUNNING, None, false)
                         } else {
-                            let mut h = RushHost { k: &mut *k, c: &c, v, maps, follow: &mut self.follow, seals: &self.seals, i, top, rand: &mut *rand, pushed: None, pursue: false };
+                            let mut h = RushHost {
+                                k: &mut *k,
+                                c: &c,
+                                v,
+                                maps,
+                                follow: &mut self.follow,
+                                seals: &self.seals,
+                                i,
+                                top,
+                                rand: &mut *rand,
+                                pushed: None,
+                                pursue: false,
+                            };
                             let res = st.tick(&mut g, &mut h)?;
                             (res, h.pushed.take(), h.pursue)
                         };
@@ -2236,7 +2578,10 @@ impl Free {
                                 pushed.is_some(),
                                 g.count,
                                 k.mode,
-                                self.follow.followers.get(&i).map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
+                                self.follow
+                                    .followers
+                                    .get(&i)
+                                    .map(|f| f.path.points.iter().map(|q| (q.loc.x, q.loc.y)).collect::<Vec<_>>())
                             );
                         }
                         if let Some(p) = pushed {
@@ -2265,7 +2610,11 @@ impl Free {
                             k.srush = None;
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
-                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                let fo = self
+                                    .follow
+                                    .followers
+                                    .get_mut(&i)
+                                    .ok_or("func_005F6350(3): the controller's stance words not made")?;
                                 if fo.asked != stance {
                                     let r = 4.656_613e-10f32 * rand() as f32;
                                     fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
@@ -2284,10 +2633,27 @@ impl Free {
                     if let Err(e) = r {
                         k.refused.get_or_insert(format!("CAiSRush: {e}"));
                     }
-                    if k.refused.is_none() && !navy && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RUSH)) {
+                    if k.refused.is_none()
+                        && !navy
+                        && self.follow.bodies.contains_key(&i)
+                        && k.stack.as_ref().is_some_and(|s| s.is(sim::stack::RUSH))
+                    {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                        if let Err(e) = goto_frame(
+                            &mut self.follow,
+                            &self.seals,
+                            maps,
+                            i,
+                            k,
+                            &c,
+                            av,
+                            veh,
+                            dt,
+                            &mut *rand,
+                            self.scan.as_ref().map(|s| &s.look),
+                            &mut self.look_counts,
+                        ) {
                             k.refused.get_or_insert(e);
                         }
                     }
@@ -2299,7 +2665,11 @@ impl Free {
                 Some(SHOTAT) => {
                     let r = (|| -> Result<(), String> {
                         let mut st = k.sshotat.ok_or("the shot-at state's words (pushed before this side kept them)")?;
-                        let sub = if k.splan.is_some() { plan_frame(&mut self.follow, maps, i, k, &c, dt)? } else { sim::starget::Sub::None };
+                        let sub = if k.splan.is_some() {
+                            plan_frame(&mut self.follow, maps, i, k, &c, dt)?
+                        } else {
+                            sim::starget::Sub::None
+                        };
                         let sub = match sub {
                             sim::starget::Sub::None => sim::shotat::Sub::None,
                             sim::starget::Sub::Running => sim::shotat::Sub::Running,
@@ -2307,11 +2677,17 @@ impl Free {
                         };
                         let body = self.follow.bodies.get(&i).cloned();
                         let plan_c = self.follow.ai9.as_ref().map(|a| (a.plan.clone(), a.hide.clone()));
-                        let sk = self.shotat_k.ok_or("the shot-at state's data (data_0064FDE8, data_0064FF60) not read")?;
+                        let sk = self
+                            .shotat_k
+                            .ok_or("the shot-at state's data (data_0064FDE8, data_0064FF60) not read")?;
                         let top = on_top_of(&self.follow, i);
                         let delay = c.aware_delay();
                         let full_auto = target(i).ok().and_then(|v| v.full_auto);
-                        let fo = self.follow.followers.get_mut(&i).ok_or("the shot-at state: the controller's stance words not made")?;
+                        let fo = self
+                            .follow
+                            .followers
+                            .get_mut(&i)
+                            .ok_or("the shot-at state: the controller's stance words not made")?;
                         let before = st.phase;
                         let (pop, pushed, ended, fx) = {
                             let mut h = ShotTickHost {
@@ -2343,7 +2719,13 @@ impl Free {
                             p.active = false;
                         }
                         if std::env::var("AB15_TRACE").is_ok() {
-                            eprintln!("[ab15] seal {i} t {:.3}: shot-at step {before} -> {} (time {}), sub {sub:?}, plan pushed {}, pop {pop}, fx {fx:?}", self.follow.clock, st.phase, st.time, pushed.is_some());
+                            eprintln!(
+                                "[ab15] seal {i} t {:.3}: shot-at step {before} -> {} (time {}), sub {sub:?}, plan pushed {}, pop {pop}, fx {fx:?}",
+                                self.follow.clock,
+                                st.phase,
+                                st.time,
+                                pushed.is_some()
+                            );
                         }
                         self.shotat_fx.extend(fx.into_iter().map(|x| (i, x)));
                         if let Some(p) = pushed {
@@ -2360,7 +2742,11 @@ impl Free {
                             self.shotat_done += 1;
                             let top = on_top_of(&self.follow, i);
                             if let Some((stance, bit2)) = k.pop_target(&c, top)? {
-                                let fo = self.follow.followers.get_mut(&i).ok_or("func_005F6350(3): the controller's stance words not made")?;
+                                let fo = self
+                                    .follow
+                                    .followers
+                                    .get_mut(&i)
+                                    .ok_or("func_005F6350(3): the controller's stance words not made")?;
                                 if fo.asked != stance {
                                     let r = 4.656_613e-10f32 * rand() as f32;
                                     fo.m280 = 0.25 + (1.2f32 - 0.25) * r;
@@ -2387,13 +2773,27 @@ impl Free {
                     if k.refused.is_none() && self.follow.bodies.contains_key(&i) && k.stack.as_ref().is_some_and(|s| s.is(SHOTAT)) {
                         let av = aware.map(|a| a.1);
                         let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
-                        if let Err(e) = goto_frame(&mut self.follow, &self.seals, maps, i, k, &c, av, veh, dt, &mut *rand, self.scan.as_ref().map(|s| &s.look), &mut self.look_counts) {
+                        if let Err(e) = goto_frame(
+                            &mut self.follow,
+                            &self.seals,
+                            maps,
+                            i,
+                            k,
+                            &c,
+                            av,
+                            veh,
+                            dt,
+                            &mut *rand,
+                            self.scan.as_ref().map(|s| &s.look),
+                            &mut self.look_counts,
+                        ) {
                             k.refused.get_or_insert(e);
                         }
                     }
                 }
                 Some(t) => {
-                    k.refused.get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
+                    k.refused
+                        .get_or_insert(format!("CSealCtrlAi::Tick: state {t}'s Tick not written record-free"));
                 }
                 // StateTick over an empty stack returns at once (the script is pushed by the walk's `<name>_start`)
                 None if k.stack.is_some() => {}
@@ -2424,8 +2824,18 @@ impl Free {
                         _ => return Ok(()),
                     };
                     let held = k.script.as_ref().is_some_and(|s| s.f.w.hold) && st.kinds.contains(&sim::stack::SCRIPT);
-                    let pi = sim::stack::PushIn { bits: (k.asleep as u32) << 8 | (k.snoozing as u32) << 9, alive: true, m14: (held as u32) << 2, stun: false, script: None, own_rec: None };
-                    let script = k.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, k.aware.band() as i32));
+                    let pi = sim::stack::PushIn {
+                        bits: (k.asleep as u32) << 8 | (k.snoozing as u32) << 9,
+                        alive: true,
+                        m14: (held as u32) << 2,
+                        stun: false,
+                        script: None,
+                        own_rec: None,
+                    };
+                    let script = k
+                        .script
+                        .as_ref()
+                        .map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, k.aware.band() as i32));
                     let ok = sim::stack::can_push(SHOTAT, 0, &st, &pi, || sim::stack::own_can_push(st.top(), SHOTAT, script))?;
                     let pushed = if ok {
                         let top = on_top_of(&self.follow, i);
@@ -2444,7 +2854,10 @@ impl Free {
                         } else if let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) {
                             Some(cv)
                         } else {
-                            k.script.as_mut().and_then(|sc| sc.covered.as_mut()).filter(|cv| cv.stance.is_none())
+                            k.script
+                                .as_mut()
+                                .and_then(|sc| sc.covered.as_mut())
+                                .filter(|cv| cv.stance.is_none())
                         };
                         if let Some(cv) = cv {
                             cv.stance = bits.map(|b| b.0);
@@ -2456,8 +2869,18 @@ impl Free {
                         if let Some(e) = &k.refused {
                             return Err(e.clone());
                         }
-                        let fo = self.follow.followers.get(&i).ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
-                        let mut h = ShotHost { stance: fo.stance, aware: k.aware.band(), timer: 0.0, rand: &mut *rand, order: None };
+                        let fo = self
+                            .follow
+                            .followers
+                            .get(&i)
+                            .ok_or("CAiSShotAt::OnSignal(0): the controller's stance words not made")?;
+                        let mut h = ShotHost {
+                            stance: fo.stance,
+                            aware: k.aware.band(),
+                            timer: 0.0,
+                            rand: &mut *rand,
+                            order: None,
+                        };
                         let s = sim::shotat::ShotAt::begin(k.m724, &mut h)?;
                         k.sshotat = Some(s);
                         k.stack_timer = 0.0;
@@ -2467,13 +2890,30 @@ impl Free {
                         if let Some((draw, band)) = h.order
                             && band <= 2
                         {
-                            k.effects.push(sim::aitask::Effect::OrderAnim { draw, kind: 0, pri: 2, band, state: 11 });
+                            k.effects.push(sim::aitask::Effect::OrderAnim {
+                                draw,
+                                kind: 0,
+                                pri: 2,
+                                band,
+                                state: 11,
+                            });
                             self.order_anims += 1;
                         }
                         self.shotat_pushes += 1;
                     } else {
                         let delay = c.aware_delay();
-                        k.aware.set_band(sim::aware::Who { asleep15: false, alive: true }, sim::aware::DIRECTION, -1.0, navy, delay).map_err(|e| e.to_string())?;
+                        k.aware
+                            .set_band(
+                                sim::aware::Who {
+                                    asleep15: false,
+                                    alive: true,
+                                },
+                                sim::aware::DIRECTION,
+                                -1.0,
+                                navy,
+                                delay,
+                            )
+                            .map_err(|e| e.to_string())?;
                         k.underfire.value = 0.0;
                         k.underfire.goal = 0.0;
                         k.m730 = None;
@@ -2487,7 +2927,15 @@ impl Free {
             }
             // Tick's alertness part (the AI alive: no death is computed in the free loop; awake, so bit 15's guard is off)
             if k.refused.is_none()
-                && let Err(e) = k.aware_tick(&c, sim::aware::Who { asleep15: false, alive: true }, navy, dt)
+                && let Err(e) = k.aware_tick(
+                    &c,
+                    sim::aware::Who {
+                        asleep15: false,
+                        alive: true,
+                    },
+                    navy,
+                    dt,
+                )
             {
                 k.refused.get_or_insert(e);
             }
@@ -2512,7 +2960,10 @@ impl Free {
         let Some((player, _, _)) = self.follow.master else { return };
         // (lane aibody7) the pass computed with the player's view (`snooze_in`): every SetSnoozing it makes applied
         let r: Result<Vec<(usize, bool)>, String> = (|| {
-            let si = self.snooze_in.clone().ok_or("the player's view (its cone and sightings) not given")??;
+            let si = self
+                .snooze_in
+                .clone()
+                .ok_or("the player's view (its cone and sightings) not given")??;
             let me = self.seals.iter().position(|x| x.player).ok_or("no player")?;
             let place = |i: usize| si.places.get(i).copied().ok_or_else(|| format!("census {i}'s place"));
             // InitalizeSealUnit's squad 3: its first SEAL (the entity order) is the leader
@@ -2527,7 +2978,13 @@ impl Free {
                 let k = self.ctls.get(i).and_then(|k| k.as_ref());
                 let ai = !sl.player;
                 let t = match (ai, k) {
-                    (false, _) => sim::snooze::SnTgt { id: i as u32, ty: 2, ai: false, alive: sl.alive, ..Default::default() },
+                    (false, _) => sim::snooze::SnTgt {
+                        id: i as u32,
+                        ty: 2,
+                        ai: false,
+                        alive: sl.alive,
+                        ..Default::default()
+                    },
                     (true, None) => return Err(format!("{}: an AI SEAL with no controller here", String::from_utf8_lossy(&sl.name))),
                     (true, Some(k)) => {
                         // a refused controller's words are not the game's: its mode and group (whether it may doze) are
@@ -2564,7 +3021,10 @@ impl Free {
             }
             // the player's visibility enters only as `> 0` for an awake AI in its cone: as the player's SensorTick left it
             if unknown.len() > 6 {
-                return Err(format!("{} awake AIs' controllers refused (whether each may doze not known)", unknown.len()));
+                return Err(format!(
+                    "{} awake AIs' controllers refused (whether each may doze not known)",
+                    unknown.len()
+                ));
             }
             let run = |v: Option<f32>, bits: u32| {
                 let mut t = targets.clone();
@@ -2578,7 +3038,16 @@ impl Free {
                     t[u].mode = if bits >> b & 1 != 0 { 7 } else { 0 };
                     t[u].group = false;
                 }
-                let mut pass = sim::snooze::Pass { frame: 0, limit: si.limits.0, unsnoozable_limit: si.limits.1, player, leader, cone: si.cone, targets: t, contains: vec![] };
+                let mut pass = sim::snooze::Pass {
+                    frame: 0,
+                    limit: si.limits.0,
+                    unsnoozable_limit: si.limits.1,
+                    player,
+                    leader,
+                    cone: si.cone,
+                    targets: t,
+                    contains: vec![],
+                };
                 sim::snooze::pass(&mut pass)
             };
             let calls = run(None, 0);
@@ -2598,7 +3067,9 @@ impl Free {
                     self.snooze_calls.push((i, on));
                     let alive = self.seals.get(i).map(|x| x.alive);
                     let nosnooze = self.seals.get(i).and_then(|x| x.nosnooze).unwrap_or(false);
-                    let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else { continue };
+                    let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else {
+                        continue;
+                    };
                     // CSealCtrlAi::SetSnoozing (seal_ai.cpp 0x56CFE0): refused when already so, asleep or m_nosnooze
                     if k.snoozing == on || k.asleep || nosnooze {
                         continue;
@@ -2636,7 +3107,9 @@ impl Free {
             let top = on_top_of(&self.follow, i);
             let bits = stance_bits(&self.follow, i);
             let mtw = self.follow.mtw.get(&i).copied();
-            let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else { continue };
+            let Some(k) = self.ctls.get_mut(i).and_then(|k| k.as_mut()) else {
+                continue;
+            };
             if on {
                 let _ = k.pop_suspended(&c, top);
             } else if k.push_suspended(&c, top, bits, mtw).is_some() {
@@ -2654,7 +3127,11 @@ impl Free {
     /// the leader's bands, a dozing one beyond 200 of both) refused with `why`; the others go on (no candidate, no call).
     fn snooze_refuse(&mut self, player: [f32; 3], why: &str) {
         // (the player's place is its tick's; an AI stands where it was made: none moves yet)
-        let leader = self.seals.iter().find(|s| sim::aitask::sp_unit_of(s.team) == 3).map(|s| if s.player { player } else { s.pos });
+        let leader = self
+            .seals
+            .iter()
+            .find(|s| sim::aitask::sp_unit_of(s.team) == 3)
+            .map(|s| if s.player { player } else { s.pos });
         let band = |c: [f32; 3], p: [f32; 3]| {
             let (dx, dy, dz) = (p[0] - c[0], p[1] - c[1], p[2] - c[2]);
             !(dy < sim::snooze::MIN_DY) && !(dy > sim::snooze::MAX_DY) && dx * dx + dz * dz < sim::snooze::SLEEP_RADIUS_SQ
@@ -2677,7 +3154,8 @@ impl Free {
                 false
             };
             if candidate {
-                k.refused.get_or_insert(format!("{why} (a candidate: outside the player's and the leader's bands)"));
+                k.refused
+                    .get_or_insert(format!("{why} (a candidate: outside the player's and the leader's bands)"));
             }
         }
     }
@@ -2761,7 +3239,13 @@ fn unit_look(seals: &[FreeSeal], i: usize) -> Option<sim::hide::UnitLook> {
         return None;
     }
     let members: Vec<usize> = (0..seals.len()).filter(|&j| sim::aitask::sp_unit_of(seals[j].team) == n).collect();
-    Some(sim::hide::UnitLook { set: None, source_player: true, unit_num: n, front: members.first() == Some(&i), size: members.len() })
+    Some(sim::hide::UnitLook {
+        set: None,
+        source_player: true,
+        unit_num: n,
+        front: members.first() == Some(&i),
+        size: members.len(),
+    })
 }
 
 /// Lane ai9: the follower `i`'s whole frame (`sim::followai::frame`) on its body as the caller ticked it: the
@@ -2786,7 +3270,11 @@ fn follow_frame(
     let k = f.ai9.clone().ok_or("the follower's tunings (lane ai9's) not read")?;
     let (mpos, mvel, row2) = match ai_master {
         None => f.master.ok_or("the follow: the player's place not given (Free::player_moved)")?,
-        Some((a, _)) => f.bodies.get(&a.idx).map(|b| (b.pos, b.vel, b.row2)).ok_or("the follow: the AI master's body not ticked")?,
+        Some((a, _)) => f
+            .bodies
+            .get(&a.idx)
+            .map(|b| (b.pos, b.vel, b.row2))
+            .ok_or("the follow: the AI master's body not ticked")?,
     };
     let (mstate, mweapon, max_fwd) = match ai_master {
         None => f.master_body.ok_or("the follow: the player's body state not given")?,
@@ -2835,7 +3323,15 @@ fn follow_frame(
         ctl_speed: Some(ai_master.map_or(1.0, |(a, _)| a.speed)),
         hold: ai_master.and_then(|(a, _)| a.hold),
     };
-    let c = sim::followai::Consts { front: &fc, steps: &k.steps, plan: &k.plan, ai: &k.ai, follow: &k.follow, ladder_anims: k.ladder_anims, hide: &k.hide };
+    let c = sim::followai::Consts {
+        front: &fc,
+        steps: &k.steps,
+        plan: &k.plan,
+        ai: &k.ai,
+        follow: &k.follow,
+        ladder_anims: k.ladder_anims,
+        hide: &k.hide,
+    };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?;
@@ -2867,14 +3363,20 @@ fn follow_frame(
         // func_00569AA0: the first living (awake, when AI-driven) SEAL of the target list on the cell (SameCell: x, y)
         let same = |c: Option<sim::aimap::Loc>| c.is_some_and(|c| c.x == l.x && c.y == l.y);
         if others.iter().any(|&c| same(c)) {
-            return Err("func_00569AA0: a SEAL not followed on the met cell (its awake state, stance and place in the target list not computed)");
+            return Err(
+                "func_00569AA0: a SEAL not followed on the met cell (its awake state, stance and place in the target list not computed)",
+            );
         }
         let hits: Vec<_> = known.iter().filter(|k| k.0 != me && same(k.3)).collect();
         let Some(h) = hits.first() else { return Ok(None) };
         if hits.len() > 1 {
             return Err("func_00569AA0: two SEALs on the met cell (the target list's order not computed)");
         }
-        Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?)))
+        Ok(Some((
+            h.0,
+            h.3.map_or(u32::MAX, |c| c.word()),
+            sim::followai::should_avoid(my_vel, my_stance, team, h.2, h.4)?,
+        )))
     };
     // lane ai12: the player's controller is the player's (IsPlayer), a follower's an AI's; its m_throttle[0] the
     // follower's as its own frame last left it (the player's is not read: func_00557190 reads it of an AI only)
@@ -2884,7 +3386,14 @@ fn follow_frame(
         known.iter().find(|k| k.0 == id).map(|k| {
             let j = k.0 as usize - 1;
             let player = seals[j].player;
-            sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
+            sim::followai::WhoIs {
+                pos: k.1,
+                vel: k.2,
+                loc: k.3.map_or(u32::MAX, |c| c.word()),
+                player,
+                ai: !player,
+                thr0: thr0(j),
+            }
         })
     };
     // the target: STAND-IN, said -- CAiTarget as the creation left it (no entity: func_0060A850 false); the
@@ -2929,7 +3438,11 @@ fn apply_routes(ctls: &mut [Option<sim::aitask::Ctl>], f: &mut FollowFree, seals
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     for (i, c) in ctls.iter_mut().enumerate() {
         let Some(c) = c.as_mut() else { continue };
-        if !c.effects.iter().any(|e| matches!(e, Effect::RouteSave | Effect::RouteGiveBack | Effect::RouteClear(_))) {
+        if !c
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::RouteSave | Effect::RouteGiveBack | Effect::RouteClear(_)))
+        {
             continue;
         }
         let mut err: Option<String> = None;
@@ -2955,7 +3468,12 @@ fn apply_routes(ctls: &mut [Option<sim::aitask::Ctl>], f: &mut FollowFree, seals
                 (1, Some(true)) => {
                     let r = sim::gotoai::route_give_back(&w, fo).map(|_| ());
                     if std::env::var_os("AG_TRACE").is_some() {
-                        eprintln!("[ab11] {i} route given back: state {}, path state {} points {}", fo.route.state, fo.path.state, fo.path.points.len());
+                        eprintln!(
+                            "[ab11] {i} route given back: state {}, path state {} points {}",
+                            fo.route.state,
+                            fo.path.state,
+                            fo.path.points.len()
+                        );
                     }
                     r
                 }
@@ -3027,10 +3545,23 @@ fn goto_frame(
     let kc = f.ai9.clone().ok_or("the AI frame's tunings (lane ai9's) not read")?;
     let aware = aware.ok_or("the AI's frame: m_aware lost to a record-only input")?;
     let group = k.group;
-    let stack: Vec<i32> = k.stack.as_ref().ok_or("the AI's frame: the state stack not computed")?.kinds.clone();
+    let stack: Vec<i32> = k
+        .stack
+        .as_ref()
+        .ok_or("the AI's frame: the state stack not computed")?
+        .kinds
+        .clone();
     let stack_m10 = k.stack.as_ref().map(|s| s.m10);
     let top = *stack.first().ok_or("the AI's frame on an empty stack")?;
-    let cc = sim::followai::Consts { front: &fc, steps: &kc.steps, plan: &kc.plan, ai: &kc.ai, follow: &kc.follow, ladder_anims: kc.ladder_anims, hide: &kc.hide };
+    let cc = sim::followai::Consts {
+        front: &fc,
+        steps: &kc.steps,
+        plan: &kc.plan,
+        ai: &kc.ai,
+        follow: &kc.follow,
+        ladder_anims: kc.ladder_anims,
+        hide: &kc.hide,
+    };
     let occ = f.occupied.clone();
     let occupied = move |l: sim::aimap::Loc| occ.contains(&l);
     let body = f.bodies.get(&i).ok_or("no body")?.clone();
@@ -3057,14 +3588,20 @@ fn goto_frame(
     let at_cell = |l: sim::aimap::Loc| -> Result<Option<(u32, u32, bool)>, &'static str> {
         let same = |c: Option<sim::aimap::Loc>| c.is_some_and(|c| c.x == l.x && c.y == l.y);
         if others.iter().any(|&c| same(c)) {
-            return Err("func_00569AA0: a SEAL with no controller frame here on the met cell (its awake state, stance and place in the target list not computed)");
+            return Err(
+                "func_00569AA0: a SEAL with no controller frame here on the met cell (its awake state, stance and place in the target list not computed)",
+            );
         }
         let hits: Vec<_> = known.iter().filter(|k| k.0 != me && same(k.3)).collect();
         let Some(h) = hits.first() else { return Ok(None) };
         if hits.len() > 1 {
             return Err("func_00569AA0: two SEALs on the met cell (the target list's order not computed)");
         }
-        Ok(Some((h.0, h.3.map_or(u32::MAX, |c| c.word()), sim::followai::should_avoid(body.vel, my_stance, team, h.2, h.4)?)))
+        Ok(Some((
+            h.0,
+            h.3.map_or(u32::MAX, |c| c.word()),
+            sim::followai::should_avoid(body.vel, my_stance, team, h.2, h.4)?,
+        )))
     };
     let thrs: Vec<(usize, f32)> = f.followers.iter().map(|(j, x)| (*j, x.thr[0])).collect();
     let thr0 = |j: usize| thrs.iter().find(|t| t.0 == j).map_or(0.0, |t| t.1);
@@ -3072,10 +3609,28 @@ fn goto_frame(
         known.iter().find(|k| k.0 == id).map(|k| {
             let j = k.0 as usize - 1;
             let player = seals[j].player;
-            sim::followai::WhoIs { pos: k.1, vel: k.2, loc: k.3.map_or(u32::MAX, |c| c.word()), player, ai: !player, thr0: thr0(j) }
+            sim::followai::WhoIs {
+                pos: k.1,
+                vel: k.2,
+                loc: k.3.map_or(u32::MAX, |c| c.word()),
+                player,
+                ai: !player,
+                thr0: thr0(j),
+            }
         })
     };
-    let al = sim::followai::AlertIn { clock: f.clock, group, me, at_cell: &at_cell, who: &who, tick: &kc.tick, k: &kc.alert, stack_m10, target_seen: Some(false), vehicles: f.vehicles };
+    let al = sim::followai::AlertIn {
+        clock: f.clock,
+        group,
+        me,
+        at_cell: &at_cell,
+        who: &who,
+        tick: &kc.tick,
+        k: &kc.alert,
+        stack_m10,
+        target_seen: Some(false),
+        vehicles: f.vehicles,
+    };
     let rc = std::cell::RefCell::new(rand);
     let draw = || (rc.borrow_mut())();
     let occ_w = f.occupied.clone();
@@ -3088,9 +3643,22 @@ fn goto_frame(
     } else {
         false
     };
-    let inp = sim::gotoai::In { top, stack: &stack, aware: k.aware.decay.value, look9: false, restrained: false, vehicles, rand: Some(&draw), occupied: Some(&occ_f), still };
+    let inp = sim::gotoai::In {
+        top,
+        stack: &stack,
+        aware: k.aware.decay.value,
+        look9: false,
+        restrained: false,
+        vehicles,
+        rand: Some(&draw),
+        occupied: Some(&occ_f),
+        still,
+    };
     let _ = aware;
-    let fo = f.followers.get_mut(&i).ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
+    let fo = f
+        .followers
+        .get_mut(&i)
+        .ok_or("the AI's frame: no path words (no ai::GOTO made them)")?;
     fo.speed = k.speed;
     let r = match k.mode {
         3 => sim::gotoai::mode3(&cc, maps, fo, &body, &occupied, &al, &inp, dt).map(|(o, a)| {
@@ -3111,7 +3679,9 @@ fn goto_frame(
             let hc = &cc.hide;
             let mut glance = |here: Option<sim::aimap::Loc>| -> Result<(), String> {
                 let lk = lk.ok_or("func_00567690's glance: the look's constants not read")?;
-                let l = look.as_mut().ok_or("func_00567690's glance: the AI's look (CSealCtrl's m_look_*) not carried")?;
+                let l = look
+                    .as_mut()
+                    .ok_or("func_00567690's glance: the AI's look (CSealCtrl's m_look_*) not carried")?;
                 counts.glances += 1;
                 if 0 >= l.mode as i32 {
                     let here = here.ok_or("func_00567690's glance: m_mapLocValid never found")?;
@@ -3139,13 +3709,14 @@ fn goto_frame(
         }
         // lane ai22: mode 4 under the target state (CreepTick on the controller's goal)
         // (lane aibody15) and under the shot-at state (its step 0's SetAiMode(4))
-        4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {
-            if m1 {
-                let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
-                k.set_ai_mode(c, 1, Some(ladder));
-            }
-            o
-        }),
+        4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt)
+            .map(|(o, m1)| {
+                if m1 {
+                    let ladder = body.state == 5 || body.top_state == 5 || body.top_anim == 46 || kc.ladder_anims.contains(&body.top_anim);
+                    k.set_ai_mode(c, 1, Some(ladder));
+                }
+                o
+            }),
         m => Err(format!("the AI's mode-{m} frame not written record-free")),
     };
     match r {
@@ -3179,19 +3750,30 @@ fn player_sees_point(
     }
     let (epos, _, row2) = f.master.ok_or("func_005FD3E0: the player's place not given")?;
     let (_, ws, _) = f.master_body.ok_or("func_005FD3E0: the player's body state not given")?;
-    let loc = f.valid.ok_or("func_005FD3E0: the player's m_mapLocValid not known (the creation's invalid cell)")?;
+    let loc = f
+        .valid
+        .ok_or("func_005FD3E0: the player's m_mapLocValid not known (the creation's invalid cell)")?;
     let inside = match maps.map(loc.map) {
         None => false,
-        Some(mp) => mp.cell(loc).ok_or("func_005FD3E0: the player's cell off its map's runs (func_005561C0 reads past them)")? & 0x0100_0000 != 0,
+        Some(mp) => {
+            mp.cell(loc)
+                .ok_or("func_005FD3E0: the player's cell off its map's runs (func_005561C0 reads past them)")?
+                & 0x0100_0000
+                != 0
+        }
     };
     let d = [body.pos[0] - epos[0], body.pos[1] - epos[1], body.pos[2] - epos[2]];
     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let fm = k.mode as i32;
     let point = match fm {
         6 => return Err("func_005FD3E0: FollowMode 6 under PURSUE/TARGET (the follow state's m_7c/m_7d) not carried".into()),
-        3 if !fo.path.points.is_empty() && fo.path.state == sim::aipath::COMPLETE => maps.cell_center(fo.path.points[fo.path.points.len() - 1].loc),
+        3 if !fo.path.points.is_empty() && fo.path.state == sim::aipath::COMPLETE => {
+            maps.cell_center(fo.path.points[fo.path.points.len() - 1].loc)
+        }
         4 | 5 if k.goal.pos_valid => Some(k.goal.pos),
-        4 | 5 if fo.goal.is_some() => return Err("func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into()),
+        4 | 5 if fo.goal.is_some() => {
+            return Err("func_005FD3E0: m_goal_pos -- the controller's goal invalid, the walk's point held (one m_goal in the game)".into());
+        }
         _ => None,
     };
     let m = sim::tick::SightLine {
@@ -3234,7 +3816,11 @@ struct TaskHost<'a> {
 
 /// Lane aigoto: TASK_CELL (seal_tasks.cpp's TaskCell): the map the top 6 bits, x the next 13, y the low 13.
 fn task_cell(w: u32) -> sim::aimap::Loc {
-    sim::aimap::Loc { map: w >> 26, x: w >> 13 & 0x1fff, y: w & 0x1fff }
+    sim::aimap::Loc {
+        map: w >> 26,
+        x: w >> 13 & 0x1fff,
+        y: w & 0x1fff,
+    }
 }
 
 impl TaskHost<'_> {
@@ -3355,29 +3941,45 @@ impl sim::aitask::Host for TaskHost<'_> {
         }
         let r = maps.paint(l, value, flags, mode).map_err(|e| e.to_string())?;
         if std::env::var_os("AI11_PAINT").is_some() {
-            eprintln!("[ai11] PAINT {l:?} value {value} flags {flags:#x} mode {mode}: region {:?} changed {r}", maps.region_at(l).map(|r| (&r.name, r.dx, r.dy, r.kind)));
+            eprintln!(
+                "[ai11] PAINT {l:?} value {value} flags {flags:#x} mode {mode}: region {:?} changed {r}",
+                maps.region_at(l).map(|r| (&r.name, r.dx, r.dy, r.kind))
+            );
         }
         Ok(())
     }
     fn arg_seal(&mut self, index: i32) -> Option<usize> {
         let args = self.z.anims[self.a].args.as_ref()?;
-        let mut sel = args.iter().filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
+        let mut sel = args
+            .iter()
+            .filter_map(|x| if let Arg::Int(1, i) = x { Some(*i as usize) } else { None });
         sel.nth(usize::try_from(index).ok()?)
     }
     fn anim_name(&self, i: u16) -> Option<Vec<u8>> {
         self.z.name(self.a, i as usize).map(<[u8]>::to_vec)
     }
     fn anim(&self) -> String {
-        self.z.name(self.a, self.z.anims[self.a].name_index as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()
+        self.z
+            .name(self.a, self.z.anims[self.a].name_index as usize)
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_default()
     }
     fn entity_by_name(&self, name: &[u8]) -> Option<sim::aitask::Ent> {
         // the census's SEALs (no other entity is made yet); m_bit13 not computed -- by name and by id find the
         // same SEAL here (the list does not change)
         let i = self.seals.iter().position(|s| s.name.eq_ignore_ascii_case(name))?;
-        Some(sim::aitask::Ent { id: i as u32, seal: Some(i), bit13: false })
+        Some(sim::aitask::Ent {
+            id: i as u32,
+            seal: Some(i),
+            bit13: false,
+        })
     }
     fn entity_by_id(&self, id: u32) -> Option<sim::aitask::Ent> {
-        ((id as usize) < self.seals.len()).then_some(sim::aitask::Ent { id, seal: Some(id as usize), bit13: false })
+        ((id as usize) < self.seals.len()).then_some(sim::aitask::Ent {
+            id,
+            seal: Some(id as usize),
+            bit13: false,
+        })
     }
     fn seal_count(&self) -> usize {
         self.seals.len()
@@ -3400,7 +4002,9 @@ impl sim::aitask::Host for TaskHost<'_> {
     /// SEAL's GOTO (the stealth planner under state 8) is refused.
     fn goto_route(&mut self, s: usize, cells: &[u32]) -> Option<Result<bool, String>> {
         if self.seals.get(s)?.team & 2 != 0 {
-            return Some(Err("ai::GOTO on a Navy SEAL (GetDefaultRouteType's state-8 planner) not written".into()));
+            return Some(Err(
+                "ai::GOTO on a Navy SEAL (GetDefaultRouteType's state-8 planner) not written".into()
+            ));
         }
         let plan = self.follow.ai9.as_ref()?.plan.clone();
         let occ = self.follow.occupied.clone();
@@ -3413,7 +4017,12 @@ impl sim::aitask::Host for TaskHost<'_> {
             let f = self.follow.followers.get_mut(&s).unwrap();
             let ok = sim::gotoai::set_route(&plan, &w, f, &locs, sim::gotoai::enemy_route_type(false))?;
             if std::env::var_os("AG_TRACE").is_some() {
-                eprintln!("[ag] {} SetRoute {locs:?} from {:?}: {ok} (path state {})", String::from_utf8_lossy(&self.seals[s].name), f.here, f.path.state);
+                eprintln!(
+                    "[ag] {} SetRoute {locs:?} from {:?}: {ok} (path state {})",
+                    String::from_utf8_lossy(&self.seals[s].name),
+                    f.here,
+                    f.path.state
+                );
             }
             Ok(ok)
         })();
@@ -3462,7 +4071,9 @@ impl sim::aitask::Host for TaskHost<'_> {
             Err(e) => return Some(Err(e)),
         };
         if stance == 2 && f.stance != 2 {
-            return Some(Err("ai::STANCE: DoSetStance(PRONE)'s func_00562C80 (the room to lie down) not given here".into()));
+            return Some(Err(
+                "ai::STANCE: DoSetStance(PRONE)'s func_00562C80 (the room to lie down) not given here".into(),
+            ));
         }
         f.asked = stance;
         f.m280 = 0.0;
@@ -3580,7 +4191,9 @@ fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usi
     if let Some(fo) = follow.followers.get_mut(&i) {
         fo.goal = None;
     }
-    let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) else { return };
+    let Some(cv) = k.follow_covered.as_mut().filter(|cv| cv.stance.is_none()) else {
+        return;
+    };
     cv.stance = bits.map(|b| b.0);
     cv.bit2 = bits.and_then(|b| b.1);
     let mut drew = false;
@@ -3589,7 +4202,8 @@ fn follow_covered_push(k: &mut sim::aitask::Ctl, follow: &mut FollowFree, i: usi
         0
     });
     if drew {
-        k.refused.get_or_insert("CAiSFollow::OnSignal(2) under a TARGET/PURSUE push: a draw asked (not the push's)".into());
+        k.refused
+            .get_or_insert("CAiSFollow::OnSignal(2) under a TARGET/PURSUE push: a draw asked (not the push's)".into());
     }
 }
 
@@ -3630,7 +4244,8 @@ impl MHost<'_> {
             self.ai_group_unrun(z);
         }
         if let Some(n) = ai_cmd(ty) {
-            z.refused.get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
+            z.refused
+                .get_or_insert(format!("ai::{n}: the AI's command (sim::ai does not run it record-free)"));
         }
         true
     }
@@ -3663,7 +4278,11 @@ impl MHost<'_> {
             (Some(_), Some((a, _, _))) => format!("{name} ({})", a.split('#').next().unwrap_or(&a)),
             _ => name,
         };
-        let why = if ai_cmd(ty).is_some() { "the AI's command (sim::ai does not run it record-free)" } else { "a record fed it: not computed here" };
+        let why = if ai_cmd(ty).is_some() {
+            "the AI's command (sim::ai does not run it record-free)"
+        } else {
+            "a record fed it: not computed here"
+        };
         z.refused.get_or_insert(format!("{name}: {why}"));
         false
     }
@@ -3684,7 +4303,18 @@ impl MHost<'_> {
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
+        let mut h = TaskHost {
+            maps: self.aimaps.as_deref_mut(),
+            planning,
+            health: &f.health,
+            seals: &f.seals,
+            ctls: &mut f.ctls,
+            z,
+            a,
+            rand: &mut self.ps.rand,
+            follow: &mut f.follow,
+            views: &f.views,
+        };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
@@ -3703,9 +4333,22 @@ impl MHost<'_> {
 
     /// Lane ai5: an ai::GROUP's Begin not run (`sim::aitask::group_unrun`): every AI's InGroup unknown from here.
     fn ai_group_unrun(&mut self, z: &Zanim) {
-        let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
+        let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else {
+            return;
+        };
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
+        let mut h = TaskHost {
+            maps: self.aimaps.as_deref_mut(),
+            planning,
+            health: &f.health,
+            seals: &f.seals,
+            ctls: &mut f.ctls,
+            z,
+            a,
+            rand: &mut self.ps.rand,
+            follow: &mut f.follow,
+            views: &f.views,
+        };
         sim::aitask::group_unrun(&mut h);
     }
 
@@ -3794,9 +4437,12 @@ impl crate::mzanim::Mission {
             pending.push((format!("{name}_ambient"), args()));
         }
         load_valves(&mut self.z, &seals);
-        self.free = Some(Free { seals, pending, ..Default::default() });
+        self.free = Some(Free {
+            seals,
+            pending,
+            ..Default::default()
+        });
     }
-
 
     /// Lane pworld8: the node universe's camera as the walk left it (a mission camera's anim moves it while the
     /// dynamics are released: the view then).
@@ -3825,7 +4471,10 @@ impl crate::mzanim::Mission {
                 for t in 0..32 {
                     let v = self.z.valve_create(format!("aiteam_{t:02}").as_bytes(), 2);
                     if !self.z.unknown_valves.iter().any(|u| u.0 == v) {
-                        self.z.unknown_valves.push((v, format!("aiteam_{t:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+                        self.z.unknown_valves.push((
+                            v,
+                            format!("aiteam_{t:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here"),
+                        ));
                     }
                 }
             }
@@ -3838,7 +4487,13 @@ impl crate::mzanim::Mission {
 
     /// One walk with no record at `dt` (the scheduler's), the camera `cam` (the node universe's, the last frame's).
     /// `Err` only where the walk itself cannot go on.
-    pub fn tick_free(&mut self, tree: &mut gamez::node::Node, assets: &mut gamez::world::Assets, dt: f32, cam: Option<[f32; 16]>) -> Result<(), String> {
+    pub fn tick_free(
+        &mut self,
+        tree: &mut gamez::node::Node,
+        assets: &mut gamez::world::Assets,
+        dt: f32,
+        cam: Option<[f32; 16]>,
+    ) -> Result<(), String> {
         let f = self.free.as_mut().ok_or("not started (start_free)")?;
         f.walks += 1;
         let frame = f.walks;
@@ -3863,7 +4518,11 @@ impl crate::mzanim::Mission {
             wt: Some(dt),
             walked: true,
             cam,
-            census: vec![Census { at: 0, ents, pickups: vec![] }],
+            census: vec![Census {
+                at: 0,
+                ents,
+                pickups: vec![],
+            }],
             ..Default::default()
         };
         let before = self.z.task_names();
@@ -3885,8 +4544,14 @@ impl crate::mzanim::Mission {
         // lane pworld8: while a film has the dynamics released, the world camera is the node the walk's anim placed
         // (CAppCamera::Tick does not run): the frame's camera is the walk's, not the caller's
         let released = self.film.as_ref().is_some_and(|f| !f.dynamics);
-        let walked = if released { self.nodes.named.get(&b"camera"[..]).copied() } else { None };
-        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else { return Ok(()) };
+        let walked = if released {
+            self.nodes.named.get(&b"camera"[..]).copied()
+        } else {
+            None
+        };
+        let Some(cam) = walked.or(rec.cam).or(self.last_cam) else {
+            return Ok(());
+        };
         self.nodes.named.insert(b"camera".to_vec(), cam);
         let campos = [cam[12], cam[13], cam[14]];
         if self.ps.wind_known {
@@ -3920,7 +4585,9 @@ impl crate::mzanim::Mission {
             if self.ps.sources[s].deleted {
                 continue;
             }
-            let mtw = self.ps.sources[s].node.and_then(|n| crate::mzanim::node_world_matrix(tree, &self.nodes, n));
+            let mtw = self.ps.sources[s]
+                .node
+                .and_then(|n| crate::mzanim::node_world_matrix(tree, &self.nodes, n));
             if let Err(e) = self.ps.source_tick(s, rec.dt, mtw) {
                 *f.refused.entry(format!("a source's tick: {e}")).or_default() += 1;
             }
@@ -3979,7 +4646,11 @@ impl Lens {
     /// every channel (flag 0x10, CVisual::SetLightTints) or each whose bit 0-3 is set (SetLightTint).
     pub fn scale_color(&mut self, rec: &[u8]) -> Result<bool, String> {
         let ch = *rec.get(4).ok_or("SCALE_COLOR: a short record")?;
-        let f = |o: usize| rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"));
+        let f = |o: usize| {
+            rec.get(o..o + 4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .ok_or_else(|| format!("SCALE_COLOR: the record ends before {o}"))
+        };
         let color = [f(8)?, f(12)?, f(16)?, f(20)?];
         let time = f(24)?;
         self.scale_ticks += 1;
@@ -4084,7 +4755,9 @@ pub struct Message {
 }
 
 fn f32_at(rec: &[u8], o: usize) -> Result<f32, String> {
-    rec.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("TRUE_COLOR_SCALE: the record ends before {o}"))
+    rec.get(o..o + 4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| format!("TRUE_COLOR_SCALE: the record ends before {o}"))
 }
 
 impl Lens {
@@ -4113,7 +4786,10 @@ impl Lens {
             let o = expr_off as usize;
             let key = |i: usize| -> Result<(f32, [f32; 4]), String> {
                 let b = o + 20 * i;
-                Ok((f32_at(rec, b)?, [f32_at(rec, b + 4)?, f32_at(rec, b + 8)?, f32_at(rec, b + 12)?, f32_at(rec, b + 16)?]))
+                Ok((
+                    f32_at(rec, b)?,
+                    [f32_at(rec, b + 4)?, f32_at(rec, b + 8)?, f32_at(rec, b + 12)?, f32_at(rec, b + 16)?],
+                ))
             };
             let mut t = *dt + cmd_timer;
             if !(time <= 0.0) && !(t <= time) {
@@ -4176,7 +4852,11 @@ impl Lens {
         } else {
             MessageText::Name(name(ni as usize).ok_or("MESSAGE: the anim has no such name")?)
         };
-        self.messages.push(Message { text, centered: b[11] != 0, scale: f32::from_le_bytes(b[12..16].try_into().unwrap()) });
+        self.messages.push(Message {
+            text,
+            centered: b[11] != 0,
+            scale: f32::from_le_bytes(b[12..16].try_into().unwrap()),
+        });
         Ok(true)
     }
 }
@@ -4278,7 +4958,12 @@ impl Default for Film {
 }
 
 /// The names of [`Film::ids`]' commands, in order.
-pub const FILM_CMDS: [&str; 4] = ["DYNAMICS_RELEASE_CAMERA", "DYNAMICS_ACQUIRE_CAMERA", "SET_CAMERA_REGION_TEST", "GET_CAMERA_REGION_TEST"];
+pub const FILM_CMDS: [&str; 4] = [
+    "DYNAMICS_RELEASE_CAMERA",
+    "DYNAMICS_ACQUIRE_CAMERA",
+    "SET_CAMERA_REGION_TEST",
+    "GET_CAMERA_REGION_TEST",
+];
 
 impl Film {
     /// One of the camera's switch commands (`k` its place in [`FILM_CMDS`]) on its record `rec`: its answer.
@@ -4311,7 +4996,9 @@ impl Film {
         if playing {
             return Ok(false);
         }
-        let alive = self.owner_alive.ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
+        let alive = self
+            .owner_alive
+            .ok_or("PlayCamera: the HUD owner's life (m_socom2_e1_4) not given")?;
         let go = alive && !matches!(abort, Some(1 | 2));
         if !go {
             self.refused_by_game += 1;
@@ -4323,7 +5010,9 @@ impl Film {
             let night = self.night.ok_or("PlayCamera: the world's m_night_mission not given")?;
             let zs = self.zoom_state.ok_or("PlayCamera: the owner's m_zoomstate not given")?;
             if night && zs != -1 {
-                return Err(format!("PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"));
+                return Err(format!(
+                    "PlayCamera: the night mission's lens swap without LensFxOn (zoom state {zs}) not written"
+                ));
             }
         }
         Ok(true)
@@ -4390,13 +5079,26 @@ impl MHost<'_> {
         }
         // a camera with no ON_CALL_ANIMATION: CMissionCam's m_anim null -- PlayCamera returns
         let Some(name) = cam.1 else { return Ok(()) };
-        let Some(a) = z.get_anim(&name) else { return Err(format!("PlayCamera: the camera's anim {} not loaded", String::from_utf8_lossy(&name))) };
+        let Some(a) = z.get_anim(&name) else {
+            return Err(format!(
+                "PlayCamera: the camera's anim {} not loaded",
+                String::from_utf8_lossy(&name)
+            ));
+        };
         z.refresh_anim(self, a);
         if std::env::var_os("PW_FILM_DBG").is_some() {
             for i in 1..6 {
                 let n = z.get_node(self, a, i, true);
-                let names: Vec<String> = (0..8).filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned())).collect();
-                eprintln!("[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}", String::from_utf8_lossy(&name), z.node_ref_word(a, i), n, n.and_then(|n| self.nodes.places.get(n).cloned()));
+                let names: Vec<String> = (0..8)
+                    .filter_map(|k| z.name(a, k).map(|x| String::from_utf8_lossy(x).into_owned()))
+                    .collect();
+                eprintln!(
+                    "[pw] film {}: node {i} word {:?} -> {:?} {:?}; names {names:?}",
+                    String::from_utf8_lossy(&name),
+                    z.node_ref_word(a, i),
+                    n,
+                    n.and_then(|n| self.nodes.places.get(n).cloned())
+                );
             }
         }
         if z.activate(self, a, None).is_none() {
@@ -4471,7 +5173,10 @@ pub fn load_valves(z: &mut Zanim, seals: &[FreeSeal]) {
     let count = team_counts(seals, &[]);
     for (i, &v) in teams.iter().enumerate() {
         z.set_valve(v, count[i]);
-        z.unknown_valves.push((v, format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here")));
+        z.unknown_valves.push((
+            v,
+            format!("aiteam_{i:02}: RefreshTeamValves' count of the world's turrets and vehicles not made here"),
+        ));
     }
 }
 
@@ -4488,7 +5193,11 @@ pub fn loaded_team(s: &FreeSeal) -> u32 {
 /// caller) adds nothing.
 pub fn team_counts(seals: &[FreeSeal], hookups: &[Hookup]) -> [i32; 32] {
     let mut count = [0i32; 32];
-    let masks = seals.iter().filter(|s| s.alive).map(loaded_team).chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
+    let masks = seals
+        .iter()
+        .filter(|s| s.alive)
+        .map(loaded_team)
+        .chain(hookups.iter().filter(|h| h.alive).map(|h| h.team));
     for m in masks {
         for (i, c) in count.iter_mut().enumerate() {
             if m & (1 << i) != 0 {

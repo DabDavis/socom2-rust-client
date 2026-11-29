@@ -348,6 +348,9 @@ impl Scene {
                 g.lock().unwrap().kick(mem, clut, kind, &off, v)
             }));
         } else {
+            // (lane r0) textures over the GPU's buffers decoded by the GPU back end, not first on the CPU by the GS
+            // (`R0_FB_TEX_CPU=1`: the GS decodes them as before -- lane switch)
+            self.pipe.gs.gpu_fb_textures = !std::env::var("R0_FB_TEX_CPU").is_ok_and(|v| v == "1");
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
                 let t = std::time::Instant::now();
                 g.lock().unwrap().kick(mem, clut, kind, ctx, v);
@@ -1761,7 +1764,9 @@ impl Scene {
         // (the GPU back end draws the passes too: its frame buffer as a texture, `tex_from_buffers`)
         // the last frame's sample into its slot, before anything reads the ring
         if let Some((slot, rx)) = self.post_pending.take() {
+            let t0 = std::time::Instant::now();
             let br = rx.recv().expect("the GS thread's post sample");
+            client::pipeline::ptimes::add_named("live_post: last sample's recv", t0);
             if std::env::var("PP20_POST_LOG").is_ok_and(|v| v == "1") {
                 eprintln!("[pp20] post: last frame's sample {br}");
             }
@@ -1961,15 +1966,23 @@ impl Scene {
         // (lane hud) `--play`'s computed HUD: RenderWorld, the HUD, the swap (on this thread)
         if let Some(leaves) = self.hud_leaves.take() {
             let was = self.hide_camera_entity(None);
+            let t0 = std::time::Instant::now();
             let st = self
                 .pipe
                 .render_world(self.world.as_ref().unwrap(), &self.engine.assets, m, 0.0, self.regions);
+            client::pipeline::ptimes::add_named("render_world (+wait_gs)", t0);
             if was.is_some() {
                 self.hide_camera_entity(was);
             }
+            let t0 = std::time::Instant::now();
             self.live_post();
+            client::pipeline::ptimes::add_named("live_post", t0);
+            let t0 = std::time::Instant::now();
             self.draw_hud(&leaves, (st.world_result & 1) as usize);
+            client::pipeline::ptimes::add_named("draw_hud", t0);
+            let t0 = std::time::Instant::now();
             self.pipe.swap(true, true);
+            client::pipeline::ptimes::add_named("swap", t0);
             t.pkt += st.t_pkt;
             return st;
         }
@@ -3643,6 +3656,7 @@ fn print_times(t: &Times, wall: f64) {
         present * 1e3 / n
     );
     render::prof_report(t.n as u64);
+    client::pipeline::ptimes::report(t.n as u64);
 }
 
 fn main() {
@@ -4478,6 +4492,7 @@ fn main() {
                 let t0 = std::time::Instant::now();
                 let m = s.play_frame(&mut p, &pad, frame_dt);
                 sim_s += t0.elapsed().as_secs_f64();
+                client::pipeline::ptimes::add_named("play_frame (the tick)", t0);
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;

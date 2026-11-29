@@ -2028,7 +2028,23 @@ impl GpuGs {
             }
         };
         if hit.is_empty() {
-            return ctx.texture.clone().map(TexSrc::Cpu);
+            return match &ctx.texture {
+                Some(t) => Some(TexSrc::Cpu(t.clone())),
+                // (lane r0) the GS left this one to us (`gs::Gs::gpu_fb_textures`: it touches a buffer's blocks):
+                // decoded on the GPU out of memory's copy, or on the CPU where texdec does not take it
+                None => Some(match self.gpu_texture(mem, clut, t, &[]) {
+                    Some(k) => TexSrc::Gpu(k),
+                    None => {
+                        self.own_serial += 1;
+                        TexSrc::Cpu(Arc::new(Texture {
+                            w: t.width(),
+                            h: t.height(),
+                            px: gs::tex::decode(mem, clut, t),
+                            serial: self.own_serial,
+                        }))
+                    }
+                }),
+            };
         }
         self.texture_from(mem, clut, ctx, hit)
     }
@@ -2158,7 +2174,7 @@ impl GpuGs {
     /// of GS memory's GPU copy -- what the sources' write-backs and a decode out of memory give, without the
     /// write-backs (the sources stay unwritten). None: not a case it takes (the write-backs then).
     fn gpu_texture(&mut self, mem: &LocalMem, clut: &Clut, t: &TexCtx, src: &[usize]) -> Option<u64> {
-        if src.is_empty() || src.len() > 4 || !src.iter().all(|&j| self.gpu_source(j)) {
+        if src.len() > 4 || !src.iter().all(|&j| self.gpu_source(j)) {
             return None;
         }
         let (w, h) = (t.width(), t.height());
@@ -2224,8 +2240,9 @@ impl GpuGs {
                     params,
                     out_view,
                     dec_group: None,
-                    dec_for: Vec::new(),
-                    map_for: Vec::new(),
+                    // (sentinels: an empty source list is a real one -- lane r0's memory-only decode)
+                    dec_for: vec![usize::MAX],
+                    map_for: vec![(usize::MAX, 0, [0; 4])],
                     last: None,
                 },
             );

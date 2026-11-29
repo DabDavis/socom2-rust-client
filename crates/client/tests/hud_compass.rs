@@ -218,7 +218,12 @@ fn hud_anchors() {
     };
     let mut disc = disc;
     let ovl = overlay::overlays_cached(&mut disc, overlay::cache_dir().as_deref()).expect("the overlays");
-    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
+    let game = disc
+        .entries()
+        .iter()
+        .map(|e| e.path.to_ascii_lowercase())
+        .find(|p| p.ends_with("/m51.zdb"))
+        .expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let maps = sim::aimap::AiMaps::load(&mut files, "m51", &ovl.zsealetc).expect("aimaps.mps");
@@ -241,15 +246,24 @@ fn hud_anchors() {
         prev = Some(pos);
         let names = c_names(&t);
         lines += 1;
-        let theirs: Vec<(Vec<u8>, Anchor)> = names.into_iter().zip(anchors).filter_map(|(n, a)| Some((n.into_bytes(), a?))).collect();
+        let theirs: Vec<(Vec<u8>, Anchor)> = names
+            .into_iter()
+            .zip(anchors)
+            .filter_map(|(n, a)| Some((n.into_bytes(), a?)))
+            .collect();
         // TickObjectives' anchors (PRIMARY OBJ / SECONDARY OBJ: the objective list's current one, made
         // once a second after it) are not computed: left out, counted
         // (and seal.cpp's HOSTILE ACQUIRED, type 10: a sensed enemy's, the AI's)
-        let core: Vec<&(Vec<u8>, Anchor)> = theirs.iter().filter(|(n, _)| n != b"PRIMARY OBJ" && n != b"SECONDARY OBJ" && n != b"HOSTILE ACQUIRED").collect();
+        let core: Vec<&(Vec<u8>, Anchor)> = theirs
+            .iter()
+            .filter(|(n, _)| n != b"PRIMARY OBJ" && n != b"SECONDARY OBJ" && n != b"HOSTILE ACQUIRED")
+            .collect();
         objectives += theirs.len() - core.len();
         let is_mate = |n: &[u8]| n == b"ABLE" || n == b"BRAVO";
         let mates = core.iter().filter(|(n, _)| is_mate(n)).count();
-        let same_as = |a: &[&(Vec<u8>, Anchor)], b: &[(Vec<u8>, Anchor)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && key(&a.1) == key(&b.1));
+        let same_as = |a: &[&(Vec<u8>, Anchor)], b: &[(Vec<u8>, Anchor)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && key(&a.1) == key(&b.1))
+        };
         // theCompass's order: the mission's anchors, the SEALs', the extraction's
         let same = core.len() == head.len() + mates + tail.len()
             && same_as(&core[..head.len()], &head)
@@ -260,7 +274,11 @@ fn hud_anchors() {
             first.get_or_insert_with(|| format!("{t:?}"));
         }
     }
-    eprintln!("anchors: {lines} [hd] C lines, {differ} differ ({} nav, {} extraction; {objectives} objective and hostile anchors not computed); first {first:?}", head.len() - 1, tail.len());
+    eprintln!(
+        "anchors: {lines} [hd] C lines, {differ} differ ({} nav, {} extraction; {objectives} objective and hostile anchors not computed); first {first:?}",
+        head.len() - 1,
+        tail.len()
+    );
     eprintln!("the owner's cell: GetLocation(its position) differs on {loc_differ} lines; the line before's position's on {valid_differ}");
     assert!(lines > 0);
     assert_eq!(differ, 0);
@@ -277,7 +295,10 @@ fn hud_anchors() {
         }
     }
     let sorted: Vec<Vec<u8>> = head.iter().filter(|(_, a)| a.maploc.is_some()).map(|(n, _)| n.clone()).collect();
-    eprintln!("control: the table's order {:?}", unsorted.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>());
+    eprintln!(
+        "control: the table's order {:?}",
+        unsorted.iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>()
+    );
     assert_ne!(unsorted, sorted, "the control should differ");
 }
 

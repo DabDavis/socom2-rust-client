@@ -79,8 +79,6 @@ fn side_by_side(path: &Path, w: u32, h: u32, panels: &[&[u8]]) {
     e.write_header().unwrap().write_image_data(&img).unwrap();
 }
 
-
-
 #[test]
 fn seal_images_agree_with_the_ports_gs() {
     let Some(mut disc) = oracle::disc() else { return };
@@ -148,7 +146,12 @@ fn seal_images_agree_with_the_ports_gs() {
         cast.motion = gamez::motion::Motion::load(&mut f, &db);
         cast.animsets = gamez::animset::AnimSets::load(&mut f, &builtin, cast.motion.as_ref().unwrap());
         let held: Vec<usize> = (0..cast.chars.types.len())
-            .filter(|&i| cast.chars.types[i].model_name.as_deref().is_some_and(|n| e.assets.find_model(n).is_some()))
+            .filter(|&i| {
+                cast.chars.types[i]
+                    .model_name
+                    .as_deref()
+                    .is_some_and(|n| e.assets.find_model(n).is_some())
+            })
             .collect();
         if held.is_empty() {
             continue;
@@ -162,12 +165,20 @@ fn seal_images_agree_with_the_ports_gs() {
             v
         };
         // the atoms' centre (pkt's cameras look at it)
-        let pts: Vec<[f32; 3]> = w.tree.children.iter().filter(|n| n.ty() != 10).map(|n| {
-            let m = n.matrix();
-            [m[12], m[13], m[14]]
-        }).collect();
+        let pts: Vec<[f32; 3]> = w
+            .tree
+            .children
+            .iter()
+            .filter(|n| n.ty() != 10)
+            .map(|n| {
+                let m = n.matrix();
+                [m[12], m[13], m[14]]
+            })
+            .collect();
         let k = pts.len().max(1) as f32;
-        let c = pts.iter().fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
+        let c = pts
+            .iter()
+            .fold([0f32; 3], |a, p| [a[0] + p[0] / k, a[1] + p[1] / k, a[2] + p[2] / k]);
         let mk = |assets: &gamez::world::Assets| {
             let mut p = Pipeline::new(&ovl).unwrap();
             let t = client::textures::TexMgr::new(assets, boundary).expect("the texture manager");
@@ -180,7 +191,9 @@ fn seal_images_agree_with_the_ports_gs() {
             let mut p = mk(&e.assets);
             g.borrow_mut().reset();
             let g = g.clone();
-            p.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| g.borrow_mut().kick(mem, clut, kind, ctx, v)));
+            p.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
+                g.borrow_mut().kick(mem, clut, kind, ctx, v)
+            }));
             p
         });
         let step = (held.len() / per_map).max(1);
@@ -202,17 +215,33 @@ fn seal_images_agree_with_the_ports_gs() {
             } else {
                 gamez::chars::Control::Ai
             };
-            let theirs = o.character(&cast.chars.types[ty].name, name.as_bytes(), ctl as u32, &m).expect("op 25");
+            let theirs = o
+                .character(&cast.chars.types[ty].name, name.as_bytes(), ctl as u32, &m)
+                .expect("op 25");
             // the first in its creation pose, the others posed by a script
-            let anim = if k == 0 { vec![] } else { anims[(k * 37 + 11) % anims.len()].clone() };
+            let anim = if k == 0 {
+                vec![]
+            } else {
+                anims[(k * 37 + 11) % anims.len()].clone()
+            };
             let t = 0.3 + 0.2 * k as f32;
             o.pose(theirs.index, &anim, t, 7).expect("op 26");
             let mut pipes: Vec<&mut Pipeline> = vec![&mut cpu];
             if let Some(g) = gp.as_mut() {
                 pipes.push(g);
             }
-            client::seals::spawn(&mut cast, &mut e.assets, &mut w, &mut pipes, ty, name.as_bytes(), ctl, &m, (k != 0).then(|| (anim.as_slice(), t)))
-                .expect("spawned");
+            client::seals::spawn(
+                &mut cast,
+                &mut e.assets,
+                &mut w,
+                &mut pipes,
+                ty,
+                name.as_bytes(),
+                ctl,
+                &m,
+                (k != 0).then(|| (anim.as_slice(), t)),
+            )
+            .expect("spawned");
             nseals += 1;
         }
         let at = [c[0], c[1] + 10.0, c[2]];
@@ -275,14 +304,20 @@ fn seal_images_agree_with_the_ports_gs() {
                 fails.push(format!("{db} view {ci}: {bytes} bytes of GS memory differ from the port's"));
             }
             if gw < 0.99 {
-                fails.push(format!("{db} view {ci}: the GPU's picture within 8 of the port's on {:.2}%", gw * 100.0));
+                fails.push(format!(
+                    "{db} view {ci}: the GPU's picture within 8 of the port's on {:.2}%",
+                    gw * 100.0
+                ));
             }
             if gw.is_finite() {
                 worst_gpu = worst_gpu.min(gw);
             }
         }
     }
-    eprintln!("SEAL pictures (op 19): {nseals} SEALs, {nframes} views; the worst GPU view {:.2}% within 8", worst_gpu * 100.0);
+    eprintln!(
+        "SEAL pictures (op 19): {nseals} SEALs, {nframes} views; the worst GPU view {:.2}% within 8",
+        worst_gpu * 100.0
+    );
     for x in &fails {
         eprintln!("FAIL {x}");
     }

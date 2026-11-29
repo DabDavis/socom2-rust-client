@@ -378,6 +378,12 @@ pub struct Gs {
     pub readback: Vec<u32>,
     /// rasterise in software (gs.c's pixel pipeline, crate::soft), writing local memory
     pub rasterize: bool,
+    /// (lane r0) the kick hook decodes, itself, every texture that touches a block a GPU buffer holds
+    /// ([`LocalMem::watch_fb`]): the context carries no CPU decode of it (`texture` None with `tme` set). Set
+    /// by a GPU back end's owner (the viewer); never with `rasterize`, a sampler script or `draws`.
+    pub gpu_fb_textures: bool,
+    /// per texture (tbp, tbw, psm, tw, th) whether it touches a GPU-held block, as of `mem.fb_watch_gen`
+    fb_touch: crate::fx::FxMap<(u32, u32, u32, u32, u32), (u64, bool)>,
     /// collect every kicked primitive here (for a GPU back end)
     pub draws: Option<Vec<Draw>>,
     /// the tags the parser took, per path (for the recorder's TAG check)
@@ -422,6 +428,8 @@ impl Gs {
             paths: [GifPath::default(); 4],
             readback: Vec::new(),
             rasterize: false,
+            gpu_fb_textures: false,
+            fb_touch: Default::default(),
             draws: None,
             tag_log: None,
             feed_log: None,
@@ -1092,7 +1100,16 @@ impl Gs {
                 t.cpsm |= bits(t0, 56, 5) << 8;
             }
             p.tex = t;
-            p.texture = Some(self.texture(&t));
+            p.texture = if self.gpu_fb_textures
+                && !self.rasterize
+                && self.sampler_script.is_none()
+                && self.draws.is_none()
+                && self.fb_touched(&t)
+            {
+                None
+            } else {
+                Some(self.texture(&t))
+            };
         }
         self.ctx_serial += 1;
         p.serial = self.ctx_serial;
@@ -1138,6 +1155,20 @@ impl Gs {
             }
         }
         h
+    }
+
+    /// (lane r0) Whether texture `t` reads a block a GPU buffer holds (kept per texture while no block is newly held).
+    fn fb_touched(&mut self, t: &TexCtx) -> bool {
+        let key = (t.tbp, t.tbw, t.psm, t.tw, t.th);
+        let g = self.mem.fb_watch_gen;
+        if let Some(&(eg, v)) = self.fb_touch.get(&key)
+            && eg == g
+        {
+            return v;
+        }
+        let v = crate::tex::blocks(t).iter().any(|&b| self.mem.is_fb_watched(b));
+        self.fb_touch.insert(key, (g, v));
+        v
     }
 
     /// The decoded texture for a context: cached by its fields, the CLUT entries it reads and

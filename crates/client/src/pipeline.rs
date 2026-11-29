@@ -363,9 +363,16 @@ impl VuProf {
             })
         });
         #[cfg(feature = "oracle")]
-        return Some(VuProf { every, spec, ..Default::default() });
+        return Some(VuProf {
+            every,
+            spec,
+            ..Default::default()
+        });
         #[cfg(not(feature = "oracle"))]
-        Some(VuProf { every, ..Default::default() })
+        Some(VuProf {
+            every,
+            ..Default::default()
+        })
     }
     fn end_frame(&mut self) {
         self.frames += 1;
@@ -414,7 +421,10 @@ impl VuProf {
             sp.by.clear();
             eprintln!("[vu1]   refused on: {:?}", sp.why);
             if sp.by_frame {
-                eprintln!("[vu1]   frame mode: launches before the first refusal {} pairs {}", sp.launch_ok, sp.pairs_ok);
+                eprintln!(
+                    "[vu1]   frame mode: launches before the first refusal {} pairs {}",
+                    sp.launch_ok, sp.pairs_ok
+                );
                 (sp.launch_ok, sp.pairs_ok) = (0, 0);
             }
             sp.why.clear();
@@ -436,7 +446,10 @@ impl SpecExp {
         e[10] += self.true_res.len() as u64;
         if self.dead || self.spec_res.len() != self.true_res.len() {
             e[3] += 1;
-            *self.why.entry(format!("dead after {} of {}", self.spec_res.len(), self.true_res.len())).or_default() += 1;
+            *self
+                .why
+                .entry(format!("dead after {} of {}", self.spec_res.len(), self.true_res.len()))
+                .or_default() += 1;
         } else {
             if !self.trk.ok {
                 // what else would refuse it
@@ -446,7 +459,11 @@ impl SpecExp {
                 *self.why.entry(format!("untracked, then {v:?}")).or_default() += 1;
             }
             let (mut cs, mut cm) = (ts, tm.clone());
-            match self.trk.valid(&gs, &gm, &ts, &tm).and_then(|_| self.trk.commit(&gs, &gm, &self.vu.state, &self.vu.mem, &mut cs, &mut cm)) {
+            match self
+                .trk
+                .valid(&gs, &gm, &ts, &tm)
+                .and_then(|_| self.trk.commit(&gs, &gm, &self.vu.state, &self.vu.mem, &mut cs, &mut cm))
+            {
                 Ok(()) => {
                     let same = self.spec_res == self.true_res && cs == *ls && cm == *lm;
                     e[if same { 1 } else { 2 }] += 1;
@@ -467,7 +484,10 @@ impl SpecExp {
                     let (g, t) = (mv(&gs), mv(&ts));
                     for b in 0..10 {
                         if r.m >> b & 1 != 0 && g[b] != t[b] {
-                            *self.why.entry(["accx", "accy", "accz", "accw", "q", "p", "i", "mac", "clip", "status"][b].into()).or_default() += 1;
+                            *self
+                                .why
+                                .entry(["accx", "accy", "accz", "accw", "q", "p", "i", "mac", "clip", "status"][b].into())
+                                .or_default() += 1;
                         }
                     }
                     let mut nq = 0;
@@ -495,7 +515,11 @@ impl SpecExp {
     fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
         let wlog = vu.wlog.as_mut().map(std::mem::take).unwrap_or_default();
         // VU1_SPEC=frame: a segment is a frame's launches
-        let head = if self.by_frame { std::mem::take(&mut self.frame_mark) } else { pc != 873 && self.last_pc == 873 };
+        let head = if self.by_frame {
+            std::mem::take(&mut self.frame_mark)
+        } else {
+            pc != 873 && self.last_pc == 873
+        };
         self.last_pc = pc;
         if self.vu.micro != vu.micro {
             self.vu.micro.copy_from_slice(&vu.micro);
@@ -559,18 +583,27 @@ impl SpecExp {
                 let g = (self.vu.state, self.vu.mem.clone());
                 let mut t1 = vu::Track::new();
                 let r = self.vu.run_tracked(pc, &mut t1);
-                let ok = r.as_ref().is_ok_and(|r| !r.runaway)
-                    && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
+                let ok = r.as_ref().is_ok_and(|r| !r.runaway) && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
                 if ok {
                     self.pairs_ok += r.map(|r| r.steps as u64).unwrap_or(0);
                     self.launch_ok += 1;
                 } else {
                     let v = t1.valid(&g.0, &g.1, &vu.state, &vu.mem);
-                    *self.why.entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100)).or_default() += 1;
+                    *self
+                        .why
+                        .entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100))
+                        .or_default() += 1;
                     self.first_fail = Some(self.spec_res.len());
                 }
             }
-            self.spec_res.push(RunResult { end_pc: 0, kicks: Vec::new(), cycle: 0, t: 0, steps: 0, runaway: false });
+            self.spec_res.push(RunResult {
+                end_pc: 0,
+                kicks: Vec::new(),
+                cycle: 0,
+                t: 0,
+                steps: 0,
+                runaway: false,
+            });
             return;
         }
         match self.vu.run_tracked(pc, &mut self.trk) {
@@ -587,7 +620,9 @@ impl VifHost for ToGs<'_> {
     fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
-            let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+            let k = vu.micro[a..a + 4]
+                .iter()
+                .fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
             #[cfg(feature = "oracle")]
             if let Some(sp) = p.spec.as_mut() {
                 sp.before_launch(vu, pc);
@@ -886,6 +921,7 @@ impl Pipeline {
 
     /// Until the GS thread has finished all but the last frame sent (one frame in flight at most).
     fn wait_gs(&self) {
+        let _t = ptimes::Span::new(ptimes::MAIN_WAIT_GS);
         if let Some(w) = &self.worker {
             let n = w.frames.saturating_sub(1);
             let (m, cv) = &*w.state;
@@ -1059,7 +1095,12 @@ impl Pipeline {
                 let mut t_gs = 0.0;
                 let dbg = std::env::var_os("PIPE_DEBUG").is_some();
                 let mut by = [0f64; 3];
-                for m in rx {
+                loop {
+                    let t_idle = std::time::Instant::now();
+                    let Ok(m) = rx.recv() else { break };
+                    ptimes::add(ptimes::GS_IDLE, t_idle);
+                    let t_busy = std::time::Instant::now();
+                    let call = matches!(m, Msg::Call(_));
                     match m {
                         Msg::Cmds(batch) => {
                             let t = std::time::Instant::now();
@@ -1098,6 +1139,7 @@ impl Pipeline {
                             cv.notify_all();
                         }
                     }
+                    ptimes::add(if call { ptimes::GS_CALLS } else { ptimes::GS_BUSY }, t_busy);
                 }
                 gs
             })
@@ -1130,7 +1172,11 @@ impl Pipeline {
                     if dump.is_some() && vu.coverage.is_none() {
                         vu.coverage = Some(vec![0; 2048]);
                     }
-                    for m in vrx {
+                    loop {
+                        let t_idle = std::time::Instant::now();
+                        let Ok(m) = vrx.recv() else { break };
+                        ptimes::add(ptimes::VU_IDLE, t_idle);
+                        let t_busy = std::time::Instant::now();
                         match m {
                             VMsg::Words(w) => {
                                 let t0 = prof.is_some().then(std::time::Instant::now);
@@ -1165,6 +1211,7 @@ impl Pipeline {
                                 let _ = gtx.send(m);
                             }
                         }
+                        ptimes::add(ptimes::VU_BUSY, t_busy);
                     }
                     vu.set_micro_trusted(false);
                     AssertSend((vif, vu, prof))
@@ -1547,5 +1594,89 @@ impl Drop for Pipeline {
     /// The GS (and its kick hook) back on this thread before they are dropped.
     fn drop(&mut self) {
         self.settle();
+    }
+}
+
+/// (lane r0) `PIPE_TIMES=1`: where the threaded pipeline's threads spend a frame -- each worker's time waiting for
+/// work and busy on it, the caller's waits -- summed for [`ptimes::report`]. Wall-clock, cheap enough to leave on.
+pub mod ptimes {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub const GS_IDLE: usize = 0;
+    pub const GS_BUSY: usize = 1;
+    /// the GS thread's `after_gs` calls (a presenter, the post sample's peek, a flush and poll)
+    pub const GS_CALLS: usize = 2;
+    pub const VU_IDLE: usize = 3;
+    pub const VU_BUSY: usize = 4;
+    /// the caller in `wait_gs` (one frame in flight)
+    pub const MAIN_WAIT_GS: usize = 5;
+    /// the caller's own spans, named by the caller (`add_named`)
+    pub const USER0: usize = 6;
+    pub const N: usize = 14;
+    const NAMES: [&str; 6] = [
+        "GS thread idle",
+        "GS thread busy (commands)",
+        "GS thread busy (after_gs calls)",
+        "VU1 thread idle",
+        "VU1 thread busy",
+        "caller waiting in wait_gs",
+    ];
+    static T: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static USER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn on() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var_os("PIPE_TIMES").is_some_and(|v| v != "0"))
+    }
+    pub fn add(k: usize, since: std::time::Instant) {
+        if on() {
+            T[k].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    /// a caller's span under `name` (up to 8 names)
+    pub fn add_named(name: &'static str, since: std::time::Instant) {
+        if !on() {
+            return;
+        }
+        let mut u = USER.lock().unwrap();
+        let i = match u.iter().position(|&n| n == name) {
+            Some(i) => i,
+            None if u.len() < N - USER0 => {
+                u.push(name);
+                u.len() - 1
+            }
+            None => return,
+        };
+        drop(u);
+        T[USER0 + i].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    pub struct Span(usize, std::time::Instant);
+    impl Span {
+        pub fn new(k: usize) -> Span {
+            Span(k, std::time::Instant::now())
+        }
+    }
+    impl Drop for Span {
+        fn drop(&mut self) {
+            add(self.0, self.1);
+        }
+    }
+    /// The sums per frame over `frames`, printed (stderr) and cleared.
+    pub fn report(frames: u64) {
+        if !on() {
+            return;
+        }
+        let n = frames.max(1) as f64;
+        for (k, name) in NAMES.iter().enumerate() {
+            eprintln!(
+                "[pipe] {name:<34} {:>8.2} ms a frame",
+                T[k].swap(0, Ordering::Relaxed) as f64 / n * 1e-6
+            );
+        }
+        for (i, name) in USER.lock().unwrap().iter().enumerate() {
+            eprintln!(
+                "[pipe] caller: {name:<26} {:>8.2} ms a frame",
+                T[USER0 + i].swap(0, Ordering::Relaxed) as f64 / n * 1e-6
+            );
+        }
     }
 }

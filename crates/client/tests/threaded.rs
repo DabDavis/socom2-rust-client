@@ -228,7 +228,11 @@ fn threaded_mission_frames_leave_the_gs_as_one_thread_does() {
             eprintln!("{db}: the control (one frame more) did not differ");
         }
     }
-    assert!(caught * 2 >= names.len(), "the negative control was caught on {caught} of {} maps", names.len());
+    assert!(
+        caught * 2 >= names.len(),
+        "the negative control was caught on {caught} of {} maps",
+        names.len()
+    );
     eprintln!("{compared} mission frames compared: {} differ", fails.len());
     for x in &fails {
         eprintln!("  {x}");
