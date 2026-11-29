@@ -1842,9 +1842,30 @@ impl Scene {
         let (gpu, bp) = (self.gpu.clone(), self.pipe.zvid.render_buf << 5);
         let verify = std::env::var("PP20_POST_VERIFY").is_ok_and(|v| v == "1");
         let pts_v = if verify { pts.clone() } else { Vec::new() };
+        // (lane gpuperf) the samples peeked off the GPU (`peek_ct32`: what sync + read_pixel would answer, no
+        // write-back -- the full sync here was 26 ms of every --play frame); the sync when it refuses.
+        // GPUPERF_POST_SYNC=1 the old path; GPUPERF_PEEK_VERIFY=1 peeks, then syncs and asserts the same pixels.
+        let post_sync = std::env::var("GPUPERF_POST_SYNC").is_ok_and(|v| v == "1");
+        let peek_verify = std::env::var("GPUPERF_PEEK_VERIFY").is_ok_and(|v| v == "1");
         self.pipe.after_gs(Box::new(move |gs: &mut gs::Gs| {
-            gpu.lock().unwrap().sync(&mut gs.mem);
-            let _ = tx.send(post_sample(&gs.mem, bp, &pts));
+            let mut g = gpu.lock().unwrap();
+            let masked: Vec<(i32, i32)> = pts.iter().map(|&(x, y)| (x & 0x7FF, y & 0x7FF)).collect();
+            let peeked = if post_sync { None } else { g.peek_ct32(&gs.mem, bp, 10, &masked) };
+            let px = match peeked {
+                Some(px) => {
+                    if peek_verify {
+                        g.sync(&mut gs.mem);
+                        let want: Vec<u32> = masked.iter().map(|&(x, y)| gs.mem.read_pixel(0, bp, 10, x, y)).collect();
+                        assert_eq!(px, want, "GPUPERF_PEEK_VERIFY: the peeked samples differ from the synced read");
+                    }
+                    px
+                }
+                None => {
+                    g.sync(&mut gs.mem);
+                    masked.iter().map(|&(x, y)| gs.mem.read_pixel(0, bp, 10, x, y)).collect()
+                }
+            };
+            let _ = tx.send(post_sample_of(&px));
         }));
         if verify {
             // (lane vu1native) PP20_POST_VERIFY=1, the hold on the deferral: the old way -- settle, sync, read on this
@@ -5839,9 +5860,14 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 /// `pts` (PSMCT32, width 640: coordinates wrapped at 11 bits as the GS's), 0.4901 R + 0.4657 G + 0.0441 B over
 /// 256 a pixel.
 fn post_sample(mem: &gs::mem::LocalMem, bp: u32, pts: &[(i32, i32)]) -> f32 {
+    let px: Vec<u32> = pts.iter().map(|&(x, y)| mem.read_pixel(0, bp, 10, x & 0x7FF, y & 0x7FF)).collect();
+    post_sample_of(&px)
+}
+
+/// [`post_sample`] of the pixels read (CT32, as `read_pixel` answers them).
+fn post_sample_of(px: &[u32]) -> f32 {
     let (mut sum, mut weight) = ([0u32; 3], 0.0f32);
-    for &(x, y) in pts {
-        let c = mem.read_pixel(0, bp, 10, x & 0x7FF, y & 0x7FF);
+    for &c in px {
         weight += 256.0;
         sum[0] += c & 0xFF;
         sum[1] += (c >> 8) & 0xFF;

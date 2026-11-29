@@ -198,7 +198,11 @@ pub fn report(frames: u64) {
     let mut c = std::mem::take(&mut *CPU.lock().unwrap());
     c.sort_by(|a, b| b.2.total_cmp(&a.2));
     for (k, calls, secs) in &c {
-        eprintln!("[gpuperf]   host {k:<16} {:>8.1} a frame {:>8.3} ms", *calls as f64 / n, secs / n * 1e3);
+        eprintln!(
+            "[gpuperf]   host {k:<16} {:>8.1} a frame {:>8.3} ms",
+            *calls as f64 / n,
+            secs / n * 1e3
+        );
     }
     t.by_target.sort_by(|a, b| b.4.total_cmp(&a.4));
     for ((w, psm), c, nb, nv, ns) in &t.by_target {

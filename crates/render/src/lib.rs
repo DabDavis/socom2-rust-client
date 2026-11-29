@@ -201,6 +201,10 @@ pub struct Stats {
     /// (lane vujit3) CPU-decoded textures uploaded (each serial once), and their bytes
     pub uploads: u64,
     pub upload_bytes: u64,
+    /// (lane gpuperf) `peek_ct32`: answered without a sync, refused (the caller synced), pixels read off the GPU
+    pub peeks: u64,
+    pub peek_refused: u64,
+    pub peek_gpu_pixels: u64,
 }
 
 fn verify() -> bool {
@@ -980,7 +984,14 @@ impl GpuGs {
         let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
         self.store_rect_(mem, i);
         if let Some(t0) = t0 {
-            prof::cpu(if self.bufs[i].kind == BufKind::Color { "store colour" } else { "store depth" }, t0.elapsed().as_secs_f64());
+            prof::cpu(
+                if self.bufs[i].kind == BufKind::Color {
+                    "store colour"
+                } else {
+                    "store depth"
+                },
+                t0.elapsed().as_secs_f64(),
+            );
         }
     }
     fn store_rect_(&self, mem: &mut LocalMem, i: usize) {
@@ -1307,6 +1318,104 @@ impl GpuGs {
         // (lane vujit4) each write-back marks only its own buffer current (`writeback`): a buffer over another's
         // memory (M51's bw-4 depth view) or one under a transfer not yet merged takes memory's blocks at the next
         // merge, as on the lazy path -- marking every buffer current here left them stale
+    }
+
+    /// (lane gpuperf) The CT32 pixels `pts` (GS coordinates, as `LocalMem::rd` takes them) of the buffer at `bp`
+    /// (blocks), `bw` as `sync` and then `mem.rd(CT32, ..)` would answer them -- without the sync: no write-back,
+    /// no state moved. A pixel inside a dirty colour buffer's drawn rectangle over the same memory (CT32, `bp`,
+    /// `bw`) is read off the GPU and stored as the write-back would (`value_of`); any other pixel is memory's.
+    /// None (the caller syncs): a case it does not take -- memory changed under a buffer and not merged yet
+    /// (`sync` would store the buffer's pixels over it), a sampled block in any other dirty buffer's draws, `bp`
+    /// not on a page, or a pixel whose place in the buffer the page arithmetic does not reproduce.
+    pub fn peek_ct32(&mut self, mem: &LocalMem, bp: u32, bw: u32, pts: &[(i32, i32)]) -> Option<Vec<u32>> {
+        use gs::mem::pa32;
+        self.flush();
+        if mem.fb_epoch != self.seen_fb_epoch || bp & 31 != 0 || bw == 0 {
+            self.stats.peek_refused += 1;
+            return None;
+        }
+        let mut out = vec![0u32; pts.len()];
+        let mut gpu: Vec<(usize, usize, u32, u32)> = Vec::new(); // (point, buffer, x, y)
+        for (n, &(x, y)) in pts.iter().enumerate() {
+            let a = pa32(x, y, bp, bw, false);
+            let k = (a >> 6) & 16383;
+            let mut from: Option<(usize, u32, u32)> = None;
+            for (j, b) in self.bufs.iter().enumerate() {
+                if !b.dirty || b.drawn.binary_search(&k).is_err() {
+                    continue;
+                }
+                if from.is_some() || b.kind != BufKind::Color || b.psm != psm::CT32 || b.bp != bp || b.bw != bw {
+                    self.stats.peek_refused += 1;
+                    return None;
+                }
+                // the pixel of this buffer at word a: its page relative to bp, the place within the page as (x, y)'s
+                let page = ((a >> 11).wrapping_sub(bp >> 5)) & ((gs::mem::VM_MASK >> 13) as u32);
+                let (bx, by) = ((page % bw) * 64 + (x as u32 & 63), (page / bw) * 32 + (y as u32 & 31));
+                if pa32(bx as i32, by as i32, bp, bw, false) != a {
+                    self.stats.peek_refused += 1;
+                    return None;
+                }
+                from = Some((j, bx, by));
+            }
+            match from {
+                Some((j, bx, by))
+                    if self.bufs[j]
+                        .rect
+                        .is_some_and(|[x0, y0, x1, y1]| (x0..=x1).contains(&(bx as i32)) && (y0..=y1).contains(&(by as i32))) =>
+                {
+                    gpu.push((n, j, bx, by))
+                }
+                // outside the drawn rectangle the buffer's pixel is memory's (a write-back stores the rectangle only)
+                _ => out[n] = mem.rd(psm::CT32, bp, bw, x, y),
+            }
+        }
+        self.stats.peeks += 1;
+        if gpu.is_empty() {
+            return Some(out);
+        }
+        // every GPU pixel in one copy and one wait: a 256-byte slot each
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("peek"),
+            size: gpu.len() as u64 * 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.ts_begin(&mut enc, "peek");
+        for (s, &(_, j, x, y)) in gpu.iter().enumerate() {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.bufs[j].tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: s as u64 * 256,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.ts_end(&mut enc, ts);
+        self.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map peek"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let data = buf.slice(..).get_mapped_range().expect("mapped");
+        let f: &[f32] = bytemuck::cast_slice(&data);
+        for (s, &(n, ..)) in gpu.iter().enumerate() {
+            out[n] = value_of(psm::CT32, &f[s * 64..s * 64 + 4]);
+        }
+        self.stats.peek_gpu_pixels += gpu.len() as u64;
+        Some(out)
     }
 
     // ---- textures -----------------------------------------------------------------------------
