@@ -118,6 +118,177 @@ struct Buf {
     alias_seen: Vec<(usize, u64)>,
     /// (lane vujit3) the other buffers over its memory with draws not in it, as of `GpuGs::epoch`
     ov: (u64, Vec<usize>),
+    /// (lane gpuperf) per pixel its memory address as pa32 (words) / pa16 (halfwords) give it, made at the first GPU
+    /// write-back or merge (wb.wgsl's `amap`)
+    amap: Option<wgpu::TextureView>,
+}
+
+/// (lane gpuperf) wb.wgsl's pipelines and their buffers
+struct Wb {
+    color_layout: wgpu::BindGroupLayout,
+    depth_layout: wgpu::BindGroupLayout,
+    merge_layout: wgpu::BindGroupLayout,
+    color_pipe: wgpu::ComputePipeline,
+    depth_pipe: wgpu::ComputePipeline,
+    merge_color: wgpu::RenderPipeline,
+    merge_depth: wgpu::RenderPipeline,
+    wuni: wgpu::Buffer,
+    muni: wgpu::Buffer,
+    only: wgpu::Buffer,
+}
+
+impl Wb {
+    fn new(device: &wgpu::Device) -> Wb {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wb.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("wb.wgsl").into()),
+        });
+        let vis = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT;
+        let e = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: vis,
+            ty,
+            count: None,
+        };
+        let uni = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let utex = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let store = |ro| wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: ro },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let color_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wb colour"),
+            entries: &[
+                e(0, uni),
+                e(
+                    1,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                e(2, utex),
+                e(3, store(false)),
+            ],
+        });
+        let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wb depth"),
+            entries: &[
+                e(0, uni),
+                e(
+                    7,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                e(2, utex),
+                e(3, store(false)),
+            ],
+        });
+        let merge_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("merge"),
+            entries: &[e(6, uni), e(2, utex), e(4, store(true)), e(5, store(true))],
+        });
+        let cpipe = |layout: &wgpu::BindGroupLayout, entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(layout)],
+                    immediate_size: 0,
+                })),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let mlayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&merge_layout)],
+            immediate_size: 0,
+        });
+        let rpipe = |depth: bool| {
+            let targets = [Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba32Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if depth { "merge depth" } else { "merge colour" }),
+                layout: Some(&mlayout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_merge"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: depth.then(|| wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(if depth { "fs_merge_depth" } else { "fs_merge_color" }),
+                    compilation_options: Default::default(),
+                    targets: if depth { &[] } else { &targets },
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let buf = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Wb {
+            color_pipe: cpipe(&color_layout, "cs_wb_color"),
+            depth_pipe: cpipe(&depth_layout, "cs_wb_depth"),
+            merge_color: rpipe(false),
+            merge_depth: rpipe(true),
+            color_layout,
+            depth_layout,
+            merge_layout,
+            wuni: buf("wb params", 32, wgpu::BufferUsages::UNIFORM),
+            muni: buf("merge params", 16, wgpu::BufferUsages::UNIFORM),
+            only: buf("merge blocks", (gs::mem::NBLOCKS / 8) as u64, wgpu::BufferUsages::STORAGE),
+        }
+    }
+}
+
+/// (lane gpuperf) Whether wb.wgsl takes a buffer of this format (its stores are the CPU's `wr_row`/`put` for it).
+fn wb_takes(kind: BufKind, p: u32) -> bool {
+    match kind {
+        BufKind::Color => matches!(p, psm::CT32 | psm::CT24 | psm::CT16 | psm::CT16S),
+        BufKind::Depth => matches!(p, psm::Z32 | psm::Z24 | psm::Z16 | psm::Z16S),
+    }
+}
+
+/// (lane gpuperf) `GPUPERF_CPU_WB=1` (lane switch): the write-backs and merges on the CPU, as before.
+fn cpu_wb() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("GPUPERF_CPU_WB").is_ok_and(|v| v == "1"))
 }
 
 /// (lane vujit3) A texture over a colour buffer's draws, decoded on the GPU (`gpu_texture`).
@@ -128,14 +299,15 @@ struct GpuTex {
     clut_buf: wgpu::Buffer,
     params: wgpu::Buffer,
     out_view: wgpu::TextureView,
-    /// the decode's bindings (they name the buffer)
+    /// the decode's bindings (they name the source buffers: `dec_for`)
     dec_group: Option<wgpu::BindGroup>,
-    /// the buffer and its drawn version the map was made for, the map (per texel: 1 << 31 | x | y << 12 |
-    /// shift << 22 for a texel out of the buffer's pixel, 0 for one out of memory)
-    map_for: (usize, u64, [i32; 4]),
-    map: Vec<u32>,
-    /// what the last decode read: the buffer's draws, the texture's blocks' generations, the CLUT
-    last: Option<(usize, u64, Vec<u32>, Vec<u32>)>,
+    dec_for: Vec<usize>,
+    /// (lane gpuperf) the source buffers, their drawn versions and rectangles the map (on the GPU, `map_tex`) was
+    /// made for: per texel [1 << 31 | x | y << 12 | shift << 22 | slot << 27, 0] for a texel out of source `slot`'s
+    /// pixel, [0, byte address | sub << 24] for one out of memory (vmem)
+    map_for: Vec<(usize, u64, [i32; 4])>,
+    /// what the last decode read: each source's draws, the texture's blocks' generations, the CLUT
+    last: Option<(Vec<(usize, u64)>, Vec<u32>, Vec<u32>)>,
 }
 
 #[repr(C)]
@@ -203,6 +375,10 @@ pub struct Stats {
     pub upload_bytes: u64,
     /// (lane gpuperf) `peek_ct32`: answered without a sync, refused (the caller synced), pixels read off the GPU
     pub peeks: u64,
+    /// (lane gpuperf) bytes sent to GS memory's GPU copy; write-backs and merges done on the GPU
+    pub vmem_bytes: u64,
+    pub gpu_writebacks: u64,
+    pub gpu_merges: u64,
     pub peek_refused: u64,
     pub peek_gpu_pixels: u64,
 }
@@ -256,6 +432,14 @@ pub struct GpuGs {
     gtex_serial: HashMap<u64, TexCtx>,
     /// (lane gpuperf) `SOCOM_GPU_PROF=1`
     prof: Option<prof::Prof>,
+    /// (lane gpuperf) GS memory's copy on the GPU (4 MiB, texdec's binding 8): a block is current there when
+    /// `vmem_gen` holds `mem.blkgen`'s value for it and `vmem_ok` is set (`vmem_update` before each decode)
+    vmem: wgpu::Buffer,
+    vmem_gen: Vec<u32>,
+    vmem_ok: Vec<bool>,
+    /// a 1x1 float texture for texdec's unused source slots
+    dummy_float: wgpu::TextureView,
+    wb: Wb,
 }
 
 impl GpuGs {
@@ -479,6 +663,39 @@ impl GpuGs {
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                 ),
+                // (lane gpuperf) sources 1-3 and GS memory's copy
+                cs_entry(
+                    5,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                cs_entry(
+                    6,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                cs_entry(
+                    7,
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                cs_entry(
+                    8,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let texdec_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -495,6 +712,31 @@ impl GpuGs {
         });
         let mut me = GpuGs {
             prof: profile.then(|| prof::Prof::new(&device, &queue)),
+            vmem: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gs memory"),
+                size: gs::mem::MEM_SIZE as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            wb: Wb::new(&device),
+            vmem_gen: vec![0; gs::mem::NBLOCKS],
+            vmem_ok: vec![false; gs::mem::NBLOCKS],
+            dummy_float: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("dummy float"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
             eager: std::env::var_os("SOCOM_GPU_WRITEBACK").is_some_and(|v| v != "0"),
             zcopy_layout,
             zcopy_pipe,
@@ -708,6 +950,7 @@ impl GpuGs {
             draws: 0,
             alias_seen: Vec::new(),
             ov: (u64::MAX, Vec::new()),
+            amap: None,
         };
         self.bufs.push(buf);
         let i = self.bufs.len() - 1;
@@ -751,9 +994,302 @@ impl GpuGs {
     /// A buffer's pixels out of memory: all of them, or those in `only`'s blocks.
     fn upload(&mut self, mem: &LocalMem, i: usize, only: Option<&[bool]>) {
         let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
-        self.upload_(mem, i, only);
+        match only {
+            // (lane gpuperf) a merge on the GPU, out of memory's copy there
+            Some(o) if !cpu_wb() && wb_takes(self.bufs[i].kind, self.bufs[i].psm) => self.gpu_merge(mem, i, o),
+            _ => self.upload_(mem, i, only),
+        }
         if let Some(t0) = t0 {
             prof::cpu("upload (merge)", t0.elapsed().as_secs_f64());
+        }
+    }
+
+    /// (lane gpuperf) Buffer `i`'s address map (wb.wgsl's `amap`): per pixel pa32's word or pa16's halfword address.
+    fn amap(&mut self, i: usize) -> wgpu::TextureView {
+        if let Some(v) = &self.bufs[i].amap {
+            return v.clone();
+        }
+        let b = &self.bufs[i];
+        let (w, h) = (b.w, ROWS);
+        let (zf, s16) = (
+            matches!(b.psm, psm::Z32 | psm::Z24 | psm::Z16 | psm::Z16S),
+            matches!(b.psm, psm::CT16S | psm::Z16S),
+        );
+        let wide = !matches!(b.psm, psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S);
+        let mut data = Vec::with_capacity((w * h) as usize);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                data.push(if wide {
+                    gs::mem::pa32(x, y, b.bp, b.bw, zf)
+                } else {
+                    gs::mem::pa16(x, y, b.bp, b.bw, s16, zf)
+                });
+            }
+        }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("amap"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            tex.as_image_copy(),
+            bytemuck::cast_slice(&data),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        let v = tex.create_view(&Default::default());
+        self.bufs[i].amap = Some(v.clone());
+        v
+    }
+
+    /// (lane gpuperf) `store_rect` on the GPU: wb.wgsl's cs_wb stores the drawn rectangle's pixels into memory's copy
+    /// (the blocks under it made current there first), the blocks are read back whole into `mem`, and each block is
+    /// touched once per pixel stored in it -- the generations, epochs and drawn marks `wr_row`/`wr` leave.
+    /// `SOCOM_GPU_VERIFY=1` checks the bytes against `store_rect`'s (panics on a difference).
+    fn gpu_store_rect(&mut self, mem: &mut LocalMem, i: usize) {
+        let Some([x0, y0, x1, y1]) = self.bufs[i].rect else { return };
+        let want = verify().then(|| self.verify_mem(mem, i));
+        let blocks = self.bufs[i].drawn.clone();
+        self.vmem_update(mem, &blocks);
+        let amap = self.amap(i);
+        let b = &self.bufs[i];
+        let par: [u32; 8] = [x0 as u32, y0 as u32, x1 as u32, y1 as u32, b.psm, 0, 0, 0];
+        self.queue.write_buffer(&self.wb.wuni, 0, bytemuck::cast_slice(&par));
+        let depth = b.kind == BufKind::Depth;
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: if depth { &self.wb.depth_layout } else { &self.wb.color_layout },
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.wb.wuni.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: if depth { 7 } else { 1 },
+                    resource: wgpu::BindingResource::TextureView(&b.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&amap),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.vmem.as_entire_binding(),
+                },
+            ],
+        });
+        let (lo, hi) = (
+            *blocks.iter().min().unwrap() as u64 * 256,
+            (*blocks.iter().max().unwrap() as u64 + 1) * 256,
+        );
+        let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wb read-back"),
+            size: hi - lo,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.ts_begin(&mut enc, "gpu wb");
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(if depth { &self.wb.depth_pipe } else { &self.wb.color_pipe });
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(((x1 - x0 + 1) as u32).div_ceil(8), ((y1 - y0 + 1) as u32).div_ceil(8), 1);
+        }
+        enc.copy_buffer_to_buffer(&self.vmem, lo, &rb, 0, hi - lo);
+        self.ts_end(&mut enc, ts);
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.queue.submit([enc.finish()]);
+        rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map wb"));
+        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        if let Some(t0) = t0 {
+            prof::cpu("gpu wb wait", t0.elapsed().as_secs_f64());
+        }
+        {
+            let data = rb.slice(..).get_mapped_range().expect("mapped");
+            for &k in &blocks {
+                let o = k as usize * 256;
+                let r = o - lo as usize;
+                mem.bytes[o..o + 256].copy_from_slice(&data[r..r + 256]);
+            }
+        }
+        // the touches: one per pixel stored, per block (block rows 8 high; 8 pixels wide for 32-bit formats, 16 for
+        // 16-bit ones -- a block's pixels in a row are consecutive)
+        let b = &self.bufs[i];
+        let bwid = if matches!(b.psm, psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S) {
+            16
+        } else {
+            8
+        };
+        let was = mem.drawing;
+        mem.drawing = true;
+        for y in y0..=y1 {
+            let mut x = x0;
+            while x <= x1 {
+                let end = (x | (bwid - 1)).min(x1);
+                mem.touch_n(LocalMem::block_of(b.psm, b.bp, b.bw, x, y), (end - x + 1) as u32);
+                x = end + 1;
+            }
+        }
+        mem.drawing = was;
+        // memory's copy holds what memory now does under these blocks
+        for &k in &blocks {
+            self.vmem_ok[k as usize] = true;
+            self.vmem_gen[k as usize] = mem.blkgen[k as usize];
+        }
+        self.stats.gpu_writebacks += 1;
+        if let Some(m) = want {
+            let bad = blocks.iter().filter(|&&k| {
+                let o = k as usize * 256;
+                m.bytes[o..o + 256] != mem.bytes[o..o + 256]
+            });
+            let bad = bad.count();
+            self.stats.verified += 1;
+            let b = &self.bufs[i];
+            eprintln!(
+                "[render] verify gpu write-back {:?} bp {} bw {} psm {:#x}: {} blocks, {bad} differ",
+                b.kind,
+                b.bp,
+                b.bw,
+                b.psm,
+                blocks.len()
+            );
+            assert_eq!(bad, 0, "SOCOM_GPU_VERIFY: the GPU write-back differs from store_rect's");
+        }
+    }
+
+    /// (lane gpuperf) A merge (`upload` of `only`'s blocks) on the GPU: wb.wgsl's fs_merge draws memory's value into
+    /// every pixel of those blocks (their memory current in the copy first), the rest kept. `SOCOM_GPU_VERIFY=1`
+    /// checks the buffer's pixels against `upload`'s values (panics on a difference).
+    fn gpu_merge(&mut self, mem: &LocalMem, i: usize, only: &[bool]) {
+        let blocks: Vec<u32> = (0..only.len() as u32).filter(|&k| only[k as usize]).collect();
+        if blocks.is_empty() {
+            return;
+        }
+        self.vmem_update(mem, &blocks);
+        let mut bits = vec![0u32; gs::mem::NBLOCKS / 32];
+        for &k in &blocks {
+            bits[k as usize >> 5] |= 1 << (k & 31);
+        }
+        self.queue.write_buffer(&self.wb.only, 0, bytemuck::cast_slice(&bits));
+        let amap = self.amap(i);
+        let b = &self.bufs[i];
+        self.queue.write_buffer(&self.wb.muni, 0, bytemuck::cast_slice(&[b.psm, 0, 0, 0]));
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.wb.merge_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.wb.muni.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&amap),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.vmem.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.wb.only.as_entire_binding(),
+                },
+            ],
+        });
+        let depth = b.kind == BufKind::Depth;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.ts_begin(&mut enc, "gpu merge");
+        {
+            let ops = wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            };
+            let color = [Some(wgpu::RenderPassColorAttachment {
+                view: &b.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops,
+            })];
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("merge"),
+                color_attachments: if depth { &[] } else { &color },
+                depth_stencil_attachment: depth.then(|| wgpu::RenderPassDepthStencilAttachment {
+                    view: &b.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(if depth { &self.wb.merge_depth } else { &self.wb.merge_color });
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.ts_end(&mut enc, ts);
+        self.queue.submit([enc.finish()]);
+        self.stats.gpu_merges += 1;
+        if verify() {
+            let b = &self.bufs[i];
+            let (w, h) = (b.w, ROWS);
+            let mut bad = 0u64;
+            if depth {
+                let got = self.read_depth(i);
+                let b = &self.bufs[i];
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        if only[LocalMem::block_of(b.psm, b.bp, b.bw, x, y) as usize] {
+                            let want = mem.rd(b.psm, b.bp, b.bw, x, y);
+                            if (got[(y as u32 * w + x as u32) as usize] as f64 * 4294967296.0).round() as u32 != want {
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let got = self.read_color(i, 0, h);
+                let b = &self.bufs[i];
+                for y in 0..h as i32 {
+                    for x in 0..w as i32 {
+                        if only[LocalMem::block_of(b.psm, b.bp, b.bw, x, y) as usize] {
+                            let o = ((y as u32 * w + x as u32) * 4) as usize;
+                            let want = color_of(b.psm, mem.rd(b.psm, b.bp, b.bw, x, y));
+                            if got[o..o + 4].iter().zip(&want).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            self.stats.verified += 1;
+            let b = &self.bufs[i];
+            eprintln!(
+                "[render] verify gpu merge {:?} bp {} bw {} psm {:#x}: {} blocks, {bad} pixels differ",
+                b.kind,
+                b.bp,
+                b.bw,
+                b.psm,
+                blocks.len()
+            );
+            assert_eq!(bad, 0, "SOCOM_GPU_VERIFY: the GPU merge differs from upload's");
         }
     }
     fn upload_(&mut self, mem: &LocalMem, i: usize, only: Option<&[bool]>) {
@@ -970,7 +1506,12 @@ impl GpuGs {
                 b.kind, b.bp, b.bw, b.psm, b.rect
             );
         }
-        self.store_rect(mem, i);
+        // (lane gpuperf) on the GPU where wb.wgsl takes the format (GPUPERF_CPU_WB=1: the CPU's, as before)
+        if !cpu_wb() && wb_takes(self.bufs[i].kind, self.bufs[i].psm) {
+            self.gpu_store_rect(mem, i);
+        } else {
+            self.store_rect(mem, i);
+        }
         self.epoch += 1;
         let b = &mut self.bufs[i];
         b.dirty = false;
@@ -1046,9 +1587,15 @@ impl GpuGs {
 
     /// (lane vujit3) `SOCOM_GPU_VERIFY=1`: memory as it would stand had buffer `j` been written back now.
     fn verify_mem(&self, mem: &LocalMem, j: usize) -> LocalMem {
+        self.verify_mem_all(mem, &[j])
+    }
+    /// (lane gpuperf) the same with every buffer of `js` written back
+    fn verify_mem_all(&self, mem: &LocalMem, js: &[usize]) -> LocalMem {
         let mut m = LocalMem::new();
         m.bytes.copy_from_slice(&mem.bytes);
-        self.store_rect(&mut m, j);
+        for &j in js {
+            self.store_rect(&mut m, j);
+        }
         m
     }
 
@@ -1123,8 +1670,8 @@ impl GpuGs {
 
     /// (lane vujit3) `SOCOM_GPU_VERIFY=1`: a texture decoded on the GPU against the CPU's decode out of memory
     /// with buffer `j` written back (panics on a difference).
-    fn verify_texture(&mut self, mem: &LocalMem, clut: &Clut, t: &TexCtx, j: usize) {
-        let m = self.verify_mem(mem, j);
+    fn verify_texture(&mut self, mem: &LocalMem, clut: &Clut, t: &TexCtx, js: &[usize]) {
+        let m = self.verify_mem_all(mem, js);
         let want = gs::tex::decode(&m, clut, t);
         let (w, h) = (t.width(), t.height());
         // the decoded texture read back (a copy into a readable texture: the output is storage-only)
@@ -1135,8 +1682,10 @@ impl GpuGs {
         let bad = want.iter().zip(got).filter(|(a, b)| a != b).count();
         self.stats.verified += 1;
         eprintln!(
-            "[render] verify texture tbp {} psm {:#x} {w}x{h}: {bad} texels differ",
-            t.tbp, t.psm
+            "[render] verify texture tbp {} psm {:#x} {w}x{h} from {} buffers: {bad} texels differ",
+            t.tbp,
+            t.psm,
+            js.len()
         );
         assert_eq!(bad, 0, "SOCOM_GPU_VERIFY: the GPU decode differs from the write-back's");
     }
@@ -1517,13 +2066,39 @@ impl GpuGs {
 
     fn texture_from(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &DrawCtx, hit: Vec<usize>) -> Option<TexSrc> {
         let t = &ctx.tex;
-        if hit.len() == 1
-            && let Some(k) = self.gpu_texture(mem, clut, t, hit[0])
-        {
-            return Some(TexSrc::Gpu(k));
+        // (lane gpuperf) the colour buffers texdec reads in place (up to four); any other buffer the texture meets
+        // goes into memory first, as before, and the texels under it come out of memory's copy
+        let (src, rest): (Vec<usize>, Vec<usize>) = hit.iter().partition(|&&j| self.gpu_source(j));
+        if !src.is_empty() && src.len() <= 4 {
+            for &j in &rest {
+                self.writeback(mem, j);
+            }
+            if let Some(k) = self.gpu_texture(mem, clut, t, &src) {
+                return Some(TexSrc::Gpu(k));
+            }
+        }
+        if std::env::var_os("GS_DEBUG").is_some() {
+            let d: Vec<String> = hit
+                .iter()
+                .map(|&j| {
+                    let b = &self.bufs[j];
+                    format!(
+                        "{:?} bp {} bw {} psm {:#x} dirty {} src {}",
+                        b.kind,
+                        b.bp,
+                        b.bw,
+                        b.psm,
+                        b.dirty,
+                        src.contains(&j)
+                    )
+                })
+                .collect();
+            eprintln!("[render] texture tbp {} psm {:#x}: not on the GPU; hits {d:?}", t.tbp, t.psm);
         }
         for j in hit {
-            self.writeback(mem, j);
+            if self.bufs[j].dirty {
+                self.writeback(mem, j);
+            }
         }
         self.stats.tex_from_buffers += 1;
         if std::env::var_os("GS_DEBUG").is_some() {
@@ -1545,16 +2120,53 @@ impl GpuGs {
         })))
     }
 
-    /// (lane vujit3) Texture `t`, whose texels meet colour buffer `j`'s draws, decoded on the GPU (alias.wgsl's
-    /// texdec): each texel inside `j`'s drawn rectangle out of the buffer's pixel as its write-back would store it,
-    /// the rest decoded from memory here -- what `j`'s write-back and a decode out of memory give, without the
-    /// write-back (`j` stays unwritten). None: not a case it takes (the write-back then).
-    fn gpu_texture(&mut self, mem: &LocalMem, clut: &Clut, t: &TexCtx, j: usize) -> Option<u64> {
+    /// (lane gpuperf) Whether texdec reads buffer `j`'s draws in place: a dirty colour buffer of a format value_of
+    /// stores, with a drawn rectangle.
+    fn gpu_source(&self, j: usize) -> bool {
         let b = &self.bufs[j];
-        if self.eager || b.kind != BufKind::Color || !matches!(b.psm, psm::CT32 | psm::CT16 | psm::CT16S) {
+        !self.eager && b.kind == BufKind::Color && matches!(b.psm, psm::CT32 | psm::CT16 | psm::CT16S) && b.dirty && b.rect.is_some()
+    }
+
+    /// (lane gpuperf) The blocks `blocks` (sorted) current in GS memory's GPU copy: those whose generation moved since
+    /// they were last sent go up, in runs.
+    fn vmem_update(&mut self, mem: &LocalMem, blocks: &[u32]) {
+        let mut run: Option<(u32, u32)> = None;
+        let mut sent = 0u64;
+        let mut flush = |r: Option<(u32, u32)>, me: &Self| {
+            if let Some((a, z)) = r {
+                let (lo, hi) = (a as usize * 256, (z as usize + 1) * 256);
+                me.queue.write_buffer(&me.vmem, lo as u64, &mem.bytes[lo..hi]);
+                sent += (hi - lo) as u64;
+            }
+        };
+        for &k in blocks {
+            let ku = k as usize;
+            if self.vmem_ok[ku] && self.vmem_gen[ku] == mem.blkgen[ku] {
+                continue;
+            }
+            self.vmem_ok[ku] = true;
+            self.vmem_gen[ku] = mem.blkgen[ku];
+            run = match run {
+                Some((a, z)) if z + 1 == k => Some((a, k)),
+                r => {
+                    flush(r, self);
+                    Some((k, k))
+                }
+            };
+        }
+        flush(run, self);
+        self.stats.vmem_bytes += sent;
+    }
+
+    /// (lane vujit3; lane gpuperf: several buffers, memory's texels on the GPU) Texture `t`, whose texels meet the
+    /// draws of colour buffers `src` (each `gpu_source`, at most four), decoded on the GPU (alias.wgsl's texdec):
+    /// each texel inside a source's drawn rectangle out of its pixel as its write-back would store it, the rest out
+    /// of GS memory's GPU copy -- what the sources' write-backs and a decode out of memory give, without the
+    /// write-backs (the sources stay unwritten). None: not a case it takes (the write-backs then).
+    fn gpu_texture(&mut self, mem: &LocalMem, clut: &Clut, t: &TexCtx, src: &[usize]) -> Option<u64> {
+        if src.is_empty() || src.len() > 4 || !src.iter().all(|&j| self.gpu_source(j)) {
             return None;
         }
-        let rect = b.rect?;
         let (w, h) = (t.width(), t.height());
         if !self.gtex.contains_key(t) {
             let size = wgpu::Extent3d {
@@ -1618,95 +2230,114 @@ impl GpuGs {
                     params,
                     out_view,
                     dec_group: None,
-                    map_for: (usize::MAX, 0, [0; 4]),
-                    map: Vec::new(),
+                    dec_for: Vec::new(),
+                    map_for: Vec::new(),
                     last: None,
                 },
             );
         }
-        let b = &self.bufs[j];
-        let e = self.gtex.get_mut(t).unwrap();
-        if e.map_for != (j, b.version, rect) {
-            e.map = texel_map(t, b, rect)?;
-            if e.map_for.0 != j {
-                e.last = None;
-                e.dec_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.texdec_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: e.params.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&e.map_tex.create_view(&Default::default())),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&b.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: e.clut_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&e.out_view),
-                        },
-                    ],
-                }));
-            }
+        // the map, made again when a source or its drawn rectangle moves (kept on the GPU between)
+        let want: Vec<(usize, u64, [i32; 4])> = src.iter().map(|&j| (j, self.bufs[j].version, self.bufs[j].rect.unwrap())).collect();
+        if self.gtex[t].map_for != want {
+            let srcs: Vec<&Buf> = src.iter().map(|&j| &self.bufs[j]).collect();
+            let map = texel_map(t, &srcs)?;
             let e = self.gtex.get_mut(t).unwrap();
-            e.map_for = (j, self.bufs[j].version, rect);
+            self.queue.write_texture(
+                e.map_tex.as_image_copy(),
+                bytemuck::cast_slice(&map),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 8),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            e.map_for = want;
             e.last = None;
         }
-        // what this decode reads: the buffer's draws, memory under the texture, the CLUT
+        if self.gtex[t].dec_for != src {
+            let views: Vec<&wgpu::TextureView> = (0..4)
+                .map(|k| src.get(k).map_or(&self.dummy_float, |&j| &self.bufs[j].view))
+                .collect();
+            let e = &self.gtex[t];
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.texdec_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: e.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&e.map_tex.create_view(&Default::default())),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: e.clut_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&e.out_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(views[3]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: self.vmem.as_entire_binding(),
+                    },
+                ],
+            });
+            let e = self.gtex.get_mut(t).unwrap();
+            e.dec_group = Some(group);
+            e.dec_for = src.to_vec();
+            e.last = None;
+        }
+        // what this decode reads: the sources' draws, memory under the texture, the CLUT
         let blocks = self
             .tex_blocks
             .entry((t.tbp, t.tbw, t.psm, t.tw, t.th))
-            .or_insert_with(|| gs::tex::blocks(t));
+            .or_insert_with(|| gs::tex::blocks(t))
+            .clone();
         let gens: Vec<u32> = blocks.iter().map(|&k| mem.blkgen[k as usize]).collect();
         let mut cl: Vec<u32> = clut.c32.to_vec();
         cl.extend(clut.c16.iter().map(|&c| c as u32));
-        let draws = self.bufs[j].draws;
-        let e = self.gtex.get_mut(t).unwrap();
-        if e.last
-            .as_ref()
-            .is_some_and(|(lj, ld, lg, lc)| *lj == j && *ld == draws && *lg == gens && *lc == cl)
-        {
+        let draws: Vec<(usize, u64)> = src.iter().map(|&j| (j, self.bufs[j].draws)).collect();
+        let e = &self.gtex[t];
+        if e.last.as_ref().is_some_and(|(ld, lg, lc)| *ld == draws && *lg == gens && *lc == cl) {
             return Some(e.serial);
         }
         let serial = e.serial;
         self.flush();
         self.stats.gpu_decodes += 1;
-        let e = self.gtex.get_mut(t).unwrap();
-        let mut data: Vec<u32> = Vec::with_capacity((w * h * 2) as usize);
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let m = e.map[(y as u32 * w + x as u32) as usize];
-                data.push(m);
-                data.push(if m == 0 { gs::tex::texel(mem, clut, t, x, y) } else { 0 });
-            }
-        }
-        self.queue.write_texture(
-            e.map_tex.as_image_copy(),
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 8),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.vmem_update(mem, &blocks);
+        let e = &self.gtex[t];
         self.queue.write_buffer(&e.clut_buf, 0, bytemuck::cast_slice(&cl));
+        let mut fpsm = 0u32;
+        for (k, &j) in src.iter().enumerate() {
+            fpsm |= self.bufs[j].psm << (8 * k);
+        }
         let params = DecParams {
             tpsm: t.psm,
-            fpsm: self.bufs[j].psm,
+            fpsm,
             cpsm: t.cpsm,
             ta0: t.ta0,
             ta1: t.ta1,
@@ -1727,14 +2358,15 @@ impl GpuGs {
             p.end(&mut enc, ts);
         }
         self.queue.submit([enc.finish()]);
-        e.last = Some((j, draws, gens, cl));
+        self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl));
         if verify() {
-            self.verify_texture(mem, clut, t, j);
+            self.verify_texture(mem, clut, t, src);
         }
         if std::env::var_os("GS_DEBUG").is_some() {
+            let bps: Vec<u32> = src.iter().map(|&j| self.bufs[j].bp).collect();
             eprintln!(
-                "[render] texture tbp {} tbw {} psm {:#x} {}x{} decoded on the GPU from bp {}",
-                t.tbp, t.tbw, t.psm, w, h, self.bufs[j].bp
+                "[render] texture tbp {} tbw {} psm {:#x} {}x{} decoded on the GPU from bp {:?}",
+                t.tbp, t.tbw, t.psm, w, h, bps
             );
         }
         Some(serial)
@@ -2074,6 +2706,7 @@ impl GpuGs {
         self.tex_bytes = 0;
         self.gtex.clear();
         self.gtex_serial.clear();
+        self.vmem_ok.iter_mut().for_each(|v| *v = false);
         self.tex_blocks.clear();
         self.tex_hit.clear();
         self.tex_hits.clear();
@@ -2226,29 +2859,42 @@ fn value_of(psm: u32, p: &[f32]) -> u32 {
     }
 }
 
-/// (lane vujit3) Where each texel of `t` lies in colour buffer `b`'s drawn rectangle `rect`: per texel 0 (not
-/// there: memory's), or 1 << 31 | x | y << 12 | shift << 22 -- the buffer's pixel (x, y) whose stored value
-/// (`value_of`) holds the texel's bits from `shift`. None: a texel straddling the buffer's pixels and memory, or
-/// two pixels (not taken).
-fn texel_map(t: &TexCtx, b: &Buf, rect: [i32; 4]) -> Option<Vec<u32>> {
+/// (lane vujit3; lane gpuperf: several sources, memory's texels by address, split texels) Where each texel of `t`
+/// lies, as descriptors: 1 << 31 | x | y << 12 | shift << 22 | slot << 27 -- source `slot`'s pixel (x, y) (inside
+/// its drawn rectangle) whose stored value (`value_of`) holds the texel's bits from `shift` -- or a | sub << 24,
+/// the texel's first byte `a` in memory and the bit `sub` it starts at (alias.wgsl reads it from GS memory's
+/// copy). Per texel [d, 0], or [d0 | 1 << 30, d1] for a 32/24-bit texel whose low and high halves lie in two
+/// places (16-bit pixels under it). None: a part straddling a source's pixels and memory (not taken).
+fn texel_map(t: &TexCtx, srcs: &[&Buf]) -> Option<Vec<[u32; 2]>> {
     use gs::mem::{pa4, pa8, pa16, pa32};
-    // every byte of the rectangle's pixels: (pixel, the byte's shift in the stored value)
-    let mut at: HashMap<u32, u32> = HashMap::default();
-    let [x0, y0, x1, y1] = rect;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let p = x as u32 | (y as u32) << 12;
-            match b.psm {
-                psm::CT32 => {
-                    let a = pa32(x, y, b.bp, b.bw, false) * 4;
-                    for k in 0..4 {
-                        at.insert(a + k, p | (8 * k) << 22);
+    // every byte of the sources' rectangles: 1 << 31 | (pixel, the byte's shift in the stored value, the slot);
+    // a byte two sources hold is refused (two buffers over one memory are never both unwritten)
+    let mut at = vec![0u32; gs::mem::MEM_SIZE];
+    for (slot, b) in srcs.iter().enumerate() {
+        let [x0, y0, x1, y1] = b.rect?;
+        let mut put = |a: u32, v: u32| -> Option<()> {
+            let e = &mut at[(a & gs::mem::VM_MASK) as usize];
+            if *e != 0 {
+                return None;
+            }
+            *e = 1 << 31 | v | (slot as u32) << 27;
+            Some(())
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = x as u32 | (y as u32) << 12;
+                match b.psm {
+                    psm::CT32 => {
+                        let a = pa32(x, y, b.bp, b.bw, false) * 4;
+                        for k in 0..4 {
+                            put(a + k, p | (8 * k) << 22)?;
+                        }
                     }
-                }
-                _ => {
-                    let a = pa16(x, y, b.bp, b.bw, b.psm == psm::CT16S, false) * 2;
-                    at.insert(a, p);
-                    at.insert(a + 1, p | 8 << 22);
+                    _ => {
+                        let a = pa16(x, y, b.bp, b.bw, b.psm == psm::CT16S, false) * 2;
+                        put(a, p)?;
+                        put(a + 1, p | 8 << 22)?;
+                    }
                 }
             }
         }
@@ -2273,19 +2919,29 @@ fn texel_map(t: &TexCtx, b: &Buf, rect: [i32; 4]) -> Option<Vec<u32>> {
                 psm::T4HH => (pa32(u, v, t.tbp, t.tbw, false) * 4 + 3, 1, 4),
                 _ => return None,
             };
-            let first = at.get(&a).copied();
-            for k in 1..n {
-                let e = at.get(&(a + k)).copied();
-                match (first, e) {
-                    (None, None) => {}
-                    (Some(f), Some(e)) if e == f + ((8 * k) << 22) => {}
-                    _ => return None,
+            let a = a & gs::mem::VM_MASK;
+            // the descriptor of bytes lo..lo + cnt: one pixel's (consecutive shifts) or memory's; None when mixed
+            let part = |lo: u32, cnt: u32, sub: u32| -> Option<u32> {
+                let at_ = |k: u32| at[((a + lo + k) & gs::mem::VM_MASK) as usize];
+                let f = at_(0);
+                for k in 1..cnt {
+                    let e = at_(k);
+                    if !((f == 0 && e == 0) || (f != 0 && e == f + ((8 * k) << 22))) {
+                        return None;
+                    }
                 }
+                Some(if f == 0 {
+                    ((a + lo) & gs::mem::VM_MASK) | sub << 24
+                } else {
+                    f + (sub << 22)
+                })
+            };
+            match part(0, n, sub) {
+                Some(d) => out.push([d, 0]),
+                // (lane gpuperf) a 32/24-bit texel over 16-bit pixels: its halves from two places (bit 30)
+                None if n >= 3 => out.push([part(0, 2, 0)? | 1 << 30, part(2, n - 2, 0)?]),
+                None => return None,
             }
-            out.push(match first {
-                None => 0,
-                Some(f) => 1 << 31 | (f + (sub << 22)),
-            });
         }
     }
     Some(out)
