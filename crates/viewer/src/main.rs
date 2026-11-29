@@ -3144,6 +3144,7 @@ fn print_times(t: &Times, wall: f64) {
     );
     render::prof_report(t.n as u64);
     client::pipeline::ptimes::report(t.n as u64);
+    client::native::mesh::check::check_report();
 }
 
 fn main() {

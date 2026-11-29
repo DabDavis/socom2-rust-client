@@ -25,6 +25,7 @@ pub mod jukebox;
 pub mod mzanim;
 pub mod mzfree;
 pub mod particles;
+pub mod native;
 pub mod pipeline;
 pub mod popup;
 pub mod seals;

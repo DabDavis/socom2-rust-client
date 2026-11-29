@@ -585,6 +585,9 @@ impl SpecExp {
 
 impl VifHost for ToGs<'_> {
     fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
+        if crate::native::mesh::check::on() {
+            crate::native::mesh::check::check_before(&vu.mem, vu.state.top, pc);
+        }
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
             let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
@@ -596,6 +599,9 @@ impl VifHost for ToGs<'_> {
         }
     }
     fn after_launch(&mut self, _vu: &mut Vu1, r: Result<RunResult, VuError>) {
+        if crate::native::mesh::check::on() {
+            crate::native::mesh::check::check_after(&_vu.mem);
+        }
         if let Some(p) = self.prof.as_mut()
             && let (Some((k, t0)), Ok(r)) = (p.cur.take(), r.as_ref())
         {
