@@ -670,6 +670,40 @@ frame_bench`, callgrind, 50,000 launches, the harness's own copy subtracted): b-
 instructions a launch (-18.6%), c-mission-late 21,464 -> 17,522 (-18.4%); of the ~4,000 saved, ~3,100 is the start
 copy (memcpy 346 M -> 191 M) and the rest the pre-scan.
 
+**Lane gpuperf: the GPU back end's host work moved onto the GPU.** Before 2026-11-29 every fps figure in this file was
+llvmpipe (the user was not in the `render` group); on the RX 580 the GPU itself turned out nearly idle.
+`SOCOM_GPU_PROF=1` (`render/src/prof.rs`: GPU timestamps around every submit and draw pass, host timers on the
+write-back path, printed with `--bench`'s times) measured M51 `--play` at ~110 ms a frame with **8 ms of GPU work**:
+the rest was the host converting RGBA32F buffers to and from GS memory pixel by pixel -- `value_of` in the
+write-backs (18 ms), the merges' `color_of` uploads (25 ms), read-back waits (10 ms) -- and MP2's synced bench the
+same (25.2 of its 25.4 ms "GPU sync"). Three changes, each held byte for byte:
+- **The post sample peeks** (`GpuGs::peek_ct32`): `live_post`'s ~190 CT32 samples (the video thread's brightness
+  ring) took a full `sync()` every `--play` frame; now each sample is read off the GPU where a dirty colour buffer's
+  drawn rectangle holds it (stored as the write-back would) and from memory elsewhere, refusing (the sync) on an
+  unmerged transfer or another buffer's draws over a sampled block. `SOCOM_GPU_VERIFY=1` asserts each peek against
+  the synced read (299 of 299, 0 refused).
+- **GS memory's copy on the GPU** (`vmem`, 4 MiB, a block sent when its generation moved and something reads it)
+  and **texdec over several buffers**: from frame ~63 of M51 the post effect samples whole frame buffers as
+  1024x1024 CT32 textures meeting several dirty buffers (the frame, the other frame, the CT16 256x256 target), which
+  wrote all three back and decoded 1M texels on the CPU three times a frame. texdec now reads up to four colour
+  buffers in place and every other texel out of `vmem` (`texel_map` gives addresses, built once per sources'
+  rectangles), a 32/24-bit texel over 16-bit pixels from its two halves.
+- **Write-backs and merges on the GPU** (`wb.wgsl`): `cs_wb_*` stores a drawn rectangle into `vmem` (value_of /
+  round(d * 2^32) at the addresses `gs::mem::pa32`/`pa16` give, a per-buffer map made with those functions; atomics
+  for 16-bit halves and CT24/Z24's kept top byte), the blocks are copied back whole into `LocalMem` and touched with
+  `touch_n` once per pixel stored (the generations, epochs and drawn marks `wr_row`/`wr` leave); `fs_merge_*` draws a
+  buffer's changed blocks out of `vmem` (no host upload). M51's depth and the post effect's half-size colour target
+  over the same memory (bp 8960, bw 10 / 5) hand over this way.
+
+Held: `SOCOM_GPU_VERIFY=1` (100 M51 frames: 1,165 texture decodes, 118 write-backs, 540 merges against the CPU
+paths, 0 differ); the M51 `--play --bench 300` run's last PNG, PLAY_MEM_HASH and every `[play]` line against master's
+build and against each lane control (since deleted); `identity.sh check` 103 of 103 against master's build;
+`client/tests/image.rs` (34 maps x 3: CPU exact, GPU 100% within 8); `tests/threaded.rs` (THREAD_MAPS=all) 0 differ;
+the recording suite 9 of 9 at the baseline. Speed (RX 580, alternated): **M51 `--play --full-pad --skip-cam --bench
+300` 9.0 -> 20.2 fps** (frames 0-60 13.8 -> 21.9 with the peek alone); **MP2 `--bench 300` (synced) 26.7 -> 57.9 fps**,
+GPU sync 24.8 -> 4.8 ms. What is left a frame (M51): the write-backs' read-back waits, the flush's encode (~3.7 ms,
+~27 submits), and the remaining CPU texture decodes/uploads of texture-manager loads.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10

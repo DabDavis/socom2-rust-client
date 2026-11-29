@@ -285,12 +285,6 @@ fn wb_takes(kind: BufKind, p: u32) -> bool {
     }
 }
 
-/// (lane gpuperf) `GPUPERF_CPU_WB=1` (lane switch): the write-backs and merges on the CPU, as before.
-fn cpu_wb() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("GPUPERF_CPU_WB").is_ok_and(|v| v == "1"))
-}
-
 /// (lane vujit3) A texture over a colour buffer's draws, decoded on the GPU (`gpu_texture`).
 struct GpuTex {
     serial: u64,
@@ -996,7 +990,7 @@ impl GpuGs {
         let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
         match only {
             // (lane gpuperf) a merge on the GPU, out of memory's copy there
-            Some(o) if !cpu_wb() && wb_takes(self.bufs[i].kind, self.bufs[i].psm) => self.gpu_merge(mem, i, o),
+            Some(o) if wb_takes(self.bufs[i].kind, self.bufs[i].psm) => self.gpu_merge(mem, i, o),
             _ => self.upload_(mem, i, only),
         }
         if let Some(t0) = t0 {
@@ -1506,8 +1500,8 @@ impl GpuGs {
                 b.kind, b.bp, b.bw, b.psm, b.rect
             );
         }
-        // (lane gpuperf) on the GPU where wb.wgsl takes the format (GPUPERF_CPU_WB=1: the CPU's, as before)
-        if !cpu_wb() && wb_takes(self.bufs[i].kind, self.bufs[i].psm) {
+        // (lane gpuperf) on the GPU where wb.wgsl takes the format
+        if wb_takes(self.bufs[i].kind, self.bufs[i].psm) {
             self.gpu_store_rect(mem, i);
         } else {
             self.store_rect(mem, i);

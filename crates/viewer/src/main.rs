@@ -1844,19 +1844,18 @@ impl Scene {
         let pts_v = if verify { pts.clone() } else { Vec::new() };
         // (lane gpuperf) the samples peeked off the GPU (`peek_ct32`: what sync + read_pixel would answer, no
         // write-back -- the full sync here was 26 ms of every --play frame); the sync when it refuses.
-        // GPUPERF_POST_SYNC=1 the old path; GPUPERF_PEEK_VERIFY=1 peeks, then syncs and asserts the same pixels.
-        let post_sync = std::env::var("GPUPERF_POST_SYNC").is_ok_and(|v| v == "1");
-        let peek_verify = std::env::var("GPUPERF_PEEK_VERIFY").is_ok_and(|v| v == "1");
+        // SOCOM_GPU_VERIFY=1 peeks, then syncs and asserts the same pixels.
+        let peek_verify = std::env::var_os("SOCOM_GPU_VERIFY").is_some_and(|v| v != "0");
         self.pipe.after_gs(Box::new(move |gs: &mut gs::Gs| {
             let mut g = gpu.lock().unwrap();
             let masked: Vec<(i32, i32)> = pts.iter().map(|&(x, y)| (x & 0x7FF, y & 0x7FF)).collect();
-            let peeked = if post_sync { None } else { g.peek_ct32(&gs.mem, bp, 10, &masked) };
+            let peeked = g.peek_ct32(&gs.mem, bp, 10, &masked);
             let px = match peeked {
                 Some(px) => {
                     if peek_verify {
                         g.sync(&mut gs.mem);
                         let want: Vec<u32> = masked.iter().map(|&(x, y)| gs.mem.read_pixel(0, bp, 10, x, y)).collect();
-                        assert_eq!(px, want, "GPUPERF_PEEK_VERIFY: the peeked samples differ from the synced read");
+                        assert_eq!(px, want, "SOCOM_GPU_VERIFY: the peeked samples differ from the synced read");
                     }
                     px
                 }
