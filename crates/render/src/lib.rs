@@ -15,6 +15,9 @@
 //! when written back (its dither added to the source term); FBMSK is per channel; DATE is not
 //! modelled; C = Ad only in the forms with a DstAlpha factor; buffers are 512 lines.
 
+mod prof;
+pub use prof::report as prof_report;
+
 type HashMap<K, V> = gs::fx::FxMap<K, V>;
 use std::sync::Arc;
 
@@ -247,6 +250,8 @@ pub struct GpuGs {
     texdec_pipe: wgpu::ComputePipeline,
     gtex: HashMap<TexCtx, GpuTex>,
     gtex_serial: HashMap<u64, TexCtx>,
+    /// (lane gpuperf) `SOCOM_GPU_PROF=1`
+    prof: Option<prof::Prof>,
 }
 
 impl GpuGs {
@@ -278,9 +283,18 @@ impl GpuGs {
         if !adapter.features().contains(need) {
             return Err(format!("{} lacks {:?}", info.name, need - adapter.features()));
         }
+        // (lane gpuperf) SOCOM_GPU_PROF=1: timestamps (prof.rs), when the adapter has them
+        let profile = prof::wanted() && adapter.features().contains(prof::FEATURES);
+        if prof::wanted() && !profile {
+            eprintln!(
+                "[gpuperf] {} lacks {:?}: not profiled",
+                info.name,
+                prof::FEATURES - adapter.features()
+            );
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gs"),
-            required_features: need,
+            required_features: if profile { need | prof::FEATURES } else { need },
             required_limits: wgpu::Limits {
                 max_texture_dimension_2d: 4096,
                 ..wgpu::Limits::default()
@@ -476,6 +490,7 @@ impl GpuGs {
             cache: None,
         });
         let mut me = GpuGs {
+            prof: profile.then(|| prof::Prof::new(&device, &queue)),
             eager: std::env::var_os("SOCOM_GPU_WRITEBACK").is_some_and(|v| v != "0"),
             zcopy_layout,
             zcopy_pipe,
@@ -521,7 +536,11 @@ impl GpuGs {
             bufs: Vec::new(),
             textures: HashMap::default(),
             tex_bytes: 0,
-            tex_budget: std::env::var("SOCOM_GPU_TEX_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20,
+            tex_budget: std::env::var("SOCOM_GPU_TEX_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(512)
+                << 20,
             verts: Vec::new(),
             uniforms: Vec::new(),
             batches: Vec::new(),
@@ -537,6 +556,24 @@ impl GpuGs {
         };
         me.seen_fb_epoch = u64::MAX;
         Ok(me)
+    }
+
+    /// (lane gpuperf) a timestamp pair's begin, when profiling
+    fn ts_begin(&self, enc: &mut wgpu::CommandEncoder, kind: &'static str) -> Option<u32> {
+        self.prof.as_ref().and_then(|p| p.begin(enc, kind))
+    }
+    fn ts_end(&self, enc: &mut wgpu::CommandEncoder, i: Option<u32>) {
+        if let Some(p) = &self.prof {
+            p.end(enc, i);
+        }
+    }
+
+    /// (lane gpuperf) `SOCOM_GPU_PROF=1`: the timestamps so far read back (a wait for the GPU) into the totals
+    /// `prof_report` prints; a no-op otherwise. Runs by itself after each `sync` and when the set fills.
+    pub fn prof_drain(&self) {
+        if let Some(p) = &self.prof {
+            p.drain(&self.device, &self.queue);
+        }
     }
 
     fn pipeline(&mut self, k: PipeKey) -> &wgpu::RenderPipeline {
@@ -709,6 +746,13 @@ impl GpuGs {
 
     /// A buffer's pixels out of memory: all of them, or those in `only`'s blocks.
     fn upload(&mut self, mem: &LocalMem, i: usize, only: Option<&[bool]>) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.upload_(mem, i, only);
+        if let Some(t0) = t0 {
+            prof::cpu("upload (merge)", t0.elapsed().as_secs_f64());
+        }
+    }
+    fn upload_(&mut self, mem: &LocalMem, i: usize, only: Option<&[bool]>) {
         let b = &self.bufs[i];
         let (w, h) = (b.w, ROWS);
         let take = |x: i32, y: i32| only.is_none_or(|o| o[LocalMem::block_of(b.psm, b.bp, b.bw, x, y) as usize]);
@@ -818,6 +862,7 @@ impl GpuGs {
                 }],
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
+            let ts = self.ts_begin(&mut enc, "zinit");
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("zinit"),
@@ -838,6 +883,7 @@ impl GpuGs {
                 pass.set_bind_group(0, &group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            self.ts_end(&mut enc, ts);
             self.queue.submit([enc.finish()]);
         }
     }
@@ -852,6 +898,7 @@ impl GpuGs {
             mapped_at_creation: false,
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.ts_begin(&mut enc, "readback");
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
@@ -873,13 +920,22 @@ impl GpuGs {
                 depth_or_array_layers: 1,
             },
         );
+        self.ts_end(&mut enc, ts);
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
         self.queue.submit([enc.finish()]);
         buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map readback"));
         self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let t1 = t0.map(|t0| {
+            prof::cpu("readback wait", t0.elapsed().as_secs_f64());
+            std::time::Instant::now()
+        });
         let data = buf.slice(..).get_mapped_range().expect("mapped");
         let mut out = Vec::with_capacity((w * bpp * rows) as usize);
         for y in 0..rows as usize {
             out.extend_from_slice(&data[y * row as usize..y * row as usize + (w * bpp) as usize]);
+        }
+        if let Some(t1) = t1 {
+            prof::cpu("readback copy", t1.elapsed().as_secs_f64());
         }
         out
     }
@@ -921,25 +977,44 @@ impl GpuGs {
 
     /// A buffer's drawn rectangle read back and stored into `mem` (the write-back's stores; no state moved).
     fn store_rect(&self, mem: &mut LocalMem, i: usize) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.store_rect_(mem, i);
+        if let Some(t0) = t0 {
+            prof::cpu(if self.bufs[i].kind == BufKind::Color { "store colour" } else { "store depth" }, t0.elapsed().as_secs_f64());
+        }
+    }
+    fn store_rect_(&self, mem: &mut LocalMem, i: usize) {
         let Some([x0, y0, x1, y1]) = self.bufs[i].rect else { return };
         let was = mem.drawing;
         mem.drawing = true;
         if self.bufs[i].kind == BufKind::Color {
             let data = self.read_color(i, y0 as u32, (y1 - y0 + 1) as u32);
             let b = &self.bufs[i];
+            let prof = self.prof.is_some();
+            let (mut tc, mut tw) = (0.0, 0.0);
             // (lane vujit2) by row runs (`LocalMem::wr_row`: the same stores and touches as `wr` pixel by pixel)
             let mut row = Vec::with_capacity((x1 - x0 + 1) as usize);
             for y in y0..=y1 {
+                let t0 = prof.then(std::time::Instant::now);
                 row.clear();
                 row.extend((x0..=x1).map(|x| {
                     let o = (((y - y0) as u32 * b.w + x as u32) * 4) as usize;
                     value_of(b.psm, &data[o..o + 4])
                 }));
+                let t1 = prof.then(std::time::Instant::now);
                 if !mem.wr_row(b.psm, b.bp, b.bw, x0, y, &row) {
                     for (x, &v) in (x0..=x1).zip(&row) {
                         mem.wr(b.psm, b.bp, b.bw, x, y, v);
                     }
                 }
+                if let (Some(t0), Some(t1)) = (t0, t1) {
+                    tc += (t1 - t0).as_secs_f64();
+                    tw += t1.elapsed().as_secs_f64();
+                }
+            }
+            if prof {
+                prof::cpu("store colour: value_of", tc);
+                prof::cpu("store colour: wr_row", tw);
             }
         } else {
             let data = self.read_depth(i);
@@ -1026,7 +1101,12 @@ impl GpuGs {
             }
         }
         self.stats.verified += 1;
-        eprintln!("[render] verify alias copy bw {} -> bw {}: {} pixels, {bad} differ", self.bufs[j].bw, b.bw, b.rows * b.w);
+        eprintln!(
+            "[render] verify alias copy bw {} -> bw {}: {} pixels, {bad} differ",
+            self.bufs[j].bw,
+            b.bw,
+            b.rows * b.w
+        );
         assert_eq!(bad, 0, "SOCOM_GPU_VERIFY: the alias copy differs from the write-back");
     }
 
@@ -1043,7 +1123,10 @@ impl GpuGs {
         let got: &[u32] = bytemuck::cast_slice(&got);
         let bad = want.iter().zip(got).filter(|(a, b)| a != b).count();
         self.stats.verified += 1;
-        eprintln!("[render] verify texture tbp {} psm {:#x} {w}x{h}: {bad} texels differ", t.tbp, t.psm);
+        eprintln!(
+            "[render] verify texture tbp {} psm {:#x} {w}x{h}: {bad} texels differ",
+            t.tbp, t.psm
+        );
         assert_eq!(bad, 0, "SOCOM_GPU_VERIFY: the GPU decode differs from the write-back's");
     }
 
@@ -1062,7 +1145,11 @@ impl GpuGs {
         self.flush();
         self.stats.alias_copies += 1;
         let (bj, bi) = (&self.bufs[j], &self.bufs[i]);
-        let (bwid, bhgt) = if matches!(bj.psm, psm::Z16 | psm::Z16S | psm::CT16 | psm::CT16S) { (16, 8) } else { (8, 8) };
+        let (bwid, bhgt) = if matches!(bj.psm, psm::Z16 | psm::Z16S | psm::CT16 | psm::CT16S) {
+            (16, 8)
+        } else {
+            (8, 8)
+        };
         let Some([x0, y0, x1, y1]) = bj.rect else { return };
         // the blocks of i's area: where each starts
         let mut at: HashMap<u32, (i32, i32)> = HashMap::default();
@@ -1119,6 +1206,7 @@ impl GpuGs {
             }],
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.ts_begin(&mut enc, "zcopy");
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("zcopy"),
@@ -1140,6 +1228,7 @@ impl GpuGs {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..verts.len() as u32, 0..1);
         }
+        self.ts_end(&mut enc, ts);
         self.queue.submit([enc.finish()]);
     }
 
@@ -1201,6 +1290,14 @@ impl GpuGs {
 
     /// Everything drawn into memory: what the display, or anything on the CPU, reads next.
     pub fn sync(&mut self, mem: &mut LocalMem) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.sync_(mem);
+        if let Some(t0) = t0 {
+            prof::cpu("sync (all)", t0.elapsed().as_secs_f64());
+            self.prof_drain();
+        }
+    }
+    fn sync_(&mut self, mem: &mut LocalMem) {
         self.flush();
         for i in 0..self.bufs.len() {
             if self.bufs[i].dirty {
@@ -1456,13 +1553,19 @@ impl GpuGs {
             e.last = None;
         }
         // what this decode reads: the buffer's draws, memory under the texture, the CLUT
-        let blocks = self.tex_blocks.entry((t.tbp, t.tbw, t.psm, t.tw, t.th)).or_insert_with(|| gs::tex::blocks(t));
+        let blocks = self
+            .tex_blocks
+            .entry((t.tbp, t.tbw, t.psm, t.tw, t.th))
+            .or_insert_with(|| gs::tex::blocks(t));
         let gens: Vec<u32> = blocks.iter().map(|&k| mem.blkgen[k as usize]).collect();
         let mut cl: Vec<u32> = clut.c32.to_vec();
         cl.extend(clut.c16.iter().map(|&c| c as u32));
         let draws = self.bufs[j].draws;
         let e = self.gtex.get_mut(t).unwrap();
-        if e.last.as_ref().is_some_and(|(lj, ld, lg, lc)| *lj == j && *ld == draws && *lg == gens && *lc == cl) {
+        if e.last
+            .as_ref()
+            .is_some_and(|(lj, ld, lg, lc)| *lj == j && *ld == draws && *lg == gens && *lc == cl)
+        {
             return Some(e.serial);
         }
         let serial = e.serial;
@@ -1504,11 +1607,15 @@ impl GpuGs {
         };
         self.queue.write_buffer(&e.params, 0, bytemuck::bytes_of(&params));
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let ts = self.prof.as_ref().and_then(|p| p.begin(&mut enc, "texdec"));
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.texdec_pipe);
             pass.set_bind_group(0, e.dec_group.as_ref(), &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        if let Some(p) = &self.prof {
+            p.end(&mut enc, ts);
         }
         self.queue.submit([enc.finish()]);
         e.last = Some((j, draws, gens, cl));
@@ -1867,6 +1974,16 @@ impl GpuGs {
 
     /// The batched draws out to the GPU.
     pub fn flush(&mut self) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.flush_();
+        if let Some(t0) = t0 {
+            prof::cpu("flush (encode)", t0.elapsed().as_secs_f64());
+            if self.prof.as_ref().is_some_and(|p| p.full()) {
+                self.prof_drain();
+            }
+        }
+    }
+    fn flush_(&mut self) {
         if self.batches.is_empty() {
             self.verts.clear();
             self.uniforms.clear();
@@ -1910,6 +2027,7 @@ impl GpuGs {
         let mut i = 0;
         while i < self.batches.len() {
             let (ci, zi) = (self.batches[i].color, self.batches[i].depth);
+            let (ts, i0) = (self.ts_begin(&mut enc, "draws"), i);
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("gs"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1952,6 +2070,12 @@ impl GpuGs {
                 pass.draw(b.first..b.first + b.count, 0..1);
                 self.stats.batches += 1;
                 i += 1;
+            }
+            drop(pass);
+            self.ts_end(&mut enc, ts);
+            if let Some(p) = &self.prof {
+                let nv: u32 = self.batches[i0..i].iter().map(|b| b.count).sum();
+                p.pass(ts, self.bufs[ci].w, self.bufs[ci].psm, (i - i0) as u32, nv);
             }
         }
         self.queue.submit([enc.finish()]);

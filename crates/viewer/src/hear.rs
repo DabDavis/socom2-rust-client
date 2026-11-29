@@ -99,7 +99,11 @@ fn dist_to_vector(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (bool, f32) {
     if dot(ba, bp) <= 0.0 {
         return (false, dot(bp, bp).sqrt());
     }
-    let c = [bp[1] * ba[2] - bp[2] * ba[1], bp[2] * ba[0] - bp[0] * ba[2], bp[0] * ba[1] - bp[1] * ba[0]];
+    let c = [
+        bp[1] * ba[2] - bp[2] * ba[1],
+        bp[2] * ba[0] - bp[0] * ba[2],
+        bp[0] * ba[1] - bp[1] * ba[0],
+    ];
     (true, (dot(c, c) / dot(ba, ba)).sqrt())
 }
 
@@ -136,7 +140,9 @@ impl handle::World for Wld<'_> {
     /// (lane aibody23) ComputeLineVisibility(myLoc, pos, 0, 15) x data_00650BF8: `_VisSeeLineCallback` from the cell's
     /// centre 15 up; the doors' state the file's, as CanSeePoint's here (`sight::can_see_point`)
     fn line_chance(&self, pos: [f32; 3]) -> Result<f32, String> {
-        let loc = self.loc.ok_or("ComputeLineVisibility: the AI's m_mapLocValid off the maps (its last not carried)")?;
+        let loc = self
+            .loc
+            .ok_or("ComputeLineVisibility: the AI's m_mapLocValid off the maps (its last not carried)")?;
         let k = self.vis_factor.ok_or("data_00650BF8 not read")?;
         Ok(sim::sight::line_visibility_from_cell(self.maps, loc, pos, 0, 15.0) * k)
     }
@@ -211,10 +217,23 @@ impl crate::Scene {
             // and ab8's Q lists give each frame's events -- sn5-meet6A 4623 a voice 151 then an impact 152, ab8-pv 4326 a
             // fire 88 then a voice 89; tests/hear_age_record.rs)
             let voices = std::mem::take(&mut live.voices);
-            let voice_dur = if voices.is_empty() { 0.0 } else { k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")? };
+            let voice_dur = if voices.is_empty() {
+                0.0
+            } else {
+                k.voice_dur.ok_or("the voice event's duration (data_00650380) not read")?
+            };
             let voice_evs: Vec<Event> = voices
                 .iter()
-                .map(|&(c, pos)| Event { id: 0, ty: aievent::AIE_VOICE, duration: voice_dur, pos, range_sq: Range::Exact(200.0 * 200.0), owner: live.seal_id(c), visible: false, userdata: Some(0) })
+                .map(|&(c, pos)| Event {
+                    id: 0,
+                    ty: aievent::AIE_VOICE,
+                    duration: voice_dur,
+                    pos,
+                    range_sq: Range::Exact(200.0 * 200.0),
+                    owner: live.seal_id(c),
+                    visible: false,
+                    userdata: Some(0),
+                })
                 .collect();
             for e in voice_evs {
                 h.pool.create(e);
@@ -228,7 +247,11 @@ impl crate::Scene {
             let bodies = &self.collide.bodies;
             let mut spot = |c: usize| -> Result<[f32; 3], String> {
                 let vu0 = spot_vu0.as_mut().ok_or("the VU0 microcode")?;
-                let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
+                let b = bodies
+                    .iter()
+                    .find(|b| b.id == c as u32 + 1)
+                    .and_then(|b| b.src.as_ref())
+                    .ok_or("GetTargetPosW: the shooter's body not posed")?;
                 Ok(b.part_w(vu0, "spinehi")?.0)
             };
             let player = live.ins.iter().position(|s| s.player);
@@ -253,7 +276,10 @@ impl crate::Scene {
             let live_ids: std::collections::HashSet<u32> = h.pool.inuse.iter().map(|e| e.id).collect();
             h.seen.retain(|(id, _)| live_ids.contains(id));
             let consts = f.ai_consts.ok_or("the AI's constants not read")?;
-            let row6 = consts.difficulty_table.map(|t| t[consts.difficulty as usize][6]).ok_or("func_005750D0(6): the difficulty table not read")?;
+            let row6 = consts
+                .difficulty_table
+                .map(|t| t[consts.difficulty as usize][6])
+                .ok_or("func_005750D0(6): the difficulty table not read")?;
             // each SEAL's own event (func_00550A80), the corpse's kind kept (a corpse's event is judged unwritten)
             h.pool.persist.clear();
             for (j, s) in live.ins.iter().enumerate() {
@@ -312,7 +338,9 @@ pub(crate) fn hear_ai(
     sniper: &dyn Fn(usize) -> Option<bool>,
 ) {
     let Some((fnum, dt, row6)) = h.cur else { return };
-    let (Some(ambient), Some(consts)) = (h.ambient, f.ai_consts) else { return };
+    let (Some(ambient), Some(consts)) = (h.ambient, f.ai_consts) else {
+        return;
+    };
     if h.lost.contains_key(&usize::MAX) {
         return;
     }
@@ -322,222 +350,250 @@ pub(crate) fn hear_ai(
     if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins.get(j).is_some_and(|s| s.alive) {
         return;
     }
-        if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins[j].alive {
+    if c.refused.is_some() || h.lost.contains_key(&j) || !live.ins[j].alive {
+        return;
+    }
+    let id = live.seal_id(j);
+    let team = teams[j];
+    let awake = !(c.asleep || c.snoozing);
+    let own = h.own.entry(j).or_insert((0, 0.0, [0.0; 3]));
+    aievent::own_tick(&mut own.1, dt);
+    let own_now = *own;
+    if (fnum ^ id) & 1 == 0 {
+        return;
+    }
+    let top = match c.stack.as_ref() {
+        Some(s) => s.kinds.first().copied(),
+        None => {
+            h.lost
+                .insert(j, "hearing: the AI's state stack not computed (HandleEvent's Virtual34)".into());
             return;
         }
-        let id = live.seal_id(j);
-        let team = teams[j];
-        let awake = !(c.asleep || c.snoozing);
-        let own = h.own.entry(j).or_insert((0, 0.0, [0.0; 3]));
-        aievent::own_tick(&mut own.1, dt);
-        let own_now = *own;
-        if (fnum ^ id) & 1 == 0 {
-            return;
-        }
-        let top = match c.stack.as_ref() {
-            Some(s) => s.kinds.first().copied(),
-            None => {
-                h.lost.insert(j, "hearing: the AI's state stack not computed (HandleEvent's Virtual34)".into());
-                return;
-            }
-        };
-        let navy = team & 2 != 0;
-        let ai = handle::Ai {
-            id,
-            index: j as u32,
-            team,
-            mode4: false,
-            navy,
-            pos: live.ins[j].pos,
-            own: (own_now.0, own_now.1),
-            top,
-            band: c.aware.band(),
-            bit16: false,
-            bit17: false,
-        };
-        let tent = live.own.get(&j).map_or(0, |o| o.t.ent);
-        // (lane aibody6) the own target the sightings keep (`tlist::Own`: SetTarget's copy, OnSetVisible's flags and
-        // m_time_lost_sight), on the clock the sightings read (theMission's m_time: `Follow::clock`)
-        let gone = live.valid(tent).then(|| {
-            let t = live.own_tg(j);
-            (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
-        });
-        // (lane aibody15) HandleEvent's comrade's shot reads the shooter: an AI's own target valid (func_0060A850(m_67c)) --
-        // the target's m_posW (its census place, the pass's); else the SEAL's m_1458 (its body's aim point)
-        let comrades = (0..live.ins.len())
-            .map(|o| {
-                let id = live.seal_id(o);
-                let r = (|| {
-                    if !live.ins[o].player {
-                        let ent = live.own.get(&o).map_or(0, |x| x.t.ent);
-                        if live.valid(ent) {
-                            let t = live.census_of(ent).filter(|&t| t < live.ins.len()).ok_or("HandleEvent's comrade's shot: the comrade's target not in the census")?;
-                            return Ok(handle::Comrade::Target(live.ins[t].pos));
-                        }
+    };
+    let navy = team & 2 != 0;
+    let ai = handle::Ai {
+        id,
+        index: j as u32,
+        team,
+        mode4: false,
+        navy,
+        pos: live.ins[j].pos,
+        own: (own_now.0, own_now.1),
+        top,
+        band: c.aware.band(),
+        bit16: false,
+        bit17: false,
+    };
+    let tent = live.own.get(&j).map_or(0, |o| o.t.ent);
+    // (lane aibody6) the own target the sightings keep (`tlist::Own`: SetTarget's copy, OnSetVisible's flags and
+    // m_time_lost_sight), on the clock the sightings read (theMission's m_time: `Follow::clock`)
+    let gone = live.valid(tent).then(|| {
+        let t = live.own_tg(j);
+        (t.held(), sim::target::time_since_last_sighting(clock, t.time_lost_sight))
+    });
+    // (lane aibody15) HandleEvent's comrade's shot reads the shooter: an AI's own target valid (func_0060A850(m_67c)) --
+    // the target's m_posW (its census place, the pass's); else the SEAL's m_1458 (its body's aim point)
+    let comrades = (0..live.ins.len())
+        .map(|o| {
+            let id = live.seal_id(o);
+            let r = (|| {
+                if !live.ins[o].player {
+                    let ent = live.own.get(&o).map_or(0, |x| x.t.ent);
+                    if live.valid(ent) {
+                        let t = live
+                            .census_of(ent)
+                            .filter(|&t| t < live.ins.len())
+                            .ok_or("HandleEvent's comrade's shot: the comrade's target not in the census")?;
+                        return Ok(handle::Comrade::Target(live.ins[t].pos));
                     }
-                    aim(o).map(handle::Comrade::Aim).ok_or_else(|| "HandleEvent's comrade's shot: the comrade's m_1458 (its body not posed)".to_string())
-                })();
-                (id, r)
-            })
-            .collect();
-        // EventTick's `held`: func_0060A850(m_67c) and m_6a8's 0x200
-        let held = gone.is_some_and(|g| g.0);
-        // (lane aibody23) the cone: UpdateViewCone runs in an awake AI's PreTick before SensorPreTick (seal_ai.cpp 7456);
-        // a dozing or sleeping one's EventTick reads the cone its last active frame left (not carried)
-        let cone = if awake {
-            c.view.as_ref().ok_or_else(|| "the view cone: the AI's view (SetViewFOV) not computed".to_string()).and_then(|v| cone(j, v))
+                }
+                aim(o)
+                    .map(handle::Comrade::Aim)
+                    .ok_or_else(|| "HandleEvent's comrade's shot: the comrade's m_1458 (its body not posed)".to_string())
+            })();
+            (id, r)
+        })
+        .collect();
+    // EventTick's `held`: func_0060A850(m_67c) and m_6a8's 0x200
+    let held = gone.is_some_and(|g| g.0);
+    // (lane aibody23) the cone: UpdateViewCone runs in an awake AI's PreTick before SensorPreTick (seal_ai.cpp 7456);
+    // a dozing or sleeping one's EventTick reads the cone its last active frame left (not carried)
+    let cone = if awake {
+        c.view
+            .as_ref()
+            .ok_or_else(|| "the view cone: the AI's view (SetViewFOV) not computed".to_string())
+            .and_then(|v| cone(j, v))
+    } else {
+        Err("a dozing or sleeping AI's view cone (its last active frame's UpdateViewCone) not carried".into())
+    };
+    let loc = maps.location(ai.pos);
+    let hold_broken = match top {
+        Some(sim::stack::HOLD) => None,
+        _ => Some(false),
+    };
+    let region6 = loc.map(|l| maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(l))));
+    let corpse_self = handle::Corpse {
+        team: 0,
+        docorpse: c.params.get(&13).is_none_or(|v| *v != 0),
+        hold_broken,
+        sniper: sniper(j),
+        region6,
+    };
+    let teams_by_id = (0..live.ins.len()).map(|o| (live.seal_id(o), teams[o])).collect();
+    let mut w = Wld {
+        maps,
+        pos: ai.pos,
+        ambient,
+        gone,
+        rand,
+        draws: 0,
+        comrades,
+        cone,
+        loc,
+        vis_factor: h.k.and_then(|k| k.visible_factor),
+        teams: teams_by_id,
+        corpse_self,
+    };
+    let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
+    let mut unwritten: Option<String> = None;
+    let seen = |e: &Event| {
+        if e.persistent() {
+            h.seen_persist.contains(&(e.owner, j))
         } else {
-            Err("a dozing or sleeping AI's view cone (its last active frame's UpdateViewCone) not carried".into())
-        };
-        let loc = maps.location(ai.pos);
-        let hold_broken = match top {
-            Some(sim::stack::HOLD) => None,
-            _ => Some(false),
-        };
-        let region6 = loc.map(|l| maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(l))));
-        let corpse_self = handle::Corpse {
-            team: 0,
-            docorpse: c.params.get(&13).is_none_or(|v| *v != 0),
-            hold_broken,
-            sniper: sniper(j),
-            region6,
-        };
-        let teams_by_id = (0..live.ins.len()).map(|o| (live.seal_id(o), teams[o])).collect();
-        let mut w = Wld {
-            maps,
-            pos: ai.pos,
-            ambient,
-            gone,
-            rand,
-            draws: 0,
-            comrades,
-            cone,
-            loc,
-            vis_factor: h.k.and_then(|k| k.visible_factor),
-            teams: teams_by_id,
-            corpse_self,
-        };
-        let mut fx: Vec<(Fx, u32, bool, u8)> = vec![];
-        let mut unwritten: Option<String> = None;
-        let seen = |e: &Event| if e.persistent() { h.seen_persist.contains(&(e.owner, j)) } else { h.seen.contains(&(e.id, j)) };
-        let mask = aievent::event_mask(team, !c.asleep, false);
-        let mut calls = 0u64;
-        let mut took: Option<u8> = None;
-        let res = aievent::event_walks_judged(&h.pool, ai.pos, id, mask, row6, awake, &seen, &mut |met| {
-            let owner = live.census_of(met.ev.owner).filter(|&o| o < live.ins.len()).map(|o| handle::Owner { team: teams[o], seal: true, player: live.ins[o].player });
-            calls += 1;
-            let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w)?;
-            if met.bounded && (out.taken || !out.fx.is_empty() || out.unwritten.is_some()) {
-                return Err(format!(
-                    "hearing: a footstep of census {:?} within its range's bound ({:.1} away): its exact range not computed",
-                    live.census_of(met.ev.owner),
-                    met.dist_sq.sqrt()
-                ));
-            }
-            for x in out.fx {
-                fx.push((x, if met.persist { met.ev.owner } else { met.ev.id }, met.persist, met.ev.ty));
-            }
-            if let Some(u) = out.unwritten {
-                unwritten = Some(u);
-            }
-            if out.taken {
-                took = Some(met.ev.ty);
-            }
-            Ok(out.taken)
+            h.seen.contains(&(e.id, j))
+        }
+    };
+    let mask = aievent::event_mask(team, !c.asleep, false);
+    let mut calls = 0u64;
+    let mut took: Option<u8> = None;
+    let res = aievent::event_walks_judged(&h.pool, ai.pos, id, mask, row6, awake, &seen, &mut |met| {
+        let owner = live.census_of(met.ev.owner).filter(|&o| o < live.ins.len()).map(|o| handle::Owner {
+            team: teams[o],
+            seal: true,
+            player: live.ins[o].player,
         });
-        h.walks += 1;
-        h.calls += calls;
-        h.drew += w.draws;
-        let r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
-        if let Err(why) = r {
-            eprintln!("[ab5] {}: its hearing stops being computed: {why}", String::from_utf8_lossy(&f.seals[j].name));
+        calls += 1;
+        let out = handle::handle_event(&ai, met.ev, false, owner, met.dist_sq, &mut w)?;
+        if met.bounded && (out.taken || !out.fx.is_empty() || out.unwritten.is_some()) {
+            return Err(format!(
+                "hearing: a footstep of census {:?} within its range's bound ({:.1} away): its exact range not computed",
+                live.census_of(met.ev.owner),
+                met.dist_sq.sqrt()
+            ));
+        }
+        for x in out.fx {
+            fx.push((x, if met.persist { met.ev.owner } else { met.ev.id }, met.persist, met.ev.ty));
+        }
+        if let Some(u) = out.unwritten {
+            unwritten = Some(u);
+        }
+        if out.taken {
+            took = Some(met.ev.ty);
+        }
+        Ok(out.taken)
+    });
+    h.walks += 1;
+    h.calls += calls;
+    h.drew += w.draws;
+    let r = res.and_then(|_| unwritten.map_or(Ok(()), Err));
+    if let Err(why) = r {
+        eprintln!(
+            "[ab5] {}: its hearing stops being computed: {why}",
+            String::from_utf8_lossy(&f.seals[j].name)
+        );
+        if !awake {
+            c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
+        }
+        h.lost.insert(j, why);
+        return;
+    }
+    if let Some(t) = took {
+        *h.taken.entry(t).or_default() += 1;
+        h.reacted.push((h.frames, j, t));
+    }
+    // the effects, in order
+    let who = sim::aware::Who {
+        asleep15: c.asleep && c.params.get(&14).is_some_and(|v| *v != 0),
+        alive: true,
+    };
+    for (x, eid, persist, ty) in fx {
+        let e: Result<(), String> = match x {
+            // (lane aibody23) a persistent event's bit is on its SEAL's own CAiEvent: kept across frames
+            Fx::Mark if persist => {
+                let _ = ty;
+                h.seen_persist.insert((eid, j));
+                Ok(())
+            }
+            Fx::Unmark if persist => {
+                h.seen_persist.remove(&(eid, j));
+                Ok(())
+            }
+            Fx::Mark => {
+                h.seen.insert((eid, j));
+                Ok(())
+            }
+            Fx::Unmark => {
+                h.seen.remove(&(eid, j));
+                Ok(())
+            }
+            // (lane aibody23) CAiEventQ::Create(ev.id): the handle list has no reader in r0001 (Create, Clear on
+            // OnDeath and the destructor are its only users): nothing kept
+            Fx::Queue => Ok(()),
+            Fx::Aware(b) => {
+                h.awares += 1;
+                c.aware.set_band(who, b, -1.0, navy, delay).map_err(|e| e.to_string())
+            }
+            Fx::Own { ty, pos, duration } => {
+                h.owns += 1;
+                h.own.insert(j, (ty, duration, pos));
+                Ok(())
+            }
+            Fx::Flag400(o) => {
+                if let Some(oc) = live.census_of(o)
+                    && live.in_list(j, o) == Some(true)
+                {
+                    live.slots.entry((j, oc)).or_default().flags |= 0x400;
+                }
+                Ok(())
+            }
+            // (lane aibody12) HandleEvent's AIE_WEPHIT seen: func_00572240(this, the event's owner, 0) --
+            // data_0064FDD8 added to m_underfire, m_724 the owner's GetTargetPosW (spinehi), m_730, ScaleRange
+            Fx::Take(o) => (|| -> Result<(), String> {
+                let oc = live.census_of(o).ok_or("func_00572240: the event's owner not in the census")?;
+                let pos = spot(oc)?;
+                c.take_alert(&consts, o, pos, 0.0)
+            })(),
+        };
+        if let Err(why) = e {
+            h.lost.insert(j, format!("hearing: {why}"));
             if !awake {
                 c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
             }
-            h.lost.insert(j, why);
-            return;
-        }
-        if let Some(t) = took {
-            *h.taken.entry(t).or_default() += 1;
-            h.reacted.push((h.frames, j, t));
-        }
-        // the effects, in order
-        let who = sim::aware::Who { asleep15: c.asleep && c.params.get(&14).is_some_and(|v| *v != 0), alive: true };
-        for (x, eid, persist, ty) in fx {
-            let e: Result<(), String> = match x {
-                // (lane aibody23) a persistent event's bit is on its SEAL's own CAiEvent: kept across frames
-                Fx::Mark if persist => {
-                    let _ = ty;
-                    h.seen_persist.insert((eid, j));
-                    Ok(())
-                }
-                Fx::Unmark if persist => {
-                    h.seen_persist.remove(&(eid, j));
-                    Ok(())
-                }
-                Fx::Mark => {
-                    h.seen.insert((eid, j));
-                    Ok(())
-                }
-                Fx::Unmark => {
-                    h.seen.remove(&(eid, j));
-                    Ok(())
-                }
-                // (lane aibody23) CAiEventQ::Create(ev.id): the handle list has no reader in r0001 (Create, Clear on
-                // OnDeath and the destructor are its only users): nothing kept
-                Fx::Queue => Ok(()),
-                Fx::Aware(b) => {
-                    h.awares += 1;
-                    c.aware.set_band(who, b, -1.0, navy, delay).map_err(|e| e.to_string())
-                }
-                Fx::Own { ty, pos, duration } => {
-                    h.owns += 1;
-                    h.own.insert(j, (ty, duration, pos));
-                    Ok(())
-                }
-                Fx::Flag400(o) => {
-                    if let Some(oc) = live.census_of(o)
-                        && live.in_list(j, o) == Some(true)
-                    {
-                        live.slots.entry((j, oc)).or_default().flags |= 0x400;
-                    }
-                    Ok(())
-                }
-                // (lane aibody12) HandleEvent's AIE_WEPHIT seen: func_00572240(this, the event's owner, 0) --
-                // data_0064FDD8 added to m_underfire, m_724 the owner's GetTargetPosW (spinehi), m_730, ScaleRange
-                Fx::Take(o) => (|| -> Result<(), String> {
-                    let oc = live.census_of(o).ok_or("func_00572240: the event's owner not in the census")?;
-                    let pos = spot(oc)?;
-                    c.take_alert(&consts, o, pos, 0.0)
-                })(),
-            };
-            if let Err(why) = e {
-                h.lost.insert(j, format!("hearing: {why}"));
-                if !awake {
-                    c.refused.get_or_insert(format!("CSealCtrlAi::EventTick (asleep): {why}"));
-                }
-                break;
-            }
-        }
-        // EventTick's look: awake, the target not held, the own event lasting (not Expired) -- SetLookPosW(5) at the
-        // own event's place. (lane aibody18) On the carried look words (any AI's, the Navy's included: InitAiBrain's
-        // look carried for team 2), its SetDefaultLookParams draws on the pass's stream; an AI whose look is not
-        // carried keeps no look (a Navy SEAL's is refused: its follow reads the look mode)
-        let own = h.own[&j];
-        if awake && !held && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
-            match (c.look.is_some(), f.scan.as_ref()) {
-                // asked here, run after PreTick's target look (`Ctl::event_look`, mzfree's ai_tick)
-                (true, Some(_)) => {
-                    h.event_looks += 1;
-                    c.event_look = Some(own.2);
-                }
-                _ if navy => {
-                    h.lost.insert(j, "hearing: its own event's look (SetLookPosW(5)): the look words not carried".into());
-                }
-                _ => {}
-            }
+            break;
         }
     }
+    // EventTick's look: awake, the target not held, the own event lasting (not Expired) -- SetLookPosW(5) at the
+    // own event's place. (lane aibody18) On the carried look words (any AI's, the Navy's included: InitAiBrain's
+    // look carried for team 2), its SetDefaultLookParams draws on the pass's stream; an AI whose look is not
+    // carried keeps no look (a Navy SEAL's is refused: its follow reads the look mode)
+    let own = h.own[&j];
+    if awake && !held && !(own.1 != aievent::NO_EXPIRE && own.1 <= 0.0) && !h.lost.contains_key(&j) {
+        match (c.look.is_some(), f.scan.as_ref()) {
+            // asked here, run after PreTick's target look (`Ctl::event_look`, mzfree's ai_tick)
+            (true, Some(_)) => {
+                h.event_looks += 1;
+                c.event_look = Some(own.2);
+            }
+            _ if navy => {
+                h.lost.insert(
+                    j,
+                    "hearing: its own event's look (SetLookPosW(5)): the look words not carried".into(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
 
 /// (lane aibody10) CZSealBody::HandleWeaponEvent (OVL2 0x5A4F80) for one round: every SEAL's controller's
 /// OnWeaponEvent in entity order -- CSealCtrlAi's (seal_ai.cpp 0x5729F0): awake (neither m_aibit8 nor 9) and alive,
@@ -578,7 +634,10 @@ fn on_weapon_event(
         if !inside {
             continue;
         }
-        let thip = c.ai_params.map(|p| p.thip_range).ok_or("OnWeaponEvent: the AI's thip_range (m_aiParams) not read")?;
+        let thip = c
+            .ai_params
+            .map(|p| p.thip_range)
+            .ok_or("OnWeaponEvent: the AI's thip_range (m_aiParams) not read")?;
         if d < 70.0
             && let Some(p) = player
             && shooter == live.seal_id(p)
@@ -611,12 +670,18 @@ fn on_weapon_event(
             match r {
                 Ok(()) => {
                     h.alerts.push((j, shooter, d));
-                    if let Some(t) = live.lists.targets.get_mut(&live.seal_id(j)).and_then(|v| v.iter_mut().find(|t| t.id == shooter)) {
+                    if let Some(t) = live
+                        .lists
+                        .targets
+                        .get_mut(&live.seal_id(j))
+                        .and_then(|v| v.iter_mut().find(|t| t.id == shooter))
+                    {
                         t.flags |= 0x400;
                     }
                 }
                 Err(e) => {
-                    c.refused.get_or_insert(format!("OnWeaponEvent (a round {d:.1} away, thip_range {thip}): {e}"));
+                    c.refused
+                        .get_or_insert(format!("OnWeaponEvent (a round {d:.1} away, thip_range {thip}): {e}"));
                     h.lost.entry(j).or_insert_with(|| format!("OnWeaponEvent's alert: {e}"));
                 }
             }

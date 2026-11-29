@@ -40,7 +40,10 @@ pub struct Hud {
     /// (lane hud6) theCompass's anchors the mission's open makes (the nav points and WhoIsTalking; the
     /// extraction regions'), once from the AI maps; the owner's cell word (GetLocation of the node's
     /// position a frame before: hd6's `[hd] C`) and that position; what was said once.
-    anchors: Option<(Vec<(Vec<u8>, client::hudcompass::Anchor)>, Vec<(Vec<u8>, client::hudcompass::Anchor)>)>,
+    anchors: Option<(
+        Vec<(Vec<u8>, client::hudcompass::Anchor)>,
+        Vec<(Vec<u8>, client::hudcompass::Anchor)>,
+    )>,
     maploc: u32,
     prev_pos: Option<[f32; 3]>,
     said: std::collections::BTreeSet<&'static str>,
@@ -96,11 +99,29 @@ const F_FRAME_ALPHA: u32 = 1 << 4;
 
 /// `C2DPoly::MakePacket(cam)` (video mode 0: y through the pixel size), its texture's select
 /// `qwc` quadwords long at `tex`.
-pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u32, frame_alpha: bool, tex: Option<(u32, u32)>, rgb: &[[f32; 4]; 3], uv: &[[f32; 4]; 3], v: &[[f32; 4]; 3]) {
+pub fn poly_packet(
+    spr: &mut Spr,
+    scr: &ui::string::Screen,
+    max_z: u32,
+    prim: u32,
+    frame_alpha: bool,
+    tex: Option<(u32, u32)>,
+    rgb: &[[f32; 4]; 3],
+    uv: &[[f32; 4]; 3],
+    v: &[[f32; 4]; 3],
+) {
     let p0 = spr.get_packet(false);
     let mut p = p0;
     if let Some((t, n)) = tex {
-        spr.set(p, [Word::V(n | 0x3000_0000), Word::P(Ptr::TexBlock { tex: t, off: 16 }), Word::V(0x1100_0000), Word::V(n | 0x5000_0000)]);
+        spr.set(
+            p,
+            [
+                Word::V(n | 0x3000_0000),
+                Word::P(Ptr::TexBlock { tex: t, off: 16 }),
+                Word::V(0x1100_0000),
+                Word::V(n | 0x5000_0000),
+            ],
+        );
         p += 1;
     }
     let tag = p;
@@ -122,7 +143,10 @@ pub fn poly_packet(spr: &mut Spr, scr: &ui::string::Screen, max_z: u32, prim: u3
         spr.set(p + 1, rgb[i].map(|x| Word::V(ftoi(x) as u32)));
         let x = ftoi(16.0 * (scr.topx + v[i][0] * scr.xpixel));
         let y = ftoi(16.0 * (scr.topy + v[i][1] * scr.ypixel));
-        spr.set(p + 2, [Word::V(x as u32), Word::V(y as u32), Word::V(max_z), Word::V(ftoi(v[i][3]) as u32)]);
+        spr.set(
+            p + 2,
+            [Word::V(x as u32), Word::V(y as u32), Word::V(max_z), Word::V(ftoi(v[i][3]) as u32)],
+        );
         p += 3;
     }
     if frame_alpha {
@@ -170,7 +194,8 @@ impl Hud {
                 let font = self.face(files, assets, "font_text_01").ok_or("the face font_text_01")?;
                 let wz = gamez::zar::Zar::open(&files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
                 let wl = ui::equip::Weapons::read(
-                    &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
+                    &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?)
+                        .ok_or("zweapon.rdr")?,
                 );
                 let mut hud = client::hud::Hud::init(&font, "font_text_01", &size, &translate);
                 // (lane hud4) BitmapReticule::Init
@@ -185,7 +210,9 @@ impl Hud {
                 // (lane hud2) the message queues over CMission::Init's rdrs
                 let arch = ui::assets::RdrArchives::front_end(files);
                 let rdrs = ["messages.rdr", "small_messages.rdr", "subtitles.rdr"].map(|n| arch.read(n));
-                hud.init_queues(&font, [rdrs[0].as_ref(), rdrs[1].as_ref(), rdrs[2].as_ref()], &|n| assets.find_texture(n).is_some());
+                hud.init_queues(&font, [rdrs[0].as_ref(), rdrs[1].as_ref(), rdrs[2].as_ref()], &|n| {
+                    assets.find_texture(n).is_some()
+                });
                 self.tables.load(files, "HudC", 0);
                 // (lane hud3) the load screen's func_002AF360(the database): its table -- M51's
                 // MESSAGE ids 10089 / 10041 are m51LOC.rdr's, in run/locale/states/m51loc.zar of the
@@ -200,7 +227,13 @@ impl Hud {
                     let names: Vec<String> = extra
                         .as_ref()
                         .and_then(|m| gamez::rdr::findtag(m, b"ExtraStringTables").and_then(|f| f.value()))
-                        .map(|l| l.items().iter().filter_map(|i| i.string()).map(|b| String::from_utf8_lossy(b).into_owned()).collect())
+                        .map(|l| {
+                            l.items()
+                                .iter()
+                                .filter_map(|i| i.string())
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .collect()
+                        })
                         .unwrap_or_default();
                     for n in names {
                         self.tables.load(files, &n, 0);
@@ -224,7 +257,12 @@ impl Hud {
                 let text = match &m.text {
                     // GetString over the loaded tables (M51's objective ids 10089/10041: the mission's
                     // m51 table); an id none holds is refused
-                    client::mzfree::MessageText::Id(id) => self.tables.tables.iter().find_map(|t| t.find_id(*id as i32)).and_then(|e| e.text.clone()),
+                    client::mzfree::MessageText::Id(id) => self
+                        .tables
+                        .tables
+                        .iter()
+                        .find_map(|t| t.find_id(*id as i32))
+                        .and_then(|e| e.text.clone()),
                     client::mzfree::MessageText::Name(n) => Some(n.clone()),
                 };
                 match text {
@@ -238,7 +276,11 @@ impl Hud {
         // (lane hud3) a mission camera's PlayCamera / the pause menu's OpenPauseMenu: CHUD::Off; their
         // end (CleanupCamera, TickOffState): CHUD::On -- in between CHUD::Tick's On() arm is skipped
         if menu_up != hud.menu_up {
-            eprintln!("[hud] CHUD::{} (a mission camera or the pause menu {})", if menu_up { "Off" } else { "On" }, if menu_up { "up" } else { "done" });
+            eprintln!(
+                "[hud] CHUD::{} (a mission camera or the pause menu {})",
+                if menu_up { "Off" } else { "On" },
+                if menu_up { "up" } else { "done" }
+            );
             if menu_up {
                 hud.off();
             } else {
@@ -261,20 +303,39 @@ impl Hud {
         // its dot refused, off)
         if let Some(l) = live {
             let mut rows = [None; 4];
-            rows[0] = Some(client::hudteam::Row { seal: 0, health: 1.0, satchel: body.kit.has_item_with_ammo(152) });
+            rows[0] = Some(client::hudteam::Row {
+                seal: 0,
+                health: 1.0,
+                satchel: body.kit.has_item_with_ammo(152),
+            });
             for (i, n) in ROW_SEALS.iter().enumerate() {
                 if l.mates.iter().any(|(m, _)| m.eq_ignore_ascii_case(n)) {
-                    rows[i + 1] = Some(client::hudteam::Row { seal: i + 1, health: 1.0, satchel: false });
+                    rows[i + 1] = Some(client::hudteam::Row {
+                        seal: i + 1,
+                        health: 1.0,
+                        satchel: false,
+                    });
                 }
             }
             if self.said.insert("team") {
-                eprintln!("[hud] said: the team panel's health is each SEAL's m_health as made (1.0: no damage in --play); the teammates' satchel dots refused (their kits not modelled)");
+                eprintln!(
+                    "[hud] said: the team panel's health is each SEAL's m_health as made (1.0: no damage in --play); the teammates' satchel dots refused (their kits not modelled)"
+                );
             }
             hud.tick_team(&rows, dt);
         }
         match dead {
             None => {
-                hud.tick(client::hud::Owner { desired_state: body.desired_state, stance_changed: &mut body.stance_changed, kit }, dt, &size, &translate);
+                hud.tick(
+                    client::hud::Owner {
+                        desired_state: body.desired_state,
+                        stance_changed: &mut body.stance_changed,
+                        kit,
+                    },
+                    dt,
+                    &size,
+                    &translate,
+                );
                 self.owner_up = true;
             }
             // (lane ai31) the player dead: the flashes CHUD::Flash added since the last frame, then CHUD::Tick's dead arm
@@ -310,18 +371,33 @@ impl Hud {
         if let Some(l) = live
             && let Some(maps) = l.maps
         {
-            let (head, tail) = self.anchors.get_or_insert_with(|| (client::hudcompass::mission_anchors(maps), client::hudcompass::extraction_anchors(maps)));
+            let (head, tail) = self.anchors.get_or_insert_with(|| {
+                (
+                    client::hudcompass::mission_anchors(maps),
+                    client::hudcompass::extraction_anchors(maps),
+                )
+            });
             let pos = [l.node[12], l.node[13], l.node[14]];
             if let Some(loc) = maps.location(self.prev_pos.unwrap_or(pos)) {
                 self.maploc = loc.word();
             }
             self.prev_pos = Some(pos);
-            let mut mates: Vec<&(Vec<u8>, [f32; 3])> = l.mates.iter().filter(|(n, _)| client::hudcompass::teammate_type(n).is_some()).collect();
+            let mut mates: Vec<&(Vec<u8>, [f32; 3])> = l
+                .mates
+                .iter()
+                .filter(|(n, _)| client::hudcompass::teammate_type(n).is_some())
+                .collect();
             mates.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
             let mut anchors: Vec<Option<client::hudcompass::Anchor>> = head.iter().map(|(_, a)| Some(a.clone())).collect();
             for (n, p) in mates {
                 let (ty, _) = client::hudcompass::teammate_type(n).unwrap();
-                anchors.push(Some(client::hudcompass::Anchor { enabled: true, ty, pos: *p, maploc: None, point: None }));
+                anchors.push(Some(client::hudcompass::Anchor {
+                    enabled: true,
+                    ty,
+                    pos: *p,
+                    maploc: None,
+                    point: None,
+                }));
             }
             anchors.extend(tail.iter().map(|(_, a)| Some(a.clone())));
             if self.said.insert("compass") {
@@ -332,7 +408,13 @@ impl Hud {
                     tail.len()
                 );
             }
-            let i = client::hudcompass::Input { dt, fwd: [l.node[8], l.node[9], l.node[10]], pos, maploc: self.maploc, anchors: &anchors };
+            let i = client::hudcompass::Input {
+                dt,
+                fwd: [l.node[8], l.node[9], l.node[10]],
+                pos,
+                maploc: self.maploc,
+                anchors: &anchors,
+            };
             hud.tick_compass(&i);
         }
         if hud.refused != before
@@ -357,7 +439,11 @@ impl Hud {
                 None,
                 g(if o.help { 0xec65 } else { 0xec66 }),
                 g(if o.auto_aim { 0xec63 } else { 0xec64 }),
-                Some(if o.rumble { b"VIBRATION: ON".to_vec() } else { b"VIBRATION OFF".to_vec() }),
+                Some(if o.rumble {
+                    b"VIBRATION: ON".to_vec()
+                } else {
+                    b"VIBRATION OFF".to_vec()
+                }),
                 // (FireModeSwapIsOn: the swap is refused by sim::pause, so the default's)
                 Some(b"FIREMODE/TACMAP: DEFAULT".to_vec()),
                 None,
@@ -367,9 +453,22 @@ impl Hud {
                 eprintln!("[hud] refused: the pause menu's title (no mission.rdr read: no database)");
             }
             let n0 = leaves.len();
-            d.leaves(&lines, self.pause_title.as_deref(), pz.panel, pz.question, &font, "font_text_01", &mut leaves);
+            d.leaves(
+                &lines,
+                self.pause_title.as_deref(),
+                pz.panel,
+                pz.question,
+                &font,
+                "font_text_01",
+                &mut leaves,
+            );
             if self.said.insert("pause leaves") {
-                eprintln!("[hud] the pause menu drawn: {} leaves (bar {:?}, title {:?})", leaves.len() - n0, d.bar_y, self.pause_title.as_ref().map(|t| String::from_utf8_lossy(t)));
+                eprintln!(
+                    "[hud] the pause menu drawn: {} leaves (bar {:?}, title {:?})",
+                    leaves.len() - n0,
+                    d.bar_y,
+                    self.pause_title.as_ref().map(|t| String::from_utf8_lossy(t))
+                );
             }
         }
         // (lane hud6) the open pop-up's items (CHudPopups::Draw), last
@@ -422,7 +521,20 @@ impl Hud {
             let mut font: Option<std::rc::Rc<Font>> = None;
             match leaf {
                 HudLeaf::Phase(_) | HudLeaf::Obj { .. } => continue,
-                HudLeaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, m, .. } => {
+                HudLeaf::Bitmap {
+                    on,
+                    flags,
+                    x,
+                    y,
+                    w,
+                    h,
+                    prim,
+                    rgb,
+                    uv,
+                    texture,
+                    m,
+                    ..
+                } => {
                     if !on {
                         continue;
                     }
@@ -444,10 +556,20 @@ impl Hud {
                         rgb: *rgb,
                         uv: *uv,
                     };
-                    let qwc = t.and_then(|t| tm.tex[t].lib).map(|(l, i)| assets.libs[l].texdata[i].select_qwc as u32);
+                    let qwc = t
+                        .and_then(|t| tm.tex[t].lib)
+                        .map(|(l, i)| assets.libs[l].texdata[i].select_qwc as u32);
                     b.make_packet_m(&mut spr, &scr, ui::menu::MAX_Z, m.as_ref(), qwc);
                 }
-                HudLeaf::Poly { on, flags, prim, rgb, uv, vertex, texture } => {
+                HudLeaf::Poly {
+                    on,
+                    flags,
+                    prim,
+                    rgb,
+                    uv,
+                    vertex,
+                    texture,
+                } => {
                     if !on {
                         continue;
                     }

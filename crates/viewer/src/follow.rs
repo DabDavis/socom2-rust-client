@@ -51,7 +51,12 @@ impl Scene {
     /// (lane ai13) Every SEAL of the walk's census as the target lists see it now (the frame's PreTickAll): the
     /// player, the followers (their bodies), the others (the census's place, their bodies' state; weight not
     /// computed). Kept as this frame's; the last frame's moved to `last`.
-    pub(crate) fn collide_seen(&mut self, player: &mut sim::play::Player, child: usize, mats: &sim::material::Materials) -> Option<Vec<crate::collide::Seen>> {
+    pub(crate) fn collide_seen(
+        &mut self,
+        player: &mut sim::play::Player,
+        child: usize,
+        mats: &sim::material::Materials,
+    ) -> Option<Vec<crate::collide::Seen>> {
         if self.collide.k.is_none() {
             self.collide.k = crate::collide::CollideK::new(&self.ovl.zsealetc);
             if self.collide.k.is_none() && self.collide.refused_said.insert("k") {
@@ -64,7 +69,12 @@ impl Scene {
         let mut bodies = vec![];
         let cs = &mut self.collide;
         if cs.person.is_none() {
-            let name: Vec<u8> = self.ovl.ftscore.at(0x3FD328, 32).map(|b| b.iter().take_while(|&&c| c != 0).copied().collect()).unwrap_or_default();
+            let name: Vec<u8> = self
+                .ovl
+                .ftscore
+                .at(0x3FD328, 32)
+                .map(|b| b.iter().take_while(|&&c| c != 0).copied().collect())
+                .unwrap_or_default();
             cs.person = Some(mats.resolve(&name));
         }
         // (lane ai14) a posed body's made tree as first seen, its satchel by its kit then
@@ -81,19 +91,58 @@ impl Scene {
             let x = if s.player {
                 let o = player.collide_other(false);
                 let reach = crate::collide::reach(self.world.as_ref(), Some(child));
-                bodies.push(crate::collide::ProbeBody { id, pos: o.pos, reach, src: src(child, player) });
-                crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: false, alive: player.body.alive, reach }
+                bodies.push(crate::collide::ProbeBody {
+                    id,
+                    pos: o.pos,
+                    reach,
+                    src: src(child, player),
+                });
+                crate::collide::Seen {
+                    id,
+                    pos: o.pos,
+                    state: o.state,
+                    weight: Some(o.weight),
+                    ai: false,
+                    alive: player.body.alive,
+                    reach,
+                }
             } else if let Some(x) = fl.iter_mut().find(|x| x.idx == j && x.refused.is_none()) {
                 let o = x.play.player.collide_other(true);
                 let reach = crate::collide::reach(self.world.as_ref(), Some(x.play.child));
-                bodies.push(crate::collide::ProbeBody { id, pos: o.pos, reach, src: src(x.play.child, &x.play.player) });
-                crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: true, alive: x.play.player.body.alive, reach }
+                bodies.push(crate::collide::ProbeBody {
+                    id,
+                    pos: o.pos,
+                    reach,
+                    src: src(x.play.child, &x.play.player),
+                });
+                crate::collide::Seen {
+                    id,
+                    pos: o.pos,
+                    state: o.state,
+                    weight: Some(o.weight),
+                    ai: true,
+                    alive: x.play.player.body.alive,
+                    reach,
+                }
             } else {
                 let st = s.child.and_then(|c| self.ai_bodies.as_ref()?.state_of(c));
                 let Some(st) = st else { continue };
                 let reach = crate::collide::reach(self.world.as_ref(), s.child);
-                bodies.push(crate::collide::ProbeBody { id, pos: s.pos, reach, src: None });
-                crate::collide::Seen { id, pos: s.pos, state: if s.alive { st } else { 8 }, weight: None, ai: true, alive: s.alive, reach }
+                bodies.push(crate::collide::ProbeBody {
+                    id,
+                    pos: s.pos,
+                    reach,
+                    src: None,
+                });
+                crate::collide::Seen {
+                    id,
+                    pos: s.pos,
+                    state: if s.alive { st } else { 8 },
+                    weight: None,
+                    ai: true,
+                    alive: s.alive,
+                    reach,
+                }
             };
             v.push(x);
         }
@@ -146,7 +195,13 @@ impl Scene {
             let (bodies, vu0) = (&self.collide.bodies, &mut self.collide.vu0);
             // (lane aibody2) _GetTargetPerception's cone test: the AI's view cone (UpdateViewCone: its head, its look, the
             // node's back) against the target's neck, or the target's speed ahead, or -- a Navy SEAL -- near behind
-            let mut cone_test = |i: usize, view: &sim::sense::View, team: u32, j: usize, dsq: f32, far: f32| -> Result<Option<([f32; 3], [f32; 3])>, String> {
+            let mut cone_test = |i: usize,
+                                 view: &sim::sense::View,
+                                 team: u32,
+                                 j: usize,
+                                 dsq: f32,
+                                 far: f32|
+             -> Result<Option<([f32; 3], [f32; 3])>, String> {
                 let vu0 = vu0.as_mut().ok_or("the VU0 microcode")?;
                 let body = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref());
                 let me = body(i).ok_or("the AI's body not posed (its head)")?;
@@ -155,14 +210,34 @@ impl Scene {
                 let cone = sim::sense::view_cone_ai(head, sim::throw::rotate(&m, look), &m, view.visrange, view.fovtan);
                 let tb = body(j).ok_or("the target's body not posed (its neck)")?;
                 let (neck, _) = tb.part_w(vu0, "neck")?;
-                let s = sim::sense::Sense { cone, visrange: view.visrange, team, navy: team & 2 != 0, far: Some(far), ..Default::default() };
+                let s = sim::sense::Sense {
+                    cone,
+                    visrange: view.visrange,
+                    team,
+                    navy: team & 2 != 0,
+                    far: Some(far),
+                    ..Default::default()
+                };
                 let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
-                let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
+                let t = sim::sense::Target {
+                    dist_sq: dsq,
+                    ty: 2,
+                    team: tteam,
+                    alive,
+                    neck,
+                    vel_xz: [tb.vel_w[0], tb.vel_w[2]],
+                    ..Default::default()
+                };
                 // RequestRay's eye: GetHeadPosW (the AI's head, as the cone's point: the same pose)
                 let r = sim::sense::perceives(&s, &t, false).map_err(|e| e.to_string())?;
                 if std::env::var("AB_RAYS").is_ok() && i >= 4 {
                     let (inside, dot) = cone.contains(neck);
-                    eprintln!("[ab] cone {i}->{j}: d {:.0} in {inside} dot {dot:.0} h {:.0} head {head:?} dir {:?} neck {neck:?} -> {r}", dsq.sqrt(), cone.height, cone.dir);
+                    eprintln!(
+                        "[ab] cone {i}->{j}: d {:.0} in {inside} dot {dot:.0} h {:.0} head {head:?} dir {:?} neck {neck:?} -> {r}",
+                        dsq.sqrt(),
+                        cone.height,
+                        cone.dir
+                    );
                 }
                 Ok(r.then_some((head, neck)))
             };
@@ -180,7 +255,10 @@ impl Scene {
                     && let Some(r) = &k.refused
                     && !live.sight_lost.contains_key(&j)
                 {
-                    eprintln!("[ab5] {}: its sightings stop: its controller refused: {r}", String::from_utf8_lossy(&f.seals[j].name));
+                    eprintln!(
+                        "[ab5] {}: its sightings stop: its controller refused: {r}",
+                        String::from_utf8_lossy(&f.seals[j].name)
+                    );
                     live.sight_lost.insert(j, format!("its controller refused: {r}"));
                 }
             }
@@ -192,7 +270,11 @@ impl Scene {
             let delay = f.ai_consts.as_ref().and_then(|c| c.aware_delay());
             let master = f.follow.master_body;
             let player_at = f.seals.iter().position(|s| s.player);
-            let ctl_view: Vec<Option<(Option<i32>, Option<String>)>> = f.ctls.iter().map(|k| k.as_ref().map(|k| (k.stack.as_ref().map(|s| s.top()), k.refused.clone()))).collect();
+            let ctl_view: Vec<Option<(Option<i32>, Option<String>)>> = f
+                .ctls
+                .iter()
+                .map(|k| k.as_ref().map(|k| (k.stack.as_ref().map(|s| s.top()), k.refused.clone())))
+                .collect();
             let ai_body = f.follow.ai_body.clone();
             let kit = move |t: usize| -> Result<(bool, i32), String> {
                 if Some(t) == player_at {
@@ -202,7 +284,10 @@ impl Scene {
                 } else {
                     // (lane aibody15) an AI SEAL's: AiStateIs(RUSH) its stack's top, GetWeaponState its body's as the
                     // frame's start has it (`ai_body`, the masters' words)
-                    let k = ctl_view.get(t).and_then(|k| k.as_ref()).ok_or("an AI SEAL's AiStateIs(AI_STATE_RUSH): no controller")?;
+                    let k = ctl_view
+                        .get(t)
+                        .and_then(|k| k.as_ref())
+                        .ok_or("an AI SEAL's AiStateIs(AI_STATE_RUSH): no controller")?;
                     if let Some(r) = &k.1 {
                         return Err(format!("an AI SEAL's AiStateIs(AI_STATE_RUSH): its controller refused ({r})"));
                     }
@@ -240,20 +325,40 @@ impl Scene {
             let mut hear_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
             let mut hspot = |c: usize| -> Result<[f32; 3], String> {
                 let vu0 = hear_vu0.as_mut().ok_or("the VU0 microcode")?;
-                let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("GetTargetPosW: the shooter's body not posed")?;
+                let b = bodies
+                    .iter()
+                    .find(|b| b.id == c as u32 + 1)
+                    .and_then(|b| b.src.as_ref())
+                    .ok_or("GetTargetPosW: the shooter's body not posed")?;
                 Ok(b.part_w(vu0, "spinehi")?.0)
             };
             // (lane aibody15) each body's m_1458 (HandleEvent's comrade's shot)
-            let haim = |c: usize| bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).map(|s| s.aim);
+            let haim = |c: usize| {
+                bodies
+                    .iter()
+                    .find(|b| b.id == c as u32 + 1)
+                    .and_then(|b| b.src.as_ref())
+                    .map(|s| s.aim)
+            };
             // (lane aibody23) HandleEvent's visible event: the AI's view cone as the sightings' cone test makes it (this
             // frame's UpdateViewCone: its head, its look, the node), on a VU0 of its own
             let mut cone_vu0 = sim::body::Vu0::new(&self.ovl.ftscore);
             let mut hcone = |i: usize, view: &sim::sense::View| -> Result<sim::sense::Cone, String> {
                 let vu0 = cone_vu0.as_mut().ok_or("the VU0 microcode")?;
-                let me = bodies.iter().find(|b| b.id == i as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("the AI's body not posed (its head)")?;
+                let me = bodies
+                    .iter()
+                    .find(|b| b.id == i as u32 + 1)
+                    .and_then(|b| b.src.as_ref())
+                    .ok_or("the AI's body not posed (its head)")?;
                 let look = me.look.ok_or("the AI's look turning (m_look: ScanTick's, not live)")?;
                 let (head, m) = me.part_w(vu0, "head")?;
-                Ok(sim::sense::view_cone_ai(head, sim::throw::rotate(&m, look), &m, view.visrange, view.fovtan))
+                Ok(sim::sense::view_cone_ai(
+                    head,
+                    sim::throw::rotate(&m, look),
+                    &m,
+                    view.visrange,
+                    view.fovtan,
+                ))
             };
             // (lane aibody23) func_00558AE0's HasSniperRifle: the AI body's kit (as the target state's StayPut reads it) at
             // the pass's start (the pass's own work on a body -- its sightings' reactions -- does not change its kit)
@@ -276,9 +381,24 @@ impl Scene {
                         }
                         let mut rb = rnd.borrow_mut();
                         match (rb.as_mut(), self.aimaps.as_ref()) {
-                            (Some(r), Some(maps)) => crate::hear::hear_ai(&mut self.hear, $j, &mut c, f, live, maps, r, &mut hspot, &haim, &mut hcone, &hsniper),
+                            (Some(r), Some(maps)) => crate::hear::hear_ai(
+                                &mut self.hear,
+                                $j,
+                                &mut c,
+                                f,
+                                live,
+                                maps,
+                                r,
+                                &mut hspot,
+                                &haim,
+                                &mut hcone,
+                                &hsniper,
+                            ),
                             _ => {
-                                self.hear.lost.entry($j).or_insert_with(|| "hearing: the game's rand or the AI maps not read".into());
+                                self.hear
+                                    .lost
+                                    .entry($j)
+                                    .or_insert_with(|| "hearing: the game's rand or the AI maps not read".into());
                             }
                         }
                         drop(rb);
@@ -294,7 +414,8 @@ impl Scene {
             for j in 0..f.seals.len() {
                 if !awake.contains(&j) {
                     // (lane aibody25) PreTick's suspended arm returns before EventTick
-                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled)) {
+                    if matches!(f.ctls.get(j), Some(Some(k)) if k.refused.is_none() && (k.asleep || k.snoozing) && !k.pretick_held(f.ai_enabled))
+                    {
                         event_tick!(j);
                     }
                     continue;
@@ -309,13 +430,36 @@ impl Scene {
                 if !live.attack.contains_key(&j)
                     && let Some(Ok(tr)) = self.ai_trig.get(&s.name)
                 {
-                    live.attack.insert(j, crate::tlist::Attack { tr: *tr, spray: 0.0, fire: Default::default(), dicipline: sim::aware::Decay { value: 1.0, goal: 1.0, exponential: false }, last_shots: 0, m770: 0.0 });
+                    live.attack.insert(
+                        j,
+                        crate::tlist::Attack {
+                            tr: *tr,
+                            spray: 0.0,
+                            fire: Default::default(),
+                            dicipline: sim::aware::Decay {
+                                value: 1.0,
+                                goal: 1.0,
+                                exponential: false,
+                            },
+                            last_shots: 0,
+                            m770: 0.0,
+                        },
+                    );
                 }
                 {
                     // (lane ai24) the pursuit's m_flags (CanAttack's) from its words
                     let pf = k.spursue.map(|p| p.m.flags);
-                    let states = k.stack.as_ref().map(|st| st.kinds.iter().map(|&s| (s, if s == sim::stack::PURSUE { pf } else { None })).collect());
-                    let body = self.followers.iter_mut().find(|x| x.idx == j && x.refused.is_none()).map(|x| &mut x.play);
+                    let states = k.stack.as_ref().map(|st| {
+                        st.kinds
+                            .iter()
+                            .map(|&s| (s, if s == sim::stack::PURSUE { pf } else { None }))
+                            .collect()
+                    });
+                    let body = self
+                        .followers
+                        .iter_mut()
+                        .find(|x| x.idx == j && x.refused.is_none())
+                        .map(|x| &mut x.play);
                     let mut draw = || rnd.borrow_mut().as_mut().map_or(0, |r| r.next());
                     let navy = client::mzfree::loaded_team(s) & 2 != 0;
                     let had = live.attack_refused.contains_key(&j);
@@ -323,15 +467,27 @@ impl Scene {
                     let face = tbody(j).map(|(_, r)| [-r[0], -r[2]]);
                     let mut spot = |c: usize| -> Result<([f32; 3], [f32; 3], u32), String> {
                         let vu0 = spot_vu0.as_mut().ok_or("the VU0 microcode")?;
-                        let b = bodies.iter().find(|b| b.id == c as u32 + 1).and_then(|b| b.src.as_ref()).ok_or("the body not posed")?;
+                        let b = bodies
+                            .iter()
+                            .find(|b| b.id == c as u32 + 1)
+                            .and_then(|b| b.src.as_ref())
+                            .ok_or("the body not posed")?;
                         let (p, _) = b.part_w(vu0, "spinehi")?;
                         Ok((p, b.vel_w, b.stance))
                     };
-                    let row0 = f.ai_consts.as_ref().and_then(|c| c.difficulty_table.map(|t| t[c.difficulty as usize][0]));
-                    let acc = match (k.params.get(&4).map(|&v| f32::from_bits(v)).or(k.ai_params.map(|p| p.accuracy)), combat.map(|c| c.hit.contains(&j))) {
+                    let row0 = f
+                        .ai_consts
+                        .as_ref()
+                        .and_then(|c| c.difficulty_table.map(|t| t[c.difficulty as usize][0]));
+                    let acc = match (
+                        k.params.get(&4).map(|&v| f32::from_bits(v)).or(k.ai_params.map(|p| p.accuracy)),
+                        combat.map(|c| c.hit.contains(&j)),
+                    ) {
                         (None, _) => Err("m_aiParams.accuracy not read (InitAiBrain's merge)".to_string()),
                         (_, None) => Err("m_dicipline: the rounds' hits not known (no combat)".to_string()),
-                        (_, Some(true)) => Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string()),
+                        (_, Some(true)) => {
+                            Err("m_dicipline: the AI was hit by a round (OnWeaponHit's multiply and its decay not carried)".to_string())
+                        }
                         (Some(a), Some(false)) => Ok((a, 1.0)),
                     };
                     let r = live.attack_tick(
@@ -358,13 +514,18 @@ impl Scene {
                     );
                     goals_out.push((j, goal));
                     // (lane ai22) the AI's Tick later this frame: DecayTick(&m_dicipline) (asleep, dozing or refused: no Tick)
-                    if !k.snoozing && k.refused.is_none()
+                    if !k.snoozing
+                        && k.refused.is_none()
                         && let Some(gk) = gate_k.as_ref()
                     {
                         live.dicipline_tick(j, navy, gk, dt);
                     }
                     if let (Err(e), false, true) = (&r, had, live.attack_refused.contains_key(&j)) {
-                        eprintln!("[ai18] {}: AttackTick stops (frame {}): {e}", String::from_utf8_lossy(&s.name), live.frames);
+                        eprintln!(
+                            "[ai18] {}: AttackTick stops (frame {}): {e}",
+                            String::from_utf8_lossy(&s.name),
+                            live.frames
+                        );
                     }
                     // (lane ai26) SensorPreTick's callout, after AttackTick
                     if let Some(sk) = sense_k.as_ref()
@@ -376,7 +537,10 @@ impl Scene {
                             sk,
                             &mut draw,
                             grenade_k.as_ref(),
-                            self.followers.iter().find(|x| x.idx == j && x.refused.is_none()).map(|x| &x.play.player.body.kit),
+                            self.followers
+                                .iter()
+                                .find(|x| x.idx == j && x.refused.is_none())
+                                .map(|x| &x.play.player.body.kit),
                             k.stack.as_ref().map(|s| s.top()),
                             combat.map(|c| c.hit.contains(&j)),
                         )
@@ -390,11 +554,33 @@ impl Scene {
                 let navy = team & 2 != 0;
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
+                let mut side = crate::tlist::Side {
+                    aware: aw,
+                    navy,
+                    team,
+                    delay,
+                    target_delay,
+                    clock,
+                    kit: &kit,
+                    body: &tbody,
+                    chance: &mut chance,
+                    top: k.stack.as_ref().map(|s| s.top()),
+                    draw: &mut draw,
+                    stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)),
+                };
                 let r = match far {
                     Some(far) => {
                         let view = k.view;
-                        live.ai_sight(j, k.view.as_ref(), team, far, &seals, dt, &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far), &mut side)
+                        live.ai_sight(
+                            j,
+                            k.view.as_ref(),
+                            team,
+                            far,
+                            &seals,
+                            dt,
+                            &mut |t, d| cone_test(j, view.as_ref().ok_or("no view")?, team, t, d, far),
+                            &mut side,
+                        )
                     }
                     None => Err("the world camera's m_mid_plane".into()),
                 };
@@ -410,7 +596,10 @@ impl Scene {
             let vc = sim::sense::ViewConsts::new(&self.ovl.zsealetc);
             let wmid = self.world.as_ref().and_then(sim::play::world_mid_plane);
             let pvis = vc.zip(wmid).map(|(vc, m)| {
-                (sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))), sim::sense::set_view_fov(&vc, 1.3962634).1)
+                (
+                    sim::sense::set_view_range(&vc, 1000.0, sim::sense::view_far(Some(m))),
+                    sim::sense::set_view_fov(&vc, 1.3962634).1,
+                )
             });
             if let (Some(me), true) = (me_at, live.seeded) {
                 let cone = (|| -> Result<sim::sense::Cone, String> {
@@ -430,8 +619,21 @@ impl Scene {
                     let (neck, _) = tb.part_w(vu0, "neck")?;
                     let (tteam, alive) = seals.get(j).copied().ok_or("the target not in the census")?;
                     let dozing = f.ctls.get(j).and_then(|k| k.as_ref()).is_some_and(|k| k.asleep || k.snoozing);
-                    let s = sim::sense::Sense { cone: c, visrange: vr, far, ..Default::default() };
-                    let t = sim::sense::Target { dist_sq: dsq, ty: 2, team: tteam, alive, neck, vel_xz: [tb.vel_w[0], tb.vel_w[2]], ..Default::default() };
+                    let s = sim::sense::Sense {
+                        cone: c,
+                        visrange: vr,
+                        far,
+                        ..Default::default()
+                    };
+                    let t = sim::sense::Target {
+                        dist_sq: dsq,
+                        ty: 2,
+                        team: tteam,
+                        alive,
+                        neck,
+                        vel_xz: [tb.vel_w[0], tb.vel_w[2]],
+                        ..Default::default()
+                    };
                     if !sim::sense::perceives_player(&s, &t, dozing).map_err(|e| e.to_string())? {
                         return Ok(None);
                     }
@@ -459,7 +661,15 @@ impl Scene {
                     col.materials = Some(mats);
                     let mut sets: Vec<_> = rays
                         .iter()
-                        .map(|r| sim::collide::Set { word0: 2, tail: r.tail, tip: r.tip, buf: sim::dipool::HITS, mask: u32::MAX, ignore: None, hits: vec![] })
+                        .map(|r| sim::collide::Set {
+                            word0: 2,
+                            tail: r.tail,
+                            tip: r.tip,
+                            buf: sim::dipool::HITS,
+                            mask: u32::MAX,
+                            ignore: None,
+                            hits: vec![],
+                        })
                         .collect();
                     let ign = vec![std::ptr::null(); sets.len()];
                     col.batch(vu0, &mut sets, &ign);
@@ -467,7 +677,13 @@ impl Scene {
                         .map(|s| {
                             s.hits
                                 .iter()
-                                .map(|h| sim::vis::Hit { pos: h.pos, material: h.material() as i32, node: String::from_utf8_lossy(&h.node).into_owned(), seal: 0, under: false })
+                                .map(|h| sim::vis::Hit {
+                                    pos: h.pos,
+                                    material: h.material() as i32,
+                                    node: String::from_utf8_lossy(&h.node).into_owned(),
+                                    seal: 0,
+                                    under: false,
+                                })
                                 .collect()
                         })
                         .collect()
@@ -512,22 +728,27 @@ impl Scene {
                         return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
                     }
                     let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
-                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos)).map_err(|e| e.to_string())?;
-                    let max = if cs.min_range > p.visual_range { cs.min_range } else { p.visual_range };
+                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, pos, maps.location(pos))
+                        .map_err(|e| e.to_string())?;
+                    let max = if cs.min_range > p.visual_range {
+                        cs.min_range
+                    } else {
+                        p.visual_range
+                    };
                     Ok(sim::sight::Inputs {
-                            left: 0.0,
-                            range: d.sqrt(),
-                            item190: false,
-                            max,
-                            inv: 1.0 / max,
-                            speed,
-                            vis: 0.0,
-                            stance: Some(tb.stance),
-                            light,
-                            line,
-                            fog: vision.fog,
-                            fog_vis: 0.0,
-                            flags: 0,
+                        left: 0.0,
+                        range: d.sqrt(),
+                        item190: false,
+                        max,
+                        inv: 1.0 / max,
+                        speed,
+                        vis: 0.0,
+                        stance: Some(tb.stance),
+                        light,
+                        line,
+                        fog: vision.fog,
+                        fog_vis: 0.0,
+                        flags: 0,
                         sens: if grouped { p.visual_sens * 0.5 } else { p.visual_sens },
                     })
                 };
@@ -536,7 +757,20 @@ impl Scene {
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 let aw = aws.get_mut(&j).unwrap();
                 let target_delay = k.view.and(k.ai_params).map(|p| p.target_delay);
-                let mut side = crate::tlist::Side { aware: aw, navy, team, delay, target_delay, clock, kit: &kit, body: &tbody, chance: &mut chance, top: k.stack.as_ref().map(|s| s.top()), draw: &mut draw, stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)) };
+                let mut side = crate::tlist::Side {
+                    aware: aw,
+                    navy,
+                    team,
+                    delay,
+                    target_delay,
+                    clock,
+                    kit: &kit,
+                    body: &tbody,
+                    chance: &mut chance,
+                    top: k.stack.as_ref().map(|s| s.top()),
+                    draw: &mut draw,
+                    stun: k.stack.as_ref().map(|s| s.kinds.contains(&sim::stack::STUNRESPONSE)),
+                };
                 let r = live.ai_sense_tick(j, live.frames, mats, &w, &cs, &mut inputs, &invisible, &mut side);
                 if let Err(e) = r {
                     eprintln!("[sn4] {}: its sightings stop being computed: {e}", String::from_utf8_lossy(&s.name));
@@ -563,9 +797,26 @@ impl Scene {
                         return Err("the mission's fog weight on: GetFogVisibility (the world camera's fog) not read".into());
                     }
                     let line = sim::sight::line_visibility(maps, tail, tip, 1).map_err(|e| e.to_string())?;
-                    let light = sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos)).map_err(|e| e.to_string())?;
+                    let light =
+                        sim::sight::entity_light_at(&vision, maps, lights, &world.global_light, tb.node_pos, maps.location(tb.node_pos))
+                            .map_err(|e| e.to_string())?;
                     let max = if cs.min_range > vr { cs.min_range } else { vr };
-                    Ok(sim::sight::Inputs { left: 0.0, range: d.sqrt(), item190, max, inv: 1.0 / max, speed, vis: 0.0, stance: Some(tb.stance), light, line, fog: vision.fog, fog_vis: 0.0, flags: 0, sens: sim::sense::PLAYER_VISUAL_SENS })
+                    Ok(sim::sight::Inputs {
+                        left: 0.0,
+                        range: d.sqrt(),
+                        item190,
+                        max,
+                        inv: 1.0 / max,
+                        speed,
+                        vis: 0.0,
+                        stance: Some(tb.stance),
+                        light,
+                        line,
+                        fog: vision.fog,
+                        fog_vis: 0.0,
+                        flags: 0,
+                        sens: sim::sense::PLAYER_VISUAL_SENS,
+                    })
                 };
                 let invisible = |t: usize| body(t).is_some_and(|b| b.invisible);
                 match live.player_sense_tick(me, live.frames, mats, &w, &cs, &mut inputs, &invisible) {
@@ -578,11 +829,16 @@ impl Scene {
                                 // (lane aibody18) each Navy SEAL's SetTarget ChooseWeapon run where the ShareTarget made it --
                                 // inside the player's PostTick, func_00565D30's draws on the pass's stream in the squads' order
                                 for (c, range) in std::mem::take(&mut live.navy_choose) {
-                                    let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
+                                    let x = self
+                                        .followers
+                                        .iter_mut()
+                                        .find(|x| x.idx == c && x.refused.is_none())
+                                        .ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
                                     let mut rb = rnd.borrow_mut();
                                     let r = rb.as_mut().ok_or("ChooseWeapon: the game's rand not read")?;
                                     let mut rd = || r.next();
-                                    live.navy_choose_run(c, range, &mut x.play, &mut rd).map_err(|e| format!("a Navy SEAL's SetTarget (census {c}): {e}"))?;
+                                    live.navy_choose_run(c, range, &mut x.play, &mut rd)
+                                        .map_err(|e| format!("a Navy SEAL's SetTarget (census {c}): {e}"))?;
                                 }
                                 Ok(())
                             });
@@ -605,13 +861,25 @@ impl Scene {
             // is left here came from another SetTarget (EnemyCallout's share) and its func_00565D30 draws would land late; none: false
             for (c, range) in std::mem::take(&mut live.navy_choose) {
                 let r = (|| -> Result<(), String> {
-                    let x = self.followers.iter_mut().find(|x| x.idx == c && x.refused.is_none()).ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
+                    let x = self
+                        .followers
+                        .iter_mut()
+                        .find(|x| x.idx == c && x.refused.is_none())
+                        .ok_or("ChooseWeapon: the Navy SEAL's body (its kit) not made")?;
                     let kit = &mut x.play.player.body.kit;
                     let mut items = Vec::with_capacity(kit.weapons.len());
                     for (n, w) in kit.weapons.iter().enumerate() {
                         items.push(match w {
-                            Some(w) if !w.known => return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", w.id)),
-                            Some(w) => Some((w.id, w.max_fire_mode, w.ai_accuracy(range, false), kit.item_has_ammo(n), w.sound_radius)),
+                            Some(w) if !w.known => {
+                                return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", w.id));
+                            }
+                            Some(w) => Some((
+                                w.id,
+                                w.max_fire_mode,
+                                w.ai_accuracy(range, false),
+                                kit.item_has_ammo(n),
+                                w.sound_radius,
+                            )),
                             None => None,
                         });
                     }
@@ -620,7 +888,9 @@ impl Scene {
                             // (lane aibody17) the change itself is written (`tlist::ai_change_item`, AttackTick's), but
                             // func_00565D30 after it draws on the game's stream (RollTime x2 at least, the target valid) and
                             // this choice is queued past the sensing pass: its draws would land out of the game's order
-                            Err(format!("ChooseWeapon: item {b} over the one in hand -- func_00565D30's draws at SetTarget (inside the sensing pass) not placed: the choice is queued after it"))
+                            Err(format!(
+                                "ChooseWeapon: item {b} over the one in hand -- func_00565D30's draws at SetTarget (inside the sensing pass) not placed: the choice is queued after it"
+                            ))
                         }
                         Some(_) => {
                             kit.set_trigger(false);
@@ -702,18 +972,32 @@ impl Scene {
                 // (lane ai22) AttackTick's TARGET pushes on the controllers (before the goal its cone wrote after them)
                 // (lane ai24) and the PURSUE pushes
                 for &(j, target) in &pushes_out.0 {
-                    let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    let name = f
+                        .seals
+                        .get(j)
+                        .map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
                     let what = if target { "TARGET" } else { "PURSUE" };
                     match if target { f.target_push(j) } else { f.pursue_push(j) } {
-                        Ok(p) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                        Ok(p) => eprintln!(
+                            "[ai22] {name}: frame {}: PushAiState({what}) {}",
+                            pushes_out.1,
+                            if p { "pushed" } else { "not pushed" }
+                        ),
                         Err(e) => eprintln!("[ai22] {name}: frame {}: PushAiState({what}) refused: {e}", pushes_out.1),
                     }
                 }
                 // (lane aibody12) AttackTick's RELOAD pushes
                 for &j in &reloads_out {
-                    let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                    let name = f
+                        .seals
+                        .get(j)
+                        .map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
                     match f.reload_push(j) {
-                        Ok(p) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) {}", pushes_out.1, if p { "pushed" } else { "not pushed" }),
+                        Ok(p) => eprintln!(
+                            "[ab12] {name}: frame {}: PushAiState(RELOAD) {}",
+                            pushes_out.1,
+                            if p { "pushed" } else { "not pushed" }
+                        ),
                         Err(e) => eprintln!("[ab12] {name}: frame {}: PushAiState(RELOAD) refused: {e}", pushes_out.1),
                     }
                 }
@@ -761,13 +1045,18 @@ impl Scene {
     /// Each awake Navy AI SEAL of the census (team bit 2) made a body to drive: its type's SEAL made and bound as
     /// the player's is, its kit as made, `Player::created` at its node's place, no aim (no camera casts for it).
     pub(crate) fn followers_start(&mut self, db: &str) {
-        let Some(free) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else { return };
+        let Some(free) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else {
+            return;
+        };
         // (lane aibody) every AI SEAL a body to drive
         // each Navy AI SEAL's world child: its own, else the made SEAL of that name
         let named = |n: &[u8]| -> Option<usize> {
             let ch = self.chars.as_ref()?;
             let w = self.world.as_ref()?;
-            ch.seals.iter().map(|s| s.0.child).find(|&c| w.tree.children.get(c).is_some_and(|x| x.name == n))
+            ch.seals
+                .iter()
+                .map(|s| s.0.child)
+                .find(|&c| w.tree.children.get(c).is_some_and(|x| x.name == n))
         };
         let cands: Vec<(usize, Vec<u8>, usize)> = free
             .seals
@@ -783,7 +1072,10 @@ impl Scene {
             let nm = String::from_utf8_lossy(&name).into_owned();
             match r {
                 Ok(mut play) => {
-                    eprintln!("[ai9] {nm}: its body made {} (census {idx}, child {child})", if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" });
+                    eprintln!(
+                        "[ai9] {nm}: its body made {} (census {idx}, child {child})",
+                        if enemy { "to drive (an enemy: lane aibody)" } else { "to follow" }
+                    );
                     // (lane ai28) an enemy's m_look as CZSealBody's constructor makes it (CLook::CLook: straight ahead, done)
                     // -- its controller's ScanTick writes it from here on (lane aibody18: a Navy SEAL's too -- its controller
                     // is CSealCtrlAi, its Tick's ScanTick the same)
@@ -791,7 +1083,15 @@ impl Scene {
                     if let Some(b) = self.ai_bodies.as_mut() {
                         b.seals.retain(|s| s.child != child);
                     }
-                    self.followers.push(Follower { idx, name: nm, play, refused: None, script_m78: None, enemy, take_sets: None });
+                    self.followers.push(Follower {
+                        idx,
+                        name: nm,
+                        play,
+                        refused: None,
+                        script_m78: None,
+                        enemy,
+                        take_sets: None,
+                    });
                 }
                 Err(e) => eprintln!("[ai9] {nm}: its follower body refused: {e}"),
             }
@@ -802,7 +1102,9 @@ impl Scene {
     /// binoculars in its kit (`sim::aipose::setup_binocular`; the Informant's start: item 2, its rifle part as gear).
     fn follower_make(&mut self, db: &str, child: usize, enemy: bool) -> Result<crate::play::Play, String> {
         let wz = gamez::zar::Zar::open(&self.files.disc_file("run/zweapon.zar").ok_or("ZWEAPON.ZAR")?, 0, 1).ok_or("ZWEAPON.ZAR")?;
-        let wl = ui::equip::Weapons::read(&gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?);
+        let wl = ui::equip::Weapons::read(
+            &gamez::rdr::create(wz.fetch(wz.root.find(b"zweapon.rdr").ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?).ok_or("zweapon.rdr")?,
+        );
         let model = |id: u8| wl.list.iter().find(|w| w.id == id).map(|w| w.model.clone());
         let gear = gamez::chars::read_rdr(&mut self.files, b"character.rdr")
             .map(|r| sim::pose::gear_of(&gamez::chars::Characters::open(&r, &mut gamez::chars::BodyIds::default())))
@@ -813,28 +1115,49 @@ impl Scene {
         let world = self.world.as_mut().ok_or("no world")?;
         let node = world.tree.children[child].matrix();
         let name = world.tree.children[child].name.clone();
-        let mut made = ch.cast.make(&mut self.engine.assets, world, ty, &name, gamez::chars::Control::Ai, &gamez::chars::IDENTITY).ok_or("not made")?;
+        let mut made = ch
+            .cast
+            .make(
+                &mut self.engine.assets,
+                world,
+                ty,
+                &name,
+                gamez::chars::Control::Ai,
+                &gamez::chars::IDENTITY,
+            )
+            .ok_or("not made")?;
         if enemy {
             sim::aipose::setup_binocular(&mut made.items);
         }
         let mut bound = made.clone();
-        bound.orient_bind(ch.cast.motion.as_ref().ok_or("no motion")?, false).ok_or("the bind")?;
+        bound
+            .orient_bind(ch.cast.motion.as_ref().ok_or("no motion")?, false)
+            .ok_or("the bind")?;
         let kitm: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
         let mut parts = sim::aipose::created_parts(&made, &bound, false);
         sim::aipose::kit_first_frame(&mut parts, &made.items, &kitm, gear)?;
         parts.gear = gear;
         let world = self.world.as_ref().unwrap();
         let kit_ids: Vec<i32> = made.items.iter().map(|&i| i as i32).collect();
-        let mut setup = sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, db, &parts, &kit_ids, &model)?;
+        let mut setup =
+            sim::play::Setup::load_created(&mut self.files, &self.ovl, world, &self.engine.assets, db, &parts, &kit_ids, &model)?;
         // the SEAL's own type's first anim set (the player's is UiCharType1's)
         let ch = self.chars.as_ref().unwrap();
-        setup.set = setup.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
+        setup.set = setup
+            .sets
+            .find(&ch.cast.chars.types[ty].anim_sets[0])
+            .ok_or("the type's anim set")?;
         setup.kit_weapons = crate::kit_weapons(&self.ovl, &wl);
         let items: Vec<(sim::kit::KitWeapon, i32, i32)> = made
             .items
             .iter()
             .map(|&id| {
-                let w = setup.kit_weapons.iter().find(|x| x.id == id).copied().ok_or("an item the kit's list lacks")?;
+                let w = setup
+                    .kit_weapons
+                    .iter()
+                    .find(|x| x.id == id)
+                    .copied()
+                    .ok_or("an item the kit's list lacks")?;
                 let e = wl.list.iter().find(|x| x.id == id).ok_or("an item zweapon.rdr lacks")?;
                 // (SetupBinocular's SetItem: no SetItemAmmo, no magazine)
                 if enemy && id == sim::aipose::EQUIP_BINOCULARS {
@@ -849,10 +1172,23 @@ impl Scene {
         // differ in bits (25 of cb-shoot-3's 36 AI SEALs at frame 0, 8 of them exactly -q); the node's only when the
         // start was not computed here
         let quat = self.census_quat.get(&name).copied().unwrap_or_else(|| {
-            sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0
+            sim::body::Quat::from_matrix(&[
+                [node[0], node[1], node[2]],
+                [node[4], node[5], node[6]],
+                [node[8], node[9], node[10]],
+            ])
+            .0
         });
         let pos = [node[12], node[13], node[14]];
-        let c = sim::play::Created { parts, place: pos, quat, aim_pitch: None, kit, aim_on: true, first_frame };
+        let c = sim::play::Created {
+            parts,
+            place: pos,
+            quat,
+            aim_pitch: None,
+            kit,
+            aim_on: true,
+            first_frame,
+        };
         let vu0 = sim::body::Vu0::new(&self.ovl.ftscore).ok_or("the VU0 microcode")?;
         let mut p = crate::play::Play::created(setup, c, child, vu0, None)?;
         // (lane aibody) CZSealBody's IsAi tests (SmoothXZThrottles, CanInterrupt)
@@ -871,7 +1207,9 @@ impl Scene {
     /// each `Effect::Teleport` taken off its controller and CZSealBody::TeleportTo(const CMatrix *) run on the body now
     /// (with func_00525200's snake points cleared), as `followers_tick` does at the frame's start.
     pub(crate) fn followers_teleports(&mut self) {
-        let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) else { return };
+        let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) else {
+            return;
+        };
         let mut tp: std::collections::BTreeMap<usize, [f32; 16]> = Default::default();
         for (j, c) in f.ctls.iter_mut().enumerate() {
             let Some(c) = c.as_mut() else { continue };
@@ -892,7 +1230,11 @@ impl Scene {
             if let Some(m) = tp.remove(&x.idx) {
                 x.play.player.teleport_to(&m);
                 self.ab.teleports += 1;
-                eprintln!("[ab10] {}: woken (the suspended state's pop, the film's clean-up): TeleportTo {:?}", x.name, &m[12..15]);
+                eprintln!(
+                    "[ab10] {}: woken (the suspended state's pop, the film's clean-up): TeleportTo {:?}",
+                    x.name,
+                    &m[12..15]
+                );
             }
         }
     }
@@ -900,10 +1242,27 @@ impl Scene {
     /// (lane aifirst) Each controller's PreTick answer now: (held by the suspended arm, asleep or dozing or held, dozing
     /// under the suspended state with its controller not refused) -- `Scene::pre_sleep`.
     pub(crate) fn pre_sleep_now(&self) -> (Vec<bool>, Vec<Option<bool>>, Vec<bool>) {
-        let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else { return Default::default() };
-        let held = f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled))).collect();
-        let sleep = f.ctls.iter().map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled))).collect();
-        let suspended = f.ctls.iter().map(|c| c.as_ref().is_some_and(|c| c.snoozing && c.suspended.is_some() && c.refused.is_none())).collect();
+        let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) else {
+            return Default::default();
+        };
+        let held = f
+            .ctls
+            .iter()
+            .map(|c| c.as_ref().is_some_and(|c| c.pretick_held(f.ai_enabled)))
+            .collect();
+        let sleep = f
+            .ctls
+            .iter()
+            .map(|c| c.as_ref().map(|c| c.asleep || c.snoozing || c.pretick_held(f.ai_enabled)))
+            .collect();
+        let suspended = f
+            .ctls
+            .iter()
+            .map(|c| {
+                c.as_ref()
+                    .is_some_and(|c| c.snoozing && c.suspended.is_some() && c.refused.is_none())
+            })
+            .collect();
         (held, sleep, suspended)
     }
 
@@ -911,7 +1270,9 @@ impl Scene {
         self.pre_sleep = Some(self.pre_sleep_now());
         let player = &play.player;
         let Some(m) = self.mz.as_mut() else { return };
-        let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut()) else { return };
+        let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut()) else {
+            return;
+        };
         f.follow.bodies.clear();
         f.follow.walk_ok.clear();
         f.follow.mtw.clear();
@@ -920,8 +1281,20 @@ impl Scene {
         for fl in self.followers.iter_mut().filter(|x| x.refused.is_none()) {
             // (lane aibody6) func_0057D710's lookups on this body as it stands for the AI's frame: its controller draws a
             // take's weighted picks from the game's stream at the call (`Ctl::draw_takes`)
-            let sets = fl.take_sets.get_or_insert_with(|| std::sync::Arc::new(fl.play.setup.sets.clone())).clone();
-            let reps: Vec<i32> = fl.play.player.body.stack.blends.iter().rev().filter_map(|b| b.anims.first().map(|a| a.id as i32)).collect();
+            let sets = fl
+                .take_sets
+                .get_or_insert_with(|| std::sync::Arc::new(fl.play.setup.sets.clone()))
+                .clone();
+            let reps: Vec<i32> = fl
+                .play
+                .player
+                .body
+                .stack
+                .blends
+                .iter()
+                .rev()
+                .filter_map(|b| b.anims.first().map(|a| a.id as i32))
+                .collect();
             if let Some(Some(c)) = f.ctls.get_mut(fl.idx) {
                 c.take_plan = Some(sim::aitask::TakePlan::of(sets, fl.play.setup.set, reps));
             }
@@ -934,7 +1307,15 @@ impl Scene {
             f.follow.mtw.insert(fl.idx, sim::play::build_mtw_world(&m));
             f.follow.bodies.insert(
                 fl.idx,
-                sim::followai::Body { pos: p.pos, vel: p.vel_w, row2: [m[8], m[9], m[10]], state: p.body.stack.state as i32, top_state: top.0, top_anim: top.1, desired_stance: Some(p.body.desired_stance) },
+                sim::followai::Body {
+                    pos: p.pos,
+                    vel: p.vel_w,
+                    row2: [m[8], m[9], m[10]],
+                    state: p.body.stack.state as i32,
+                    top_state: top.0,
+                    top_anim: top.1,
+                    desired_stance: Some(p.body.desired_stance),
+                },
             );
             // (lane aibody20) the slot's part by id, as AimWeapon reads it (a nodeless part is still a part)
             let gear = match p.body.item {
@@ -948,7 +1329,9 @@ impl Scene {
             }
             occ.extend(maps.location(p.pos));
             // (lane aibody16) row 0, m_state, m_inside; UpdateAiMapLoc's m_mapLocValid (a traversable cell found)
-            f.follow.ai_more.insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
+            f.follow
+                .ai_more
+                .insert(fl.idx, ([m[0], m[1], m[2]], p.body.stack.state as i32, p.inside));
             if let Some(l) = maps.location(p.pos)
                 && maps.map(l.map).and_then(|x| x.cell(l)).is_some_and(sim::aimap::Map::traversable)
             {
@@ -972,7 +1355,9 @@ impl Scene {
     /// counted) turned into rounds -- the AI's fire frame (`tlist::Live::ai_rounds`) on the mission's stream -- and
     /// queued through [`crate::combat::Combat::queue_round`] (cast next frame, as the player's).
     pub(crate) fn followers_rounds(&mut self) {
-        let (Some(live), Some(cb), Some(mz)) = (self.tlive.as_mut(), self.combat.as_mut(), self.mz.as_mut()) else { return };
+        let (Some(live), Some(cb), Some(mz)) = (self.tlive.as_mut(), self.combat.as_mut(), self.mz.as_mut()) else {
+            return;
+        };
         // CAiTarget's constructor's m_44: ceil(data_006510F0 * data_0064FE60[data_0066AFD8][2])
         let n44 = (|| {
             let c = mz.free.as_ref()?.ai_consts.as_ref()?;
@@ -998,7 +1383,10 @@ impl Scene {
                     let id = live.seal_id(x.idx);
                     let vel = x.play.player.vel_w;
                     for (from, dir) in rounds {
-                        eprintln!("[ai21] frame {}: {} fires item {} from {:?} dir {:?}", live.frames, x.name, w.id, from, dir);
+                        eprintln!(
+                            "[ai21] frame {}: {} fires item {} from {:?} dir {:?}",
+                            live.frames, x.name, w.id, from, dir
+                        );
                         cb.queue_round(id, x.idx, w.id, w.id_type, from, dir, vel);
                     }
                 }
@@ -1009,7 +1397,15 @@ impl Scene {
 
     /// After the AI's frame: each follower's body ticked on its controller's throttles and stance, then posed.
     pub(crate) fn followers_tick(&mut self) {
-        let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| (f.follow.outs.clone(), f.ctls.iter().map(|c| c.as_ref().and_then(|c| c.refused.clone())).collect::<Vec<_>>()));
+        let outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| {
+            (
+                f.follow.outs.clone(),
+                f.ctls
+                    .iter()
+                    .map(|c| c.as_ref().and_then(|c| c.refused.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        });
         let Some((outs, refused)) = outs else { return };
         // (lane aifirst) the controllers' PreTick answers as the frame's PreTickAll saw them (`followers_pre`, before the
         // walk): the walk's SLEEP (Bridge1_start's ai::SLEEP at frame 0) does not stop this frame's Tick -- m_doPostTick
@@ -1018,21 +1414,36 @@ impl Scene {
         // (lane aibody9) the SEALs dozing under the suspended state, their controllers not refused
         let suspended: Vec<bool> = pre.2;
         // lane aigoto2: a follower behind an AI master: its start (m_76), step and the master's snake (points, on)
-        let fol: std::collections::BTreeMap<usize, String> = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(std::collections::BTreeMap::new(), |f| {
-            f.ctls
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let m = c.as_ref()?.follow_master?;
-                    let fo = f.follow.followers.get(&i)?;
-                    let mf = f.follow.ai_masters.get(&m)?;
-                    Some((i, format!(" follow m76 {} step {} goal {:x} master {m} snake {} on {}", fo.st.m76, fo.st.step, fo.st.goal_loc, mf.snake.points.len(), mf.snake_on)))
-                })
-                .collect()
-        });
+        let fol: std::collections::BTreeMap<usize, String> =
+            self.mz
+                .as_ref()
+                .and_then(|m| m.free.as_ref())
+                .map_or(std::collections::BTreeMap::new(), |f| {
+                    f.ctls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| {
+                            let m = c.as_ref()?.follow_master?;
+                            let fo = f.follow.followers.get(&i)?;
+                            let mf = f.follow.ai_masters.get(&m)?;
+                            Some((
+                                i,
+                                format!(
+                                    " follow m76 {} step {} goal {:x} master {m} snake {} on {}",
+                                    fo.st.m76,
+                                    fo.st.step,
+                                    fo.st.goal_loc,
+                                    mf.snake.points.len(),
+                                    mf.snake_on
+                                ),
+                            ))
+                        })
+                        .collect()
+                });
         // (lane aibody) each SEAL's sleep bits (8, 9), its LOD flags, the enemies' drives (consumed)
         let (held, sleep) = (pre.0, pre.1);
-        let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> = self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
+        let lod: std::collections::HashMap<usize, Result<sim::aipose::Lod, String>> =
+            self.followers.iter().map(|x| (x.idx, self.lod_of(x.idx))).collect();
         let steps: std::collections::HashMap<usize, Option<bool>> = self.followers.iter().map(|x| (x.idx, self.lod_steps(x.idx))).collect();
         let mut drive = std::mem::take(&mut self.enemy_drive);
         // (lane aiframe1) the outs this frame's walk dropped after the controllers' PreTick (`Scene::walk_stopped`)
@@ -1048,7 +1459,12 @@ impl Scene {
         // (lane aibody19) ai::ANIMATE's pushes and top reads the walk made this frame, for each body's frame after its PreTick
         // (lane aibody20) and ai::SETANIMSET's named binds (func_0058C4B0: the set found on the body's own sets), in order
         let mut walk_anims: std::collections::HashMap<usize, Vec<Result<(i32, u8), (Vec<u8>, bool)>>> = Default::default();
-        let mut top_reads = self.mz.as_mut().and_then(|m| m.free.as_mut()).map(|f| std::mem::take(&mut f.follow.top_reads)).unwrap_or_default();
+        let mut top_reads = self
+            .mz
+            .as_mut()
+            .and_then(|m| m.free.as_mut())
+            .map(|f| std::mem::take(&mut f.follow.top_reads))
+            .unwrap_or_default();
         // (lane aibody15) the AI anim word's constants (data_0064FE50, the bands) and the game clock (theMission's m_timer)
         let hk = sim::hold::Consts::new(&self.ovl.zsealetc);
         let clock = self.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0.0, |f| f.follow.clock);
@@ -1094,7 +1510,13 @@ impl Scene {
                         false
                     }
                     // (lane aibody15) func_00571010 past its band test: func_00571150 on the body
-                    sim::aitask::Effect::OrderAnim { draw, kind, pri, band, state } => {
+                    sim::aitask::Effect::OrderAnim {
+                        draw,
+                        kind,
+                        pri,
+                        band,
+                        state,
+                    } => {
                         orders.entry(j).or_default().push((*draw, *kind, *pri, *band, *state));
                         false
                     }
@@ -1132,7 +1554,11 @@ impl Scene {
             }
         }
         let Some(w) = self.world.as_ref() else { return };
-        let pad = crate::play::Pad { down: [false; 16], raw: [0x80; 4], pressure: 0.0 };
+        let pad = crate::play::Pad {
+            down: [false; 16],
+            raw: [0x80; 4],
+            pressure: 0.0,
+        };
         let mut fl = std::mem::take(&mut self.followers);
         if let Some(b) = self.ai_bodies.as_mut() {
             b.seals.retain(|s| !fl.iter().any(|x| x.play.child == s.child));
@@ -1189,7 +1615,12 @@ impl Scene {
                     let mut d = draw;
                     let anim = sim::hold::pick_order(&x.play.setup.types, kind as usize, &mut || d.take().unwrap_or(0))?;
                     let mz = self.mz.as_mut().ok_or("no mission")?;
-                    let mut word = mz.free.as_ref().and_then(|f| f.ctls.get(x.idx)?.as_ref()).map(|c| c.sound).ok_or("the controller")?;
+                    let mut word = mz
+                        .free
+                        .as_ref()
+                        .and_then(|f| f.ctls.get(x.idx)?.as_ref())
+                        .map(|c| c.sound)
+                        .ok_or("the controller")?;
                     let b = &mut x.play.player.body;
                     let cx = x.play.setup.ctx();
                     let made = sim::hold::order(hk, &mut word, anim, pri, band, clock, || {
@@ -1316,7 +1747,12 @@ impl Scene {
                 for w in &wa {
                     match w {
                         Ok((a, st)) => {
-                            eprintln!("[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})", x.name, x.play.player.frames, x.play.player.body.stack.top().map(|t| t.anim_type));
+                            eprintln!(
+                                "[ab] {} frame {}: ai::ANIMATE asks anim {a} (top {:?})",
+                                x.name,
+                                x.play.player.frames,
+                                x.play.player.body.stack.top().map(|t| t.anim_type)
+                            );
                             ops.push(sim::machine::WalkOp::Anim(*a, *st));
                         }
                         // (lane aibody25) the script's own binds: m_78 = m_animset, BindAnimSet(m_530); later BindAnimSet(m_78)
@@ -1333,23 +1769,40 @@ impl Scene {
                             };
                             match to {
                                 Some(set) => {
-                                    eprintln!("[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}", x.name, x.play.player.frames, if *aside { 2 } else { 3 });
+                                    eprintln!(
+                                        "[ab25] {} frame {}: CAiSScript::OnSignal({}) binds set {set}",
+                                        x.name,
+                                        x.play.player.frames,
+                                        if *aside { 2 } else { 3 }
+                                    );
                                     ops.push(sim::machine::WalkOp::Bind(set, false));
                                 }
                                 None if *aside => {
-                                    x.refused.get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
+                                    x.refused
+                                        .get_or_insert("CAiSScript::OnSignal(2): BindAnimSet(m_530) -- the body's m_530 not known".into());
                                 }
                                 None => {}
                             }
                         }
                         Err((n, keep)) => match x.play.setup.sets.find(n) {
                             Some(set) => {
-                                eprintln!("[ab20] {} frame {}: ai::SETANIMSET binds {:?} (set {set}, from {}; top {:?})", x.name, x.play.player.frames, String::from_utf8_lossy(n), x.play.setup.set, x.play.player.body.stack.top().map(|t| t.anim_type));
+                                eprintln!(
+                                    "[ab20] {} frame {}: ai::SETANIMSET binds {:?} (set {set}, from {}; top {:?})",
+                                    x.name,
+                                    x.play.player.frames,
+                                    String::from_utf8_lossy(n),
+                                    x.play.setup.set,
+                                    x.play.player.body.stack.top().map(|t| t.anim_type)
+                                );
                                 self.ab.binds += 1;
                                 ops.push(sim::machine::WalkOp::Bind(set, *keep));
                             }
                             // AnimSet::Find's null: func_0058C4B0 answers 0 and binds nothing
-                            None => eprintln!("[ab20] {}: ai::SETANIMSET's set {:?} not found (nothing bound)", x.name, String::from_utf8_lossy(n)),
+                            None => eprintln!(
+                                "[ab20] {}: ai::SETANIMSET's set {:?} not found (nothing bound)",
+                                x.name,
+                                String::from_utf8_lossy(n)
+                            ),
                         },
                     }
                 }
@@ -1363,7 +1816,10 @@ impl Scene {
                         x.refused = Some(e);
                         continue;
                     }
-                    eprintln!("[ab25] {} frame {}: the walk's ops pushed on a held body", x.name, x.play.player.frames);
+                    eprintln!(
+                        "[ab25] {} frame {}: the walk's ops pushed on a held body",
+                        x.name, x.play.player.frames
+                    );
                 }
             }
             // (lane aibody) the AI's PreTick answer: asleep or dozing, the body only keeps dT
@@ -1388,7 +1844,10 @@ impl Scene {
             if x.enemy {
                 // lane aigoto: an enemy ai::GOTO moved -- its controller's mode-3 (or mode-1) frame's throttles and stance
                 // (lane aiframe1) or the out the walk's StopThrottles dropped: the body's PreTick took its throttles first
-                let goto = outs.get(&x.idx).map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w)).or_else(|| stopped.get(&x.idx).map(|o| (o.thr, None, o.fudge_m, o.fudge_w)));
+                let goto = outs
+                    .get(&x.idx)
+                    .map(|o| (o.thr, o.stance, o.fudge_m, o.fudge_w))
+                    .or_else(|| stopped.get(&x.idx).map(|o| (o.thr, None, o.fudge_m, o.fudge_w)));
                 x.play.ai_stopped = !outs.contains_key(&x.idx) && stopped.contains_key(&x.idx);
                 // (lane aibody9) a dozing SEAL under the suspended state: no Tick (PreTick's early return), so its
                 // throttles stay where CAiSSuspended::OnSignal(0)'s StopThrottles(false) left them -- zero -- its stance
@@ -1415,11 +1874,17 @@ impl Scene {
                         if let Ok(t) = std::env::var("AB_TRACE") {
                             let mut it = t.splitn(2, ':');
                             let nm = it.next().unwrap_or("");
-                            let (lo, hi) = it.next().and_then(|r| r.split_once('-')).map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
+                            let (lo, hi) = it
+                                .next()
+                                .and_then(|r| r.split_once('-'))
+                                .map_or((0, usize::MAX), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(usize::MAX)));
                             let fr = x.play.player.frames;
                             if x.name == nm && fr >= lo && fr <= hi {
                                 let p = &x.play.player;
-                                eprintln!("[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}", x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1);
+                                eprintln!(
+                                    "[abt] {} {}: pos {:?} vel {:?} alt {:?} n {:?} fl {:x} thr {:?} st {:?}",
+                                    x.name, fr, p.pos, p.vel_w, p.alt.pos, p.alt.norm, p.alt.flags, d.0, d.1
+                                );
                             }
                         }
                         d
@@ -1433,10 +1898,16 @@ impl Scene {
                         if let Some(Some(e)) = refused.get(x.idx) {
                             self.ab.ctl_refused += 1;
                             if self.ab.said.insert(x.idx) {
-                                eprintln!("[ab] {}: its controller refused ({e}): its body on zero throttles (STAND-IN)", x.name);
+                                eprintln!(
+                                    "[ab] {}: its controller refused ({e}): its body on zero throttles (STAND-IN)",
+                                    x.name
+                                );
                             }
                         } else if self.ab.said.insert(x.idx) {
-                            eprintln!("[ab] {}: awake, its controller's throttles not given (CSealCtrlAi::Tick, lane ai15): zero (an idle enemy)", x.name);
+                            eprintln!(
+                                "[ab] {}: awake, its controller's throttles not given (CSealCtrlAi::Tick, lane ai15): zero (an idle enemy)",
+                                x.name
+                            );
                         }
                         ([0.0; 4], None, [0.0; 3], [0.0; 3])
                     }
@@ -1460,28 +1931,49 @@ impl Scene {
                         continue;
                     }
                 };
-                x.play.ai_drive = Some((if thr_held { [0.0; 4] } else { o.thr }, if was_stopped { None } else { o.stance }, o.fudge_m, o.fudge_w));
+                x.play.ai_drive = Some((
+                    if thr_held { [0.0; 4] } else { o.thr },
+                    if was_stopped { None } else { o.stance },
+                    o.fudge_m,
+                    o.fudge_w,
+                ));
                 x.play.ai_stopped = was_stopped;
                 if x.play.player.frames % 60 == 0 {
-                    eprintln!("[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}", x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state);
+                    eprintln!(
+                        "[ai9] {} frame {}: pos {:?} step {} thr {:?} stance {:?} state {}",
+                        x.name, x.play.player.frames, x.play.player.pos, o.step, o.thr, o.stance, x.play.player.body.stack.state
+                    );
                 }
             }
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
-            x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+            x.play
+                .step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
                 && self.ab.frame_said.insert(x.idx)
             {
-                eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
+                eprintln!(
+                    "[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})",
+                    x.name,
+                    x.play.player.frames,
+                    x.play.player.body.item,
+                    x.play.player.body.stack.top().map(|t| t.anim_type)
+                );
             }
             // (lane aibody20) AB20_TRACE=NAME: the body's machine after each frame (item, set, the stack's types and states)
             if std::env::var("AB20_TRACE").is_ok_and(|n| n == x.name) {
                 let b = &x.play.player.body;
                 let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
-                eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
+                eprintln!(
+                    "[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}",
+                    x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused
+                );
                 if x.play.player.frames == 1 {
-                    let n: Vec<String> = [1, 16, 83, 98, 347].iter().map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?")))).collect();
+                    let n: Vec<String> = [1, 16, 83, 98, 347]
+                        .iter()
+                        .map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?"))))
+                        .collect();
                     eprintln!("[ab20] {} types: {}", x.name, n.join(" "));
                 }
             }
@@ -1509,7 +2001,15 @@ impl Scene {
             let id = x.idx as u32 + 1;
             let o = x.play.player.collide_other(true);
             if let Some(s) = seen.iter_mut().find(|s| s.id == id) {
-                *s = crate::collide::Seen { id, pos: o.pos, state: o.state, weight: Some(o.weight), ai: true, alive: x.play.player.body.alive, reach: s.reach };
+                *s = crate::collide::Seen {
+                    id,
+                    pos: o.pos,
+                    state: o.state,
+                    weight: Some(o.weight),
+                    ai: true,
+                    alive: x.play.player.body.alive,
+                    reach: s.reach,
+                };
             }
         }
         let last = self.collide.last.clone();
@@ -1524,9 +2024,14 @@ impl Scene {
                 let po = self.live_order(me.id as usize - 1).ok();
                 let again = crate::collide::collide_one(&me, &seen, k.meet, po.as_deref());
                 let bits = |v: [f32; 3]| v.map(f32::to_bits);
-                if !again.as_ref().is_ok_and(|a| bits(a.f44) == bits(o.f44) && a.alerts == o.alerts && a.alt_chars == o.alt_chars) {
+                if !again
+                    .as_ref()
+                    .is_ok_and(|a| bits(a.f44) == bits(o.f44) && a.alerts == o.alerts && a.alt_chars == o.alt_chars)
+                {
                     self.collide.counts.player_stale += 1;
-                    eprintln!("[ai13] the player's CollidePlayers read a follower's state or weight before its Tick: asked again {again:?}, taken {o:?}");
+                    eprintln!(
+                        "[ai13] the player's CollidePlayers read a follower's state or weight before its Tick: asked again {again:?}, taken {o:?}"
+                    );
                 }
             }
         }
@@ -1543,14 +2048,20 @@ impl Scene {
                 // SensorPreTick's mark, off on a ladder (m_bit13, data_0066B1A8 0)
                 let near = match &last_list {
                     // a living SEAL in the list within data_00650A08 by its m_distSq
-                    Some(l) => l.iter().any(|&(j, d)| d <= k.sense_sq && seen.iter().find(|s| s.id == j as u32 + 1).is_some_and(|s| s.alive)),
+                    Some(l) => l
+                        .iter()
+                        .any(|&(j, d)| d <= k.sense_sq && seen.iter().find(|s| s.id == j as u32 + 1).is_some_and(|s| s.alive)),
                     None => crate::collide::sensor_check(id, last.as_deref(), k.sense_sq),
                 };
                 let check = near && !pl.on_ladder(cx)?;
                 let me = pl.collide_me(cx, m, id, check, false)?;
                 let others: Vec<([f32; 3], f32)> = seen.iter().filter(|s| s.id != id).map(|s| (s.pos, s.reach)).collect();
                 let call = me.state != 8 && check && crate::collide::moving(me.f44, k.stop_sq);
-                let o = if call { Some(crate::collide::collide_one(&me, &seen, k.meet, order.as_deref())?) } else { None };
+                let o = if call {
+                    Some(crate::collide::collide_one(&me, &seen, k.meet, order.as_deref())?)
+                } else {
+                    None
+                };
                 if let Some(o) = &o {
                     counts.calls += 1;
                     counts.moved += o.moved as usize;
@@ -1558,7 +2069,8 @@ impl Scene {
                 }
                 pl.collide_apply(m, o.as_ref(), &others);
                 // (lane ai14) the bodies near the down probe (as the frame's start left them) posed into its batch
-                if m.alt_chars && !m.chars_far
+                if m.alt_chars
+                    && !m.chars_far
                     && let Some(person) = cs.person
                 {
                     let f = sim::play::Player::mid_f44(m);
@@ -1573,7 +2085,10 @@ impl Scene {
             }
             // (lane pplayer12) a follower's fatal landing: its credit, its kind and its death as the walk's not written
             if std::mem::take(&mut x.play.player.body.fall_death) {
-                eprintln!("[ai9] {}: refused: a follower killed by its landing (func_00547AA0's credit, Mission::kill): not written", x.name);
+                eprintln!(
+                    "[ai9] {}: refused: a follower killed by its landing (func_00547AA0's credit, Mission::kill): not written",
+                    x.name
+                );
                 x.refused = Some("a follower killed by its landing: not written".into());
             }
             self.collide.counts = counts;
@@ -1596,7 +2111,9 @@ impl Scene {
                 let Some(fo) = f.follow.followers.get_mut(&j) else {
                     self.collide.counts.enemy_told += 1;
                     if self.collide.refused_said.insert("enemy") {
-                        eprintln!("[ai13] CollidePlayers told an enemy AI of a meeting: its alert record is not carried (its AI not run record-free)");
+                        eprintln!(
+                            "[ai13] CollidePlayers told an enemy AI of a meeting: its alert record is not carried (its AI not run record-free)"
+                        );
                     }
                     continue;
                 };
@@ -1618,10 +2135,16 @@ impl Scene {
             && x.play.player.frames % 100 == 0
             && let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref())
         {
-            eprintln!("[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}; teleports {}; SETANIMSET binds {}):", x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances, self.ab.teleports, self.ab.binds);
+            eprintln!(
+                "[as] frame {}: the awake AI controllers (func_0057D710 on the bodies {}, its draws {}; ai::STANCE on the bodies {}; teleports {}; SETANIMSET binds {}):",
+                x.play.player.frames, self.ab.weapon_taken, self.ab.weapon_draws, self.ab.stances, self.ab.teleports, self.ab.binds
+            );
             for (j, k) in f.ctls.iter().enumerate() {
                 let Some(k) = k.as_ref().filter(|k| !k.asleep) else { continue };
-                let name = f.seals.get(j).map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
+                let name = f
+                    .seals
+                    .get(j)
+                    .map_or(String::new(), |s| String::from_utf8_lossy(&s.name).into_owned());
                 match &k.refused {
                     Some(r) => eprintln!("[as]   {name} (census {j}): refused: {r}"),
                     None => eprintln!(
@@ -1641,30 +2164,84 @@ impl Scene {
             let (a, l) = (&self.ab, &self.lod);
             eprintln!(
                 "[ab] frame {}: AI bodies ticked {} (driven {}, idle {} -- of them controller refused {}), asleep {}; refused now {}; UpdateLODFlags {} calls, {} of {} targets drawn, control (none drawn) differs on {}{}",
-                x.play.player.frames, a.ticked, a.driven, a.idle, a.ctl_refused, a.asleep,
-                fl.iter().filter(|x| x.refused.is_some()).count(), l.calls, l.drawn, l.walked, l.ctl_differ,
+                x.play.player.frames,
+                a.ticked,
+                a.driven,
+                a.idle,
+                a.ctl_refused,
+                a.asleep,
+                fl.iter().filter(|x| x.refused.is_some()).count(),
+                l.calls,
+                l.drawn,
+                l.walked,
+                l.ctl_differ,
                 l.refused.as_ref().map_or(String::new(), |r| format!("; refused: {r}"))
             );
-            eprintln!("[ab25] frame {}: the idle frames by body (count, last): {:?}", x.play.player.frames, a.idle_by);
+            eprintln!(
+                "[ab25] frame {}: the idle frames by body (count, last): {:?}",
+                x.play.player.frames, a.idle_by
+            );
             if let Some(l) = self.tlive.as_ref() {
-                eprintln!("[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}", x.play.player.frames, l.frames, l.branches[0], l.branches[1], l.branches[2], l.lists.inc.len(), l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}")));
-                eprintln!("[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}", x.play.player.frames, l.cone_tests, f_awake(self).saturating_sub(l.sight_lost.len()), f_awake(self), l.sight_lost.len());
+                eprintln!(
+                    "[sn4] frame {}: target lists {} updates (removed {}, added {}, robin {}), inc {}{}",
+                    x.play.player.frames,
+                    l.frames,
+                    l.branches[0],
+                    l.branches[1],
+                    l.branches[2],
+                    l.lists.inc.len(),
+                    l.refused.as_ref().map_or(String::new(), |r| format!("; stopped: {r}"))
+                );
+                eprintln!(
+                    "[ab] frame {}: sight cone tests {} (an enemy in range), AIs whose sightings are computed {} of {} awake, lost {}",
+                    x.play.player.frames,
+                    l.cone_tests,
+                    f_awake(self).saturating_sub(l.sight_lost.len()),
+                    f_awake(self),
+                    l.sight_lost.len()
+                );
                 eprintln!(
                     "[ab] frame {}: rays asked {}, registered {}, answered {}, seen {}, unperceived fades {}; first sightings {:?}; SetTarget {:?}; reactions not applied {:?}; aware {:?}",
-                    x.play.player.frames, l.rays[0], l.rays[1], l.rays[2], l.rays[3], l.rays[4], l.sightings, l.set_targets, l.unapplied,
-                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value))).collect::<Vec<_>>())
+                    x.play.player.frames,
+                    l.rays[0],
+                    l.rays[1],
+                    l.rays[2],
+                    l.rays[3],
+                    l.rays[4],
+                    l.sightings,
+                    l.set_targets,
+                    l.unapplied,
+                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f
+                        .ctls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, k)| k.as_ref().filter(|k| !k.asleep).map(|k| (j, k.aware.band(), k.aware.decay.value)))
+                        .collect::<Vec<_>>())
                 );
-                eprintln!("[ab16] frame {}: the Navy's SetTarget by ShareTarget/SensorTick {:?} (ChooseWeapon took {} -- of them changed {} -- none {})", x.play.player.frames, l.navy_set, l.choose_counts[0], l.choose_counts[2], l.choose_counts[1]);
+                eprintln!(
+                    "[ab16] frame {}: the Navy's SetTarget by ShareTarget/SensorTick {:?} (ChooseWeapon took {} -- of them changed {} -- none {})",
+                    x.play.player.frames, l.navy_set, l.choose_counts[0], l.choose_counts[2], l.choose_counts[1]
+                );
                 // (lane aibody7) the player's own sightings
                 let ps = &l.player;
                 eprintln!(
                     "[ab7] frame {}: the player's sightings: cone tests {}, rays asked {}, answered {}, seen {}, Notify(0) {}; m_targetSum {:?}; first sightings {:?}; visibility {:?}{}",
-                    x.play.player.frames, ps.counts[0], ps.counts[1], ps.counts[2], ps.counts[3], ps.counts[4], ps.sum, ps.sightings,
+                    x.play.player.frames,
+                    ps.counts[0],
+                    ps.counts[1],
+                    ps.counts[2],
+                    ps.counts[3],
+                    ps.counts[4],
+                    ps.sum,
+                    ps.sightings,
                     ps.snap.as_ref().map(|s| s.1.iter().filter(|x| x.1 != 0.0).collect::<Vec<_>>()),
                     ps.lost.as_ref().map_or(String::new(), |r| format!("; STOPPED: {r}"))
                 );
                 if let Some(f) = self.mz.as_ref().and_then(|m| m.free.as_ref()) {
-                    eprintln!("[ab7] frame {}: snooze passes {} (computed {}), SetSnoozing {:?}", x.play.player.frames, f.snooze_passes[0], f.snooze_passes[1], f.snooze_calls);
+                    eprintln!(
+                        "[ab7] frame {}: snooze passes {} (computed {}), SetSnoozing {:?}",
+                        x.play.player.frames, f.snooze_passes[0], f.snooze_passes[1], f.snooze_calls
+                    );
                 }
                 for (k, v) in &l.sight_lost {
                     eprintln!("[ab]   census {k} lost: {v}");
@@ -1674,9 +2251,28 @@ impl Scene {
                 let h = &self.hear;
                 eprintln!(
                     "[ab5] frame {}: hearing frames {}, walks {}, HandleEvent {}, taken {:?}, SetAiAware {}, own events {} (their looks {}), player footstep exact {} bounded {}, OnWeaponEvent segments met {} (HELPMEs {}), reacted (frame, census, kind) {:?}; refused {}; aware (all AIs) {:?}",
-                    x.play.player.frames, h.frames, h.walks, h.calls, h.taken, h.awares, h.owns, h.event_looks, h.foot_exact, h.foot_bound, h.passes, h.helpmes,
-                    &h.reacted[h.reacted.len().saturating_sub(12)..], h.lost.len(),
-                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.ctls.iter().enumerate().filter_map(|(j, k)| k.as_ref().map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value))).collect::<Vec<_>>())
+                    x.play.player.frames,
+                    h.frames,
+                    h.walks,
+                    h.calls,
+                    h.taken,
+                    h.awares,
+                    h.owns,
+                    h.event_looks,
+                    h.foot_exact,
+                    h.foot_bound,
+                    h.passes,
+                    h.helpmes,
+                    &h.reacted[h.reacted.len().saturating_sub(12)..],
+                    h.lost.len(),
+                    self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f
+                        .ctls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, k)| k
+                            .as_ref()
+                            .map(|k| (j, k.asleep, k.aware.band(), k.aware.timer, k.aware.decay.value)))
+                        .collect::<Vec<_>>())
                 );
                 for (k, v) in &h.lost {
                     eprintln!("[ab5]   census {k} hearing refused: {v}");
@@ -1692,7 +2288,11 @@ impl Scene {
                             .ctls
                             .iter()
                             .enumerate()
-                            .filter_map(|(j, k)| k.as_ref().filter(|k| k.underfire.value != 0.0).map(|k| (j, k.underfire.value, k.courage.map(|c| c.value))))
+                            .filter_map(|(j, k)| k.as_ref().filter(|k| k.underfire.value != 0.0).map(|k| (
+                                j,
+                                k.underfire.value,
+                                k.courage.map(|c| c.value)
+                            )))
                             .collect::<Vec<_>>())
                     );
                 }
@@ -1705,7 +2305,25 @@ impl Scene {
                 }
                 eprintln!(
                     "[ai18] frame {}: AttackTick no body yet {}, sprays {}, let go {}, out {}, gate reached {} (TARGET pushed {}; func_005658D0 let go {}; cone tested {}, failed {}, tail run {}; tail done {}, ready {}, fired {}; callouts {} / {}, func_00565D30 {}); stopped {:?}; not applied {:?}",
-                    x.play.player.frames, l.attack_nobody, l.attack_counts[0], l.attack_counts[1], l.attack_counts[2], l.attack_counts[3], l.attack_counts_gate_push, l.attack_counts_gate[0], l.attack_counts_gate[1], l.attack_counts_gate[2], l.attack_counts_gate[3], l.attack_counts_tail[0], l.attack_counts_tail[1], l.attack_counts_tail[2], l.attack_counts_callout[0], l.attack_counts_callout[1], l.attack_counts_callout[2], l.attack_refused, l.attack_unapplied
+                    x.play.player.frames,
+                    l.attack_nobody,
+                    l.attack_counts[0],
+                    l.attack_counts[1],
+                    l.attack_counts[2],
+                    l.attack_counts[3],
+                    l.attack_counts_gate_push,
+                    l.attack_counts_gate[0],
+                    l.attack_counts_gate[1],
+                    l.attack_counts_gate[2],
+                    l.attack_counts_gate[3],
+                    l.attack_counts_tail[0],
+                    l.attack_counts_tail[1],
+                    l.attack_counts_tail[2],
+                    l.attack_counts_callout[0],
+                    l.attack_counts_callout[1],
+                    l.attack_counts_callout[2],
+                    l.attack_refused,
+                    l.attack_unapplied
                 );
             }
         }
@@ -1746,7 +2364,13 @@ impl Scene {
                 continue;
             }
             let r = (|| -> Result<sim::scan::Out, String> {
-                let top = k.stack.as_ref().ok_or("ScanTick's gate: the state stack not computed")?.kinds.first().copied();
+                let top = k
+                    .stack
+                    .as_ref()
+                    .ok_or("ScanTick's gate: the state stack not computed")?
+                    .kinds
+                    .first()
+                    .copied();
                 let can = match top {
                     Some(15) | Some(17) => false,
                     Some(sim::stack::ACTION) => return Err("ScanTick's gate: CAiSAction::CanScan (its m_84) not carried".into()),
@@ -1766,7 +2390,15 @@ impl Scene {
                 let cx = x.play.setup.ctx();
                 let chl = sim::mrun::can_head_look(&cx, &pl.body)?;
                 let lim = x.play.setup.aim_lim;
-                let inp = sim::scan::In { slice: false, quat: pl.quat, head, side: f.scan_side, reach: 0.0, dt, settled: true };
+                let inp = sim::scan::In {
+                    slice: false,
+                    quat: pl.quat,
+                    head,
+                    side: f.scan_side,
+                    reach: 0.0,
+                    dt,
+                    settled: true,
+                };
                 let body_look = pl.ai_look.as_mut().ok_or("ScanTick: the body's look (CLook) not made")?;
                 let mut n = 0usize;
                 let rand = &mut m.ps.rand;
@@ -1825,21 +2457,45 @@ impl Scene {
         if asks.iter().all(|a| a.1.is_empty()) {
             return;
         }
-        let (Some(w), Some(person)) = (self.world.as_ref(), self.collide.person) else { return };
+        let (Some(w), Some(person)) = (self.world.as_ref(), self.collide.person) else {
+            return;
+        };
         // the bodies now: the census's ids by world child (the frame's start list), each posed SEAL's state now
         let mut now: Vec<crate::collide::ProbeBody> = vec![];
         for b in &self.collide.bodies {
             let Some(src) = b.src.as_ref() else {
-                now.push(crate::collide::ProbeBody { id: b.id, pos: b.pos, reach: b.reach, src: None });
+                now.push(crate::collide::ProbeBody {
+                    id: b.id,
+                    pos: b.pos,
+                    reach: b.reach,
+                    src: None,
+                });
                 continue;
             };
-            let pl = if src.child == p.child { Some(&p.player) } else { self.followers.iter().find(|x| x.play.child == src.child).map(|x| &x.play.player) };
+            let pl = if src.child == p.child {
+                Some(&p.player)
+            } else {
+                self.followers.iter().find(|x| x.play.child == src.child).map(|x| &x.play.player)
+            };
             let Some(pl) = pl else { continue };
             let sat = self.collide.satchel.get(&src.child).copied().unwrap_or(true);
-            now.push(crate::collide::ProbeBody { id: b.id, pos: pl.pos, reach: b.reach, src: Some(crate::collide::BodySrc::of(src.child, pl, sat)) });
+            now.push(crate::collide::ProbeBody {
+                id: b.id,
+                pos: pl.pos,
+                reach: b.reach,
+                src: Some(crate::collide::BodySrc::of(src.child, pl, sat)),
+            });
         }
         for (child, list) in asks {
-            let Some(me) = self.collide.bodies.iter().find(|b| b.src.as_ref().is_some_and(|s| s.child == child)).map(|b| b.id) else { continue };
+            let Some(me) = self
+                .collide
+                .bodies
+                .iter()
+                .find(|b| b.src.as_ref().is_some_and(|s| s.child == child))
+                .map(|b| b.id)
+            else {
+                continue;
+            };
             for (set, hits) in list {
                 let mut col = sim::collide::Collide::new(w, &self.engine.assets);
                 col.materials = Some(&p.setup.mats);
@@ -1854,7 +2510,11 @@ impl Scene {
                 let again: Vec<([u32; 3], Vec<u8>)> = s[0].hits.iter().map(|h| (h.pos.map(f32::to_bits), h.node.clone())).collect();
                 if again != hits {
                     self.collide.counts.probe_stale += 1;
-                    eprintln!("[ai14] SEAL {me}'s down probe met the bodies as the frame's start had them: {} hits, {} on the frame's end bodies", hits.len(), again.len());
+                    eprintln!(
+                        "[ai14] SEAL {me}'s down probe met the bodies as the frame's start had them: {} hits, {} on the frame's end bodies",
+                        hits.len(),
+                        again.len()
+                    );
                 }
             }
         }
@@ -1872,14 +2532,23 @@ fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
     let su = &play.setup;
     let mb = su.move_blends();
     // AnimSet::SetMaxMotion's MaxTrans1: the blend's fastest second speed over its slots up to the first unused
-    let max1 = |b: usize| mb[b].iter().take_while(|a| a.ty != -1).fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m });
+    let max1 = |b: usize| {
+        mb[b]
+            .iter()
+            .take_while(|a| a.ty != -1)
+            .fold(0.0f32, |m, a| if a.t1 > m { a.t1 } else { m })
+    };
     // lane ai11: prone, CZSealBody::SetMaxMotion's m_prone_max_fwd -- GetScript(27)'s DistanceScale() * m_1c (0
     // for a set without it; a weighted variant refused)
     let prone = || -> Option<f32> {
         match su.sets.get_script(su.set, 27, 0).ok()? {
             None => Some(0.0),
             Some((arch, rdr)) => {
-                let c = sim::blend::ScriptRef { arch: arch as u8, rdr: rdr as u16 }.get(&su.motion)?;
+                let c = sim::blend::ScriptRef {
+                    arch: arch as u8,
+                    rdr: rdr as u16,
+                }
+                .get(&su.motion)?;
                 Some(c.distance_scale() * c.tune.scale)
             }
         }
@@ -1897,7 +2566,10 @@ fn master_body(play: &crate::play::Play) -> (i32, i32, Option<f32>) {
 }
 
 fn free_team(s: &Scene, idx: usize) -> u32 {
-    s.mz.as_ref().and_then(|m| m.free.as_ref()).and_then(|f| f.seals.get(idx)).map_or(0, |x| x.team)
+    s.mz.as_ref()
+        .and_then(|m| m.free.as_ref())
+        .and_then(|f| f.seals.get(idx))
+        .map_or(0, |x| x.team)
 }
 
 /// (lane aibody) the AI bodies' counts (`[ab]`)
@@ -1933,5 +2605,10 @@ pub(crate) struct AbCounts {
 
 /// (lane aibody2) the AI controllers awake and not refused now (the sightings' candidates).
 fn f_awake(s: &Scene) -> usize {
-    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| f.ctls.iter().filter(|k| matches!(k, Some(k) if !k.asleep && k.refused.is_none())).count())
+    s.mz.as_ref().and_then(|m| m.free.as_ref()).map_or(0, |f| {
+        f.ctls
+            .iter()
+            .filter(|k| matches!(k, Some(k) if !k.asleep && k.refused.is_none()))
+            .count()
+    })
 }

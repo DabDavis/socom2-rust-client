@@ -103,13 +103,23 @@ impl Diverge {
                 ("pos", o.pos != r.pos, f(&o.pos), f(&r.pos)),
                 ("velW", o.vel != r.vel, f(&o.vel), f(&r.vel)),
                 // q and -q are the same turn but not the same bits: said apart
-                (if o.quat == neg(r.quat) { "quat(-q)" } else { "quat" }, o.quat != r.quat, f(&o.quat), f(&r.quat)),
+                (
+                    if o.quat == neg(r.quat) { "quat(-q)" } else { "quat" },
+                    o.quat != r.quat,
+                    f(&o.quat),
+                    f(&r.quat),
+                ),
                 ("st", o.st != r.st, o.st.to_string(), r.st.to_string()),
                 ("top", o.top != r.top, top(o.top), top(r.top)),
             ];
             for (field, parted, ours, rec) in parts {
                 if parted {
-                    self.seals.entry((r.id, field)).or_insert(First { frame: k, what: format!("SEAL {} {field}", r.id), ours, rec });
+                    self.seals.entry((r.id, field)).or_insert(First {
+                        frame: k,
+                        what: format!("SEAL {} {field}", r.id),
+                        ours,
+                        rec,
+                    });
                 }
             }
         }
@@ -121,7 +131,12 @@ impl Diverge {
             self.rand_parted_frames += 1;
             if self.rand.is_none() {
                 let s = |(n, v): (u32, Option<i32>)| format!("{n} draws, last {v:?}");
-                self.rand = Some(First { frame: k, what: "rand".into(), ours: s(ours), rec: s(rec) });
+                self.rand = Some(First {
+                    frame: k,
+                    what: "rand".into(),
+                    ours: s(ours),
+                    rec: s(rec),
+                });
             }
         }
     }
@@ -129,14 +144,24 @@ impl Diverge {
     /// Another comparison's first difference (the menu state, the hits).
     pub fn other(&mut self, frame: u32, what: &str, ours: String, rec: String) {
         if !self.other.iter().any(|o| o.what == what) {
-            self.other.push(First { frame, what: what.into(), ours, rec });
+            self.other.push(First {
+                frame,
+                what: what.into(),
+                ours,
+                rec,
+            });
         }
     }
 
     /// Every first difference but the draws', earliest first (the absent entities as `absent`).
     fn firsts(&self) -> Vec<First> {
         let mut v: Vec<First> = self.seals.values().cloned().collect();
-        v.extend(self.absent.iter().map(|(id, k)| First { frame: *k, what: format!("SEAL {id} absent"), ours: "none".into(), rec: "listed".into() }));
+        v.extend(self.absent.iter().map(|(id, k)| First {
+            frame: *k,
+            what: format!("SEAL {id} absent"),
+            ours: "none".into(),
+            rec: "listed".into(),
+        }));
         v.extend(self.other.iter().cloned());
         v.sort_by(|a, b| a.frame.cmp(&b.frame).then(a.what.cmp(&b.what)));
         v
@@ -172,7 +197,12 @@ impl Diverge {
         let held: u64 = self
             .ids
             .iter()
-            .map(|id| firsts.iter().find(|x| x.what.starts_with(&format!("SEAL {id} "))).map_or(self.frames, |x| x.frame) as u64)
+            .map(|id| {
+                firsts
+                    .iter()
+                    .find(|x| x.what.starts_with(&format!("SEAL {id} ")))
+                    .map_or(self.frames, |x| x.frame) as u64
+            })
             .sum();
         (held, self.ids.len() as u64 * self.frames as u64)
     }
@@ -186,9 +216,18 @@ impl Diverge {
     pub fn report(&self, name: &str, player: u32, out: Option<&std::path::Path>) {
         let firsts = self.firsts();
         match firsts.first() {
-            None if self.ids.is_empty() => eprintln!("[diverge] {name}: no difference in the menu state and the hits over {} frames (no SEAL compared)", self.frames),
-            None => eprintln!("[diverge] {name}: HELD over {} frames (every SEAL, the menu state, the hits)", self.frames),
-            Some(h) => eprintln!("[diverge] {name}: FIRST frame {} {}: ours {} rec {}", h.frame, h.what, h.ours, h.rec),
+            None if self.ids.is_empty() => eprintln!(
+                "[diverge] {name}: no difference in the menu state and the hits over {} frames (no SEAL compared)",
+                self.frames
+            ),
+            None => eprintln!(
+                "[diverge] {name}: HELD over {} frames (every SEAL, the menu state, the hits)",
+                self.frames
+            ),
+            Some(h) => eprintln!(
+                "[diverge] {name}: FIRST frame {} {}: ours {} rec {}",
+                h.frame, h.what, h.ours, h.rec
+            ),
         }
         let pf = self.first_of(player);
         if self.ids.is_empty() {
@@ -196,19 +235,36 @@ impl Diverge {
             eprintln!("[diverge] {name}: NOT COMPARED: the record has no [sim] S lines (made without SIM=2; record it again)");
         }
         match &pf {
-            None if !self.ids.contains(&player) => eprintln!("[diverge] {name}: the player (SEAL {player}) NOT COMPARED: the record does not list it"),
+            None if !self.ids.contains(&player) => {
+                eprintln!("[diverge] {name}: the player (SEAL {player}) NOT COMPARED: the record does not list it")
+            }
             None => eprintln!("[diverge] {name}: the player (SEAL {player}) HELD over {} frames", self.frames),
-            Some(h) => eprintln!("[diverge] {name}: the player FIRST frame {} {}: ours {} rec {}", h.frame, h.what, h.ours, h.rec),
+            Some(h) => eprintln!(
+                "[diverge] {name}: the player FIRST frame {} {}: ours {} rec {}",
+                h.frame, h.what, h.ours, h.rec
+            ),
         }
         let (held, of) = self.seal_frames();
-        eprintln!("[diverge] {name}: SEAL-frames held {held} of {of} ({:.1}%: {} SEALs x {} frames, each to its first difference)", 100.0 * held as f64 / of.max(1) as f64, self.ids.len(), self.frames);
+        eprintln!(
+            "[diverge] {name}: SEAL-frames held {held} of {of} ({:.1}%: {} SEALs x {} frames, each to its first difference)",
+            100.0 * held as f64 / of.max(1) as f64,
+            self.ids.len(),
+            self.frames
+        );
         let ents = self.entities();
-        eprintln!("[diverge] {name}: {} rows parted over {} frames (each row's first frame, the fields parted then):", ents.len(), self.frames);
+        eprintln!(
+            "[diverge] {name}: {} rows parted over {} frames (each row's first frame, the fields parted then):",
+            ents.len(),
+            self.frames
+        );
         for (k, who, f) in &ents {
             eprintln!("[diverge]   {k:>5} {who} {}", f.join(" "));
         }
         if let Some(r) = &self.rand {
-            eprintln!("[diverge] rand (not the headline): first frame {}: ours {} rec {}; {} of {} frames parted", r.frame, r.ours, r.rec, self.rand_parted_frames, self.frames);
+            eprintln!(
+                "[diverge] rand (not the headline): first frame {}: ours {} rec {}; {} of {} frames parted",
+                r.frame, r.ours, r.rec, self.rand_parted_frames, self.frames
+            );
         }
         let Some(out) = out else { return };
         let js = |s: &str| {
@@ -223,11 +279,25 @@ impl Diverge {
             }
             o + "\""
         };
-        let first = |x: &First| format!("{{\"frame\":{},\"what\":{},\"ours\":{},\"rec\":{}}}", x.frame, js(&x.what), js(&x.ours), js(&x.rec));
+        let first = |x: &First| {
+            format!(
+                "{{\"frame\":{},\"what\":{},\"ours\":{},\"rec\":{}}}",
+                x.frame,
+                js(&x.what),
+                js(&x.ours),
+                js(&x.rec)
+            )
+        };
         let list: Vec<String> = firsts.iter().map(first).collect();
         let ents: Vec<String> = ents
             .iter()
-            .map(|(k, w, f)| format!("{{\"frame\":{k},\"who\":{},\"fields\":[{}]}}", js(w), f.iter().map(|x| js(x)).collect::<Vec<_>>().join(",")))
+            .map(|(k, w, f)| {
+                format!(
+                    "{{\"frame\":{k},\"who\":{},\"fields\":[{}]}}",
+                    js(w),
+                    f.iter().map(|x| js(x)).collect::<Vec<_>>().join(",")
+                )
+            })
             .collect();
         let s = format!(
             "{{\"name\":{},\"frames\":{},\"player\":{player},\"player_compared\":{},\"seal_frames_held\":{held},\"seal_frames\":{of},\"first\":{},\"player_first\":{},\"entities\":[{}],\"firsts\":[{}],\"rand\":{},\"rand_parted_frames\":{}}}\n",

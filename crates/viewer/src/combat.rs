@@ -365,7 +365,12 @@ impl Combat {
         // Fire's noise (direct fire: type 7 out to the sound radius, past a unit), one per projectile
         for _ in 0..n * w.projectiles.max(1) as u32 {
             if k.sound_radius > 1.0 {
-                self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: 2 });
+                self.noises.push(Noise {
+                    kind: 7,
+                    pos: from,
+                    range_sq: k.sound_radius * k.sound_radius,
+                    owner: 2,
+                });
             }
             // CZKit's direction: the aim point less the fire position, normalised, turned into the body's frame,
             // PerturbAimVector's two draws (the mission's stream), turned back -- one per projectile
@@ -380,10 +385,19 @@ impl Combat {
                 }
             };
             if let Some(pi) = self.stats.player {
-                self.stats.seals[pi].stats.round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
+                self.stats.seals[pi]
+                    .stats
+                    .round_fired(ui::equip::is_primary(w.id), ui::equip::is_secondary(w.id), w.id_type);
             }
             match sim::round::Round::launch(&rk, from, dir, p.player.vel_w) {
-                Ok(round) => self.pending.push(Queued { round, item: w.id, id_type: w.id_type, k, shooter: 2, owner: self.player }),
+                Ok(round) => self.pending.push(Queued {
+                    round,
+                    item: w.id,
+                    id_type: w.id_type,
+                    k,
+                    shooter: 2,
+                    owner: self.player,
+                }),
                 Err(e) => self.refuse(e),
             }
         }
@@ -409,7 +423,12 @@ impl Combat {
             return self.refuse("an AI round's weapon (no ZWEAPON entry, or not direct fire)");
         };
         if k.sound_radius > 1.0 {
-            self.noises.push(Noise { kind: 7, pos: from, range_sq: k.sound_radius * k.sound_radius, owner: shooter });
+            self.noises.push(Noise {
+                kind: 7,
+                pos: from,
+                range_sq: k.sound_radius * k.sound_radius,
+                owner: shooter,
+            });
         }
         let rk = sim::round::RoundK {
             muzzle: k.muzzle,
@@ -421,9 +440,18 @@ impl Combat {
         };
         // (lane ai31) the AI's fire: one Shot (a round here is one fire: the AI's weapons fire one projectile)
         self.stats.shot(owner);
-        self.stats.seals[owner].stats.round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
+        self.stats.seals[owner]
+            .stats
+            .round_fired(ui::equip::is_primary(item), ui::equip::is_secondary(item), id_type);
         match sim::round::Round::launch(&rk, from, dir, carrier) {
-            Ok(round) => self.pending.push(Queued { round, item, id_type, k, shooter, owner: Some(owner) }),
+            Ok(round) => self.pending.push(Queued {
+                round,
+                item,
+                id_type,
+                k,
+                shooter,
+                owner: Some(owner),
+            }),
             Err(e) => self.refuse(e),
         }
     }
@@ -491,7 +519,14 @@ impl Combat {
     pub fn land(&mut self, p: &mut crate::play::Play, mz: &mut client::mzanim::Mission) {
         let person = p.setup.mats.resolve(&self.person_name);
         for Landing { q, hits, owners, nodes } in std::mem::take(&mut self.landing) {
-            let Queued { mut round, item, id_type, k, shooter, owner: own } = q;
+            let Queued {
+                mut round,
+                item,
+                id_type,
+                k,
+                shooter,
+                owner: own,
+            } = q;
             self.rounds += 1;
             let imps = round.walk(&hits, &p.setup.mats, person, k.pierce);
             // (lane aibody10) HandleIntersections' end: MakeWeaponEventCallbacks(1) with m_framestartpos the fire position
@@ -515,7 +550,12 @@ impl Combat {
                 match k.impact_radius {
                     Some(r) => {
                         if let Some((pos, range_sq)) = sim::round::impact_noise(&imp, &hits[imp.hit], r, &p.setup.mats, echo) {
-                            self.noises.push(Noise { kind: 6, pos, range_sq, owner: shooter });
+                            self.noises.push(Noise {
+                                kind: 6,
+                                pos,
+                                range_sq,
+                                owner: shooter,
+                            });
                         }
                     }
                     None => self.refuse("the impact's noise: the weapon's ImpactRadius absent (the constructor's)"),
@@ -556,7 +596,10 @@ impl Combat {
                     for x in v.health.ffc.iter_mut() {
                         *x *= 0.5;
                     }
-                    eprintln!("[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}", v.health.ffc);
+                    eprintln!(
+                        "[combat] CB_PLAYER_WEAK (NOT the game): the player's armour zeroed, its values halved {:?}",
+                        v.health.ffc
+                    );
                 }
                 let alive = v.health.alive;
                 match damage::on_weapon_hit(v, &shot, Some(&h.0), self.key) {
@@ -578,7 +621,9 @@ impl Combat {
                             if Some(i) != self.player {
                                 *self
                                     .refused
-                                    .entry("HandleKiller's AI tallies (func_00564CF0's mark, m_5c4) and the skipped anim set: not kept".into())
+                                    .entry(
+                                        "HandleKiller's AI tallies (func_00564CF0's mark, m_5c4) and the skipped anim set: not kept".into(),
+                                    )
                                     .or_default() += 1;
                             }
                         }
@@ -644,11 +689,12 @@ impl Combat {
                                 (None, _) => Err("damanim.rdr or the anim types not loaded".to_string()),
                                 (_, a) => Err(format!("UpdateHealth's anim {a:?}: no death anim")),
                             };
-                            eprintln!(
-                                "[combat] {name}: death anim {anim:?}, killed by {:?}",
-                                o.killed_by
-                            );
-                            self.deaths.push(Death { seal: i, killed_by: o.killed_by, anim });
+                            eprintln!("[combat] {name}: death anim {anim:?}, killed by {:?}", o.killed_by);
+                            self.deaths.push(Death {
+                                seal: i,
+                                killed_by: o.killed_by,
+                                anim,
+                            });
                             mz.kill(i);
                         }
                     }

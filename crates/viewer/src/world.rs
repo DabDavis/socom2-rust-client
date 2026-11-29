@@ -45,18 +45,26 @@ impl Scene {
         }
         // lane pworld6: PlayMPEG (objectives' films) computed -- the player alive at the start; the film itself not
         // played (the port's ends at once: the next walk is the next call)
-        m.mpeg = Some(client::mzfree::Mpeg { player_alive: Some(true), ..Default::default() });
+        m.mpeg = Some(client::mzfree::Mpeg {
+            player_alive: Some(true),
+            ..Default::default()
+        });
         // lane pworld7: TRUE_COLOR_SCALE (the lens colours) and MESSAGE (the message queue) computed
         m.lens = Some(client::mzfree::Lens::default());
         // lane pworld8: the camera's switches and the mission's films (PlayCamera, HudTick) computed; the world's night
         // flag the films' lens swap reads
-        m.film = Some(client::mzfree::Film { night: Some(world.night_mission), ..Default::default() });
+        m.film = Some(client::mzfree::Film {
+            night: Some(world.night_mission),
+            ..Default::default()
+        });
         // lane aistate: each SEAL's m_aiParams (its vehicles.rdr entry's ai_params over its type's)
         let rates: std::collections::HashMap<Vec<u8>, (gamez::chars::AiParams, bool)> = {
             let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
-            let v = self.files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).and_then(|z| {
-                z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create)
-            });
+            let v = self
+                .files
+                .open(&format!("{dir}/{db}/readerm.zar"))
+                .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
+                .and_then(|z| z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create));
             // (lane ai31) each entry's display name (the dead HUD's killer line)
             if let Some(v) = v.as_ref() {
                 self.displays = sim::mstart::read_vehicles(v).into_iter().map(|e| (e.name, e.display)).collect();
@@ -77,12 +85,24 @@ impl Scene {
             .enumerate()
             .map(|(i, s)| {
                 let child = ch.and_then(|ch| {
-                    ch.seals.iter().map(|(p, _, _)| p.child).find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
+                    ch.seals
+                        .iter()
+                        .map(|(p, _, _)| p.child)
+                        .find(|&c| world.tree.children.get(c).is_some_and(|n| n.name == s.name.as_bytes()))
                 });
                 let (team, player) = teams.get(i).copied().unwrap_or((0, false));
                 let ai_params = rates.get(s.name.as_bytes()).map(|x| x.0);
                 let nosnooze = rates.get(s.name.as_bytes()).map(|x| x.1);
-                client::mzfree::FreeSeal { name: s.name.as_bytes().to_vec(), team, player, pos: [s.matrix[12], s.matrix[13], s.matrix[14]], child, ai_params, alive: true, nosnooze }
+                client::mzfree::FreeSeal {
+                    name: s.name.as_bytes().to_vec(),
+                    team,
+                    player,
+                    pos: [s.matrix[12], s.matrix[13], s.matrix[14]],
+                    child,
+                    ai_params,
+                    alive: true,
+                    nosnooze,
+                }
             })
             .collect();
         let n = free.len();
@@ -96,11 +116,24 @@ impl Scene {
                 let (td, vd) = (sim::hookups::defs(&t, b"TURRET"), sim::hookups::defs(&v, b"VEHICLE"));
                 let h: Vec<client::mzfree::Hookup> = sim::hookups::load(&w.landmarks, &w.tree, &td, &vd)
                     .into_iter()
-                    .map(|(name, team, turret)| client::mzfree::Hookup { name, team, turret, alive: true })
+                    .map(|(name, team, turret)| client::mzfree::Hookup {
+                        name,
+                        team,
+                        turret,
+                        alive: true,
+                    })
                     .collect();
                 eprintln!(
                     "[pw] the load's turrets and vehicles: {}",
-                    h.iter().map(|h| format!("{} {:08x}{}", String::from_utf8_lossy(&h.name), h.team, if h.turret { " turret" } else { "" })).collect::<Vec<_>>().join(", ")
+                    h.iter()
+                        .map(|h| format!(
+                            "{} {:08x}{}",
+                            String::from_utf8_lossy(&h.name),
+                            h.team,
+                            if h.turret { " turret" } else { "" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
                 m.set_hookups(h);
                 // lane sense4: the turrets as the target lists read them (m_list's first entities)
@@ -111,7 +144,12 @@ impl Scene {
         // lane pworld11: the load's valves (InitalizeTeamValves, each AI SEAL's Initalize, RefreshTeamValves)
         eprintln!(
             "[pw] the load's valves: {}",
-            m.z.valves.iter().filter(|v| v.value != 0 || v.name.starts_with(b"aiteam")).map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value)).collect::<Vec<_>>().join(" ")
+            m.z.valves
+                .iter()
+                .filter(|v| v.value != 0 || v.name.starts_with(b"aiteam"))
+                .map(|v| format!("{}={}", String::from_utf8_lossy(&v.name), v.value))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
         // lane ai4: the AI's task commands through sim::aitask (the constants from OVL2)
         // lane aistate2: InitAi's difficulty -- the `ai_difficulty` valve (the front end's rank: ProceedAsLieutenant sets
@@ -151,7 +189,11 @@ impl Scene {
             if let (Some(c), Some(sc)) = (f.ai_consts.as_mut(), f.scan) {
                 c.look = Some(sc.look);
             }
-            f.scan_side = self.ovl.zsealetc.at(0x0065_0DD0, 4).map_or(f32::NAN, |b| f32::from_le_bytes(b.try_into().unwrap()));
+            f.scan_side = self
+                .ovl
+                .zsealetc
+                .at(0x0065_0DD0, 4)
+                .map_or(f32::NAN, |b| f32::from_le_bytes(b.try_into().unwrap()));
             for (i, s) in f.seals.iter().enumerate() {
                 // (lane aibody18) a Navy SEAL's too: InitAiBrain runs for team 2 as for any AI (its follow's SetHideLook,
                 // PreTick's target look, EventTick's look and ScanTick write the same words)
@@ -197,9 +239,18 @@ impl Scene {
             if let Some(r) = &l.player.lost {
                 return Err(format!("the player's sightings: {r}"));
             }
-            let (cone, targets) = l.player.snap.clone().ok_or("the player's view cone not yet set (its first PreTick)")?;
+            let (cone, targets) = l
+                .player
+                .snap
+                .clone()
+                .ok_or("the player's view cone not yet set (its first PreTick)")?;
             let limits = self.snooze_limits.ok_or("theMission's AI limits (mission.rdr) not read")?;
-            Ok(client::mzfree::SnoozeIn { cone, targets, places: l.ins.iter().map(|x| x.pos).collect(), limits })
+            Ok(client::mzfree::SnoozeIn {
+                cone,
+                targets,
+                places: l.ins.iter().map(|x| x.pos).collect(),
+                limits,
+            })
         })();
         if let Some(f) = self.mz.as_mut().and_then(|m| m.free.as_mut()) {
             f.snooze_in = Some(si);
@@ -217,7 +268,11 @@ impl Scene {
                     .map(|i| {
                         let tg = l.own_tg(i);
                         let navy = client::mzfree::loaded_team(&f.seals[i]) & 2 != 0;
-                        let body = self.followers.iter().find(|x| x.idx == i && x.refused.is_none()).ok_or("the AI's body (its kit)")?;
+                        let body = self
+                            .followers
+                            .iter()
+                            .find(|x| x.idx == i && x.refused.is_none())
+                            .ok_or("the AI's body (its kit)")?;
                         let kit = &body.play.player.body.kit;
                         let sniper = kit.cur().is_some_and(|w| sim::zoom::id_type(w.id) == 101) && kit.cur_item_has_ammo();
                         let pos = f.follow.bodies.get(&i).map(|b| b.pos).ok_or("the AI's place (no body)")?;
@@ -225,7 +280,9 @@ impl Scene {
                             false
                         } else {
                             let maps = m.aimaps.as_ref().ok_or("the AI maps")?;
-                            let c = maps.location(pos).ok_or("the AI's cell (m_mapLocValid) off the maps: its last not carried")?;
+                            let c = maps
+                                .location(pos)
+                                .ok_or("the AI's cell (m_mapLocValid) off the maps: its last not carried")?;
                             maps.maps().any(|mp| mp.regions.iter().any(|r| r.kind == 6 && r.contains(c)))
                         };
                         let hit = self.combat.as_ref().map(|c| c.hit.contains(&i));
@@ -247,21 +304,25 @@ impl Scene {
                     .collect(),
                 _ => vec![],
             };
-            m.ai_tick(dt, &|i| {
-                let sight = match &lost {
-                    Some((true, lost)) => match lost.get(&i) {
-                        Some(e) => Err(format!("the sightings: {e}")),
-                        None => Ok(()),
-                    },
-                    _ => Err("the sightings (the target lists not live)".to_string()),
-                };
-                match (sight, hear.of(i)) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(a), Ok(())) => Err(format!("{a} (hearing computed: nothing)")),
-                    (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
-                    (Err(a), Err(b)) => Err(format!("{a}; {b}")),
-                }
-            }, &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())));
+            m.ai_tick(
+                dt,
+                &|i| {
+                    let sight = match &lost {
+                        Some((true, lost)) => match lost.get(&i) {
+                            Some(e) => Err(format!("the sightings: {e}")),
+                            None => Ok(()),
+                        },
+                        _ => Err("the sightings (the target lists not live)".to_string()),
+                    };
+                    match (sight, hear.of(i)) {
+                        (Ok(()), Ok(())) => Ok(()),
+                        (Err(a), Ok(())) => Err(format!("{a} (hearing computed: nothing)")),
+                        (Ok(()), Err(b)) => Err(format!("{b} (the sightings computed: none)")),
+                        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+                    }
+                },
+                &|i| views.get(i).cloned().unwrap_or_else(|| Err("the target lists not live".into())),
+            );
             // (lane ai28) the pursuits' func_0060A5B0 on the own targets
             if let Some(f) = m.free.as_mut() {
                 let ups = std::mem::take(&mut f.last_pos_updates);
@@ -273,9 +334,16 @@ impl Scene {
             }
         }
         let frames = self.ai_frames();
-        self.ai_bodies_tick(dt, &|n| frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into())));
+        self.ai_bodies_tick(dt, &|n| {
+            frames.get(n).cloned().unwrap_or_else(|| Err("not in the walk's census".into()))
+        });
         // (lane aiframe1) the controllers' outs as their PreTicks left them (before the walk)
-        let pre_outs = self.mz.as_ref().and_then(|m| m.free.as_ref()).map(|f| f.follow.outs.clone()).unwrap_or_default();
+        let pre_outs = self
+            .mz
+            .as_ref()
+            .and_then(|m| m.free.as_ref())
+            .map(|f| f.follow.outs.clone())
+            .unwrap_or_default();
         self.walk_stopped.clear();
         let Some(m) = self.mz.as_mut() else { return };
         let Some(world) = self.world.as_mut() else { return };
@@ -308,7 +376,14 @@ impl Scene {
                 world.cells.remove(i);
                 continue;
             }
-            let (mm, bb) = (c.matrix(), if c.ty() == 3 { c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6]) } else { c.bbox() });
+            let (mm, bb) = (
+                c.matrix(),
+                if c.ty() == 3 {
+                    c.children.first().map(|x| x.bbox()).unwrap_or([0.0; 6])
+                } else {
+                    c.bbox()
+                },
+            );
             world.cells.remove(i);
             world.cells.insert(i, &mm, &bb);
         }
@@ -359,7 +434,10 @@ impl Scene {
                     m.drawn.as_ref().map_or(0, |d| d.0),
                     elems.len(),
                     tm.particles.len(),
-                    elems.iter().map(|e| (e.draw_type, e.tex, e.pos, e.scale, e.color[3])).collect::<Vec<_>>()
+                    elems
+                        .iter()
+                        .map(|e| (e.draw_type, e.tex, e.pos, e.scale, e.color[3]))
+                        .collect::<Vec<_>>()
                 );
             }
             self.pipe.particles = elems;
@@ -370,13 +448,28 @@ impl Scene {
     pub(crate) fn world_report(&self) {
         let Some(m) = self.mz.as_ref() else { return };
         let Some(f) = m.free.as_ref() else { return };
-        eprintln!("[pw] {} walks, {} commands computed; activations {:?}", f.walks, m.stats.computed, m.stats.activated);
+        eprintln!(
+            "[pw] {} walks, {} commands computed; activations {:?}",
+            f.walks, m.stats.computed, m.stats.activated
+        );
         let carried = f.ctls.iter().filter(|k| k.as_ref().is_some_and(|k| k.look.is_some())).count();
-        eprintln!("[ai28] looks carried at the end {carried}; {:?}; side {}", f.look_counts, f.scan_side);
+        eprintln!(
+            "[ai28] looks carried at the end {carried}; {:?}; side {}",
+            f.look_counts, f.scan_side
+        );
         if let Some(c) = &m.campar {
             let p = &c.cam.p;
             use pkt::camera::p as w;
-            eprintln!("[pw] CAMERA_PARAMS: {} begins, {} ticks; the camera's planes {} / {} / {}, fog {} - {}", c.begins, c.ticks, p[w::NEAR], p[w::MID], p[w::FAR], p[w::FOG_NEAR], p[w::FOG_FAR]);
+            eprintln!(
+                "[pw] CAMERA_PARAMS: {} begins, {} ticks; the camera's planes {} / {} / {}, fog {} - {}",
+                c.begins,
+                c.ticks,
+                p[w::NEAR],
+                p[w::MID],
+                p[w::FAR],
+                p[w::FOG_NEAR],
+                p[w::FOG_FAR]
+            );
         }
         let live = (0..m.ps.sources.len()).filter(|&s| m.ps.live_source(s)).count();
         eprintln!(
@@ -387,19 +480,37 @@ impl Scene {
             m.drawn.as_ref().map_or(0, |d| d.1.len())
         );
         if let Some(p) = &m.mpeg {
-            eprintln!("[pw] PlayMPEG: {} pushed, {} done; films {:?} (not played: the port's end at once)", p.calls.0, p.calls.1, p.films);
+            eprintln!(
+                "[pw] PlayMPEG: {} pushed, {} done; films {:?} (not played: the port's end at once)",
+                p.calls.0, p.calls.1, p.films
+            );
         }
         if let Some(l) = &m.lens {
-            eprintln!("[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)", l.ticks, l.color, l.messages);
+            eprintln!(
+                "[pw] TRUE_COLOR_SCALE: {} ticks, the lens colours {:?}; MESSAGE: {:?} (queued: the HUD's drawing not written)",
+                l.ticks, l.color, l.messages
+            );
         }
         if let Some(fl) = &m.film {
             eprintln!(
                 "[pw] films: played {:?}, {} skips, {} clean-ups, {} refused by the game's rule; the camera's dynamics {} (switch commands {:?}), the region test {}, the controllers {}, the AI {}, the menu state {}",
-                fl.played, fl.skips, fl.cleanups, fl.refused_by_game, if fl.dynamics { "held" } else { "RELEASED" }, fl.ticks, fl.region_test, fl.ctrl_switch, fl.ai_enabled, fl.menu
+                fl.played,
+                fl.skips,
+                fl.cleanups,
+                fl.refused_by_game,
+                if fl.dynamics { "held" } else { "RELEASED" },
+                fl.ticks,
+                fl.region_test,
+                fl.ctrl_switch,
+                fl.ai_enabled,
+                fl.menu
             );
         }
         if let Some(l) = &m.lens {
-            eprintln!("[pw] SCALE_COLOR: {} commands; the light tints {:?} (target {:?}, time {})", l.scale_ticks, l.tint[0], l.tint_target[0], l.tint_time);
+            eprintln!(
+                "[pw] SCALE_COLOR: {} commands; the light tints {:?} (target {:?}, time {})",
+                l.scale_ticks, l.tint[0], l.tint_target[0], l.tint_time
+            );
         }
         eprintln!("[pw] refused (frames x anims holding there): {:?}", f.refused);
         // lane ai6: each AI SEAL's controller at the end -- asleep, awake (its tick not run record-free), or refused
@@ -430,6 +541,11 @@ impl Scene {
             );
         }
         let sn = &f.follow.snake;
-        eprintln!("[pw] the player's snake path: {} points, m_length {}, the player's cell {:?}", sn.points.len(), sn.length, f.follow.valid);
+        eprintln!(
+            "[pw] the player's snake path: {} points, m_length {}, the player's cell {:?}",
+            sn.points.len(),
+            sn.length,
+            f.follow.valid
+        );
     }
 }
