@@ -7,12 +7,7 @@ fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("REC_DIR"));
     let max: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let disc = oracle::disc().expect("disc");
-    let game = disc
-        .entries()
-        .iter()
-        .map(|e| e.path.to_ascii_lowercase())
-        .find(|p| p.ends_with("/m51.zdb"))
-        .unwrap();
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).unwrap();
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).unwrap();
     let mz = ui::zanim::load(&mut files, "/run/sp/m51/mzanim.zar").expect("mzanim");
@@ -37,10 +32,7 @@ fn main() {
         }
         // lane M16: the AI's AttackTick draws computed (a record with the AI's trace; MZ_AI=0 off)
         if std::env::var("MZ_AI").as_deref() != Ok("0") {
-            let neg = std::env::var("MZ_NC").is_ok_and(|v| v == "ainorundown").then(|| sim::airand::Neg {
-                no_rundown: true,
-                ..Default::default()
-            });
+            let neg = std::env::var("MZ_NC").is_ok_and(|v| v == "ainorundown").then(|| sim::airand::Neg { no_rundown: true, ..Default::default() });
             m.ai = client::aidraws::load_m51(&dir.join("run.log"), &mut files, &ovl.zsealetc, neg);
         }
     }
@@ -54,42 +46,15 @@ fn main() {
     let t0 = std::time::Instant::now();
     let rec = client::mzanim::read_record(&dir.join("run.log"), &m.names).expect("run.log");
     if std::env::var_os("MZ_SEEDDBG").is_some() {
-        for f in rec
-            .iter()
-            .filter(|f| f.rand_abs.iter().any(|x| x.is_some()) || f.zr_abs.is_some())
-            .take(20)
-        {
-            println!(
-                "[seed] frame {}: rand {} abs0 {:?} n {} zr {:?} zr_abs {:?} seed {:?}",
-                f.frame,
-                f.rand.len(),
-                f.rand_abs.iter().flatten().next(),
-                f.rand_abs.iter().filter(|x| x.is_some()).count(),
-                f.zr.map(|z| z.0),
-                f.zr_abs,
-                f.seed_at
-            );
+        for f in rec.iter().filter(|f| f.rand_abs.iter().any(|x| x.is_some()) || f.zr_abs.is_some()).take(20) {
+            println!("[seed] frame {}: rand {} abs0 {:?} n {} zr {:?} zr_abs {:?} seed {:?}", f.frame, f.rand.len(), f.rand_abs.iter().flatten().next(), f.rand_abs.iter().filter(|x| x.is_some()).count(), f.zr.map(|z| z.0), f.zr_abs, f.seed_at);
         }
-        println!(
-            "[seed] first frames: {:?}",
-            rec.iter()
-                .take(5)
-                .map(|f| (f.frame, f.rand.len(), f.zr.map(|z| z.0)))
-                .collect::<Vec<_>>()
-        );
+        println!("[seed] first frames: {:?}", rec.iter().take(5).map(|f| (f.frame, f.rand.len(), f.zr.map(|z| z.0))).collect::<Vec<_>>());
         let fz = rec.iter().position(|f| f.zr.is_some());
-        println!(
-            "[seed] first zr frame index {fz:?}: rand lines before it {}",
-            rec.iter().take(fz.unwrap_or(0) + 1).map(|f| f.rand.len()).sum::<usize>()
-        );
+        println!("[seed] first zr frame index {fz:?}: rand lines before it {}", rec.iter().take(fz.unwrap_or(0) + 1).map(|f| f.rand.len()).sum::<usize>());
         return;
     }
-    eprintln!(
-        "[mz] {} walks read ({:.1} s); {} anims in the mission's sets",
-        rec.len(),
-        t0.elapsed().as_secs_f32(),
-        m.names.len()
-    );
+    eprintln!("[mz] {} walks read ({:.1} s); {} anims in the mission's sets", rec.len(), t0.elapsed().as_secs_f32(), m.names.len());
     // lane M14: what the record allows computed (drop_item's motion, the fresh angle)
     m.prepare(&rec);
     // lane M15: the world's collision (OBJECT_MOTION's walls) on a record with the rays' [di] lines;
@@ -142,12 +107,7 @@ fn main() {
             let d = m.effect.differs(&ep.before);
             if !d.is_empty() && pbad < 10 {
                 pbad += 1;
-                println!(
-                    "[mz] frame {}: the effect before its tick differs in words {d:?}: here {:08x?} there {:08x?}",
-                    f.frame,
-                    m.effect.words(),
-                    ep.before
-                );
+                println!("[mz] frame {}: the effect before its tick differs in words {d:?}: here {:08x?} there {:08x?}", f.frame, m.effect.words(), ep.before);
             }
             // MZ_POST=stale: the ring a frame late (a negative control)
             let ring = if std::env::var("MZ_POST").is_ok_and(|v| v == "stale") {
@@ -191,56 +151,23 @@ fn main() {
     println!("[mz] computed {} (lines less fed), fed {fed}", s.computed - fed.min(s.computed));
     // lane M16: the fed commands by type and anim
     println!("[mz] fed by type and anim: {:?}", s.fed_by_anim);
-    println!(
-        "[mz] walk draws fed by reason: {:?}; computed from the seed {}; the seed computed equal {} / differing {}; the first overlay's stream from the seed {}",
-        s.walk_rand_fed, s.walk_rand_seed, s.seed_eq.0, s.seed_eq.1, m.pstats.rand_seeded
-    );
-    println!(
-        "[mz] GetAvailable passes decided by a live particle source: {}",
-        m.z.busy_by_sources
-    );
+    println!("[mz] walk draws fed by reason: {:?}; computed from the seed {}; the seed computed equal {} / differing {}; the first overlay's stream from the seed {}", s.walk_rand_fed, s.walk_rand_seed, s.seed_eq.0, s.seed_eq.1, m.pstats.rand_seeded);
+    println!("[mz] GetAvailable passes decided by a live particle source: {}", m.z.busy_by_sources);
     println!("[mz] the game's activations: {:?}", s.activated);
-    println!(
-        "[mz] valves fed: {} names, {} sets",
-        s.valves_fed.len(),
-        s.valves_fed.values().sum::<usize>()
-    );
+    println!("[mz] valves fed: {} names, {} sets", s.valves_fed.len(), s.valves_fed.values().sum::<usize>());
     if verbose {
         println!("[mz] valves fed by name: {:?}", s.valves_fed);
     }
     println!("[mz] pauses fed: {:?}", s.paused_fed);
     println!(
         "[mz] lane M14: OBJECT_MOTION computed {} (drop_item fed: {}): nodes at their next task {}/{}, velocity and acceleration after each tick {}/{}; ground tests: AI map {}, none {}, liquid {}; chains from [fe] Tc {} (the [ms] T trees {} / not {}); rotated angles fed {}; {:?}",
-        m.motion_on,
-        m.feed_anims.iter().any(|a| a == "drop_item"),
-        s.motion_nodes.0,
-        s.motion_nodes.0 + s.motion_nodes.1,
-        s.motion_r.0,
-        s.motion_r.0 + s.motion_r.1,
-        s.ground.0,
-        s.ground.1,
-        s.ground.2,
-        s.chains_tc,
-        s.chains.0,
-        s.chains.1,
-        m.pstats.angle_fed,
-        s.motion_first
+        m.motion_on, m.feed_anims.iter().any(|a| a == "drop_item"), s.motion_nodes.0, s.motion_nodes.0 + s.motion_nodes.1, s.motion_r.0, s.motion_r.0 + s.motion_r.1,
+        s.ground.0, s.ground.1, s.ground.2, s.chains_tc, s.chains.0, s.chains.1, m.pstats.angle_fed, s.motion_first
     );
     println!(
         "[mz] lane M15: OBJECT_MOTION's whole record after each computed tick {}/{}; walk draws computed at the record's place {}/{} ({} without a [rand] line); wall rays' ends {}/{} ({} without a [di] line); walls computed {}/{}, fed {} ({} hits); bounce sounds {}",
-        s.motion_whole.0,
-        s.motion_whole.0 + s.motion_whole.1,
-        s.motion_rand.0,
-        s.motion_rand.0 + s.motion_rand.1,
-        s.motion_rand.2,
-        s.motion_rays.0,
-        s.motion_rays.0 + s.motion_rays.1,
-        s.motion_rays.2,
-        s.motion_walls.0,
-        s.motion_walls.0 + s.motion_walls.1,
-        s.motion_walls.2,
-        s.motion_wall_hits,
-        s.motion_sounds
+        s.motion_whole.0, s.motion_whole.0 + s.motion_whole.1, s.motion_rand.0, s.motion_rand.0 + s.motion_rand.1, s.motion_rand.2,
+        s.motion_rays.0, s.motion_rays.0 + s.motion_rays.1, s.motion_rays.2, s.motion_walls.0, s.motion_walls.0 + s.motion_walls.1, s.motion_walls.2, s.motion_wall_hits, s.motion_sounds
     );
     println!("[mz] sequences the game started: {:?}", s.seqs_fed);
     println!("[mz] instances: {iframes} frames, {ieq} nodes equal, {ibad} differ");
@@ -279,12 +206,7 @@ fn main() {
     }
     if std::env::var_os("MZ_SOURCES").is_some() {
         for (k, s) in &m.sources {
-            println!(
-                "[mz] source {} {} -> {s} {:x?}",
-                String::from_utf8_lossy(m.z.anim_name(k.0).unwrap_or(b"?")),
-                k.1,
-                m.source_ptr.get(s)
-            );
+            println!("[mz] source {} {} -> {s} {:x?}", String::from_utf8_lossy(m.z.anim_name(k.0).unwrap_or(b"?")), k.1, m.source_ptr.get(s));
         }
     }
     println!("[mz] the post effect: {peq} ticks equal, {pbad} differ; {prefused} with the target unset (m_34 fed)");
@@ -310,41 +232,12 @@ fn main() {
     let z = &m.zstats;
     println!(
         "[mz] rand by frame (Zp): particle tick's place {}/{} equal, overlay's {}/{}; others fed {} before the wind, {} after the overlay ({} splits negative); jukebox ticks {}/{} draws equal ({} refused), state {}/{} equal, {} fed (mode/stopped), windows {}/{} equal to Zp's PlayRandom ({} draws computed)",
-        z.zp.0,
-        z.zp.0 + z.zp.1,
-        z.zr.0,
-        z.zr.0 + z.zr.1,
-        z.fed_a,
-        z.fed_b,
-        z.split_bad,
-        z.jb.0,
-        z.jb.0 + z.jb.1,
-        z.jb_refused,
-        z.jb_state.0,
-        z.jb_state.0 + z.jb_state.1,
-        z.jb_fed,
-        z.jb_window.0,
-        z.jb_window.0 + z.jb_window.1,
-        z.jb_draws
+        z.zp.0, z.zp.0 + z.zp.1, z.zr.0, z.zr.0 + z.zr.1, z.fed_a, z.fed_b, z.split_bad, z.jb.0, z.jb.0 + z.jb.1, z.jb_refused, z.jb_state.0, z.jb_state.0 + z.jb_state.1, z.jb_fed, z.jb_window.0, z.jb_window.0 + z.jb_window.1, z.jb_draws
     );
     let i = &m.istats;
     println!(
         "[mz] lane M17: PLAYER_INDOORS and CAMERA_INDOORS computed {} (the altitude lines' hits found {}, not {}, without a polygon {}; inside bits taken {}; walks ending inside {}); first missing {:?}; CAMERA_INDOORS: the camera's ground with a polygon {}, none {}, inside {} walks; HUD_TRIGGER_MISSION_CAM (started, one playing, not found, ticks) {:?}, cleared {} (cross skips {}); LIGHT ticks {}; camera_effects {:?}",
-        i.ticks,
-        i.alt_found,
-        i.alt_missing,
-        i.alt_no_poly,
-        i.taken,
-        i.inside_frames,
-        i.first_missing,
-        i.cam_poly,
-        i.cam_none,
-        i.cam_inside_frames,
-        i.mcam,
-        i.mcam_cleared,
-        i.mcam_skips,
-        i.light_ticks,
-        m.camera_effects()
+        i.ticks, i.alt_found, i.alt_missing, i.alt_no_poly, i.taken, i.inside_frames, i.first_missing, i.cam_poly, i.cam_none, i.cam_inside_frames, i.mcam, i.mcam_cleared, i.mcam_skips, i.light_ticks, m.camera_effects()
     );
     // lane M17: the traced draws by what makes them, the callers' callers named
     let mut byc: Vec<(&String, &u64)> = z.rand_by_caller.iter().collect();
@@ -359,55 +252,19 @@ fn main() {
     }
     println!(
         "[mz] jukebox (lane M12): after its tick {}/{} equal, weights {}/{}, the first draw's place {}/{} computed ({} from the record), {} picks, cues {}/{} held to Jp ({} without Jp lines), dT the walk's {} / the line's {}, {} sounds unresolved fed, {} entries without a sound played (computed: the sound list)",
-        z.jb_after.0,
-        z.jb_after.0 + z.jb_after.1,
-        z.jb_weights.0,
-        z.jb_weights.0 + z.jb_weights.1,
-        z.jb_place.0,
-        z.jb_place.0 + z.jb_place.1,
-        z.jb_place_fed,
-        z.jb_picks,
-        z.jb_cues.0,
-        z.jb_cues.0 + z.jb_cues.1,
-        z.jb_cues_unheld,
-        z.jb_dt.0,
-        z.jb_dt.1,
-        z.jb_sounds_fed,
-        z.jb_sounds_none
+        z.jb_after.0, z.jb_after.0 + z.jb_after.1, z.jb_weights.0, z.jb_weights.0 + z.jb_weights.1, z.jb_place.0, z.jb_place.0 + z.jb_place.1, z.jb_place_fed, z.jb_picks, z.jb_cues.0, z.jb_cues.0 + z.jb_cues.1, z.jb_cues_unheld, z.jb_dt.0, z.jb_dt.1, z.jb_sounds_fed, z.jb_sounds_none
     );
     println!(
         "[mz] lane M13: sound-group pick windows split by caller {} ({} vocal-queue picks after the jukebox); the game's acts made mid-walk {}; activations given [ms] Aa's arguments {}, node arguments placed before their tasks {} (fed); sources' game nodes placed {} (fed), this side's nodes {}/{} equal to [pt] N; node chains found {} / not {}; rotated angles fed {}; walk draws after the jukebox {}",
-        z.jb_picks_split,
-        z.jb_vocal,
-        m.stats.deferred,
-        m.stats.aa_used,
-        m.stats.node_args_fed,
-        m.pstats.node_fed,
-        m.pstats.node_eq,
-        m.pstats.node_eq + m.pstats.node_bad,
-        m.stats.chains.0,
-        m.stats.chains.1,
-        m.pstats.angle_fed,
-        z.jb_walk_after
+        z.jb_picks_split, z.jb_vocal, m.stats.deferred, m.stats.aa_used, m.stats.node_args_fed, m.pstats.node_fed, m.pstats.node_eq, m.pstats.node_eq + m.pstats.node_bad,
+        m.stats.chains.0, m.stats.chains.1, m.pstats.angle_fed, z.jb_walk_after
     );
     if let Some(ai) = &m.ai {
         let rc = &ai.recon;
         println!(
             "[mz] lane M16: the stream rebuilt ({} traced, {} restored, anchors {}/{}, overlay {}/{}, values bad {}); AI ticks {} ({} differ from nd: {:?}); in the windows {} computed + {} fed of the record's {}, {} split bad",
-            rc.traced,
-            rc.restored,
-            rc.anchors.0,
-            rc.anchors.0 + rc.anchors.1,
-            rc.overlay.0,
-            rc.overlay.0 + rc.overlay.1,
-            rc.values_bad,
-            ai.ticks.len(),
-            ai.nd_diff,
-            ai.nd_first_diff,
-            z.ai_ours,
-            z.ai_fed,
-            z.ai_nd,
-            z.ai_split_bad
+            rc.traced, rc.restored, rc.anchors.0, rc.anchors.0 + rc.anchors.1, rc.overlay.0, rc.overlay.0 + rc.overlay.1, rc.values_bad,
+            ai.ticks.len(), ai.nd_diff, ai.nd_first_diff, z.ai_ours, z.ai_fed, z.ai_nd, z.ai_split_bad
         );
     }
     for l in &z.first {

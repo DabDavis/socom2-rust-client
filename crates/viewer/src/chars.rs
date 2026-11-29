@@ -31,12 +31,7 @@ impl Chars {
         let builtin = client::seals::anim_type_names(ovl)?;
         cast.animsets = gamez::animset::AnimSets::load(files, &builtin, cast.motion.as_ref()?);
         let held: Vec<usize> = (0..cast.chars.types.len())
-            .filter(|&i| {
-                cast.chars.types[i]
-                    .model_name
-                    .as_deref()
-                    .is_some_and(|n| assets.find_model(n).is_some())
-            })
+            .filter(|&i| cast.chars.types[i].model_name.as_deref().is_some_and(|n| assets.find_model(n).is_some()))
             .collect();
         let m = cast.motion.as_ref()?;
         let mut anims: Vec<Option<Vec<u8>>> = vec![None];
@@ -101,17 +96,7 @@ impl Chars {
         m[14] = cam.eye[2] + 40.0 * fz;
         let name = format!("viewer_seal{}", self.seals.len());
         pipe.settle();
-        match client::seals::spawn(
-            &mut self.cast,
-            assets,
-            world,
-            &mut [pipe],
-            ty,
-            name.as_bytes(),
-            gamez::chars::Control::Ai,
-            &m,
-            None,
-        ) {
+        match client::seals::spawn(&mut self.cast, assets, world, &mut [pipe], ty, name.as_bytes(), gamez::chars::Control::Ai, &m, None) {
             Ok(p) => {
                 eprintln!("{} at {:?}: {}", self.type_name(), &m[12..15], self.anim_name(0));
                 self.seals.push((p, 0, 0.0));
@@ -122,12 +107,7 @@ impl Chars {
 
     /// The first type whose model is `model` (character.rdr's order).
     pub fn type_by_model(&self, model: &str) -> Option<usize> {
-        (0..self.cast.chars.types.len()).find(|&i| {
-            self.cast.chars.types[i]
-                .model_name
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(model.as_bytes()))
-        })
+        (0..self.cast.chars.types.len()).find(|&i| self.cast.chars.types[i].model_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(model.as_bytes())))
     }
 
     /// Type `ty` made at `m` as `name` with its controller, in its creation pose; its world child.
@@ -194,21 +174,10 @@ impl Chars {
     }
 
     /// `--seal TYPE[:ANIM[:T]]`: the type picked by name, a SEAL spawned, its animation set.
-    pub fn spawn_named(
-        &mut self,
-        spec: &str,
-        assets: &mut gamez::world::Assets,
-        world: &mut gamez::world::World,
-        pipe: &mut Pipeline,
-        cam: &Fly,
-    ) {
+    pub fn spawn_named(&mut self, spec: &str, assets: &mut gamez::world::Assets, world: &mut gamez::world::World, pipe: &mut Pipeline, cam: &Fly) {
         let mut it = spec.split(':');
         let ty = it.next().unwrap_or("");
-        match self
-            .held
-            .iter()
-            .position(|&t| self.cast.chars.types[t].name.eq_ignore_ascii_case(ty.as_bytes()))
-        {
+        match self.held.iter().position(|&t| self.cast.chars.types[t].name.eq_ignore_ascii_case(ty.as_bytes())) {
             Some(i) => self.ty = i,
             None => {
                 eprintln!("--seal: no type {ty} held by this world");

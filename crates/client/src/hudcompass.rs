@@ -452,28 +452,10 @@ pub fn mission_anchors(maps: &sim::aimap::AiMaps) -> Vec<(Vec<u8>, Anchor)> {
     let mut out = vec![];
     for (l, n) in navs {
         if let Some(pos) = maps.cell_center(l) {
-            out.push((
-                n.to_vec(),
-                Anchor {
-                    enabled: true,
-                    ty: nav_type(n),
-                    pos,
-                    maploc: Some(l.word()),
-                    point: None,
-                },
-            ));
+            out.push((n.to_vec(), Anchor { enabled: true, ty: nav_type(n), pos, maploc: Some(l.word()), point: None }));
         }
     }
-    out.push((
-        b"WhoIsTalking".to_vec(),
-        Anchor {
-            enabled: false,
-            ty: 9,
-            pos: [0.0; 3],
-            maploc: None,
-            point: None,
-        },
-    ));
+    out.push((b"WhoIsTalking".to_vec(), Anchor { enabled: false, ty: 9, pos: [0.0; 3], maploc: None, point: None }));
     out
 }
 
@@ -486,22 +468,9 @@ pub fn extraction_anchors(maps: &sim::aimap::AiMaps) -> Vec<(Vec<u8>, Anchor)> {
         .iter()
         .filter(|r| r.kind == 1)
         .filter_map(|r| {
-            let l = sim::aimap::Loc {
-                map: r.loc.map,
-                x: r.loc.x + (r.dx >> 1),
-                y: r.loc.y + (r.dy >> 1),
-            };
+            let l = sim::aimap::Loc { map: r.loc.map, x: r.loc.x + (r.dx >> 1), y: r.loc.y + (r.dy >> 1) };
             let pos = m.cell_center(l, maps.action_offset)?;
-            Some((
-                b"EXTRACTION LOC".to_vec(),
-                Anchor {
-                    enabled: true,
-                    ty: 6,
-                    pos,
-                    maploc: None,
-                    point: None,
-                },
-            ))
+            Some((b"EXTRACTION LOC".to_vec(), Anchor { enabled: true, ty: 6, pos, maploc: None, point: None }))
         })
         .collect()
 }

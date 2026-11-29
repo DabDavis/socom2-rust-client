@@ -104,10 +104,7 @@ pub fn pre_draws(dir: &std::path::Path) -> Result<Vec<(u32, i32)>, String> {
             && !x.starts_with("state")
         {
             let t: Vec<&str> = x.split_whitespace().collect();
-            if let (Some(c), Some(val)) = (
-                t.first().and_then(|c| u32::from_str_radix(c, 16).ok()),
-                t.last().and_then(|v| v.parse().ok()),
-            ) {
+            if let (Some(c), Some(val)) = (t.first().and_then(|c| u32::from_str_radix(c, 16).ok()), t.last().and_then(|v| v.parse().ok())) {
                 v.push((c, val));
             }
         }
@@ -119,17 +116,7 @@ impl PadRec {
     pub fn read(dir: &std::path::Path) -> Result<PadRec, String> {
         use std::io::BufRead;
         let r = gamez::runlog::open(dir.join("run.log")).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut pr = PadRec {
-            frames: vec![],
-            frame0: 0,
-            hits: vec![],
-            rand: vec![],
-            seed: None,
-            lifts: Default::default(),
-            pending_thr: None,
-            handle_landing: None,
-            pending: Pending::default(),
-        };
+        let mut pr = PadRec { frames: vec![], frame0: 0, hits: vec![], rand: vec![], seed: None, lifts: Default::default(), pending_thr: None, handle_landing: None, pending: Pending::default() };
         let (mut frame, mut dt, mut in_mission) = (0u32, f32::NAN, false);
         // the H line waits for its h line (the victim's health after it)
         let mut open_hit: Option<(u32, u32, u32)> = None;
@@ -144,10 +131,7 @@ impl PadRec {
             let l = l.trim_end_matches(['\n', '\r']);
             // (the recording suite) a draw (`[rand] <caller..> <value>`; not a seed or state line): counted on its F
             // frame, the last value kept -- before the chain below, which takes a PickVariant's draws
-            if in_mission
-                && l.starts_with("[rand] ")
-                && !l.starts_with("[rand] seed")
-                && !l.starts_with("[rand] state")
+            if in_mission && l.starts_with("[rand] ") && !l.starts_with("[rand] seed") && !l.starts_with("[rand] state")
                 && let Some(r) = pr.rand.get_mut(frame as usize)
             {
                 r.0 += 1;
@@ -167,20 +151,9 @@ impl PadRec {
                 }
             } else if let Some(x) = l.strip_prefix("[sim] I ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
-                let state: Vec<u8> = t
-                    .first()
-                    .map_or(vec![], |s| s.bytes().map(|c| (c as char).to_digit(16).unwrap_or(0) as u8).collect());
-                let raw = t.iter().position(|w| *w == "raw").and_then(|i| {
-                    Some([
-                        t.get(i + 1)?.parse().ok()?,
-                        t.get(i + 2)?.parse().ok()?,
-                        t.get(i + 3)?.parse().ok()?,
-                        t.get(i + 4)?.parse().ok()?,
-                    ])
-                });
-                let (Some(raw), true) = (raw, state.len() == 16) else {
-                    return Err(format!("frame {frame}: an I line unread: {l}"));
-                };
+                let state: Vec<u8> = t.first().map_or(vec![], |s| s.bytes().map(|c| (c as char).to_digit(16).unwrap_or(0) as u8).collect());
+                let raw = t.iter().position(|w| *w == "raw").and_then(|i| Some([t.get(i + 1)?.parse().ok()?, t.get(i + 2)?.parse().ok()?, t.get(i + 3)?.parse().ok()?, t.get(i + 4)?.parse().ok()?]));
+                let (Some(raw), true) = (raw, state.len() == 16) else { return Err(format!("frame {frame}: an I line unread: {l}")) };
                 if pr.frames.len() as u32 != frame {
                     return Err(format!("frame {frame}: its I line after {} frames", pr.frames.len()));
                 }
@@ -189,29 +162,10 @@ impl PadRec {
                     *d = *s == 1 || *s == 2;
                 }
                 let ms = t.iter().position(|w| *w == "ms").and_then(|i| t.get(i + 1)?.parse().ok());
-                pr.frames.push(Frame {
-                    dt,
-                    down,
-                    raw,
-                    ms,
-                    pos: None,
-                    vel: None,
-                    quat: None,
-                    thr: pr.pending_thr.take(),
-                    held: None,
-                    landing_rand: vec![],
-                    other: None,
-                    cam: None,
-                    aps: vec![],
-                    e_seen: false,
-                    top: None,
-                    variants: vec![],
-                    seals: vec![],
-                });
+                pr.frames.push(Frame { dt, down, raw, ms, pos: None, vel: None, quat: None, thr: pr.pending_thr.take(), held: None, landing_rand: vec![], other: None, cam: None, aps: vec![], e_seen: false, top: None, variants: vec![], seals: vec![] });
                 let p = std::mem::take(&mut pr.pending);
                 if let Some(f) = pr.frames.last_mut() {
-                    (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) =
-                        (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
+                    (f.cam, f.aps, f.e_seen, f.top, f.variants, f.held, f.landing_rand) = (p.cam, p.aps, p.e_seen, p.top, p.variants, p.held, p.landing_rand);
                 }
             } else if let Some(x) = l.strip_prefix("[sim] S ") {
                 // (the player's id: M51's 2, the census's first after the two turrets -- checked by the caller)
@@ -225,12 +179,7 @@ impl PadRec {
                 {
                     let at = |w: &str| t.iter().position(|x| *x == w);
                     let h = |i: usize, k: usize| t.get(i + k).and_then(|v| hexf(v)).map(f32::to_bits);
-                    f.other = (|| {
-                        Some((
-                            [h(at("pos")?, 1)?, h(at("pos")?, 2)?, h(at("pos")?, 3)?],
-                            [h(at("quat")?, 1)?, h(at("quat")?, 2)?, h(at("quat")?, 3)?, h(at("quat")?, 4)?],
-                        ))
-                    })();
+                    f.other = (|| Some(([h(at("pos")?, 1)?, h(at("pos")?, 2)?, h(at("pos")?, 3)?], [h(at("quat")?, 1)?, h(at("quat")?, 2)?, h(at("quat")?, 3)?, h(at("quat")?, 4)?])))();
                 }
                 if t.first() == Some(&"2")
                     && let Some(i) = t.iter().position(|w| *w == "pos")
@@ -272,11 +221,7 @@ impl PadRec {
                 pr.handle_landing = u32::from_str_radix(x.trim(), 16).ok();
             } else if let Some(x) = l.strip_prefix("[sim] V ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
-                if let (Some(rand), Some(kind), Some(result)) = (
-                    pr.pending.vb.take(),
-                    t.first().and_then(|v| v.parse().ok()),
-                    t.get(1).and_then(|v| v.parse().ok()),
-                ) {
+                if let (Some(rand), Some(kind), Some(result)) = (pr.pending.vb.take(), t.first().and_then(|v| v.parse().ok()), t.get(1).and_then(|v| v.parse().ok())) {
                     let phase = pr.pending.phase;
                     pr.pending.variants.push(sim::record::Variant { phase, rand, kind, result });
                 }
@@ -285,10 +230,7 @@ impl PadRec {
                 let f = &mut pr.pending;
                 f.e_seen = true;
                 let t: Vec<&str> = x.split_whitespace().collect();
-                f.top = t
-                    .iter()
-                    .position(|w| *w == "top")
-                    .and_then(|i| Some((t.get(i + 1)?.parse().ok()?, hexf(t.get(i + 3)?)?.to_bits())));
+                f.top = t.iter().position(|w| *w == "top").and_then(|i| Some((t.get(i + 1)?.parse().ok()?, hexf(t.get(i + 3)?)?.to_bits())));
             } else if let Some(x) = l.strip_prefix("[sim] Ac ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
                 pr.pending.cam = sim::record::shoot_line('c', &t);
@@ -321,11 +263,7 @@ impl PadRec {
                 }
             } else if let Some(x) = l.strip_prefix("[cb] h ") {
                 let t: Vec<&str> = x.split_whitespace().collect();
-                let alive = t
-                    .iter()
-                    .position(|w| *w == "alive")
-                    .and_then(|i| t.get(i + 1))
-                    .is_none_or(|a| *a != "0");
+                let alive = t.iter().position(|w| *w == "alive").and_then(|i| t.get(i + 1)).is_none_or(|a| *a != "0");
                 if let Some((f, v, sh)) = open_hit.take()
                     && t.first().and_then(|x| x.parse::<u32>().ok()) == Some(v)
                 {
@@ -343,11 +281,7 @@ impl PadRec {
         // the stance button's pressure the record's PreTick read (`m_held[6]`: sim_dive.pad's light press is
         // `pressure triangle 40`); a record without the a line's stance group pressed at full pressure (the pad
         // script's default, 255)
-        self.frames.get(k).map(|f| crate::play::Pad {
-            down: f.down,
-            raw: f.raw,
-            pressure: f.held.unwrap_or(1.0),
-        })
+        self.frames.get(k).map(|f| crate::play::Pad { down: f.down, raw: f.raw, pressure: f.held.unwrap_or(1.0) })
     }
 
     /// (the recording suite) the first hit that parts (a hit in one list and not the other, in order, over the frames
@@ -362,11 +296,7 @@ impl PadRec {
             (Some(a), None) => a.0,
             (None, Some(b)) => b.0,
         };
-        let s = |h: Option<&Hit>| {
-            h.map_or("none".into(), |h| {
-                format!("frame {} victim {} by {} alive {}", h.0, h.1, h.2, h.3 as u8)
-            })
-        };
+        let s = |h: Option<&Hit>| h.map_or("none".into(), |h| format!("frame {} victim {} by {} alive {}", h.0, h.1, h.2, h.3 as u8));
         Some((frame, s(b), s(a)))
     }
 
@@ -379,11 +309,7 @@ impl PadRec {
             v.filter(|h| !h.3 && seen.insert(h.1)).map(|h| (h.0, h.1)).collect()
         };
         let (rd, od) = (deaths(&mut rec.iter().copied()), deaths(&mut ours.iter()));
-        let same = rec
-            .iter()
-            .zip(ours)
-            .take_while(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3)
-            .count();
+        let same = rec.iter().zip(ours).take_while(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3).count();
         let said = format!(
             "{} record hits, {} the viewer's, {same} the same in order; the deaths (frame, victim): record {rd:?}, viewer {od:?}",
             rec.len(),
@@ -393,11 +319,7 @@ impl PadRec {
             Ok(said)
         } else {
             let at = |v: Option<&&Hit>| v.map(|h| format!("{h:?}")).unwrap_or("none".into());
-            Err(format!(
-                "{said}; the first difference: record {} viewer {}",
-                at(rec.get(same)),
-                at(ours.get(same).as_ref())
-            ))
+            Err(format!("{said}; the first difference: record {} viewer {}", at(rec.get(same)), at(ours.get(same).as_ref())))
         }
     }
 }

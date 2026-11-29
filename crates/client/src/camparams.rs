@@ -34,14 +34,7 @@ impl CamPar {
     pub fn new(params: &[u8; 0x90]) -> CamPar {
         let mut cam = Camera::new();
         cam.load(params);
-        CamPar {
-            cam,
-            saved: Saved::default(),
-            id: 0x45,
-            begins: 0,
-            ticks: 0,
-            far_at_make: (0, 0),
-        }
+        CamPar { cam, saved: Saved::default(), id: 0x45, begins: 0, ticks: 0, far_at_make: (0, 0) }
     }
     /// tag_CAMERA_PARAMS' 0x90 bytes as they stand.
     pub fn params(&self) -> [u8; 0x90] {
@@ -54,27 +47,10 @@ impl CamPar {
 }
 
 /// The words SaveParams copies (and RestoreParams puts back through the setters).
-const SAVED: [usize; 14] = [
-    p::HFOV,
-    p::VFOV,
-    p::NEAR,
-    p::MID,
-    p::FAR,
-    p::FOG_COLOR,
-    p::FOG_COLOR + 1,
-    p::FOG_COLOR + 2,
-    p::FOG_COLOR + 3,
-    p::FOG_NEAR,
-    p::FOG_FAR,
-    p::FOG_MID,
-    p::FOG_BOTTOM,
-    p::FOG_TOP,
-];
+const SAVED: [usize; 14] = [p::HFOV, p::VFOV, p::NEAR, p::MID, p::FAR, p::FOG_COLOR, p::FOG_COLOR + 1, p::FOG_COLOR + 2, p::FOG_COLOR + 3, p::FOG_NEAR, p::FOG_FAR, p::FOG_MID, p::FOG_BOTTOM, p::FOG_TOP];
 
 fn w(rec: &[u8], at: usize) -> Result<u32, String> {
-    rec.get(at..at + 4)
-        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-        .ok_or_else(|| format!("CAMERA_PARAMS: the record ends before {at:#x}"))
+    rec.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("CAMERA_PARAMS: the record ends before {at:#x}"))
 }
 fn f(rec: &[u8], at: usize) -> Result<f32, String> {
     w(rec, at).map(f32::from_bits)
@@ -191,9 +167,7 @@ pub fn tick(cam: &mut Camera, saved: &Saved, rec: &[u8], timer: f32, dt: &mut f3
 
 /// `RestoreParams`: the saved parameters through their setters.
 fn restore(cam: &mut Camera, saved: &Saved) -> Result<(), String> {
-    let Some((s, rs)) = saved.0 else {
-        return Err("CAMERA_PARAMS: RESTORE_PARAMS with no save before it (m_saveParams unknown)".into());
-    };
+    let Some((s, rs)) = saved.0 else { return Err("CAMERA_PARAMS: RESTORE_PARAMS with no save before it (m_saveParams unknown)".into()) };
     let fl = s[p::FLAGS].to_bits();
     cam.set_fog_enabled(fl & 0x2000_0000 != 0);
     cam.set_alt_fog(fl & 0x8000_0000 != 0);

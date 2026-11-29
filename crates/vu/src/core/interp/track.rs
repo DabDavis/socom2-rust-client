@@ -337,9 +337,7 @@ impl Track {
                 t[b] = s[b];
             }
         }
-        [
-            ts.acc[0], ts.acc[1], ts.acc[2], ts.acc[3], ts.q, ts.p, ts.i, ts.mac, ts.clip, ts.status,
-        ] = t;
+        [ts.acc[0], ts.acc[1], ts.acc[2], ts.acc[3], ts.q, ts.p, ts.i, ts.mac, ts.clip, ts.status] = t;
         ts.tpc = ss.tpc;
         for (q, &m) in self.wr.iter().enumerate() {
             if m != 0 {
@@ -362,13 +360,7 @@ fn misc(a: &VuState, b: &VuState, m: u16) -> u16 {
             d |= 1 << c;
         }
     }
-    for (bit, x, y) in [
-        (R_Q, a.q, b.q),
-        (R_P, a.p, b.p),
-        (R_I, a.i, b.i),
-        (R_MAC, a.mac, b.mac),
-        (R_CLIP, a.clip, b.clip),
-    ] {
+    for (bit, x, y) in [(R_Q, a.q, b.q), (R_P, a.p, b.p), (R_I, a.i, b.i), (R_MAC, a.mac, b.mac), (R_CLIP, a.clip, b.clip)] {
         if x != y {
             d |= bit;
         }

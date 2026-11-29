@@ -49,15 +49,7 @@ struct StatRec {
 }
 
 fn stat_record(log: &str) -> Option<StatRec> {
-    let mut r = StatRec {
-        input: Stats::default(),
-        counts: ObjCounts::default(),
-        timer: 0.0,
-        m18: 0,
-        alarm: None,
-        vars: vec![],
-        career: [0; 13],
-    };
+    let mut r = StatRec { input: Stats::default(), counts: ObjCounts::default(), timer: 0.0, m18: 0, alarm: None, vars: vec![], career: [0; 13] };
     let mut player = None;
     let mut seen = false;
     for l in log.lines() {
@@ -67,16 +59,8 @@ fn stat_record(log: &str) -> Option<StatRec> {
                 seen = true;
                 r.timer = hexf(w[2]);
                 r.m18 = w[4].parse().unwrap();
-                let oc = |k: usize| ObjCount {
-                    fraction: hexf(w[6 + 3 * k]),
-                    complete: w[7 + 3 * k].parse().unwrap(),
-                    total: w[8 + 3 * k].parse().unwrap(),
-                };
-                r.counts = ObjCounts {
-                    primary: oc(0),
-                    secondary: oc(1),
-                    third: oc(2),
-                };
+                let oc = |k: usize| ObjCount { fraction: hexf(w[6 + 3 * k]), complete: w[7 + 3 * k].parse().unwrap(), total: w[8 + 3 * k].parse().unwrap() };
+                r.counts = ObjCounts { primary: oc(0), secondary: oc(1), third: oc(2) };
                 let a: i32 = w[16].parse().unwrap();
                 r.alarm = (a >= 0).then_some(a as u16);
                 player = Some(w[18].parse::<u32>().unwrap());
@@ -128,13 +112,7 @@ fn exit_stats_record() {
     let mut career = Career::default();
     let out = sealstats::exit_stats(
         // control EXIT_NEG=1: a single-player game's m_18 (2: the career taken up, the overall raised to 60)
-        &ExitIn {
-            stats: &r.input,
-            counts: r.counts,
-            timer: r.timer,
-            m18: if std::env::var_os("EXIT_NEG").is_some() { 2 } else { r.m18 },
-            alarm: r.alarm,
-        },
+        &ExitIn { stats: &r.input, counts: r.counts, timer: r.timer, m18: if std::env::var_os("EXIT_NEG").is_some() { 2 } else { r.m18 }, alarm: r.alarm },
         &mut career,
     );
     let mut bad = 0;
@@ -145,12 +123,7 @@ fn exit_stats_record() {
             println!("{n}: ours {ours:?} record {v:?}");
         }
     }
-    println!(
-        "{} UI variables, {bad} differ; {} SEALs, timer {}",
-        r.vars.len(),
-        r.input.seals.len(),
-        r.timer
-    );
+    println!("{} UI variables, {bad} differ; {} SEALs, timer {}", r.vars.len(), r.input.seals.len(), r.timer);
     assert!(r.vars.len() >= 20);
     assert_eq!(bad, 0);
     assert_eq!(career.words(), r.career, "the career's words");
@@ -175,18 +148,9 @@ fn rec_leaves(log: &str) -> Vec<Leaves> {
         if !matches!(kind, "s" | "b") || !(l.starts_with("[hd] s r") || l.starts_with("[hd] b m")) {
             continue;
         }
-        let Some(leaf) = ui::hud::parse(kind, &mut it, l) else {
-            panic!("unparsed {l}")
-        };
+        let Some(leaf) = ui::hud::parse(kind, &mut it, l) else { panic!("unparsed {l}") };
         let (w, label) = match leaf {
-            ui::hud::Leaf::Str {
-                on,
-                pos,
-                scale,
-                color,
-                text,
-                ..
-            } => {
+            ui::hud::Leaf::Str { on, pos, scale, color, text, .. } => {
                 if !on {
                     continue;
                 }
@@ -195,16 +159,7 @@ fn rec_leaves(log: &str) -> Vec<Leaves> {
                 w.extend(text.iter().map(|&b| b as u32));
                 (w, format!("string {:?}", String::from_utf8_lossy(&text)))
             }
-            ui::hud::Leaf::Bitmap {
-                on,
-                x,
-                y,
-                w: bw,
-                h,
-                rgb,
-                texture,
-                ..
-            } => {
+            ui::hud::Leaf::Bitmap { on, x, y, w: bw, h, rgb, texture, .. } => {
                 if !on {
                     continue;
                 }
@@ -240,10 +195,7 @@ fn our_leaves(pks: &[ui::menu::Packet]) -> Leaves {
                 w.extend(b.rgb.as_flattened().iter().map(|c| c.to_bits()));
                 let t = texture.clone().unwrap_or_default().to_ascii_lowercase();
                 w.extend(t.iter().map(|&c| c as u32));
-                v.push((
-                    w,
-                    format!("bitmap {:?} {} {} {} {}", String::from_utf8_lossy(&t), b.x, b.y, b.w, b.h),
-                ));
+                v.push((w, format!("bitmap {:?} {} {} {} {}", String::from_utf8_lossy(&t), b.x, b.y, b.w, b.h)));
             }
             ui::menu::Packet::Scissor(_) => {}
         }
@@ -263,18 +215,12 @@ fn exit_screen_record() {
     let rec = {
         let full = gamez::runlog::read(format!("{ldir}/run.log")).unwrap();
         // (the exit screen is the record's tail)
-        let at = full
-            .windows(29)
-            .rposition(|w| w == b"[ui] screen dlgExitState.rdr ")
-            .expect("the exit screen");
+        let at = full.windows(29).rposition(|w| w == b"[ui] screen dlgExitState.rdr ").expect("the exit screen");
         rec_leaves(&String::from_utf8_lossy(&full[at..]))
     };
     // the virtual clock's frame: two NTSC fields (1001 / 30000 s: the fader's step, 2.847 a frame); the Init frame's
     // tick 1/60 (its first step, 1.422)
-    let dt: f32 = std::env::var("EXIT_DT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1001.0 / 30000.0);
+    let dt: f32 = std::env::var("EXIT_DT").ok().and_then(|s| s.parse().ok()).unwrap_or(1001.0 / 30000.0);
     let mut disc = oracle::disc().expect("the disc");
     let ovl = overlay::overlays(&mut disc).expect("the overlays");
     let mut pipe = client::pipeline::Pipeline::new(&ovl).unwrap();
@@ -295,11 +241,7 @@ fn exit_screen_record() {
         fe.s.uivars.add(n.as_bytes(), Some(val), ui::equip::UIVL_TEMPORARY);
     }
     let career = st.career;
-    let c = Career {
-        missions: career[0],
-        avg: career[1..6].try_into().unwrap(),
-        sum: career[6..13].try_into().unwrap(),
-    };
+    let c = Career { missions: career[0], avg: career[1..6].try_into().unwrap(), sum: career[6..13].try_into().unwrap() };
     fe.s.career = Some((c.ui_strings().into_iter().map(String::into_bytes).collect(), c.kills()));
     // (cb-die-1's mission failed: the screen's MISSION FAILURE)
     fe.s.mission_success = Some(false);
@@ -349,12 +291,9 @@ fn exit_screen_record() {
             // the fader's alpha while it fades: the frame's dT is the virtual clock's two fields plus a microsecond per
             // clock read (socom-port stubs.c; hw.c's T0 counts it), which the record does not print: the drift grows ~5e-5 a frame, 2e-3 by the fade's end -- within 1e-2, counted apart
             let near = match (a, b) {
-                (Some(x), Some(y)) if x.0[0] == 1 && y.0[0] == 1 && x.0.len() == y.0.len() => {
-                    x.0.iter()
-                        .zip(&y.0)
-                        .enumerate()
-                        .all(|(j, (p, q))| p == q || ((5..13).contains(&j) && (f32::from_bits(*p) - f32::from_bits(*q)).abs() < 1e-2))
-                }
+                (Some(x), Some(y)) if x.0[0] == 1 && y.0[0] == 1 && x.0.len() == y.0.len() => x.0.iter().zip(&y.0).enumerate().all(|(j, (p, q))| {
+                    p == q || ((5..13).contains(&j) && (f32::from_bits(*p) - f32::from_bits(*q)).abs() < 1e-2)
+                }),
                 _ => false,
             };
             if near && a.map(|x| &x.0) != b.map(|x| &x.0) {
@@ -364,11 +303,7 @@ fn exit_screen_record() {
             if a.map(|x| &x.0) != b.map(|x| &x.0) {
                 fb += 1;
                 if frames_bad < 3 && fb <= 4 {
-                    println!(
-                        "frame {k} leaf {i}: ours {:?} record {:?}",
-                        a.map(|x| (&x.1, &x.0)),
-                        b.map(|x| (&x.1, &x.0))
-                    );
+                    println!("frame {k} leaf {i}: ours {:?} record {:?}", a.map(|x| (&x.1, &x.0)), b.map(|x| (&x.1, &x.0)));
                 }
             }
         }
@@ -376,10 +311,7 @@ fn exit_screen_record() {
         bad += fb;
         frames_bad += (fb > 0) as usize;
     }
-    println!(
-        "{} frames, {total} leaves, {bad} differ, {frames_bad} frames differ; {fader} fader alphas within 1e-2",
-        rec.len()
-    );
+    println!("{} frames, {total} leaves, {bad} differ, {frames_bad} frames differ; {fader} fader alphas within 1e-2", rec.len());
     assert!(rec.len() > 500);
     assert_eq!(bad, 0);
 }
@@ -403,10 +335,7 @@ fn stat_events_record() {
     }
     let ix = |st: &Stats, id: &str| -> usize {
         let id: u32 = id.parse().unwrap();
-        st.seals
-            .iter()
-            .position(|s| s.id == id)
-            .unwrap_or_else(|| panic!("SEAL {id} not in the list"))
+        st.seals.iter().position(|s| s.id == id).unwrap_or_else(|| panic!("SEAL {id} not in the list"))
     };
     let mut n = 0;
     let neg = std::env::var_os("EXIT_NEG").is_some();
@@ -435,11 +364,7 @@ fn stat_events_record() {
             "C2" => st.seals[o].stats.count[18] += w[5].parse::<u16>().unwrap(),
             "D3" | "DC" | "DT" => {
                 let s = &mut st.seals[o].stats;
-                s.count[match w[2] {
-                    "D3" => 12,
-                    "DC" => 10,
-                    _ => 11,
-                }] += 1;
+                s.count[match w[2] { "D3" => 12, "DC" => 10, _ => 11 }] += 1;
                 s.score -= 2;
             }
             e => panic!("event {e}"),
@@ -456,18 +381,10 @@ fn stat_events_record() {
                 a.stats.count[k] = b.stats.count[k];
             }
         }
-        assert_eq!(
-            b.stats.count[23] + b.stats.count[24] + b.stats.count[21],
-            b.stats.count[4],
-            "SEAL {}: rounds vs shots",
-            b.id
-        );
+        assert_eq!(b.stats.count[23] + b.stats.count[24] + b.stats.count[21], b.stats.count[4], "SEAL {}: rounds vs shots", b.id);
         if a.stats.count != b.stats.count || a.stats.score != b.stats.score {
             bad += 1;
-            println!(
-                "SEAL {}: ours {:?} {} record {:?} {}",
-                b.id, a.stats.count, a.stats.score, b.stats.count, b.stats.score
-            );
+            println!("SEAL {}: ours {:?} {} record {:?} {}", b.id, a.stats.count, a.stats.score, b.stats.count, b.stats.score);
         }
     }
     println!("{n} events, {} SEALs, {bad} differ", st.seals.len());

@@ -19,129 +19,23 @@ fn same(a: &Leaf, b: &Leaf) -> Result<(), String> {
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     match (a, b) {
         (
-            Leaf::Bitmap {
-                on,
-                flags,
-                x,
-                y,
-                w,
-                h,
-                prim,
-                rgb,
-                uv,
-                texture,
-                ..
-            },
-            Leaf::Bitmap {
-                on: on2,
-                flags: f2,
-                x: x2,
-                y: y2,
-                w: w2,
-                h: h2,
-                prim: p2,
-                rgb: r2,
-                uv: u2,
-                texture: t2,
-                ..
-            },
+            Leaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, .. },
+            Leaf::Bitmap { on: on2, flags: f2, x: x2, y: y2, w: w2, h: h2, prim: p2, rgb: r2, uv: u2, texture: t2, .. },
         ) => {
-            let l = (
-                *on,
-                flags & F,
-                x,
-                y,
-                w,
-                h,
-                prim,
-                bits(rgb.as_flattened()),
-                bits(uv.as_flattened()),
-                texture,
-            );
-            let r = (
-                *on2,
-                f2 & F,
-                x2,
-                y2,
-                w2,
-                h2,
-                p2,
-                bits(r2.as_flattened()),
-                bits(u2.as_flattened()),
-                t2,
-            );
+            let l = (*on, flags & F, x, y, w, h, prim, bits(rgb.as_flattened()), bits(uv.as_flattened()), texture);
+            let r = (*on2, f2 & F, x2, y2, w2, h2, p2, bits(r2.as_flattened()), bits(u2.as_flattened()), t2);
             if !*on && !*on2 {
                 return Ok(());
             }
-            if l != r {
-                Err(format!("bitmap ours {l:?} record {r:?}"))
-            } else {
-                Ok(())
-            }
+            if l != r { Err(format!("bitmap ours {l:?} record {r:?}")) } else { Ok(()) }
+        }
+        (Leaf::Poly { on, flags, prim, rgb, uv, vertex, texture }, Leaf::Poly { on: on2, flags: f2, prim: p2, rgb: r2, uv: u2, vertex: v2, texture: t2 }) => {
+            let l = (*on, flags & F, prim, bits(rgb.as_flattened()), bits(uv.as_flattened()), bits(vertex.as_flattened()), texture);
+            let r = (*on2, f2 & F, p2, bits(r2.as_flattened()), bits(u2.as_flattened()), bits(v2.as_flattened()), t2);
+            if l != r { Err(format!("poly ours {l:?} record {r:?}")) } else { Ok(()) }
         }
         (
-            Leaf::Poly {
-                on,
-                flags,
-                prim,
-                rgb,
-                uv,
-                vertex,
-                texture,
-            },
-            Leaf::Poly {
-                on: on2,
-                flags: f2,
-                prim: p2,
-                rgb: r2,
-                uv: u2,
-                vertex: v2,
-                texture: t2,
-            },
-        ) => {
-            let l = (
-                *on,
-                flags & F,
-                prim,
-                bits(rgb.as_flattened()),
-                bits(uv.as_flattened()),
-                bits(vertex.as_flattened()),
-                texture,
-            );
-            let r = (
-                *on2,
-                f2 & F,
-                p2,
-                bits(r2.as_flattened()),
-                bits(u2.as_flattened()),
-                bits(v2.as_flattened()),
-                t2,
-            );
-            if l != r {
-                Err(format!("poly ours {l:?} record {r:?}"))
-            } else {
-                Ok(())
-            }
-        }
-        (
-            Leaf::Str {
-                on,
-                flags,
-                num_chars,
-                font,
-                pos,
-                scale,
-                scale2,
-                off,
-                color,
-                centered,
-                right,
-                bright,
-                first_char,
-                charwidth,
-                text,
-                ..
-            },
+            Leaf::Str { on, flags, num_chars, font, pos, scale, scale2, off, color, centered, right, bright, first_char, charwidth, text, .. },
             Leaf::Str {
                 on: on2,
                 flags: f2,
@@ -166,30 +60,10 @@ fn same(a: &Leaf, b: &Leaf) -> Result<(), String> {
             }
             let l = format!(
                 "{:?}",
-                (
-                    (*on, flags & F, num_chars, font, pos, [scale, scale2], off, color),
-                    (
-                        centered,
-                        right,
-                        bright,
-                        first_char,
-                        charwidth.to_bits(),
-                        String::from_utf8_lossy(text)
-                    )
-                )
+                ((*on, flags & F, num_chars, font, pos, [scale, scale2], off, color), (centered, right, bright, first_char, charwidth.to_bits(), String::from_utf8_lossy(text)))
             );
-            let r = format!(
-                "{:?}",
-                (
-                    (*on2, f2 & F, n2, fo2, p2, [s2, ss2], o2, c2),
-                    (ce2, ri2, b2, fc2, cw2.to_bits(), String::from_utf8_lossy(t2))
-                )
-            );
-            if l != r {
-                Err(format!("string ours {l} record {r}"))
-            } else {
-                Ok(())
-            }
+            let r = format!("{:?}", ((*on2, f2 & F, n2, fo2, p2, [s2, ss2], o2, c2), (ce2, ri2, b2, fc2, cw2.to_bits(), String::from_utf8_lossy(t2))));
+            if l != r { Err(format!("string ours {l} record {r}")) } else { Ok(()) }
         }
         _ => Err(format!("kinds differ: ours {a:?} record {b:?}")),
     }
@@ -235,11 +109,7 @@ fn hud_record() {
         return;
     };
     let Ok(log) = gamez::runlog::read(format!("{dir}/run.log")) else {
-        assert_eq!(
-            std::env::var("SIM_ALLOW_SKIP").as_deref(),
-            Ok("1"),
-            "hud_record: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)"
-        );
+        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_record: no {dir}/run.log (SIM_ALLOW_SKIP=1 to skip)");
         println!("SKIP: no {dir}/run.log");
         return;
     };
@@ -249,12 +119,7 @@ fn hud_record() {
     println!("{dir}: {} sim frames, {} HUD frames", rec.frames.len(), hd.len());
     assert!(!hd.is_empty(), "no [hd] frames");
 
-    let game = disc
-        .entries()
-        .iter()
-        .map(|e| e.path.to_ascii_lowercase())
-        .find(|p| p.ends_with("/m51.zdb"))
-        .expect("m51.zdb");
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
@@ -287,36 +152,16 @@ fn hud_record() {
     let mut skipped = 0usize;
     let mut first_diff: Vec<String> = vec![];
     for f in &rec.frames[start..] {
-        let Some(m) = f.machine.iter().rev().flatten().next() else {
-            continue;
-        };
+        let Some(m) = f.machine.iter().rev().flatten().next() else { continue };
         let Some(k) = f.kit.iter().rev().flatten().next() else { continue };
         let mut changed = m.stance_changed;
-        hud.tick(
-            Owner {
-                desired_state: m.desired_state,
-                stance_changed: &mut changed,
-                kit: KitView::of_line(k, &wl, false),
-            },
-            f.dt,
-            &size,
-            &translate,
-        );
+        hud.tick(Owner { desired_state: m.desired_state, stance_changed: &mut changed, kit: KitView::of_line(k, &wl, false) }, f.dt, &size, &translate);
         // the negative control: the same HUD fed the kit's next item as the selected one
         let mut kn = k.clone();
         if kn.num_items > 0 {
             kn.selected = (kn.selected + 1).rem_euclid(kn.num_items);
         }
-        hud_neg.tick(
-            Owner {
-                desired_state: m.desired_state,
-                stance_changed: &mut changed,
-                kit: KitView::of_line(&kn, &wl, false),
-            },
-            f.dt,
-            &size,
-            &translate,
-        );
+        hud_neg.tick(Owner { desired_state: m.desired_state, stance_changed: &mut changed, kit: KitView::of_line(&kn, &wl, false) }, f.dt, &size, &translate);
         // the HUD's frame: `[hd] F` prints zVid.frameNumber at CPipe::KickOverlay, after RenderWorld,
         // one past the `[sim] F` number of the tick it shows (the HUD's Tick runs after the
         // scheduler's: a shot's count and the fade-in's clock agree only so)
@@ -359,11 +204,7 @@ fn hud_record() {
                 Leaf::Str { text, on: true, .. } => {
                     texts.insert(String::from_utf8_lossy(text).into_owned());
                 }
-                Leaf::Bitmap {
-                    texture: Some(t),
-                    on: true,
-                    ..
-                } => {
+                Leaf::Bitmap { texture: Some(t), on: true, .. } => {
                     texts.insert(t.clone());
                 }
                 _ => {}
@@ -374,41 +215,20 @@ fn hud_record() {
             let o = objs.as_ref().unwrap();
             let bad = o.iter().zip(&negl).enumerate().any(|(j, (ob, l))| {
                 let nth = o[..j].iter().filter(|x| *x == ob).count();
-                r.iter()
-                    .filter(|(x, _)| x == ob)
-                    .nth(nth)
-                    .is_some_and(|(_, rl)| same(l, rl).is_err())
+                r.iter().filter(|(x, _)| x == ob).nth(nth).is_some_and(|(_, rl)| same(l, rl).is_err())
             });
             neg_frames.1 += 1;
             neg_frames.0 += bad as usize;
         }
         if std::env::var_os("HUD_DEBUG").is_some() {
-            let st = r.iter().find_map(|(o, l)| match l {
-                Leaf::Str { text, color, .. } if *o == objs.as_ref().unwrap()[9] => {
-                    Some((String::from_utf8_lossy(text).into_owned(), color[3]))
-                }
-                _ => None,
-            });
-            let am = r.iter().find_map(|(_, l)| match l {
-                Leaf::Str { text, color, .. } if text.contains(&b'/') => Some(color[3]),
-                _ => None,
-            });
-            println!(
-                "dbg frame {} field {} dt {} ds {} sc {} rec {:?} ammo a {:?} ours fade {}",
-                f.frame_number, f.field, f.dt, m.desired_state, m.stance_changed, st, am, hud.fade_in
-            );
+            let st = r.iter().find_map(|(o, l)| match l { Leaf::Str { text, color, .. } if *o == objs.as_ref().unwrap()[9] => Some((String::from_utf8_lossy(text).into_owned(), color[3])), _ => None });
+            let am = r.iter().find_map(|(_, l)| match l { Leaf::Str { text, color, .. } if text.contains(&b'/') => Some(color[3]), _ => None });
+            println!("dbg frame {} field {} dt {} ds {} sc {} rec {:?} ammo a {:?} ours fade {}", f.frame_number, f.field, f.dt, m.desired_state, m.stance_changed, st, am, hud.fade_in);
         }
         for (o, l) in objs.as_ref().unwrap().iter().zip(&ours) {
             // the object's leaves in the record: a C2DBitmapPoly prints two (its triangles) under one object
             let recs: Vec<&Leaf> = r.iter().filter(|(x, _)| x == o).map(|(_, l)| l).collect();
-            let nth = objs
-                .as_ref()
-                .unwrap()
-                .iter()
-                .zip(&ours)
-                .take_while(|(_, y)| !std::ptr::eq(*y, l))
-                .filter(|(x, _)| *x == o)
-                .count();
+            let nth = objs.as_ref().unwrap().iter().zip(&ours).take_while(|(_, y)| !std::ptr::eq(*y, l)).filter(|(x, _)| *x == o).count();
             let Some(rl) = recs.get(nth) else {
                 differ += 1;
                 first_diff.push(format!("frame {}: object {o:x?} not drawn in the record", f.frame_number));
@@ -431,10 +251,7 @@ fn hud_record() {
         }
     }
     println!("the texts and textures drawn: {texts:?}");
-    println!(
-        "control (the kit's next item selected): {} of {} frames differ",
-        neg_frames.0, neg_frames.1
-    );
+    println!("control (the kit's next item selected): {} of {} frames differ", neg_frames.0, neg_frames.1);
     for d in &first_diff {
         println!("{d}");
     }

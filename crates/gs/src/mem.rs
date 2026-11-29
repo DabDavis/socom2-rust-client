@@ -386,17 +386,7 @@ impl LocalMem {
     /// out (`touch_n`) when the block changes, the new block listed into `blocks`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub fn put_row<const P: u32>(
-        &mut self,
-        bp: u32,
-        bw: u32,
-        x: i32,
-        y: i32,
-        n: i32,
-        val: impl Fn(i32) -> u32,
-        acc: &mut (u32, u32),
-        blocks: &mut Option<&mut Vec<u32>>,
-    ) -> bool {
+    pub fn put_row<const P: u32>(&mut self, bp: u32, bw: u32, x: i32, y: i32, n: i32, val: impl Fn(i32) -> u32, acc: &mut (u32, u32), blocks: &mut Option<&mut Vec<u32>>) -> bool {
         use psm::*;
         let (bwx, shift): (i32, u32) = match P {
             CT32 | Z32 => (8, 6),

@@ -18,7 +18,7 @@
 //! lists later: not modelled), a turret whose yaw joint or fire point was not found (its m_posW), and anything
 //! `Lists::update` refuses.
 
-use sim::tlist::{ENT_TYPE_SEAL, Ent, Lists};
+use sim::tlist::{Ent, Lists, ENT_TYPE_SEAL};
 
 /// CEntity's constructor's m_max_target_range_sq (ent_main.cpp: 5000 squared) -- every SEAL's.
 const SEAL_RANGE_SQ: f32 = 25_000_000.0;
@@ -145,10 +145,7 @@ pub(crate) fn ai_change_item(play: &mut crate::play::Play, b: usize) -> Result<(
     if play.player.zoom.state == 3 {
         return Err("ChooseWeapon's SetCurItemByIndex on a body in zoom state 3 (the night scope's branch): not written".into());
     }
-    play.player
-        .body
-        .set_cur_item(b as i32)
-        .map_err(|e| format!("ChooseWeapon's SetCurItemByIndex({b}): {e}"))
+    play.player.body.set_cur_item(b as i32).map_err(|e| format!("ChooseWeapon's SetCurItemByIndex({b}): {e}"))
 }
 
 /// The game's stream as a [`sim::airand::Rand`].
@@ -271,17 +268,11 @@ pub(crate) struct SealIn {
 
 impl Live {
     pub(crate) fn new(turrets: Vec<sim::hookups::TurretEnt>) -> Live {
-        let refused = turrets.iter().find(|t| t.pos.is_none()).map(|t| {
-            format!(
-                "the turret {}'s m_posW (its yaw joint or fire point not found)",
-                String::from_utf8_lossy(&t.name)
-            )
-        });
-        Live {
-            turrets,
-            refused,
-            ..Default::default()
-        }
+        let refused = turrets
+            .iter()
+            .find(|t| t.pos.is_none())
+            .map(|t| format!("the turret {}'s m_posW (its yaw joint or fire point not found)", String::from_utf8_lossy(&t.name)));
+        Live { turrets, refused, ..Default::default() }
     }
 
     /// (lane aibody5) Whether the AI at census `ai`'s target list (as the last update left it) holds the entity `id`
@@ -348,19 +339,12 @@ impl Live {
             self.seeded = true;
             if std::env::var("SN4_TRACE").is_ok() {
                 for e in &ents {
-                    eprintln!(
-                        "[sn4] E {} {} {} {} {} {:08x} {:?} {}",
-                        e.id, e.ty, e.upd as u8, e.inc as u8, e.alive as u8, e.team, e.pos, e.max_range_sq
-                    );
+                    eprintln!("[sn4] E {} {} {} {} {} {:08x} {:?} {}", e.id, e.ty, e.upd as u8, e.inc as u8, e.alive as u8, e.team, e.pos, e.max_range_sq);
                 }
             }
         }
         if self.prev.len() != ents.len() {
-            self.refused = Some(format!(
-                "the census changed size ({} entities, {} before): a SEAL made mid-run",
-                ents.len(),
-                self.prev.len()
-            ));
+            self.refused = Some(format!("the census changed size ({} entities, {} before): a SEAL made mid-run", ents.len(), self.prev.len()));
             return;
         }
         for e in &ents {
@@ -378,13 +362,7 @@ impl Live {
                 }] += 1;
                 self.frames += 1;
                 if std::env::var("SN4_TRACE").is_ok() && self.frames <= 40 {
-                    eprintln!(
-                        "[sn4] frame {}: {b:?} rr {} {} inc {}",
-                        self.frames,
-                        self.lists.rr_first,
-                        self.lists.rr_count,
-                        self.lists.inc.len()
-                    );
+                    eprintln!("[sn4] frame {}: {b:?} rr {} {} inc {}", self.frames, self.lists.rr_first, self.lists.rr_count, self.lists.inc.len());
                 }
             }
             Err(e) => self.refused = Some(format!("UpdateTargetList: {e}")),
@@ -480,12 +458,7 @@ impl Live {
                 Err(e) => return Err(e),
             };
             // a CTarget gone from the list (its removal drops its ray: seal_sensors.cpp's `if (d) d->Drop()`)
-            let gone: Vec<(usize, usize)> = self
-                .slots
-                .keys()
-                .filter(|k| k.0 == census && !last.iter().any(|(j, _)| *j == k.1))
-                .copied()
-                .collect();
+            let gone: Vec<(usize, usize)> = self.slots.keys().filter(|k| k.0 == census && !last.iter().any(|(j, _)| *j == k.1)).copied().collect();
             for k in gone {
                 if let Some(mut sl) = self.slots.remove(&k) {
                     self.pool.drop(&mut sl.ray);
@@ -582,11 +555,7 @@ impl Live {
         }
         // CSealCtrl::SensorTick over the list in its order: each perceivable target's threat (func_0060B7F0, its flags
         // before this frame's take: the best of those already seen is the target), then its registered ray taken
-        let list: Vec<sim::tlist::Tgt> = self
-            .last
-            .as_ref()
-            .and_then(|m| m.get(&self.seal_id(census)).cloned())
-            .unwrap_or_default();
+        let list: Vec<sim::tlist::Tgt> = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census)).cloned()).unwrap_or_default();
         let mut res = Ok(());
         let (mut best, mut seen_best) = (None, 0.0f32);
         // (lane aibody15) the sides' threats (m_targetThreat's goal): the enemies seen or heard (0x100, 0x400) and the
@@ -597,12 +566,7 @@ impl Live {
             let Some(j) = self.census_of(tg.id) else {
                 // a turret: SensorPerceivable's TurretSensed (its flags' bit 2 and not 0x10) -- not sensed, no worth
                 if self.turrets.get(tg.id as usize).is_some_and(|t| t.sensed) {
-                    threat_why.get_or_insert_with(|| {
-                        format!(
-                            "a sensed turret ({}) on the list: its worth (func_0060B7F0 on a turret) not written",
-                            tg.id
-                        )
-                    });
+                    threat_why.get_or_insert_with(|| format!("a sensed turret ({}) on the list: its worth (func_0060B7F0 on a turret) not written", tg.id));
                 }
                 continue;
             };
@@ -663,29 +627,12 @@ impl Live {
             };
             // m_invisible: the mission's filter's 0x2000 for the player, InitAiBrain's theMission+0x140 for a Navy AI (both 0
             // offline: false) -- the target's as the caller has it
-            let r = sim::rayframe::take(
-                &mut self.pool,
-                sl,
-                &|i| hits.get(i).cloned().flatten(),
-                mats,
-                &mut inp,
-                w,
-                c,
-                invisible(j),
-            );
+            let r = sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j));
             match r {
                 Ok(Some(Some(a))) => {
                     self.rays[2] += 1;
                     if std::env::var("AB_RAYS").is_ok() {
-                        eprintln!(
-                            "[ab] ray f{frame} {census}->{j}: d {:.0} left {} x {} vis {} seen {} age {}",
-                            d.sqrt(),
-                            a.left,
-                            a.x,
-                            a.vis,
-                            a.seen,
-                            a.age
-                        );
+                        eprintln!("[ab] ray f{frame} {census}->{j}: d {:.0} left {} x {} vis {} seen {} age {}", d.sqrt(), a.left, a.x, a.vis, a.seen, a.age);
                     }
                     let was = sl.flags & 0x200 != 0;
                     if a.seen {
@@ -770,10 +717,7 @@ impl Live {
             return Err("the AI's body (its kit) not made yet".into());
         }
         let r = (|| -> Result<bool, String> {
-            let a = *self
-                .attack
-                .get(&census)
-                .ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;
+            let a = *self.attack.get(&census).ok_or("SEAL_AI_PARAMS' trigger (its making's draws not given)")?;
             let play = i.body.take().ok_or("the AI's body (its kit)")?;
             let kit = &mut play.player.body.kit;
             let sp = sim::aifire::spray(i.navy, a.spray, kit.cur_item_has_ammo(), i.dt);
@@ -788,14 +732,10 @@ impl Live {
                 kit.set_cur_fire_mode(3);
                 kit.set_trigger(true);
                 let cx = play.setup.ctx();
-                let fired = play
-                    .player
-                    .ai_will_fire(&cx)
-                    .map_err(|e| format!("the spray's WillFireWeapon: {e}"))?;
+                let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("the spray's WillFireWeapon: {e}"))?;
                 if fired {
                     self.attack_counts_tail[2] += 1;
-                    self.attack_unapplied
-                        .insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
+                    self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
                 }
                 return Ok(fired);
             }
@@ -807,9 +747,7 @@ impl Live {
                 item: kit.cur().map(|w| w.id),
                 team_40000: false,
                 ws_one: false,
-                target: tg
-                    .valid
-                    .then(|| (tg.held(), sim::target::time_since_last_sighting(i.clock, tg.time_lost_sight))),
+                target: tg.valid.then(|| (tg.held(), sim::target::time_since_last_sighting(i.clock, tg.time_lost_sight))),
                 b: self.pool.attack_budget(),
             };
             match sim::aifire::attack_head(&hi, 0) {
@@ -847,9 +785,7 @@ impl Live {
         }
         t.roll(&mut G(&mut *i.rand));
         self.attack.get_mut(&census).unwrap().tr = t;
-        play.player
-            .ai_set_weapon_state(ws)
-            .map_err(|e| format!("func_00565B80's SetWeaponState({ws}): {e}"))?;
+        play.player.ai_set_weapon_state(ws).map_err(|e| format!("func_00565B80's SetWeaponState({ws}): {e}"))?;
         body_aim(play, None).map_err(|e| format!("func_00565B80's func_0060FA90(0): {e}"))?;
         play.player.body.kit.set_trigger(false);
         // (lane ai20) ClearGoal(GOAL_SHOOT) on the controller's carried goal
@@ -875,21 +811,11 @@ impl Live {
     /// constructor's clear, no mission command here sets it), the callout block (decided where it cannot run; where it
     /// could, refused: m_770 has SensorPreTick's callout for a writer, not live) and SetGoalDir(4)'s cone (refused: the
     /// controller's goals are not carried live, and a goal of a higher kind refuses the direction).
-    fn attack_gate(
-        &mut self,
-        census: usize,
-        i: &mut AttackIn,
-        play: &mut crate::play::Play,
-        states: &[(i32, Option<u32>)],
-        tg: sim::target::Tg,
-        may: bool,
-    ) -> Result<bool, String> {
+    fn attack_gate(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, states: &[(i32, Option<u32>)], tg: sim::target::Tg, may: bool) -> Result<bool, String> {
         let k = i.k.ok_or("the gate's tunings (OVL2) not read")?;
         let ctl = i.ctl.ok_or("the AI's controller")?;
         // (lane ai21) SetWeaponState(1) on the body (not in a turret)
-        play.player
-            .ai_set_weapon_state(1)
-            .map_err(|e| format!("AttackTick's SetWeaponState(1): {e}"))?;
+        play.player.ai_set_weapon_state(1).map_err(|e| format!("AttackTick's SetWeaponState(1): {e}"))?;
         let kit = &mut play.player.body.kit;
         let range = (tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2]).sqrt();
         let w = kit.cur().ok_or("the item in hand")?;
@@ -910,8 +836,7 @@ impl Live {
                 Some(b) if b as i32 != kit.selected => {
                     // (lane aibody17) the change: SetCurItemByIndex(best) on the body's kit, func_00565D30, SetTrigger(false)
                     ai_change_item(play, b)?;
-                    self.d30(census, play, tg, &mut *i.rand, i.navy)
-                        .map_err(|e| format!("ChooseWeapon's {e}"))?;
+                    self.d30(census, play, tg, &mut *i.rand, i.navy).map_err(|e| format!("ChooseWeapon's {e}"))?;
                     play.player.body.kit.set_trigger(false);
                     self.choose_counts[0] += 1;
                     self.choose_counts[2] += 1;
@@ -930,8 +855,7 @@ impl Live {
                 return Err(if i.navy {
                     "the item empty on a Navy SEAL: SetItemAmmo(item, 0, 30, 1) not written".into()
                 } else {
-                    "the item empty: the NOAMMO push (CAiSNoAmmo: func_006082E0's search of the mission's ammunition pickups -- not here)"
-                        .into()
+                    "the item empty: the NOAMMO push (CAiSNoAmmo: func_006082E0's search of the mission's ammunition pickups -- not here)".into()
                 });
             }
             // (lane aibody12) PushAiState(AI_STATE_RELOAD, 0) once CanPushAiState allows it, SetActive(true) -- the push
@@ -943,16 +867,11 @@ impl Live {
                 alive: true,
                 m14: (may as u32) << 1 | (held as u32) << 2,
                 stun: false,
-                script: ctl
-                    .script
-                    .as_ref()
-                    .map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
+                script: ctl.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
                 own_rec: None,
             };
             let top = st.top();
-            if sim::stack::can_push(sim::stack::RELOAD, 0, st, &pi, || {
-                sim::stack::own_can_push(top, sim::stack::RELOAD, pi.script)
-            })? {
+            if sim::stack::can_push(sim::stack::RELOAD, 0, st, &pi, || sim::stack::own_can_push(top, sim::stack::RELOAD, pi.script))? {
                 kit.set_trigger(false);
                 kit.set_trigger(false);
                 self.reload_pushes.push(census);
@@ -968,35 +887,15 @@ impl Live {
         let st = ctl.stack.as_ref().ok_or("the AI's state stack")?;
         let top = st.top();
         let script = ctl.script.as_ref().map(|s| (s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32));
-        let p = sim::ai::Group {
-            state: top,
-            bits,
-            aware: [ctl.aware.decay.value, 0.0],
-            ..Default::default()
-        };
-        let ai = sim::airand::AttackIn {
-            dt: i.dt,
-            b: true,
-            ss: 2,
-            navy: i.navy,
-            clock: i.clock,
-            tg,
-            ..Default::default()
-        };
+        let p = sim::ai::Group { state: top, bits, aware: [ctl.aware.decay.value, 0.0], ..Default::default() };
+        let ai = sim::airand::AttackIn { dt: i.dt, b: true, ss: 2, navy: i.navy, clock: i.clock, tg, ..Default::default() };
         let kinds: Vec<i32> = states.iter().map(|s| s.0).collect();
-        let gi = sim::airand::GateIn {
-            p: &p,
-            stack: &kinds,
-            script,
-            region6: {
-                let maps = i.maps.ok_or("the AI maps")?;
-                let pos = self.ins.get(census).ok_or("the AI not in the list")?.pos;
-                let l = maps
-                    .location(pos)
-                    .ok_or("the AI's map cell (m_mapLocValid) off the maps: its last not carried")?;
-                maps.maps().any(|m| m.regions.iter().any(|r| r.kind == 6 && r.contains(l)))
-            },
-        };
+        let gi = sim::airand::GateIn { p: &p, stack: &kinds, script, region6: {
+            let maps = i.maps.ok_or("the AI maps")?;
+            let pos = self.ins.get(census).ok_or("the AI not in the list")?.pos;
+            let l = maps.location(pos).ok_or("the AI's map cell (m_mapLocValid) off the maps: its last not carried")?;
+            maps.maps().any(|m| m.regions.iter().any(|r| r.kind == 6 && r.contains(l)))
+        } };
         // the gate's decision up to the dot (the dot itself refused below)
         let g = sim::airand::gate(&k, &ai, &gi, Default::default())?;
         if g.push != sim::airand::Push::None {
@@ -1011,20 +910,14 @@ impl Live {
                 alive: true,
                 m14: (may as u32) << 1 | (held as u32) << 2,
                 stun: false,
-                script: ctl
-                    .script
-                    .as_ref()
-                    .map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
+                script: ctl.script.as_ref().map(|s| (s.f.w.hold, s.f.w.mode, s.f.w.m60, ctl.aware.band() as i32)),
                 own_rec: None,
             };
             if sim::stack::can_push(kind, 0, st, &pi, || sim::stack::own_can_push(top, kind, pi.script))? {
                 // (lane ai22) PushAiState(TARGET, 0) / (lane ai24) PushAiState(PURSUE, 0): the push's own words on the
                 // controller after this pass (`Free::target_push` / `Free::pursue_push`); here the two signals'
                 // ClearGoal(GOAL_NONE) (SIGNAL_2 to the top, SIGNAL_0 to the new state) on the goal the cone writes next
-                let g = i
-                    .goal
-                    .as_deref_mut()
-                    .ok_or("the TARGET / PURSUE push's ClearGoal: the controller's goal not handed")?;
+                let g = i.goal.as_deref_mut().ok_or("the TARGET / PURSUE push's ClearGoal: the controller's goal not handed")?;
                 sim::goal::clear_goal(g, 0);
                 self.target_pushes.push((census, target));
                 self.attack_counts_gate_push += 1;
@@ -1042,12 +935,7 @@ impl Live {
         // m_770 the clock; func_00565110 (the grenade's choice and throw) when the chance comes up: refused
         let m770 = self.attack.get(&census).map(|a| a.m770).ok_or("the callout: the AI's m_770")?;
         let training = ctl.ai_params.map(|p| p.training);
-        let co = sim::airand::Callout {
-            m5c8: ctl.aware.m_5c8,
-            m770,
-            training: training.unwrap_or(0.0),
-            forced: false,
-        };
+        let co = sim::airand::Callout { m5c8: ctl.aware.m_5c8, m770, training: training.unwrap_or(0.0), forced: false };
         if let Some(c) = sim::airand::callout(&k, &ai, &co) {
             if let Some(p) = c {
                 let t = training.ok_or("the callout's chance: m_aiParams.training (InitAiBrain's merge) not read")?;
@@ -1066,11 +954,7 @@ impl Live {
         let above = ctl.goal_above4()?;
         let face = i.face.ok_or("SetGoalDir(4): the AI's facing (its node: the body not posed)")?;
         let g = i.goal.as_deref_mut().ok_or("SetGoalDir(4): the controller's goal not handed")?;
-        let dot = if above {
-            1.0
-        } else {
-            sim::goal::set_goal_dir(g, 4, Some(tg.vec), false, face)
-        };
+        let dot = if above { 1.0 } else { sim::goal::set_goal_dir(g, 4, Some(tg.vec), false, face) };
         self.attack_counts_gate[1] += 1;
         if dot < k.cone {
             play.player.body.kit.set_trigger(false);
@@ -1096,21 +980,10 @@ impl Live {
     /// m_maxfiremode, its m_ai_params' ends (GetWeaponEffectiveRange), func_0060A850 on the own target and its GetRange
     /// (sqrtf(m_distSq): the cache at m_dist, when set, holds that same root -- Update clears bit 0 whenever the vector
     /// changes), m_navyseal. m_6c0 (the count it sets: data_006501F0 / F8) has no reader in the decomp: listed, not carried.
-    fn d30(
-        &mut self,
-        census: usize,
-        play: &mut crate::play::Play,
-        tg: sim::target::Tg,
-        rand: &mut dyn FnMut() -> i32,
-        navy: bool,
-    ) -> Result<(), String> {
+    fn d30(&mut self, census: usize, play: &mut crate::play::Play, tg: sim::target::Tg, rand: &mut dyn FnMut() -> i32, navy: bool) -> Result<(), String> {
         let kit = &mut play.player.body.kit;
         let w = kit.cur().ok_or("func_00565D30: the item in hand")?;
-        let mode = kit
-            .fire_modes
-            .get(kit.selected.max(0) as usize)
-            .copied()
-            .ok_or("func_00565D30: the item's fire mode")?;
+        let mode = kit.fire_modes.get(kit.selected.max(0) as usize).copied().ok_or("func_00565D30: the item's fire mode")?;
         let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
         let c = sim::airand::D30Case {
             id: w.id_type as i32,
@@ -1124,11 +997,7 @@ impl Live {
             tflags: 0,
             navy,
         };
-        let mut tr = self
-            .attack
-            .get(&census)
-            .ok_or("func_00565D30: the AI's trigger words (m_734..m_748) not made")?
-            .tr;
+        let mut tr = self.attack.get(&census).ok_or("func_00565D30: the AI's trigger words (m_734..m_748) not made")?.tr;
         let choice = sim::airand::d30_case(&c, Default::default());
         let new_mode = match choice {
             sim::airand::D30Choice::None => None,
@@ -1144,16 +1013,12 @@ impl Live {
         };
         if let Some(m) = new_mode {
             kit.set_cur_fire_mode(m);
-            self.attack_unapplied
-                .insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
+            self.attack_unapplied.insert("func_00565D30's m_6c0 (no reader in the decomp)".into());
         }
         tr.roll(&mut G(&mut *rand));
         self.attack.get_mut(&census).unwrap().tr = tr;
         if std::env::var_os("AI26_TRACE").is_some() {
-            eprintln!(
-                "[ai26] {census} func_00565D30: {choice:?} mode {new_mode:?} -> m_744 {} m_748 {}",
-                tr.m744, tr.m748
-            );
+            eprintln!("[ai26] {census} func_00565D30: {choice:?} mode {new_mode:?} -> m_744 {} m_748 {}", tr.m744, tr.m748);
         }
         Ok(())
     }
@@ -1163,25 +1028,13 @@ impl Live {
     /// the change as AttackTick's (`ai_change_item`: SetCurItemByIndex), func_00565D30 on the own target as SetTarget
     /// just left it (its draws on `rand`, the pass's stream at the SetTarget: the caller runs this right after the
     /// ShareTarget that queued it), then SetTrigger(false).
-    pub(crate) fn navy_choose_run(
-        &mut self,
-        census: usize,
-        range: f32,
-        play: &mut crate::play::Play,
-        rand: &mut dyn FnMut() -> i32,
-    ) -> Result<(), String> {
+    pub(crate) fn navy_choose_run(&mut self, census: usize, range: f32, play: &mut crate::play::Play, rand: &mut dyn FnMut() -> i32) -> Result<(), String> {
         let kit = &mut play.player.body.kit;
         let mut items = Vec::with_capacity(kit.weapons.len());
         for (n, w) in kit.weapons.iter().enumerate() {
             items.push(match w {
                 Some(w) if !w.known => return Err(format!("ChooseWeapon: item {} not in the weapon list (its m_ai_params)", w.id)),
-                Some(w) => Some((
-                    w.id,
-                    w.max_fire_mode,
-                    w.ai_accuracy(range, false),
-                    kit.item_has_ammo(n),
-                    w.sound_radius,
-                )),
+                Some(w) => Some((w.id, w.max_fire_mode, w.ai_accuracy(range, false), kit.item_has_ammo(n), w.sound_radius)),
                 None => None,
             });
         }
@@ -1203,30 +1056,15 @@ impl Live {
         Ok(())
     }
 
-    fn attack_tail_live(
-        &mut self,
-        census: usize,
-        i: &mut AttackIn,
-        play: &mut crate::play::Play,
-        tg: sim::target::Tg,
-    ) -> Result<bool, String> {
+    fn attack_tail_live(&mut self, census: usize, i: &mut AttackIn, play: &mut crate::play::Play, tg: sim::target::Tg) -> Result<bool, String> {
         let kit = &play.player.body.kit;
-        let tc = self
-            .census_of(tg.ent)
-            .ok_or("the tail: the own target a turret (its GetTargetPosW)")?;
+        let tc = self.census_of(tg.ent).ok_or("the tail: the own target a turret (its GetTargetPosW)")?;
         let spot = i.spot.as_mut().ok_or("the tail: the bodies' spots not handed")?;
         let (tp, tv, tstate) = spot(tc).map_err(|e| format!("the tail: the target's GetTargetPosW / m_velW: {e}"))?;
         let (from, fv, stance) = spot(census).map_err(|e| format!("the tail: the AI's GetTargetPosW / m_velW: {e}"))?;
         let w = kit.cur().ok_or("the tail: the item in hand")?;
-        let mode = kit
-            .fire_modes
-            .get(kit.selected.max(0) as usize)
-            .copied()
-            .ok_or("the tail: the item's fire mode")?;
-        let muzzle = i
-            .muzzle
-            .and_then(|m| m(w.id))
-            .ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
+        let mode = kit.fire_modes.get(kit.selected.max(0) as usize).copied().ok_or("the tail: the item's fire mode")?;
+        let muzzle = i.muzzle.and_then(|m| m(w.id)).ok_or("the tail: the item's muzzle velocity (ZWEAPON)")?;
         let a = self.attack.get_mut(&census).ok_or("the tail: the AI's trigger words")?;
         let (mut fire, mut tr) = (a.fire, a.tr);
         let m70c_now = a.dicipline.value;
@@ -1274,17 +1112,7 @@ impl Live {
         });
         let shooter = self.ins.get(census).map(|s| s.pos).ok_or("the tail: the AI not in the list")?;
         let target_pos = tg.valid.then_some(tg.pos);
-        let ti = sim::aifire::TailIn {
-            dt: i.dt,
-            target_pos: tp,
-            target_vel: tv,
-            item: w.id,
-            fire_mode: mode,
-            from,
-            from_vel: fv,
-            muzzle,
-            spread,
-        };
+        let ti = sim::aifire::TailIn { dt: i.dt, target_pos: tp, target_vel: tv, item: w.id, fire_mode: mode, from, from_vel: fv, muzzle, spread };
         let rand = &mut *i.rand;
         let mut roll = |t: &mut sim::airand::Trigger| t.roll(&mut G(&mut *rand));
         let dt = i.dt;
@@ -1306,14 +1134,7 @@ impl Live {
                 } else {
                     true
                 };
-                let mut ri = sim::aifire::ReadyIn {
-                    facing_dot: 1.0,
-                    can_fire: cf,
-                    line_of_fire: lf,
-                    aim_set: false,
-                    aim_dot: 0.0,
-                    weapon_state: 0,
-                };
+                let mut ri = sim::aifire::ReadyIn { facing_dot: 1.0, can_fire: cf, line_of_fire: lf, aim_set: false, aim_dot: 0.0, weapon_state: 0 };
                 if cf && (p.flags & 0x800000 == 0 || lf) {
                     if p.flags & 0x100000 != 0 {
                         return Err("FireWhenReady's aim in the SEAL's frame (flag 0x100000: func_0060F9F0) not live".into());
@@ -1321,9 +1142,7 @@ impl Live {
                     if p.flags & 0x400000 != 0 {
                         ri.aim_set = body_aim(play, Some(p.aim_point_w)).map_err(|e| format!("FireWhenReady's func_0060FA90: {e}"))?;
                         if ri.aim_set && p.flags & 0x1000000 != 0 {
-                            play.player
-                                .ai_set_weapon_state(1)
-                                .map_err(|e| format!("FireWhenReady's SetWeaponState(1): {e}"))?;
+                            play.player.ai_set_weapon_state(1).map_err(|e| format!("FireWhenReady's SetWeaponState(1): {e}"))?;
                             ri.aim_dot = play.player.aim.dot();
                             ri.weapon_state = play.player.weapon_state().ok_or("FireWhenReady: the body's weapon-up not made")?;
                         }
@@ -1355,17 +1174,13 @@ impl Live {
         }
         // WillFireWeapon (AttackTick's return): the body's kit with its weapon-up's Weight and CanFire
         let cx = play.setup.ctx();
-        let fired = play
-            .player
-            .ai_will_fire(&cx)
-            .map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
+        let fired = play.player.ai_will_fire(&cx).map_err(|e| format!("AttackTick's WillFireWeapon: {e}"))?;
         if fired {
             // PlayAiSound(66) under Bit16OnlyT (an enemy's m_aibit16/17: 0 -- none); m_dicipline multiplied, m_5c0
             let k = i.k.ok_or("the shot's m_dicipline: the gate's tunings (OVL2) not read")?;
             self.attack.get_mut(&census).unwrap().dicipline.value *= k.dicipline_shot;
             self.attack_counts_tail[2] += 1;
-            self.attack_unapplied
-                .insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
+            self.attack_unapplied.insert("AttackTick's shot: m_5c0 (the shot's time) not carried".into());
         }
         Ok(fired)
     }
@@ -1377,26 +1192,10 @@ impl Live {
     /// refused (that AI's AttackTick stops), m_770 the clock. Runs for an AI whose AttackTick stopped too (the game's
     /// SensorPreTick does).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sense_callout(
-        &mut self,
-        census: usize,
-        navy: bool,
-        clock: f32,
-        training: Option<f32>,
-        k: &sim::airand::SensorConsts,
-        rand: &mut dyn FnMut() -> i32,
-        gk: Option<&sim::airand::GrenadeConsts>,
-        kit: Option<&sim::kit::Kit>,
-        top: Option<i32>,
-        hit: Option<bool>,
-    ) -> Result<(), String> {
-        let Some(m770) = self.attack.get(&census).map(|a| a.m770) else {
-            return Ok(());
-        };
+    pub(crate) fn sense_callout(&mut self, census: usize, navy: bool, clock: f32, training: Option<f32>, k: &sim::airand::SensorConsts, rand: &mut dyn FnMut() -> i32, gk: Option<&sim::airand::GrenadeConsts>, kit: Option<&sim::kit::Kit>, top: Option<i32>, hit: Option<bool>) -> Result<(), String> {
+        let Some(m770) = self.attack.get(&census).map(|a| a.m770) else { return Ok(()) };
         let tg = self.own_tg(census);
-        let Some(c) = sim::airand::sensor_callout(k, navy, clock, m770, training.unwrap_or(0.0), false, &tg) else {
-            return Ok(());
-        };
+        let Some(c) = sim::airand::sensor_callout(k, navy, clock, m770, training.unwrap_or(0.0), false, &tg) else { return Ok(()) };
         if c.is_some() {
             let t = training.ok_or("SensorPreTick's callout: m_aiParams.training (InitAiBrain's merge) not read")?;
             if sim::airand::chance(k.callout_chance * t, &mut G(rand)) {
@@ -1420,17 +1219,7 @@ impl Live {
     /// m_40c InitAiBrain's 0 until a round hits it (OnWeaponHit: refused then), the own target's team and m_distSq,
     /// the player's m_noshoot the constructor's clear, HasGrenadeRounds on the AI's kit.
     #[allow(clippy::too_many_arguments)]
-    fn grenade_choice(
-        &self,
-        census: usize,
-        gk: &sim::airand::GrenadeConsts,
-        wait: f32,
-        clock: f32,
-        m770: f32,
-        top: Option<i32>,
-        hit: Option<bool>,
-        kit: &sim::kit::Kit,
-    ) -> Result<bool, String> {
+    fn grenade_choice(&self, census: usize, gk: &sim::airand::GrenadeConsts, wait: f32, clock: f32, m770: f32, top: Option<i32>, hit: Option<bool>, kit: &sim::kit::Kit) -> Result<bool, String> {
         match hit {
             None => return Err("func_00572190: m_40c (OnWeaponHit's) -- the rounds' hits not known".into()),
             Some(true) => return Err("func_00572190: m_40c -- the AI was hit by a round (OnWeaponHit's time not carried)".into()),
@@ -1438,25 +1227,10 @@ impl Live {
         }
         let tg = self.own_tg(census);
         let me = self.ins.get(census).ok_or("func_00565110: the AI not in the list")?;
-        let t = self
-            .census_of(tg.ent)
-            .and_then(|c| self.ins.get(c))
-            .ok_or("func_00565110: the own target's entity")?;
+        let t = self.census_of(tg.ent).and_then(|c| self.ins.get(c)).ok_or("func_00565110: the own target's entity")?;
         let navy = me.team & 2 != 0;
         let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
-        let r = sim::airand::grenade_choice(
-            gk,
-            wait,
-            clock,
-            m770,
-            0.0,
-            top,
-            navy,
-            t.team & me.team != 0,
-            false,
-            dist_sq,
-            &|item| u8::try_from(item).is_ok_and(|id| kit.has_rounds(id, 1)),
-        );
+        let r = sim::airand::grenade_choice(gk, wait, clock, m770, 0.0, top, navy, t.team & me.team != 0, false, dist_sq, &|item| u8::try_from(item).is_ok_and(|id| kit.has_rounds(id, 1)));
         if std::env::var_os("AI26_TRACE").is_some() {
             eprintln!("[ai26] {census} func_00565110 at {clock}: d^2 {dist_sq} -> {r:?}");
         }
@@ -1473,11 +1247,7 @@ impl Live {
     }
 
     pub(crate) fn valid(&self, ent: u32) -> bool {
-        ent != 0
-            && self
-                .census_of(ent)
-                .and_then(|c| self.ins.get(c))
-                .is_some_and(|s| s.alive && !s.asleep)
+        ent != 0 && self.census_of(ent).and_then(|c| self.ins.get(c)).is_some_and(|s| s.alive && !s.asleep)
     }
 
     /// The own target as a line's `tg` group (the react test's and `current`'s reads).
@@ -1524,16 +1294,7 @@ impl Live {
         let tid = self.seal_id(j);
         let sl = self.slots.get(&(census, j)).copied().unwrap_or_default();
         let tg = self.own_tg(census);
-        let r = sim::airand::ReactIn {
-            ent: tid,
-            visible,
-            flags: sl.flags,
-            dist_sq: d,
-            aware: side.aware.band() as i32,
-            navy: side.navy,
-            clock: side.clock,
-            tg,
-        };
+        let r = sim::airand::ReactIn { ent: tid, visible, flags: sl.flags, dist_sq: d, aware: side.aware.band() as i32, navy: side.navy, clock: side.clock, tg };
         // the 0x400 mark's reads: a first sighting of a SEAL not already marked -- near, its AI's RUSH state; far, its
         // weapon state
         let (mut rushing, mut weapon_state) = (false, 0);
@@ -1572,10 +1333,7 @@ impl Live {
             u.entry(census).or_default().insert(w.to_string());
         };
         if matches!(o.react, Some(sim::airand::React::Callout)) || drew == Some(true) {
-            note(
-                &mut self.unapplied,
-                "func_00605770: sound 70 and, standing, the order anim (func_00571010)",
-            );
+            note(&mut self.unapplied, "func_00605770: sound 70 and, standing, the order anim (func_00571010)");
         }
         if o.callout.is_some() {
             // EnemyCallout(target, player or 0) (lane aibody8: applied) -- the squad's m_UnitsSeenBy bit; the first for the
@@ -1601,12 +1359,7 @@ impl Live {
         }
         let flags = o.flags;
         if o.own_update {
-            let vec = self
-                .last
-                .as_ref()
-                .and_then(|m| m.get(&self.seal_id(census)))
-                .and_then(|l| l.iter().find(|t| t.id == tid))
-                .map_or([0.0; 3], |t| t.vec);
+            let vec = self.last.as_ref().and_then(|m| m.get(&self.seal_id(census))).and_then(|l| l.iter().find(|t| t.id == tid)).map_or([0.0; 3], |t| t.vec);
             let own = self.own.entry(census).or_default();
             own.aim.set(Some((tid, flags)));
             // (lane ai25) the copy takes the entry's flags before the aim bit is put back (func_0060A6A0's order)
@@ -1618,18 +1371,7 @@ impl Live {
             self.slots.entry((census, j)).or_default().apply(&o);
         }
         if let Some((band, time)) = o.aware {
-            side.aware
-                .set_band(
-                    sim::aware::Who {
-                        asleep15: false,
-                        alive: true,
-                    },
-                    band,
-                    time,
-                    side.navy,
-                    side.delay,
-                )
-                .map_err(|e| e.to_string())?;
+            side.aware.set_band(sim::aware::Who { asleep15: false, alive: true }, band, time, side.navy, side.delay).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -1666,13 +1408,8 @@ impl Live {
             Some(sim::stack::HOLD) => return Err("EnemyCallout's func_00559000: a HOLD on top (its flag 0x80 not kept)".into()),
             Some(_) => {}
         }
-        self.unapplied
-            .entry(census)
-            .or_default()
-            .insert("EnemyCallout's sighting sound (PlayAt's queue)".into());
-        let pos = (side.body)(census)
-            .ok_or("EnemyCallout's voice: the caller's m_posW (its body not posed)")?
-            .0;
+        self.unapplied.entry(census).or_default().insert("EnemyCallout's sighting sound (PlayAt's queue)".into());
+        let pos = (side.body)(census).ok_or("EnemyCallout's voice: the caller's m_posW (its body not posed)")?.0;
         let last = self.voice_time.get(&census).copied().unwrap_or(0.0);
         if side.clock - last > 0.0 {
             self.voice_time.insert(census, side.clock);
@@ -1696,29 +1433,15 @@ impl Live {
             if s.player || sim::aitask::sp_unit_of(s.team) != unit {
                 continue;
             }
-            let list = self
-                .last
-                .as_ref()
-                .and_then(|l| l.get(&self.seal_id(m)))
-                .ok_or_else(|| format!("ShareTarget: census {m}'s target list not known"))?;
-            let Some(vec) = list.iter().find(|t| t.id == tid).map(|t| t.vec) else {
-                continue;
-            };
-            let f = if m == caller {
-                flags | 0x100
-            } else {
-                self.slots.get(&(m, j)).map_or(0, |x| x.flags) | 0x100
-            };
+            let list = self.last.as_ref().and_then(|l| l.get(&self.seal_id(m))).ok_or_else(|| format!("ShareTarget: census {m}'s target list not known"))?;
+            let Some(vec) = list.iter().find(|t| t.id == tid).map(|t| t.vec) else { continue };
+            let f = if m == caller { flags | 0x100 } else { self.slots.get(&(m, j)).map_or(0, |x| x.flags) | 0x100 };
             if m != caller {
                 self.slots.entry((m, j)).or_default().flags = f;
             }
             let tg = self.own_tg(m);
             if tg.ent != tid {
-                let lost = if tg.valid {
-                    !tg.held() && sim::target::time_since_last_sighting(clock, tg.time_lost_sight) > 3.0
-                } else {
-                    true
-                };
+                let lost = if tg.valid { !tg.held() && sim::target::time_since_last_sighting(clock, tg.time_lost_sight) > 3.0 } else { true };
                 if lost {
                     self.set_target_flags(m, j, vec, f, clock)?;
                 }
@@ -1727,9 +1450,7 @@ impl Live {
                 let (_, put) = own.aim.set(Some((tid, f)));
                 let put = put.unwrap_or(f);
                 if m == caller && put & 0x800 != f & 0x800 {
-                    return Err(
-                        "ShareTarget's refresh of the caller's own target put a different 0x800 on its entry mid-OnSetTargetVisible".into(),
-                    );
+                    return Err("ShareTarget's refresh of the caller's own target put a different 0x800 on its entry mid-OnSetTargetVisible".into());
                 }
                 let changed = sim::target::copy_target(&mut own.t, Some((tid, vec, f)), tpos, clock);
                 sim::target::set_target(&mut own.t, changed, true, tpos, clock);
@@ -1767,18 +1488,8 @@ impl Live {
         let tid = self.seal_id(j);
         let navy = self.ins.get(census).is_some_and(|s| s.team & 2 != 0);
         let range = if navy {
-            let list = self
-                .last
-                .as_ref()
-                .and_then(|l| l.get(&self.seal_id(census)))
-                .ok_or("a Navy SEAL's SetTarget: its target list not known (GetRange)")?;
-            Some(
-                list.iter()
-                    .find(|t| t.id == tid)
-                    .ok_or("a Navy SEAL's SetTarget: the target not on its list (GetRange)")?
-                    .dist_sq
-                    .sqrt(),
-            )
+            let list = self.last.as_ref().and_then(|l| l.get(&self.seal_id(census))).ok_or("a Navy SEAL's SetTarget: its target list not known (GetRange)")?;
+            Some(list.iter().find(|t| t.id == tid).ok_or("a Navy SEAL's SetTarget: the target not on its list (GetRange)")?.dist_sq.sqrt())
         } else {
             None
         };
@@ -1794,10 +1505,7 @@ impl Live {
             self.navy_choose.push((census, r));
             self.navy_set.push((census, j));
         } else if self.ins.get(j).is_some_and(|s| s.team & 2 != 0) {
-            self.unapplied
-                .entry(census)
-                .or_default()
-                .insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
+            self.unapplied.entry(census).or_default().insert("SetTarget: the target's squad's sound 63 (data_0066B008's once)".into());
         }
         Ok(())
     }
@@ -1829,18 +1537,11 @@ pub(crate) fn notify_units(unit: u32) -> Vec<u32> {
 /// (lane ai24) SetSprayTimer(t) on a follower: SetWeaponState(1), SetAimDirR(unit -z, false) on its body (the
 /// controller's mode-2 / item / fire-mode tests the caller's), the timer on its attack words.
 pub(crate) fn spray_timer(l: &mut Live, census: usize, play: &mut crate::play::Play, t: f32) -> Result<(), String> {
-    play.player
-        .ai_set_weapon_state(1)
-        .map_err(|e| format!("SetSprayTimer's SetWeaponState(1): {e}"))?;
+    play.player.ai_set_weapon_state(1).map_err(|e| format!("SetSprayTimer's SetWeaponState(1): {e}"))?;
     let cx = play.setup.ctx();
     let st = play.setup.statics(&cx);
-    play.player
-        .ai_aim_dir_r(&st, &mut play.vu0, [0.0, 0.0, -1.0], false)
-        .map_err(|e| format!("SetSprayTimer's SetAimDirR: {e}"))?;
-    l.attack
-        .get_mut(&census)
-        .ok_or("SetSprayTimer: the AI's attack words (m_spraytimer) not made")?
-        .spray = t;
+    play.player.ai_aim_dir_r(&st, &mut play.vu0, [0.0, 0.0, -1.0], false).map_err(|e| format!("SetSprayTimer's SetAimDirR: {e}"))?;
+    l.attack.get_mut(&census).ok_or("SetSprayTimer: the AI's attack words (m_spraytimer) not made")?.spray = t;
     Ok(())
 }
 
@@ -1857,20 +1558,8 @@ impl Live {
     /// (`m_target.ModifyAimDir(v, m_fire.m_spread)`: the own target's range, m_40 / m_44 and its noise -- held by
     /// aifire_record), turned back by m_quat. Returns each projectile's (from, world direction); `n44` the
     /// constructor's count, `draw` the game's stream.
-    pub(crate) fn ai_rounds(
-        &mut self,
-        census: usize,
-        play: &mut crate::play::Play,
-        n: u32,
-        n44: i32,
-        draw: &mut dyn FnMut() -> i32,
-    ) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
-        let spread = self
-            .attack
-            .get(&census)
-            .ok_or("the AI's fire parameters (m_fire) not carried")?
-            .fire
-            .spread;
+    pub(crate) fn ai_rounds(&mut self, census: usize, play: &mut crate::play::Play, n: u32, n44: i32, draw: &mut dyn FnMut() -> i32) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+        let spread = self.attack.get(&census).ok_or("the AI's fire parameters (m_fire) not carried")?.fire.spread;
         let tg = self.own_tg(census);
         let own = self.own.entry(census).or_default();
         let p = &play.player;
@@ -1882,14 +1571,7 @@ impl Live {
         let quat = sim::body::Quat(p.quat.0);
         let src = sim::aifire::dir_src(a.point_valid, a.dot(), p.body.stack.state as u32, a.point, a.dir, false).map_err(str::to_string)?;
         let dist_sq = tg.vec[0] * tg.vec[0] + tg.vec[1] * tg.vec[1] + tg.vec[2] * tg.vec[2];
-        let mut t = sim::aifire::AimTarget {
-            dist_sq,
-            dist: 0.0,
-            flags: 0,
-            n40: own.n40.unwrap_or(n44),
-            n44,
-            noise: own.noise,
-        };
+        let mut t = sim::aifire::AimTarget { dist_sq, dist: 0.0, flags: 0, n40: own.n40.unwrap_or(n44), n44, noise: own.noise };
         let mut out = vec![];
         for _ in 0..n {
             let (_, w) = sim::aifire::fire_dir(&mut play.vu0, &quat, src, from, &mut t, spread, draw).map_err(str::to_string)?;
@@ -1923,13 +1605,7 @@ impl Live {
         self.player.sum_read = self.player.sum;
         let list: Vec<sim::tlist::Tgt> = self.lists.list(self.seal_id(me)).to_vec();
         self.player.snap = self.player.cone.map(|c| {
-            (
-                c,
-                list.iter()
-                    .filter_map(|t| self.census_of(t.id))
-                    .map(|j| (j, self.slots.get(&(me, j)).map_or(0.0, |s| s.vis)))
-                    .collect(),
-            )
+            (c, list.iter().filter_map(|t| self.census_of(t.id)).map(|j| (j, self.slots.get(&(me, j)).map_or(0.0, |s| s.vis))).collect())
         });
         let r: Result<(), String> = (|| {
             if let Some(r) = &self.refused {
@@ -2026,16 +1702,7 @@ impl Live {
             let hits = &self.hits;
             let sl = self.slots.get_mut(&k).unwrap();
             let mut inp = |a: [f32; 3], b: [f32; 3]| inputs(j, d, a, b);
-            match sim::rayframe::take(
-                &mut self.pool,
-                sl,
-                &|i| hits.get(i).cloned().flatten(),
-                mats,
-                &mut inp,
-                w,
-                c,
-                invisible(j),
-            ) {
+            match sim::rayframe::take(&mut self.pool, sl, &|i| hits.get(i).cloned().flatten(), mats, &mut inp, w, c, invisible(j)) {
                 Ok(Some(Some(a))) => {
                     self.player.counts[2] += 1;
                     if !friendly {

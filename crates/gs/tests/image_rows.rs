@@ -22,26 +22,14 @@ fn image_by_rows_is_image_by_pixels() {
         let psm = psms[(r() % psms.len() as u64) as usize];
         let dbp = r() % 0x4000;
         let dbw = 1 + r() % 32;
-        let (dx, dy) = if case % 4 == 0 {
-            (2040 + r() % 8, 2040 + r() % 8)
-        } else {
-            (r() % 2048, r() % 2048)
-        };
-        let (w, h) = if case % 3 == 0 {
-            (1 + r() % 300, 1 + r() % 40)
-        } else {
-            (8 << (r() % 4), 8 << (r() % 3))
-        };
+        let (dx, dy) = if case % 4 == 0 { (2040 + r() % 8, 2040 + r() % 8) } else { (r() % 2048, r() % 2048) };
+        let (w, h) = if case % 3 == 0 { (1 + r() % 300, 1 + r() % 40) } else { (8 << (r() % 4), 8 << (r() % 3)) };
         let bitbltbuf = dbp << 32 | dbw << 48 | psm << 56;
         let words: Vec<u32> = (0..((w * h * 32).div_ceil(32) as usize + 8) & !3).map(|_| r() as u32).collect();
         let reps = if case % 5 == 0 { 2 } else { 1 };
         let watch: Vec<u32> = (0..4).map(|_| (r() % 16384) as u32).collect();
         let drawing = case % 7 == 0;
-        let start = if case % 6 == 0 {
-            Some(((r() % w) as i32, (r() % h) as i32))
-        } else {
-            None
-        };
+        let start = if case % 6 == 0 { Some(((r() % w) as i32, (r() % h) as i32)) } else { None };
         for _ in 0..reps {
             for g in [&mut a, &mut b] {
                 g.regs.bitbltbuf = bitbltbuf;
@@ -60,11 +48,7 @@ fn image_by_rows_is_image_by_pixels() {
             }
             let mut at = 0;
             while at < words.len() {
-                let n = if case % 2 == 0 {
-                    words.len() - at
-                } else {
-                    ((1 + r() % 64) as usize * 4).min(words.len() - at)
-                };
+                let n = if case % 2 == 0 { words.len() - at } else { ((1 + r() % 64) as usize * 4).min(words.len() - at) };
                 let piece = &words[at..at + n];
                 a.image(piece);
                 SLOW_IMAGE.store(true, Ordering::Relaxed);
@@ -74,10 +58,7 @@ fn image_by_rows_is_image_by_pixels() {
                 pieces += 1;
                 assert!(a.trx == b.trx, "case {case}: the transfer's state {:?} / {:?}", a.trx, b.trx);
                 assert!(a.mem.bytes == b.mem.bytes, "case {case} (psm {psm:x} {w}x{h} at {dx},{dy}): memory");
-                assert!(
-                    a.mem.blkgen == b.mem.blkgen && a.mem.trx_gen == b.mem.trx_gen,
-                    "case {case}: generations"
-                );
+                assert!(a.mem.blkgen == b.mem.blkgen && a.mem.trx_gen == b.mem.trx_gen, "case {case}: generations");
                 assert!(
                     (a.mem.trx_epoch, a.mem.fb_epoch, a.mem.watch_epoch) == (b.mem.trx_epoch, b.mem.fb_epoch, b.mem.watch_epoch),
                     "case {case}: counters"
@@ -128,14 +109,8 @@ fn wr_row_is_wr_by_pixels() {
             }
         }
         assert!(a.bytes == b.bytes, "case {case}: memory (psm {psm:x})");
-        assert!(
-            a.blkgen == b.blkgen && a.trx_gen == b.trx_gen && a.drawn == b.drawn,
-            "case {case}: generations"
-        );
-        assert!(
-            (a.trx_epoch, a.fb_epoch, a.watch_epoch) == (b.trx_epoch, b.fb_epoch, b.watch_epoch),
-            "case {case}: counters"
-        );
+        assert!(a.blkgen == b.blkgen && a.trx_gen == b.trx_gen && a.drawn == b.drawn, "case {case}: generations");
+        assert!((a.trx_epoch, a.fb_epoch, a.watch_epoch) == (b.trx_epoch, b.fb_epoch, b.watch_epoch), "case {case}: counters");
     }
     assert!(taken > 2500, "wr_row took {taken}");
 }

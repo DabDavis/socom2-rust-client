@@ -31,12 +31,7 @@ mod btn {
 /// (lane pplayer10) The options as the image holds them (`sim::play::IMAGE_OPTIONS`' pitch factor;
 /// `_AutoAim` on, the game's default -- every record's Ac line's `aa 1`; help and rumble the image's
 /// defaults, read by nothing here).
-const IMAGE_OPTS: sim::pause::Options = sim::pause::Options {
-    pitch_factor: sim::play::IMAGE_OPTIONS.0,
-    auto_aim: true,
-    help: true,
-    rumble: true,
-};
+const IMAGE_OPTS: sim::pause::Options = sim::pause::Options { pitch_factor: sim::play::IMAGE_OPTIONS.0, auto_aim: true, help: true, rumble: true };
 
 /// (lane pplayer19) `--pad-rec`'s frame being played (the debug prints' key).
 pub static PADREC_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -163,11 +158,7 @@ pub struct Play {
 pub fn default_seed() -> std::path::PathBuf {
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let k = home.join(".cache/socom-sim/s20-weapon-4");
-    if gamez::runlog::exists(k.join("run.log")) {
-        k
-    } else {
-        home.join(".cache/socom-sim/s8-walk-1")
-    }
+    if gamez::runlog::exists(k.join("run.log")) { k } else { home.join(".cache/socom-sim/s8-walk-1") }
 }
 
 pub fn read_seed(dir: &std::path::Path) -> Result<sim::record::Record, String> {
@@ -182,12 +173,7 @@ pub fn read_seed(dir: &std::path::Path) -> Result<sim::record::Record, String> {
             break;
         }
         let l = String::from_utf8_lossy(&buf);
-        if l.starts_with("[sim] F ")
-            && l.split_ascii_whitespace()
-                .nth(2)
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n > 400)
-        {
+        if l.starts_with("[sim] F ") && l.split_ascii_whitespace().nth(2).and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 400) {
             break;
         }
         text.push_str(&l);
@@ -217,12 +203,7 @@ impl Pad {
         };
         // (lane pplayer18) F / V the right stick's y (the pitch: controller.rdr's look axis, raw[3] -- the keyboard had none,
         // so a window run's rounds went into the ground): F the stick up (0), V down (255)
-        let mut raw = [
-            axis(held(K::KeyA), held(K::KeyD)),
-            axis(held(K::KeyW), held(K::KeyS)),
-            axis(held(K::KeyQ), held(K::KeyE)),
-            axis(held(K::KeyF), held(K::KeyV)),
-        ];
+        let mut raw = [axis(held(K::KeyA), held(K::KeyD)), axis(held(K::KeyW), held(K::KeyS)), axis(held(K::KeyQ), held(K::KeyE)), axis(held(K::KeyF), held(K::KeyV))];
         let (light, hard) = (held(K::KeyC), held(K::KeyZ));
         d[btn::TRIANGLE] = light || hard;
         d[btn::R1] = held(K::Space);
@@ -267,12 +248,7 @@ impl Play {
         let first = rec
             .frames
             .iter()
-            .position(|f| {
-                f.phases[0]
-                    .as_ref()
-                    .is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true))
-                    && f.machine[0].is_some()
-            })
+            .position(|f| f.phases[0].as_ref().is_some_and(|a| a.stance.is_some() && a.do_post_tick == Some(true)) && f.machine[0].is_some())
             .ok_or("the seed record has no ticked frame")?;
         let cx = setup.ctx();
         let st = setup.statics(&cx);
@@ -281,14 +257,7 @@ impl Play {
             Some((pos, quat, first_y)) => {
                 let s = Player::start(rec, &st, gear, pos, quat, first_y).ok_or("the start frame lacks a group")?;
                 if s.moved {
-                    eprintln!(
-                        "[play] the start moved from the template record's place: the height {} the ground's normal, flags and region the record's (a stand-in)",
-                        if first_y.is_some() {
-                            "the first tick's (sim::world::first_tick_y);"
-                        } else {
-                            "the template's rise over the cell (no first-tick height);"
-                        }
-                    );
+                    eprintln!("[play] the start moved from the template record's place: the height {} the ground's normal, flags and region the record's (a stand-in)", if first_y.is_some() { "the first tick's (sim::world::first_tick_y);" } else { "the template's rise over the cell (no first-tick height);" });
                 }
                 s.player
             }
@@ -296,71 +265,12 @@ impl Play {
         };
         drop(st);
         drop(cx);
-        Ok(Play {
-            frame0: rec.frames[first].frame_number,
-            target_sum_live: None,
-            target_sum_said: false,
-            setup,
-            player,
-            child,
-            ai_drive: None,
-            ai_stopped: false,
-            ai_lod: None,
-            prev: [false; 16],
-            acc: 0.0,
-            ticks: 0,
-            foot: [None, None],
-            refused: None,
-            tick_dt: None,
-            cam_yaw: None,
-            vu0,
-            cam,
-            last_cam: None,
-            cast_refused: None,
-            casts: 0,
-            reticle: None,
-            pause: sim::pause::Pause::new(None),
-            pause_draw: Default::default(),
-            opts: IMAGE_OPTS,
-            cam_controlled: true,
-            popups: None,
-            ctrl_switch: true,
-            cross_rising: false,
-            hud_ticks: vec![],
-            hud_lims: vec![],
-            defer_camera: false,
-            dead_view: None,
-            hud_flashes: vec![],
-            end_fade: Default::default(),
-            end_mission: false,
-            exit: None,
-            pending: None,
-            parked: None,
-            split_pre: false,
-            parked_pre: None,
-            down_chars: vec![],
-            mission_state: 1,
-            abort_valve: None,
-            nofade: false,
-            core_fade: 1.0,
-            core_end: false,
-            exit_popped: false,
-            rec_cam: None,
-            rec_feed: false,
-            cast_seen: None,
-            rec_draws: None,
-        })
+        Ok(Play { frame0: rec.frames[first].frame_number, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// (lane pplayer7) The run from the player's creation (no record): `Player::created`; its first
     /// tick is the run's first ([`Play::step`] calls `first_tick_done` after it).
-    pub fn created(
-        setup: Setup,
-        c: sim::play::Created,
-        child: usize,
-        vu0: sim::body::Vu0,
-        cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>,
-    ) -> Result<Play, String> {
+    pub fn created(setup: Setup, c: sim::play::Created, child: usize, vu0: sim::body::Vu0, cam: Option<(sim::camera::Camera, sim::body::Vu0, sim::body::Vu0)>) -> Result<Play, String> {
         let cx = setup.ctx();
         let st = setup.statics(&cx);
         let player = Player::created(&st, c)?;
@@ -369,60 +279,7 @@ impl Play {
         // (lane aibody5) no record: zVid.frameNumber at the first tick is the front end's count in the game -- a run
         // parameter as SOCOM_SEED's rand is: SOCOM_FRAME0 (default 0)
         let frame0 = std::env::var("SOCOM_FRAME0").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Play {
-            frame0,
-            target_sum_live: None,
-            target_sum_said: false,
-            setup,
-            player,
-            child,
-            ai_drive: None,
-            ai_stopped: false,
-            ai_lod: None,
-            prev: [false; 16],
-            acc: 0.0,
-            ticks: 0,
-            foot: [None, None],
-            refused: None,
-            tick_dt: None,
-            cam_yaw: None,
-            vu0,
-            cam,
-            last_cam: None,
-            cast_refused: None,
-            casts: 0,
-            reticle: None,
-            pause: sim::pause::Pause::new(None),
-            pause_draw: Default::default(),
-            opts: IMAGE_OPTS,
-            cam_controlled: true,
-            popups: None,
-            ctrl_switch: true,
-            cross_rising: false,
-            hud_ticks: vec![],
-            hud_lims: vec![],
-            defer_camera: false,
-            dead_view: None,
-            hud_flashes: vec![],
-            end_fade: Default::default(),
-            end_mission: false,
-            exit: None,
-            pending: None,
-            parked: None,
-            split_pre: false,
-            parked_pre: None,
-            down_chars: vec![],
-            mission_state: 1,
-            abort_valve: None,
-            nofade: false,
-            core_fade: 1.0,
-            core_end: false,
-            exit_popped: false,
-            rec_cam: None,
-            rec_feed: false,
-            cast_seen: None,
-            rec_draws: None,
-        })
+        Ok(Play { frame0, target_sum_live: None, target_sum_said: false, setup, player, child, ai_drive: None, ai_stopped: false, ai_lod: None, prev: [false; 16], acc: 0.0, ticks: 0, foot: [None, None], refused: None, tick_dt: None, cam_yaw: None, vu0, cam, last_cam: None, cast_refused: None, casts: 0, reticle: None, pause: sim::pause::Pause::new(None), pause_draw: Default::default(), opts: IMAGE_OPTS, cam_controlled: true, popups: None, ctrl_switch: true, cross_rising: false, hud_ticks: vec![], hud_lims: vec![], defer_camera: false, dead_view: None, hud_flashes: vec![], end_fade: Default::default(), end_mission: false, exit: None, pending: None, parked: None, split_pre: false, parked_pre: None, down_chars: vec![], mission_state: 1, abort_valve: None, nofade: false, core_fade: 1.0, core_end: false, exit_popped: false, rec_cam: None, rec_feed: false, cast_seen: None, rec_draws: None })
     }
 
     /// The frame's real time `dt` run off in the game's 1/60 s ticks (at most 4 a frame): each tick
@@ -449,11 +306,7 @@ impl Play {
             return;
         }
         let tdt = self.tick_dt.unwrap_or(1.0 / 60.0);
-        self.acc = if self.tick_dt.is_some() {
-            tdt
-        } else {
-            (self.acc + dt).min(4.0 / 60.0)
-        };
+        self.acc = if self.tick_dt.is_some() { tdt } else { (self.acc + dt).min(4.0 / 60.0) };
         while self.acc >= tdt {
             self.acc -= tdt;
             let last = self.acc < tdt;
@@ -463,10 +316,7 @@ impl Play {
             if self.mission_state != 1 {
                 self.core_fade -= tdt;
                 if self.core_fade < 0.0 && !self.core_end {
-                    eprintln!(
-                        "[play] tick {}: the core state's fade out: EndMission (the mission aborted, valve {:?})",
-                        self.ticks, self.abort_valve
-                    );
+                    eprintln!("[play] tick {}: the core state's fade out: EndMission (the mission aborted, valve {:?})", self.ticks, self.abort_valve);
                     self.core_end = true;
                 }
                 continue;
@@ -497,16 +347,7 @@ impl Play {
                 if let Some(c) = self.cam.as_mut() {
                     c.0.zoom_tick(&mut self.player.zoom, self.player.body.alive, tdt);
                 }
-                Self::pause_tick(
-                    &mut self.pause,
-                    &mut self.pause_draw,
-                    &mut self.opts,
-                    &mut self.player.gate.menustate,
-                    self.cam.as_mut().map(|c| &mut c.0),
-                    &mut self.refused,
-                    self.ticks,
-                    &mut state,
-                );
+                Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, &mut state);
                 Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, &mut state, tdt);
                 continue;
             }
@@ -519,20 +360,12 @@ impl Play {
             }
             if self.mission_state == 1 && self.abort_valve.is_some_and(|v| v != 0) {
                 self.mission_state = 4;
-                eprintln!(
-                    "[play] tick {}: CMission::Tick: mission_abort {:?} -- OnMissionComplete(MISSION_ABORTED)",
-                    self.ticks, self.abort_valve
-                );
+                eprintln!("[play] tick {}: CMission::Tick: mission_abort {:?} -- OnMissionComplete(MISSION_ABORTED)", self.ticks, self.abort_valve);
                 if self.nofade {
                     self.core_end = true;
                 }
             }
-            let mut inp = Input::live(
-                pad.raw,
-                state.clone(),
-                if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 },
-                tdt,
-            );
+            let mut inp = Input::live(pad.raw, state.clone(), if pad.down[btn::TRIANGLE] { pad.pressure } else { 0.0 }, tdt);
             if let Some(d) = self.rec_draws.take() {
                 inp.draws = Some(d);
             }
@@ -561,10 +394,7 @@ impl Play {
                 }
                 None => 0,
             };
-            inp.fire = Some(sim::play::FireFeed {
-                target_sum: Some(ts),
-                ..Default::default()
-            });
+            inp.fire = Some(sim::play::FireFeed { target_sum: Some(ts), ..Default::default() });
             if let Some(d) = self.ai_drive.take() {
                 // the fire feed's m_targetSum the player's STAND-IN (0: the perception not computed), said
                 inp.ai = Some(d);
@@ -624,9 +454,7 @@ impl Play {
         effects: Option<[f32; 16]>,
         collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<bool, &'static str>,
     ) -> bool {
-        let Some((mut inp, state, pm, last)) = self.parked_pre.take() else {
-            return false;
-        };
+        let Some((mut inp, state, pm, last)) = self.parked_pre.take() else { return false };
         inp.switch = self.ctrl_switch;
         let cx = self.setup.ctx();
         let st = self.setup.statics(&cx);
@@ -665,9 +493,7 @@ impl Play {
         effects: Option<[f32; 16]>,
         collide: &mut dyn FnMut(&mut Player, &sim::machine::Ctx, &mut sim::play::Mid) -> Result<(), &'static str>,
     ) {
-        let Some((inp, state, mut m, last)) = self.parked.take() else {
-            return;
-        };
+        let Some((inp, state, mut m, last)) = self.parked.take() else { return };
         let cx = self.setup.ctx();
         let st = self.setup.statics(&cx);
         let mut col = sim::collide::Collide::new(world, assets);
@@ -684,15 +510,7 @@ impl Play {
     }
 
     /// The tick's end: its account (or its refusal: false, the loop stops), then the camera's part (`tail`).
-    fn tick_end(
-        &mut self,
-        r: Result<sim::play::Frame, &'static str>,
-        mut state: Vec<u8>,
-        last: bool,
-        world: &gamez::world::World,
-        assets: &gamez::world::Assets,
-        effects: Option<[f32; 16]>,
-    ) -> bool {
+    fn tick_end(&mut self, r: Result<sim::play::Frame, &'static str>, mut state: Vec<u8>, last: bool, world: &gamez::world::World, assets: &gamez::world::Assets, effects: Option<[f32; 16]>) -> bool {
         match r {
             Ok(o) => {
                 // (lane pplayer19) a record's PickVariant draws (`--pad-rec`) not met as the port made them
@@ -706,26 +524,9 @@ impl Play {
                 }) && (f0..=f1).contains(&self.ticks)
                 {
                     let hx = |v: &[f32]| v.iter().map(|x| format!("{:08x}", x.to_bits())).collect::<Vec<_>>().join(" ");
-                    let sn = |s: &Option<sim::play::Snap>| {
-                        s.as_ref()
-                            .map(|s| format!("velM {} velW {} sthr {}", hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)))
-                    };
-                    let top = self
-                        .player
-                        .body
-                        .stack
-                        .top()
-                        .map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
-                    eprintln!(
-                        "[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}",
-                        self.child,
-                        self.ticks,
-                        hx(&self.player.aim.point),
-                        sn(&o.a),
-                        sn(&o.b),
-                        top,
-                        self.tick_dt.unwrap_or(0.0).to_bits()
-                    );
+                    let sn = |s: &Option<sim::play::Snap>| s.as_ref().map(|s| format!("velM {} velW {} sthr {}", hx(&s.vel_m), hx(&s.vel_w), hx(&s.sthr)));
+                    let top = self.player.body.stack.top().map(|t| (t.anim_type, t.state, format!("{:08x}", t.tfrac.to_bits())));
+                    eprintln!("[pp18] child {} tick {}: aim {} a {:?} b {:?} top {:?} dt {:08x}", self.child, self.ticks, hx(&self.player.aim.point), sn(&o.a), sn(&o.b), top, self.tick_dt.unwrap_or(0.0).to_bits());
                 }
                 self.ticks += 1;
                 self.foot = [self.foot[1], Some((self.ticks, o.foot))];
@@ -735,14 +536,7 @@ impl Play {
                 // (lane hud6) Recoil's clamp: the camera as the tick found it (the camera ticks after the entities)
                 let lim = self.cam.as_ref().and_then(|(c, _, _)| {
                     let m = self.player.node_matrix();
-                    client::hudret::knock_lim(
-                        &c.matrix,
-                        c.zoom.aspect,
-                        c.zoom.vid_aspect,
-                        self.player.aim.point,
-                        self.player.aim.firepos,
-                        [m[12], m[13], m[14]],
-                    )
+                    client::hudret::knock_lim(&c.matrix, c.zoom.aspect, c.zoom.vid_aspect, self.player.aim.point, self.player.aim.firepos, [m[12], m[13], m[14]])
                 });
                 self.hud_lims.push(lim);
                 self.hud_ticks.push((o.ret_in, o.recoils, self.tick_dt.unwrap_or(1.0 / 60.0)));
@@ -780,39 +574,10 @@ impl Play {
             // (lane pworld8) only while the dynamics hold the camera (func_00299C00: a mission film's otc_init releases
             // it) -- (lane pworld9) the frame's last tick's camera after the frame's walk (`defer_camera`: `finish`), as
             // the game's scheduler runs the anims before the camera; the earlier ticks' before it
-            let m = if self.cam_controlled {
-                Self::camera_tick(
-                    &mut self.cam,
-                    &mut self.player,
-                    &mut self.dead_view,
-                    st.cx,
-                    &st.aim,
-                    world,
-                    assets,
-                    effects.as_ref(),
-                    self.tick_dt.unwrap_or(1.0 / 60.0),
-                )
-            } else {
-                None
-            };
+            let m = if self.cam_controlled { Self::camera_tick(&mut self.cam, &mut self.player, &mut self.dead_view, st.cx, &st.aim, world, assets, effects.as_ref(), self.tick_dt.unwrap_or(1.0 / 60.0)) } else { None };
             // (lane pplayer10) CHUD::Tick's pause menu after the scheduler and the zoom
-            Self::pause_tick(
-                &mut self.pause,
-                &mut self.pause_draw,
-                &mut self.opts,
-                &mut self.player.gate.menustate,
-                self.cam.as_mut().map(|c| &mut c.0),
-                &mut self.refused,
-                self.ticks,
-                state,
-            );
-            Self::popup_tick(
-                &mut self.popups,
-                &mut self.player.gate.menustate,
-                self.ticks,
-                state,
-                self.tick_dt.unwrap_or(1.0 / 60.0),
-            );
+            Self::pause_tick(&mut self.pause, &mut self.pause_draw, &mut self.opts, &mut self.player.gate.menustate, self.cam.as_mut().map(|c| &mut c.0), &mut self.refused, self.ticks, state);
+            Self::popup_tick(&mut self.popups, &mut self.player.gate.menustate, self.ticks, state, self.tick_dt.unwrap_or(1.0 / 60.0));
             let Some(m) = m else { return };
             self.last_cam = Some(m);
             if self.cast_refused.is_some() || !self.player.aim_on {
@@ -822,40 +587,15 @@ impl Play {
             let cast = (|| -> Result<sim::shoot::Out, &'static str> {
                 // (lane pplayer10) the plane SeeFarther left: the world's and the zoom's factor (CameraZoom's
                 // last tick: the scope's, the binoculars', night vision's -- p9-zoom-2's Ac lines' 850 / 1150)
-                let see = self
-                    .cam
-                    .as_ref()
-                    .and_then(|c| c.0.see_farther)
-                    .ok_or("SeeFarther's factor for this zoom state not known")?;
+                let see = self.cam.as_ref().and_then(|c| c.0.see_farther).ok_or("SeeFarther's factor for this zoom state not known")?;
                 let mid = see + sim::play::world_mid_plane(world).ok_or("the world's camera key shorter than its read")?;
                 let from = self.cam.as_ref().map(|c| c.0.w_pos).ok_or("no game camera")?;
                 // (lane pplayer5) _AutoAim on, the game's default (every record's Ac line: `aa 1`); the
                 // assist (func_005AB1C0, `sim::shoot::assist`) reads the player's targets flagged seen
                 // (0x200) -- the same STAND-IN as m_targetSum: none seen (the AI's sense not computed),
                 // so it answers none (no record's target list ever holds a seen target either)
-                let assist = sim::shoot::assist(
-                    &sim::shoot::AssistCam {
-                        w2screen: [0.0; 16],
-                        mat: m,
-                        fog_near: 0.0,
-                        fog_far: 0.0,
-                    },
-                    &[],
-                    0,
-                    false,
-                    None,
-                    None,
-                )
-                .map(|t| Some(t.1));
-                let mut sc = sim::play::ShootCam {
-                    from,
-                    mat: m,
-                    mid_plane: mid,
-                    net: false,
-                    auto_aim: self.opts.auto_aim,
-                    reticule: 0,
-                    assist: Some(assist.flatten()),
-                };
+                let assist = sim::shoot::assist(&sim::shoot::AssistCam { w2screen: [0.0; 16], mat: m, fog_near: 0.0, fog_far: 0.0 }, &[], 0, false, None, None).map(|t| Some(t.1));
+                let mut sc = sim::play::ShootCam { from, mat: m, mid_plane: mid, net: false, auto_aim: self.opts.auto_aim, reticule: 0, assist: Some(assist.flatten()) };
                 if let (true, Some((f, mat, mid, aa, ret))) = (self.rec_feed, self.rec_cam) {
                     (sc.from, sc.mat, sc.mid_plane, sc.auto_aim, sc.reticule) = (f, mat, mid, aa, ret);
                 }
@@ -894,16 +634,7 @@ impl Play {
     /// (lane pplayer10) The pause menu's HUD tick on the frame's pad state (the controller's input on:
     /// no mission film or other switch this side runs turns it off); a line it cannot do refuses the play.
     #[allow(clippy::too_many_arguments)]
-    fn pause_tick(
-        pause: &mut sim::pause::Pause,
-        draw: &mut client::hudpause::PauseDraw,
-        opts: &mut sim::pause::Options,
-        menu: &mut i32,
-        cam: Option<&mut sim::camera::Camera>,
-        refused: &mut Option<&'static str>,
-        ticks: u64,
-        state: &mut [u8],
-    ) {
+    fn pause_tick(pause: &mut sim::pause::Pause, draw: &mut client::hudpause::PauseDraw, opts: &mut sim::pause::Options, menu: &mut i32, cam: Option<&mut sim::camera::Camera>, refused: &mut Option<&'static str>, ticks: u64, state: &mut [u8]) {
         let before = (pause.open, pause.sel, *opts);
         // (lane pplayer12) the drawn part: OpenPauseMenu's bar at the first line, then HudTick's slide and pulse (the
         // slide on the line selected before the input)
@@ -933,12 +664,7 @@ impl Play {
             });
         }
         if before != (pause.open, pause.sel, *opts) {
-            eprintln!(
-                "[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})",
-                if pause.open { "open" } else { "closed" },
-                pause.sel,
-                opts
-            );
+            eprintln!("[play] tick {ticks}: the pause menu {} line {} options {:?} (menu state {menu})", if pause.open { "open" } else { "closed" }, pause.sel, opts);
         }
     }
 
@@ -965,11 +691,7 @@ impl Play {
     pub fn status(&self) -> String {
         let kit = &self.player.body.kit;
         let i = kit.selected.max(0) as usize;
-        let rounds = kit
-            .reloads
-            .get(i)
-            .and_then(|r| r.get(kit.cur_mag.get(i).copied().unwrap_or(0).max(0) as usize))
-            .copied();
+        let rounds = kit.reloads.get(i).and_then(|r| r.get(kit.cur_mag.get(i).copied().unwrap_or(0).max(0) as usize)).copied();
         format!(
             " -- play: {} shots, {} rounds; STAND-IN: the player's targets none seen (m_targetSum 0, the assist none: the AI's sense not computed){}",
             kit.shots,
@@ -983,12 +705,8 @@ impl Play {
     pub fn pose(&self, seal: &mut gamez::chars::Seal) {
         let parts = &self.player.ps.parts;
         for gp in seal.parts.iter_mut().flatten() {
-            let (Some(name), Some(path)) = (gp.name.clone(), gp.node.clone()) else {
-                continue;
-            };
-            let Some(sp) = sim::pose::named(parts, &String::from_utf8_lossy(&name)).and_then(|i| parts.parts[i].as_ref()) else {
-                continue;
-            };
+            let (Some(name), Some(path)) = (gp.name.clone(), gp.node.clone()) else { continue };
+            let Some(sp) = sim::pose::named(parts, &String::from_utf8_lossy(&name)).and_then(|i| parts.parts[i].as_ref()) else { continue };
             let pos = sp.node_t.unwrap_or(sp.pos);
             let rot = sp.node_r.unwrap_or(sp.rot);
             gp.pos = pos;
@@ -1032,12 +750,7 @@ impl Play {
     }
 
     pub fn cam_dbg(&self) -> String {
-        self.cam.as_ref().map_or("no camera".into(), |c| {
-            format!(
-                "mode {} last {} view {} save {} zoom {:?} alive {}",
-                c.0.mode, c.0.last_mode, c.0.ctrl_view, c.0.save_view, c.0.zoom, self.player.body.alive
-            )
-        })
+        self.cam.as_ref().map_or("no camera".into(), |c| format!("mode {} last {} view {} save {} zoom {:?} alive {}", c.0.mode, c.0.last_mode, c.0.ctrl_view, c.0.save_view, c.0.zoom, self.player.body.alive))
     }
 
     pub fn death_cam_runs(&self) -> bool {
@@ -1061,9 +774,7 @@ impl Play {
         dt: f32,
     ) -> Option<[f32; 16]> {
         let (cam, a, b) = slot.as_mut()?;
-        let root = sim::pose::named(&pl.ps.parts, "skel_root")
-            .and_then(|i| pl.ps.parts.parts[i].as_ref())
-            .map(|p| p.pos)?;
+        let root = sim::pose::named(&pl.ps.parts, "skel_root").and_then(|i| pl.ps.parts.parts[i].as_ref()).map(|p| p.pos)?;
         // (lane pplayer10) func_0054F6E0 || CanClimbLadder: M51 has a ladder (ladderupdown's two
         // polygons, tests/ladder_disc.rs) -- refused once the player's probes meet it
         let mounted_or_ladder = match pl.mounted_or_ladder(cx) {
@@ -1109,9 +820,7 @@ impl Play {
         let f_player = f.clone();
         let pl_turn = &mut *pl;
         let mut step = || -> Result<sim::camera::DeadLook, &'static str> {
-            let d = dead
-                .take()
-                .ok_or("the death camera: no UpdateDeathCamState this frame (the combat step's)")?;
+            let d = dead.take().ok_or("the death camera: no UpdateDeathCamState this frame (the combat step's)")?;
             // (lane pplayer16) the head turned (the player's: the camera's m_killed) before the look reads m_fwdlook
             for &r in &d.head_turns {
                 pl_turn.dead_head_turn(aim, dt, r)?;
@@ -1121,11 +830,7 @@ impl Play {
                 f.aim_pitch = pl_turn.ctrl.aim_pitch;
                 f
             });
-            Ok(sim::camera::DeadLook {
-                followed,
-                refollowed: d.refollowed,
-                euler: d.euler,
-            })
+            Ok(sim::camera::DeadLook { followed, refollowed: d.refollowed, euler: d.euler })
         };
         match cam.tick_dead(a, &f, &mut w, effects, dt, dt, &mut tr, Some(&mut step)) {
             Ok(m) => {

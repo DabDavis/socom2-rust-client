@@ -73,11 +73,7 @@ pub struct Letterbox {
 
 impl Default for Letterbox {
     fn default() -> Self {
-        Letterbox {
-            bars: [Plain::black(1.0, 1.0, 127.0), Plain::black(1.0, 1.0, 127.0)],
-            slide: Slide::None,
-            curpos: 0.0,
-        }
+        Letterbox { bars: [Plain::black(1.0, 1.0, 127.0), Plain::black(1.0, 1.0, 127.0)], slide: Slide::None, curpos: 0.0 }
     }
 }
 

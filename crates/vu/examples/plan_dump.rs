@@ -219,10 +219,7 @@ fn vu1(args: &[String]) {
             break;
         }
     }
-    println!(
-        "== VU1 {path}: {done} launches traced (from launch {from}), image {:?}",
-        vu::native::image(&vu.micro)
-    );
+    println!("== VU1 {path}: {done} launches traced (from launch {from}), image {:?}", vu::native::image(&vu.micro));
     facts.print();
     if plans {
         let (ps, un) = planned.plans();

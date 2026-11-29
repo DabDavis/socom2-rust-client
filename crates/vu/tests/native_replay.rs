@@ -10,9 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use vu::GifPacket;
 use vu::native::{self, Refusal};
 use vu::rec::{self, Reader, Record};
+use vu::GifPacket;
 
 fn recordings() -> Vec<PathBuf> {
     let p = std::env::var_os("SOCOM_VU_RECORD")
@@ -78,10 +78,7 @@ fn recorded_launches_run_natively_as_recorded() {
                             let want_kicks: Vec<GifPacket> = l
                                 .kicks
                                 .iter()
-                                .map(|(q, w)| GifPacket {
-                                    qw: *q,
-                                    data: w.chunks(4).map(|c| c.try_into().unwrap()).collect(),
-                                })
+                                .map(|(q, w)| GifPacket { qw: *q, data: w.chunks(4).map(|c| c.try_into().unwrap()).collect() })
                                 .collect();
                             let bad = match end {
                                 Err(why) => Some(format!("refused mid-launch: {why:?}")),

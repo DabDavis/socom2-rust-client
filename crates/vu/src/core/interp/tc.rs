@@ -364,10 +364,7 @@ fn xgkick(cx: &mut Ctx, t: &Ti) {
 }
 fn div(cx: &mut Ctx, t: &Ti) {
     let m = &t.m;
-    cx.r.q_next = fh::div(
-        cx.st.vf[m.a as usize & 31][m.c as usize & 3],
-        cx.st.vf[m.b as usize & 31][m.d as usize & 3],
-    );
+    cx.r.q_next = fh::div(cx.st.vf[m.a as usize & 31][m.c as usize & 3], cx.st.vf[m.b as usize & 31][m.d as usize & 3]);
 }
 fn loi(cx: &mut Ctx, t: &Ti) {
     cx.st.i = t.m.imm as u32;

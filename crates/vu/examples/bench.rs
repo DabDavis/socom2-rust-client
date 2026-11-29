@@ -215,9 +215,7 @@ fn tracked(micros: &[Vec<u32>], launches: &[Prepared], trusted: bool) {
             untracked += 1;
         } else {
             let (mut cs, mut cm) = (l.before, l.mem.clone());
-            let ok = trk
-                .valid(&l.before, &l.mem, &l.before, &l.mem)
-                .and_then(|_| trk.commit(&l.before, &l.mem, &vu.state, &vu.mem, &mut cs, &mut cm));
+            let ok = trk.valid(&l.before, &l.mem, &l.before, &l.mem).and_then(|_| trk.commit(&l.before, &l.mem, &vu.state, &vu.mem, &mut cs, &mut cm));
             let ok = ok.is_ok() && cs == l.after && cm == l.mem_after && same(&vu, &r, l);
             if ok { exact_ok += 1 } else { exact_bad += 1 }
         }
@@ -239,10 +237,7 @@ fn tracked(micros: &[Vec<u32>], launches: &[Prepared], trusted: bool) {
         vu.mem.copy_from_slice(&gm);
         let Ok(r) = vu.run_tracked(l.pc, &mut trk) else { continue };
         let (mut cs, mut cm) = (l.before, l.mem.clone());
-        match trk
-            .valid(&gs, &gm, &l.before, &l.mem)
-            .and_then(|_| trk.commit(&gs, &gm, &vu.state, &vu.mem, &mut cs, &mut cm))
-        {
+        match trk.valid(&gs, &gm, &l.before, &l.mem).and_then(|_| trk.commit(&gs, &gm, &vu.state, &vu.mem, &mut cs, &mut cm)) {
             Ok(()) => {
                 let s = vu.state;
                 let mem = vu.mem.clone();

@@ -166,9 +166,7 @@ pub fn read(log: &str) -> Vec<Frame> {
         let mut it = l.split_ascii_whitespace();
         match (it.next(), it.next()) {
             (Some("[ms]"), Some("W")) => {
-                let Some(n) = it.next().and_then(|s| s.parse().ok()) else {
-                    continue;
-                };
+                let Some(n) = it.next().and_then(|s| s.parse().ok()) else { continue };
                 let Some(w) = words(&mut it, 16 + 36) else { continue };
                 let mut params = [0u8; 0x90];
                 for (i, x) in w[16..].iter().enumerate() {
@@ -208,10 +206,7 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             (Some("[ms]"), Some("Zr")) => {
                 let _n = it.next();
-                let draws = it
-                    .next()
-                    .and_then(|d| d.split_once(':'))
-                    .and_then(|(h, l)| Some(u64::from_str_radix(h, 16).ok()? << 32 | u64::from_str_radix(l, 16).ok()?));
+                let draws = it.next().and_then(|d| d.split_once(':')).and_then(|(h, l)| Some(u64::from_str_radix(h, 16).ok()? << 32 | u64::from_str_radix(l, 16).ok()?));
                 let st = it.next().and_then(|x| u64::from_str_radix(x, 16).ok());
                 let px = it.next().and_then(|x| x.parse::<usize>().ok());
                 if let (Some(d), Some(st), Some(px), Some(f)) = (draws, st, px, out.last_mut()) {
@@ -269,10 +264,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 ripple_dt = it.next().and_then(|s| u32::from_str_radix(s, 16).ok()).map(f32::from_bits);
             }
             (Some("[ms]"), Some("X")) => {
-                let (Some(n), Some(dt)) = (
-                    it.next().and_then(|s| s.parse().ok()),
-                    it.next().and_then(|s| u32::from_str_radix(s, 16).ok()),
-                ) else {
+                let (Some(n), Some(dt)) = (it.next().and_then(|s| s.parse().ok()), it.next().and_then(|s| u32::from_str_radix(s, 16).ok())) else {
                     continue;
                 };
                 ticks.push((n, f32::from_bits(dt)));
@@ -282,9 +274,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 // RandomizeOverlay left, which its alpha load sends (the chain goes out when the GS
                 // reaches the frame's FIFO marker, after the tick has run on)
                 if let (Some(h), Some(f)) = (it.next(), out.last_mut()) {
-                    f.noise = (0..h.len() / 2)
-                        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
-                        .collect();
+                    f.noise = (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()).collect();
                 }
             }
             (Some("[ms]"), Some("A")) => {
@@ -319,11 +309,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 }
             }
             (Some("[ms]"), Some("V")) => {
-                let (Some(buffer), Some(vis), Some(n)) = (
-                    it.next(),
-                    it.next().and_then(|x| x.parse().ok()),
-                    it.next().and_then(|x| x.parse::<usize>().ok()),
-                ) else {
+                let (Some(buffer), Some(vis), Some(n)) = (it.next(), it.next().and_then(|x| x.parse().ok()), it.next().and_then(|x| x.parse::<usize>().ok())) else {
                     continue;
                 };
                 let mut nodes = vec![];
@@ -337,18 +323,12 @@ pub fn read(log: &str) -> Vec<Frame> {
                     nodes.push((name.to_string(), a == "1", b, m16(&w[6..])));
                 }
                 if let Some(f) = out.last_mut() {
-                    f.sets.push(SetTest {
-                        buffer: buffer.into(),
-                        visible: vis,
-                        nodes,
-                    });
+                    f.sets.push(SetTest { buffer: buffer.into(), visible: vis, nodes });
                 }
             }
             (Some("[ms]"), Some("I")) => {
                 let p = |x: Option<&str>| x.and_then(|x| x.parse::<usize>().ok());
-                let (Some(depth), Some(index), Some(count), Some(name), Some(a)) =
-                    (p(it.next()), p(it.next()), p(it.next()), it.next(), it.next())
-                else {
+                let (Some(depth), Some(index), Some(count), Some(name), Some(a)) = (p(it.next()), p(it.next()), p(it.next()), it.next(), it.next()) else {
                     continue;
                 };
                 let Some(w) = words(&mut it, 1) else { continue };
@@ -375,11 +355,7 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             (Some("[ms]"), Some("Pe")) => {
                 let _i = it.next();
-                let (Some(ty), Some(tint), Some(tex)) = (
-                    it.next().and_then(|x| x.parse::<i32>().ok()),
-                    it.next().and_then(|x| x.parse::<i32>().ok()),
-                    it.next(),
-                ) else {
+                let (Some(ty), Some(tint), Some(tex)) = (it.next().and_then(|x| x.parse::<i32>().ok()), it.next().and_then(|x| x.parse::<i32>().ok()), it.next()) else {
                     continue;
                 };
                 let w = words(&mut it, 6).unwrap_or_default();
@@ -388,14 +364,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 if w.len() < 6 {
                     continue;
                 }
-                let fl = |x: &[u32]| -> [f32; 4] {
-                    [
-                        f32::from_bits(x[0]),
-                        f32::from_bits(x[1]),
-                        f32::from_bits(x[2]),
-                        f32::from_bits(x[3]),
-                    ]
-                };
+                let fl = |x: &[u32]| -> [f32; 4] { [f32::from_bits(x[0]), f32::from_bits(x[1]), f32::from_bits(x[2]), f32::from_bits(x[3])] };
                 if let Some(v) = out.last_mut().and_then(|f| f.pbuf.as_mut()) {
                     v.push(Particle {
                         // the host's PARTICLE_TYPE is a byte (-fshort-enums): rec9 printed the word
@@ -413,16 +382,11 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             (Some("[ms]"), Some("Wv")) => {
                 let _n = it.next();
-                let (Some(node), Some(vi), Some(k), Some(nv)) = (it.next(), it.next(), it.next(), it.next()) else {
-                    continue;
-                };
-                let (Ok(vi), Ok(k), Ok(nv)) = (vi.parse::<usize>(), k.parse::<usize>(), nv.parse::<usize>()) else {
-                    continue;
-                };
+                let (Some(node), Some(vi), Some(k), Some(nv)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+                let (Ok(vi), Ok(k), Ok(nv)) = (vi.parse::<usize>(), k.parse::<usize>(), nv.parse::<usize>()) else { continue };
                 let Some(w) = words(&mut it, 4 * nv) else { continue };
                 if let Some(f) = out.last_mut() {
-                    f.ripples
-                        .push((node.to_string(), vi, k, w.iter().flat_map(|x| x.to_le_bytes()).collect()));
+                    f.ripples.push((node.to_string(), vi, k, w.iter().flat_map(|x| x.to_le_bytes()).collect()));
                 }
             }
             (Some("[hd]"), Some("F")) => {
@@ -439,19 +403,13 @@ pub fn read(log: &str) -> Vec<Frame> {
             }
             (Some("[ms]"), Some("L")) => {
                 let _n = it.next();
-                let (Some(dir), Some(pos), Some(a), Some(b)) = (it.next(), it.next(), it.next(), it.next()) else {
-                    continue;
-                };
+                let (Some(dir), Some(pos), Some(a), Some(b)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
                 if let (Some(f), Ok(dir), Ok(pos)) = (out.last_mut(), dir.parse(), u32::from_str_radix(pos, 16)) {
                     f.letterbox = Some((dir, f32::from_bits(pos), a == "1", b == "1"));
                 }
             }
             (Some("[frame]"), Some(path)) => {
-                let n = path
-                    .rsplit("frame_")
-                    .next()
-                    .and_then(|t| t.split('.').next())
-                    .and_then(|t| t.parse().ok());
+                let n = path.rsplit("frame_").next().and_then(|t| t.split('.').next()).and_then(|t| t.parse().ok());
                 if let (Some(f), Some(n)) = (out.last_mut(), n)
                     && f.field.is_none()
                 {
@@ -465,9 +423,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 }
             }
             (Some("[ms]"), Some("N")) => {
-                let (Some(name), Some(model)) = (it.next(), it.next()) else {
-                    continue;
-                };
+                let (Some(name), Some(model)) = (it.next(), it.next()) else { continue };
                 let Some(w) = words(&mut it, 16) else { continue };
                 if let Some(f) = out.last_mut() {
                     f.seals.push(Seal {
@@ -483,9 +439,7 @@ pub fn read(log: &str) -> Vec<Frame> {
                 }
             }
             (Some("[ms]"), Some("T")) => {
-                let (Some(d), Some(name), Some(a)) = (it.next(), it.next(), it.next()) else {
-                    continue;
-                };
+                let (Some(d), Some(name), Some(a)) = (it.next(), it.next(), it.next()) else { continue };
                 let Some(w) = words(&mut it, 16) else { continue };
                 if let Some(s) = out.last_mut().and_then(|f| f.seals.last_mut()) {
                     s.tree.push((d.parse().unwrap_or(0), name.into(), a == "1", m16(&w)));
@@ -503,11 +457,7 @@ pub fn read(log: &str) -> Vec<Frame> {
             if let Some(g) = f.field
                 && g != v + 1
             {
-                eprintln!(
-                    "[ms] frame {}: the [frame] line says field {g}, the vblank count {}",
-                    f.frame_number,
-                    v + 1
-                );
+                eprintln!("[ms] frame {}: the [frame] line says field {g}, the vblank count {}", f.frame_number, v + 1);
             }
             f.field = Some(v + 1);
         }
@@ -541,13 +491,7 @@ pub fn apply_tree(node: &mut gamez::node::Node, tree: &[(usize, String, bool, [f
         stack.push(name.clone());
         by_path.entry(stack.clone()).or_insert((*m, *active));
     }
-    fn walk(
-        n: &mut gamez::node::Node,
-        path: &mut Vec<String>,
-        by: &HashMap<Vec<String>, ([f32; 16], bool)>,
-        hit: &mut usize,
-        miss: &mut usize,
-    ) {
+    fn walk(n: &mut gamez::node::Node, path: &mut Vec<String>, by: &HashMap<Vec<String>, ([f32; 16], bool)>, hit: &mut usize, miss: &mut usize) {
         path.push(String::from_utf8_lossy(&n.name).into_owned());
         match by.get(path) {
             Some((m, active)) => {
@@ -588,10 +532,7 @@ pub fn crew(
     use gamez::rdr;
     let mut out = std::collections::HashMap::new();
     let dir = if db.starts_with("mp") { "run/mp" } else { "run/sp" };
-    let Some(z) = files
-        .open(&format!("{dir}/{db}/readerm.zar"))
-        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
-    else {
+    let Some(z) = files.open(&format!("{dir}/{db}/readerm.zar")).and_then(|f| gamez::zar::Zar::open(&f, 0, 1)) else {
         eprintln!("[ms] {db}: no readerm.zar");
         return out;
     };
@@ -603,34 +544,21 @@ pub fn crew(
     let Some(list) = vehicles.item(0) else { return out };
     let mut by_entry: Vec<(Vec<u8>, Vec<u8>)> = vec![];
     for e in list.items() {
-        let Some(name) = rdr::find_string(e, b"name").flatten() else {
-            continue;
-        };
-        let ch = rdr::find_string(e, b"character")
-            .flatten()
-            .or_else(|| rdr::find_string(e, b"vehicle").flatten())
-            .unwrap_or(b"");
+        let Some(name) = rdr::find_string(e, b"name").flatten() else { continue };
+        let ch = rdr::find_string(e, b"character").flatten().or_else(|| rdr::find_string(e, b"vehicle").flatten()).unwrap_or(b"");
         by_entry.push((name.to_vec(), ch.to_vec()));
     }
     if let Some(ui) = rdr::findtag(&mission, b"UiVehicles").and_then(|f| f.value()) {
         for i in 0..if ui.is_array() { ui.count().min(32) } else { 0 } {
-            let Some(want) = ui.item(i).and_then(|it| rdr::find_string(it, b"Name").flatten()) else {
-                continue;
-            };
-            let Some(e) = by_entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(want)) else {
-                continue;
-            };
+            let Some(want) = ui.item(i).and_then(|it| rdr::find_string(it, b"Name").flatten()) else { continue };
+            let Some(e) = by_entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(want)) else { continue };
             let Some(l) = loadout.iter().find(|l| l.index == i) else { continue };
             let name = format!("UiCharType{}", i + 1).into_bytes();
             let weapons: Vec<gamez::chars::Weapon> = l.weapons.iter().map(|(_, n)| (n.clone(), None, 0, 0)).collect();
             if cast.chars.create_custom(&name, &e.1, weapons).is_some() {
                 e.1 = name;
             } else {
-                eprintln!(
-                    "[ms] {}: no type {} to copy",
-                    String::from_utf8_lossy(&e.0),
-                    String::from_utf8_lossy(&e.1)
-                );
+                eprintln!("[ms] {}: no type {} to copy", String::from_utf8_lossy(&e.0), String::from_utf8_lossy(&e.1));
             }
         }
     }
@@ -646,11 +574,7 @@ pub fn crew(
 /// ChangeToRifleMode / ReParentTo*: the tick's, taken from the record): each item node goes under
 /// the node at its recorded parent's path, at the recorded place among that parent's children,
 /// where the record holds a node of its name with the same children. (hung, not in the record).
-pub fn hang_kit(
-    node: &mut gamez::node::Node,
-    kit: &[Option<gamez::node::Node>],
-    tree: &[(usize, String, bool, [f32; 16])],
-) -> (usize, usize) {
+pub fn hang_kit(node: &mut gamez::node::Node, kit: &[Option<gamez::node::Node>], tree: &[(usize, String, bool, [f32; 16])]) -> (usize, usize) {
     // the record's nodes: (path of names, place among the parent's children, child names)
     let mut stack: Vec<String> = vec![];
     let mut places: Vec<usize> = vec![];
@@ -664,12 +588,7 @@ pub fn hang_kit(
         let place = places[*d];
         places[*d] += 1;
         stack.push(name.clone());
-        let kids: Vec<String> = tree[k + 1..]
-            .iter()
-            .take_while(|t| t.0 > *d)
-            .filter(|t| t.0 == d + 1)
-            .map(|t| t.1.clone())
-            .collect();
+        let kids: Vec<String> = tree[k + 1..].iter().take_while(|t| t.0 > *d).filter(|t| t.0 == d + 1).map(|t| t.1.clone()).collect();
         recs.push((stack.clone(), place, kids));
     }
     fn at<'a>(n: &'a mut gamez::node::Node, path: &[String]) -> Option<&'a mut gamez::node::Node> {
@@ -683,13 +602,8 @@ pub fn hang_kit(
     let mut used = vec![false; recs.len()];
     for item in kit.iter().flatten() {
         let name = String::from_utf8_lossy(&item.name).into_owned();
-        let kids: Vec<String> = item
-            .children
-            .iter()
-            .map(|c| String::from_utf8_lossy(&c.name).into_owned())
-            .collect();
-        let Some(k) = (0..recs.len()).find(|&k| !used[k] && recs[k].0.len() > 1 && recs[k].0.last() == Some(&name) && recs[k].2 == kids)
-        else {
+        let kids: Vec<String> = item.children.iter().map(|c| String::from_utf8_lossy(&c.name).into_owned()).collect();
+        let Some(k) = (0..recs.len()).find(|&k| !used[k] && recs[k].0.len() > 1 && recs[k].0.last() == Some(&name) && recs[k].2 == kids) else {
             missing += 1;
             continue;
         };
@@ -718,9 +632,7 @@ pub fn deploy_from_log(log: &str, weapons: &ui::equip::Weapons) -> Option<(Vec<u
         match (it.next(), it.next()) {
             (Some("[fe]"), Some("D")) if mission.is_none() => mission = it.next().map(|m| m.as_bytes().to_vec()),
             (Some("[fe]"), Some("L")) if mission.is_some() => {
-                let Some(index) = it.next().and_then(|s| s.parse().ok()) else {
-                    continue;
-                };
+                let Some(index) = it.next().and_then(|s| s.parse().ok()) else { continue };
                 if out.iter().any(|x: &ui::fe::Loadout| x.index == index) {
                     continue;
                 }
@@ -728,12 +640,7 @@ pub fn deploy_from_log(log: &str, weapons: &ui::equip::Weapons) -> Option<(Vec<u
                     .filter_map(|w| w.split('/').next().and_then(|i| i.parse::<u8>().ok()))
                     .map(|id| (id, weapons.get(id).map_or(vec![], |w| w.name.clone())))
                     .collect();
-                out.push(ui::fe::Loadout {
-                    index,
-                    base: vec![],
-                    selected: false,
-                    weapons: ws,
-                });
+                out.push(ui::fe::Loadout { index, base: vec![], selected: false, weapons: ws });
             }
             _ => {}
         }

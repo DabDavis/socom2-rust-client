@@ -31,9 +31,7 @@ impl Bodies {
     /// place in the SEAL's space -- and whether it is dead (its OnDeath ran: NETLIFE_DOWN, the death camera's pitch hold).
     pub(crate) fn camera_read(&self, child: usize) -> Option<([f32; 3], bool)> {
         let b = self.seals.iter().find(|b| b.child == child)?;
-        let root = sim::pose::named(&b.parts, "skel_root")
-            .and_then(|i| b.parts.parts[i].as_ref())
-            .map(|p| p.pos)?;
+        let root = sim::pose::named(&b.parts, "skel_root").and_then(|i| b.parts.parts[i].as_ref()).map(|p| p.pos)?;
         Some((root, b.dead))
     }
 
@@ -101,17 +99,9 @@ impl Scene {
             let r = match free {
                 None => Err("the mission's walk not started record-free".to_string()),
                 Some(f) => match f.ai_awake(s.name.as_bytes()) {
-                    None => Err(f
-                        .ai_refused(s.name.as_bytes())
-                        .unwrap_or_else(|| "no AI controller set up".to_string())),
-                    Some(false) => Ok(AiFrame {
-                        awake: false,
-                        lod: Default::default(),
-                        ai: Default::default(),
-                    }),
-                    Some(true) => Err(
-                        "awake: UpdateLODFlags (the camera SEAL's target list) and CSealCtrlAi::Tick not computed record-free".to_string(),
-                    ),
+                    None => Err(f.ai_refused(s.name.as_bytes()).unwrap_or_else(|| "no AI controller set up".to_string())),
+                    Some(false) => Ok(AiFrame { awake: false, lod: Default::default(), ai: Default::default() }),
+                    Some(true) => Err("awake: UpdateLODFlags (the camera SEAL's target list) and CSealCtrlAi::Tick not computed record-free".to_string()),
                 },
             };
             out.insert(s.name.clone(), r);
@@ -133,24 +123,14 @@ impl Scene {
             let (ease, water) = sim::machine::dynamics(&mut self.files).ok_or("dynamics.rdr")?;
             let dy = sim::step::dynamics(&mut self.files).ok_or("dynamics.rdr")?;
             let consts = (rd(0x3F3428), rd(0x3F3420), ease, water, dy.step_height);
-            self.ai_bodies = Some(Bodies {
-                sets,
-                types,
-                tables,
-                vu0,
-                consts,
-                seals: vec![],
-                frames: 1,
-            });
+            self.ai_bodies = Some(Bodies { sets, types, tables, vu0, consts, seals: vec![], frames: 1 });
             Ok(())
         })();
         if let Err(e) = r {
             eprintln!("[pw] the AI SEALs' first frame not computed: {e}");
             return;
         }
-        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else {
-            return;
-        };
+        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
         let motion = ch.cast.motion.clone().unwrap();
         let gear = sim::pose::gear_of(&ch.cast.chars);
         let unit: [f32; 16] = std::array::from_fn(|k| if k % 5 == 0 { 1.0 } else { 0.0 });
@@ -163,26 +143,11 @@ impl Scene {
             if ctl != gamez::chars::Control::Ai {
                 continue;
             }
-            let name = world
-                .tree
-                .children
-                .get(child)
-                .map(|n| String::from_utf8_lossy(&n.name).into_owned())
-                .unwrap_or_default();
+            let name = world.tree.children.get(child).map(|n| String::from_utf8_lossy(&n.name).into_owned()).unwrap_or_default();
             let node = world.tree.children[child].matrix();
             let r: Result<(sim::record::Frame, sim::pose::Parts, usize), String> = (|| {
                 // the SEAL as made and bound at the unit matrix (the parts' frame), as the creation leaves it
-                let made = ch
-                    .cast
-                    .make(
-                        &mut self.engine.assets,
-                        world,
-                        ty,
-                        name.as_bytes(),
-                        gamez::chars::Control::Ai,
-                        &unit,
-                    )
-                    .ok_or("not made")?;
+                let made = ch.cast.make(&mut self.engine.assets, world, ty, name.as_bytes(), gamez::chars::Control::Ai, &unit).ok_or("not made")?;
                 let mut bound = made.clone();
                 bound.orient_bind(&motion, false).ok_or("the bind")?;
                 let kit: Vec<Option<[f32; 16]>> = made.kit.iter().map(|n| n.as_ref().map(|n| n.matrix())).collect();
@@ -190,25 +155,12 @@ impl Scene {
                 sim::aipose::kit_first_frame(&mut start, &made.items, &kit, gear)?;
                 let set = b.sets.find(&ch.cast.chars.types[ty].anim_sets[0]).ok_or("the type's anim set")?;
                 let cx = ctx(b, &motion, set);
-                let quat = sim::body::Quat::from_matrix(&[
-                    [node[0], node[1], node[2]],
-                    [node[4], node[5], node[6]],
-                    [node[8], node[9], node[10]],
-                ])
-                .0;
+                let quat = sim::body::Quat::from_matrix(&[[node[0], node[1], node[2]], [node[4], node[5], node[6]], [node[8], node[9], node[10]]]).0;
                 let pos = [node[12], node[13], node[14]];
                 let fr = sim::aipose::first_frame(&cx, dt, pos, quat, &sim::aipose::AiFirst::default())?;
-                let inp = sim::aipose::Inputs {
-                    motion: &motion,
-                    tables: &b.tables,
-                    prone: sim::aipose::prone_script(&b.sets, &motion),
-                };
+                let inp = sim::aipose::Inputs { motion: &motion, tables: &b.tables, prone: sim::aipose::prone_script(&b.sets, &motion) };
                 let rep = sim::aipose::run_first_free(&fr, &b.types, &inp, &mut b.vu0, &start);
-                let pd = rep
-                    .parts_d
-                    .get(&fr.n)
-                    .cloned()
-                    .ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
+                let pd = rep.parts_d.get(&fr.n).cloned().ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
                 let p = &mut ch.seals[k].0;
                 let n = sim::aipose::pose_seal(&mut p.seal, &pd);
                 Ok((fr, pd, n))
@@ -224,14 +176,7 @@ impl Scene {
                     }
                     posed += 1;
                     eprintln!("[pw] {name}: its first frame computed and posed ({n} part nodes)");
-                    b.seals.push(Body {
-                        child,
-                        name,
-                        prev,
-                        parts,
-                        refused: None,
-                        dead: false,
-                    });
+                    b.seals.push(Body { child, name, prev, parts, refused: None, dead: false });
                 }
                 Err(e) => {
                     refused += 1;
@@ -264,15 +209,9 @@ impl Scene {
             *cx.draws.borrow_mut() = None;
             return r.map_err(|e| e.to_string());
         }
-        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else {
-            return Err("no AI bodies".into());
-        };
+        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
         let motion = ch.cast.motion.clone().ok_or("no motion")?;
-        let i = b
-            .seals
-            .iter()
-            .position(|s| s.name.as_bytes() == name)
-            .ok_or("no body of that name")?;
+        let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
         let child = b.seals[i].child;
         let k = ch.seals.iter().position(|(p, _, _)| p.child == child).ok_or("its SEAL gone")?;
         let ty = ch.seals[k].0.seal.ty;
@@ -301,13 +240,7 @@ impl Scene {
     /// (`Body::damage_stance`, `DeathAnims::pick_damage` -- its `rand() % n` on the mission's stream) and WeaponHitAnim's
     /// push (`Body::flinch`, its ClearToBase picks drawn as `ai_body_die`'s) on the body's last stack. Held by
     /// `sim/tests/fall_record.rs` (the player's flinches in cb-shoot-3/1). Ok(the anim pushed, or none).
-    pub(crate) fn ai_body_flinch(
-        &mut self,
-        name: &[u8],
-        where_: usize,
-        da: &sim::damage::DeathAnims,
-        draw: &mut dyn FnMut() -> i32,
-    ) -> Result<Option<i32>, String> {
+    pub(crate) fn ai_body_flinch(&mut self, name: &[u8], where_: usize, da: &sim::damage::DeathAnims, draw: &mut dyn FnMut() -> i32) -> Result<Option<i32>, String> {
         // (lane aibody15) a driven body (a follower) flinches on its own machine, as the player's
         if let Some(x) = self.followers.iter_mut().find(|x| x.name.as_bytes() == name) {
             let cx = x.play.setup.ctx();
@@ -331,15 +264,9 @@ impl Scene {
             *cx.draws.borrow_mut() = None;
             return r.map(|p| p.then_some(anim)).map_err(|e| e.to_string());
         }
-        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else {
-            return Err("no AI bodies".into());
-        };
+        let (Some(ch), Some(b)) = (self.chars.as_ref(), self.ai_bodies.as_mut()) else { return Err("no AI bodies".into()) };
         let motion = ch.cast.motion.clone().ok_or("no motion")?;
-        let i = b
-            .seals
-            .iter()
-            .position(|s| s.name.as_bytes() == name)
-            .ok_or("no body of that name")?;
+        let i = b.seals.iter().position(|s| s.name.as_bytes() == name).ok_or("no body of that name")?;
         if b.seals[i].dead {
             return Err("a flinch on a body already fallen".into());
         }
@@ -374,9 +301,7 @@ impl Scene {
     /// A frame of the AI SEALs' bodies at `dt`: each ticked on from its last frame when the AI's frame is known
     /// (`ai`: by the SEAL's name; `None` -- the AI not run -- refuses the SEAL, its body holding where it is).
     pub(crate) fn ai_bodies_tick(&mut self, dt: f32, ai: &dyn Fn(&str) -> Result<AiFrame, String>) {
-        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else {
-            return;
-        };
+        let (Some(ch), Some(world), Some(b)) = (self.chars.as_mut(), self.world.as_mut(), self.ai_bodies.as_mut()) else { return };
         b.frames += 1;
         // (lane vujit2) taken out for the frame and put back: a clone (and its drop) each frame was ~8% of --play's
         // main thread
@@ -407,17 +332,9 @@ impl Scene {
                     let ph = s.prev.phases[0].as_ref().ok_or("no place")?;
                     sim::aipose::next_frame(&cx, &s.prev, dt, ph.pos, ph.quat, &f.ai, f.lod)?
                 };
-                let inp = sim::aipose::Inputs {
-                    motion: &motion,
-                    tables: &b.tables,
-                    prone: sim::aipose::prone_script(&b.sets, &motion),
-                };
+                let inp = sim::aipose::Inputs { motion: &motion, tables: &b.tables, prone: sim::aipose::prone_script(&b.sets, &motion) };
                 let rep = sim::aipose::run_next_free(&s.prev, std::slice::from_ref(&nf), &b.types, &inp, &mut b.vu0, &s.parts);
-                let pd = rep
-                    .parts_d
-                    .get(&nf.n)
-                    .cloned()
-                    .ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
+                let pd = rep.parts_d.get(&nf.n).cloned().ok_or_else(|| format!("not posed: refused {:?}", rep.refused))?;
                 sim::aipose::pose_seal(&mut ch.seals[k].0.seal, &pd);
                 let node = world.tree.children[s.child].matrix();
                 let mut nd = ch.seals[k].0.seal.node.clone();

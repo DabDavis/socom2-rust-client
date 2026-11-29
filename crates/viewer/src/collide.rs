@@ -35,12 +35,7 @@ pub(crate) struct CollideK {
 impl CollideK {
     pub(crate) fn new(o: &overlay::Overlay) -> Option<CollideK> {
         let w = |va: u32| o.at(va, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
-        Some(CollideK {
-            meet: w(0x0064_FCC0)?,
-            amount: w(0x0064_FCC8)?,
-            stop_sq: w(0x0064_FCD0)?,
-            sense_sq: w(0x0065_0A08)?,
-        })
+        Some(CollideK { meet: w(0x0064_FCC0)?, amount: w(0x0064_FCC8)?, stop_sq: w(0x0064_FCD0)?, sense_sq: w(0x0065_0A08)? })
     }
 }
 
@@ -60,9 +55,7 @@ pub(crate) struct Seen {
 
 /// A SEAL's node tree's box's longest corner from its origin (the character walk culls by that box).
 pub(crate) fn reach(world: Option<&gamez::world::World>, child: Option<usize>) -> f32 {
-    let Some(n) = child.and_then(|c| world?.tree.children.get(c)) else {
-        return f32::INFINITY;
-    };
+    let Some(n) = child.and_then(|c| world?.tree.children.get(c)) else { return f32::INFINITY };
     let b = n.bbox();
     let mut r = 0.0f32;
     for x in [b[0], b[3]] {
@@ -97,11 +90,7 @@ fn dist_sq(me: [f32; 3], at: [f32; 3]) -> f32 {
 
 /// The gate's widest reach (dist_sq): both radii at their largest (prone 8, the weapon's 1.75), the player's reach.
 fn widest(me: &Me) -> f32 {
-    let reach = if me.player {
-        me.firepos[0] * me.firepos[0] + me.firepos[2] * me.firepos[2]
-    } else {
-        0.0
-    };
+    let reach = if me.player { me.firepos[0] * me.firepos[0] + me.firepos[2] * me.firepos[2] } else { 0.0 };
     let r = 8.0 * 1.75 * 2.0;
     2.5 * (r * r + reach)
 }
@@ -114,32 +103,13 @@ fn widest(me: &Me) -> f32 {
 pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32, order: Option<&[u32]>) -> Result<Out, &'static str> {
     let mut targets: Vec<(Target, Option<()>)> = vec![];
     let listed: Vec<&Seen> = match order {
-        Some(o) => o
-            .iter()
-            .filter_map(|id| seen.iter().find(|s| s.id == *id && s.id != me.id))
-            .collect(),
+        Some(o) => o.iter().filter_map(|id| seen.iter().find(|s| s.id == *id && s.id != me.id)).collect(),
         None => seen.iter().filter(|s| s.id != me.id).collect(),
     };
     for s in listed {
         let d = dist_sq(me.pos, s.pos);
-        let other = Other {
-            active: true,
-            state: s.state,
-            weight: s.weight.unwrap_or(0.0),
-            pos: s.pos,
-            ai: s.ai,
-            carries_me: false,
-            carried_by_me: false,
-        };
-        targets.push((
-            Target {
-                id: s.id,
-                ty: sim::tlist::ENT_TYPE_SEAL,
-                dist_sq: d,
-                seal: Some(other),
-            },
-            s.weight.is_none().then_some(()),
-        ));
+        let other = Other { active: true, state: s.state, weight: s.weight.unwrap_or(0.0), pos: s.pos, ai: s.ai, carries_me: false, carried_by_me: false };
+        targets.push((Target { id: s.id, ty: sim::tlist::ENT_TYPE_SEAL, dist_sq: d, seal: Some(other) }, s.weight.is_none().then_some(())));
     }
     let near: Vec<usize> = (0..targets.len()).filter(|&i| targets[i].0.dist_sq < widest(me)).collect();
     let unknown: Vec<usize> = near.iter().copied().filter(|&i| targets[i].1.is_some()).collect();
@@ -170,12 +140,7 @@ pub(crate) fn collide_one(me: &Me, seen: &[Seen], meet: f32, order: Option<&[u32
                     let mut fa = f.alerts.clone();
                     fa.sort_unstable();
                     let bits = |v: [f32; 3]| v.map(f32::to_bits);
-                    if bits(f.f44) != bits(o.f44)
-                        || bits(f.m1350) != bits(o.m1350)
-                        || f.moved != o.moved
-                        || f.alt_chars != o.alt_chars
-                        || fa != alerts
-                    {
+                    if bits(f.f44) != bits(o.f44) || bits(f.m1350) != bits(o.m1350) || f.moved != o.moved || f.alt_chars != o.alt_chars || fa != alerts {
                         return Err(if wmask != 0 {
                             "CollidePlayers: an enemy SEAL's weapon weight (m_wep_seq, its kit not ticked) changes the answer"
                         } else {
@@ -212,12 +177,8 @@ fn perms(v: &[usize]) -> Vec<Vec<usize>> {
 /// the list not yet made -- false).
 pub(crate) fn sensor_check(me: u32, last: Option<&[Seen]>, sense_sq: f32) -> bool {
     let Some(last) = last else { return false };
-    let Some(mine) = last.iter().find(|s| s.id == me) else {
-        return false;
-    };
-    last.iter()
-        .filter(|s| s.id != me && s.alive)
-        .any(|s| dist_sq(mine.pos, s.pos) <= sense_sq)
+    let Some(mine) = last.iter().find(|s| s.id == me) else { return false };
+    last.iter().filter(|s| s.id != me && s.alive).any(|s| dist_sq(mine.pos, s.pos) <= sense_sq)
 }
 
 /// body_collide_tick's gate before the call: the motion all but stopped (squared under 0x64FCD0) skips it.
@@ -273,10 +234,7 @@ pub(crate) fn held_node(kit: &sim::kit::Kit) -> Option<&'static [u8]> {
 /// with a magazine holding rounds. The caller takes it at the SEAL's first frame (the mission's start) and keeps it
 /// (EnableMPBombGear's other callers -- the bomb planted -- not run here).
 pub(crate) fn satchel_worn(kit: &sim::kit::Kit) -> bool {
-    kit.items
-        .iter()
-        .enumerate()
-        .any(|(i, &(id, _))| (id == 152 || id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0)))
+    kit.items.iter().enumerate().any(|(i, &(id, _))| (id == 152 || id == 154) && kit.reloads.get(i).is_some_and(|r| r.iter().any(|&n| n > 0)))
 }
 
 impl BodySrc {
@@ -289,19 +247,7 @@ impl BodySrc {
 
     pub(crate) fn of(child: usize, pl: &sim::play::Player, satchel: bool) -> BodySrc {
         let look = pl.ai_look.map(|l| l.curr_dir).or(pl.look.look_done.then_some(pl.look.look_dir));
-        BodySrc {
-            child,
-            parts: pl.ps.parts.clone(),
-            quat: pl.quat.0,
-            held: held_node(&pl.body.kit),
-            satchel,
-            look,
-            vel_w: pl.vel_w,
-            node_pos: pl.pos,
-            stance: pl.body.stack.state as u32,
-            invisible: false,
-            aim: pl.aim.point,
-        }
+        BodySrc { child, parts: pl.ps.parts.clone(), quat: pl.quat.0, held: held_node(&pl.body.kit), satchel, look, vel_w: pl.vel_w, node_pos: pl.pos, stance: pl.body.stack.state as u32, invisible: false, aim: pl.aim.point }
     }
 }
 

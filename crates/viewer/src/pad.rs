@@ -52,10 +52,7 @@ impl Gamepad {
             eprintln!("[pad] {name}: /dev/input/{node} not readable");
             return Gamepad::default();
         };
-        let g = Gamepad {
-            down: Default::default(),
-            sticks: Arc::new(Mutex::new(([128; 4], false, false))),
-        };
+        let g = Gamepad { down: Default::default(), sticks: Arc::new(Mutex::new(([128; 4], false, false))) };
         let d = g.down.clone();
         let sk = g.sticks.clone();
         let _ = std::thread::Builder::new().name("pad".into()).spawn(move || {
@@ -102,11 +99,7 @@ impl Gamepad {
                         if !(0..=255).contains(&v) {
                             k.1 = true;
                         }
-                        let b = if k.1 {
-                            ((v.clamp(-32768, 32767) + 32768) >> 8) as u8
-                        } else {
-                            v as u8
-                        };
+                        let b = if k.1 { ((v.clamp(-32768, 32767) + 32768) >> 8) as u8 } else { v as u8 };
                         let i = match c {
                             ABS_X => 0,
                             ABS_Y => 1,
@@ -153,9 +146,7 @@ fn find() -> Option<(String, String)> {
             .find_map(|l| l.strip_prefix("N: Name="))
             .map(|n| n.trim_matches('"').to_string())
             .unwrap_or_default();
-        let Some(h) = dev.lines().find_map(|l| l.strip_prefix("H: Handlers=")) else {
-            continue;
-        };
+        let Some(h) = dev.lines().find_map(|l| l.strip_prefix("H: Handlers=")) else { continue };
         let hs: Vec<&str> = h.split_whitespace().collect();
         if hs.iter().any(|x| x.starts_with("js"))
             && let Some(ev) = hs.iter().find(|x| x.starts_with("event"))

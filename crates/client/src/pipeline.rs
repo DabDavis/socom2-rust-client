@@ -363,16 +363,9 @@ impl VuProf {
             })
         });
         #[cfg(feature = "oracle")]
-        return Some(VuProf {
-            every,
-            spec,
-            ..Default::default()
-        });
+        return Some(VuProf { every, spec, ..Default::default() });
         #[cfg(not(feature = "oracle"))]
-        Some(VuProf {
-            every,
-            ..Default::default()
-        })
+        Some(VuProf { every, ..Default::default() })
     }
     fn end_frame(&mut self) {
         self.frames += 1;
@@ -421,10 +414,7 @@ impl VuProf {
             sp.by.clear();
             eprintln!("[vu1]   refused on: {:?}", sp.why);
             if sp.by_frame {
-                eprintln!(
-                    "[vu1]   frame mode: launches before the first refusal {} pairs {}",
-                    sp.launch_ok, sp.pairs_ok
-                );
+                eprintln!("[vu1]   frame mode: launches before the first refusal {} pairs {}", sp.launch_ok, sp.pairs_ok);
                 (sp.launch_ok, sp.pairs_ok) = (0, 0);
             }
             sp.why.clear();
@@ -446,10 +436,7 @@ impl SpecExp {
         e[10] += self.true_res.len() as u64;
         if self.dead || self.spec_res.len() != self.true_res.len() {
             e[3] += 1;
-            *self
-                .why
-                .entry(format!("dead after {} of {}", self.spec_res.len(), self.true_res.len()))
-                .or_default() += 1;
+            *self.why.entry(format!("dead after {} of {}", self.spec_res.len(), self.true_res.len())).or_default() += 1;
         } else {
             if !self.trk.ok {
                 // what else would refuse it
@@ -459,11 +446,7 @@ impl SpecExp {
                 *self.why.entry(format!("untracked, then {v:?}")).or_default() += 1;
             }
             let (mut cs, mut cm) = (ts, tm.clone());
-            match self
-                .trk
-                .valid(&gs, &gm, &ts, &tm)
-                .and_then(|_| self.trk.commit(&gs, &gm, &self.vu.state, &self.vu.mem, &mut cs, &mut cm))
-            {
+            match self.trk.valid(&gs, &gm, &ts, &tm).and_then(|_| self.trk.commit(&gs, &gm, &self.vu.state, &self.vu.mem, &mut cs, &mut cm)) {
                 Ok(()) => {
                     let same = self.spec_res == self.true_res && cs == *ls && cm == *lm;
                     e[if same { 1 } else { 2 }] += 1;
@@ -484,10 +467,7 @@ impl SpecExp {
                     let (g, t) = (mv(&gs), mv(&ts));
                     for b in 0..10 {
                         if r.m >> b & 1 != 0 && g[b] != t[b] {
-                            *self
-                                .why
-                                .entry(["accx", "accy", "accz", "accw", "q", "p", "i", "mac", "clip", "status"][b].into())
-                                .or_default() += 1;
+                            *self.why.entry(["accx", "accy", "accz", "accw", "q", "p", "i", "mac", "clip", "status"][b].into()).or_default() += 1;
                         }
                     }
                     let mut nq = 0;
@@ -515,11 +495,7 @@ impl SpecExp {
     fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
         let wlog = vu.wlog.as_mut().map(std::mem::take).unwrap_or_default();
         // VU1_SPEC=frame: a segment is a frame's launches
-        let head = if self.by_frame {
-            std::mem::take(&mut self.frame_mark)
-        } else {
-            pc != 873 && self.last_pc == 873
-        };
+        let head = if self.by_frame { std::mem::take(&mut self.frame_mark) } else { pc != 873 && self.last_pc == 873 };
         self.last_pc = pc;
         if self.vu.micro != vu.micro {
             self.vu.micro.copy_from_slice(&vu.micro);
@@ -583,27 +559,18 @@ impl SpecExp {
                 let g = (self.vu.state, self.vu.mem.clone());
                 let mut t1 = vu::Track::new();
                 let r = self.vu.run_tracked(pc, &mut t1);
-                let ok = r.as_ref().is_ok_and(|r| !r.runaway) && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
+                let ok = r.as_ref().is_ok_and(|r| !r.runaway)
+                    && t1.valid(&g.0, &g.1, &vu.state, &vu.mem).is_ok();
                 if ok {
                     self.pairs_ok += r.map(|r| r.steps as u64).unwrap_or(0);
                     self.launch_ok += 1;
                 } else {
                     let v = t1.valid(&g.0, &g.1, &vu.state, &vu.mem);
-                    *self
-                        .why
-                        .entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100))
-                        .or_default() += 1;
+                    *self.why.entry(format!("first refusal {v:?} at launch {}", self.spec_res.len() / 100 * 100)).or_default() += 1;
                     self.first_fail = Some(self.spec_res.len());
                 }
             }
-            self.spec_res.push(RunResult {
-                end_pc: 0,
-                kicks: Vec::new(),
-                cycle: 0,
-                t: 0,
-                steps: 0,
-                runaway: false,
-            });
+            self.spec_res.push(RunResult { end_pc: 0, kicks: Vec::new(), cycle: 0, t: 0, steps: 0, runaway: false });
             return;
         }
         match self.vu.run_tracked(pc, &mut self.trk) {
@@ -620,9 +587,7 @@ impl VifHost for ToGs<'_> {
     fn before_launch(&mut self, vu: &mut Vu1, pc: u32) {
         if let Some(p) = self.prof.as_mut() {
             let a = (pc as usize & 2047) * 2;
-            let k = vu.micro[a..a + 4]
-                .iter()
-                .fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
+            let k = vu.micro[a..a + 4].iter().fold(0x811c_9dc5u32, |h, &w| (h ^ w).wrapping_mul(0x0100_0193));
             #[cfg(feature = "oracle")]
             if let Some(sp) = p.spec.as_mut() {
                 sp.before_launch(vu, pc);

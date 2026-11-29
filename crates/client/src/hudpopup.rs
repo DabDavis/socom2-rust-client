@@ -43,13 +43,7 @@ pub fn wrap(text: &[u8], font: &Font, scale: f32, width: f32) -> (Vec<Vec<u8>>, 
         }
         let new_space = state != Some(Tok::Space) && space;
         if newline || new_space || (state != Some(Tok::Word) && word_char) {
-            let k = if newline {
-                Tok::Newline
-            } else if space {
-                Tok::Space
-            } else {
-                Tok::Word
-            };
+            let k = if newline { Tok::Newline } else if space { Tok::Space } else { Tok::Word };
             toks.push((i, i, k));
             state = if newline { None } else { Some(k) };
         }
@@ -104,15 +98,7 @@ fn bright(size: f32, text: &[u8], font: &Font, x: f32, y: f32) -> crate::hud::Te
 /// texty, true)` -- C2DString::Load's last argument is `translate`, not a centring: the lines pass false, the prompt
 /// true; read as "centred" the prompt drew `_60000_PRESS_TO_CONTINUE_MSG` raw, centred on its x). Whether the wrap held (false: a word
 /// wider than the window -- the game keeps the lines before it).
-pub fn leaves(
-    m: &crate::popup::Message,
-    c: &crate::popup::Common,
-    text: &[u8],
-    prompt: &[u8],
-    font: &Font,
-    face: &str,
-    out: &mut Vec<Leaf>,
-) -> bool {
+pub fn leaves(m: &crate::popup::Message, c: &crate::popup::Common, text: &[u8], prompt: &[u8], font: &Font, face: &str, out: &mut Vec<Leaf>) -> bool {
     let probe = m.layout(c, 0);
     let (lines, ok) = wrap(text, font, probe.wrap_scale, probe.wrap_width);
     let l = m.layout(c, lines.len());

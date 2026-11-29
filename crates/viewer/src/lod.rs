@@ -68,31 +68,18 @@ impl Scene {
         // no render yet: every node's stamp the constructor's 0 (zVid.frameNumber long past 1 by the load's frames):
         // none drawn
         if renders > 0 && self.lod.renders.is_some_and(|r| r + 1 != renders) {
-            return Err(format!(
-                "{} renders since the last tick (the stamps' frame not this side's)",
-                renders - self.lod.renders.unwrap()
-            ));
+            return Err(format!("{} renders since the last tick (the stamps' frame not this side's)", renders - self.lod.renders.unwrap()));
         }
-        if renders > 0
-            && let Some(e) = &self.pipe.rendered_refused
-        {
+        if renders > 0 && let Some(e) = &self.pipe.rendered_refused {
             return Err(format!("the last RenderWorld refused ({e}): its stamps partial"));
         }
-        let drawn: std::collections::HashSet<&[u8]> = if renders == 0 {
-            Default::default()
-        } else {
-            self.pipe.rendered.iter().map(|v| v.as_slice()).collect()
-        };
+        let drawn: std::collections::HashSet<&[u8]> = if renders == 0 { Default::default() } else { self.pipe.rendered.iter().map(|v| v.as_slice()).collect() };
         let f = self.mz.as_ref().and_then(|m| m.free.as_ref()).ok_or("no free walk")?;
         let live = self.tlive.as_ref().ok_or("the target lists not set up")?;
         let me = f.seals.iter().position(|s| s.player).ok_or("no player in the census")?;
         let list = live.list_of(me)?;
         let w = self.world.as_ref().ok_or("no world")?;
-        let node_drawn = |child: Option<usize>| -> bool {
-            child
-                .and_then(|c| w.tree.children.get(c))
-                .is_some_and(|n| drawn.contains(n.name.as_slice()))
-        };
+        let node_drawn = |child: Option<usize>| -> bool { child.and_then(|c| w.tree.children.get(c)).is_some_and(|n| drawn.contains(n.name.as_slice())) };
         let mut seals = vec![];
         let mut census = vec![];
         for (id, d) in list {
@@ -101,35 +88,16 @@ impl Scene {
             let ai = !s.player;
             let awake = match f.ctls.get(j).and_then(|k| k.as_ref()) {
                 Some(k) => !(k.asleep || k.snoozing),
-                None if ai => {
-                    return Err(format!(
-                        "{}: an AI SEAL with no controller (its sleep bits unknown)",
-                        String::from_utf8_lossy(&s.name)
-                    ));
-                }
+                None if ai => return Err(format!("{}: an AI SEAL with no controller (its sleep bits unknown)", String::from_utf8_lossy(&s.name))),
                 None => true,
             };
             // its world child: the census's, else the follower body's
             let child = s.child.or_else(|| self.followers.iter().find(|x| x.idx == j).map(|x| x.play.child));
-            seals.push(sim::tlist::LodSeal {
-                id,
-                dist_sq: d,
-                ai,
-                awake,
-                rendered: node_drawn(child),
-                flags: self.lod.flags.get(&j).copied().unwrap_or(0),
-            });
+            seals.push(sim::tlist::LodSeal { id, dist_sq: d, ai, awake, rendered: node_drawn(child), flags: self.lod.flags.get(&j).copied().unwrap_or(0) });
             census.push(j);
         }
         let g = &p.player.gate;
-        let inp = sim::tlist::LodIn {
-            zoomed: g.scope || g.binocs,
-            opt: p.ctrl_switch,
-            lean_limit,
-            step_limit,
-            rendered: node_drawn(Some(p.child)),
-            own: 0,
-        };
+        let inp = sim::tlist::LodIn { zoomed: g.scope || g.binocs, opt: p.ctrl_switch, lean_limit, step_limit, rendered: node_drawn(Some(p.child)), own: 0 };
         if inp.zoomed {
             for (s, &j) in seals.iter().zip(&census) {
                 if !self.lod.flags.contains_key(&j) && s.dist_sq >= 625.0 * 100.0 && (s.rendered || !inp.opt) && !(s.ai && !s.awake) {

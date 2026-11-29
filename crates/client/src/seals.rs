@@ -19,11 +19,7 @@ pub struct Placed {
 pub fn script<'a>(cast: &'a Cast, name: &[u8]) -> Option<&'a Common> {
     let m = cast.motion.as_ref()?;
     let (a, c) = m.find(name)?;
-    Some(if a == 0 {
-        &m.common.commons[c]
-    } else {
-        &m.map.as_ref()?.commons[c]
-    })
+    Some(if a == 0 { &m.common.commons[c] } else { &m.map.as_ref()?.commons[c] })
 }
 
 /// The type `ty` made at `m`, posed by the script `anim` at `t` or else in its creation pose (OrientParts,
@@ -42,9 +38,7 @@ pub fn spawn(
     m: &[f32; 16],
     anim: Option<(&[u8], f32)>,
 ) -> Result<Placed, String> {
-    let mut seal = cast
-        .make(assets, world, ty, name, control, m)
-        .ok_or("the type makes no SEAL in this world")?;
+    let mut seal = cast.make(assets, world, ty, name, control, m).ok_or("the type makes no SEAL in this world")?;
     match anim {
         // the script looked up after the make: the first body to add a script fixes its slots
         Some((a, t)) => {

@@ -1166,7 +1166,9 @@ impl Gs {
         {
             return v;
         }
-        let v = crate::tex::blocks(t).iter().any(|&b| self.mem.is_fb_watched(b));
+        let v = crate::tex::blocks(t)
+            .iter()
+            .any(|&b| self.mem.is_fb_watched(b));
         self.fb_touch.insert(key, (g, v));
         v
     }

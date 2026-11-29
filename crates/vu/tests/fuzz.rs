@@ -508,9 +508,7 @@ fn tracked_runs_commit_only_what_they_read() {
             continue;
         }
         let (mut cs, mut cm) = (st, mem.clone());
-        let ok = trk
-            .valid(&gs, &gm, &st, &mem)
-            .and_then(|_| trk.commit(&gs, &gm, &g.state, &g.mem, &mut cs, &mut cm));
+        let ok = trk.valid(&gs, &gm, &st, &mem).and_then(|_| trk.commit(&gs, &gm, &g.state, &g.mem, &mut cs, &mut cm));
         match ok {
             Err(e) => {
                 *refusals.entry(format!("{e:?}")).or_insert(0u64) += 1;

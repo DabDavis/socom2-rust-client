@@ -16,7 +16,7 @@ use crate::tables::*;
 
 mod tc;
 mod track;
-pub use track::{R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, Refusal, RegSet, Track};
+pub use track::{R_ACC, R_CLIP, R_I, R_MAC, R_P, R_Q, R_STATUS, RegSet, Refusal, Track};
 
 const NFLAG: usize = 8;
 
@@ -652,6 +652,7 @@ impl Default for Model {
     }
 }
 
+
 #[derive(Clone, Debug)]
 pub struct Snaps {
     /// A flag per pair (2048): snapshot before it runs.
@@ -877,6 +878,7 @@ fn fsub<const NEAR: bool>(a: u32, b: u32) -> u32 {
         fh::sub(a, b)
     }
 }
+
 
 #[inline(always)]
 fn memw(mem: &mut [u32; MEMQ * 4], a: usize, d: u32, v: &[u32; 4]) {
@@ -2886,11 +2888,7 @@ fn trace_row(
     let mac = matches!(o.lname, L_FMAND | L_FMOR | L_FMEQ);
     let clip = matches!(o.lname, L_FCGET | L_FCAND | L_FCEQ | L_FCOR);
     if mac || clip {
-        let (f, n, rows) = if mac {
-            (&b.mac, b.nmac, &*mac_rows)
-        } else {
-            (&b.clip, b.nclip, &*clip_rows)
-        };
+        let (f, n, rows) = if mac { (&b.mac, b.nmac, &*mac_rows) } else { (&b.clip, b.nclip, &*clip_rows) };
         let (mut best, mut src) = (-1, -1isize);
         for k in n.saturating_sub(NFLAG)..n {
             let e = f[k & (NFLAG - 1)];

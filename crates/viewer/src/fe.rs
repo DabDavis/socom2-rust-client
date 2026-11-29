@@ -51,12 +51,7 @@ impl FrontEnd {
             front.tables.load(&mut f, "UIX", 0);
         }
         // (lane ai31) FE_EXIT=1: the stats screen's front end (CExitState::Init's archives, anims and table)
-        let mut fe = if exit {
-            Frontend::exit_from_disc(&open)
-        } else {
-            Frontend::from_disc(&open)
-        }
-        .ok_or("the front end's data")?;
+        let mut fe = if exit { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
         setup(&mut fe);
         let mut s = FrontEnd {
             fe,
@@ -108,8 +103,7 @@ impl FrontEnd {
         }
         let menu = self.fe.drawn_menu(&self.front.tables);
         self.front.sync_models(&menu, &self.fe.model_nodes);
-        self.front
-            .frame(&menu, &self.fe.s.design, &client::front::Live::of(&self.fe), true, &mut self.pipe);
+        self.front.frame(&menu, &self.fe.s.design, &client::front::Live::of(&self.fe), true, &mut self.pipe);
     }
 
     /// The displayed picture: the buffer this frame drew (the next swap shows it), as RGB.
@@ -198,12 +192,7 @@ pub fn run_script(s: &mut FrontEnd, script: &str, out: &std::path::Path, tag: &s
         s.draw();
         s.pipe.gs.rasterize = false;
         if std::env::var_os("FE_DEBUG").is_some() {
-            eprintln!(
-                "[fe] debug: refused {:?}; the fader {}; {} menu nodes",
-                s.fe.z.refused,
-                s.fe.s.fader_trans,
-                s.fe.s.menu.nodes.len()
-            );
+            eprintln!("[fe] debug: refused {:?}; the fader {}; {} menu nodes", s.fe.z.refused, s.fe.s.fader_trans, s.fe.s.menu.nodes.len());
         }
         let (r, rgb) = s.picture().ok_or("no display")?;
         let p = out.join(format!("fe{tag}_{frame:05}_{}.png", s.screen_name()));

@@ -28,134 +28,24 @@ fn same(a: &Leaf, b: &Leaf) -> Result<(), String> {
     const F: u32 = 0x4C;
     let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     match (a, b) {
-        (
-            Leaf::Bitmap {
-                on,
-                flags,
-                x,
-                y,
-                w,
-                h,
-                prim,
-                rgb,
-                uv,
-                texture,
-                ..
-            },
-            Leaf::Bitmap {
-                on: on2,
-                flags: f2,
-                x: x2,
-                y: y2,
-                w: w2,
-                h: h2,
-                prim: p2,
-                rgb: r2,
-                uv: u2,
-                texture: t2,
-                ..
-            },
-        ) => {
-            let l = (
-                *on,
-                flags & F,
-                x,
-                y,
-                w,
-                h,
-                prim,
-                bits(rgb.as_flattened()),
-                bits(uv.as_flattened()),
-                texture,
-            );
-            let r = (
-                *on2,
-                f2 & F,
-                x2,
-                y2,
-                w2,
-                h2,
-                p2,
-                bits(r2.as_flattened()),
-                bits(u2.as_flattened()),
-                t2,
-            );
+        (Leaf::Bitmap { on, flags, x, y, w, h, prim, rgb, uv, texture, .. }, Leaf::Bitmap { on: on2, flags: f2, x: x2, y: y2, w: w2, h: h2, prim: p2, rgb: r2, uv: u2, texture: t2, .. }) => {
+            let l = (*on, flags & F, x, y, w, h, prim, bits(rgb.as_flattened()), bits(uv.as_flattened()), texture);
+            let r = (*on2, f2 & F, x2, y2, w2, h2, p2, bits(r2.as_flattened()), bits(u2.as_flattened()), t2);
             if !*on && !*on2 {
                 return Ok(());
             }
-            if l != r {
-                Err(format!("bitmap ours {l:?} record {r:?}"))
-            } else {
-                Ok(())
-            }
+            if l != r { Err(format!("bitmap ours {l:?} record {r:?}")) } else { Ok(()) }
         }
         (
-            Leaf::Str {
-                on,
-                flags,
-                num_chars,
-                font,
-                pos,
-                scale,
-                scale2,
-                off,
-                color,
-                centered,
-                right,
-                bright,
-                first_char,
-                charwidth,
-                text,
-                ..
-            },
-            Leaf::Str {
-                on: on2,
-                flags: f2,
-                num_chars: n2,
-                font: fo2,
-                pos: p2,
-                scale: s2,
-                scale2: ss2,
-                off: o2,
-                color: c2,
-                centered: ce2,
-                right: ri2,
-                bright: b2,
-                first_char: fc2,
-                charwidth: cw2,
-                text: t2,
-                ..
-            },
+            Leaf::Str { on, flags, num_chars, font, pos, scale, scale2, off, color, centered, right, bright, first_char, charwidth, text, .. },
+            Leaf::Str { on: on2, flags: f2, num_chars: n2, font: fo2, pos: p2, scale: s2, scale2: ss2, off: o2, color: c2, centered: ce2, right: ri2, bright: b2, first_char: fc2, charwidth: cw2, text: t2, .. },
         ) => {
             if !*on && !*on2 {
                 return Ok(());
             }
-            let l = format!(
-                "{:?}",
-                (
-                    (*on, flags & F, num_chars, font, pos, [scale, scale2], off, color),
-                    (
-                        centered,
-                        right,
-                        bright,
-                        first_char,
-                        charwidth.to_bits(),
-                        String::from_utf8_lossy(text)
-                    )
-                )
-            );
-            let r = format!(
-                "{:?}",
-                (
-                    (*on2, f2 & F, n2, fo2, p2, [s2, ss2], o2, c2),
-                    (ce2, ri2, b2, fc2, cw2.to_bits(), String::from_utf8_lossy(t2))
-                )
-            );
-            if l != r {
-                Err(format!("string ours {l} record {r}"))
-            } else {
-                Ok(())
-            }
+            let l = format!("{:?}", ((*on, flags & F, num_chars, font, pos, [scale, scale2], off, color), (centered, right, bright, first_char, charwidth.to_bits(), String::from_utf8_lossy(text))));
+            let r = format!("{:?}", ((*on2, f2 & F, n2, fo2, p2, [s2, ss2], o2, c2), (ce2, ri2, b2, fc2, cw2.to_bits(), String::from_utf8_lossy(t2))));
+            if l != r { Err(format!("string ours {l} record {r}")) } else { Ok(()) }
         }
         _ => Err(format!("kinds differ: ours {a:?} record {b:?}")),
     }
@@ -287,14 +177,7 @@ fn read(path: &str, k: &DeathK, from: u32, to: u32) -> Rec {
                 dc_ok = false;
                 continue;
             }
-            let i = DcIn {
-                bc,
-                bc_state: st,
-                last_hit_by: p.0.killer,
-                controller: true,
-                stick: [0.0; 2],
-                fwdlook_x: 0.0,
-            };
+            let i = DcIn { bc, bc_state: st, last_hit_by: p.0.killer, controller: true, stick: [0.0; 2], fwdlook_x: 0.0 };
             match c.update(k, &i, dt) {
                 Ok(evs) => {
                     for e in evs {
@@ -307,9 +190,7 @@ fn read(path: &str, k: &DeathK, from: u32, to: u32) -> Rec {
                 }
                 Err(e) => panic!("the death camera refused: {e}"),
             }
-            if format!("{:?}", (c.state, c.timer.to_bits(), c.flashcounter))
-                == format!("{:?}", (p.0.state, p.0.timer.to_bits(), p.0.flashcounter))
-            {
+            if format!("{:?}", (c.state, c.timer.to_bits(), c.flashcounter)) == format!("{:?}", (p.0.state, p.0.timer.to_bits(), p.0.flashcounter)) {
                 dc_same += 1;
             } else {
                 if dc_ok {
@@ -352,9 +233,7 @@ fn read(path: &str, k: &DeathK, from: u32, to: u32) -> Rec {
             }
             _ => {
                 // the leaves kept from the death camera's start on (the frames before: the living HUD, hud_record's)
-                let Some(c) = cur.filter(|_| dc_lines > 0 || entry.is_some()) else {
-                    continue;
-                };
+                let Some(c) = cur.filter(|_| dc_lines > 0 || entry.is_some()) else { continue };
                 match ui::hud::parse(kind, &mut it, &l) {
                     Some(Leaf::Obj { space, off }) => obj = (space, off),
                     Some(Leaf::Phase(_)) | None => {}
@@ -366,15 +245,7 @@ fn read(path: &str, k: &DeathK, from: u32, to: u32) -> Rec {
     if let Some(f) = exit_field {
         exit_screen = fields.get(&f).copied();
     }
-    Rec {
-        frames,
-        killer,
-        dc_lines,
-        dc_same,
-        dc_stop,
-        end_mission,
-        exit_screen,
-    }
+    Rec { frames, killer, dc_lines, dc_same, dc_stop, end_mission, exit_screen }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -396,13 +267,7 @@ const LETTERBOX: [u64; 2] = [0x1a100, 0x1a180];
 const PIGGY: u64 = 0x19d38;
 
 fn run(rec: &Rec, mut hud: Hud, killed_by: &[u8], name: Option<&[u8]>, ctl: Ctl) -> Out {
-    let mut o = Out {
-        frames: 0,
-        compared: 0,
-        differ: 0,
-        flashes: 0,
-        first: vec![],
-    };
+    let mut o = Out { frames: 0, compared: 0, differ: 0, flashes: 0, first: vec![] };
     let mut dead = false;
     // GetHUDOwner: the SEAL the game camera follows (m_bc) -- the player until the death camera's Follow moves it
     let mut owner = 2u32;
@@ -464,10 +329,7 @@ fn run(rec: &Rec, mut hud: Hud, killed_by: &[u8], name: Option<&[u8]>, ctl: Ctl)
         for (i, off) in LETTERBOX.iter().enumerate() {
             let b = &hud.letterbox.bars[i];
             let mine = b.on.then(|| b.leaf());
-            assert!(
-                mine.as_ref()
-                    .is_none_or(|m| ours.iter().any(|l| format!("{l:?}") == format!("{m:?}")))
-            );
+            assert!(mine.as_ref().is_none_or(|m| ours.iter().any(|l| format!("{l:?}") == format!("{m:?}"))));
             cmp(format!("letterbox {i}"), mine.as_ref(), rec_of(*off), &mut o);
         }
         for i in 0..6 {
@@ -476,23 +338,7 @@ fn run(rec: &Rec, mut hud: Hud, killed_by: &[u8], name: Option<&[u8]>, ctl: Ctl)
         }
         // the flashes on, in order, against the heap's full-screen untextured bitmaps
         let mine: Vec<Leaf> = hud.flashes.iter().filter(|f| f.bmp.on).map(|f| f.bmp.leaf()).collect();
-        let theirs: Vec<&Leaf> = f
-            .leaves
-            .iter()
-            .filter(|(x, l)| {
-                x.0 == b'a'
-                    && matches!(
-                        l,
-                        Leaf::Bitmap {
-                            texture: None,
-                            w: 640,
-                            h: 448,
-                            ..
-                        }
-                    )
-            })
-            .map(|(_, l)| l)
-            .collect();
+        let theirs: Vec<&Leaf> = f.leaves.iter().filter(|(x, l)| x.0 == b'a' && matches!(l, Leaf::Bitmap { texture: None, w: 640, h: 448, .. })).map(|(_, l)| l).collect();
         o.flashes += mine.len();
         for i in 0..mine.len().max(theirs.len()) {
             cmp(format!("flash {i}"), mine.get(i), theirs.get(i).copied(), &mut o);
@@ -507,11 +353,7 @@ fn hud_death() {
     let rec = std::env::var("SOCOM_CB_DIE").unwrap_or_else(|_| format!("{}/.cache/socom-combat/cb-die-1", std::env::var("HOME").unwrap()));
     let log = format!("{rec}/run.log");
     if !gamez::runlog::exists(&log) {
-        assert_eq!(
-            std::env::var("SIM_ALLOW_SKIP").as_deref(),
-            Ok("1"),
-            "hud_death: no {log} (SIM_ALLOW_SKIP=1 to skip)"
-        );
+        assert_eq!(std::env::var("SIM_ALLOW_SKIP").as_deref(), Ok("1"), "hud_death: no {log} (SIM_ALLOW_SKIP=1 to skip)");
         println!("SKIP: no {log}");
         return;
     }
@@ -523,39 +365,20 @@ fn hud_death() {
     let k = DeathK::read(&|a| ovl.ftscore.at(a, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))).expect("the statics");
     // the frames: the death's (found as the record runs) to the exit screen's first (the debrief's leaves)
     let r = read(&log, &k, 0, u32::MAX);
-    let death = r
-        .frames
-        .iter()
-        .find(|(_, f)| f.alive.is_some_and(|(b, a)| b && !a))
-        .map(|(&n, _)| n)
-        .expect("the owner's death");
+    let death = r.frames.iter().find(|(_, f)| f.alive.is_some_and(|(b, a)| b && !a)).map(|(&n, _)| n).expect("the owner's death");
     // to the exit screen (dlgExitState's frame) or our death camera's last return, whichever first
     let screen = r.exit_screen.unwrap_or(u32::MAX);
     let end = screen.min(r.dc_stop.unwrap_or(u32::MAX));
-    println!(
-        "the end fade's EndMission (ours): before HUD frame {:?}; the record's exit screen at {:?}",
-        r.end_mission, r.exit_screen
-    );
-    assert!(
-        r.exit_screen.is_some() && r.end_mission == r.exit_screen,
-        "the end fade's EndMission on the exit screen's frame"
-    );
+    println!("the end fade's EndMission (ours): before HUD frame {:?}; the record's exit screen at {:?}", r.end_mission, r.exit_screen);
+    assert!(r.exit_screen.is_some() && r.end_mission == r.exit_screen, "the end fade's EndMission on the exit screen's frame");
     // the mission's HUD frames (those CHUD::Tick ran on) to the exit screen: the living ones run the clock alone
-    let rec = Rec {
-        frames: r.frames.into_iter().filter(|(n, f)| *n < end && f.alive.is_some()).collect(),
-        ..r
-    };
+    let rec = Rec { frames: r.frames.into_iter().filter(|(n, f)| *n < end && f.alive.is_some()).collect(), ..r };
     println!(
         "{log}: the death at HUD frame {death}, the exit screen at {screen}, compared to {end} (our death camera's last return); {} UpdateDeathCamState returns, ours {} of them alike (state, timer, flash count)",
         rec.dc_lines, rec.dc_same
     );
 
-    let game = disc
-        .entries()
-        .iter()
-        .map(|e| e.path.to_ascii_lowercase())
-        .find(|p| p.ends_with("/m51.zdb"))
-        .expect("m51.zdb");
+    let game = disc.entries().iter().map(|e| e.path.to_ascii_lowercase()).find(|p| p.ends_with("/m51.zdb")).expect("m51.zdb");
     let mut files = gamez::files::Files::new(disc);
     files.mount(Some(&game)).expect("the package");
     let mut eng = gamez::world::Engine::new();
@@ -571,24 +394,12 @@ fn hud_death() {
     let mut tables = ui::loc::Tables::default();
     tables.load(&mut files, "HudC", 0);
     let killed_by = tables.string(0xec4f).to_vec();
-    let z = files
-        .open("run/sp/m51/readerm.zar")
-        .and_then(|f| gamez::zar::Zar::open(&f, 0, 1))
-        .expect("readerm.zar");
-    let v = z
-        .root
-        .find(b"vehicles.rdr")
-        .and_then(|k| z.fetch(k))
-        .and_then(gamez::rdr::create)
-        .expect("vehicles.rdr");
+    let z = files.open("run/sp/m51/readerm.zar").and_then(|f| gamez::zar::Zar::open(&f, 0, 1)).expect("readerm.zar");
+    let v = z.root.find(b"vehicles.rdr").and_then(|k| z.fetch(k)).and_then(gamez::rdr::create).expect("vehicles.rdr");
     let entries = sim::mstart::read_vehicles(&v);
     let killer = rec.killer.expect("the killer's id");
     let name = entries.get((killer as usize).wrapping_sub(2)).map(|e| e.display.clone());
-    println!(
-        "KILLED BY: {:?}; the killer {killer}: {:?}",
-        String::from_utf8_lossy(&killed_by),
-        name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned())
-    );
+    println!("KILLED BY: {:?}; the killer {killer}: {:?}", String::from_utf8_lossy(&killed_by), name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned()));
     let translate = |s: &[u8]| s.to_vec();
     let hud = Hud::init(&font, "font_text_01", &size, &translate);
 
@@ -596,16 +407,10 @@ fn hud_death() {
     for d in &o.first {
         println!("{d}");
     }
-    println!(
-        "{} frames dead, {} leaves compared ({} flash leaves of ours), {} differ",
-        o.frames, o.compared, o.flashes, o.differ
-    );
+    println!("{} frames dead, {} leaves compared ({} flash leaves of ours), {} differ", o.frames, o.compared, o.flashes, o.differ);
     let c1 = run(&rec, hud.clone(), &killed_by, name.as_deref(), Ctl::NoDiedArm);
     let c2 = run(&rec, hud.clone(), &killed_by, name.as_deref(), Ctl::FlashNextDt);
-    println!(
-        "controls: the owner-died arm left out {} differ; the flashes ticked with the next frame's dT {} differ",
-        c1.differ, c2.differ
-    );
+    println!("controls: the owner-died arm left out {} differ; the flashes ticked with the next frame's dT {} differ", c1.differ, c2.differ);
     assert!(o.frames > 100 && o.flashes > 0);
     assert_eq!(o.differ, 0, "the dead HUD's leaves");
     assert!(c1.differ > 0 && c2.differ > 0, "the controls must differ");

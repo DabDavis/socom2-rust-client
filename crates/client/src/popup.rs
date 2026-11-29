@@ -91,16 +91,7 @@ pub struct Common {
 
 impl Default for Common {
     fn default() -> Self {
-        Common {
-            top: 10.0,
-            left: 20.0,
-            bottom: 20.0,
-            prompt: None,
-            opacity: 1.0,
-            force_open: 0.0,
-            open_sound: None,
-            close_sound: None,
-        }
+        Common { top: 10.0, left: 20.0, bottom: 20.0, prompt: None, opacity: 1.0, force_open: 0.0, open_sound: None, close_sound: None }
     }
 }
 
@@ -168,13 +159,7 @@ impl Message {
         let width = tag_ipnt2d(popup, b"WindowSize")[0];
         let text_size = real(popup, b"TextSize", 1.0) * 1.1429f32;
         let line_interval = real(popup, b"LineInterval", 20.0);
-        Message {
-            pos,
-            width,
-            text_size,
-            line_interval,
-            text_id: string(Some(popup), b"TextId").unwrap_or_default(),
-        }
+        Message { pos, width, text_size, line_interval, text_id: string(Some(popup), b"TextId").unwrap_or_default() }
     }
 
     /// hudOpenPopup's layout for `lines` wrapped lines (SkbWrapText's, on the HUD's font at [`Layout::wrap_scale`]
@@ -232,14 +217,8 @@ pub struct Layout {
 impl Popups {
     /// hudInit's pop-up part from hud.rdr (`None`: no definitions there).
     pub fn read(hud: &Value) -> Popups {
-        let mut p = Popups {
-            on: true,
-            ..Default::default()
-        };
-        let common = rdr::findtag(hud, b"EventPopups")
-            .and_then(|f| f.value())
-            .and_then(|e| rdr::findtag(e, b"Common"))
-            .and_then(|f| f.value());
+        let mut p = Popups { on: true, ..Default::default() };
+        let common = rdr::findtag(hud, b"EventPopups").and_then(|f| f.value()).and_then(|e| rdr::findtag(e, b"Common")).and_then(|f| f.value());
         if let Some(c) = common {
             let d = Common::default();
             p.common = Common {
@@ -260,32 +239,15 @@ impl Popups {
                 let kind = match ty.as_deref().map(<[u8]>::to_ascii_lowercase).as_deref() {
                     Some(b"actionicon1sttime") => {
                         let icons = trig.and_then(|t| rdr::findtag(t, b"Icons")).and_then(|f| f.value());
-                        let names = icons
-                            .map(|i| i.items().iter().map(|v| v.string().unwrap_or_default().to_vec()).collect())
-                            .unwrap_or_default();
-                        Kind::Icons {
-                            names,
-                            map: string(trig, b"Mission"),
-                        }
+                        let names = icons.map(|i| i.items().iter().map(|v| v.string().unwrap_or_default().to_vec()).collect()).unwrap_or_default();
+                        Kind::Icons { names, map: string(trig, b"Mission") }
                     }
-                    Some(b"animcmd") => Kind::AnimCmd {
-                        name: string(trig, b"Name"),
-                    },
-                    Some(b"objunderret1sttime") => Kind::Object {
-                        name: string(trig, b"ObjName"),
-                        map: string(trig, b"Mission"),
-                    },
-                    Some(b"hudobjective") => Kind::Valve {
-                        name: string(trig, b"Valve"),
-                        map: string(trig, b"Mission"),
-                    },
+                    Some(b"animcmd") => Kind::AnimCmd { name: string(trig, b"Name") },
+                    Some(b"objunderret1sttime") => Kind::Object { name: string(trig, b"ObjName"), map: string(trig, b"Mission") },
+                    Some(b"hudobjective") => Kind::Valve { name: string(trig, b"Valve"), map: string(trig, b"Mission") },
                     _ => continue,
                 };
-                p.triggers.push(Trigger {
-                    kind,
-                    done: false,
-                    message: Message::read(popup),
-                });
+                p.triggers.push(Trigger { kind, done: false, message: Message::read(popup) });
             }
         }
         p
@@ -332,10 +294,7 @@ impl Popups {
         }
         // hudTriggerPopup(const char *): the first by-name trigger equal (strcasecmp; a missing name compares as "")
         let name = name.unwrap_or_default();
-        let k = self
-            .triggers
-            .iter()
-            .position(|t| matches!(&t.kind, Kind::AnimCmd { name: n } if n.as_deref().unwrap_or_default().eq_ignore_ascii_case(name)));
+        let k = self.triggers.iter().position(|t| matches!(&t.kind, Kind::AnimCmd { name: n } if n.as_deref().unwrap_or_default().eq_ignore_ascii_case(name)));
         let Some(k) = k else {
             self.unknown += 1;
             return true;
@@ -395,11 +354,7 @@ impl Popups {
     /// The object-under-the-reticle triggers (hudTickScorePopup's else branch): not run here -- refused when this
     /// mission has one (`map` the mission's database name).
     pub fn reticle_object(&self, map: &[u8]) -> Result<(), String> {
-        match self
-            .triggers
-            .iter()
-            .find(|t| matches!(&t.kind, Kind::Object { map: Some(m), .. } if m.eq_ignore_ascii_case(map)))
-        {
+        match self.triggers.iter().find(|t| matches!(&t.kind, Kind::Object { map: Some(m), .. } if m.eq_ignore_ascii_case(map))) {
             Some(_) => Err("the pop-up under the reticle (ObjUnderRet1stTime): the reticle's object not computed".into()),
             None => Ok(()),
         }
