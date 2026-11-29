@@ -704,6 +704,19 @@ the recording suite 9 of 9 at the baseline. Speed (RX 580, alternated): **M51 `-
 GPU sync 24.8 -> 4.8 ms. What is left a frame (M51): the write-backs' read-back waits, the flush's encode (~3.7 ms,
 ~27 submits), and the remaining CPU texture decodes/uploads of texture-manager loads.
 
+**Lane r0: the GS thread's CPU texture decodes over render targets cut; the native renderer's census.** The
+frame's stages were thought not to overlap; `PIPE_TIMES=1` (`client::pipeline::ptimes`: each pipeline thread's
+idle and busy time, the caller's waits) showed they do, and that the GS thread was the long pole (busy 46.6 of a
+~52 ms M51 `--play` frame; `PIPE_DEBUG=1`: PATH2 27-29 ms). `Gs::context()` decoded every texture on the CPU,
+the post effect's 1024x1024 / 512x512 CT32 textures over the frame buffers among them (a 4 MiB block hash, then
+1M texels) for a decode the GPU back end threw away. With `Gs::gpu_fb_textures` (the viewer's GPU hook sets it) a
+texture touching a GPU-held block gets none, and `GpuGs::texture_for` decodes it on the GPU from `vmem`. Held:
+the M51 `--play --bench 300` run identical to the old path (PNG, PLAY_MEM_HASH, every `[play]` line);
+`SOCOM_GPU_VERIFY=1` 2,340 checks 0 differ; `identity.sh` 103/103; `threaded.rs` 0 differ; image.rs; the
+recording suite 9/9. **M51 `--play` 18.7 -> 30.0 fps.** The census (`VU1_TAGS=1`: VU1 commands by tag at the
+native dispatch, the GPU back end's buffers, as `[census]` lines) over the 34 maps and M51 `--play` is in
+claude-socom's docs/native-render-scope.md, the plan for drawing natively (option C, the user's choice).
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10

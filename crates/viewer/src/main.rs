@@ -349,8 +349,7 @@ impl Scene {
             }));
         } else {
             // (lane r0) textures over the GPU's buffers decoded by the GPU back end, not first on the CPU by the GS
-            // (`R0_FB_TEX_CPU=1`: the GS decodes them as before -- lane switch)
-            self.pipe.gs.gpu_fb_textures = !std::env::var("R0_FB_TEX_CPU").is_ok_and(|v| v == "1");
+            self.pipe.gs.gpu_fb_textures = true;
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
                 let t = std::time::Instant::now();
                 g.lock().unwrap().kick(mem, clut, kind, ctx, v);
