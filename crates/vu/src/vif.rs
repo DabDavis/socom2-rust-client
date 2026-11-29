@@ -56,6 +56,9 @@ pub struct Vif1 {
     pub top: u32,
     pub itop: u32,
     pub itops: u32,
+    /// (lane r1) MSCAL/MSCALF/MSCNT tell the host (`before_launch`) and run nothing: VIF1 alone, a chain's
+    /// data replayed into VU memory to be read (the native renderer's mesh decode). Off by default.
+    pub no_run: bool,
 }
 
 impl Default for Vif1 {
@@ -102,6 +105,7 @@ impl Vif1 {
             top: 0,
             itop: 0,
             itops: 0,
+            no_run: false,
         }
     }
 
@@ -342,6 +346,9 @@ impl Vif1 {
         vu.state.itop = self.itop;
         let pc = pc.unwrap_or(vu.state.tpc) & 2047;
         host.before_launch(vu, pc);
+        if self.no_run {
+            return;
+        }
         let r = vu.run(pc);
         host.after_launch(vu, r);
     }

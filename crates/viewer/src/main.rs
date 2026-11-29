@@ -4127,6 +4127,8 @@ fn main() {
         let gpu = render::GpuGs::new().unwrap_or_else(|e| panic!("no GPU: {e}"));
         let mut s = Scene::new(&iso_path, gpu, grey, texmgr).unwrap_or_else(|e| panic!("{e}"));
         let mut cam = s.load(&map).unwrap_or_else(|e| panic!("{e}"));
+        // (lane r1) NATIVE_MESH_CHECK=1: the load-time decode the live batches are looked for in
+        client::native::mesh::check::set_loaded(s.world.as_ref().unwrap(), &s.engine.assets);
         // `--cam cam.json`: the camera to start from (the map's default otherwise)
         if let Some(cj) = pos("--cam").and_then(|i| args.get(i + 1)) {
             let text = std::fs::read_to_string(cj).unwrap_or_else(|e| panic!("{cj}: {e}"));

@@ -12,8 +12,14 @@
 //!   quadwords a vertex, so a multiple of 3 below 3 x count), w the flag word (bit 0: drawn; tag 6's back-face
 //!   test sets it); then the face normal (ITOF15, read by tag 6)
 //!
-//! Which unpack a batch takes is the command list's first entry (qw 340.x): 104 or 112. Any other list (the
-//! line batches' 72, the skinned mesh's 82) is refused: not this layout. Every structural fact is checked (counts
+//! Which unpack a batch takes is the command list's first entry (qw 340.x): 104 or 112. The line batches
+//! (lists starting 72: `batch_program`'s flag-bit-10 list 72, 4, 12, .., 44, 78, 66) are another layout:
+//! - +0: the GIF tag tag 4 kicks each clipped segment behind (NLOOP 2 with EOP, the rest of +0)
+//! - +1.x: the vertex count (low 15 bits)
+//! - +2 on: three quadwords a vertex -- position and UV already floats, the colour ITOF0'd in place by tag 72
+//!   (pairs 233-243: the third quadword of each, from +4); a line strip, segment i the vertices i and i + 1
+//!
+//! Any other list (the skinned mesh's 82) is refused: not these layouts. Every structural fact is checked (counts
 //! that fit VU memory, offsets on the vertex stride and inside the batch): a batch that breaks one is refused,
 //! never guessed at.
 
@@ -38,8 +44,18 @@ pub struct Tri {
     pub normal: [f32; 4],
 }
 
+/// What a batch draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// an indexed triangle list (tags 104/112)
+    Tris,
+    /// a line strip (tag 72's batch): segment i joins vertices i and i + 1
+    LineStrip,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Batch {
+    pub kind: Kind,
     /// TOP (quadwords) the batch sat at
     pub top: u32,
     /// tag 112's scaled positions (else tag 104's offset)
@@ -61,10 +77,17 @@ fn itof(w: u32, sh: u32) -> f32 {
 /// The batch at `top` in VU1 data memory `mem` (words), as VIF1 left it, decoded. `Err` names the check that
 /// refused it.
 pub fn batch_at(mem: &[u32], top: u32) -> Result<Batch, String> {
-    let scaled = match qw(mem, 340)[0] & 0xFFFF {
+    batch_with(mem, top, qw(mem, 340)[0] & 0xFFFF)
+}
+
+/// [`batch_at`] with the command list's first entry given (`first`: 104, 112 or 72) -- a replay of the chain
+/// alone has no command list in VU memory (the per-frame packet sends it).
+pub fn batch_with(mem: &[u32], top: u32, first: u32) -> Result<Batch, String> {
+    let scaled = match first {
         104 => false,
         112 => true,
-        t => return Err(format!("the command list starts with {t}, not 104/112")),
+        72 => return lines_at(mem, top),
+        t => return Err(format!("the command list starts with {t}, not 104/112/72")),
     };
     let gif = qw(mem, top + 1);
     let h = qw(mem, top + 2);
@@ -106,11 +129,41 @@ pub fn batch_at(mem: &[u32], top: u32) -> Result<Batch, String> {
         });
     }
     Ok(Batch {
+        kind: Kind::Tris,
         top,
         scaled,
         gif,
         verts,
         tris,
+    })
+}
+
+/// A line batch (tag 72's layout) at `top`.
+fn lines_at(mem: &[u32], top: u32) -> Result<Batch, String> {
+    let count = qw(mem, top + 1)[0] & 0x7FFF;
+    if 2 + 3 * count > QWS {
+        return Err(format!("counts that do not fit: a line strip of {count} vertices"));
+    }
+    let f = |w: u32| f32::from_bits(w);
+    let verts = (0..count)
+        .map(|v| {
+            let (p, u, c) = (qw(mem, top + 2 + 3 * v), qw(mem, top + 3 + 3 * v), qw(mem, top + 4 + 3 * v));
+            Vertex {
+                pos: [f(p[0]), f(p[1]), f(p[2])],
+                // (a line batch's p.w / u.zw: the floats the chain sent, carried as the normal's slots)
+                normal: [f(p[3]), f(u[2]), f(u[3])],
+                uv: [f(u[0]), f(u[1])],
+                color: c.map(|w| itof(w, 0)),
+            }
+        })
+        .collect();
+    Ok(Batch {
+        kind: Kind::LineStrip,
+        top,
+        scaled: false,
+        gif: qw(mem, top),
+        verts,
+        tris: vec![],
     })
 }
 
@@ -125,10 +178,15 @@ pub mod check {
     struct St {
         pending: Option<(Batch, Vec<u32>)>,
         batches: u64,
+        lines: u64,
         verts: u64,
         tris: u64,
         refused: std::collections::BTreeMap<String, u64>,
         launches: u64,
+        /// the load-time decode's batches (`set_loaded`), and the live batches found among them / not
+        loaded: Option<std::collections::HashSet<u64>>,
+        found: u64,
+        missing: u64,
     }
     static ST: Mutex<Option<St>> = Mutex::new(None);
 
@@ -149,6 +207,9 @@ pub mod check {
             Ok(b) => {
                 // the raw quadwords the unpack converts, for the report on a difference
                 let raw = (0..4 + 3 * b.verts.len() as u32).flat_map(|i| qw(mem, top + i)).collect();
+                if b.kind == Kind::LineStrip {
+                    s.lines += 1;
+                }
                 s.pending = Some((b, raw));
             }
             Err(why) => {
@@ -163,9 +224,10 @@ pub mod check {
         let mut g = ST.lock().unwrap();
         let s = g.get_or_insert_with(St::default);
         let Some((b, raw)) = s.pending.take() else { return };
+        let first = if b.kind == Kind::LineStrip { 2 } else { 4 };
         for (i, v) in b.verts.iter().enumerate() {
             let i = i as u32;
-            let (p, u, c) = (qw(mem, b.top + 4 + 3 * i), qw(mem, b.top + 5 + 3 * i), qw(mem, b.top + 6 + 3 * i));
+            let (p, u, c) = (qw(mem, b.top + first + 3 * i), qw(mem, b.top + first + 1 + 3 * i), qw(mem, b.top + first + 2 + 3 * i));
             let got = |w: u32| f32::from_bits(w);
             let want = [
                 (v.pos[0], got(p[0])),
@@ -185,7 +247,7 @@ pub mod check {
                 // the offset's add rounds toward zero on VU1 (round to nearest here): one ulp apart at most
                 let ulps = (ours.to_bits() as i64 - vu.to_bits() as i64).abs();
                 if ulps > 1 {
-                    let o = 4 + 3 * i as usize + k / 4;
+                    let o = first as usize + 3 * i as usize + k / 4;
                     panic!(
                         "NATIVE_MESH_CHECK: batch at TOP {} vertex {i} field {k}: decoded {ours} ({:08x}), VU1 {vu} ({:08x}); raw qw {:08x?}",
                         b.top,
@@ -197,8 +259,43 @@ pub mod check {
             }
         }
         s.batches += 1;
+        if let Some(l) = &s.loaded {
+            if l.contains(&batch_hash(&b)) {
+                s.found += 1;
+            } else {
+                s.missing += 1;
+            }
+        }
         s.verts += b.verts.len() as u64;
         s.tris += b.tris.len() as u64;
+    }
+
+    /// The load-time decode of every visual of `world` (every view), for the live batches to be found among:
+    /// prints what it decoded and refused.
+    pub fn set_loaded(world: &gamez::world::World, assets: &gamez::world::Assets) {
+        if !on() {
+            return;
+        }
+        let (mut set, mut views, mut batches) = (std::collections::HashSet::new(), 0u64, 0u64);
+        let mut refused: std::collections::BTreeMap<String, u64> = Default::default();
+        for v in world_visuals(world, assets) {
+            let v = v.borrow();
+            for k in 0..v.views.len() {
+                if v.views[k].is_none() {
+                    continue;
+                }
+                views += 1;
+                match decode_view(world, assets, &v, k) {
+                    Ok(bs) => {
+                        batches += bs.len() as u64;
+                        set.extend(bs.iter().map(batch_hash));
+                    }
+                    Err(e) => *refused.entry(e.split(':').next().unwrap_or(&e).to_string()).or_default() += 1,
+                }
+            }
+        }
+        eprintln!("[native] load-time decode: {views} views, {batches} batches ({} distinct); refused {refused:?}", set.len());
+        ST.lock().unwrap().get_or_insert_with(St::default).loaded = Some(set);
     }
 
     /// The counts since the start, printed (stderr).
@@ -209,8 +306,121 @@ pub mod check {
         let g = ST.lock().unwrap();
         let Some(s) = g.as_ref() else { return };
         eprintln!(
-            "[native] mesh check: {} launches, {} batches decoded and equal ({} vertices, {} triangles); refused {:?}",
-            s.launches, s.batches, s.verts, s.tris, s.refused
+            "[native] mesh check: {} launches, {} batches decoded and equal ({} of them line strips; {} vertices, {} triangles); refused {:?}",
+            s.launches, s.batches, s.lines, s.verts, s.tris, s.refused
         );
+        if s.loaded.is_some() {
+            eprintln!("[native] live batches among the load-time decode's: {} found, {} missing", s.found, s.missing);
+        }
     }
+}
+
+/// The command list's first entry a visual's batches take (`Frame::batch_program`): 72 for a line visual (flag bit
+/// 10: `m_1c` -2), else 112 with scaled positions (flag bit 17), else 104.
+pub fn first_tag(flags: u32) -> u32 {
+    if flags & (1 << 10) != 0 {
+        72
+    } else if flags & (1 << 17) != 0 {
+        112
+    } else {
+        104
+    }
+}
+
+/// (lane r1, R1a) View `view` of visual `v` decoded at load: its geometry chain (`GetChainData`: the head at the
+/// view's place, its quadword count, the chain after it -- every quadword through `pkt::frame::mdl_q`, the refs
+/// the archive's, a texture's select its block) flattened by `pkt::vif` and replayed through VIF1 with no VU1
+/// runs; each launch's batch at TOP decoded with the visual's layout ([`first_tag`]). A mesh visual (a clone's
+/// LOD levels, SetMeshBuffer's) is refused: R4's.
+pub fn decode_view(world: &gamez::world::World, assets: &gamez::world::Assets, v: &gamez::node::Visual, view: usize) -> Result<Vec<Batch>, String> {
+    if v.ty == 1 {
+        return Err("a mesh visual (R4)".into());
+    }
+    let at = v.views.get(view).copied().flatten().ok_or("a view with no buffer")?;
+    let id = v.mdl.ok_or("a view with no archive")?;
+    let mdl = world.mdls.iter().find(|m| m.id == id).ok_or("the view's archive not loaded")?;
+    let hb = mdl.data.get(at..at + 16).ok_or("a head past its archive")?;
+    let qwc = u16::from_le_bytes([hb[0], hb[1]]) as usize;
+    let chain: Vec<pkt::spr::Q> = (0..qwc)
+        .map(|i| pkt::frame::mdl_q(world, assets, mdl, at + 16 + 16 * i).ok_or_else(|| "a chain past its archive".to_string()))
+        .collect::<Result<_, _>>()?;
+    let words = pkt::vif::stream_full(world, assets, &[chain], None, None).map_err(|e| format!("the chain's stream ({e})"))?;
+    let words: Vec<u32> = words.iter().map(|w| w.v().unwrap_or(0)).collect();
+    struct Host {
+        first: u32,
+        out: Vec<Batch>,
+        err: Option<String>,
+    }
+    impl vu::VifHost for Host {
+        fn before_launch(&mut self, vu: &mut vu::Vu1, pc: u32) {
+            // a geometry batch is an MSCNT resuming the renderer at 873 (every live run ends there: the E bit's
+            // delay slot); an MSCAL to another pc is not one
+            if pc == 873 && self.err.is_none() {
+                match batch_with(&vu.mem, vu.state.top, self.first) {
+                    Ok(b) => self.out.push(b),
+                    Err(e) => self.err = Some(e),
+                }
+            }
+        }
+    }
+    let mut vif = vu::Vif1::new();
+    vif.no_run = true;
+    let mut vu1 = vu::Vu1::new();
+    vu1.state.tpc = 873;
+    let mut h = Host {
+        first: first_tag(v.flags),
+        out: vec![],
+        err: None,
+    };
+    vif.feed(&words, &mut vu1, &mut h);
+    match h.err {
+        Some(e) => Err(e),
+        None => Ok(h.out),
+    }
+}
+
+/// Every distinct visual a world holds (its tree, landmarks, every library's models, the leaked ones), each once.
+pub fn world_visuals(world: &gamez::world::World, assets: &gamez::world::Assets) -> Vec<gamez::node::VisRef> {
+    fn walk(n: &gamez::node::Node, seen: &mut std::collections::HashSet<*const std::cell::RefCell<gamez::node::Visual>>, out: &mut Vec<gamez::node::VisRef>) {
+        for v in &n.visuals {
+            if seen.insert(std::rc::Rc::as_ptr(v)) {
+                out.push(v.clone());
+            }
+        }
+        for c in &n.children {
+            walk(c, seen, out);
+        }
+    }
+    let (mut seen, mut out) = (Default::default(), vec![]);
+    walk(&world.tree, &mut seen, &mut out);
+    for n in &world.landmarks {
+        walk(n, &mut seen, &mut out);
+    }
+    for l in &assets.libs {
+        for m in &l.models {
+            walk(&m.node, &mut seen, &mut out);
+        }
+    }
+    for n in &assets.leaked {
+        walk(n, &mut seen, &mut out);
+    }
+    out
+}
+
+/// A batch's content as a hash (everything but where in VU memory it sat).
+pub fn batch_hash(b: &Batch) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut put = |w: u32| h = (h ^ w as u64).wrapping_mul(0x100_0000_01b3);
+    put(b.kind as u32);
+    put(b.scaled as u32);
+    b.gif.iter().for_each(|&w| put(w));
+    for v in &b.verts {
+        v.pos.iter().chain(&v.normal).chain(&v.uv).chain(&v.color).for_each(|f| put(f.to_bits()));
+    }
+    for t in &b.tris {
+        t.v.iter().for_each(|&w| put(w));
+        put(t.flags);
+        t.normal.iter().for_each(|f| put(f.to_bits()));
+    }
+    h
 }

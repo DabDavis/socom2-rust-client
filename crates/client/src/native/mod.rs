@@ -4,6 +4,8 @@
 //!
 //! - [`mesh`] (R1a): a VU1 geometry batch as VIF1 leaves it in VU memory, decoded into vertices and triangles
 //!   exactly as the microprogram's unpack (tags 104/112) converts them; `NATIVE_MESH_CHECK=1` holds every
-//!   batch a run launches against VU memory after the native launch converted it.
+//!   batch a run launches against VU memory after the native launch converted it; [`mesh::decode_view`] decodes
+//!   a visual's view at load (its chain replayed through VIF1 with no VU1 runs), and the same check finds every
+//!   live batch among the load-time ones.
 
 pub mod mesh;
