@@ -781,6 +781,15 @@ alternated with master's build), fps within the noise. Not taken: decodes queued
 branch kept: fewer flushes, no gain). Gates: recsuite 9/9, identity.sh 103/103, image.rs, threaded.rs,
 SOCOM_GPU_VERIFY clean; pictures unchanged.
 
+**Lane peek: the brightness sample's read-back off the GS thread's wait.** The post effect's sample (`live_post`:
+~190 CT32 pixels, read after the frame's RenderWorld, first needed at the next live_post -- already a frame's
+deferral in the game's order) was peeked with a wait for the whole queue. `GpuGs::peek_ct32_begin` records and
+submits the copy at the same place in the stream and starts the mapping; `render::Peek::finish` (the next
+live_post, `PostSample::Pending`) waits for that submission alone. Samples byte-identical to master's (298 of M51
+`--play`), PP20_POST_VERIFY 200/200; ~47.2 -> ~48.3 fps, the GS thread's after_gs 2.3 -> 1.8 ms (the rest the
+frame's last flush). Measured and not taken (branches kept): lazy merges (lane r5: half the merges dead, no GS-thread
+gain) -- the R5 census's premise was wrong, the GPU already converts aliased buffers.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
