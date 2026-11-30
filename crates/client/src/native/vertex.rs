@@ -1028,12 +1028,14 @@ pub fn gpu_clip(
             continue;
         }
         any = true;
+        // the polygon's vertices projected once (tag 10)
+        let pp: Vec<Out> = poly.iter().map(|v| project(o, v)).collect();
         if nd > 1 {
             // the polygon's screen place (FTOI4 of the projected x, y, as kicked)
-            let sp: Vec<[i64; 2]> = poly
+            let sp: Vec<[i64; 2]> = pp
                 .iter()
-                .map(|v| {
-                    let x = hw::ftoi4(project(o, v)[2], 4);
+                .map(|q| {
+                    let x = hw::ftoi4(q[2], 4);
                     [x[0] as i32 as i64, x[1] as i32 as i64]
                 })
                 .collect();
@@ -1058,8 +1060,8 @@ pub fn gpu_clip(
                     r.1 += n;
                     let md = maps[k].as_ref().map(|(t, d)| (*t, d.as_slice()));
                     for i in 1..poly.len().saturating_sub(1) {
-                        for v in [poly[0], poly[i], poly[i + 1]] {
-                            vert_words(words, o, &v, 3, md);
+                        for j in [0, i, i + 1] {
+                            vert_words(words, o, &poly[j], pp[j], 3, md);
                         }
                         *tris += 1;
                     }
@@ -1144,7 +1146,7 @@ pub fn with_pass(obj: &[[u32; 4]], p: &PassDraw, all: u32) -> Vec<[u32; 4]> {
 }
 
 /// A batch's triangle-vertex words ([`VERT_WORDS`] a vertex, three a triangle, in record order).
-/// One triangle vertex's words for the shader (`vs_native`'s `NIn`): the position, UV and colour quadwords as
+/// One triangle vertex's words for the shader (`vs_native`'s `NIn`; `q` its projection, tag 8's): the position, UV and colour quadwords as
 /// unpacked, then -- computed here in VU1's arithmetic -- the projected (X, Y, Z) x Q (tag 8's: later draws
 /// depth-test against it; the shader's f32 projection was an ulp off and M51 `--play`'s grass, rooted in the
 /// terrain, speckled: 99.27% within 8, now 100%), the projected (S, T, Q) (a detail layer scales it in place,
@@ -1152,8 +1154,7 @@ pub fn with_pass(obj: &[[u32; 4]], p: &PassDraw, all: u32) -> Vec<[u32; 4]> {
 /// map's draw (`map`: its tag and data) puts the map's STQ in the UV slot and its colour in the colour slot
 /// (mode 3): the reflection's and the projection's ST are large where the texture repeats, so an f32 ulp
 /// picks another texel.
-fn vert_words(out: &mut Vec<u32>, o: &Obj, v: &VQ, flags: u32, map: Option<(u32, &[Q4])>) {
-    let mut q = project(o, v);
+fn vert_words(out: &mut Vec<u32>, o: &Obj, v: &VQ, mut q: Out, flags: u32, map: Option<(u32, &[Q4])>) {
     let st = q[0];
     out.extend(v[0]);
     match map {
@@ -1172,6 +1173,15 @@ fn vert_words(out: &mut Vec<u32>, o: &Obj, v: &VQ, flags: u32, map: Option<(u32,
     out.push(flags);
 }
 
+/// 39.w as a list without the clip path leaves it: its last 114 (0) or 116 (2), else as it was.
+pub fn all_after(list: &[[u32; 4]], all: u32) -> u32 {
+    commands(list).iter().fold(all, |a, c| match c.0 {
+        114 => a & !0xFFFF,
+        116 => (a & !0xFFFF) | 2,
+        _ => a,
+    })
+}
+
 /// A map's data as [`specular`] and [`shadow`] read it (the pass's quadwords from +6: six placeholders before).
 pub fn map_data(data: &[Q4]) -> Vec<Q4> {
     let mut d = vec![[0u32; 4]; 6];
@@ -1184,12 +1194,14 @@ pub fn map_data(data: &[Q4]) -> Vec<Q4> {
 pub fn gpu_words(b: &Batch, o: &Obj, back: bool, map: Option<(u32, &[Q4])>) -> Vec<u32> {
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
+    // each vertex projected once (tag 8 projects each once too)
+    let ps: Vec<Out> = vs.iter().map(|v| project(o, v)).collect();
     let mut out = Vec::with_capacity(b.tris.len() * 3 * VERT_WORDS);
     for t in &b.tris {
         let p0 = vs[t.v[0] as usize][0];
         let f = if back { backface(o, p0, t.normal.map(f32::to_bits), t.flags) } else { t.flags };
         for &k in &t.v {
-            vert_words(&mut out, o, &vs[k as usize], f, map);
+            vert_words(&mut out, o, &vs[k as usize], ps[k as usize], f, map);
         }
     }
     out

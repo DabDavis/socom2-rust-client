@@ -792,12 +792,15 @@ impl VifHost for ToGs<'_> {
                 }
             } else {
                 // the state kicks before the first triangle (tag 100's re-kick)
-                let pre = &list[..list.iter().position(|c| c[0] & 0xFFFF == 8).unwrap_or(0)];
-                let Ok((all, false, _)) = nv::launch_all(&b, pre, &o, &vu.mem) else { return false };
-                items.extend(all.into_iter().map(|k| Item::Kick(k.2)));
+                for c in nv::commands(&list).iter().take_while(|c| c.0 != 8) {
+                    match c.0 {
+                        100 => items.push(Item::Kick(mem_kick(330))),
+                        104 | 112 | 6 => {}
+                        _ => return false,
+                    }
+                }
                 // the whole list's 39.w (114/116 after the triangles)
-                let Ok((_, false, a)) = nv::launch_all(&b, &list, &o, &vu.mem) else { return false };
-                all_after = a;
+                all_after = nv::all_after(&list, o.all);
                 // tag 64 (the shadow map's render) kicks behind qw 26's GIF tag
                 let gif = if list.iter().any(|c| c[0] & 0xFFFF == 64) {
                     [vu.mem[104], vu.mem[105], vu.mem[106], vu.mem[107]]
