@@ -229,3 +229,115 @@ fn fs_zinit(i: ZOut) -> @builtin(frag_depth) f32 {
     let z = textureLoad(zsrc, vec2<i32>(i32(i.pos.x), i32(i.pos.y)), 0).r;
     return f32(z) * (1.0 / 4294967296.0);
 }
+
+// ---- (lane r1) the native renderer's vertex stage ------------------------------------------------------
+// A geometry batch's triangle drawn from its decoded vertices (client::native::vertex::gpu_verts) and the
+// header's state (gpu_obj), as VU1's common pipeline computes it (vu::native::vu1::pipe): the projection (tag
+// 8), the back-face test (6), the colour fill (84), the local lights (32), the lighting (24), the fog (16) and
+// the kick (40: FTOI0 of 0.5 + colour x (lens, opacity) -- the GIF keeps each channel's low 8 bits -- and
+// FTOI4 of XYZF, the GIF's X/Y 16 bits, Z bits 4-27, F bits 4-11) -- in f32, so within an ulp of VU1's
+// round-toward-zero arithmetic, not bit for bit. Its varyings are the kick vertex's (fs_main is shared).
+
+struct NObj {
+    q: array<vec4<u32>, 64>,
+};
+@group(2) @binding(0) var<uniform> nobj: NObj;
+
+struct NIn {
+    @location(0) p: vec4<u32>,
+    @location(1) u: vec4<u32>,
+    @location(2) c: vec4<u32>,
+    @location(3) fnrm: vec4<u32>,
+    @location(4) p0: vec4<u32>,
+    @location(5) flags: u32,
+};
+
+fn qf(i: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(nobj.q[i]);
+}
+
+@vertex
+fn vs_native(i: NIn) -> VOut {
+    var o: VOut;
+    let info = nobj.q[17];
+    let tags = info.x;
+    let p = bitcast<vec4<f32>>(i.p);
+    let u = bitcast<vec4<f32>>(i.u);
+    // tag 6: (eye - the face's first vertex) . its normal, not negative: drawn
+    var fl = i.flags;
+    if (tags & 1u) != 0u {
+        let m = (qf(4u) - bitcast<vec4<f32>>(i.p0)) * bitcast<vec4<f32>>(i.fnrm);
+        let sum = (m.x + m.y) + m.z;
+        fl = (fl & 32766u) | select(1u, 0u, sum < 0.0);
+    }
+    if (fl & 1u) == 0u || ((fl & 2u) == 0u && info.z == 0u) {
+        // not drawn: the triangle's three vertices (the same face words) collapse to one point, clipped
+        o.pos = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return o;
+    }
+    // tag 8
+    let pp = qf(0u) * p.x + qf(1u) * p.y + qf(2u) * p.z + qf(3u);
+    let q = 1.0 / pp.w;
+    let st = vec3<f32>(u.x * q, u.y * q, q);
+    let xyz = pp.xyz * q;
+    var fog = 255.0;
+    let vcol = bitcast<vec4<f32>>(i.c);
+    var col = vcol;
+    let n = vec3<f32>(p.w, u.z, u.w);
+    // tag 84
+    if (tags & 4u) != 0u {
+        col = qf(6u);
+    }
+    // tag 32
+    if (tags & 16u) != 0u {
+        for (var l = 0u; l < info.y; l = l + 1u) {
+            let lp = qf(18u + 2u * l);
+            let lc = qf(19u + 2u * l);
+            let d = lp.xyz - p.xyz;
+            let inv = 1.0 / sqrt((d.y * d.y + d.x * d.x) + d.z * d.z);
+            let len2 = (d.x * d.x + d.y * d.y) + d.z * d.z;
+            let dt = max((d.x * n.x + d.y * n.y) + d.z * n.z, 0.0);
+            let f = clamp((lp.w - len2) * lc.w, 0.0, 1.0);
+            let g = min(dt * inv, 1.0);
+            col = vec4<f32>(col.xyz + lc.xyz * (g * f), col.w);
+        }
+    }
+    // tag 24
+    if (tags & 8u) != 0u {
+        let l27 = qf(16u);
+        let nn = max(qf(9u) * n.x + qf(10u) * n.y + qf(11u) * n.z, vec4<f32>(0.0));
+        let lit = qf(12u) * l27.y * nn.x + qf(13u) * l27.y * nn.y + qf(14u) * l27.y * nn.z + qf(15u) * l27.z;
+        col = vcol * (vec4<f32>(lit.xyz, 0.0) + col);
+    }
+    // tag 16
+    if (tags & 2u) != 0u {
+        let e = qf(7u);
+        let k = qf(8u);
+        let t = clamp(pp.w * k.w + e.w, 0.0, 255.0);
+        let dd = (p.xyz - e.xyz) * k.xyz;
+        // (pos - 28) . 29: tag 16 sums the products through ACC (x, y, z) -- not a squared length
+        fog = t * clamp((dd.x + dd.y) + dd.z, 0.0, 1.0);
+    }
+    // tag 40 and the GIF's fields
+    let lens = qf(5u);
+    let c2 = vec4<f32>(vec3<f32>(lens.w) + col.xyz * lens.xyz, col.w * qf(6u).w);
+    o.color = vec4<f32>(bitcast<vec4<u32>>(vec4<i32>(c2)) & vec4<u32>(255u));
+    let x12 = f32(u32(i32(xyz.x * 16.0)) & 0xFFFFu);
+    let y12 = f32(u32(i32(xyz.y * 16.0)) & 0xFFFFu);
+    o.z = f32((bitcast<u32>(i32(clamp(xyz.z * 16.0, -2147483648.0, 2147483520.0))) >> 4u) & 0xFFFFFFu);
+    o.fog = f32((u32(i32(fog * 16.0)) >> 4u) & 0xFFu);
+    o.uvq = vec3<f32>(st.x * f32(1u << ctx.tw), st.y * f32(1u << ctx.th), st.z);
+    let ofs = nobj.q[50];
+    if info.w == 0u {
+        // the GS's own place, as a kick's vertex (emit: (x - ofx) / 16 + 0.5)
+        let px = vec2<f32>((x12 - f32(ofs.x)) / 16.0 + 0.5, (y12 - f32(ofs.y)) / 16.0 + 0.5);
+        let ndc = px / ctx.size * 2.0 - 1.0;
+        o.pos = vec4<f32>(ndc.x, -ndc.y, 0.5, 1.0);
+    } else {
+        // the clip path's batch: homogeneous (before the divide), the GPU clips
+        let a = pp.x - (f32(ofs.x) / 16.0 - 0.5) * pp.w;
+        let b = pp.y - (f32(ofs.y) / 16.0 - 0.5) * pp.w;
+        o.pos = vec4<f32>(a / ctx.size.x * 2.0 - pp.w, -(b / ctx.size.y * 2.0 - pp.w), 0.5 * pp.w, pp.w);
+    }
+    return o;
+}

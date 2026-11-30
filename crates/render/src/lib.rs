@@ -348,6 +348,8 @@ struct Batch {
     pipe: PipeKey,
     first: u32,
     count: u32,
+    /// (lane r1) a native draw: its vertex buffer's key and its per-draw quadwords' index
+    native: Option<(u64, u32)>,
 }
 
 struct TexEntry {
@@ -443,6 +445,14 @@ pub struct GpuGs {
     vmem_ok: Vec<bool>,
     /// a 1x1 float texture for texdec's unused source slots
     dummy_float: wgpu::TextureView,
+    /// (lane r1) the native draws: their pipelines (layout: ctx, tex, the per-draw quadwords), the batches' vertex
+    /// buffers by key (kept for the run, as the sender assumes), this flush's per-draw quadwords
+    nlayout: wgpu::PipelineLayout,
+    nobj_layout: wgpu::BindGroupLayout,
+    npipes: HashMap<PipeKey, wgpu::RenderPipeline>,
+    nvb: HashMap<u64, wgpu::Buffer>,
+    nobj: Vec<[u32; 4]>,
+    pub native_stats: (u64, u64),
     wb: Wb,
 }
 
@@ -714,7 +724,31 @@ impl GpuGs {
             compilation_options: Default::default(),
             cache: None,
         });
+        let nobj_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("native obj"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(NATIVE_OBJ_STRIDE),
+                },
+                count: None,
+            }],
+        });
+        let nlayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gs native"),
+            bind_group_layouts: &[Some(&ctx_layout), Some(&tex_layout), Some(&nobj_layout)],
+            immediate_size: 0,
+        });
         let mut me = GpuGs {
+            nlayout,
+            nobj_layout,
+            npipes: HashMap::default(),
+            nvb: HashMap::default(),
+            nobj: Vec::new(),
+            native_stats: (0, 0),
             prof: profile.then(|| prof::Prof::new(&device, &queue)),
             vmem: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gs memory"),
@@ -840,68 +874,14 @@ impl GpuGs {
 
     fn pipeline(&mut self, k: PipeKey) -> &wgpu::RenderPipeline {
         let (device, module, layout) = (&self.device, &self.module, &self.layout);
-        self.pipes.entry(k).or_insert_with(|| {
-            let comp = |sf, df| wgpu::BlendComponent {
-                src_factor: sf,
-                dst_factor: df,
-                operation: wgpu::BlendOperation::Add,
-            };
-            let f = |n: u8| match n {
-                0 => wgpu::BlendFactor::Zero,
-                1 => wgpu::BlendFactor::One,
-                2 => wgpu::BlendFactor::DstAlpha,
-                _ => wgpu::BlendFactor::OneMinusDstAlpha,
-            };
-            let color = match k.blend {
-                BlendKey::Dual => comp(wgpu::BlendFactor::One, wgpu::BlendFactor::Src1Alpha),
-                BlendKey::DstAlpha(s, d) => comp(f(s), f(d)),
-            };
-            let blend = wgpu::BlendState {
-                color,
-                alpha: comp(wgpu::BlendFactor::One, wgpu::BlendFactor::Zero),
-            };
-            let cmp = match k.depth_cmp {
-                0 => wgpu::CompareFunction::Never,
-                1 => wgpu::CompareFunction::Always,
-                2 => wgpu::CompareFunction::GreaterEqual,
-                _ => wgpu::CompareFunction::Greater,
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("gs"),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32x4, 4 => Float32x3],
-                    })],
-                },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(k.depth_write),
-                    depth_compare: Some(cmp),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::from_bits_truncate(k.write),
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        })
+        self.pipes.entry(k).or_insert_with(|| make_pipe(device, module, layout, k, false))
+    }
+
+    /// (lane r1) The native draws' pipeline for a key: `vs_native` over the native vertex layout, the same
+    /// fragment stage, blend and depth state as a kick's.
+    fn pipeline_native(&mut self, k: PipeKey) -> &wgpu::RenderPipeline {
+        let (device, module, layout) = (&self.device, &self.module, &self.nlayout);
+        self.npipes.entry(k).or_insert_with(|| make_pipe(device, module, layout, k, true))
     }
 
     // ---- buffers ------------------------------------------------------------------------------
@@ -2510,6 +2490,156 @@ impl GpuGs {
             TexSrc::Gpu(k) => k,
         });
 
+        let (passes, two, zwrite) = self.passes_of(c);
+        // the vertices
+        let first = self.verts.len() as u32;
+        self.emit(c, kind, v);
+        let count = self.verts.len() as u32 - first;
+        if count == 0 {
+            return;
+        }
+        // the drawn rectangle (the primitive's bounds inside the scissor)
+        {
+            let vs = &self.verts[first as usize..];
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for p in vs {
+                x0 = x0.min(p.pos[0]);
+                y0 = y0.min(p.pos[1]);
+                x1 = x1.max(p.pos[0]);
+                y1 = y1.max(p.pos[1]);
+            }
+            let w = self.bufs[ci].w as i32;
+            let r = [
+                (x0.floor() as i32 - 1).max(c.scx0).max(0),
+                (y0.floor() as i32 - 1).max(c.scy0).max(0),
+                (x1.ceil() as i32).min(c.scx1).min(w - 1),
+                (y1.ceil() as i32).min(c.scy1).min(ROWS as i32 - 1),
+            ];
+            if r[0] > r[2] || r[1] > r[3] {
+                self.verts.truncate(first as usize);
+                return;
+            }
+            self.mark_drawn(ci, zi, zwrite, r);
+        }
+        // one uniform per context and pass mode
+        for (mode, pipe) in passes.into_iter().flatten() {
+            let ckey = (c.serial, tkey.unwrap_or(0), ci, zi, mode);
+            let uniform = if self.last_ctx == Some(ckey) {
+                self.uniforms.len() as u32 - 1
+            } else {
+                // (lane vujit2) a new context (the GS's registers written again) whose uniform is the last one's
+                // shares it, so its draws join the last batch: --play's SEALs had made one draw call a triangle
+                let u = self.uniform(c, mode, ci);
+                if self.uniforms.last().is_none_or(|l| bytemuck::bytes_of(l) != bytemuck::bytes_of(&u)) {
+                    self.uniforms.push(u);
+                }
+                self.last_ctx = Some(ckey);
+                self.uniforms.len() as u32 - 1
+            };
+            self.pipeline(pipe);
+            if let Some(b) = self.batches.last_mut()
+                && b.color == ci
+                && b.depth == zi
+                && b.uniform == uniform
+                && b.tex == tkey
+                && b.pipe == pipe
+                && b.first + b.count == first
+                && b.native.is_none()
+                && !two
+            {
+                b.count += count;
+                continue;
+            }
+            self.batches.push(Batch {
+                color: ci,
+                depth: zi,
+                uniform,
+                tex: tkey,
+                pipe,
+                first,
+                count,
+                native: None,
+            });
+        }
+    }
+
+    /// (lane r1) A native draw (`gs::Gs::native`): a geometry batch's triangles drawn by `vs_native` from its cached
+    /// vertex buffer (made from `d.verts` the first time its key comes) with the per-draw quadwords `d.obj`, under
+    /// the context the batch's kicks would have had -- the buffers, merges, overlapping write-backs, texture and
+    /// passes a kick's are. The drawn rectangle is the scissor's (the triangles' bounds are the GPU's).
+    pub fn draw_native(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &Arc<DrawCtx>, d: &gs::gs::NativeDraw) {
+        self.native_stats.0 += 1;
+        if let Some(v) = &d.verts
+            && !self.nvb.contains_key(&d.key)
+        {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("native vertices"),
+                size: (v.len() * 4).max(4) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(v));
+            self.nvb.insert(d.key, buf);
+        }
+        if !self.nvb.contains_key(&d.key) || d.tris == 0 {
+            self.native_stats.1 += 1;
+            return;
+        }
+        let c = &**ctx;
+        if c.zte && c.ztst == 0 {
+            return;
+        }
+        self.merge(mem);
+        let rows = (c.scy1 + 1) as u32;
+        let ci = self.buffer(mem, BufKind::Color, c.fbp, c.fbw, c.fpsm, rows);
+        let zi = self.buffer(mem, BufKind::Depth, c.zbp, c.fbw, c.zpsm, if c.zte { rows } else { 1 });
+        self.merge(mem);
+        self.writeback_overlapping(mem, ci, false);
+        if c.zte {
+            self.writeback_overlapping(mem, zi, c.zmsk);
+        }
+        self.merge(mem);
+        let tex = if c.tme { self.texture_for(mem, clut, c) } else { None };
+        self.merge(mem);
+        let tkey = tex.map(|t| match t {
+            TexSrc::Cpu(t) => self.texture_group(&t),
+            TexSrc::Gpu(k) => k,
+        });
+        let (passes, _two, zwrite) = self.passes_of(c);
+        let w = self.bufs[ci].w as i32;
+        let r = [c.scx0.max(0), c.scy0.max(0), c.scx1.min(w - 1), c.scy1.min(ROWS as i32 - 1)];
+        if r[0] > r[2] || r[1] > r[3] {
+            return;
+        }
+        self.mark_drawn(ci, zi, zwrite, r);
+        // the per-draw quadwords at their stride
+        let oi = (self.nobj.len() as u64 * 16 / NATIVE_OBJ_STRIDE) as u32;
+        self.nobj.extend(d.obj.iter().copied());
+        self.nobj.resize((oi as usize + 1) * (NATIVE_OBJ_STRIDE as usize / 16), [0; 4]);
+        // quadword 50: the context's XYOFFSET (12.4), for the shader's screen place
+        self.nobj[oi as usize * (NATIVE_OBJ_STRIDE as usize / 16) + NATIVE_OBJ_QWS] = [c.ofx as u32, c.ofy as u32, 0, 0];
+        for (mode, pipe) in passes.into_iter().flatten() {
+            let u = self.uniform(c, mode, ci);
+            self.uniforms.push(u);
+            self.last_ctx = None;
+            let uniform = self.uniforms.len() as u32 - 1;
+            self.pipeline_native(pipe);
+            self.batches.push(Batch {
+                color: ci,
+                depth: zi,
+                uniform,
+                tex: tkey,
+                pipe,
+                first: 0,
+                count: 3 * d.tris,
+                native: Some((d.key, oi)),
+            });
+        }
+    }
+
+    /// (lane r1, out of `kick`) A context's passes (an alpha test whose failing pixels still write something
+    /// takes two), whether there are two, and whether Z is written.
+    fn passes_of(&mut self, c: &DrawCtx) -> ([Option<(u32, PipeKey)>; 2], bool, bool) {
         // the passes: an alpha test whose failing pixels still write something takes two
         let ate = c.ate && c.atst != 1;
         let two = ate && c.afail != 0;
@@ -2584,103 +2714,42 @@ impl GpuGs {
             ]
         };
 
-        // the vertices
-        let first = self.verts.len() as u32;
-        self.emit(c, kind, v);
-        let count = self.verts.len() as u32 - first;
-        if count == 0 {
-            return;
-        }
-        // the drawn rectangle (the primitive's bounds inside the scissor)
-        {
-            let vs = &self.verts[first as usize..];
-            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for p in vs {
-                x0 = x0.min(p.pos[0]);
-                y0 = y0.min(p.pos[1]);
-                x1 = x1.max(p.pos[0]);
-                y1 = y1.max(p.pos[1]);
-            }
-            let w = self.bufs[ci].w as i32;
-            let r = [
-                (x0.floor() as i32 - 1).max(c.scx0).max(0),
-                (y0.floor() as i32 - 1).max(c.scy0).max(0),
-                (x1.ceil() as i32).min(c.scx1).min(w - 1),
-                (y1.ceil() as i32).min(c.scy1).min(ROWS as i32 - 1),
-            ];
-            if r[0] > r[2] || r[1] > r[3] {
-                self.verts.truncate(first as usize);
-                return;
-            }
-            for bi in [ci, zi] {
-                if bi == zi && !zwrite {
-                    continue;
-                }
-                let b = &mut self.bufs[bi];
-                if !b.dirty {
-                    self.epoch += 1;
-                }
-                b.dirty = true;
-                b.draws += 1;
-                let n = match b.rect {
-                    None => r,
-                    Some(o) => [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])],
-                };
-                if b.rect != Some(n) {
-                    b.rect = Some(n);
-                    b.version += 1;
-                    self.epoch += 1;
-                    let mut seen = std::collections::BTreeSet::new();
-                    let mut y = n[1] & !7;
-                    while y <= n[3] {
-                        let mut x = n[0] & !7;
-                        while x <= n[2] {
-                            seen.insert(LocalMem::block_of(b.psm, b.bp, b.bw, x, y));
-                            x += 8;
-                        }
-                        y += 8;
-                    }
-                    b.drawn = seen.into_iter().collect();
-                }
-            }
-        }
-        // one uniform per context and pass mode
-        for (mode, pipe) in passes.into_iter().flatten() {
-            let ckey = (c.serial, tkey.unwrap_or(0), ci, zi, mode);
-            let uniform = if self.last_ctx == Some(ckey) {
-                self.uniforms.len() as u32 - 1
-            } else {
-                // (lane vujit2) a new context (the GS's registers written again) whose uniform is the last one's
-                // shares it, so its draws join the last batch: --play's SEALs had made one draw call a triangle
-                let u = self.uniform(c, mode, ci);
-                if self.uniforms.last().is_none_or(|l| bytemuck::bytes_of(l) != bytemuck::bytes_of(&u)) {
-                    self.uniforms.push(u);
-                }
-                self.last_ctx = Some(ckey);
-                self.uniforms.len() as u32 - 1
-            };
-            self.pipeline(pipe);
-            if let Some(b) = self.batches.last_mut()
-                && b.color == ci
-                && b.depth == zi
-                && b.uniform == uniform
-                && b.tex == tkey
-                && b.pipe == pipe
-                && b.first + b.count == first
-                && !two
-            {
-                b.count += count;
+        (passes, two, zwrite)
+    }
+
+    /// (lane r1, out of `kick`) Rectangle `r` drawn into colour buffer `ci` and (when Z is written) depth buffer
+    /// `zi`: dirty, their drawn rectangles and blocks grown.
+    fn mark_drawn(&mut self, ci: usize, zi: usize, zwrite: bool, r: [i32; 4]) {
+        for bi in [ci, zi] {
+            if bi == zi && !zwrite {
                 continue;
             }
-            self.batches.push(Batch {
-                color: ci,
-                depth: zi,
-                uniform,
-                tex: tkey,
-                pipe,
-                first,
-                count,
-            });
+            let b = &mut self.bufs[bi];
+            if !b.dirty {
+                self.epoch += 1;
+            }
+            b.dirty = true;
+            b.draws += 1;
+            let n = match b.rect {
+                None => r,
+                Some(o) => [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])],
+            };
+            if b.rect != Some(n) {
+                b.rect = Some(n);
+                b.version += 1;
+                self.epoch += 1;
+                let mut seen = std::collections::BTreeSet::new();
+                let mut y = n[1] & !7;
+                while y <= n[3] {
+                    let mut x = n[0] & !7;
+                    while x <= n[2] {
+                        seen.insert(LocalMem::block_of(b.psm, b.bp, b.bw, x, y));
+                        x += 8;
+                    }
+                    y += 8;
+                }
+                b.drawn = seen.into_iter().collect();
+            }
         }
     }
 
@@ -2840,12 +2909,14 @@ impl GpuGs {
         if self.batches.is_empty() {
             self.verts.clear();
             self.uniforms.clear();
+            self.nobj.clear();
             self.last_ctx = None;
             return;
         }
         let vb = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vertices"),
-            size: (self.verts.len() * std::mem::size_of::<GpuVertex>()) as u64,
+            // (lane r1: a flush of native draws alone has no kick vertices; a buffer is bound all the same)
+            size: (self.verts.len() * std::mem::size_of::<GpuVertex>()).max(64) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2875,6 +2946,28 @@ impl GpuGs {
                     size: wgpu::BufferSize::new(UNIFORM_STRIDE),
                 }),
             }],
+        });
+        // (lane r1) the native draws' per-draw quadwords
+        let nobj_group = (!self.nobj.is_empty()).then(|| {
+            let nb = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("native obj"),
+                size: (self.nobj.len() * 16) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&nb, 0, bytemuck::cast_slice(&self.nobj));
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.nobj_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &nb,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(NATIVE_OBJ_STRIDE),
+                    }),
+                }],
+            })
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut i = 0;
@@ -2908,7 +3001,9 @@ impl GpuGs {
             pass.set_vertex_buffer(0, vb.slice(..));
             while i < self.batches.len() && self.batches[i].color == ci && self.batches[i].depth == zi {
                 let b = &self.batches[i];
-                pass.set_pipeline(&self.pipes[&b.pipe]);
+                if b.native.is_none() {
+                    pass.set_pipeline(&self.pipes[&b.pipe]);
+                }
                 pass.set_bind_group(0, &ctx_group, &[(b.uniform as u64 * UNIFORM_STRIDE) as u32]);
                 let tg = b
                     .tex
@@ -2920,7 +3015,17 @@ impl GpuGs {
                     })
                     .unwrap_or(&self.dummy_tex);
                 pass.set_bind_group(1, tg, &[]);
-                pass.draw(b.first..b.first + b.count, 0..1);
+                match b.native {
+                    // (lane r1) a native draw: its pipeline, per-draw quadwords and vertex buffer; the kicks' after
+                    Some((key, oi)) => {
+                        pass.set_pipeline(&self.npipes[&b.pipe]);
+                        pass.set_bind_group(2, nobj_group.as_ref().unwrap(), &[(oi as u64 * NATIVE_OBJ_STRIDE) as u32]);
+                        pass.set_vertex_buffer(0, self.nvb[&key].slice(..));
+                        pass.draw(b.first..b.first + b.count, 0..1);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                    }
+                    None => pass.draw(b.first..b.first + b.count, 0..1),
+                }
                 self.stats.batches += 1;
                 i += 1;
             }
@@ -2935,9 +3040,93 @@ impl GpuGs {
         self.batches.clear();
         self.verts.clear();
         self.uniforms.clear();
+        self.nobj.clear();
         self.last_ctx = None;
     }
 }
+
+/// A draw pipeline for key `k`: a kick's (`vs_main` over [`GpuVertex`]) or (lane r1) a native draw's (`vs_native`
+/// over the native layout: five quadwords of words and the flag word a vertex).
+fn make_pipe(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, k: PipeKey, native: bool) -> wgpu::RenderPipeline {
+    let comp = |sf, df| wgpu::BlendComponent {
+        src_factor: sf,
+        dst_factor: df,
+        operation: wgpu::BlendOperation::Add,
+    };
+    let f = |n: u8| match n {
+        0 => wgpu::BlendFactor::Zero,
+        1 => wgpu::BlendFactor::One,
+        2 => wgpu::BlendFactor::DstAlpha,
+        _ => wgpu::BlendFactor::OneMinusDstAlpha,
+    };
+    let color = match k.blend {
+        BlendKey::Dual => comp(wgpu::BlendFactor::One, wgpu::BlendFactor::Src1Alpha),
+        BlendKey::DstAlpha(s, d) => comp(f(s), f(d)),
+    };
+    let blend = wgpu::BlendState {
+        color,
+        alpha: comp(wgpu::BlendFactor::One, wgpu::BlendFactor::Zero),
+    };
+    let cmp = match k.depth_cmp {
+        0 => wgpu::CompareFunction::Never,
+        1 => wgpu::CompareFunction::Always,
+        2 => wgpu::CompareFunction::GreaterEqual,
+        _ => wgpu::CompareFunction::Greater,
+    };
+    let kick_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Float32x4, 4 => Float32x3];
+    let native_attrs = wgpu::vertex_attr_array![0 => Uint32x4, 1 => Uint32x4, 2 => Uint32x4, 3 => Uint32x4, 4 => Uint32x4, 5 => Uint32];
+    let vb = if native {
+        wgpu::VertexBufferLayout {
+            array_stride: (NATIVE_VERT_WORDS * 4) as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &native_attrs,
+        }
+    } else {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &kick_attrs,
+        }
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if native { "gs native" } else { "gs" }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(if native { "vs_native" } else { "vs_main" }),
+            compilation_options: Default::default(),
+            buffers: &[Some(vb)],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(k.depth_write),
+            depth_compare: Some(cmp),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba32Float,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::from_bits_truncate(k.write),
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// (lane r1) A native draw's vertex: client::native::vertex::VERT_WORDS words.
+pub const NATIVE_VERT_WORDS: usize = 21;
+/// (lane r1) A native draw's per-draw quadwords (client::native::vertex::OBJ_QWS), at this stride in the frame's
+/// buffer of them.
+pub const NATIVE_OBJ_QWS: usize = 50;
+const NATIVE_OBJ_STRIDE: u64 = 1024;
 
 /// A stored pixel as the buffer's floats: colour in 0..255, alpha in units of 0x80.
 fn color_of(psm: u32, v: u32) -> [f32; 4] {

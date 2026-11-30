@@ -547,7 +547,8 @@ pub fn tag22(cx: &mut Cx) -> Result<Next, super::Refusal> {
 }
 
 /// 501-544: two vertices a pass (positions at vi03 + 0 / + 3, the outputs' w at vi04 + 2 / + 5): the
-/// position less qw 28 (the eye) times qw 29's xyz, its squared length through ACC's w, MINI'd with 1.0
+/// position less qw 28 (the eye) times qw 29's xyz, summed through ACC's w (a dot: `mulax/madday/maddaz` by
+/// vf00.w -- not a squared length, as this comment once said), MINI'd with 1.0
 /// and MAX'd with 0 (529/530: vf28/vf29.w); the output's w times 29.w plus 28.w, MINI'd with 255 and
 /// MAX'd with 0, times that -- stored at the output's w (-4 / -1 after vi04 moved) while vi09, less 2 a
 /// pass, stays non-negative (538) and positive (541).
@@ -586,7 +587,7 @@ fn fog(cx: &mut Cx) -> Result<Next, super::Refusal> {
         let r = hw::add4(cx.vf(15), bc(e, 3)); // 516 | lq vf21, 3(vi03)
         cx.s.vf[21] = cx.lq(3, 3);
         cx.fm(15, W, r);
-        // 517-519 the squared length of vf26 into its w (519 also I = 255.0)
+        // 517-519 vf26's xyz summed into its w (the dot (pos - 28) . 29; 519 also I = 255.0)
         let a = hw::mul4(v0, bc(cx.vf(26), 0));
         cx.fa(W, a);
         let a = hw::madd4(cx.s.acc, v0, bc(cx.vf(26), 1));

@@ -11,8 +11,8 @@
 //! each record with bit 0 and (bit 1 or 39.w) kicked behind the batch's GIF tag with NLOOP 3 + EOP: per vertex
 //! its ST quadword, FTOI0 of (0.5, 0.5, 0.5, 0) + colour x (38.xyz, 327.w), FTOI4 of its XYZF.
 //!
-//! Tag 16 (the fog, `pipe::fog`): F = clamp(p'.w x 29.w + 28.w, 0, 255) x clamp(|(pos - 28.xyz) x 29.xyz|^2,
-//! 0, 1) at the XYZF's w.
+//! Tag 16 (the fog, `pipe::fog`): F = clamp(p'.w x 29.w + 28.w, 0, 255) x clamp((pos - 28.xyz) . 29.xyz, 0,
+//! 1) at the XYZF's w -- the products summed through ACC (x, y, z), a dot, not a squared length.
 //!
 //! Tag 84 (`pipe::colour`): qw 327 into every vertex's colour. Tag 24 (`pipe::lit`): the vertex colour times
 //! (the normal through the light directions, MAX'd with 0, through the light colours x 27.y and the ambient x
@@ -209,8 +209,8 @@ pub fn kicks(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<(Vec<Kick>, bool),
                 }
             }
             16 => {
-                // the fog (pipe::fog, 501-544): t = clamp(p'.w x 29.w + 28.w, 0, 255), s = clamp(|(pos - 28) x
-                // 29|^2, 0, 1) (the squared length through ACC's w: x, y, z), F = t x s at the XYZF's w
+                // the fog (pipe::fog, 501-544): t = clamp(p'.w x 29.w + 28.w, 0, 255), s = clamp((pos - 28) . 29,
+                // 0, 1) (the products summed through ACC's w: x, y, z), F = t x s at the XYZF's w
                 let (e, k) = (o.fog_e, o.fog_k);
                 let v0 = [0, 0, 0, ONE];
                 for (i, q) in out.iter_mut().enumerate() {
@@ -372,4 +372,152 @@ pub mod check {
             eprintln!("[native]   first difference: {f}");
         }
     }
+}
+
+// ---- (lane r1, R1d step 3) the GPU's draw ------------------------------------------------------------
+
+/// `NATIVE_GPU=1`: the batches [`gpu_draw`] takes are drawn by the native renderer's vertex shader (render's
+/// `vs_native`), not VU1.
+pub fn gpu_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("NATIVE_GPU").is_some_and(|v| v != "0"))
+}
+
+/// Whether a native renderer is yet to be sent the vertex data of batch `key` (once per key for the run: the
+/// renderer keeps what it is sent).
+pub fn first_send(key: u64) -> bool {
+    static SENT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    SENT.lock().unwrap().get_or_insert_with(Default::default).insert(key)
+}
+
+/// The words each triangle vertex carries to `vs_native` (render's layout): the vertex's position quadword (w
+/// the normal's x) and UV quadword (zw the normal's y, z) as the unpack converted them, its colour, the face's
+/// normal, the face's first vertex's position quadword, the record's flag word.
+pub const VERT_WORDS: usize = 21;
+
+/// The per-draw quadwords `vs_native` reads (`obj`): 0-3 vf01-04, 4 the eye (30), 5 the lens (38), 6 qw 327, 7/8
+/// the fog (28/29), 9-11 vf05-07, 12-15 vf09-12, 16 qw 27, 17 (tags, lights, 39.w, homogeneous), 18.. the lights.
+pub const OBJ_QWS: usize = 18 + 2 * MAX_LIGHTS;
+pub const MAX_LIGHTS: usize = 16;
+/// `obj[17].x`'s bits: which commands the list runs.
+pub const T_BACK: u32 = 1;
+pub const T_FOG: u32 = 2;
+pub const T_FILL: u32 = 4;
+pub const T_LIT: u32 = 8;
+pub const T_LOCAL: u32 = 16;
+
+/// The raw quadwords of a batch at `top` hashed (its header, vertices and triangle records: all its decode reads)
+/// with the list's first entry: the key a native renderer caches the batch's vertex data under.
+pub fn raw_key(mem: &[u32], top: u32, first: u32) -> Option<u64> {
+    let q = |a: u32| (a % 1024) as usize * 4;
+    let h = &mem[q(top + 2)..q(top + 2) + 4];
+    let (tri_ofs, ntris) = (h[0] & 0xFFFF, h[3] & 0xFFFF);
+    let end = tri_ofs.checked_add(2 * ntris)?;
+    if end > 1024 {
+        return None;
+    }
+    let mut k: u64 = 0xcbf2_9ce4_8422_2325 ^ first as u64;
+    for a in 0..end {
+        for w in &mem[q(top + a)..q(top + a) + 4] {
+            k = (k ^ *w as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Some(k)
+}
+
+/// The kicks a list makes before its triangles, in order -- tag 10's of the clipped polygon's GIF tag (423), tag
+/// 100's re-kick of the select (330) -- as VU1 makes them (`native::state`'s model, held there).
+pub fn pre_kicks(list: &[[u32; 4]], mem: &[u32]) -> Vec<Vec<[u32; 4]>> {
+    let mut out = vec![];
+    for c in list {
+        let at = match c[0] & 0xFFFF {
+            40 | 42 | 44 | 64 => break,
+            10 => 423,
+            100 => 330,
+            _ => continue,
+        };
+        let n = vu::kick_length(mem, at);
+        out.push((0..n).map(|i| {
+            let a = ((at + i) % 1024) as usize * 4;
+            [mem[a], mem[a + 1], mem[a + 2], mem[a + 3]]
+        }).collect());
+    }
+    out
+}
+
+/// A batch's GPU draw: the commands its list runs, as `obj[17]` names them, and the per-draw words. `Err`: a
+/// list the vertex shader does not take (the map passes, tints, line batches...): VU1 runs it.
+pub fn gpu_obj(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<Vec<[u32; 4]>, Refusal> {
+    if b.kind != Kind::Tris {
+        return Err(Refusal::Lines);
+    }
+    let (mut tags, mut nl, mut homog, mut drawn) = (0u32, 0usize, false, false);
+    for (i, c) in list.iter().enumerate() {
+        let t = c[0] & 0xFFFF;
+        match t {
+            104 | 112 if i == 0 => {}
+            6 => tags |= T_BACK,
+            100 | 8 => {}
+            2 | 10 | 76 => homog = true,
+            16 | 18 => tags |= T_FOG,
+            84 | 86 => tags |= T_FILL,
+            24 | 26 => tags |= T_LIT,
+            32 | 34 => {
+                tags |= T_LOCAL;
+                nl = (c[2] & 0xFFFF) as usize;
+                if nl > MAX_LIGHTS {
+                    return Err(Refusal::Tag(t));
+                }
+            }
+            40 | 42 => drawn = true,
+            t => return Err(Refusal::Tag(t)),
+        }
+    }
+    if !drawn {
+        return Err(Refusal::Tag(0));
+    }
+    // the clip path stays on VU1 (exact) unless R1_CLIPGPU=1: VU1 clips, then projects the new vertices and
+    // computes their fog, colour and ST; the GPU would interpolate values computed at vertices behind the camera
+    // (w <= 0: Q, fog and ST meaningless) -- M62's landmark slabs drawn unfogged, MP10/MP11/MP64/M52 off. Experimental
+    // until the vertex stage clips at the near plane itself.
+    if homog && !std::env::var_os("R1_CLIPGPU").is_some_and(|v| v != "0") {
+        return Err(Refusal::Tag(2));
+    }
+    let mut v = vec![[0u32; 4]; OBJ_QWS];
+    v[0..4].copy_from_slice(&o.m);
+    v[4] = o.eye;
+    v[5] = o.lens;
+    v[6] = o.add;
+    v[7] = o.fog_e;
+    v[8] = o.fog_k;
+    v[9..12].copy_from_slice(&o.ldir);
+    v[12..16].copy_from_slice(&o.lcol);
+    v[16] = o.q27;
+    v[17] = [tags, nl as u32, o.all & 0xFFFF, homog as u32];
+    for k in 0..2 * nl {
+        v[18 + k] = o.lights[k];
+    }
+    Ok(v)
+}
+
+/// A batch's triangle-vertex words ([`VERT_WORDS`] a vertex, three a triangle, in record order).
+pub fn gpu_verts(b: &Batch) -> Vec<u32> {
+    let mut out = Vec::with_capacity(b.tris.len() * 3 * VERT_WORDS);
+    let pq = |i: usize| {
+        let v = &b.verts[i];
+        [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.normal[0].to_bits()]
+    };
+    for t in &b.tris {
+        let p0 = pq(t.v[0] as usize);
+        for &k in &t.v {
+            let v = &b.verts[k as usize];
+            out.extend(pq(k as usize));
+            out.extend([v.uv[0].to_bits(), v.uv[1].to_bits(), v.normal[1].to_bits(), v.normal[2].to_bits()]);
+            out.extend(v.color.map(f32::to_bits));
+            out.extend(t.normal.map(f32::to_bits));
+            out.extend(p0);
+            out.push(t.flags);
+        }
+    }
+    out
 }

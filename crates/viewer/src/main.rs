@@ -350,6 +350,13 @@ impl Scene {
         } else {
             // (lane r0) textures over the GPU's buffers decoded by the GPU back end, not first on the CPU by the GS
             self.pipe.gs.gpu_fb_textures = true;
+            // (lane r1) NATIVE_GPU=1: the native renderer's draws to the same GPU back end, in the stream's order
+            let gn = g.clone();
+            self.pipe.gs.native_hook = Some(Box::new(move |ctx, d, mem, clut| {
+                let t = std::time::Instant::now();
+                gn.lock().unwrap().draw_native(mem, clut, ctx, d);
+                HOOK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }));
             self.pipe.gs.kick_hook = Some(Box::new(move |_n, kind, ctx, v, mem, clut| {
                 let t = std::time::Instant::now();
                 g.lock().unwrap().kick(mem, clut, kind, ctx, v);

@@ -360,6 +360,20 @@ impl SamplerScript {
 /// textures out of them, and writes back what it drew when the game samples it).
 pub type KickHook = Box<dyn FnMut(u32, Kind, &Arc<DrawCtx>, &[Vtx; 3], &mut LocalMem, &Clut)>;
 
+/// (lane r1) A geometry batch drawn by a native renderer instead of VU1's kicks: its cache key (the batch's raw
+/// quadwords hashed), its triangle-vertex data the first time the key is sent (`verts`, the renderer's layout),
+/// the triangle count, and the per-draw words (`obj`: the header's matrices and the rest, as the renderer reads
+/// them). What the GS does with it: [`Gs::native`].
+#[derive(Clone, Debug)]
+pub struct NativeDraw {
+    pub key: u64,
+    pub verts: Option<Arc<Vec<u32>>>,
+    pub tris: u32,
+    pub obj: Arc<Vec<[u32; 4]>>,
+}
+/// (lane r1) What a native draw reaches: the context its triangles draw with, the draw, local memory, the CLUT.
+pub type NativeHook = Box<dyn FnMut(&Arc<DrawCtx>, &NativeDraw, &mut LocalMem, &Clut)>;
+
 /// The GS.
 pub struct Gs {
     pub mem: LocalMem,
@@ -391,6 +405,8 @@ pub struct Gs {
     /// every word fed, per call: (path, words) -- for a check of a stream built elsewhere
     pub feed_log: Option<Vec<(u8, Vec<u32>)>>,
     pub kick_hook: Option<KickHook>,
+    /// (lane r1) where [`Gs::native`]'s draws go
+    pub native_hook: Option<NativeHook>,
     pub sampler_script: Option<SamplerScript>,
     pub stats: Stats,
     ctx: Option<Arc<DrawCtx>>,
@@ -434,6 +450,7 @@ impl Gs {
             tag_log: None,
             feed_log: None,
             kick_hook: None,
+            native_hook: None,
             sampler_script: None,
             stats: Stats::default(),
             ctx: None,
@@ -455,6 +472,19 @@ impl Gs {
     }
 
     /// One register write (gs.c's gs_write).
+    /// (lane r1) A native draw in the stream's place: PRIM written as the batch's GIF tag writes it (`prim`, when
+    /// the tag carries PRE), the context resolved as a kick's would be, the draw handed to the native hook. No
+    /// vertex register is written and nothing is kicked here.
+    pub fn native(&mut self, prim: Option<u64>, d: &NativeDraw) {
+        if let Some(p) = prim {
+            self.write(addr::PRIM, p);
+        }
+        let ctx = self.context();
+        if let Some(h) = self.native_hook.as_mut() {
+            h(&ctx, d, &mut self.mem, &self.clut);
+        }
+    }
+
     pub fn write(&mut self, reg: u8, v: u64) {
         if !(0x01..=0x05).contains(&reg) && reg != 0x0A && reg != 0x0C && reg != 0x0D {
             self.dirty();
