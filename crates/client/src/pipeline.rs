@@ -699,9 +699,10 @@ impl VifHost for ToGs<'_> {
         }
     }
     fn skip_launch(&mut self, vu: &mut Vu1, pc: u32) -> bool {
-        // (lane r1) a geometry batch (an MSCNT at 873) drawn without VU1: NATIVE_GPU=1 by the native renderer's
-        // vertex shader (render's vs_native), NATIVE_VTX=1 by the CPU vertex path (native::vertex: bit for bit
-        // VU1's kicks). Either way the list's kicks before its triangles (423, 330) go to the GS first, as VU1's.
+        // (lane r1) a geometry batch (an MSCNT at 873) drawn without VU1: NATIVE_GPU=1 by the native renderer
+        // (render's vs_native; the clip path clipped on the CPU first), NATIVE_VTX=1 by the CPU path
+        // (native::vertex::launch: every kick VU1 makes, bit for bit). The kicks VU1 makes before its triangles
+        // (the select's re-kick at 330, the empty tag at 423) go to the GS first either way.
         let (gpu, cpu) = (crate::native::vertex::gpu_on(), crate::native::vertex::on());
         if pc != 873 || !(gpu || cpu) {
             return false;
@@ -715,57 +716,64 @@ impl VifHost for ToGs<'_> {
             return false;
         };
         let o = nv::Obj::from_vu(&vu.state.vf, &vu.mem);
-        enum Work {
-            Kicks(Vec<nv::Kick>),
-            Draw(Option<u64>, gs::gs::NativeDraw),
-        }
-        let work = if gpu {
+        let prim_of = |g: [u32; 4]| ((g[1] >> 14) & 1 != 0).then(|| (((g[1] as u64) << 32 | g[0] as u64) >> 47) & 0x7FF);
+        let (kicks, draw): (Vec<Vec<[u32; 4]>>, Option<(Option<u64>, gs::gs::NativeDraw)>) = if gpu {
             let Ok(obj) = nv::gpu_obj(&b, &list, &o) else { return false };
-            let Some(key) = nv::raw_key(&vu.mem, top, first) else { return false };
-            let verts = nv::first_send(key).then(|| std::sync::Arc::new(nv::gpu_verts(&b)));
-            let g = b.gif;
-            let prim = ((g[1] >> 14) & 1 != 0).then(|| (((g[1] as u64) << 32 | g[0] as u64) >> 47) & 0x7FF);
-            Work::Draw(
-                prim,
-                gs::gs::NativeDraw {
+            let obj = std::sync::Arc::new(obj);
+            if list.iter().any(|c| c[0] & 0xFFFF == 2) {
+                let Ok((state, words, tris)) = nv::gpu_clip(&b, &list, &o, &vu.mem) else { return false };
+                let d = (tris > 0).then(|| {
+                    (
+                        prim_of(b.gif0),
+                        gs::gs::NativeDraw {
+                            key: 0,
+                            verts: Some(std::sync::Arc::new(words)),
+                            tris,
+                            obj,
+                        },
+                    )
+                });
+                (state, d)
+            } else {
+                let Some(key) = nv::raw_key(&vu.mem, top, first) else { return false };
+                // the state kicks before the first triangle (tag 100's re-kick)
+                let Ok((all, false)) = nv::launch(&b, &list[..list.iter().position(|c| c[0] & 0xFFFF == 8).unwrap_or(0)], &o, &vu.mem)
+                else {
+                    return false;
+                };
+                let verts = nv::first_send(key).then(|| std::sync::Arc::new(nv::gpu_verts(&b)));
+                let d = gs::gs::NativeDraw {
                     key,
                     verts,
                     tris: b.tris.len() as u32,
-                    obj: std::sync::Arc::new(obj),
-                },
-            )
+                    obj,
+                };
+                (all.into_iter().map(|k| k.2).collect(), Some((prim_of(b.gif), d)))
+            }
         } else {
-            match nv::kicks(&b, &list, &o) {
-                Ok((k, false)) => Work::Kicks(k),
+            match nv::launch(&b, &list, &o, &vu.mem) {
+                Ok((k, false)) => (k.into_iter().map(|k| k.2).collect(), None),
                 _ => return false,
             }
         };
-        let pre = nv::pre_kicks(&list, &vu.mem);
         // every run ends at 873 (the E bit's delay slot): the next MSCNT resumes there
         vu.state.tpc = 873;
         self.st.launches += 1;
         self.st.native_batches += 1;
         match &mut self.gs {
             Sink::Gs(gs) => {
-                for k in &pre {
+                for k in &kicks {
                     gs.path1_kick();
                     gs.gif_feed(1, k.as_flattened());
                 }
-                match &work {
-                    Work::Kicks(ks) => {
-                        for k in ks {
-                            gs.path1_kick();
-                            gs.gif_feed(1, k.as_flattened());
-                        }
-                    }
-                    Work::Draw(p, d) => gs.native(*p, d),
+                if let Some((p, d)) = &draw {
+                    gs.native(*p, d);
                 }
             }
             Sink::Queue(qu) => {
-                qu.extend(pre.into_iter().map(GsCmd::Kick));
-                match work {
-                    Work::Kicks(ks) => qu.extend(ks.iter().map(|k| GsCmd::Kick(k.to_vec()))),
-                    Work::Draw(p, d) => qu.push(GsCmd::Native(p, d)),
+                qu.extend(kicks.into_iter().map(GsCmd::Kick));
+                if let Some((p, d)) = draw {
+                    qu.push(GsCmd::Native(p, d));
                 }
             }
         }

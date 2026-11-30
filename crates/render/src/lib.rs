@@ -452,6 +452,8 @@ pub struct GpuGs {
     npipes: HashMap<PipeKey, wgpu::RenderPipeline>,
     nvb: HashMap<u64, wgpu::Buffer>,
     nobj: Vec<[u32; 4]>,
+    /// (lane r1) this flush's dynamic native vertices (key 0: the clip path's polygons, made each frame)
+    ndyn: Vec<u32>,
     pub native_stats: (u64, u64),
     wb: Wb,
 }
@@ -748,6 +750,7 @@ impl GpuGs {
             npipes: HashMap::default(),
             nvb: HashMap::default(),
             nobj: Vec::new(),
+            ndyn: Vec::new(),
             native_stats: (0, 0),
             prof: profile.then(|| prof::Prof::new(&device, &queue)),
             vmem: device.create_buffer(&wgpu::BufferDescriptor {
@@ -2569,7 +2572,10 @@ impl GpuGs {
     /// passes a kick's are. The drawn rectangle is the scissor's (the triangles' bounds are the GPU's).
     pub fn draw_native(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &Arc<DrawCtx>, d: &gs::gs::NativeDraw) {
         self.native_stats.0 += 1;
-        if let Some(v) = &d.verts
+        // key 0: dynamic (this frame's clipped polygons), into the flush's own buffer; else cached by key
+        let dynamic = d.key == 0;
+        if !dynamic
+            && let Some(v) = &d.verts
             && !self.nvb.contains_key(&d.key)
         {
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2581,7 +2587,7 @@ impl GpuGs {
             self.queue.write_buffer(&buf, 0, bytemuck::cast_slice(v));
             self.nvb.insert(d.key, buf);
         }
-        if !self.nvb.contains_key(&d.key) || d.tris == 0 {
+        if (!dynamic && !self.nvb.contains_key(&d.key)) || (dynamic && d.verts.is_none()) || d.tris == 0 {
             self.native_stats.1 += 1;
             return;
         }
@@ -2612,6 +2618,13 @@ impl GpuGs {
             return;
         }
         self.mark_drawn(ci, zi, zwrite, r);
+        let first = if dynamic {
+            let f = (self.ndyn.len() / NATIVE_VERT_WORDS) as u32;
+            self.ndyn.extend(d.verts.as_ref().unwrap().iter());
+            f
+        } else {
+            0
+        };
         // the per-draw quadwords at their stride
         let oi = (self.nobj.len() as u64 * 16 / NATIVE_OBJ_STRIDE) as u32;
         self.nobj.extend(d.obj.iter().copied());
@@ -2630,7 +2643,7 @@ impl GpuGs {
                 uniform,
                 tex: tkey,
                 pipe,
-                first: 0,
+                first,
                 count: 3 * d.tris,
                 native: Some((d.key, oi)),
             });
@@ -2910,6 +2923,7 @@ impl GpuGs {
             self.verts.clear();
             self.uniforms.clear();
             self.nobj.clear();
+            self.ndyn.clear();
             self.last_ctx = None;
             return;
         }
@@ -2946,6 +2960,17 @@ impl GpuGs {
                     size: wgpu::BufferSize::new(UNIFORM_STRIDE),
                 }),
             }],
+        });
+        // (lane r1) the native draws' dynamic vertices
+        let dyn_vb = (!self.ndyn.is_empty()).then(|| {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("native dynamic vertices"),
+                size: (self.ndyn.len() * 4) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytemuck::cast_slice(&self.ndyn));
+            b
         });
         // (lane r1) the native draws' per-draw quadwords
         let nobj_group = (!self.nobj.is_empty()).then(|| {
@@ -3020,7 +3045,7 @@ impl GpuGs {
                     Some((key, oi)) => {
                         pass.set_pipeline(&self.npipes[&b.pipe]);
                         pass.set_bind_group(2, nobj_group.as_ref().unwrap(), &[(oi as u64 * NATIVE_OBJ_STRIDE) as u32]);
-                        pass.set_vertex_buffer(0, self.nvb[&key].slice(..));
+                        pass.set_vertex_buffer(0, if key == 0 { dyn_vb.as_ref().unwrap().slice(..) } else { self.nvb[&key].slice(..) });
                         pass.draw(b.first..b.first + b.count, 0..1);
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
@@ -3041,6 +3066,7 @@ impl GpuGs {
         self.verts.clear();
         self.uniforms.clear();
         self.nobj.clear();
+        self.ndyn.clear();
         self.last_ctx = None;
     }
 }

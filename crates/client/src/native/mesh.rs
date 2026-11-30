@@ -61,6 +61,9 @@ pub struct Batch {
     /// tag 112's scaled positions (else tag 104's offset)
     pub scaled: bool,
     pub gif: [u32; 4],
+    /// +0: the GIF tag the clip path kicks a clipped polygon behind (a triangle fan: tag 2 copies its .yz to
+    /// 112); a line batch's segment tag
+    pub gif0: [u32; 4],
     pub verts: Vec<Vertex>,
     pub tris: Vec<Tri>,
 }
@@ -136,6 +139,7 @@ pub fn batch_with(mem: &[u32], top: u32, first: u32) -> Result<Batch, String> {
         top,
         scaled,
         gif,
+        gif0: qw(mem, top),
         verts,
         tris,
     })
@@ -165,6 +169,7 @@ fn lines_at(mem: &[u32], top: u32) -> Result<Batch, String> {
         top,
         scaled: false,
         gif: qw(mem, top),
+        gif0: qw(mem, top),
         verts,
         tris: vec![],
     })
