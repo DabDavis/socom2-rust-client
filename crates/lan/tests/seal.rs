@@ -11,7 +11,9 @@
 //! The maps: ~/.cache/socom-netjoin's records are VIGILANCE (MP51: the only MP map with ground under both spawns),
 //! ~/.cache/socom-netkill2's FROSTFIRE (MP2); ~/.cache/socom-n5 holds lane n5's replays of both with the console's
 //! rand() traced (PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1: `replay.log`, its callers named in `callers.txt`), where the
-//! remote's draws are made from the traced stream and checked. The round's restart is RemoteRespawn
+//! remote's draws are made from the traced stream and checked. ~/.cache/socom-n6 holds lane n6's contact record
+//! (FROSTFIRE: the host runs into the joiner; contact.a/b and traced/contact, the traced replay with every SEAL's
+//! CollidePlayers inputs, `[ai] C`, against which the remote's targets are checked). The round's restart is RemoteRespawn
 //! (`lan::seal::Remote::respawn`); a run ends at the first refusal, said.
 
 use net::recv::{Event, Feed};
@@ -25,7 +27,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in ents {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         // (lane n5) ~/.cache/socom-n5's replays: replay.log (its run.log a link to the reference's)
-        let n5 = p.to_string_lossy().contains("socom-n5");
+        let n5 = p.to_string_lossy().contains("socom-n5") || p.to_string_lossy().contains("socom-n6/traced");
         if p.is_dir() && name != "mc" {
             files(&p, out);
         } else if name == if n5 { "replay.log" } else { "run.log" } {
@@ -80,7 +82,7 @@ fn s_line(l: &str) -> Option<S> {
 /// The record's map (the reference directories' own, see the header).
 fn map_of(p: &Path) -> Option<&'static str> {
     let s = p.to_string_lossy();
-    if s.contains("socom-netkill2") || s.contains("socom-n5/kill/") || s.contains("socom-n6/contact") {
+    if s.contains("socom-netkill2") || s.contains("socom-n5/kill/") || s.contains("socom-n6/contact") || s.contains("socom-n6/traced/contact") {
         Some("mp2")
     } else if s.contains("socom-netjoin") || s.contains("socom-n5/ref-") {
         Some("mp51")
@@ -105,7 +107,7 @@ struct Run {
 #[test]
 fn remote_body_held() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dirs = std::env::var("NET_RECORDS").unwrap_or(format!("{home}/.cache/socom-netjoin:{home}/.cache/socom-netkill2:{home}/.cache/socom-n5"));
+    let dirs = std::env::var("NET_RECORDS").unwrap_or(format!("{home}/.cache/socom-netjoin:{home}/.cache/socom-netkill2:{home}/.cache/socom-n5:{home}/.cache/socom-n6"));
     let mut paths = Vec::new();
     for d in dirs.split(':') {
         files(Path::new(d), &mut paths);
@@ -127,6 +129,7 @@ fn remote_body_held() {
     let mut lines = vec![];
     let (mut total_draws, mut total_draws_same) = (0usize, 0usize);
     let mut total_contacts = 0usize;
+    let (mut c_checked, mut c_same, mut c_first) = (0usize, 0usize, None::<String>);
     for path in &paths {
         let db = map_of(path).unwrap();
         if !worlds.contains_key(db) {
@@ -167,6 +170,7 @@ fn remote_body_held() {
         // m_wep_seq.Weight() after its own Tick this frame (the player's `b` line: st, ws's fifth word)
         let (mut local_now, mut local_last) = (None::<(u16, [f32; 3], i32)>, None::<(u16, [f32; 3], i32)>);
         let mut local_b = None::<(i32, f32)>;
+        let mut last_c: BTreeMap<u16, (u32, Vec<String>)> = BTreeMap::new();
         for line in text.lines() {
             if let Some(r) = line.strip_prefix("[rand] ") {
                 if let Some(h) = r.strip_prefix("state ") {
@@ -261,6 +265,16 @@ fn remote_body_held() {
                 }
                 continue;
             }
+            // (lane n6) a traced replay's CollidePlayers inputs (PLAT_AI_TRACE=2: `[ai] C <id> ... n <k>` then per target
+            // <id> <type> <m_distSq> <active> <m_state> <weight> <node xyz> ...): the remote's, held to what the frame hands it
+            if let Some(r) = line.strip_prefix("[ai] C ") {
+                let w: Vec<&str> = r.split(' ').collect();
+                if let (Some(id), Some(n)) = (w.first().and_then(|x| x.parse::<u16>().ok()), w.iter().position(|x| *x == "n")) {
+                    let t: Vec<&str> = w[n + 2..].to_vec();
+                    last_c.insert(id, (field, t.iter().map(|x| x.to_string()).collect::<Vec<_>>()));
+                }
+                continue;
+            }
             if let Some(r) = line.strip_prefix("[sim] b pos ") {
                 let w: Vec<&str> = r.split(' ').collect();
                 // after `[sim] b pos`: st at 17, ws's Weight at 153 (the line's 21st and 157th words)
@@ -320,7 +334,7 @@ fn remote_body_held() {
             }
             // (lane n6) the online game's CollidePlayers (ComputeNextPosition's func_0054F7E0): the remote's target list
             // holds the local SEAL, m_distSq between the two m_posW as UpdateTargetList left them (the frame's start)
-            r.player.online = local_last.map(|(id, pos, st)| {
+            let online = local_last.map(|(id, pos, st)| {
                 let me = r.player.pos;
                 let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
                 let (state, weight) = local_b.unwrap_or((st, 0.0));
@@ -331,6 +345,23 @@ fn remote_body_held() {
                     meet: 0.65,
                 }
             });
+            if let (Some((f, t)), Some(on)) = (last_c.get(&s.id).filter(|(f, _)| *f == field), &online) {
+                let ours = &on.targets[0];
+                let o = ours.seal.as_ref().unwrap();
+                let rec = |i: usize| t.get(i).map(|x| x.as_str()).unwrap_or("");
+                let same = rec(0) == ours.id.to_string()
+                    && hx(rec(2)).to_bits() == ours.dist_sq.to_bits()
+                    && rec(4) == o.state.to_string()
+                    && hx(rec(5)).to_bits() == o.weight.to_bits()
+                    && (0..3).all(|k| hx(rec(6 + k)).to_bits() == o.pos[k].to_bits());
+                c_checked += 1;
+                if same {
+                    c_same += 1;
+                } else {
+                    c_first.get_or_insert(format!("{}: {f}: ours {} {} {} {} {:?} record {:?}", path.display(), ours.id, ours.dist_sq, o.state, o.weight, o.pos, &t[..t.len().min(9)]));
+                }
+            }
+            r.player.online = online;
             if let Err(err) = r.frame(world, &eng.assets, &o.data, e, dt) {
                 run.end = Some(format!("{field}: refused: {err}"));
                 r.refused = Some(err);
@@ -417,12 +448,15 @@ fn remote_body_held() {
     }
     let recs = lines.len();
     println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; round restarts {restarts}; traced draws {total_draws}, equal {total_draws_same}; online CollidePlayers moved {total_contacts}", paths.len());
+    println!("the remote's CollidePlayers targets against the traced [ai] C lines: {c_same} of {c_checked} equal{}", c_first.as_ref().map_or(String::new(), |f| format!("; first {f}")));
+    assert_eq!(c_checked, c_same, "the remote's CollidePlayers targets differ from the traced call's");
     assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");
     // the run-free hold over the default set (n4's 26,201 on its 17 run logs, n5's 42,111): (lane n6) every instance whole
-    // to its end -- ref-quiet and ref-combat both sides, the kill record both sides through the round's restart -- but
-    // ref-combat's joiner on the untraced logs (10851: the crouch idle's PickVariant on the console's rand(), whole on
-    // the traced replay)
-    assert!(total_held >= 53_554, "the remote SEALs' bodies held whole for {total_held} frames (lane n6: 53,554)");
+    // to its end -- ref-quiet and ref-combat both sides, the kill record both sides through the round's restart, lane
+    // n6's contact record's traced replay both sides (434 frames of contact) -- but the untraced logs' joiners
+    // (ref-combat 10851, contact 14065: an idle's PickVariant on the console's rand(), whole on the traced replays)
+    assert!(total_held >= 68_099, "the remote SEALs' bodies held whole for {total_held} frames (lane n6: 68,099)");
+    assert!(total_contacts >= 1_302, "the online CollidePlayers moved {total_contacts} frames (lane n6: 1,302)");
 }
