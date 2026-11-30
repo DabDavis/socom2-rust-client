@@ -13,14 +13,19 @@
 //!   (`ResetAltitude(0.25 + y)`, `m_last_altitude` at the target, the normal up), then CZSealBody::PreTick's rest.
 //!   Its `Tick` is ClearGoal, its `PostTick` nothing.
 //!
-//! The Push Blend messages (`PushBlendAnimPacketHandler`) push their anims on the body ([`Remote::push_blend`]); the
-//! six health bytes go through `func_005A5790` into the SEAL's health, which the landing reads.
+//! The Push Blend messages (`PushBlendAnimPacketHandler`) push their anims on the body ([`Remote::push_blend`]) -- among
+//! them (lane n5) the victim's console's damage anims and death (kinds 15 / 14): the shooter's screen shows its own
+//! hit only through them and the six health bytes (`func_005A5790` into the SEAL's health, which the landing reads;
+//! UpdateHealth plays no anim for a remote SEAL). The fields the body keeps apart from the object -- the target and the
+//! health -- are taken as they arrive ([`Remote::field`]); the round's restart is `RemoteRespawn` ([`Remote::respawn`]:
+//! ReCreate, the spawn spore of [`spawn_matrix`]).
 //!
 //! What the body does not run here, and why (each refused by `sim::play` where a frame would need it): the remote
-//! SEAL's shots (`m_224`'s FireCur: the projectile's), the controller word's dead bit (`SetHealth(0)`, `Slot90(8)`),
-//! the round's restart (RemoteRespawn / ReCreate), the opacity, the body collision with the local SEALs
-//! (ComputeNextPosition's online func_0054F7E0). PickVariant's weighted picks draw from `Player::rand`, a stream of
-//! this body's own: the game's is the console's shared `rand()`, which the LAN records do not trace. The kit is made
+//! SEAL's shots (`m_224`'s FireCur: the projectile's), the controller word's dead bit (`SetHealth(0)`, `Slot90(8)`:
+//! refused, no record sends it), the opacity, the body collision with the local SEALs (ComputeNextPosition's online
+//! func_0054F7E0: no record brings the two SEALs near). PickVariant's weighted picks draw from `Player::rand`, a stream
+//! of this body's own, unless the caller hands the console's traced stream (`Player::stream`: a record made with
+//! PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1, each draw re-seeded to the state before it and checked). The kit is made
 //! from the type's weapons with zweapon.rdr's counts (the packed counts are 0 on the wire; a remote kit's ammunition
 //! is never read by its movement).
 
@@ -214,6 +219,12 @@ impl Remote {
         }
         // SetHealth's OnDeath: m_isAlive cleared
         self.player.body.alive = self.health.alive;
+        // field 30, the controller's word (`Slot70(m_10)`): its dead bit (NetCtrlFlags::m_dead, bit 30) on a SEAL with
+        // health -- SetHealth(0, DEATH_NONE), Slot90(8), the session master's SyncActionsMP. No record sends the word
+        // (the deaths ride the health bytes and the victim's Push Blends): refused until one does.
+        if (field == 30 || field == -1) && u32::from_le_bytes(data[0x10..0x14].try_into().unwrap()) & (1 << 30) != 0 && self.health.health > 0.0 {
+            return Err("the controller word's dead bit (SetHealth(0, 0), Slot90(8), SyncActionsMP): not written".into());
+        }
         Ok(())
     }
 
@@ -254,8 +265,8 @@ impl Remote {
         Ok(())
     }
 
-    /// `IncrementalUpdateRemoteSeal(-1)`'s body fields from the object as it stands (each a straight copy, or
-    /// SetWeaponState, which does nothing for the state it is in).
+    /// `IncrementalUpdateRemoteSeal`'s plain copies from the object as it stands (each a straight copy, or
+    /// SetWeaponState, which does nothing for the state it is in): `m_desiredState`, `m_desiredStance`, the weapon state.
     pub fn update(&mut self, data: &[u8]) -> R<()> {
         let b = &mut self.player.body;
         b.desired_state = data[0x7f] as i32;
@@ -376,10 +387,6 @@ impl Remote {
             let item = p.body.item as u8;
             p.aim.aim_weapon(&mut self.vu0, &p.ps.parts, item)?;
             p.ai_aim_dir_r(&st, &mut self.vu0, [0.0, pitch, -c], false)?;
-        }
-        if std::env::var("N5DBG2").is_ok() {
-            let f = &p.body.fall;
-            eprintln!("DBG2 pre-tick pos {:?} alt {} m133c {} m1350 {:?} alt_hit {:?} air {} jumped {} vel_w {:?}", p.pos, f.m_alt, f.m_133c, f.m_1350, f.alt_hit, p.body.airborne, f.jumped, f.vel_w);
         }
         let mut col = sim::collide::Collide::new(world, assets);
         col.materials = Some(&self.setup.mats);

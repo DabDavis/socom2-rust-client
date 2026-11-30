@@ -323,11 +323,6 @@ fn remote_body_held() {
                     ok
                 }
             };
-            if std::env::var("N5DBG").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| field >= v && field < v + 8) {
-                let p = &r.player;
-                eprintln!("DBGD 7a.. {:?} 7d {} 7e {} 7f {} 80 {} desired {} {}", &o.data[0x7a..0x7d], o.data[0x7d], o.data[0x7e], o.data[0x7f], o.data[0x80], r.player.body.desired_state, r.player.body.desired_stance);
-                eprintln!("DBG {field} id {} rust pos {:?} vel {:?} top {:?} st {} air {} | rec pos {:?} vel {:?} top {} {} dt {dt} ease {e}", s.id, p.pos, p.vel_w, p.body.stack.top().map(|t| (t.anim_type, t.tfrac)), p.body.stack.state, p.body.airborne, s.pos, s.vel, s.top, s.tfrac);
-            }
             let p = &r.player;
             let top = p.body.stack.top().map_or((-1, 0.0), |t| (t.anim_type as i32, t.tfrac));
             let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
