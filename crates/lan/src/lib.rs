@@ -6,8 +6,11 @@
 //! - [`hit`]: the Hit message on the local victim -- its damage, health and death.
 //! - [`seal`] (lane n4): the remote SEAL's body -- made as CreateRemoteSeal makes it and ticked as the receiving game
 //!   ticks it (`sim::play::Player` under the network's controller): its anims, velocity, height and walls computed.
+//! - [`local`] (lane n6): the LOCAL SEAL's outgoing state -- UpdateLocalSeal's fields and DME's choice of what an
+//!   update sends.
 
 pub mod hit;
+pub mod local;
 pub mod quat;
 pub mod remote;
 pub mod seal;
