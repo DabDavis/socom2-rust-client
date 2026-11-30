@@ -1507,6 +1507,17 @@ impl Free {
                     if let Some(p) = s.ai_params {
                         k.init_params(&c, p);
                     }
+                    // (lane ai1) a Navy SEAL's InitAiBrain: SetAiAware((AI_AWARE)2, 0, 0.0f) (seal_ai.cpp, the team-2 arm
+                    // after the compass anchor) -- the value GENERAL's top less a thousandth (0.599), the goal GENERAL's
+                    // floor (0.4): every record's Navy AI `p` line at frame 0 (aw 0.599 0.4). The alert valve (m_valve[2])
+                    // stays the constructor's 0, so frame 0's Tick finds band 2 against it and takes kind 5's weapon
+                    // (func_005604D0(this, 5): data_0066AD00[5], the blend-in m_interp1 = 0.5) -- the records' kb lines
+                    if s.team & 2 != 0 && !s.player {
+                        let who = sim::aware::Who { asleep15: false, alive: true };
+                        if let Err(e) = k.aware.set_band(who, sim::aware::GENERAL, 0.0, true, None) {
+                            k.refused.get_or_insert(format!("InitAiBrain's SetAiAware(GENERAL): {e}"));
+                        }
+                    }
                     k
                 })
             })
