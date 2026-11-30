@@ -114,6 +114,8 @@ pub struct StepIn {
     pub skip: bool,
     /// The SEAL's delayed sets, `m_ef4` on, `m_ef8` of them, with their hits.
     pub probes: Vec<Set>,
+    /// (lane n4) `seal->IsPlayer()`: the deepest wall's push taken (a remote SEAL's controller says false).
+    pub is_player: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -207,12 +209,14 @@ pub fn step(i: &StepIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: &mut cra
                     push = add(&push, &s);
                     step = sub(&step, &s);
                 }
-                // the player's deepest wall
-                let tip = i.probes[k].tip;
-                let depth = dot(&sub(&tip, &h.pos), &nrm);
-                if !(depth.abs() <= deepest) {
-                    deepest = depth.abs();
-                    wall = nrm;
+                // the player's deepest wall (`if (seal->IsPlayer())`)
+                if i.is_player {
+                    let tip = i.probes[k].tip;
+                    let depth = dot(&sub(&tip, &h.pos), &nrm);
+                    if !(depth.abs() <= deepest) {
+                        deepest = depth.abs();
+                        wall = nrm;
+                    }
                 }
                 let kk = dot(&o.m_1350, &nrm);
                 if kk < 0.0 {
@@ -432,6 +436,7 @@ pub fn run(
             next_quat: mv.next_quat,
             skip: quad.skip_move,
             probes,
+            is_player: true,
         };
         if let Some(why) = i.refused() {
             *r.refused.entry(why).or_default() += 1;
@@ -1208,6 +1213,7 @@ pub fn run_chain_posed(
             next_quat: cmv.next_quat,
             skip: false,
             probes,
+            is_player: true,
         };
         if let Some(why) = i.refused() {
             refuse(&mut r, f.n, why);

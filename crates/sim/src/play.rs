@@ -553,6 +553,14 @@ pub struct Player {
     pub ladder_met: bool,
     /// (lane ai13) m_altitude_characters as the last CollidePlayers left it (func_0054F7E0 its only writer)
     pub alt_chars: bool,
+    /// (lane n4) The body is a remote SEAL's (its controller a `CRemoteCtrl`: `IsRemote()` true, `IsPlayer()`
+    /// false): func_005483D0's step takes no deepest wall's push (the player's alone). Set by `lan::seal`.
+    pub remote: bool,
+    /// (lane n4) The node's rotation where it is not `m_quat`: a remote SEAL's controller PreTick slerps `m_quat`
+    /// toward the network's and leaves the node as the last PrePostTick set it, and what reads the node's matrix
+    /// before this frame's PrePostTick (func_005B56C0's slope share, OKToStand's and func_0054D620's rays) reads that.
+    /// `None`: the node's is `m_quat` (every other SEAL).
+    pub node_quat: Option<Quat>,
 }
 
 fn add(a: P, b: P) -> P {
@@ -1071,6 +1079,8 @@ impl Player {
             zoom: Default::default(),
             ladder_met: false,
             alt_chars: false,
+            remote: false,
+            node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
                 firept: e.ws.as_ref().is_some_and(|w| w.firept),
@@ -1253,6 +1263,8 @@ impl Player {
             zoom: Default::default(),
             ladder_met: false,
             alt_chars: false,
+            remote: false,
+            node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
             // PrePostTick's prev copies, read by nothing before UpdateAimParams / SetAimPointW write them)
@@ -1821,7 +1833,7 @@ impl Player {
                 motion: cx.motion,
                 water: cx.water,
                 slack: cx.slack,
-                quat: self.quat.0,
+                quat: self.node_quat.unwrap_or(self.quat).0,
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
@@ -1971,7 +1983,7 @@ impl Player {
                 motion: cx.motion,
                 water: cx.water,
                 slack: cx.slack,
-                quat: self.quat.0,
+                quat: self.node_quat.unwrap_or(self.quat).0,
                 pos: self.pos,
                 norm: self.alt.norm,
                 hips,
@@ -2196,7 +2208,8 @@ impl Player {
         // so an AI's body takes no wall step (it pushed Road3's plan walk 11 units back off an overhang's plane).
         let mut wall_tail = [0.0f32; 3];
         let wall_ray = match &self.ws {
-            Some(w) if !s.ai.0 && w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
+            // (lane n4) a remote SEAL's too: CRemoteCtrl::IsPlayer answers false
+            Some(w) if !s.ai.0 && !self.remote && w.aimpt && w.firept && s.fall.m_1340 == 0.0 => {
                 let bw = st
                     .item_box_w
                     .get(s.item as usize)
@@ -2337,6 +2350,7 @@ impl Player {
             blend_17: s.is_current(cx, 17),
             blend_25: s.is_current(cx, 25),
             m_260: if self.ctl_ppt & 1 != 0 { [0.0, 0.0, 0.0, 1.0] } else { crate::body::turn_260(vel_r, dt).0 },
+            nopush: !self.remote,
         };
         // (lane aifirst) PostPreTick's check for a SEAL other than the player pushing (`IsPlayer() && PushOn()`: the
         // player's rays as before): standing still (IsTiny(m_f44)) with no top anim to finish and m_wep_seq.Weight() 0
@@ -2349,7 +2363,8 @@ impl Player {
         // place at frame 1 -- cb-shoot-3's Road2, Road4, Informant)
         let still = f44.iter().all(|v| v.abs() < 0.0005);
         let ai_off = s.ai.0 && ibits & ib::EAD8 == 0;
-        let rays = if ai_off || (s.ai.0 && still && !notdone && crate::pose::quad_w(pin.wep_linear) == 0.0) {
+        // (lane n4) a remote SEAL (not the player: `!nopush`) asks none either when still, its top done and its weapon down
+        let rays = if ai_off || ((s.ai.0 || self.remote) && still && !notdone && crate::pose::quad_w(pin.wep_linear) == 0.0) {
             vec![]
         } else {
             crate::ppt::rays(&ps.parts, vu0, &pin)?
@@ -2405,6 +2420,7 @@ impl Player {
             next_quat: next_quat.0,
             skip: false,
             probes: sets,
+            is_player: !self.remote,
         };
         if let Some(why) = si.refused() {
             return Err(why);
@@ -2466,6 +2482,7 @@ impl Player {
         self.gunner_last = Some(gunner);
         self.pos = gunner;
         self.quat = Quat(so.next_quat);
+        self.node_quat = None;
         ps.quat = Some(self.quat);
         self.vel_w = next_velw;
         s.fall.m_1340 = so.m_1340;

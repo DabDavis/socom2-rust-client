@@ -51,6 +51,10 @@ pub struct In {
     /// `m_260`: ComputeNextPosition's turn this frame, `exp(m_velR * 0.5 dT)` (the roll's probes
     /// turn by it).
     pub m_260: [f32; 4],
+    /// (lane n4) `IsPlayer() && PushOn()` (PostPreTick's `nopush`): the player's full set of probes; any other
+    /// SEAL (a remote one: CRemoteCtrl::IsPlayer is false) asks the one ray ahead at the step's height,
+    /// `from + m_f44 + dir`.
+    pub nopush: bool,
 }
 
 fn add(a: P, b: P) -> P {
@@ -239,6 +243,15 @@ pub fn rays(parts: &Parts, vu0: &mut Vu0, i: &In) -> R<Vec<(P, P)>> {
                 return Ok(out);
             }
         }
+        return Ok(out);
+    }
+    if !i.nopush {
+        // (lane n4) `else if (!nopush)`: NodePos, `to = from + m_f44 + dir`, both raised by the step
+        let mut from = pos;
+        let mut to = add(add(from, i.f44), dir);
+        from[1] += step;
+        to[1] += step;
+        reg(from, to);
         return Ok(out);
     }
     // the player's own (nopush: noWeaponWallPush off)

@@ -10,8 +10,9 @@ publish.workspace = true
 net = { path = "../net" }
 sim = { path = "../sim" }
 gamez.workspace = true
+overlay.workspace = true
+ui.workspace = true
 
 [dev-dependencies]
 iso.workspace = true
-overlay.workspace = true
 oracle.workspace = true

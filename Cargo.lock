@@ -801,6 +801,7 @@ dependencies = [
  "oracle",
  "overlay",
  "sim",
+ "ui",
 ]
 
 [[package]]
