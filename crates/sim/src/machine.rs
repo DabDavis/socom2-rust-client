@@ -540,6 +540,46 @@ pub struct Draws {
     pub raw: std::collections::VecDeque<i32>,
     /// (lane combat3) draws taken (queue and stream).
     pub taken: usize,
+    /// (lane n5) The console's shared stream as a record prints it ([`Stream`]): each draw from `live` re-seeded first.
+    pub stream: Option<std::rc::Rc<std::cell::RefCell<Stream>>>,
+}
+
+/// (lane n5) The console's one `rand()` as a record prints it (the port's `PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1`: the
+/// stream's state before each draw, then the draw): the draws a body's tick made, in order. The body's own draws
+/// ([`Draws::live`]) are each computed from the state the record printed before it -- the shared stream other
+/// entities draw from between them -- and the value checked against the record's.
+#[derive(Clone, Debug, Default)]
+pub struct Stream {
+    /// (the state before the draw, the draw)
+    pub queue: std::collections::VecDeque<(u64, i32)>,
+    /// Draws made from the queue, and those that equal the record's.
+    pub made: usize,
+    pub same: usize,
+    /// Draws made past the queue (none in the record): from the stream as it stood.
+    pub past: usize,
+    pub first_diff: Option<String>,
+}
+
+impl Stream {
+    /// The next draw: re-seeded to the record's state (when it has one), drawn, checked.
+    pub fn draw(&mut self, l: &mut crate::ai::Lcg) -> i32 {
+        let Some((st, v)) = self.queue.pop_front() else {
+            self.past += 1;
+            if self.first_diff.is_none() {
+                self.first_diff = Some("a draw the record does not make".into());
+            }
+            return l.rand();
+        };
+        *l = crate::ai::Lcg(st);
+        let r = l.rand();
+        self.made += 1;
+        if r == v {
+            self.same += 1;
+        } else if self.first_diff.is_none() {
+            self.first_diff = Some(format!("drew {r}, the record {v}"));
+        }
+        r
+    }
 }
 
 /// (lane aibody) a queued draw taken by a pick of any kind ([`Draws::any`])
@@ -578,7 +618,11 @@ impl Draws {
         if let Some(v) = self.raw.pop_front() {
             return Ok(v);
         }
-        self.live.as_mut().map(|l| l.rand()).ok_or("a plain rand() of the body's tick the record shows no draw for")
+        let l = self.live.as_mut().ok_or("a plain rand() of the body's tick the record shows no draw for")?;
+        Ok(match &self.stream {
+            Some(s) => s.borrow_mut().draw(l),
+            None => l.rand(),
+        })
     }
     fn take(&mut self, kind: i32) -> R<i32> {
         self.taken += 1;
@@ -586,7 +630,10 @@ impl Draws {
             && let Some(l) = self.live.as_mut()
         {
             self.expect = i32::MIN;
-            return Ok(l.rand());
+            return Ok(match &self.stream {
+                Some(s) => s.borrow_mut().draw(l),
+                None => l.rand(),
+            });
         }
         let (k, r, e) = self
             .queue
@@ -1558,6 +1605,23 @@ impl Body {
         self.clear_to_base(cx, false)?;
         if !self.push(cx, ty, self.stack.state, false)? {
             // (a refused push hands the old top back: its bits set all the same)
+            return Err("func_005A2390's push refused (the old top's bits set): not written");
+        }
+        self.top_mut()?.flags |= 4 | 2;
+        Ok(true)
+    }
+
+    /// (lane n5) `func_005A2390(type)` alone (seal_env.cpp, OVL2 0x5A2390): the damage anim a Push Blend of kind 15
+    /// brings (func_005880E0) -- nothing for a dead SEAL, a dead top blend or the body dead; else ClearToBase, the anim
+    /// pushed in the body's state (kind 13: the network's), the blend's bits 4 and 2. `m_eb8` (a held entity: the
+    /// game answers 0 with one) is not kept on the body: the caller's (a remote SEAL never holds one in the records).
+    /// The network's tell (func_00588AB0's event 15) is for a SEAL this console plays.
+    pub fn damage_push(&mut self, cx: &Ctx, ty: i32) -> R<bool> {
+        if !self.alive || self.top()?.state == 8 || self.stack.state == 8 {
+            return Ok(false);
+        }
+        self.clear_to_base(cx, false)?;
+        if !self.push(cx, ty, self.stack.state, false)? {
             return Err("func_005A2390's push refused (the old top's bits set): not written");
         }
         self.top_mut()?.flags |= 4 | 2;

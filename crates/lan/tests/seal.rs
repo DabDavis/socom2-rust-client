@@ -22,9 +22,11 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     ents.sort();
     for p in ents {
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        // (lane n5) ~/.cache/socom-n5's replays: replay.log (its run.log a link to the reference's)
+        let n5 = p.to_string_lossy().contains("socom-n5");
         if p.is_dir() && name != "mc" {
             files(&p, out);
-        } else if name == "run.log" {
+        } else if name == if n5 { "replay.log" } else { "run.log" } {
             out.push(p);
         }
     }
@@ -76,16 +78,18 @@ fn s_line(l: &str) -> Option<S> {
 /// The record's map (the reference directories' own, see the header).
 fn map_of(p: &Path) -> Option<&'static str> {
     let s = p.to_string_lossy();
-    if s.contains("socom-netkill2") {
+    if s.contains("socom-netkill2") || s.contains("socom-n5/kill/") {
         Some("mp2")
-    } else if s.contains("socom-netjoin") {
+    } else if s.contains("socom-netjoin") || s.contains("socom-n5/ref-") {
         Some("mp51")
     } else {
         None
     }
 }
 
-const KEYS: [&str; 7] = ["x z", "y", "velW", "quat", "st", "top", "tfrac"];
+const KEYS: [&str; 8] = ["x z", "y", "velW", "quat", "st", "top", "tfrac", "rand"];
+
+type StreamRc = std::rc::Rc<std::cell::RefCell<sim::machine::Stream>>;
 
 #[derive(Default)]
 struct Run {
@@ -99,7 +103,7 @@ struct Run {
 #[test]
 fn remote_body_held() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dirs = std::env::var("NET_RECORDS").unwrap_or(format!("{home}/.cache/socom-netjoin:{home}/.cache/socom-netkill2"));
+    let dirs = std::env::var("NET_RECORDS").unwrap_or(format!("{home}/.cache/socom-netjoin:{home}/.cache/socom-netkill2:{home}/.cache/socom-n5"));
     let mut paths = Vec::new();
     for d in dirs.split(':') {
         files(Path::new(d), &mut paths);
@@ -118,6 +122,7 @@ fn remote_body_held() {
     let mut worlds: BTreeMap<&str, (gamez::files::Files, gamez::world::Engine, gamez::world::World)> = BTreeMap::new();
     let (mut total, mut total_held, mut refusals, mut dt_ours, mut dt_taken) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut lines = vec![];
+    let (mut total_draws, mut total_draws_same) = (0usize, 0usize);
     for path in &paths {
         let db = map_of(path).unwrap();
         if !worlds.contains_key(db) {
@@ -137,26 +142,86 @@ fn remote_body_held() {
         let mut runs: BTreeMap<u16, Run> = BTreeMap::new();
         let (mut dt, mut field, mut last_field) = (0f32, 0u32, None::<u32>);
         let mut restarted = false;
+        let mut major = 0u8;
+        // (lane n5) the console's rand() where the record traces it (PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1): each
+        // SEAL's draws (`w<m_id + 1>`) with the state before each
+        let traced = text.contains("[rand] state ");
+        // (lane n5) the record's draw callers named (`<ra0> <function>` a line: ~/.cache/socom-n5/README)
+        let callers: BTreeMap<String, String> = std::fs::read_to_string(path.with_file_name("callers.txt"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(a, f)| (a.to_string(), f.to_string())))
+            .collect();
+        let mut unmodelled: BTreeMap<String, usize> = BTreeMap::new();
+        let mut streams: BTreeMap<u16, StreamRc> = BTreeMap::new();
+        let mut state = None::<u64>;
+        let mut pending: Vec<(net::app::PushBlend, String)> = vec![];
+        let msg_stream: StreamRc = Default::default();
+        let (mut rand_made, mut rand_same) = (0usize, 0usize);
         for line in text.lines() {
+            if let Some(r) = line.strip_prefix("[rand] ") {
+                if let Some(h) = r.strip_prefix("state ") {
+                    state = u64::from_str_radix(h.trim(), 16).ok();
+                } else {
+                    let w: Vec<&str> = r.split(' ').collect();
+                    // a draw of a function the body does not model (callers.txt's names): counted, not taken
+                    if let Some(f) = callers.get(w[0]).filter(|f| !f.starts_with("CAnimTypeRec::PickVariant")) {
+                        if w.get(3).is_some_and(|x| *x != "w0") || !pending.is_empty() {
+                            *unmodelled.entry(f.clone()).or_insert(0usize) += 1;
+                        }
+                        state = None;
+                        continue;
+                    }
+                    if let (Some(who), Some(v), Some(st)) = (w.get(3).and_then(|x| x.strip_prefix('w')).and_then(|x| x.parse::<u16>().ok()), w.get(4).and_then(|x| x.parse::<i32>().ok()), state.take()) {
+                        if who > 0 {
+                            streams.entry(who - 1).or_default().borrow_mut().queue.push_back((st, v));
+                        } else if !pending.is_empty() {
+                            msg_stream.borrow_mut().queue.push_back((st, v));
+                        }
+                    }
+                }
+                continue;
+            }
+            // (lane n5) the Push Blends taken in, applied with the draws their handler made (the rand lines after the msg
+            // line, `w0`: no SEAL ticking)
+            for (m, f) in std::mem::take(&mut pending) {
+                if let Some(r) = remotes.get_mut(&m.m_0).filter(|r| r.refused.is_none()) {
+                    if let Err(e) = r.push_blend(&m, traced.then(|| msg_stream.clone())) {
+                        runs.entry(m.m_0).or_default().end.get_or_insert(format!("{f}: refused: {e}"));
+                        r.refused = Some(e);
+                    }
+                    let mut st = msg_stream.borrow_mut();
+                    if !st.queue.is_empty() && st.first_diff.is_none() {
+                        st.first_diff = Some(format!("{} draws of the record's handler not made", st.queue.len()));
+                    }
+                    st.queue.clear();
+                    if let Some(d) = st.first_diff.take() {
+                        runs.entry(m.m_0).or_default().first.entry("rand").or_insert(format!("{f}: Push Blend kind {}: {d}", m.m_4));
+                    }
+                    rand_made += std::mem::take(&mut st.made);
+                    rand_same += std::mem::take(&mut st.same);
+                }
+            }
+            msg_stream.borrow_mut().queue.clear();
             if line.starts_with("[net] ") {
                 if line.contains(" state major 5 ") {
                     restarted = true;
                 }
+                // (lane n5) the instance's own m_mp_major_game_state (the port's `state major` line): the host's GameState
+                // object is its own, never received (lane n4 read the received object's m_18: 0 on the host, so the host's
+                // Push Blends -- the joiner's flinches and death -- were never applied)
+                if let Some(m) = line.split(" state major ").nth(1).and_then(|r| r.split(' ').next()).and_then(|x| x.parse::<u8>().ok()) {
+                    major = m;
+                }
                 if let Some((_, evs)) = feed.line(line) {
-                    // the major state the GameState object carries (m_18's bits 3-6)
-                    let major = feed.rx.objects.values().find(|o| o.class == 4).map(|o| (o.data[0x18] >> 3) & 15).unwrap_or(0);
                     for e in evs {
                         match e {
                             Event::Free { index } => {
                                 remotes.remove(&index);
                             }
                             Event::Msg(net::app::Msg::PushBlend(m)) if major == 3 => {
-                                if let Some(r) = remotes.get_mut(&m.m_0).filter(|r| r.refused.is_none()) {
-                                    if let Err(e) = r.push_blend(&m) {
-                                        runs.entry(m.m_0).or_default().end.get_or_insert(format!("{field}: refused: {e}"));
-                                        r.refused = Some(e);
-                                    }
-                                }
+                                let f = line.split(' ').nth(1).unwrap_or("?").to_string();
+                                pending.push((m, f));
                             }
                             _ => {}
                         }
@@ -194,7 +259,10 @@ fn remote_body_held() {
             }
             if !remotes.contains_key(&s.id) {
                 match lan::seal::Remote::make(files, &ovl, &mut eng.assets, world, db, s.id, &o.data) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        if traced {
+                            r.player.stream = Some(streams.entry(s.id).or_default().clone());
+                        }
                         remotes.insert(s.id, r);
                     }
                     Err(e) => {
@@ -217,6 +285,24 @@ fn remote_body_held() {
                 continue;
             }
             run.frames += 1;
+            // (lane n5) the frame's draws all made: the record's left over are draws this tick did not make
+            let rand_ok = match &r.player.stream {
+                None => true,
+                Some(st) => {
+                    let mut st = st.borrow_mut();
+                    if !st.queue.is_empty() && st.first_diff.is_none() {
+                        st.first_diff = Some(format!("{} draws of the record not made", st.queue.len()));
+                    }
+                    st.queue.clear();
+                    let ok = st.first_diff.is_none();
+                    if let Some(d) = st.first_diff.take() {
+                        run.first.entry("rand").or_insert(format!("{field}: {d}"));
+                    }
+                    rand_made += std::mem::take(&mut st.made);
+                    rand_same += std::mem::take(&mut st.same);
+                    ok
+                }
+            };
             let p = &r.player;
             let top = p.body.stack.top().map_or((-1, 0.0), |t| (t.anim_type as i32, t.tfrac));
             let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -228,13 +314,14 @@ fn remote_body_held() {
                 p.body.stack.state as i32 == s.st,
                 top.0 == s.top,
                 top.0 == s.top && top.1.to_bits() == s.tfrac.to_bits(),
+                rand_ok,
             ];
             let whole = same.iter().all(|&x| x);
             if whole && run.first.is_empty() {
                 run.held += 1;
             }
             for (k, ok) in KEYS.iter().zip(same) {
-                if !ok && !run.first.contains_key(k) {
+                if !ok && !run.first.contains_key(k) && *k != "rand" {
                     let what = match *k {
                         "x z" | "y" => format!("{:?} record {:?}", p.pos, s.pos),
                         "velW" => format!("{:?} record {:?}", p.vel_w, s.vel),
@@ -245,6 +332,11 @@ fn remote_body_held() {
                     run.first.insert(k, format!("{field}: {what}"));
                 }
             }
+        }
+        if traced {
+            println!("{}: the remote SEALs' rand() draws made from the traced stream {rand_made}, equal {rand_same}; the SEALs' draws of functions not modelled {unmodelled:?}", path.display());
+            total_draws += rand_made;
+            total_draws_same += rand_same;
         }
         for (id, run) in &runs {
             let first = run.first.iter().map(|(k, v)| (v.split(':').next().unwrap().parse::<u32>().unwrap_or(0), *k)).min();
@@ -266,7 +358,8 @@ fn remote_body_held() {
         }
     }
     let recs = lines.len();
-    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}", paths.len());
+    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; traced draws {total_draws}, equal {total_draws_same}", paths.len());
+    assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");
     // the run-free hold as this lane left it (ref-quiet both sides and ref-combat's host whole, the kill joiner to the

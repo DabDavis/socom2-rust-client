@@ -279,6 +279,13 @@ pub struct ShootCam {
     pub assist: Option<Option<P>>,
 }
 
+/// (lane n5) The shared stream ([`Player::stream`]) on a phase's live draws.
+fn attach_stream(cx: &crate::machine::Ctx, stream: &Option<std::rc::Rc<std::cell::RefCell<crate::machine::Stream>>>) {
+    if let Some(d) = cx.draws.borrow_mut().as_mut().filter(|d| d.live.is_some()) {
+        d.stream = stream.clone();
+    }
+}
+
 impl Input {
     /// A frame of a live pad: every phase runs.
     pub fn live(raw: [u8; 4], state: Vec<u8>, held: f32, dt: f32) -> Input {
@@ -490,6 +497,9 @@ pub struct Player {
     pub aim: crate::aim::Aim,
     /// The live `rand()` stream PickVariant draws from when the input brings no draws.
     pub rand: crate::ai::Lcg,
+    /// (lane n5) The console's shared stream as the record prints it ([`crate::machine::Stream`]): each live draw
+    /// re-seeded to the record's state before it, checked. None: `rand` alone (every other caller).
+    pub stream: Option<std::rc::Rc<std::cell::RefCell<crate::machine::Stream>>>,
     /// (lane pplayer3) Tick_0's `RootPrev` height: the posed root part's height the last tick
     /// left (func_0059B870 moves `m_alt` by its fall to this tick's). The seed's: its `d` pose's root.
     pub root_prev_y: f32,
@@ -1064,6 +1074,7 @@ impl Player {
             ws: e.ws.clone().or(a.ws.clone()),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),
+            stream: None,
             root_prev_y,
             ctl_no_root_follow: false,
             ctl_no_dive: false,
@@ -1248,6 +1259,7 @@ impl Player {
             }),
             frames: 0,
             rand: crate::ai::Lcg::srand(1),
+            stream: None,
             root_prev_y,
             ctl_no_root_follow: false,
             ctl_no_dive: false,
@@ -1688,6 +1700,7 @@ impl Player {
         };
         // (lane pplayer11) PreTick's draws from its start: the stance button's dive pushes its anims there
         *cx.draws.borrow_mut() = draws(0, &mut self.rand);
+        attach_stream(cx, &self.stream);
         // the stance button (the controller's PreTick)
         let sb = crate::stance::Body {
             desired: s.desired_state,
@@ -1956,6 +1969,7 @@ impl Player {
             return Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, dead: true })));
         }
         *cx.draws.borrow_mut() = draws(1, &mut self.rand);
+        attach_stream(cx, &self.stream);
         // Tick: the fall's state (PostCheckDIDown runs in the anim step), the anim step, Tick_0 (the
         // jump the controller asked taken there)
         // (lane pplayer7) TeleportTo's altitude has no polygon: IntersectStruct::GetMaterial answers 0

@@ -201,6 +201,8 @@ impl Remote {
                 sim::damage::update_health(h, loc, ty);
             }
         }
+        // SetHealth's OnDeath: m_isAlive cleared
+        self.player.body.alive = self.health.alive;
         let b = &mut self.player.body;
         b.desired_state = data[0x7f] as i32;
         b.desired_stance = data[0x80] as i32;
@@ -216,12 +218,28 @@ impl Remote {
     /// (func_00588BC0: `sim::machine::Body::push`); 2 the ladder's jump off (anim 8 in state 6, m_1360 0.1,
     /// m_135c 0.4, m_1364 the jump's speed, bits 9 / 10, m_1350 = m_velW); 3 the jump (func_0057E050: anim 9 in
     /// the state, bits 9 / 10, m_1350 = m_velW); 4 the dive (func_0057E540: `Body::dive`). The network tell
-    /// (func_00588B40) is for a SEAL this console plays: none here. Refused: 1 (JumpPush), 5 / 6 (the climb,
-    /// func_005B1C80), 7 (the pops).
-    pub fn push_blend(&mut self, m: &net::app::PushBlend) -> R<()> {
+    /// (func_00588B40) is for a SEAL this console plays: none here. (lane n5) 15 the damage anim the victim's console
+    /// played (func_005A2390: `sim::machine::Body::damage_push`), 14 its death (func_005A2490: `Body::die`) -- the
+    /// shooter's own hit shows on its screen only through these and the health bytes (UpdateHealth plays no anim for a
+    /// remote SEAL). Refused: 1 (JumpPush), 5 / 6 (the climb, func_005B1C80), 7 (the pops), 8-13, 16-21.
+    ///
+    /// `stream`: the console's rand() as the record traces it for the handler (its draws: `w0`, no SEAL ticking), the
+    /// push's picks drawn from it; None draws from the body's own [`Player::rand`].
+    pub fn push_blend(&mut self, m: &net::app::PushBlend, stream: Option<std::rc::Rc<std::cell::RefCell<sim::machine::Stream>>>) -> R<()> {
         let kind = m.m_4 as u8;
         let cx = self.setup.ctx();
         let p = &mut self.player;
+        let mut d = sim::machine::Draws::from_stream(p.rand);
+        d.stream = stream;
+        *cx.draws.borrow_mut() = Some(d);
+        let r = Self::push_kind(&cx, p, m, kind);
+        if let Some(l) = cx.draws.borrow_mut().take().and_then(|d| d.live) {
+            p.rand = l;
+        }
+        r
+    }
+
+    fn push_kind(cx: &sim::machine::Ctx, p: &mut Player, m: &net::app::PushBlend, kind: u8) -> R<()> {
         let vel_w = p.vel_w;
         let b = &mut p.body;
         match kind {
@@ -249,6 +267,12 @@ impl Remote {
                 let b = &mut p.body;
                 b.fall.vel_w = vel_w;
                 b.dive(&cx, root_y)?;
+            }
+            14 => {
+                p.body.die(cx, m.m_2 as i16 as i32)?;
+            }
+            15 => {
+                p.body.damage_push(cx, m.m_2 as i16 as i32)?;
             }
             _ => return Err(format!("Push Blend kind {kind} (func_005880E0's JumpPush / climb / pop arms): not written")),
         }
