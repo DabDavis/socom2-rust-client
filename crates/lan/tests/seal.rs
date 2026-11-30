@@ -384,8 +384,9 @@ fn remote_body_held() {
     assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");
-    // the run-free hold as lane n5 left it over the default set (n4's 26,201 on its 17 run logs): ref-quiet both sides,
-    // ref-combat's host whole; ref-combat's joiner to 11550 on the traced replay (10851 on the untraced logs); the kill
-    // host to 14884, the kill joiner to 14885 (the first frame after the round's restart)
-    assert!(total_held >= 42_111, "the remote SEALs' bodies held whole for {total_held} frames (lane n5: 42,111)");
+    // the run-free hold over the default set (n4's 26,201 on its 17 run logs, n5's 42,111): (lane n6) every instance whole
+    // to its end -- ref-quiet and ref-combat both sides, the kill record both sides through the round's restart -- but
+    // ref-combat's joiner on the untraced logs (10851: the crouch idle's PickVariant on the console's rand(), whole on
+    // the traced replay)
+    assert!(total_held >= 53_554, "the remote SEALs' bodies held whole for {total_held} frames (lane n6: 53,554)");
 }

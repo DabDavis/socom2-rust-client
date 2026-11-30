@@ -259,6 +259,14 @@ impl Remote {
         r.player.teleport_to(m);
         r.net_pos = pos;
         r.net_quat = self.net_quat;
+        // (lane n6) ReCreate is `~CZSealBody()` then `new (seal) CZSealBody(...)` on the same memory: what the
+        // constructor (seal.cpp 0x553EA0) never writes stays as the dead body left it. Among those the quadrant hold's
+        // words m_f60..m_f6c (Tick_0's hold runs while m_f68 is not -99): the old body's (-99 once a hold or SealAnim
+        // ran), not a fresh heap's 0 -- with 0 the first frame's hold (quadrant -1) zeroed the anim's x and z (the kill
+        // record's first frames after the restart, host 14884 and joiner 14885: velW (2.109, -0.162, -3.245) there)
+        let old = &self.player.body;
+        let b = &mut r.player.body;
+        (b.f60, b.f64, b.f68, b.f6c) = (old.f60, old.f64, old.f68, old.f6c);
         r.player.rand = self.player.rand;
         r.player.stream = self.player.stream.take();
         *self = r;

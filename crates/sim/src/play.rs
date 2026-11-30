@@ -2677,12 +2677,15 @@ impl Player {
                 s.fall.bit9 = true;
                 s.fall.bit10 = false;
             }
+            // (lane n6) both arms' probe (func_0054A8B0) only for a SEAL this console plays: `!seal->IsRemote()` -- a
+            // remote SEAL's m_1100 is never set by it (ref-combat's joiner at 11550: the ravine's lip found by the
+            // probe pushed our remote 4.6 off it in ComputeNextPosition, the game's moved by its velocity alone)
             if !s.airborne {
                 if !(s.fall.m_alt < y + h) {
                     s.airborne = true;
                     landed = false;
-                    probe = ibits & ib::F57B510 == 0;
-                } else if ibits & ib::F57B510 == 0 {
+                    probe = ibits & ib::F57B510 == 0 && !self.remote;
+                } else if ibits & ib::F57B510 == 0 && !self.remote {
                     let dd = if s.stack.state == 2 { 3.0 } else { 5.0 };
                     probe = !(s.fall.m_alt <= y + dd);
                 }
