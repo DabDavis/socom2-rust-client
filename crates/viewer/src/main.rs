@@ -122,7 +122,7 @@ struct Scene {
     /// (data_004A4560), the newest's place (data_004A45A0), the grid's phase (data_004B45D0, data_004B45D8)
     post_ring: ([f32; 16], i32, i32, i32),
     /// (lane vu1native) the last frame's sample on its way from the GS thread: its ring slot, the answer
-    post_pending: Option<(i32, std::sync::mpsc::Receiver<f32>)>,
+    post_pending: Option<(i32, std::sync::mpsc::Receiver<PostSample>)>,
     /// (lane vu1native) PP20_POST_VERIFY=1: the samples checked against the settled read so far
     post_verified: u32,
     /// (lane pplayer17) `--pad-rec`: every SEAL ticks once a frame on the frame's dT (the port record's), not 1/60
@@ -1512,7 +1512,7 @@ impl Scene {
         // the last frame's sample into its slot, before anything reads the ring
         if let Some((slot, rx)) = self.post_pending.take() {
             let t0 = std::time::Instant::now();
-            let br = rx.recv().expect("the GS thread's post sample");
+            let br = rx.recv().expect("the GS thread's post sample").value();
             client::pipeline::ptimes::add_named("live_post: last sample's recv", t0);
             if std::env::var("PP20_POST_LOG").is_ok_and(|v| v == "1") {
                 eprintln!("[pp20] post: last frame's sample {br}");
@@ -1592,7 +1592,14 @@ impl Scene {
             let mut g = gpu.lock().unwrap();
             let masked: Vec<(i32, i32)> =
                 pts.iter().map(|&(x, y)| (x & 0x7FF, y & 0x7FF)).collect();
-            let peeked = g.peek_ct32(&gs.mem, bp, 10, &masked);
+            // (lane peek) begun here, at the stream's place; finished at the next live_post (the GPU done by then),
+            // not waited for on the GS thread -- under SOCOM_GPU_VERIFY at once, against the synced read
+            let peeked = g.peek_ct32_begin(&gs.mem, bp, 10, &masked);
+            if !peek_verify && let Some(p) = peeked {
+                let _ = tx.send(PostSample::Pending(p));
+                return;
+            }
+            let peeked = peeked.map(render::Peek::finish);
             let px = match peeked {
                 Some(px) => {
                     if peek_verify {
@@ -1616,13 +1623,13 @@ impl Scene {
                         .collect()
                 }
             };
-            let _ = tx.send(post_sample_of(&px));
+            let _ = tx.send(PostSample::Ready(post_sample_of(&px)));
         }));
         if verify {
             // (lane vu1native) PP20_POST_VERIFY=1, the hold on the deferral: the old way -- settle, sync, read on this
             // thread -- beside the GS thread's answer, at the same place in the stream; they must be equal
             self.pipe.settle();
-            let got = rx.recv().expect("the GS thread's post sample");
+            let got = rx.recv().expect("the GS thread's post sample").value();
             self.gpu.lock().unwrap().sync(&mut self.pipe.gs.mem);
             let want = post_sample(&self.pipe.gs.mem, bp, &pts_v);
             assert_eq!(got.to_bits(), want.to_bits(), "PP20_POST_VERIFY: the deferred sample differs from the settled one");
@@ -1631,7 +1638,7 @@ impl Scene {
                 eprintln!("[pp20] PP20_POST_VERIFY: {} samples equal to the settled read", self.post_verified);
             }
             let (tx, rx2) = std::sync::mpsc::channel();
-            let _ = tx.send(got);
+            let _ = tx.send(PostSample::Ready(got));
             self.post_pending = Some((slot, rx2));
         } else {
             self.post_pending = Some((slot, rx));
@@ -5073,6 +5080,22 @@ fn post_sample(mem: &gs::mem::LocalMem, bp: u32, pts: &[(i32, i32)]) -> f32 {
 }
 
 /// [`post_sample`] of the pixels read (CT32, as `read_pixel` answers them).
+/// (lane peek) A frame's brightness sample as the GS thread hands it over: computed, or its GPU pixels still being
+/// read back (`render::Peek`, finished where the sample is first needed).
+enum PostSample {
+    Ready(f32),
+    Pending(render::Peek),
+}
+
+impl PostSample {
+    fn value(self) -> f32 {
+        match self {
+            PostSample::Ready(v) => v,
+            PostSample::Pending(p) => post_sample_of(&p.finish()),
+        }
+    }
+}
+
 fn post_sample_of(px: &[u32]) -> f32 {
     let (mut sum, mut weight) = ([0u32; 3], 0.0f32);
     for &c in px {

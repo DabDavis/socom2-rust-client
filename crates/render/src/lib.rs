@@ -125,6 +125,35 @@ struct Buf {
     track: Option<Box<Track>>,
 }
 
+/// (lane peek) A peek begun ([`GpuGs::peek_ct32_begin`]): the pixels read off memory, and those on the GPU copied
+/// into `buf` by submission `sub` (point `gpu[k]` at slot k).
+pub struct Peek {
+    out: Vec<u32>,
+    gpu: Vec<usize>,
+    buf: Option<wgpu::Buffer>,
+    device: wgpu::Device,
+    sub: Option<wgpu::SubmissionIndex>,
+}
+
+impl Peek {
+    /// The pixels: the copy's submission waited for (alone: later work on the queue is not), its slots stored as
+    /// the write-back would store them (`value_of`).
+    pub fn finish(self) -> Vec<u32> {
+        let mut out = self.out;
+        if let (Some(buf), Some(sub)) = (self.buf, self.sub) {
+            self.device
+                .poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })
+                .expect("poll");
+            let data = buf.slice(..).get_mapped_range().expect("mapped");
+            let f: &[f32] = bytemuck::cast_slice(&data);
+            for (s, &n) in self.gpu.iter().enumerate() {
+                out[n] = value_of(psm::CT32, &f[s * 64..s * 64 + 4]);
+            }
+        }
+        out
+    }
+}
+
 /// (lane r1) What a decode source's blocks last received: the draws (a log of sequence numbers and drawn
 /// rectangles, a rectangle inside the last one only moving its number; past 64 entries folded into one), the
 /// sequence number memory's bytes were last put in each GS block (`upload`), and each block's pixel box.
@@ -1992,13 +2021,16 @@ impl GpuGs {
     /// None (the caller syncs): a case it does not take -- memory changed under a buffer and not merged yet
     /// (`sync` would store the buffer's pixels over it), a sampled block in any other dirty buffer's draws, `bp`
     /// not on a page, or a pixel whose place in the buffer the page arithmetic does not reproduce.
-    pub fn peek_ct32(
-        &mut self,
-        mem: &LocalMem,
-        bp: u32,
-        bw: u32,
-        pts: &[(i32, i32)],
-    ) -> Option<Vec<u32>> {
+    pub fn peek_ct32(&mut self, mem: &LocalMem, bp: u32, bw: u32, pts: &[(i32, i32)]) -> Option<Vec<u32>> {
+        self.peek_ct32_begin(mem, bp, bw, pts).map(Peek::finish)
+    }
+
+    /// (lane peek) [`Self::peek_ct32`] without the wait: the GPU pixels' copy recorded and submitted at this point of
+    /// the stream (so it reads what a wait here would), their mapping started, and the rest read off memory now;
+    /// [`Peek::finish`] waits for that submission alone and gives the pixels. The brightness sample's reader takes it
+    /// a frame later, by when the GPU is done: the GS thread no longer waits for the frame to drain (~2.5 ms of
+    /// M51 `--play`'s).
+    pub fn peek_ct32_begin(&mut self, mem: &LocalMem, bp: u32, bw: u32, pts: &[(i32, i32)]) -> Option<Peek> {
         use gs::mem::pa32;
         self.flush();
         if mem.fb_epoch != self.seen_fb_epoch || bp & 31 != 0 || bw == 0 {
@@ -2050,7 +2082,7 @@ impl GpuGs {
         }
         self.stats.peeks += 1;
         if gpu.is_empty() {
-            return Some(out);
+            return Some(Peek { out, gpu: vec![], buf: None, device: self.device.clone(), sub: None });
         }
         // every GPU pixel in one copy and one wait: a 256-byte slot each
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2085,19 +2117,11 @@ impl GpuGs {
             );
         }
         self.ts_end(&mut enc, ts);
-        self.queue.submit([enc.finish()]);
+        let sub = self.queue.submit([enc.finish()]);
         buf.slice(..)
             .map_async(wgpu::MapMode::Read, |r| r.expect("map peek"));
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll");
-        let data = buf.slice(..).get_mapped_range().expect("mapped");
-        let f: &[f32] = bytemuck::cast_slice(&data);
-        for (s, &(n, ..)) in gpu.iter().enumerate() {
-            out[n] = value_of(psm::CT32, &f[s * 64..s * 64 + 4]);
-        }
         self.stats.peek_gpu_pixels += gpu.len() as u64;
-        Some(out)
+        Some(Peek { out, gpu: gpu.iter().map(|g| g.0).collect(), buf: Some(buf), device: self.device.clone(), sub: Some(sub) })
     }
 
     // ---- textures -----------------------------------------------------------------------------
