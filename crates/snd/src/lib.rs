@@ -6,11 +6,15 @@
 //! - [`server`]: the 989SND server (banks by sector, SFX grains, voices, handles, group volumes, the
 //!   240 Hz tick, VAG/VPK streams through SPU RAM rings) answering the game's commands.
 //! - [`trace`]: the port's `[snd]` trace; [`replay`] drives a server from it.
+//! - `output` (feature `output`, cpal): the mix to the host's audio device; `examples/play.rs`
+//!   plays (or writes) a port run's sound made by this crate.
 //!
 //! No game data lives here: the banks, the streams and the IRX's own tables (the pan table, the
 //! random generator's state) are read off the player's disc at run time.
 
 mod gauss;
+#[cfg(feature = "output")]
+pub mod output;
 pub mod server;
 pub mod spu2;
 pub mod trace;

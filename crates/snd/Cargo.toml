@@ -7,3 +7,9 @@ license.workspace = true
 
 [dependencies]
 iso = { workspace = true }
+cpal = { version = "0.16.0", optional = true }
+
+[features]
+# the mix to the host's audio device (cpal: ALSA's libasound on Linux): off by default, no system
+# dependency in a plain build
+output = ["dep:cpal"]
