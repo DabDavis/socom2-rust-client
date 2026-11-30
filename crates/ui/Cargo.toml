@@ -11,6 +11,7 @@ gamez.workspace = true
 pkt.workspace = true
 texmgr.workspace = true
 iso.workspace = true
+snd = { path = "../snd" }
 
 [dev-dependencies]
 oracle.workspace = true

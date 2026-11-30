@@ -454,20 +454,22 @@ impl Menu {
     }
 
     /// `MakeButtonActive(name)`: the active one made normal, the node of that name's object made
-    /// active and, when it is one of the buttons, the active index.
-    pub fn make_button_active(&mut self, name: &[u8]) {
+    /// active and, when it is one of the buttons, the active index. True when the node was found
+    /// (the game plays the selection sound then).
+    pub fn make_button_active(&mut self, name: &[u8]) -> bool {
         if self.buttons.is_empty() {
-            return;
+            return false;
         }
         self.set_normal(self.buttons[self.active_button]);
         let Some(node) = self.find_child(self.top, name, true) else {
-            return;
+            return false;
         };
-        let Some(o) = self.nodes[node].visual else { return };
+        let Some(o) = self.nodes[node].visual else { return true };
         self.set_active(o);
         if let Some(i) = self.buttons.iter().position(|&b| b == o) {
             self.active_button = i;
         }
+        true
     }
 
     /// `CPipe::RenderUiNode(node)`: the 2D objects drawn, in order.

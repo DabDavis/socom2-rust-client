@@ -37,6 +37,10 @@ pub struct Tty {
     pub fade_cursor: bool,
     pub show_cursor: bool,
     pub cursor_trans: f32,
+    /// (lane snd5) The typing noises played (PlayCountSound: the menu state's count sound), and
+    /// `g_bTtyNoise` off (`quiet`: finish's ticks).
+    pub noise: u32,
+    pub quiet: bool,
     /// `m_shown` (MAXHEIGHT: the window's height, -1 none), `m_1a8` (the lines scrolled past).
     pub window: i32,
     pub scroll: i32,
@@ -64,6 +68,8 @@ impl Tty {
             fade_cursor: false,
             show_cursor: true,
             cursor_trans: 128.0,
+            noise: 0,
+            quiet: false,
             window: -1,
             scroll: 0,
             own_font: spec.font.is_some(),
@@ -164,6 +170,10 @@ impl Tty {
                     self.typed += 1;
                     self.add_character(c, font);
                 }
+                // PlayCountSound: the typing noise (g_bTtyNoise)
+                if self.typed > 0 && !self.quiet {
+                    self.noise += 1;
+                }
             }
             self.cc += dt * self.pulse_rate;
             if self.fade_cursor {
@@ -232,6 +242,10 @@ impl Tty {
             }
         } else if self.e8 + self.f0 > self.length() {
             if self.typed < self.len {
+                // PlayCountSound: the typing noise (g_bTtyNoise)
+                if dt > 0.0 && self.typed > 0 && !self.quiet {
+                    self.noise += 1;
+                }
                 let n = string::utf8_len(&self.text, self.typed as usize).max(1);
                 for _ in 0..n {
                     let c = self.at(self.typed);
@@ -268,7 +282,10 @@ impl Tty {
     /// The `Finish` command (TickZAnimCmd's case 4): typed out at once, `Tick(100000)` until done.
     pub fn finish(&mut self, font: &Font, event: &mut dyn FnMut()) {
         while self.typed < self.len {
+            // g_bTtyNoise off for each tick: typed out in silence
+            self.quiet = true;
             self.tick(100000.0, font, event);
+            self.quiet = false;
         }
     }
 }

@@ -144,6 +144,8 @@ pub struct Scene {
     pub tty_events: usize,
     /// Whether pad 0 is plugged in (`CPad::m_dc == 1`: the port's pad is, PLAT_PAD unset).
     pub pad_connected: bool,
+    /// (lane snd5) The menu state's sound (`crate::sound`): none, no sound calls made.
+    pub sound: Option<Box<crate::sound::Sounds>>,
 }
 
 impl Scene {
@@ -241,6 +243,17 @@ impl Host for Scene {
     }
     fn find_child(&mut self, parent: NodeId, name: &[u8]) -> Option<NodeId> {
         self.menu.find_child(parent, name, true)
+    }
+    fn sound(&mut self, z: &mut Zanim, a: usize, pc: usize) {
+        if let Some(s) = &mut self.sound {
+            s.zanim_sound(z, a, pc);
+        }
+    }
+    fn stop_particles(&mut self, z: &mut Zanim, a: usize) {
+        // (lane snd5) CZAnim::State's StopSounds (no particles in the menus)
+        if let Some(s) = &mut self.sound {
+            s.stop_anim(z, a);
+        }
     }
     fn set_active(&mut self, n: NodeId, on: bool) {
         self.menu.nodes[n].active = on;
@@ -443,6 +456,9 @@ impl Host for Scene {
             b"SWITCHMENU" => {
                 if t == b"PREVIOUS_SCREEN" {
                     self.stack.back();
+                    if let Some(s) = &mut self.sound {
+                        s.back();
+                    }
                 } else if self.stack.history.last().is_some_and(|p| p.eq_ignore_ascii_case(&t)) {
                     self.stack.back();
                 } else {
@@ -462,8 +478,37 @@ impl Host for Scene {
             }
             // state the front end's frames do not show (career stats, aim assist, streams,
             // the mission's memory, the options' store)
-            b"CLEARCAREERSTATS" | b"AUTOAIM" | b"VAGSTREAMING" | b"CLEANUPMISSIONMEMORY" | b"STOREOPTIONS"
-            | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" | b"FADEALLSOUNDS" | b"STOPALLSOUNDS" => true,
+            // (lane snd5) the sound's: UIStoreOptions' playback mode and tuners, UIVagStreaming,
+            // Fade/StopAllSounds
+            b"STOREOPTIONS" => {
+                if let Some(s) = &mut self.sound {
+                    s.store_options(z, &self.uivars);
+                }
+                true
+            }
+            b"VAGSTREAMING" => {
+                if let Some(s) = &mut self.sound {
+                    if t == b"ON" {
+                        s.vag_streaming(true);
+                    } else if t == b"OFF" {
+                        s.vag_streaming(false);
+                    }
+                }
+                true
+            }
+            b"FADEALLSOUNDS" => {
+                if let Some(s) = &mut self.sound {
+                    s.game.fade_out_all();
+                }
+                true
+            }
+            b"STOPALLSOUNDS" => {
+                if let Some(s) = &mut self.sound {
+                    s.game.stop_all_sounds();
+                }
+                true
+            }
+            b"CLEARCAREERSTATS" | b"AUTOAIM" | b"CLEANUPMISSIONMEMORY" | b"REBOOTIOP" | b"SETCONTROLLERCONFIG" => true,
             // (lane ai31) CCareerStats::SetUIVars (fts_mission.cpp, OVL1 0x2A3BC0): SPCareerStats a temporary list of
             // the thirteen numbers as strings (a CRdrEditor's push(0), addstringnode x13, pop), the valve
             // sp_career_kills -- GetByName, not made -- set to the kills
@@ -612,6 +657,9 @@ impl Host for Scene {
                 let top = self.menu.top;
                 if let Some(p) = self.menu.find_child(top, b"POPUP", true) {
                     self.menu.nodes[p].active = true;
+                    if let Some(s) = &mut self.sound {
+                        s.metal();
+                    }
                 }
                 true
             }
@@ -741,6 +789,7 @@ impl Frontend {
                 ttys: vec![],
                 tty_events: 0,
                 pad_connected: true,
+                sound: None,
                 popup: Popup {
                     valve: None,
                     choice: 0,
@@ -848,6 +897,10 @@ impl Frontend {
         self.s.film = (false, false, false);
         if ty == 1 || ty == 2 {
             self.s.film = (true, true, ty == 2);
+            // (lane snd5) the film's sound: initPssAudio and startPss's reset
+            if let Some(snd) = &mut self.s.sound {
+                snd.movie_start();
+            }
         }
         if self.s.film.0 && !self.s.film.1 {
             self.run_event(3, None);
@@ -1004,8 +1057,16 @@ impl Frontend {
     fn tick_menu(&mut self, dt: f32, pad: &Pad) {
         // CGameMenu::TickMPEG (the port's films done at once): ONMPEGEND, then looped or ended
         if self.s.film.0 && self.s.film.1 {
+            // (lane snd5) stopPss's reset and uninitPssAudio, before ONMPEGEND
+            if let Some(snd) = &mut self.s.sound {
+                snd.movie_stop();
+            }
             self.run_event(3, None);
             self.s.film.1 = self.s.film.2;
+        }
+        // CMenuState::Tick: CSnd::PostTick(dT) and TickGroupVolTemp(dT), before the menu's tick
+        if let Some(snd) = &mut self.s.sound {
+            snd.tick(dt);
         }
         let fader = self.s.menu.fader;
         let mut opacity = fader.map_or(0.99, |f| self.s.menu.nodes[f].opacity);
@@ -1048,7 +1109,11 @@ impl Frontend {
                 }
                 5 => self.switch_menu(&arg),
                 6 => {
-                    self.s.menu.make_button_active(&arg);
+                    if self.s.menu.make_button_active(&arg)
+                        && let Some(snd) = &mut self.s.sound
+                    {
+                        snd.select();
+                    }
                     self.run_activated();
                 }
                 7 | 8 => {
@@ -1067,8 +1132,16 @@ impl Frontend {
         // as it is raised) and the buttons' ticks: the pulses, the pressed state's end
         for o in 0..self.s.ttys.len() {
             let mut n = 0;
+            let mut noise = 0;
             if let Some(Some((t, f))) = self.s.ttys.get_mut(o) {
+                let before = t.noise;
                 t.tick(dt, f, &mut || n += 1);
+                noise = t.noise - before;
+            }
+            if let Some(s) = &mut self.s.sound {
+                for _ in 0..noise {
+                    s.count();
+                }
             }
             for _ in 0..n {
                 self.run_event(21, None);
@@ -1089,18 +1162,22 @@ impl Frontend {
                 // CPopUpDialog::HandlePad
                 let pu = &mut self.s.popup;
                 let mut kill = false;
+                // (lane snd5) PlaySelectionSound: each arm taken plays it
+                let mut sel = 0;
                 if pad[pad::CROSS] == 1 {
                     if let Some(v) = pu.valve {
                         self.z.set_valve(v, pu.choice as i32);
                         pu.look.buttons[if pu.choice == 1 { 0 } else { 1 }].press();
                     }
                     kill = !pu.keep;
+                    sel += 1;
                 }
                 if pu.cancellable && pad[pad::TRIANGLE] == 1 {
                     if let Some(v) = pu.valve {
                         self.z.set_valve(v, 66);
                     }
                     kill |= !pu.keep;
+                    sel += 1;
                 }
                 if pad[pad::LEFT] == 1 || pad[pad::RIGHT] == 1 {
                     if pu.choice == 1 {
@@ -1108,11 +1185,18 @@ impl Frontend {
                             pu.choice = 2;
                             pu.look.buttons[0].set_normal();
                             pu.look.buttons[1].set_active();
+                            sel += 1;
                         }
                     } else if pu.yes_width > 0 {
                         pu.choice = 1;
                         pu.look.buttons[0].set_active();
                         pu.look.buttons[1].set_normal();
+                        sel += 1;
+                    }
+                }
+                if let Some(s) = &mut self.s.sound {
+                    for _ in 0..sel {
+                        s.select();
                     }
                 }
                 if kill {
@@ -1160,11 +1244,23 @@ impl Frontend {
                 return;
             }
         }
-        if pad[pad::DOWN] == 1 {
-            self.s.menu.make_next_button_active();
-            self.run_activated();
+        // (lane snd5) MakeNext/PrevButtonActive(true): the selection sound when the active one moved
+        // onto a button that takes input
+        let moved = if pad[pad::DOWN] == 1 {
+            Some(self.s.menu.make_next_button_active())
         } else if pad[pad::UP] == 1 {
-            self.s.menu.make_prev_button_active();
+            Some(self.s.menu.make_prev_button_active())
+        } else {
+            None
+        };
+        if let Some(changed) = moved {
+            let m = &self.s.menu;
+            if changed
+                && m.buttons.iter().any(|&b| m.can_input[b])
+                && let Some(snd) = &mut self.s.sound
+            {
+                snd.select();
+            }
             self.run_activated();
         }
     }

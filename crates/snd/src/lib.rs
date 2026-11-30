@@ -12,6 +12,7 @@
 //! No game data lives here: the banks, the streams and the IRX's own tables (the pan table, the
 //! random generator's state) are read off the player's disc at run time.
 
+pub mod game;
 mod gauss;
 #[cfg(feature = "output")]
 pub mod output;

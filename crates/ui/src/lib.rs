@@ -23,6 +23,8 @@ pub mod loc;
 pub mod menu;
 pub mod popup;
 pub mod replay;
+pub mod sound;
+pub mod sound_rec;
 pub mod string;
 pub mod tty;
 pub mod uivar;
