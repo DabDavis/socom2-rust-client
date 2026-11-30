@@ -13,10 +13,16 @@
 //!   (`ResetAltitude(0.25 + y)`, `m_last_altitude` at the target, the normal up), then CZSealBody::PreTick's rest.
 //!   Its `Tick` is ClearGoal, its `PostTick` nothing.
 //!
+//! The Push Blend messages (`PushBlendAnimPacketHandler`) push their anims on the body ([`Remote::push_blend`]); the
+//! six health bytes go through `func_005A5790` into the SEAL's health, which the landing reads.
+//!
 //! What the body does not run here, and why (each refused by `sim::play` where a frame would need it): the remote
-//! SEAL's shots (`m_224`'s FireCur: the projectile's), its aim (`AimWeapon` / `SetAimDirR` from the pitch: the
-//! weapon-up's pose only), the opacity. The kit is made from the type's weapons with zweapon.rdr's counts (the
-//! packed counts are 0 on the wire; a remote kit's ammunition is never read by its movement).
+//! SEAL's shots (`m_224`'s FireCur: the projectile's), the controller word's dead bit (`SetHealth(0)`, `Slot90(8)`),
+//! the round's restart (RemoteRespawn / ReCreate), the opacity, the body collision with the local SEALs
+//! (ComputeNextPosition's online func_0054F7E0). PickVariant's weighted picks draw from `Player::rand`, a stream of
+//! this body's own: the game's is the console's shared `rand()`, which the LAN records do not trace. The kit is made
+//! from the type's weapons with zweapon.rdr's counts (the packed counts are 0 on the wire; a remote kit's ammunition
+//! is never read by its movement).
 
 use crate::remote::{self, Target};
 use sim::play::{Input, Player, Setup};
@@ -71,14 +77,36 @@ pub fn kit_weapons(ovl: &overlay::Overlays, wl: &ui::equip::Weapons) -> Vec<sim:
         .collect()
 }
 
+/// T0's H-blank ticks a field of the port's virtual clock: `zVid_Swap`'s `frameTime = T0 count * timerScale` (T0 in
+/// H-blank mode 0x83, `timerScale = 1 / HBLNK_RATE`) counts 263 a field there.
+pub const HBLANK_TICKS_PER_FIELD: u32 = 263;
+/// `HBLNK_RATE` (zVid + 0x78) as the port's T0 runs it (hw.c's H-blank clock, 15734 Hz).
+pub const HBLANK_RATE: f32 = 15734.0;
+
+/// The frame's dT as the receiving console's own clock makes it (zVid_Swap): the fields since the last swap in T0's
+/// H-blank ticks, times `timerScale`. Exact wherever the swap's T0 read lands on the field's own count; the port's
+/// virtual clock also advances 1 us per clock read (stubs.c's `vclock_read_ns`), so a frame whose reads (RT's, DME's,
+/// the game's) push the swap's read past one more tick counts 264 -- not modelled (the reads are the whole
+/// program's): the caller takes the record's dT there.
+pub fn frame_time(fields: u32) -> f32 {
+    (HBLANK_TICKS_PER_FIELD * fields) as f32 * (1.0 / HBLANK_RATE)
+}
+
 /// One remote SEAL: its body's constants and the body.
 pub struct Remote {
     pub setup: Setup,
     pub player: Player,
     pub vu0: sim::body::Vu0,
+    /// The SEAL's health (`m_ffc`, `m_1014`, the armour, `m_health`, `m_isAlive`): the type's HEALTH_PARAMS, then
+    /// the six bytes the object sends (`func_005A5790` per location); the landing's HandleFallingDamage reads it.
+    pub health: sim::damage::Health,
     /// The body's frames refused (the first refusal stops it).
     pub refused: Option<String>,
 }
+
+/// The six health bytes' locations (IncrementalUpdateRemoteSeal: `m_82` head 0, `m_83` body 3, `m_84` 5, `m_85` 4,
+/// `m_86` 2, `m_87` 1).
+const HEALTH_LOCS: [usize; 6] = [0, 3, 5, 4, 2, 1];
 
 impl Remote {
     /// `CreateRemoteSeal(index, ...)` on the object as it first stands: the type `netchar<index>` a copy of the
@@ -146,7 +174,9 @@ impl Remote {
         player.body.ai = sim::machine::AiCtl(false);
         player.remote = true;
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
-        let mut r = Remote { setup, player, vu0, refused: None };
+        let p = cast.chars.types[ty].health;
+        let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
+        let mut r = Remote { setup, player, vu0, health, refused: None };
         r.update(data)?;
         Ok(r)
     }
@@ -154,12 +184,73 @@ impl Remote {
     /// `IncrementalUpdateRemoteSeal(-1)`'s body fields from the object as it stands (each a straight copy, or
     /// SetWeaponState, which does nothing for the state it is in).
     pub fn update(&mut self, data: &[u8]) -> R<()> {
+        // func_005A5790(body, byte / 255, loc): m_ffc[loc] = m_1014[loc] * f when it changes (floored at 0), then
+        // UpdateHealth(loc, the head's DEATH_HEADSHOT, the body's DEATH_BULLET, else DEATH_NONE) -- its anims
+        // (a death's, a flinch's) are not played here: the remote's death comes with its controller word
+        for (k, &loc) in HEALTH_LOCS.iter().enumerate() {
+            let f = data[0x82 + k] as u32 as f32 * (1.0 / 255.0);
+            let h = &mut self.health;
+            let v = h.max[loc] * f;
+            if v != h.ffc[loc] {
+                h.ffc[loc] = if v < 0.0 { 0.0 } else { v };
+                let ty = match loc {
+                    3 => sim::damage::DeathType::Bullet,
+                    0 => sim::damage::DeathType::Headshot,
+                    _ => sim::damage::DeathType::None,
+                };
+                sim::damage::update_health(h, loc, ty);
+            }
+        }
         let b = &mut self.player.body;
         b.desired_state = data[0x7f] as i32;
         b.desired_stance = data[0x80] as i32;
         let ws = data[0x7e] as u32;
         if self.player.weapon_state().map(|s| s & !0x10) != Some(ws) {
             self.player.ai_set_weapon_state(ws)?;
+        }
+        Ok(())
+    }
+
+    /// `PushBlendAnimPacketHandler` (fts_remote.cpp, OVL1 0x2BBA80) on this SEAL, in play (the caller's major state
+    /// 3): `func_005880E0(body, anim, slot, on > 0, time)` by the kind (the time's low byte) -- 0 the anim pushed
+    /// (func_00588BC0: `sim::machine::Body::push`); 2 the ladder's jump off (anim 8 in state 6, m_1360 0.1,
+    /// m_135c 0.4, m_1364 the jump's speed, bits 9 / 10, m_1350 = m_velW); 3 the jump (func_0057E050: anim 9 in
+    /// the state, bits 9 / 10, m_1350 = m_velW); 4 the dive (func_0057E540: `Body::dive`). The network tell
+    /// (func_00588B40) is for a SEAL this console plays: none here. Refused: 1 (JumpPush), 5 / 6 (the climb,
+    /// func_005B1C80), 7 (the pops).
+    pub fn push_blend(&mut self, m: &net::app::PushBlend) -> R<()> {
+        let kind = m.m_4 as u8;
+        let cx = self.setup.ctx();
+        let p = &mut self.player;
+        let vel_w = p.vel_w;
+        let b = &mut p.body;
+        match kind {
+            0 => {
+                b.push(&cx, m.m_2 as i16 as i32, m.m_6 as i32, m.m_7 > 0)?;
+            }
+            2 => {
+                b.push(&cx, 8, 6, false)?;
+                b.fall.m_1360 = 0.1;
+                b.fall.m_135c = 0.4;
+                b.fall.m_1364 = b.fall.jump_factor * (-0.4 * b.fall.gravity);
+                b.fall.bit9 = true;
+                b.fall.bit10 = false;
+                b.fall.m_1350 = vel_w;
+            }
+            3 => {
+                let st = b.stack.state;
+                b.push(&cx, 9, st, false)?;
+                b.fall.bit9 = true;
+                b.fall.bit10 = false;
+                b.fall.m_1350 = vel_w;
+            }
+            4 => {
+                let root_y = p.ps.parts.id("skel_root").and_then(|i| p.ps.parts.part(i)).map(|x| x.pos[1]).ok_or("the dive's m_fac: no posed root")?;
+                let b = &mut p.body;
+                b.fall.vel_w = vel_w;
+                b.dive(&cx, root_y)?;
+            }
+            _ => return Err(format!("Push Blend kind {kind} (func_005880E0's JumpPush / climb / pop arms): not written")),
         }
         Ok(())
     }
@@ -211,7 +302,11 @@ impl Remote {
         let mut inp = Input::live([0x80; 4], vec![0; 16], 0.0, dt);
         inp.options = None;
         inp.ai = Some(([tg.throttle[0], tg.throttle[1], tg.throttle[2], 0.0], Some(data[0x7f] as i32), [0.0; 3], [0.0; 3]));
+        p.body.fall_health = Some(self.health);
         let r = p.tick(&st, &mut col, &mut self.vu0, &inp);
+        if let Some(h) = p.body.fall_health.take() {
+            self.health = h;
+        }
         r.map_err(|e| e.to_string())
     }
 }

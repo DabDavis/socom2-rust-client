@@ -4,6 +4,8 @@
 //! - [`quat`]: the `CQuat` operations the remote SEAL needs (zmath_main.cpp), single precision as the port's.
 //! - [`remote`]: the remote SEAL -- `IncrementalUpdateRemoteSeal`'s targets and `CRemoteCtrl::PreTick`'s ease.
 //! - [`hit`]: the Hit message on the local victim -- its damage, health and death.
+//! - [`seal`] (lane n4): the remote SEAL's body -- made as CreateRemoteSeal makes it and ticked as the receiving game
+//!   ticks it (`sim::play::Player` under the network's controller): its anims, velocity, height and walls computed.
 
 pub mod hit;
 pub mod quat;
