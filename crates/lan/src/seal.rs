@@ -102,6 +102,10 @@ pub struct Remote {
     pub health: sim::damage::Health,
     /// The body's frames refused (the first refusal stops it).
     pub refused: Option<String>,
+    /// (lane n5) CRemoteCtrl's target as IncrementalUpdateRemoteSeal leaves it field by field: `m_1fc` (x, y, z: fields
+    /// 0-2) and `m_210` (the heading: field 3). RemoteRespawn puts the place there (the spawn's), not the object.
+    pub net_pos: [f32; 3],
+    pub net_quat: crate::quat::Quat,
 }
 
 /// The six health bytes' locations (IncrementalUpdateRemoteSeal: `m_82` head 0, `m_83` body 3, `m_84` 5, `m_85` 4,
@@ -113,6 +117,17 @@ impl Remote {
     /// object's character type with its packed weapons (flags 17 and 28 clear), made at the target (Slot3C's
     /// TeleportTo after the first IncrementalUpdateRemoteSeal), the first update's fields applied.
     pub fn make(files: &mut gamez::files::Files, ovl: &overlay::Overlays, assets: &mut gamez::world::Assets, world: &gamez::world::World, db: &str, index: u16, data: &[u8]) -> R<Remote> {
+        let tg = Target::of(data);
+        let mut r = Self::made_at(files, ovl, assets, world, db, index, data, tg.pos, tg.quat)?;
+        r.field(-1, data)?;
+        r.update(data)?;
+        Ok(r)
+    }
+
+    /// The SEAL `CZSealBody::Create` makes under a `CRemoteCtrl` for the object's type and kit, put at `place` turned by
+    /// `quat` (TeleportTo), its health the type's, no field taken up.
+    #[allow(clippy::too_many_arguments)]
+    fn made_at(files: &mut gamez::files::Files, ovl: &overlay::Overlays, assets: &mut gamez::world::Assets, world: &gamez::world::World, db: &str, index: u16, data: &[u8], place: [f32; 3], quat: crate::quat::Quat) -> R<Remote> {
         let flags = u32::from_le_bytes(data[0xc..0x10].try_into().unwrap());
         if flags & ((1 << 17) | (1 << 28)) != 0 {
             return Err("a remote SEAL of the flags' own type (bits 17/28): not written".into());
@@ -163,8 +178,7 @@ impl Remote {
             .collect::<Result<_, &str>>()?;
         let kit = sim::kit::Kit::created(&items, setup.kit_buttons.ok_or("the layout's buttons")?)?;
         let first_frame = made.items.first().map(|&i| if gamez::chars::fire_class(i) == 1 { 1 } else { 2 });
-        let tg = Target::of(data);
-        let c = sim::play::Created { parts, place: tg.pos, quat: tg.quat, aim_pitch: None, kit, aim_on: true, first_frame };
+        let c = sim::play::Created { parts, place, quat, aim_pitch: None, kit, aim_on: true, first_frame };
         let cx = setup.ctx();
         let st = setup.statics(&cx);
         let mut player = Player::created(&st, c)?;
@@ -176,33 +190,73 @@ impl Remote {
         let vu0 = sim::body::Vu0::new(&ovl.ftscore).ok_or("the VU0 microcode")?;
         let p = cast.chars.types[ty].health;
         let health = sim::damage::Health { ffc: p[0], armor: p[1], max: p[2], health: 1.0, alive: true };
-        let mut r = Remote { setup, player, vu0, health, refused: None };
-        r.update(data)?;
-        Ok(r)
+        Ok(Remote { setup, player, vu0, health, refused: None, net_pos: place, net_quat: quat })
+    }
+
+    /// (lane n5) `IncrementalUpdateRemoteSeal(field)` for the fields the body keeps apart from the object (`field` -1:
+    /// every one): the target's x, y, z and heading (`MakeYRot(m_64 * 2pi / 65536)`), the six health bytes through
+    /// `func_005A5790` (health index k by field 17 + k). The plain copies (the throttles, the states, the aim's pitch)
+    /// are taken off the object every frame ([`Remote::update`]): nothing but the fields writes them.
+    pub fn field(&mut self, field: i32, data: &[u8]) -> R<()> {
+        let tg = Target::of(data);
+        for k in 0..3 {
+            if field == k as i32 || field == -1 {
+                self.net_pos[k] = tg.pos[k];
+            }
+        }
+        if field == 3 || field == -1 {
+            self.net_quat = tg.quat;
+        }
+        for (k, &loc) in HEALTH_LOCS.iter().enumerate() {
+            if field == 17 + k as i32 || field == -1 {
+                self.health_at(loc, data[0x82 + k]);
+            }
+        }
+        // SetHealth's OnDeath: m_isAlive cleared
+        self.player.body.alive = self.health.alive;
+        Ok(())
+    }
+
+    /// `func_005A5790(body, byte / 255, loc)`: m_ffc[loc] = m_1014[loc] * f when it changes (floored at 0), then
+    /// UpdateHealth(loc, the head's DEATH_HEADSHOT, the body's DEATH_BULLET, else DEATH_NONE) -- which plays no anim
+    /// for a remote SEAL (the victim's console sends its flinch and death as Push Blends).
+    fn health_at(&mut self, loc: usize, byte: u8) {
+        let f = byte as u32 as f32 * (1.0 / 255.0);
+        let h = &mut self.health;
+        let v = h.max[loc] * f;
+        if v != h.ffc[loc] {
+            h.ffc[loc] = if v < 0.0 { 0.0 } else { v };
+            let ty = match loc {
+                3 => sim::damage::DeathType::Bullet,
+                0 => sim::damage::DeathType::Headshot,
+                _ => sim::damage::DeathType::None,
+            };
+            sim::damage::update_health(h, loc, ty);
+        }
+    }
+
+    /// (lane n5) `CZSealBody::RemoteRespawn(false)` (seal_create.cpp, OVL2 0x598B90) at the round's restart (st_mpexit's
+    /// major states 5 / 3) for a remote SEAL of no vehicle: `ReCreate` -- the SEAL made over as CreateRemoteSeal made it
+    /// (its type, kit, controller; the health the type's) --, then `func_002B8100`'s spawn ([`spawn_matrix`]) as the
+    /// place: `TeleportTo(mat)` and `m_1fc` that point; `m_210` (the heading) kept. The stats, the unit's Revive, the
+    /// alive valve, the team valves are not the body's. Refused: the spectator's arm (func_002C2FD0's SetHealth(0, 6)) is
+    /// not tested here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn respawn(&mut self, files: &mut gamez::files::Files, ovl: &overlay::Overlays, assets: &mut gamez::world::Assets, world: &gamez::world::World, db: &str, index: u16, data: &[u8], m: &[f32; 16]) -> R<()> {
+        let (pos, quat) = sim::play::teleport_place(m);
+        let mut r = Self::made_at(files, ovl, assets, world, db, index, data, pos, quat.0)?;
+        r.player.teleport_to(m);
+        r.net_pos = pos;
+        r.net_quat = self.net_quat;
+        r.player.rand = self.player.rand;
+        r.player.stream = self.player.stream.take();
+        *self = r;
+        Ok(())
     }
 
     /// `IncrementalUpdateRemoteSeal(-1)`'s body fields from the object as it stands (each a straight copy, or
     /// SetWeaponState, which does nothing for the state it is in).
     pub fn update(&mut self, data: &[u8]) -> R<()> {
-        // func_005A5790(body, byte / 255, loc): m_ffc[loc] = m_1014[loc] * f when it changes (floored at 0), then
-        // UpdateHealth(loc, the head's DEATH_HEADSHOT, the body's DEATH_BULLET, else DEATH_NONE) -- its anims
-        // (a death's, a flinch's) are not played here: the remote's death comes with its controller word
-        for (k, &loc) in HEALTH_LOCS.iter().enumerate() {
-            let f = data[0x82 + k] as u32 as f32 * (1.0 / 255.0);
-            let h = &mut self.health;
-            let v = h.max[loc] * f;
-            if v != h.ffc[loc] {
-                h.ffc[loc] = if v < 0.0 { 0.0 } else { v };
-                let ty = match loc {
-                    3 => sim::damage::DeathType::Bullet,
-                    0 => sim::damage::DeathType::Headshot,
-                    _ => sim::damage::DeathType::None,
-                };
-                sim::damage::update_health(h, loc, ty);
-            }
-        }
-        // SetHealth's OnDeath: m_isAlive cleared
-        self.player.body.alive = self.health.alive;
         let b = &mut self.player.body;
         b.desired_state = data[0x7f] as i32;
         b.desired_stance = data[0x80] as i32;
@@ -283,7 +337,9 @@ impl Remote {
     /// the frame's net time, [`remote::Ease`]), then the body's tick.
     pub fn frame(&mut self, world: &gamez::world::World, assets: &gamez::world::Assets, data: &[u8], ease: f32, dt: f32) -> R<sim::play::Frame> {
         self.update(data)?;
-        let tg = Target::of(data);
+        let mut tg = Target::of(data);
+        tg.pos = self.net_pos;
+        tg.quat = self.net_quat;
         let p = &mut self.player;
         let dead = p.body.stack.state == 8;
         if !dead {
@@ -321,6 +377,10 @@ impl Remote {
             p.aim.aim_weapon(&mut self.vu0, &p.ps.parts, item)?;
             p.ai_aim_dir_r(&st, &mut self.vu0, [0.0, pitch, -c], false)?;
         }
+        if std::env::var("N5DBG2").is_ok() {
+            let f = &p.body.fall;
+            eprintln!("DBG2 pre-tick pos {:?} alt {} m133c {} m1350 {:?} alt_hit {:?} air {} jumped {} vel_w {:?}", p.pos, f.m_alt, f.m_133c, f.m_1350, f.alt_hit, p.body.airborne, f.jumped, f.vel_w);
+        }
         let mut col = sim::collide::Collide::new(world, assets);
         col.materials = Some(&self.setup.mats);
         let mut inp = Input::live([0x80; 4], vec![0; 16], 0.0, dt);
@@ -333,4 +393,32 @@ impl Remote {
         }
         r.map_err(|e| e.to_string())
     }
+}
+
+/// (lane n5) `func_002C30B0(seal)` (OVL1 0x2C30B0, not in the decomp's source: read from its MIPS) for a SEAL another
+/// console plays: its client's persona team word (`0x4414C4 + 8 * m_ClientIndex`) equal to the opposing side's
+/// mask -- `0x80000100` (teams 8 and 31: the terrorists), or `0x40000001` while the side byte at 0x4412D8 is set (not
+/// kept here: the caller's `swapped`). The persona's team is taken as the SEAL object's `m_c` (field 29, the team mask
+/// SetTeamMask takes): the same word the owner sets.
+pub fn opposing_side(team: u32, swapped: bool) -> bool {
+    team == if swapped { 0x4000_0001 } else { 0x8000_0100 }
+}
+
+/// (lane n5) `func_002B8100(body, &pos, &mat, kind)` (fts_remote.cpp, OVL1 0x2B8100) outside a respawning game and
+/// for no spectator: the spore of the kind at the client's index (`GetSporeLocation(kind, m_ClientIndex)`), lifted a
+/// unit, the matrix's rows the side (`up x facing` through VU0's outer product and sceVu0Normalize), up, the facing and
+/// the point. None: no such spore (the game leaves the matrix and the point as they were). The respawning game's
+/// arms (a random spore of the client's 24th share, or the one farthest from the enemy) are the caller's to refuse.
+pub fn spawn_matrix(maps: &sim::aimap::AiMaps, kind: u32, client: u32) -> Option<[f32; 16]> {
+    let (mut pos, dir) = maps.spore_location(kind, client)?;
+    pos[1] += 1.0;
+    let up = [0.0f32, 1.0, 0.0];
+    // sceVu0OuterProduct(r, up, dir) (w 1 both: the result's w unused), then sceVu0Normalize
+    let c = [up[1] * dir[2] - dir[1] * up[2], up[2] * dir[0] - dir[2] * up[0], up[0] * dir[1] - dir[0] * up[1]];
+    let mut x = c[0] * c[0];
+    x += c[1] * c[1];
+    x += c[2] * c[2];
+    let q = 1.0 / (0.0 + x.sqrt());
+    let side = [c[0] * q, c[1] * q, c[2] * q];
+    Some([side[0], side[1], side[2], 0.0, up[0], up[1], up[2], 0.0, dir[0], dir[1], dir[2], 0.0, pos[0], pos[1], pos[2], 1.0])
 }

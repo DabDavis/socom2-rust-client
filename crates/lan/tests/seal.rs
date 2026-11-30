@@ -121,6 +121,7 @@ fn remote_body_held() {
     let key = net::crypt::KeyPair::software(|va, n| ovl.zsealetc.at(va, n).map(|s| s.to_vec())).expect("the software key pair");
     let mut worlds: BTreeMap<&str, (gamez::files::Files, gamez::world::Engine, gamez::world::World)> = BTreeMap::new();
     let (mut total, mut total_held, mut refusals, mut dt_ours, mut dt_taken) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut restarts = 0usize;
     let mut lines = vec![];
     let (mut total_draws, mut total_draws_same) = (0usize, 0usize);
     for path in &paths {
@@ -141,7 +142,7 @@ fn remote_body_held() {
         let mut remotes: BTreeMap<u16, lan::seal::Remote> = BTreeMap::new();
         let mut runs: BTreeMap<u16, Run> = BTreeMap::new();
         let (mut dt, mut field, mut last_field) = (0f32, 0u32, None::<u32>);
-        let mut restarted = false;
+        let mut maps: Option<sim::aimap::AiMaps> = None;
         let mut major = 0u8;
         // (lane n5) the console's rand() where the record traces it (PLAT_RAND_TRACE=2 PLAT_RAND_STATE=1): each
         // SEAL's draws (`w<m_id + 1>`) with the state before each
@@ -204,8 +205,22 @@ fn remote_body_held() {
             }
             msg_stream.borrow_mut().queue.clear();
             if line.starts_with("[net] ") {
+                // (lane n5) the round's restart: st_mpexit's major states 5 / 3 -- RemoteRespawn(false) on every SEAL
                 if line.contains(" state major 5 ") {
-                    restarted = true;
+                    let maps = maps.get_or_insert_with(|| sim::aimap::AiMaps::load(files, db, &ovl.zsealetc).expect("aimaps.mps"));
+                    for (id, r) in remotes.iter_mut().filter(|(_, r)| r.refused.is_none()) {
+                        let Some(o) = feed.rx.objects.get(id) else { continue };
+                        let team = u32::from_le_bytes(o.data[0xc..0x10].try_into().unwrap());
+                        let kind = if lan::seal::opposing_side(team, false) { 2 } else { 0 };
+                        let res = lan::seal::spawn_matrix(maps, kind, o.owner as u32)
+                            .ok_or_else(|| format!("no spore {} of kind {kind}", o.owner))
+                            .and_then(|m| r.respawn(files, &ovl, &mut eng.assets, world, db, *id, &o.data, &m));
+                        if let Err(e) = res {
+                            runs.entry(*id).or_default().end.get_or_insert(format!("{field}: the round's restart refused: {e}"));
+                            r.refused = Some(e);
+                        }
+                        restarts += 1;
+                    }
                 }
                 // (lane n5) the instance's own m_mp_major_game_state (the port's `state major` line): the host's GameState
                 // object is its own, never received (lane n4 read the received object's m_18: 0 on the host, so the host's
@@ -218,6 +233,15 @@ fn remote_body_held() {
                         match e {
                             Event::Free { index } => {
                                 remotes.remove(&index);
+                            }
+                            // (lane n5) IncrementalUpdateRemoteSeal(field) for the fields the body keeps apart
+                            Event::Update { index, field: f, .. } => {
+                                if let (Some(r), Some(o)) = (remotes.get_mut(&index).filter(|r| r.refused.is_none()), feed.rx.objects.get(&index)) {
+                                    if let Err(e) = r.field(f, &o.data) {
+                                        runs.entry(index).or_default().end.get_or_insert(format!("{field}: field {f} refused: {e}"));
+                                        r.refused = Some(e);
+                                    }
+                                }
                             }
                             Event::Msg(net::app::Msg::PushBlend(m)) if major == 3 => {
                                 let f = line.split(' ').nth(1).unwrap_or("?").to_string();
@@ -251,10 +275,6 @@ fn remote_body_held() {
             let Some(o) = feed.rx.objects.get(&s.id).filter(|o| o.class == 0) else { continue };
             let run = runs.entry(s.id).or_default();
             if run.end.is_some() {
-                continue;
-            }
-            if restarted {
-                run.end = Some(format!("{field}: the round's restart (major state 5: RemoteRespawn / ReCreate, not written)"));
                 continue;
             }
             if !remotes.contains_key(&s.id) {
@@ -303,6 +323,11 @@ fn remote_body_held() {
                     ok
                 }
             };
+            if std::env::var("N5DBG").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| field >= v && field < v + 8) {
+                let p = &r.player;
+                eprintln!("DBGD 7a.. {:?} 7d {} 7e {} 7f {} 80 {} desired {} {}", &o.data[0x7a..0x7d], o.data[0x7d], o.data[0x7e], o.data[0x7f], o.data[0x80], r.player.body.desired_state, r.player.body.desired_stance);
+                eprintln!("DBG {field} id {} rust pos {:?} vel {:?} top {:?} st {} air {} | rec pos {:?} vel {:?} top {} {} dt {dt} ease {e}", s.id, p.pos, p.vel_w, p.body.stack.top().map(|t| (t.anim_type, t.tfrac)), p.body.stack.state, p.body.airborne, s.pos, s.vel, s.top, s.tfrac);
+            }
             let p = &r.player;
             let top = p.body.stack.top().map_or((-1, 0.0), |t| (t.anim_type as i32, t.tfrac));
             let b = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -358,7 +383,7 @@ fn remote_body_held() {
         }
     }
     let recs = lines.len();
-    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; traced draws {total_draws}, equal {total_draws_same}", paths.len());
+    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; round restarts {restarts}; traced draws {total_draws}, equal {total_draws_same}", paths.len());
     assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");

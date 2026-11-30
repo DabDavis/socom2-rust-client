@@ -632,6 +632,18 @@ pub struct AiMaps {
     pub rest: Vec<Map>,
     /// `CAiMap::s_actionOffset` (OVL2 0x65B030)
     pub action_offset: f32,
+    /// (lane n5) the set's spores (`CAiMaps::m_spores`, ReadMapSet's last table: the multiplayer starts), in the
+    /// file's order (kept sorted by id: `GetRange` walks them so)
+    pub spores: Vec<Spore>,
+}
+
+/// (lane n5) A spore (`CAiMap::spore`, 0xC bytes): its cell, then a word of bit fields -- the direction it faces (4
+/// bits, `CAiMap::DIR`), its id (12) -- and a third word not read here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spore {
+    pub loc: Loc,
+    pub dir: u32,
+    pub id: u32,
 }
 
 /// A cell word's fields (`CAiCell`): the soil (5 bits), the seam (`m_mes`, bit 21).
@@ -674,6 +686,13 @@ impl AiMaps {
         }
         o += size;
         let n = u32_at(b, o).ok_or("the set's spores")? as usize;
+        let spores = (0..n)
+            .map(|i| {
+                let p = o + 4 + 0xc * i;
+                let w = u32_at(b, p + 4).ok_or("a spore")?;
+                Ok(Spore { loc: Loc::from_word(u32_at(b, p).ok_or("a spore")?), dir: w & 15, id: (w >> 4) & 0xfff })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         o += 4 + 0xc * n;
         if o != b.len() {
             return Err(format!("the map set ends at {o:#x}, the file at {:#x}: a table misread", b.len()));
@@ -685,6 +704,7 @@ impl AiMaps {
             first,
             rest: it.collect(),
             action_offset,
+            spores,
         })
     }
 
@@ -837,5 +857,55 @@ impl AiMaps {
     /// `CAiMaps::GetCellCenter`.
     pub fn cell_center(&self, l: Loc) -> Option<[f32; 3]> {
         self.map(l.map)?.cell_center(l, self.action_offset)
+    }
+
+    /// (lane n5) `CAiMap::spores::GetRange(id)` (ai_maptable.cpp): (first, count) -- the first spore whose id is at
+    /// least `id`, the run up to the one before the first larger id (the table's end when none); a first spore of a
+    /// larger id gives a count of 0.
+    pub fn spore_range(&self, id: u32) -> (usize, usize) {
+        let (mut first, mut last) = (None, None);
+        for (n, s) in self.spores.iter().enumerate() {
+            if s.id < id {
+                continue;
+            }
+            first.get_or_insert(n);
+            if id < s.id {
+                last = Some(n as i64 - 1);
+                break;
+            }
+        }
+        let Some(first) = first else { return (0, 0) };
+        let last = last.unwrap_or(self.spores.len() as i64 - 1);
+        (first, (last - first as i64 + 1).max(0) as usize)
+    }
+
+    /// (lane n5) `CAiMaps::GetSporeCount(id)`.
+    pub fn spore_count(&self, id: u32) -> usize {
+        self.spore_range(id).1
+    }
+
+    /// (lane n5) `CAiMaps::GetSporeLocation(id, n)` (ai_maps.cpp): the n-th spore of the id's run (n wrapped), its
+    /// cell's centre and the way it faces -- the direction's unit step (SOCOM 1's eight vectors, 0.707 the diagonals,
+    /// north for any other) turned round. None: no run, or the centre's test failed.
+    pub fn spore_location(&self, id: u32, n: u32) -> Option<([f32; 3], [f32; 3])> {
+        let (first, count) = self.spore_range(id);
+        if count == 0 {
+            return None;
+        }
+        let n = if n as usize >= count { n as usize % count } else { n as usize };
+        let s = self.spores[first + n];
+        let pos = self.cell_center(s.loc)?;
+        let d = match s.dir {
+            0 => [0.0, 0.0, -1.0],
+            1 => [0.707, 0.0, -0.707],
+            2 => [1.0, 0.0, 0.0],
+            3 => [0.707, 0.0, 0.707],
+            4 => [0.0, 0.0, 1.0],
+            5 => [-0.707, 0.0, 0.707],
+            6 => [-1.0, 0.0, 0.0],
+            7 => [-0.707, 0.0, -0.707],
+            _ => [0.0, 0.0, -1.0],
+        };
+        Some((pos, [-d[0], -d[1], -d[2]]))
     }
 }
