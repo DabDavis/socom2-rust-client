@@ -3146,6 +3146,7 @@ fn print_times(t: &Times, wall: f64) {
     client::pipeline::ptimes::report(t.n as u64);
     client::native::mesh::check::check_report();
     client::native::state::report();
+    client::native::vertex::check::report();
 }
 
 fn main() {

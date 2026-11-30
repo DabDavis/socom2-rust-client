@@ -95,15 +95,18 @@ pub fn batch_with(mem: &[u32], top: u32, first: u32) -> Result<Batch, String> {
     if 4 + 3 * count > QWS || tri_ofs < 4 + 3 * count || tri_ofs + 2 * ntris > QWS {
         return Err(format!("counts that do not fit: {count} vertices, {ntris} triangles at +{tri_ofs}"));
     }
-    let k = qw(mem, top + 3).map(f32::from_bits);
+    let kw = qw(mem, top + 3);
+    // the positions in VU1's own arithmetic (its MXCSR: the offset's add rounds toward zero), as tags 104/112
+    let _rtz = vu::float::hw::Rtz::new();
     let mut verts = Vec::with_capacity(count as usize);
     for v in 0..count {
         let (p, u, c) = (qw(mem, top + 4 + 3 * v), qw(mem, top + 5 + 3 * v), qw(mem, top + 6 + 3 * v));
-        let pos = if scaled {
-            [itof(p[0], 15) * k[3], itof(p[1], 15) * k[3], itof(p[2], 15) * k[3]]
+        let pw = if scaled {
+            vu::float::hw::mul4(vu::float::hw::itof4(p, 15), [kw[3]; 4])
         } else {
-            [itof(p[0], 4) + k[0], itof(p[1], 4) + k[1], itof(p[2], 4) + k[2]]
+            vu::float::hw::add4(vu::float::hw::itof4(p, 4), kw)
         };
+        let pos = [f32::from_bits(pw[0]), f32::from_bits(pw[1]), f32::from_bits(pw[2])];
         verts.push(Vertex {
             pos,
             normal: [itof(p[3], 15), itof(u[2], 15), itof(u[3], 15)],
@@ -244,9 +247,8 @@ pub mod check {
                 (v.color[3], got(c[3])),
             ];
             for (k, (ours, vu)) in want.iter().enumerate() {
-                // the offset's add rounds toward zero on VU1 (round to nearest here): one ulp apart at most
-                let ulps = (ours.to_bits() as i64 - vu.to_bits() as i64).abs();
-                if ulps > 1 {
+                // the decode uses VU1's arithmetic (hw under its MXCSR): bit for bit
+                if ours.to_bits() != vu.to_bits() {
                     let o = first as usize + 3 * i as usize + k / 4;
                     panic!(
                         "NATIVE_MESH_CHECK: batch at TOP {} vertex {i} field {k}: decoded {ours} ({:08x}), VU1 {vu} ({:08x}); raw qw {:08x?}",

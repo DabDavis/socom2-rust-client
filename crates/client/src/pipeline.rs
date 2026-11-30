@@ -594,6 +594,9 @@ impl VifHost for ToGs<'_> {
         if crate::native::mesh::check::on() {
             crate::native::mesh::check::check_before(&vu.mem, vu.state.top, pc);
         }
+        if crate::native::vertex::check::on() {
+            crate::native::vertex::check::before(vu, pc);
+        }
         self.native_pc = pc;
         if pc == 873 && self.native.is_some() {
             self.native_pending = Some((0..24).map(|i| vu.mem[(340 + i) * 4] & 0xFFFF).take_while(|&t| t != 66).collect());
@@ -641,6 +644,10 @@ impl VifHost for ToGs<'_> {
             }
         };
         self.st.vu_pairs += r.steps as u64;
+        if crate::native::vertex::check::on() {
+            let k: Vec<(u32, Vec<[u32; 4]>)> = r.kicks.iter().map(|p| (p.qw, p.data.clone())).collect();
+            crate::native::vertex::check::after(&k);
+        }
         let t = std::time::Instant::now();
         for p in &r.kicks {
             self.st.xgkicks += 1;
