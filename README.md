@@ -748,6 +748,20 @@ exact path's). Only the line batches (~4 a frame) still run on VU1 as geometry.
   31-33 -> 34.5); GS thread 16.6 ms a frame (left: ~130 kicks of the HUD and particles with ~4.6 decodes and their
   flushes, the flush's encode ~3 ms, the native draws ~2.7 ms, merges ~1.3 ms); VU1 thread ~7 ms.
 
+**Lane gskick: the GS thread's leftovers under the native renderer.** M51's ~130 remaining kicks a frame were not
+the HUD: four post-effect sprite passes cost ~1 ms each, ping-ponging between the frame buffers and the half-size
+target over the depth buffer's memory (8960, bw 5 / 10). `render::z_used`: ZTE with ZTST ALWAYS and ZMSK touches no
+depth buffer, so those passes no longer write back the target or merge three depth views from memory (the target
+is sampled in place). texdec's texel maps are keyed by each source's place, format and rectangle -- not its drawn
+version -- and up to four kept per texture (one 1024x1024 texture sampled from two source sets in turn rebuilt its
+8 MB map at each pass); the decode-keeping hash is limited to textures of up to 1,024 blocks. Native draws are
+indexed (`native::vertex::gpu_vertices`/`drawn_indices`: one record a vertex, the drawn triangles' indices after
+the back-face test and 39.w on the CPU; a shared `Arc` of words sent once a flush): 2.7 -> 1.4 MB a frame. Held:
+34 maps unchanged against the exact path (100% within 8, 26 identical), the `--exact-gs` frame byte-identical,
+`SOCOM_GPU_VERIFY=1` 2,502 / 0, identity.sh 103/103, image.rs, threaded.rs, the recording suite 9/9. **M51
+`--play` 43.4 -> 46.8 fps** (interleaved with master's build), GS thread 16.9 -> 15.3 ms; left there: the native
+draws' per-draw setup (~550 a frame, 3 ms), the flushes' submit (~3 ms), kicks 2.9 ms, merges 1 ms.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
