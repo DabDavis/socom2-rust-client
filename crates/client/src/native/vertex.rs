@@ -365,7 +365,7 @@ pub fn read_list(mem: &[u32]) -> Vec<Q4> {
         }
         let n = 1 + match t {
             48 | 50 | 52 | 54 | 60 | 62 => data_len(t, c),
-            104 | 112 | 6 | 100 | 8 | 10 | 2 | 76 | 16 | 18 | 84 | 86 | 24 | 26 | 32 | 34 | 40 | 42 | 64 | 114 | 116 | 12 | 20 | 72
+            104 | 112 | 82 | 102 | 6 | 100 | 8 | 10 | 2 | 76 | 16 | 18 | 84 | 86 | 24 | 26 | 32 | 34 | 40 | 42 | 64 | 114 | 116 | 12 | 20 | 72
             | 4 | 44 | 78 | 88 | 28 => 0,
             _ => {
                 out.push(c);
@@ -516,7 +516,8 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
         return Err(Refusal::Lines);
     }
     match list.first().map(|c| c[0] & 0xFFFF) {
-        Some(104 | 112) => {}
+        // (82: the skinned mesh's, its vertices and face normals made by `mesh::skin_batch`)
+        Some(104 | 112 | 82) => {}
         Some(t) => return Err(Refusal::Tag(t)),
         None => return Ok((vec![], false, o.all)),
     }
@@ -539,6 +540,7 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
         for &(t, _) in &cmds[..ci] {
             match t {
                 6 => back(&mut flags),
+                102 => {}
                 _ => return Err(Refusal::Tag(t)),
             }
         }
@@ -667,6 +669,8 @@ pub fn launch_all(b: &Batch, list: &[[u32; 4]], o: &Obj, mem: &[u32]) -> Result<
     for (i, &(t, arg)) in cmds.iter().enumerate() {
         match t {
             6 => back(&mut flags),
+            // tag 102: the skinned mesh's face normals (in the batch: `mesh::skin_batch`)
+            102 => {}
             100 => kicks.push((330, KickKind::State, mem_kick(mem, 330))),
             8 => out = vs.iter().map(|v| project(o, v)).collect(),
             16 | 84 | 32 | 24 => {
@@ -767,13 +771,17 @@ pub mod check {
     }
 
     pub fn before(vu: &vu::Vu1, pc: u32) {
-        if pc != 873 {
-            return;
-        }
+        let mesh = super::super::mesh::batch_at;
+        let b = match pc {
+            873 => mesh(&vu.mem, vu.state.top),
+            // the skinned mesh's last launch (its bones ran on VU1)
+            1656 => super::super::mesh::skin_batch(&vu.mem, &vu.state.vi, vu.state.top),
+            _ => return,
+        };
         let mut g = ST.lock().unwrap();
         let s = g.get_or_insert_with(St::default);
         let list = read_list(&vu.mem);
-        let Ok(b) = super::super::mesh::batch_at(&vu.mem, vu.state.top) else { return };
+        let Ok(b) = b else { return };
         let r = launch(&b, &list, &Obj::from_vu(&vu.state.vf, &vu.mem), &vu.mem).map(|(k, p)| (k.into_iter().map(|x| x.2).collect(), p));
         s.pending = Some((r, list));
     }
@@ -883,7 +891,8 @@ pub fn gpu_obj(b: &Batch, list: &[[u32; 4]], o: &Obj) -> Result<Vec<[u32; 4]>, R
     let (mut tags, mut nl, mut drawn) = (0u32, 0usize, false);
     for (i, &(t, c, _)) in cmds.iter().enumerate() {
         match t {
-            104 | 112 if i == 0 => {}
+            104 | 112 | 82 if i == 0 => {}
+            102 => {}
             // the back-face test: applied to the flags on the CPU ([`gpu_words`])
             6 => {}
             100 | 8 | 10 | 2 | 76 => {}

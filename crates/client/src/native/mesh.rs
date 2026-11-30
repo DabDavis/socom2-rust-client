@@ -431,3 +431,72 @@ pub fn batch_hash(b: &Batch) -> u64 {
     }
     h
 }
+
+/// (lane r1, R4) The skinned mesh's batch as the continuation after its last bone leaves it
+/// (`vu::native::vu1::skin::resume`, pairs 1663-1681, then tag 102, 1477-1507): the launch at 1656 whose last
+/// bone's flags (`vi05`) have bit 2. The bones ran on VU1 into the blend buffer at 37.x (two quadwords a vertex:
+/// position, normal); the triangle batch at TOP has the standard layout's +0..+2 and, per vertex, its UV
+/// (+4 + 3k + 1, ITOF12). Vertex k (`vi09` of them: the first bone's count) is the buffer's position with w the
+/// normal's x, the UV with zw the normal's y (`addy.z`: 0 + y) and z (`mulz.w`: 1 x z), and qw 338's colour --
+/// computed here in VU1's arithmetic (`hw`), so the bits are VU1's. Each triangle record's normal is tag 102's:
+/// the cross product of the edges from its second vertex (OPMULA/OPMSUB), FTOI15 -- and tag 6's ITOF15 of it.
+pub fn skin_batch(mem: &[u32], vi: &[u32; 16], top: u32) -> Result<Batch, String> {
+    use vu::float::hw;
+    if vi[5] & 4 == 0 {
+        return Err("not the last bone".into());
+    }
+    let _rtz = hw::Rtz::new();
+    let n = vi[9] & 0xFFFF;
+    if n == 0 || n * 3 + 4 > QWS {
+        return Err(format!("vertex count {n}"));
+    }
+    let b37 = qw(mem, 37)[0] & 0xFFFF;
+    let v0 = [0u32, 0, 0, 0x3F80_0000];
+    let f = |u: u32| f32::from_bits(u);
+    let mut verts = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        let p = qw(mem, b37 + 2 * k);
+        let nr = qw(mem, b37 + 2 * k + 1);
+        let uv = hw::itof4(qw(mem, top + 4 + 3 * k + 1), 12);
+        let nz = hw::mul4(v0, [nr[2]; 4])[3]; // 1670 mulz.w vf30, vf00, vf30z
+        let ny = hw::add4(v0, [nr[1]; 4])[2]; // 1671 addy.z vf30, vf00, vf30y
+        let c = qw(mem, 338);
+        verts.push(Vertex {
+            pos: [f(p[0]), f(p[1]), f(p[2])],
+            normal: [f(nr[0]), f(ny), f(nz)],
+            uv: [f(uv[0]), f(uv[1])],
+            color: c.map(f),
+        });
+    }
+    let h = qw(mem, top + 2);
+    let (off, nt) = (h[0] & 0xFFFF, h[3] & 0xFFFF);
+    if nt == 0 || off < 4 || off + 2 * nt > QWS {
+        return Err(format!("triangle records at +{off}, {nt}"));
+    }
+    let pos = |i: u32| -> [u32; 4] {
+        let v = &verts[i as usize];
+        [v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits(), v.normal[0].to_bits()]
+    };
+    let mut tris = Vec::with_capacity(nt as usize);
+    for j in 0..nt {
+        let r = qw(mem, top + off + 2 * j);
+        let mut vs = [0u32; 3];
+        for (k, s) in vs.iter_mut().enumerate() {
+            let o = r[k] & 0xFFFF;
+            if o % 3 != 0 || o / 3 >= n {
+                return Err(format!("record {j}: vertex offset {o}"));
+            }
+            *s = o / 3;
+        }
+        // 1493/1494 the edges from the second vertex; 1498/1499 OPMULA, OPMSUB; 1503 FTOI15
+        let (a, b, c) = (pos(vs[0]), pos(vs[1]), pos(vs[2]));
+        let e26 = hw::sub4(a, b);
+        let e28 = hw::sub4(c, b);
+        let acc = hw::mul4([e28[1], e28[2], e28[0], 0], [e26[2], e26[0], e26[1], 0]);
+        let x = hw::msub4(acc, [e26[1], e26[2], e26[0], 0], [e28[2], e28[0], e28[1], 0]);
+        let ni = hw::ftoi4(x, 15);
+        let nf = hw::itof4([ni[0], ni[1], ni[2], 0], 15);
+        tris.push(Tri { v: vs, flags: r[3], normal: [f(nf[0]), f(nf[1]), f(nf[2]), f(nf[3])] });
+    }
+    Ok(Batch { kind: Kind::Tris, top, scaled: false, gif: qw(mem, top + 1), gif0: qw(mem, top), verts, tris })
+}

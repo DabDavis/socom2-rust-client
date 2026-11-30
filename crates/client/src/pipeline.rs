@@ -704,14 +704,18 @@ impl VifHost for ToGs<'_> {
         // after its select), NATIVE_VTX=1 by the CPU path (native::vertex::launch: every kick VU1 makes, bit for
         // bit). The GS gets what VU1 would have sent it, in order, the native draws in the triangles' places.
         let (gpu, cpu) = (crate::native::vertex::gpu_on(), crate::native::vertex::on());
-        if pc != 873 || !(gpu || cpu) {
+        // a geometry batch (873), or a skinned mesh's launch after its last bone (1656 with the bone's flag bit 2:
+        // the bones themselves run on VU1, into the blend buffer)
+        let skin = pc == 1656 && vu.state.vi[5] & 4 != 0;
+        if !(pc == 873 || skin) || !(gpu || cpu) {
             return false;
         }
         use crate::native::vertex as nv;
         let list = nv::read_list(&vu.mem);
         let first = list.first().map_or(0, |c| c[0] & 0xFFFF);
         let top = vu.state.top;
-        let Ok(b) = crate::native::mesh::batch_with(&vu.mem, top, first) else {
+        let b = if skin { crate::native::mesh::skin_batch(&vu.mem, &vu.state.vi, top) } else { crate::native::mesh::batch_with(&vu.mem, top, first) };
+        let Ok(b) = b else {
             return false;
         };
         let o = nv::Obj::from_vu(&vu.state.vf, &vu.mem);
@@ -795,7 +799,7 @@ impl VifHost for ToGs<'_> {
                 for c in nv::commands(&list).iter().take_while(|c| c.0 != 8) {
                     match c.0 {
                         100 => items.push(Item::Kick(mem_kick(330))),
-                        104 | 112 | 6 => {}
+                        104 | 112 | 82 | 102 | 6 => {}
                         _ => return false,
                     }
                 }
