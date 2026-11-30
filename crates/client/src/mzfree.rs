@@ -1934,13 +1934,13 @@ impl Free {
                         // CreepTick on the controller's goal -- the Informant's turn to ai::LOOKAT's goal direction (rec25a
                         // 879-917: thr[2] from thg -2), whose step (16, the pistol's 98) is ai::ANIMATE's top -- on the
                         // constructor's path words (`gotoai::mover`, the leg in mode 1)
-                        if k.mode == 1 && !self.follow.followers.contains_key(&i) {
+                        if (k.mode == 1 || k.mode == 2) && !self.follow.followers.contains_key(&i) {
                             let pos = self.follow.bodies.get(&i).map_or(self.seals[i].pos, |b| b.pos);
                             let mut m = sim::gotoai::mover(maps.and_then(|m| m.location(pos)));
-                            m.leg.mode = 1;
+                            m.leg.mode = k.mode;
                             self.follow.followers.insert(i, m);
                         }
-                        if k.mode == 3 || (k.mode == 1 && self.follow.followers.contains_key(&i)) {
+                        if k.mode == 3 || ((k.mode == 1 || k.mode == 2) && self.follow.followers.contains_key(&i)) {
                             let av = aware.map(|a| a.1);
                             // data_0066AFE8: able2's OnMissionStart counts the world's vehicles (the hookups not turrets)
                             let veh = self.hookups.as_ref().map(|h| h.iter().filter(|x| !x.turret).count());
@@ -3156,6 +3156,8 @@ fn goto_frame(
             k.m_3fc = Some(g);
             r
         }
+        // (lane ai1) mode 2, the hold (ai::HOLD's SetAiMode(2)): CreepTick on a kind-1 controller goal, the ramp
+        2 => sim::gotoai::mode2(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt),
         // lane ai22: mode 4 under the target state (CreepTick on the controller's goal)
         // (lane aibody15) and under the shot-at state (its step 0's SetAiMode(4))
         4 if top == sim::stack::TARGET || top == sim::stack::SHOTAT => sim::gotoai::mode4(&cc, maps, fo, &mut k.goal, &body, &al, &inp, dt).map(|(o, m1)| {

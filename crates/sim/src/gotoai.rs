@@ -566,6 +566,34 @@ pub fn mode4(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut c
     Ok((out, mode1))
 }
 
+/// (lane ai1) CSealCtrlAi::PreTick's mode-2 frame (seal_ai.cpp's dispatch: the hold -- CTHold::Begin's SetAiMode(2),
+/// ai::HOLD with a wait): func_00556370 (`alert_tick`) first; alerted, mode 4's CreepTick(dT, false) on the controller's
+/// goal; else CreepTick(dT, false) only for a goal of kind 1 with a valid part (`m_goal_type == 1`: ScanTick's
+/// SetGoalDir(1) -- Roadwatch1's turn, cb-shoot-3 frame 37), any other the throttle goals left as they were; then
+/// func_0056A760(this, 0, true) (no point: unread here, as mode 1's) and the ramp. CreepTick's SetAiMode(1) asks
+/// `m_3f4 == 4`, the stored mode (2): never here. The walk's own point with a controller goal: refused (one m_goal).
+pub fn mode2(c: &followai::Consts, maps: &AiMaps, f: &mut Follower, goal: &mut crate::goal::Goal, body: &Body, al: &AlertIn, i: &In, dt: f32) -> Result<Out, String> {
+    if let Some(l) = maps.location(body.pos) {
+        f.here = Some(l);
+    }
+    let (alert_r, _collide, fudge_w, deploy_cleared) = followai::alert_tick(c, maps, f, body, al, Some((i.top, i.stack)), dt)?;
+    if deploy_cleared && i.look9 {
+        return Err("FollowRouteBack's ClearLook(AIL_DEPLOY) on a deploying look: SetDefaultLookParams' draws not carried here".into());
+    }
+    if f.goal.is_some() && (goal.pos_valid || goal.dir_valid) {
+        return Err("the mode-2 CreepTick: the controller's goal and the walk's point at once (one m_goal in the game: not merged here)".into());
+    }
+    let mode = if alert_r { 4 } else { 2 };
+    let thg = if alert_r {
+        creep_ctl(c, f, goal, body, i, 4, false, true, dt)?.0
+    } else if goal.kind == 1 && (goal.pos_valid || goal.dir_valid) {
+        creep_ctl(c, f, goal, body, i, 2, false, true, dt)?.0
+    } else {
+        f.thg
+    };
+    finish(c, maps, f, body, al, i, mode, thg, [0.0; 3], fudge_w.unwrap_or([0.0; 3]), dt)
+}
+
 /// (lane aibody15) CSealCtrlAi::CreepTick's line walk first (seal_ai.cpp 0x567350): asked to walk, with a goal point and a
 /// goal kind other than GOAL_RECOVER (6), func_0056A130(ai, the point's cell, &w, 7.5) -- the point off the maps or the walk
 /// blocked or meeting someone drops the walk and the goal point (mode 4: not 7) -- then [`creep_ctl`].
