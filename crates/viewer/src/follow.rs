@@ -1161,6 +1161,14 @@ impl Scene {
         // (lane ai13) each follower's tick parked at CollidePlayers (step_with's hook), then the collides, then each
         // finished (resume): every SEAL's entity_tick before any entity_preposttick
         let mut parked = vec![];
+        // (lane ai2) entity_pre_tick (1.0) runs every SEAL's CZSealBody::PreTick -- its controller's PreTick, then the
+        // body's stance and pushes (PickVariant's draws) -- before any entity_tick (4.6): each follower's PreTick half
+        // here, its picks drawn where the walk's ai_tick seated its controller's PreTick (`Mission::ai_slots`: past its
+        // sensing share and state draws, after the earlier followers' picks); then every Tick half in turn (the scan at
+        // its head), the stream past the AIs' and the bodies' PreTicks. No slots (no AI tick this frame): as before.
+        let slots = self.mz.as_mut().and_then(|m| m.ai_slots.take());
+        let mut picks_acc = 0u64;
+        let mut pre_parked: Vec<usize> = vec![];
         for (n, x) in fl.iter_mut().enumerate().filter(|(_, x)| x.refused.is_none()) {
             // (lane aibody12) the reload's body side, in the order the state asked it
             for fx in reload_fx.remove(&x.idx).unwrap_or_default() {
@@ -1490,33 +1498,46 @@ impl Scene {
             // (lane pplayer11) the SEAL's health in for a landing's HandleFallingDamage (out after its tick's end)
             x.play.player.body.fall_health = self.combat.as_ref().and_then(|c| c.victim_health(x.idx));
             x.play.tick_dt = self.replay_dt.then_some(self.sn4_dt);
+            // (lane ai2) CZSealBody::Tick's ctrl->Tick (CSealCtrlAi::Tick's ScanTick) at the tick's head, before the move:
+            // the body's quaternion and node as the last frame left them (the record's `sc` q is the last frame's S
+            // quat; run after every body's tick, SEALs 7/9/23's scans saw the turn a frame early: their draws at 38, 41, ..)
+            if let Some((s0, ends)) = slots.as_ref() {
+                // the PreTick half: its picks at its slot's end
+                let at = ends.get(x.idx).copied().unwrap_or_else(|| ends.last().copied().unwrap_or(0)) + picks_acc;
+                let p0 = client::tick::lcg_jump(*s0, at);
+                x.play.player.rand = sim::ai::Lcg(p0);
+                x.play.split_pre = true;
+                x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+                x.play.split_pre = false;
+                let mut g = sim::ai::Lcg(p0);
+                let mut k = 0u64;
+                while g.0 != x.play.player.rand.0 && k < 4096 {
+                    g.rand();
+                    k += 1;
+                }
+                picks_acc += k;
+                pre_parked.push(n);
+                continue;
+            }
+            Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
             shared_rand_in(&self.mz, &mut x.play);
             x.play.step_with(&pad, 1.0 / 60.0, w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
             shared_rand_out(&mut self.mz, &x.play);
-            if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
-                && self.ab.frame_said.insert(x.idx)
-            {
-                eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
+            Self::after_step(&mut self.ab, x, &mut parked, n);
+        }
+        if slots.is_some() {
+            // the stream past every body's PreTick picks, then each Tick half in the followers' order
+            if let Some(m) = self.mz.as_mut() {
+                m.ps.rand.state = client::tick::lcg_jump(m.ps.rand.state, picks_acc);
+                m.ps.rand.draws += picks_acc;
             }
-            // (lane aibody20) AB20_TRACE=NAME: the body's machine after each frame (item, set, the stack's types and states)
-            if std::env::var("AB20_TRACE").is_ok_and(|n| n == x.name) {
-                let b = &x.play.player.body;
-                let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
-                eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
-                if x.play.player.frames == 1 {
-                    let n: Vec<String> = [1, 16, 83, 98, 347].iter().map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?")))).collect();
-                    eprintln!("[ab20] {} types: {}", x.name, n.join(" "));
-                }
-            }
-            // (lane aibody20) a walk's BindAnimSet: the set the frame's Ctx bound is the body's from here on
-            if let Some(set) = x.play.player.body.bound_set.take() {
-                x.play.setup.set = set;
-            }
-            if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
-                x.refused = Some("ai::ANIMATE: the body's frame did not reach its Tick (the walk's push not run)".into());
-            }
-            if x.play.parked.is_some() {
-                parked.push(n);
+            for &n in &pre_parked {
+                let x = &mut fl[n];
+                Self::scan_tick(&mut self.mz, if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 }, x, &scan_sleep);
+                shared_rand_in(&self.mz, &mut x.play);
+                x.play.resume_pre(w, &self.engine.assets, None, &mut |_, _, _| Ok(true));
+                shared_rand_out(&mut self.mz, &x.play);
+                Self::after_step(&mut self.ab, x, &mut parked, n);
             }
         }
         // the targets: the player as its collide saw it (else now), the followers at their split, the others now
@@ -1734,7 +1755,6 @@ impl Scene {
                 );
             }
         }
-        self.scan_ticks(&mut fl, &scan_sleep);
         for x in fl.iter().filter(|x| x.refused.is_none()) {
             if let Some(ch) = self.chars.as_mut()
                 && let Some(s) = ch.seals.iter_mut().find(|s| s.0.child == x.play.child)
@@ -1751,25 +1771,57 @@ impl Scene {
         self.followers = fl;
     }
 
+    /// The follower's frame after its tick's step (whole, or its Tick half): what it refused, the AB20 trace, a walk's
+    /// bound set, a push the frame did not reach, the tick parked at CollidePlayers.
+    fn after_step(ab: &mut AbCounts, x: &mut Follower, parked: &mut Vec<usize>, n: usize) {
+        if let (Some(e), None) = (x.play.refused.as_ref(), x.refused.as_ref())
+            && ab.frame_said.insert(x.idx)
+        {
+            eprintln!("[ab19] {} frame {}: its frame refused: {e} (item {}, top {:?})", x.name, x.play.player.frames, x.play.player.body.item, x.play.player.body.stack.top().map(|t| t.anim_type));
+        }
+        // (lane aibody20) AB20_TRACE=NAME: the body's machine after each frame (item, set, the stack's types and states)
+        if std::env::var("AB20_TRACE").is_ok_and(|n| n == x.name) {
+            let b = &x.play.player.body;
+            let st: Vec<(i16, i8)> = b.stack.blends.iter().map(|t| (t.anim_type, t.state)).collect();
+            eprintln!("[ab20] {} frame {}: item {} set {} state {} desired {} stack {st:?} refused {:?}", x.name, x.play.player.frames, b.item, x.play.setup.set, b.stack.state, b.desired_state, x.refused);
+            if x.play.player.frames == 1 {
+                let n: Vec<String> = [1, 16, 83, 98, 347].iter().map(|&t| format!("{t}={}", String::from_utf8_lossy(x.play.setup.sets.type_name(t).unwrap_or(b"?")))).collect();
+                eprintln!("[ab20] {} types: {}", x.name, n.join(" "));
+            }
+        }
+        // (lane aibody20) a walk's BindAnimSet: the set the frame's Ctx bound is the body's from here on
+        if let Some(set) = x.play.player.body.bound_set.take() {
+            x.play.setup.set = set;
+        }
+        if !x.play.player.body.walk_anims.is_empty() && x.refused.is_none() {
+            x.refused = Some("ai::ANIMATE: the body's frame did not reach its Tick (the walk's push not run)".into());
+        }
+        if x.play.parked.is_some() {
+            parked.push(n);
+        }
+    }
+
     /// (lane ai28) Each awake enemy's PostTick's CSealCtrlAi::Tick head: the gate (m_aibit21 -- InitAiBrain's true, no
     /// writer clears it -- and the top state's CanScan: CAiSFlee and CAiSRescued no, CAiSAction by its m_84 -- not
     /// carried: refused --, any other and the empty stack's _unknown yes), then CSealCtrl::ScanTick on the controller's
-    /// carried look (`sim::scan`, held to lane S19's lines) from the body as its Tick left it: its quaternion, its head
+    /// carried look (`sim::scan`, held to lane S19's lines) from the body as the last frame left it (lane ai2: run at its Tick's head): its quaternion, its head
     /// (GetHeadParams: the head part through the node's matrix), the body's SetLookDir on its own CLook
     /// (`LookState::seal_set_look_dir`: CanHeadLook, CLook::SetLookDir), SetGoalDir(1) on the controller's goal, the
     /// draws on the game's stream, the shared side data_00650DD0. ai_slice0 is not carried: a look whose flags are 0
     /// (ScanTick then runs only on the slice's turn) refuses.
-    fn scan_ticks(&mut self, fl: &mut [Follower], pre_sleep: &[Option<bool>]) {
-        let Some(m) = self.mz.as_mut() else { return };
+    fn scan_tick(mz: &mut Option<client::mzanim::Mission>, dt: f32, x: &mut Follower, pre_sleep: &[Option<bool>]) {
+        let Some(m) = mz.as_mut() else { return };
         let Some(f) = m.free.as_mut() else { return };
         let Some(sk) = f.scan else { return };
-        let dt = if self.replay_dt { self.sn4_dt } else { 1.0f32 / 60.0 };
-        for x in fl.iter_mut().filter(|x| x.refused.is_none()) {
+        if x.refused.is_some() {
+            return;
+        }
+        {
             let i = x.idx;
-            let Some(Some(k)) = f.ctls.get_mut(i) else { continue };
+            let Some(Some(k)) = f.ctls.get_mut(i) else { return };
             let slept = pre_sleep.get(i).copied().flatten().unwrap_or(k.asleep || k.snoozing);
             if k.refused.is_some() || slept || k.look.is_none() || !x.play.player.body.alive {
-                continue;
+                return;
             }
             let r = (|| -> Result<sim::scan::Out, String> {
                 let top = k.stack.as_ref().ok_or("ScanTick's gate: the state stack not computed")?.kinds.first().copied();

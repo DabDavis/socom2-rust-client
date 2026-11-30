@@ -935,7 +935,10 @@ impl Scene {
             }
         }
         // lane ai8: what the followers' Ticks read of the player this frame
-        let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|n| n.matrix());
+        // (lane ai2) the body's node (`m_node->m_matrix`: what GetDuckStance's facing and the rush read), not the render
+        // tree's child -- which holds the load's unit matrix until the first tick poses it: frame 0's followers saw the
+        // player facing +z (SEAL 3's SetStanceDelayed asked prone at frame 0, crouch again at 1: an extra draw)
+        let row2 = self.world.as_ref().and_then(|w| w.tree.children.get(p.child)).map(|_| p.player.node_matrix());
         if let (Some(m), Some(r)) = (self.mz.as_mut(), row2)
             && let (Some(maps), Some(f)) = (m.aimaps.as_ref(), m.free.as_mut())
         {
@@ -1438,6 +1441,13 @@ impl Scene {
             let effects = self.mz.as_ref().filter(|m| m.free.is_some()).and_then(|m| m.camera_effects());
             let w = self.world.as_ref().unwrap();
             p.finish(w, &self.engine.assets, effects);
+        }
+        // (lane ai2) the scheduler's sound_post_tick (CSnd::PostTick, 11.0): the jukebox's tick, before RenderWorld
+        if !paused0
+            && let Some(m) = self.mz.as_mut()
+            && m.free.is_some()
+        {
+            m.jukebox_free_tick(dt);
         }
         // (lane rand1) CCoreState::Tick after RenderWorld: `if (running && !m_hud->PauseGame())` RandomizeOverlay -- a
         // draw a pixel of noise50.tif on the game's one stream, after the frame's scheduler and render (the wind's), before

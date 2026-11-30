@@ -1906,7 +1906,14 @@ impl Player {
         }
         out.m_alt = s.fall.m_alt;
         if !inp.ticks {
-            cx.draws.borrow_mut().take();
+            // (lane ai2) PreTick's draws taken from the record's values move the one stream by their count
+            if let Some(d) = cx.draws.borrow_mut().take()
+                && d.live.is_none()
+            {
+                for _ in 0..d.taken {
+                    self.rand.rand();
+                }
+            }
             // PostPreTick runs for every entity (CEntity::PrePostTickAll): m_258's bit 0 set
             self.m258 = true;
             out.e = self.snap();
@@ -2068,6 +2075,12 @@ impl Player {
             if let Some(d) = cx.draws.borrow_mut().take() {
                 if let Some(l) = d.live {
                     *rand = l;
+                } else {
+                    // (lane ai2) the record's PickVariant values (`--pad-rec`): each is a draw of the game's one stream
+                    // all the same -- the stream moved by their count (cb-die-1/corpseC frame 57: the player's `V 0 8`)
+                    for _ in 0..d.taken {
+                        rand.rand();
+                    }
                 }
                 if d.made != d.same || !d.queue.is_empty() {
                     out.draws_diff.get_or_insert(format!("{:?}, {} draws left", d.first_diff, d.queue.len()));

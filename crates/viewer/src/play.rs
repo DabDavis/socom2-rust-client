@@ -410,6 +410,18 @@ impl Play {
             let first = if self.split_pre {
                 match self.player.tick_first_pre(&st, &mut col, &mut self.vu0, &inp) {
                     Ok(sim::play::PreHalf::Pre(pm)) => {
+                        // (lane ai2) PreTick's draws kept now: the Tick half runs on a new Ctx (`resume_pre`), whose
+                        // `draws` start empty -- the live stream's PickVariant draws had been dropped with this one
+                        if let Some(d) = cx.draws.borrow_mut().take() {
+                            match d.live {
+                                Some(l) => self.player.rand = l,
+                                None => {
+                                    for _ in 0..d.taken {
+                                        self.player.rand.rand();
+                                    }
+                                }
+                            }
+                        }
                         self.parked_pre = Some((inp, state, Ok(pm), last));
                         return;
                     }

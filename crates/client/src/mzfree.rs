@@ -3810,9 +3810,18 @@ impl crate::mzanim::Mission {
             let r = std::cell::RefCell::new(&mut self.ps.rand);
             let mut cur: Option<(u64, u64, u64)> = None; // (the state at the AIs' start, the AI's slot start, draws then)
             let mut next = 0usize; // the sensing shares not yet passed
+            // (lane ai2) each seated AI's state draws, the last seated
+            let mut states: Vec<u64> = vec![0; ledger.as_ref().map_or(0, |l| l.len())];
+            let mut last: Option<usize> = None;
             let mut seat = |i: Option<usize>| {
                 let Some(l) = ledger.as_ref() else { return };
                 let mut rr = r.borrow_mut();
+                if let (Some(p), Some((_, _, d))) = (last, cur)
+                    && let Some(x) = states.get_mut(p)
+                {
+                    *x = rr.draws - d;
+                }
+                last = i;
                 let (s0, mut at) = match cur {
                     Some((s0, slot, d)) => (s0, slot + (rr.draws - d)),
                     None => (rr.state, 0),
@@ -3825,6 +3834,17 @@ impl crate::mzanim::Mission {
                 cur = Some((s0, at, rr.draws));
             };
             f.ai_tick(&mut self.z, self.aimaps.as_ref(), dt, sense, target, &mut || r.borrow_mut().next(), &mut seat);
+            drop(seat);
+            self.ai_slots = match (ledger.as_ref(), cur) {
+                (Some(l), Some((s0, _, _))) => {
+                    let mut acc = 0u64;
+                    Some((s0, l.iter().zip(&states).map(|(a, b)| {
+                        acc += a + b;
+                        acc
+                    }).collect()))
+                }
+                _ => None,
+            };
         }
     }
 
@@ -3975,6 +3995,35 @@ impl crate::mzanim::Mission {
         }
         self.ps.ref_pos = campos;
         Ok(())
+    }
+
+    /// (lane ai2) CSnd::PostTick's CSndJukebox::Tick (the scheduler's "sound_post_tick", 11.0: after the AIs, the walk and
+    /// the entities, before RenderWorld and the overlay's noise) on a run without a record's `[ms] Jb` lines: the jukebox
+    /// as CMission::Open's and OnMissionStart's Start leave it (playing, intensity 0, nothing current or queued), the
+    /// walk's music cues (zAnimSoundTick's CSndJukebox::Play) played first, the voices answered (the port's silent sound
+    /// server: a sound entry ends at the next tick), then the tick -- PlayRandom's draws on the game's one stream.
+    /// TickInFirefight's SetIntensity is not written (the intensity stays 0).
+    pub fn jukebox_free_tick(&mut self, dt: f32) {
+        let Some(f) = self.free.as_mut() else { return };
+        if self.jukebox.is_none() {
+            let Some(p) = self.playlists.clone() else { return };
+            let mut j = crate::jukebox::Jukebox::with_playlists(p);
+            j.stopped = false;
+            self.jukebox = Some(j);
+        }
+        let j = self.jukebox.as_mut().unwrap();
+        let rand = &mut self.ps.rand;
+        let mut draws = 0u32;
+        let mut draw = || Some(rand.next());
+        for (m, name) in std::mem::take(&mut self.cues) {
+            if let Err(e) = j.play(m, name, &mut draws, &mut draw) {
+                *f.refused.entry(format!("the jukebox's music cue: {e}")).or_default() += 1;
+            }
+        }
+        j.answer_voices();
+        if let Err(e) = j.tick(dt, &mut draw) {
+            *f.refused.entry(format!("the jukebox's tick: {e}")).or_default() += 1;
+        }
     }
 
     /// (lane rand1) Particle::Tick, the scheduler's "ParticleTick" task (zparticle.cpp, priority 0.2: the frame's FIRST
