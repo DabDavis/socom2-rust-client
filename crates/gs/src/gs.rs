@@ -411,6 +411,9 @@ pub struct Gs {
     pub stats: Stats,
     ctx: Option<Arc<DrawCtx>>,
     ctx_epoch: u32,
+    /// (lane r1) the contexts made, by what `setup` reads: the registers but the vertex ones (RGBAQ, ST, UV, FOG),
+    /// memory's watch epoch (the texture and CLUT blocks) and its frame-buffer watch (`fb_touched`)
+    ctx_cache: HashMap<([u64; 40], u32, u64), Arc<DrawCtx>>,
     ctx_serial: u64,
     tex_serial: u64,
     tcache: HashMap<TexKey, TexEntry>,
@@ -455,6 +458,7 @@ impl Gs {
             stats: Stats::default(),
             ctx: None,
             ctx_epoch: 0,
+            ctx_cache: HashMap::default(),
             ctx_serial: 0,
             tex_serial: 0,
             tcache: HashMap::default(),
@@ -470,6 +474,7 @@ impl Gs {
     fn dirty(&mut self) {
         self.ctx = None;
     }
+
 
     /// One register write (gs.c's gs_write).
     /// (lane r1) A native draw in the stream's place: PRIM written as the batch's GIF tag writes it (`prim`, when
@@ -1038,9 +1043,25 @@ impl Gs {
         {
             return c.clone();
         }
+        // (lane r1) a context made before from the same registers and memory: that one again (each kick's GIF tag
+        // writes PRIM, a select rewrites ALPHA_1 and TEX0, and a SEAL's parts alternate between a few: a new context
+        // each time cost the back end its per-context caches -- ~1,200 kicks a frame on M51 --play)
+        let mut key = self.regs.to_array();
+        key[3..7].fill(0);
+        let key = (key, self.mem.watch_epoch, self.mem.fb_watch_gen);
+        if let Some(c) = self.ctx_cache.get(&key) {
+            let c = c.clone();
+            self.ctx = Some(c.clone());
+            self.ctx_epoch = self.mem.watch_epoch;
+            return c;
+        }
         let c = Arc::new(self.setup());
         self.ctx = Some(c.clone());
         self.ctx_epoch = self.mem.watch_epoch;
+        if self.ctx_cache.len() >= 256 {
+            self.ctx_cache.clear();
+        }
+        self.ctx_cache.insert(key, c.clone());
         c
     }
 

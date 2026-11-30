@@ -310,8 +310,9 @@ struct GpuTex {
     /// made for: per texel [1 << 31 | x | y << 12 | shift << 22 | slot << 27, 0] for a texel out of source `slot`'s
     /// pixel, [0, byte address | sub << 24] for one out of memory (vmem)
     map_for: Vec<(usize, u64, [i32; 4])>,
-    /// what the last decode read: each source's draws, the texture's blocks' generations, the CLUT
-    last: Option<(Vec<(usize, u64)>, Vec<u32>, Vec<u32>)>,
+    /// what the last decode read: each source's draws, the texture's blocks' generations, the CLUT, and (lane r1)
+    /// a hash of the blocks' bytes
+    last: Option<(Vec<(usize, u64)>, Vec<u32>, Vec<u32>, u64)>,
 }
 
 #[repr(C)]
@@ -335,6 +336,7 @@ struct DecParams {
 }
 
 /// The texture a draw samples: decoded on the CPU, or on the GPU (its key in `gtex`).
+#[derive(Clone)]
 enum TexSrc {
     Cpu(Arc<Texture>),
     Gpu(u64),
@@ -423,6 +425,9 @@ pub struct GpuGs {
     /// (lane vujit3) moved whenever a buffer's dirtiness, drawn blocks or area move; per texture the buffers it meets
     epoch: u64,
     tex_hits: HashMap<(u32, u32, u32, u32, u32), (u64, Vec<usize>)>,
+    /// (lane r1) [`Self::texture_memo`]'s last answer: the context, memory's generation, the epoch
+    /// (held, so the pointer is never another context's)
+    tex_memo: HashMap<usize, (Arc<DrawCtx>, u64, u64, Vec<(usize, u64)>, Option<TexSrc>)>,
     area_version: u64,
     own_serial: u64,
     seen_fb_epoch: u64,
@@ -834,6 +839,7 @@ impl GpuGs {
             tex_hit: HashMap::default(),
             epoch: 0,
             tex_hits: HashMap::default(),
+            tex_memo: HashMap::default(),
             area_version: 0,
             own_serial: 1 << 48,
             seen_fb_epoch: 0,
@@ -2072,6 +2078,33 @@ impl GpuGs {
     /// The texture a draw samples: the CPU model's decode, unless the game drew into its blocks
     /// on the GPU and has not had it back -- then those buffers go into memory and it is decoded
     /// again from there.
+    /// (lane r1) [`Self::texture_for`], each context's last answer kept while it cannot have changed: the same
+    /// context (the GS's `Arc`, held: the same registers and watched memory, so no TEX0 and no CLUT load), memory's generation and the buffers' epoch
+    /// unmoved (so the same buffers met), and each buffer the texture meets drawn no further (its decode reads
+    /// their draws: M51's SEAL textures sit under the 256x256 target's dirty blocks). The SEALs' kicks spent
+    /// ~3 us each here (the decode's lookups, block generations and CLUT gathered again).
+    fn texture_memo(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &Arc<DrawCtx>) -> Option<TexSrc> {
+        let k = Arc::as_ptr(ctx) as usize;
+        if let Some((p, g, e, hits, r)) = self.tex_memo.get(&k)
+            && Arc::ptr_eq(p, ctx)
+            && *g == mem.mem_gen
+            && *e == self.epoch
+            && hits.iter().all(|&(j, d)| self.bufs[j].draws == d)
+        {
+            return r.clone();
+        }
+        let r = self.texture_for(mem, clut, ctx);
+        let t = &ctx.tex;
+        if let Some((_, h)) = self.tex_hits.get(&(t.tbp, t.tbw, t.psm, t.tw, t.th)).filter(|(e, _)| *e == self.epoch) {
+            let hits = h.iter().map(|&j| (j, self.bufs[j].draws)).collect();
+            if self.tex_memo.len() >= 256 {
+                self.tex_memo.clear();
+            }
+            self.tex_memo.insert(k, (ctx.clone(), mem.mem_gen, self.epoch, hits, r.clone()));
+        }
+        r
+    }
+
     fn texture_for(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &DrawCtx) -> Option<TexSrc> {
         let t = &ctx.tex;
         let key = (t.tbp, t.tbw, t.psm, t.tw, t.th);
@@ -2415,9 +2448,29 @@ impl GpuGs {
         let e = &self.gtex[t];
         if e.last
             .as_ref()
-            .is_some_and(|(ld, lg, lc)| *ld == draws && *lg == gens && *lc == cl)
+            .is_some_and(|(ld, lg, lc, _)| *ld == draws && *lg == gens && *lc == cl)
         {
             return Some(e.serial);
+        }
+        // (lane r1) the blocks written again with the same bytes (the world buffer's chain is sent every frame): the
+        // decode on the GPU stands -- no decode, and no flush before one
+        let hash = {
+            use std::hash::Hasher;
+            let mut h = gs::fx::FxHasher::default();
+            for &k in &blocks {
+                let o = (k as usize & (gs::mem::NBLOCKS - 1)) * 256;
+                h.write(&mem.bytes[o..o + 256]);
+            }
+            h.finish()
+        };
+        let same = e.last.as_ref().is_some_and(|(ld, _, lc, _)| *ld == draws && *lc == cl);
+        if same
+            && let Some((_, _, _, lh)) = &e.last
+            && *lh == hash
+        {
+            let serial = e.serial;
+            self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash));
+            return Some(serial);
         }
         let serial = e.serial;
         self.flush();
@@ -2452,7 +2505,7 @@ impl GpuGs {
             p.end(&mut enc, ts);
         }
         self.queue.submit([enc.finish()]);
-        self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl));
+        self.gtex.get_mut(t).unwrap().last = Some((draws, gens, cl, hash));
         if verify() {
             self.verify_texture(mem, clut, t, src);
         }
@@ -2493,7 +2546,7 @@ impl GpuGs {
             self.writeback_overlapping(mem, zi, c.zmsk);
         }
         self.merge(mem);
-        let tex = if c.tme { self.texture_for(mem, clut, c) } else { None };
+        let tex = if c.tme { self.texture_memo(mem, clut, ctx) } else { None };
         self.merge(mem);
         let tkey = tex.map(|t| match t {
             TexSrc::Cpu(t) => self.texture_group(&t),
@@ -2619,7 +2672,7 @@ impl GpuGs {
             self.writeback_overlapping(mem, zi, c.zmsk);
         }
         self.merge(mem);
-        let tex = if c.tme { self.texture_for(mem, clut, c) } else { None };
+        let tex = if c.tme { self.texture_memo(mem, clut, ctx) } else { None };
         self.merge(mem);
         let tkey = tex.map(|t| match t {
             TexSrc::Cpu(t) => self.texture_group(&t),

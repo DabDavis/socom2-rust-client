@@ -204,6 +204,8 @@ pub fn pa4(x: i32, y: i32, bp: u32, bw: u32) -> u32 {
 pub struct LocalMem {
     pub bytes: Vec<u8>,
     pub blkgen: Vec<u32>,
+    /// (lane r1) moved with every block's generation: nothing in memory changed while it stands
+    pub mem_gen: u64,
     /// bumped whenever a write lands in a block a cached texture or CLUT read ([`LocalMem::watch`])
     pub watch_epoch: u32,
     watched: Vec<bool>,
@@ -233,6 +235,7 @@ impl LocalMem {
         LocalMem {
             bytes: vec![0; MEM_SIZE],
             blkgen: vec![0; NBLOCKS],
+            mem_gen: 0,
             watch_epoch: 0,
             watched: vec![false; NBLOCKS],
             drawing: false,
@@ -258,6 +261,7 @@ impl LocalMem {
     pub fn touch(&mut self, block: u32) {
         let b = (block as usize) & (NBLOCKS - 1);
         self.blkgen[b] = self.blkgen[b].wrapping_add(1);
+        self.mem_gen += 1;
         if self.watched[b] {
             self.watch_epoch = self.watch_epoch.wrapping_add(1);
         }
@@ -293,6 +297,7 @@ impl LocalMem {
         for g in self.blkgen.iter_mut() {
             *g = g.wrapping_add(1);
         }
+        self.mem_gen += 1;
         for g in self.trx_gen.iter_mut() {
             *g = g.wrapping_add(1);
         }
@@ -473,6 +478,7 @@ impl LocalMem {
         }
         let b = (block as usize) & (NBLOCKS - 1);
         self.blkgen[b] = self.blkgen[b].wrapping_add(n);
+        self.mem_gen += 1;
         if self.watched[b] {
             self.watch_epoch = self.watch_epoch.wrapping_add(n);
         }
