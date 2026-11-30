@@ -3,6 +3,8 @@
 //!
 //! - [`quat`]: the `CQuat` operations the remote SEAL needs (zmath_main.cpp), single precision as the port's.
 //! - [`remote`]: the remote SEAL -- `IncrementalUpdateRemoteSeal`'s targets and `CRemoteCtrl::PreTick`'s ease.
+//! - [`hit`]: the Hit message on the local victim -- its damage, health and death.
 
+pub mod hit;
 pub mod quat;
 pub mod remote;
