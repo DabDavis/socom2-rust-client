@@ -503,6 +503,8 @@ pub struct GpuGs {
     /// buffers by key (kept for the run, as the sender assumes), this flush's per-draw quadwords
     nlayout: wgpu::PipelineLayout,
     nobj_layout: wgpu::BindGroupLayout,
+    /// (lane nmerge) runs of native draws merged into indirect multi-draws (the adapter has the features)
+    merge_draws: bool,
     npipes: HashMap<PipeKey, wgpu::RenderPipeline>,
     nvb: HashMap<u64, wgpu::Buffer>,
     nobj: Vec<[u32; 4]>,
@@ -544,6 +546,11 @@ impl GpuGs {
         if !adapter.features().contains(need) {
             return Err(format!("{} lacks {:?}", info.name, need - adapter.features()));
         }
+        // (lane nmerge) indirect draws with a first instance (each merged draw's quadwords): where the adapter has
+        // them, runs of native draws go as one multi-draw each
+        let merge_draws = adapter.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            && adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        let need = if merge_draws { need | wgpu::Features::INDIRECT_FIRST_INSTANCE } else { need };
         // (lane gpuperf) SOCOM_GPU_PROF=1: timestamps (prof.rs), when the adapter has them
         let profile = prof::wanted() && adapter.features().contains(prof::FEATURES);
         if prof::wanted() && !profile {
@@ -789,8 +796,8 @@ impl GpuGs {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
                     min_binding_size: wgpu::BufferSize::new(NATIVE_OBJ_STRIDE),
                 },
                 count: None,
@@ -804,6 +811,7 @@ impl GpuGs {
         let mut me = GpuGs {
             nlayout,
             nobj_layout,
+            merge_draws,
             npipes: HashMap::default(),
             nvb: HashMap::default(),
             nobj: Vec::new(),
@@ -3223,7 +3231,7 @@ impl GpuGs {
             let nb = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("native obj"),
                 size: (self.nobj.len() * 16) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.queue.write_buffer(&nb, 0, bytemuck::cast_slice(&self.nobj));
@@ -3232,13 +3240,55 @@ impl GpuGs {
                 layout: &self.nobj_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &nb,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(NATIVE_OBJ_STRIDE),
-                    }),
+                    resource: nb.as_entire_binding(),
                 }],
             })
+        });
+        // (lane nmerge) runs of consecutive native draws that share everything but their quadwords (the same
+        // targets, pipeline, texture, context bytes, vertex source and indexed-ness): one indirect multi-draw each,
+        // each draw's quadwords by its instance index. `runs[i]` the run starting at batch i: (its length, its
+        // first indirect argument's byte offset)
+        let mut runs: Vec<Option<(usize, u64)>> = vec![None; self.batches.len()];
+        let mut ind: Vec<u32> = vec![];
+        if self.merge_draws {
+            let same = |a: &Batch, b: &Batch| {
+                a.color == b.color
+                    && a.depth == b.depth
+                    && a.pipe == b.pipe
+                    && a.tex == b.tex
+                    && matches!((a.native, b.native), (Some((ka, _, ba)), Some((kb, _, bb))) if ka == 0 && kb == 0 && ba.is_some() == bb.is_some())
+                    && bytemuck::bytes_of(&self.uniforms[a.uniform as usize]) == bytemuck::bytes_of(&self.uniforms[b.uniform as usize])
+            };
+            let mut i = 0;
+            while i < self.batches.len() {
+                let mut j = i + 1;
+                while j < self.batches.len() && same(&self.batches[i], &self.batches[j]) {
+                    j += 1;
+                }
+                if j - i > 1 {
+                    runs[i] = Some((j - i, (ind.len() * 4) as u64));
+                    for b in &self.batches[i..j] {
+                        let (_, oi, base) = b.native.unwrap();
+                        match base {
+                            // DrawIndexedIndirectArgs: index count, instances, first index, base vertex, first instance
+                            Some(bv) => ind.extend([b.count, 1, b.first, bv as u32, oi]),
+                            // DrawIndirectArgs: vertex count, instances, first vertex, first instance
+                            None => ind.extend([b.count, 1, b.first, oi]),
+                        }
+                    }
+                }
+                i = j;
+            }
+        }
+        let ind_buf = (!ind.is_empty()).then(|| {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("native indirect"),
+                size: (ind.len() * 4) as u64,
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytemuck::cast_slice(&ind));
+            b
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut i = 0;
@@ -3290,14 +3340,28 @@ impl GpuGs {
                     // (lane r1) a native draw: its pipeline, per-draw quadwords and vertex buffer; the kicks' after
                     Some((key, oi, base)) => {
                         pass.set_pipeline(&self.npipes[&b.pipe]);
-                        pass.set_bind_group(2, nobj_group.as_ref().unwrap(), &[(oi as u64 * NATIVE_OBJ_STRIDE) as u32]);
+                        pass.set_bind_group(2, nobj_group.as_ref().unwrap(), &[]);
                         pass.set_vertex_buffer(0, if key == 0 { dyn_vb.as_ref().unwrap().slice(..) } else { self.nvb[&key].slice(..) });
-                        match base {
-                            Some(bv) => {
-                                pass.set_index_buffer(ib.as_ref().unwrap().slice(..), wgpu::IndexFormat::Uint32);
-                                pass.draw_indexed(b.first..b.first + b.count, bv, 0..1);
+                        if base.is_some() {
+                            pass.set_index_buffer(ib.as_ref().unwrap().slice(..), wgpu::IndexFormat::Uint32);
+                        }
+                        match (runs[i], base) {
+                            // (lane nmerge) a run: one call, and the batches after its first skipped
+                            (Some((n, at)), Some(_)) => {
+                                if self.prof.is_some() {
+                                    prof::cpu("merged native draw runs", 0.0);
+                                }
+                                pass.multi_draw_indexed_indirect(ind_buf.as_ref().unwrap(), at, n as u32);
+                                self.stats.batches += n as u64 - 1;
+                                i += n - 1;
                             }
-                            None => pass.draw(b.first..b.first + b.count, 0..1),
+                            (Some((n, at)), None) => {
+                                pass.multi_draw_indirect(ind_buf.as_ref().unwrap(), at, n as u32);
+                                self.stats.batches += n as u64 - 1;
+                                i += n - 1;
+                            }
+                            (None, Some(bv)) => pass.draw_indexed(b.first..b.first + b.count, bv, oi..oi + 1),
+                            (None, None) => pass.draw(b.first..b.first + b.count, oi..oi + 1),
                         }
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }

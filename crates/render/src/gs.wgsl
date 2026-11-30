@@ -241,7 +241,10 @@ fn fs_zinit(i: ZOut) -> @builtin(frag_depth) f32 {
 struct NObj {
     q: array<vec4<u32>, 64>,
 };
-@group(2) @binding(0) var<uniform> nobj: NObj;
+// (lane nmerge) every native draw's quadwords in one storage array, a draw's by its instance index (so draws that
+// share everything else are issued as one indirect multi-draw)
+@group(2) @binding(0) var<storage, read> nobjs: array<NObj>;
+var<private> OI: u32;
 
 struct NIn {
     @location(0) p: vec4<u32>,
@@ -264,13 +267,14 @@ fn mul_rtz(a: f32, b: f32) -> f32 {
 }
 
 fn qf(i: u32) -> vec4<f32> {
-    return bitcast<vec4<f32>>(nobj.q[i]);
+    return bitcast<vec4<f32>>(nobjs[OI].q[i]);
 }
 
 @vertex
-fn vs_native(i: NIn) -> VOut {
+fn vs_native(i: NIn, @builtin(instance_index) ii: u32) -> VOut {
+    OI = ii;
     var o: VOut;
-    let info = nobj.q[17];
+    let info = nobjs[OI].q[17];
     let tags = info.x;
     let p = bitcast<vec4<f32>>(i.p);
     let u = bitcast<vec4<f32>>(i.u);
@@ -287,7 +291,7 @@ fn vs_native(i: NIn) -> VOut {
     // the projected STQ: the CPU's (VU1's arithmetic), a detail layer's scales applied in order as VU1 scales it
     // in place (qw 51.yzw, 0: none), each product rounded toward zero as VU1's
     var st = bitcast<vec4<f32>>(i.p0).xyz;
-    let sc = nobj.q[51];
+    let sc = nobjs[OI].q[51];
     for (var k = 1u; k < 4u; k = k + 1u) {
         if sc[k] != 0u {
             let f = bitcast<f32>(sc[k]);
@@ -336,7 +340,7 @@ fn vs_native(i: NIn) -> VOut {
         fog = t * clamp((dd.x + dd.y) + dd.z, 0.0, 1.0);
     }
     // a specular or shadow map's draw (qw 51.x 3): its STQ and colour computed on the CPU, as given
-    if nobj.q[51].x == 3u {
+    if nobjs[OI].q[51].x == 3u {
         st = u.xyz;
         col = vcol;
     }
@@ -351,7 +355,7 @@ fn vs_native(i: NIn) -> VOut {
     o.uvq = vec3<f32>(st.x * f32(1u << ctx.tw), st.y * f32(1u << ctx.th), st.z);
     // the GS's own place, as a kick's vertex (emit: (x - ofx) / 16 + 0.5); the clip path's polygons are clipped
     // on the CPU first (client::native::vertex::gpu_clip), so every vertex here is in front and in range
-    let ofs = nobj.q[50];
+    let ofs = nobjs[OI].q[50];
     let px = vec2<f32>((x12 - f32(ofs.x)) / 16.0 + 0.5, (y12 - f32(ofs.y)) / 16.0 + 0.5);
     let ndc = px / ctx.size * 2.0 - 1.0;
     o.pos = vec4<f32>(ndc.x, -ndc.y, 0.5, 1.0);
