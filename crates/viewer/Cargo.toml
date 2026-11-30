@@ -10,6 +10,8 @@ publish.workspace = true
 # (lane vu1final) the VU interpreter (vu's oracle) for the live checks: VU_NATIVE_CHECK=1,
 # VU_NATIVE_HANDLERS=1, VU_NATIVE=0, VU1_SPEC, VU1_DUMP. Off in the product.
 oracle = ["client/oracle"]
+# (lane snd5) the sound to the audio device (VIEW_SOUND=play): crates/snd's cpal output
+sound = ["snd/output"]
 
 [dependencies]
 iso.workspace = true
@@ -20,6 +22,7 @@ gs.workspace = true
 render.workspace = true
 client.workspace = true
 ui = { path = "../ui" }
+snd = { path = "../snd" }
 sim = { path = "../sim" }
 texmgr.workspace = true
 wgpu = "30.0.1"

@@ -1980,6 +1980,7 @@ name = "snd"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "gamez",
  "iso",
 ]
 
@@ -2188,6 +2189,7 @@ dependencies = [
  "oracle",
  "pkt",
  "png",
+ "snd",
  "texmgr",
 ]
 
@@ -2229,6 +2231,7 @@ dependencies = [
  "pollster",
  "render",
  "sim",
+ "snd",
  "texmgr",
  "ui",
  "wgpu",

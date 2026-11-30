@@ -824,6 +824,7 @@ impl Game {
         self.streaming_active = true;
         self.max_vags = 6;
         self.init_streaming(6);
+        self.headset_init_stream();
     }
 
     /// `snd_InitVAGStreamingEx(n, 0xB000, 0, 1)`: its answer is `gStreamingInited` (not sent again
@@ -858,7 +859,8 @@ impl Game {
         self.reverb_depth = 0;
     }
 
-    /// `CSnd::UnloadAllSounds`: every voice stopped, every bank unloaded, every sound deleted.
+    /// `CSnd::UnloadAllSounds`: every voice stopped, every loaded bank unloaded, every sound
+    /// deleted, the XREFs resolved.
     pub fn unload_all(&mut self) {
         self.stop_all_sounds();
         for i in 0..self.banks.len() {
@@ -870,7 +872,49 @@ impl Game {
         self.banks.clear();
         self.sounds.clear();
         self.list.clear();
+        self.send(8, &[]);
         self.cur_bank = 0;
+        self.cur_id = 0;
+        self.ilist.clear();
+        self.pool.clear();
+        self.insts.clear();
+        self.mission = None;
+    }
+
+    /// A mission's sounds loaded (func_00344450, CMission::Open's): the interface's, the music's
+    /// and the radio's, the mission's own five files, then a multiplayer map's shared sounds or a
+    /// campaign mission's headquarters', ABLE's and its teams' by the mission's number.
+    pub fn mission_sounds(&mut self, db: &str) {
+        let mp = db.as_bytes().get(1) == Some(&b'p');
+        for b in ["HUDUI", "SMUS", "TCM_ECHO"] {
+            self.load_sounds(b, b);
+        }
+        for suf in ["vc", "fx", "am", "svo", "smu"] {
+            self.load_sounds(db, &format!("{db}_{suf}"));
+        }
+        let groups: &[&str] = if mp {
+            &["MULTI", "HOSTAGE"]
+        } else {
+            let n: i32 = db.get(1..).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|x| x.parse().ok()).unwrap_or(0);
+            match n {
+                51 => &["HQ", "ABLE", "BRAVO_SEAL", "ALBANIAN"],
+                52 | 53 => &["HQ", "ABLE", "BRAVO_SAS", "ALBANIAN"],
+                61..=63 => &["HQ", "ABLE", "BRAVO_SEAL", "BRAZILIAN", "HOSTAGE"],
+                71..=73 => &["HQ", "ABLE", "BRAVO_SEAL", "ALGERIAN", "HOSTAGE"],
+                81 | 83 => &["HQ", "ABLE", "BRAVO_SPET", "RUSSIAN"],
+                82 => &["HQ", "ABLE", "BRAVO_SPET", "RUSSIAN", "HOSTAGE"],
+                _ => &["HQ", "ABLE"],
+            }
+        };
+        for b in groups {
+            self.load_sounds(b, b);
+        }
+    }
+
+    /// The headset's `InitStream` (CSnd::Open's, offline: DoExternCall(headset, 0, 61440, 1024,
+    /// 22050, 16, 0) as the port's trace shows it).
+    pub fn headset_init_stream(&mut self) {
+        self.send(76, &[0x12C4_E67A, 0, 61440, 1024, 22050, 16, 0]);
     }
 
     // ---- the group fade -----------------------------------------------------------------------

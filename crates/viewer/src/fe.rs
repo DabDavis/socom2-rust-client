@@ -27,6 +27,8 @@ pub struct FrontEnd {
     pub outcome: Outcome,
     /// Seconds run.
     pub t: f32,
+    /// (lane snd5) The sound (`VIEW_SOUND=play` / `VIEW_SOUND_WAV=path`): the menus' own calls mixed.
+    pub audio: Option<crate::sound::Audio>,
 }
 
 impl FrontEnd {
@@ -53,6 +55,12 @@ impl FrontEnd {
         // (lane ai31) FE_EXIT=1: the stats screen's front end (CExitState::Init's archives, anims and table)
         let mut fe = if exit { Frontend::exit_from_disc(&open) } else { Frontend::from_disc(&open) }.ok_or("the front end's data")?;
         setup(&mut fe);
+        // (lane snd5) the start-up's sound (CSnd::Init, the tuners, CMenuState::Init's banks) before
+        // the first screen
+        let audio = crate::sound::Audio::from_env(iso);
+        if let Some(a) = &audio {
+            fe.s.sound = a.sounds(iso).map(Box::new);
+        }
         let mut s = FrontEnd {
             fe,
             front,
@@ -61,6 +69,7 @@ impl FrontEnd {
             prev: [false; 16],
             outcome: Outcome::Continue,
             t: 0.0,
+            audio,
         };
         // CMenuState::Init's frame: the screen loaded and its scripts ticked in the same frame,
         // nothing drawn and no swap (CGame::Tick runs the queued switch's Init, not the state's
@@ -68,6 +77,9 @@ impl FrontEnd {
         s.fe.load(start.as_bytes());
         s.fe.render();
         s.outcome = s.fe.tick(1.0 / 60.0, &[0; 16]);
+        if let Some(a) = &mut s.audio {
+            a.advance(1.0 / 60.0);
+        }
         Ok(s)
     }
 
@@ -85,6 +97,13 @@ impl FrontEnd {
         self.prev = down;
         if matches!(self.outcome, Outcome::Continue) {
             self.outcome = self.fe.tick(dt, &st);
+            // (lane snd5) DEPLOY: the mission's start (the load state's and CMission::Open's sound)
+            if let (Outcome::Deploy { mission: Some(db), .. }, Some(snd)) = (&self.outcome, &mut self.fe.s.sound) {
+                snd.mission_start(&String::from_utf8_lossy(db).to_ascii_lowercase());
+            }
+        }
+        if let Some(a) = &mut self.audio {
+            a.advance(dt);
         }
         self.t += dt;
         self.draw();

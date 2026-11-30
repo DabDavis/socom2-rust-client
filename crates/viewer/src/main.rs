@@ -58,6 +58,7 @@ mod pad;
 mod diverge;
 mod padrec;
 mod play;
+mod sound;
 mod tlist;
 mod world;
 

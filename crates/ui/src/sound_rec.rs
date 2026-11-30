@@ -20,6 +20,8 @@ pub struct Run {
     pub calls: usize,
     pub equal: usize,
     pub samples: Vec<i16>,
+    /// The mission's start: the port's calls, ours, how many lead equal.
+    pub mission: (usize, usize, usize),
 }
 
 /// The port's `[snd]` calls, each with the record frame it falls in (the next `[fe] F` line's).
@@ -59,7 +61,7 @@ fn set_field(r: &mut Rec, f: u32) {
 }
 
 /// The front end replayed over the record `log` with its sound (see the module's doc).
-pub fn run(log: &str, open: &dyn Fn() -> Option<gamez::files::Files>) -> Run {
+pub fn run(log: &str, mission_trace: Option<&str>, open: &dyn Fn() -> Option<gamez::files::Files>) -> Run {
     let frames = crate::fe::record::parse(log);
     // the game's disc reads while streaming is on (util_sonyio's StreamSafeCdRead 56 and the
     // idle test 54) go through 989SND but are not sound: counted, not compared
@@ -109,8 +111,34 @@ pub fn run(log: &str, open: &dyn Fn() -> Option<gamez::files::Files>) -> Run {
             break;
         }
     }
+    // the mission's start (after DEPLOY): against the port's calls from the record's last field up
+    // to CSnd::Open's headset stream (54/56 left out)
+    let mut mission = (0usize, 0usize, 0usize, None);
+    if let (Some(t), Some(crate::fe::Outcome::Deploy { mission: Some(db), .. })) = (mission_trace, fe.outcome.clone()) {
+        let s = fe.s.sound.as_mut().unwrap();
+        let from = s.game.log.len();
+        s.game.field = u32::MAX;
+        s.mission_start(&String::from_utf8_lossy(&db).to_ascii_lowercase());
+        let ours: Vec<Rec> = s.game.log[from..].to_vec();
+        let end_field = frames.get(last).map_or(0, |f| f.field);
+        let mut port: Vec<Rec> = vec![];
+        for r in snd::trace::parse(t).expect("[snd] lines") {
+            if r.field() <= end_field || matches!(r, Rec::Mix { .. } | Rec::Cmd { no: 54 | 56, .. }) {
+                continue;
+            }
+            let stop = matches!(&r, Rec::Cmd { no: 76, words, .. } if words.get(1) == Some(&0));
+            port.push(r);
+            if stop {
+                break;
+            }
+        }
+        let kk = |r: &Rec| (snd::game::key(r).map(|(_, n, w)| (n, w)), snd::game::result(r));
+        let eq = port.iter().zip(&ours).take_while(|(a, b)| kk(a) == kk(b)).count();
+        let first = (eq < port.len().max(ours.len())).then(|| (port.get(eq).cloned(), ours.get(eq).cloned()));
+        mission = (port.len(), ours.len(), eq, first);
+    }
     let snd = fe.s.sound.take().unwrap();
-    let ours: Vec<(usize, Rec)> = snd.game.log.iter().map(|r| (r.field() as usize, r.clone())).collect();
+    let ours: Vec<(usize, Rec)> = snd.game.log.iter().filter(|r| r.field() != u32::MAX).map(|r| (r.field() as usize, r.clone())).collect();
     let mut text = String::new();
     use std::fmt::Write;
     // compared by frame: (frame, key, result)
@@ -153,6 +181,12 @@ pub fn run(log: &str, open: &dyn Fn() -> Option<gamez::files::Files>) -> Run {
             kinds.entry(no).or_default().1 += 1;
         }
     }
+    if mission.0 > 0 {
+        let _ = writeln!(text, "the mission's start: {} port calls, {} ours, {} lead equal (command, words, result)", mission.0, mission.1, mission.2);
+        if let Some((p, o)) = &mission.3 {
+            let _ = writeln!(text, "  first difference: port {p:?}\n                    rust {o:?}");
+        }
+    }
     let _ = writeln!(text, "by command (port/rust): {}", kinds.iter().map(|(k, (p, o))| format!("{k}:{p}/{o}")).collect::<Vec<_>>().join(" "));
     if !snd.game.refused.is_empty() || snd.refused > 0 {
         let _ = writeln!(text, "refused: {:?}, SOUND commands {}", snd.game.refused, snd.refused);
@@ -182,5 +216,5 @@ pub fn run(log: &str, open: &dyn Fn() -> Option<gamez::files::Files>) -> Run {
     }
     let mut fresh = snd::Server::new(open().unwrap().disc);
     let out = snd::replay(&mut fresh, &recs).expect("989SND.IRX's tables");
-    Run { text, port_calls: port.len(), calls: ours.len(), equal, samples: out.samples }
+    Run { text, port_calls: port.len(), calls: ours.len(), equal, samples: out.samples, mission: (mission.0, mission.1, mission.2) }
 }

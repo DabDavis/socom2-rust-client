@@ -124,6 +124,20 @@ impl Sounds {
         }
     }
 
+    /// The mission's start as the port's sim_combat_shoot makes it after DEPLOY: the load state's
+    /// UnloadAllSounds, then CMission::Open's CSnd::Close, UnloadAllSounds and the mission's sounds
+    /// (func_00344450), then CSnd::Open (six stream voices, the headset's stream).
+    pub fn mission_start(&mut self, db: &str) {
+        self.game.unload_all();
+        self.game.close();
+        self.game.unload_all();
+        self.game.mission_sounds(db);
+        self.count_sound = None;
+        self.selection = None;
+        self.refs.clear();
+        self.game.open();
+    }
+
     /// UISwitchMenu's PREVIOUS_SCREEN: the back sound.
     pub fn back(&mut self) {
         let b = self.back.clone();

@@ -18,7 +18,8 @@ fn main() {
     let dir = &a[1];
     let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1)).cloned();
     let log = std::fs::read_to_string(format!("{dir}/fe.log")).expect("fe.log");
-    let r = ui::sound_rec::run(&log, &|| oracle::disc().map(gamez::files::Files::new));
+    let mission = std::fs::read_to_string(format!("{dir}/snd.trace")).ok();
+    let r = ui::sound_rec::run(&log, mission.as_deref(), &|| oracle::disc().map(gamez::files::Files::new));
     print!("{}", r.text);
     if let Some(out) = opt("--wav") {
         write_wav(&out, &r.samples);
