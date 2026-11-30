@@ -20,6 +20,7 @@ pub mod crypt;
 pub mod dme;
 pub mod p2p;
 pub mod record;
+pub mod recv;
 pub mod rt;
 pub mod schema;
 pub mod send;
