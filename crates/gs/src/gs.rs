@@ -370,6 +370,9 @@ pub struct NativeDraw {
     pub verts: Option<Arc<Vec<u32>>>,
     pub tris: u32,
     pub obj: Arc<Vec<[u32; 4]>>,
+    /// (lane gskick) `verts` one record a vertex and these its triangles (three indices each, `tris` of them);
+    /// None: `verts` three records a triangle
+    pub idx: Option<Arc<Vec<u32>>>,
 }
 /// (lane r1) What a native draw reaches: the context its triangles draw with, the draw, local memory, the CLUT.
 pub type NativeHook = Box<dyn FnMut(&Arc<DrawCtx>, &NativeDraw, &mut LocalMem, &Clut)>;

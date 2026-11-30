@@ -764,7 +764,7 @@ impl VifHost for ToGs<'_> {
                             items.push(Item::Kick(mem_kick(423)));
                             let w = &draws[k].0[(first as usize * 3 * nv::VERT_WORDS)..((first + n) as usize * 3 * nv::VERT_WORDS)];
                             let ob = if k == 0 { obj0.clone() } else { nv::with_pass(&obj0, &passes[k - 1].1, 1) };
-                            items.push(Item::Draw(prim_of(b.gif0), gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(w.to_vec())), tris: n, obj: std::sync::Arc::new(ob) }));
+                            items.push(Item::Draw(prim_of(b.gif0), gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(w.to_vec())), tris: n, obj: std::sync::Arc::new(ob), idx: None }));
                         }
                     }
                     // a pass none of whose polygons drew still kicks its select (per polygon left by the clip)
@@ -777,7 +777,7 @@ impl VifHost for ToGs<'_> {
                 items.extend(state.into_iter().map(Item::Kick));
                 let draw = |words: &Vec<u32>, tris: u32, obj: Vec<[u32; 4]>| {
                     (tris > 0).then(|| {
-                        let d = gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(words.clone())), tris, obj: std::sync::Arc::new(obj) };
+                        let d = gs::gs::NativeDraw { key: 0, verts: Some(std::sync::Arc::new(words.clone())), tris, obj: std::sync::Arc::new(obj), idx: None };
                         Item::Draw(prim_of(b.gif0), d)
                     })
                 };
@@ -811,21 +811,34 @@ impl VifHost for ToGs<'_> {
                 } else {
                     b.gif
                 };
+                // one record a vertex, each draw its drawn triangles' indices (the back-face test and 39.w on the CPU;
+                // the shader's flag test then passes every one)
                 let back = list.iter().any(|c| c[0] & 0xFFFF == 6);
-                let words = std::sync::Arc::new(nv::gpu_words(&b, &o, back, None));
-                let tris = b.tris.len() as u32;
-                let draw = |words: &std::sync::Arc<Vec<u32>>, obj: Vec<[u32; 4]>| {
-                    Item::Draw(prim_of(gif), gs::gs::NativeDraw { key: 0, verts: Some(words.clone()), tris, obj: std::sync::Arc::new(obj) })
+                let (words, flags) = nv::gpu_vertices(&b, &o, back, None);
+                let words = std::sync::Arc::new(words);
+                let mut idx_for: Vec<(u32, std::sync::Arc<Vec<u32>>)> = vec![];
+                let mut indices = |all: u32| {
+                    let a = all & 0xFFFF;
+                    if let Some((_, v)) = idx_for.iter().find(|x| x.0 == a) {
+                        return v.clone();
+                    }
+                    let v = std::sync::Arc::new(nv::drawn_indices(&b, &flags, a));
+                    idx_for.push((a, v.clone()));
+                    v
                 };
-                items.push(draw(&words, obj.clone()));
+                let draw = |words: &std::sync::Arc<Vec<u32>>, idx: std::sync::Arc<Vec<u32>>, obj: Vec<[u32; 4]>| {
+                    let tris = (idx.len() / 3) as u32;
+                    (tris > 0).then(|| Item::Draw(prim_of(gif), gs::gs::NativeDraw { key: 0, verts: Some(words.clone()), tris, obj: std::sync::Arc::new(obj), idx: Some(idx) }))
+                };
+                items.extend(draw(&words, indices(o.all), obj.clone()));
                 for (sels, p, all) in &passes {
                     items.extend(sels.iter().map(|&s| Item::Kick(mem_kick(s))));
                     if let nv::PassDraw::Map(t, data) = p {
                         // a specular or shadow map: its STQ and colour from the CPU (mode 3)
-                        let w = std::sync::Arc::new(nv::gpu_words(&b, &o, back, Some((*t, &nv::map_data(data)))));
-                        items.push(draw(&w, nv::with_pass(&obj, p, *all)));
+                        let w = std::sync::Arc::new(nv::gpu_vertices(&b, &o, back, Some((*t, &nv::map_data(data)))).0);
+                        items.extend(draw(&w, indices(*all), nv::with_pass(&obj, p, *all)));
                     } else {
-                        items.push(draw(&words, nv::with_pass(&obj, p, *all)));
+                        items.extend(draw(&words, indices(*all), nv::with_pass(&obj, p, *all)));
                     }
                 }
             }

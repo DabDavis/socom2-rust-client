@@ -396,8 +396,9 @@ struct Batch {
     pipe: PipeKey,
     first: u32,
     count: u32,
-    /// (lane r1) a native draw: its vertex buffer's key and its per-draw quadwords' index
-    native: Option<(u64, u32)>,
+    /// (lane r1) a native draw: its vertex buffer's key and its per-draw quadwords' index; (lane gskick) indexed:
+    /// the base vertex (`first`/`count` then index the flush's index buffer)
+    native: Option<(u64, u32, Option<i32>)>,
 }
 
 struct TexEntry {
@@ -507,6 +508,9 @@ pub struct GpuGs {
     nobj: Vec<[u32; 4]>,
     /// (lane r1) this flush's dynamic native vertices (key 0: the clip path's polygons, made each frame)
     ndyn: Vec<u32>,
+    /// (lane gskick) the flush's native indices, and the last vertex words put in `ndyn` (where)
+    nidx: Vec<u32>,
+    ndyn_last: Option<(Arc<Vec<u32>>, u32)>,
     pub native_stats: (u64, u64),
     wb: Wb,
 }
@@ -804,6 +808,8 @@ impl GpuGs {
             nvb: HashMap::default(),
             nobj: Vec::new(),
             ndyn: Vec::new(),
+            nidx: Vec::new(),
+            ndyn_last: None,
             native_stats: (0, 0),
             prof: profile.then(|| prof::Prof::new(&device, &queue)),
             vmem: device.create_buffer(&wgpu::BufferDescriptor {
@@ -2823,10 +2829,29 @@ impl GpuGs {
             return;
         }
         self.mark_drawn(ci, zi, zwrite, r);
+        // (lane gskick) the vertex words once a flush however many draws share them (a batch's main draw and its
+        // passes), and an indexed draw's indices into the flush's index buffer
+        let mut base = None;
         let first = if dynamic {
-            let f = (self.ndyn.len() / NATIVE_VERT_WORDS) as u32;
-            self.ndyn.extend(d.verts.as_ref().unwrap().iter());
-            f
+            let v = d.verts.as_ref().unwrap();
+            let at = match &self.ndyn_last {
+                Some((l, at)) if Arc::ptr_eq(l, v) => *at,
+                _ => {
+                    let f = (self.ndyn.len() / NATIVE_VERT_WORDS) as u32;
+                    self.ndyn.extend(v.iter());
+                    self.ndyn_last = Some((v.clone(), f));
+                    f
+                }
+            };
+            match &d.idx {
+                Some(ix) => {
+                    base = Some(at as i32);
+                    let f = self.nidx.len() as u32;
+                    self.nidx.extend(ix.iter());
+                    f
+                }
+                None => at,
+            }
         } else {
             0
         };
@@ -2850,7 +2875,7 @@ impl GpuGs {
                 pipe,
                 first,
                 count: 3 * d.tris,
-                native: Some((d.key, oi)),
+                native: Some((d.key, oi, base)),
             });
         }
     }
@@ -3133,6 +3158,8 @@ impl GpuGs {
             self.uniforms.clear();
             self.nobj.clear();
             self.ndyn.clear();
+        self.nidx.clear();
+        self.ndyn_last = None;
             self.last_ctx = None;
             return;
         }
@@ -3171,6 +3198,16 @@ impl GpuGs {
             }],
         });
         // (lane r1) the native draws' dynamic vertices
+        let ib = (!self.nidx.is_empty()).then(|| {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("native indices"),
+                size: (self.nidx.len() * 4) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytemuck::cast_slice(&self.nidx));
+            b
+        });
         let dyn_vb = (!self.ndyn.is_empty()).then(|| {
             let b = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("native dynamic vertices"),
@@ -3251,11 +3288,17 @@ impl GpuGs {
                 pass.set_bind_group(1, tg, &[]);
                 match b.native {
                     // (lane r1) a native draw: its pipeline, per-draw quadwords and vertex buffer; the kicks' after
-                    Some((key, oi)) => {
+                    Some((key, oi, base)) => {
                         pass.set_pipeline(&self.npipes[&b.pipe]);
                         pass.set_bind_group(2, nobj_group.as_ref().unwrap(), &[(oi as u64 * NATIVE_OBJ_STRIDE) as u32]);
                         pass.set_vertex_buffer(0, if key == 0 { dyn_vb.as_ref().unwrap().slice(..) } else { self.nvb[&key].slice(..) });
-                        pass.draw(b.first..b.first + b.count, 0..1);
+                        match base {
+                            Some(bv) => {
+                                pass.set_index_buffer(ib.as_ref().unwrap().slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(b.first..b.first + b.count, bv, 0..1);
+                            }
+                            None => pass.draw(b.first..b.first + b.count, 0..1),
+                        }
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     None => pass.draw(b.first..b.first + b.count, 0..1),
@@ -3276,6 +3319,8 @@ impl GpuGs {
         self.uniforms.clear();
         self.nobj.clear();
         self.ndyn.clear();
+        self.nidx.clear();
+        self.ndyn_last = None;
         self.last_ctx = None;
     }
 }

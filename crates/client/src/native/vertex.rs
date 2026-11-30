@@ -1205,21 +1205,32 @@ pub fn map_data(data: &[Q4]) -> Vec<Q4> {
     d
 }
 
-/// The batch's triangle-vertex words ([`vert_words`]), three a record, the back-face test (tag 6) applied
-/// when `back`; `map` for a specular or shadow map's draw (its tag and [`map_data`]).
-pub fn gpu_words(b: &Batch, o: &Obj, back: bool, map: Option<(u32, &[Q4])>) -> Vec<u32> {
+/// (lane gskick) The batch's vertex words ([`vert_words`], one a vertex, flagged drawn) for an indexed draw, and
+/// each record's flags after the back-face test (tag 6) when `back`; `map` for a specular or shadow map's draw.
+/// The per-triangle-vertex form uploaded ~3 times the data: 2.7 MB a frame on M51 `--play`.
+pub fn gpu_vertices(b: &Batch, o: &Obj, back: bool, map: Option<(u32, &[Q4])>) -> (Vec<u32>, Vec<u32>) {
     let _rtz = hw::Rtz::new();
     let vs = vqs(b);
-    // each vertex projected once (tag 8 projects each once too)
-    let ps: Vec<Out> = vs.iter().map(|v| project(o, v)).collect();
-    let mut out = Vec::with_capacity(b.tris.len() * 3 * VERT_WORDS);
-    for t in &b.tris {
-        let p0 = vs[t.v[0] as usize][0];
-        let f = if back { backface(o, p0, t.normal.map(f32::to_bits), t.flags) } else { t.flags };
-        for &k in &t.v {
-            vert_words(&mut out, o, &vs[k as usize], ps[k as usize], f, map);
+    let mut out = Vec::with_capacity(vs.len() * VERT_WORDS);
+    for v in &vs {
+        vert_words(&mut out, o, v, project(o, v), 3, map);
+    }
+    let flags = b
+        .tris
+        .iter()
+        .map(|t| if back { backface(o, vs[t.v[0] as usize][0], t.normal.map(f32::to_bits), t.flags) } else { t.flags })
+        .collect();
+    (out, flags)
+}
+
+/// The triangles a draw under 39.w `all` kicks (tag 40's test: flag bit 0, and bit 1 or 39.w), as indices.
+pub fn drawn_indices(b: &Batch, flags: &[u32], all: u32) -> Vec<u32> {
+    let mut v = Vec::with_capacity(b.tris.len() * 3);
+    for (t, &f) in b.tris.iter().zip(flags) {
+        if f & 1 != 0 && (f & 2 != 0 || all & 0xFFFF != 0) {
+            v.extend(t.v);
         }
     }
-    out
+    v
 }
 
