@@ -1013,6 +1013,14 @@ impl Scene {
         // pass (SensorChance's draws on the game's stream), UpdateLODFlags; they had run on every paused frame. The
         // state the frame starts in, as the step's tick reads it (`Play::step_with`: a paused tick runs the menus only)
         let paused0 = p.paused();
+        // (lane rand1) the scheduler's ParticleTick (0.2): the frame's first task, before the AIs' PreTicks
+        if !paused0
+            && let (Some(m), Some(w)) = (self.mz.as_mut(), self.world.as_mut())
+            && m.free.is_some()
+        {
+            client::particles::tag(9000);
+            m.particle_tick(&mut w.tree, dt);
+        }
         let seen = if paused0 { None } else { self.collide_seen(&mut p.player, p.child, &p.setup.mats) };
         // (lane aibody) the player's PreTick's UpdateLODFlags over its list as just updated, the last render's stamps
         if self.mz.as_ref().is_some_and(|m| m.free.is_some()) {

@@ -3920,7 +3920,7 @@ impl crate::mzanim::Mission {
     /// wind by the walk's dT, the instances, every live source on its node's world matrix) on the stream as it runs.
     /// The frame time is the walk's dT and the dynamic LOD the `lodLevel` valve's (the host's clock sets both in the
     /// game: said).
-    pub(crate) fn particle_free(&mut self, tree: &mut gamez::node::Node, rec: &crate::mzanim::RecFrame) -> Result<(), String> {
+    pub(crate) fn particle_free(&mut self, _tree: &mut gamez::node::Node, rec: &crate::mzanim::RecFrame) -> Result<(), String> {
         // lane pworld8: while a film has the dynamics released, the world camera is the node the walk's anim placed
         // (CAppCamera::Tick does not run): the frame's camera is the walk's, not the caller's
         let released = self.film.as_ref().is_some_and(|f| !f.dynamics);
@@ -3945,26 +3945,35 @@ impl crate::mzanim::Mission {
             Err(e) => *f.refused.entry(format!("Particle::Render: {e}")).or_default() += 1,
         }
         self.ps.ref_pos = campos;
+        Ok(())
+    }
+
+    /// (lane rand1) Particle::Tick, the scheduler's "ParticleTick" task (zparticle.cpp, priority 0.2: the frame's FIRST
+    /// task, before the AIs' PreTicks) -- the instances, then every live source on its node's world matrix as the last
+    /// frame left it, the frame's dT. Was run at the walk's end (cb-die-1: the sources' draws a frame early -- ours at
+    /// 7, 10, 16, ... where the record's are at 8, 11, 17, ...). The reference position is the camera's as RenderWorld
+    /// last set it (`ps.ref_pos`).
+    pub fn particle_tick(&mut self, tree: &mut gamez::node::Node, dt: f32) {
+        let Some(f) = self.free.as_mut() else { return };
         let lod = self.z.valve_by_name(b"lodLevel").map(|v| self.z.valves[v].value as i32);
         if let (Some(t), Some(v)) = (self.age_rates, lod)
             && let Some(&(_, k)) = t.iter().find(|x| x.0 == v)
         {
             self.ps.age_factor = k;
         }
-        if let Err(e) = self.ps.instances_tick(rec.dt) {
+        if let Err(e) = self.ps.instances_tick(dt) {
             *f.refused.entry(format!("the instances' tick: {e}")).or_default() += 1;
-            return Ok(());
+            return;
         }
         for s in 0..self.ps.sources.len() {
             if self.ps.sources[s].deleted {
                 continue;
             }
             let mtw = self.ps.sources[s].node.and_then(|n| crate::mzanim::node_world_matrix(tree, &self.nodes, n));
-            if let Err(e) = self.ps.source_tick(s, rec.dt, mtw) {
+            if let Err(e) = self.ps.source_tick(s, dt, mtw) {
                 *f.refused.entry(format!("a source's tick: {e}")).or_default() += 1;
             }
         }
-        Ok(())
     }
 }
 
