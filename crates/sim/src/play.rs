@@ -544,6 +544,11 @@ pub struct Player {
     pub cnp_last: Option<(P, f32, Quat, P, P, Option<f32>)>,
     /// (lane pplayer16) func_005483D0's gunner place as its last run left it (the `d` line's: held while dead).
     pub gunner_last: Option<P>,
+    /// (lane ai2) The node's matrix as CEntity::TeleportTo set it (`m_node->SetMatrix(&m_next_matrix)`: `m` itself, not
+    /// ToMatrix of the quaternion ToQuat made of it) -- held until the body's tick sets the node again. A second
+    /// TeleportTo(BuildMTW(node)) of a SEAL that has not ticked between (the films' clean-ups) reads THIS: ToQuat of
+    /// the rebuilt matrix rounds w otherwise (every record's quat rows at 121, SEALs 12-36).
+    pub node_m: Option<[f32; 16]>,
     /// (lane aiframe1) An AI body's m_animate_footsteps as the camera SEAL's UpdateLODFlags left it this frame (awake, within
     /// 500 of it and among the first `data_0064FC78`; `None` the body's own UpdateLODFlags': true). It gates
     /// ComputeNextPosition's foot pin (func_0054EA80) and PrePostTick's: the woken enemies far off turn in place
@@ -1087,6 +1092,7 @@ impl Player {
             ctl_pause_ctrl: false,
             cnp_last: None,
             gunner_last: None,
+            node_m: None,
             ai_steps: None,
             ctl_dead_ticks: false,
             cut: e.cut.clone().or(a.cut.clone()).or_else(|| ai.then(constructed_cut))?,
@@ -1164,6 +1170,7 @@ impl Player {
             p.body.fall.m_alt += place[1] - a.pos[1];
             p.quat = r.mul(&p.quat).normalize();
             p.ps.quat = Some(p.quat);
+            p.node_m = None;
             p.h1100 = p.h1100.map(|(x, n)| (at(x), rot(n)));
             if let Some(y) = first_y {
                 p.pos[1] = y;
@@ -1260,6 +1267,7 @@ impl Player {
             ctl_pause_ctrl: false,
             cnp_last: None,
             gunner_last: None,
+            node_m: None,
             ai_steps: None,
             ctl_dead_ticks: false,
             cut: constructed_cut(),
@@ -1424,6 +1432,7 @@ impl Player {
         self.quat = quat;
         self.ps.quat = Some(quat);
         self.pos = pos;
+        self.node_m = Some(*m);
     }
 
     /// (lane pplayer12) `CZSealBody::TeleportTo(pos, NULL)` (seal.cpp): as [`Player::teleport_to`] but the turn
@@ -1436,10 +1445,16 @@ impl Player {
         self.body.fall.vel_w = [0.0; 3];
         self.body.vel_m = [0.0; 3];
         self.pos = pos;
+        if let Some(m) = self.node_m.as_mut() {
+            m[12..15].copy_from_slice(&pos);
+        }
     }
 
     /// The node's matrix (`m_quat` and `m_posW`), the rows the axes.
     pub fn node_matrix(&self) -> [f32; 16] {
+        if let Some(m) = self.node_m {
+            return m;
+        }
         let mut m = gamez::chars::IDENTITY;
         gamez::chars::quat_to_matrix(&self.quat.0, &mut m);
         m[12..15].copy_from_slice(&self.pos);
@@ -2566,6 +2581,7 @@ impl Player {
         self.quat = Quat(so.next_quat);
         self.node_quat = None;
         ps.quat = Some(self.quat);
+        self.node_m = None;
         self.vel_w = next_velw;
         s.fall.m_1340 = so.m_1340;
         s.fall.m_1350 = so.m_1350;

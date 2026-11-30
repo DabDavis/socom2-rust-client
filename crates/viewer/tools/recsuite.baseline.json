@@ -1,65 +1,65 @@
 {
  "cb-die-1": {
   "frames": 2245,
-  "held": 51.3,
+  "held": 81.99,
   "player": 1548,
-  "rows": 24,
-  "world": 121
+  "rows": 12,
+  "world": 159
  },
  "cb-shoot-3": {
   "frames": 1829,
-  "held": 54.31,
+  "held": 84.59,
   "player": 1497,
-  "rows": 24,
-  "world": 121
+  "rows": 12,
+  "world": 159
  },
  "cb-shoot-4": {
   "frames": 1829,
-  "held": 54.31,
+  "held": 84.59,
   "player": 1497,
-  "rows": 24,
-  "world": 121
+  "rows": 12,
+  "world": 159
  },
  "corpseC": {
   "frames": 2091,
-  "held": 53.43,
+  "held": 81.44,
   "player": 1494,
-  "rows": 24,
+  "rows": 13,
   "world": 80
  },
  "p11-dive-1": {
   "frames": 1812,
-  "held": 55.1,
+  "held": 85.37,
   "player": null,
-  "rows": 21,
-  "world": 121
+  "rows": 9,
+  "world": 159
  },
  "p12-lift-1": {
   "frames": 1955,
-  "held": 54.85,
+  "held": 85.28,
   "player": null,
-  "rows": 22,
-  "world": 121
+  "rows": 10,
+  "world": 159
  },
  "p14-lift-2": {
   "frames": 2496,
-  "held": 52.49,
+  "held": 83.35,
   "player": null,
-  "rows": 22,
-  "world": 121
+  "rows": 10,
+  "world": 159
  },
  "sn5-meet6A": {
   "frames": 3663,
-  "held": 46.13,
+  "held": 77.49,
   "player": 1591,
-  "rows": 25,
-  "world": 121
+  "rows": 13,
+  "world": 159
  },
  "sn5-shoot": {
   "frames": 1829,
-  "held": 54.31,
+  "held": 84.59,
   "player": 1497,
-  "rows": 23,
-  "world": 121
+  "rows": 11,
+  "world": 159
  }
 }
