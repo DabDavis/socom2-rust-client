@@ -773,6 +773,14 @@ without the write-back changed no picture measured. The viewer keeps the native 
 against none). Gates: recsuite 9/9, identity.sh 103/103 (exact and NATIVE_VTX), NATIVE_VTX pictures byte-identical
 on 34 maps and M51 `--play`, image.rs, threaded.rs, SOCOM_GPU_VERIFY 2,502/0.
 
+**Lane nmerge: native draws merged.** The native draws' quadwords are one storage array read by `instance_index`,
+and consecutive native draws sharing targets, pipeline, texture, context bytes, vertex source and indexed-ness go
+as one `multi_draw_(indexed_)indirect` (where the adapter has INDIRECT_FIRST_INSTANCE; one draw each elsewhere).
+M51 `--play`: 330 of ~550 native draws in 58 runs; the flush ~0.6 ms a frame cheaper (3.9/3.4 -> 3.0/2.8 ms,
+alternated with master's build), fps within the noise. Not taken: decodes queued in the flush stream (lane ndraw,
+branch kept: fewer flushes, no gain). Gates: recsuite 9/9, identity.sh 103/103, image.rs, threaded.rs,
+SOCOM_GPU_VERIFY clean; pictures unchanged.
+
 Controls: W/S forward/back, A/D strafe, Space/C up/down (Shift 4x), left mouse drag or arrows to
 turn, `[`/`]` previous/next map, P prints the camera as `--shot` JSON, F12 saves a PNG to
 `~/.cache/socom-view/`, Esc quits. SEALs: N spawns one of the current type 40 units ahead and 10
