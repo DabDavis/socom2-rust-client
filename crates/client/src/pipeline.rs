@@ -1206,7 +1206,8 @@ impl Pipeline {
                 let mut gs = gs;
                 let mut t_gs = 0.0;
                 let dbg = std::env::var_os("PIPE_DEBUG").is_some();
-                let mut by = [0f64; 3];
+                let mut by = [0f64; 4];
+                let mut nby = [0u64; 4];
                 loop {
                     let t_idle = std::time::Instant::now();
                     let Ok(m) = rx.recv() else { break };
@@ -1219,13 +1220,15 @@ impl Pipeline {
                             for c in batch {
                                 if dbg {
                                     let k = match c {
-                                        GsCmd::Kick(_) | GsCmd::Native(..) => 0,
+                                        GsCmd::Kick(_) => 0,
                                         GsCmd::Feed(..) => 1,
                                         GsCmd::FeedQ(..) => 2,
+                                        GsCmd::Native(..) => 3,
                                     };
                                     let t = std::time::Instant::now();
                                     c.apply(&mut gs.0);
                                     by[k] += t.elapsed().as_secs_f64();
+                                    nby[k] += 1;
                                 } else {
                                     c.apply(&mut gs.0);
                                 }
@@ -1236,12 +1239,18 @@ impl Pipeline {
                         Msg::EndFrame => {
                             if dbg {
                                 eprintln!(
-                                    "[pipeline] GS thread: XGKICKs {:.2} ms, DIRECT {:.2} ms, texture loads {:.2} ms",
+                                    "[pipeline] GS thread: XGKICKs {:.2} ms ({}), DIRECT {:.2} ms ({}), texture loads {:.2} ms ({}), native draws {:.2} ms ({})",
                                     by[0] * 1e3,
+                                    nby[0],
                                     by[1] * 1e3,
-                                    by[2] * 1e3
+                                    nby[1],
+                                    by[2] * 1e3,
+                                    nby[2],
+                                    by[3] * 1e3,
+                                    nby[3]
                                 );
-                                by = [0.0; 3];
+                                by = [0.0; 4];
+                                nby = [0; 4];
                             }
                             let (m, cv) = &*st2;
                             let mut g = m.lock().unwrap();

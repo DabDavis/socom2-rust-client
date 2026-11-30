@@ -2470,6 +2470,13 @@ impl GpuGs {
 
     /// One kicked primitive (the `gs::Gs` kick hook).
     pub fn kick(&mut self, mem: &mut LocalMem, clut: &Clut, kind: Kind, ctx: &Arc<DrawCtx>, v: &[Vtx; 3]) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.kick_(mem, clut, kind, ctx, v);
+        if let Some(t0) = t0 {
+            prof::cpu("kick", t0.elapsed().as_secs_f64());
+        }
+    }
+    fn kick_(&mut self, mem: &mut LocalMem, clut: &Clut, kind: Kind, ctx: &Arc<DrawCtx>, v: &[Vtx; 3]) {
         self.stats.kicks += 1;
         let c = &**ctx;
         if c.zte && c.ztst == 0 {
@@ -2571,6 +2578,13 @@ impl GpuGs {
     /// the context the batch's kicks would have had -- the buffers, merges, overlapping write-backs, texture and
     /// passes a kick's are. The drawn rectangle is the scissor's (the triangles' bounds are the GPU's).
     pub fn draw_native(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &Arc<DrawCtx>, d: &gs::gs::NativeDraw) {
+        let t0 = self.prof.as_ref().map(|_| std::time::Instant::now());
+        self.draw_native_(mem, clut, ctx, d);
+        if let Some(t0) = t0 {
+            prof::cpu(if d.key == 0 { "draw_native (clip)" } else { "draw_native" }, t0.elapsed().as_secs_f64());
+        }
+    }
+    fn draw_native_(&mut self, mem: &mut LocalMem, clut: &Clut, ctx: &Arc<DrawCtx>, d: &gs::gs::NativeDraw) {
         self.native_stats.0 += 1;
         // key 0: dynamic (this frame's clipped polygons), into the flush's own buffer; else cached by key
         let dynamic = d.key == 0;
