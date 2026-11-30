@@ -80,7 +80,7 @@ fn s_line(l: &str) -> Option<S> {
 /// The record's map (the reference directories' own, see the header).
 fn map_of(p: &Path) -> Option<&'static str> {
     let s = p.to_string_lossy();
-    if s.contains("socom-netkill2") || s.contains("socom-n5/kill/") {
+    if s.contains("socom-netkill2") || s.contains("socom-n5/kill/") || s.contains("socom-n6/contact") {
         Some("mp2")
     } else if s.contains("socom-netjoin") || s.contains("socom-n5/ref-") {
         Some("mp51")
@@ -126,6 +126,7 @@ fn remote_body_held() {
     let mut restarts = 0usize;
     let mut lines = vec![];
     let (mut total_draws, mut total_draws_same) = (0usize, 0usize);
+    let mut total_contacts = 0usize;
     for path in &paths {
         let db = map_of(path).unwrap();
         if !worlds.contains_key(db) {
@@ -161,6 +162,11 @@ fn remote_body_held() {
         let mut pending: Vec<(net::app::PushBlend, String)> = vec![];
         let msg_stream: StreamRc = Default::default();
         let (mut rand_made, mut rand_same) = (0usize, 0usize);
+        // (lane n6) the local SEAL as the remote's online CollidePlayers reads it: its node's place as the last frame
+        // ended (the S line: entity_preposttick moves the bodies after every SEAL's ComputeNextPosition), its state and
+        // m_wep_seq.Weight() after its own Tick this frame (the player's `b` line: st, ws's fifth word)
+        let (mut local_now, mut local_last) = (None::<(u16, [f32; 3], i32)>, None::<(u16, [f32; 3], i32)>);
+        let mut local_b = None::<(i32, f32)>;
         for line in text.lines() {
             if let Some(r) = line.strip_prefix("[rand] ") {
                 if let Some(h) = r.strip_prefix("state ") {
@@ -255,7 +261,16 @@ fn remote_body_held() {
                 }
                 continue;
             }
+            if let Some(r) = line.strip_prefix("[sim] b pos ") {
+                let w: Vec<&str> = r.split(' ').collect();
+                // after `[sim] b pos`: st at 17, ws's Weight at 153 (the line's 21st and 157th words)
+                if let (Some(st), Some(wt)) = (w.get(17).and_then(|x| x.parse::<i32>().ok()), w.get(153).filter(|_| w.get(146) == Some(&"ws")).map(|x| hx(x))) {
+                    local_b = Some((st, wt));
+                }
+                continue;
+            }
             if let Some(r) = line.strip_prefix("[sim] F ") {
+                local_last = local_now.take().or(local_last);
                 let w: Vec<&str> = r.split(' ').collect();
                 field = w[1].parse().unwrap();
                 let rec = hx(w[2]);
@@ -274,7 +289,10 @@ fn remote_body_held() {
                 continue;
             }
             let Some(s) = line.starts_with("[sim] S ").then(|| s_line(line)).flatten() else { continue };
-            let Some(o) = feed.rx.objects.get(&s.id).filter(|o| o.class == 0) else { continue };
+            let Some(o) = feed.rx.objects.get(&s.id).filter(|o| o.class == 0) else {
+                local_now = Some((s.id, s.pos, s.st));
+                continue;
+            };
             let run = runs.entry(s.id).or_default();
             if run.end.is_some() {
                 continue;
@@ -300,6 +318,19 @@ fn remote_body_held() {
                 refusals += 1;
                 continue;
             }
+            // (lane n6) the online game's CollidePlayers (ComputeNextPosition's func_0054F7E0): the remote's target list
+            // holds the local SEAL, m_distSq between the two m_posW as UpdateTargetList left them (the frame's start)
+            r.player.online = local_last.map(|(id, pos, st)| {
+                let me = r.player.pos;
+                let d = [pos[0] - me[0], pos[1] - me[1], pos[2] - me[2]];
+                let (state, weight) = local_b.unwrap_or((st, 0.0));
+                let other = sim::players::Other { active: true, state, weight, pos, ai: false, carries_me: false, carried_by_me: false };
+                sim::play::OnlineTargets {
+                    targets: vec![sim::players::Target { id: id as u32, ty: 2, dist_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2], seal: Some(other) }],
+                    check: true,
+                    meet: 0.65,
+                }
+            });
             if let Err(err) = r.frame(world, &eng.assets, &o.data, e, dt) {
                 run.end = Some(format!("{field}: refused: {err}"));
                 r.refused = Some(err);
@@ -355,6 +386,11 @@ fn remote_body_held() {
                 }
             }
         }
+        let moved: usize = remotes.values().map(|r| r.player.online_moved).sum();
+        if moved > 0 {
+            println!("{}: the remote SEALs' online CollidePlayers moved their motion on {moved} frames", path.display());
+        }
+        total_contacts += moved;
         if traced {
             println!("{}: the remote SEALs' rand() draws made from the traced stream {rand_made}, equal {rand_same}; the SEALs' draws of functions not modelled {unmodelled:?}", path.display());
             total_draws += rand_made;
@@ -380,7 +416,7 @@ fn remote_body_held() {
         }
     }
     let recs = lines.len();
-    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; round restarts {restarts}; traced draws {total_draws}, equal {total_draws_same}", paths.len());
+    println!("ALL: {recs} remote SEALs in {} records, {total} remote frames ticked, {total_held} held whole from the creation; dT ours {dt_ours}, taken {dt_taken} (frames with a remote SEAL); refusals {refusals}; round restarts {restarts}; traced draws {total_draws}, equal {total_draws_same}; online CollidePlayers moved {total_contacts}", paths.len());
     assert_eq!(total_draws, total_draws_same, "a remote SEAL's draw from the traced stream differs");
     assert!(total > 0);
     assert_eq!(refusals, 0, "a remote SEAL's body refused a frame");

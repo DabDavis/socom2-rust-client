@@ -3202,6 +3202,7 @@ pub fn drive_with(
                                     top_flags: 0,
                                     ws: None,
                                     firepos: [0.0; 3],
+                                    online: None,
                                 };
                                 match crate::step::slide_with(&ci, f44, &gd.dy, gd.mats, &mut col, vu0) {
                                     Ok((s, m)) => {

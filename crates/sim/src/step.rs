@@ -510,6 +510,19 @@ pub struct CnpIn {
     pub top_flags: u32,
     pub ws: Option<crate::record::Ws>,
     pub firepos: P,
+    /// (lane n6) An online game's CollidePlayers (`theNetwork.m_9`: ComputeNextPosition calls func_0054F7E0 itself,
+    /// after HandleSliding and before the m_1100 push; offline it is body_collide_tick's, after every SEAL's
+    /// ComputeNextPosition -- the caller's split). None: offline.
+    pub online: Option<Online>,
+}
+
+/// (lane n6) What ComputeNextPosition's func_0054F7E0 reads in an online game: the SEAL (its motion and `m_1350` are
+/// the step's as it stands at the call) and its target list as it stood, with two AIs' share of their radii.
+#[derive(Clone, Debug)]
+pub struct Online {
+    pub me: crate::players::Me,
+    pub targets: Vec<crate::players::Target>,
+    pub meet: f32,
 }
 
 /// `CZSealBody::SealGetAltitude` (seal_env.cpp) and `SealProcessAltitude`'s choice: every ground hit
@@ -715,6 +728,10 @@ pub struct CnpTail {
     /// (lane pplayer5) func_00549F30 / func_00549C30 cleared m_258's bit 0 (`Set258(seal, false)`:
     /// the fire or aim point behind a wall steeper than the slope limit -- the shot withheld).
     pub clear_258: bool,
+    /// (lane n6) the online CollidePlayers' answer (`CnpIn::online`): m_altitude_characters, and whether it moved
+    /// the motion.
+    pub alt_chars: Option<bool>,
+    pub collided: bool,
 }
 
 /// [`cnp_tail`] with the push `m_1350` run (seal.cpp's ComputeNextPosition, lane pplayer2): airborne,
@@ -776,6 +793,22 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
     } else if i.ib & ib::CLIMB_OVER == 0 && i.ib & ib::EAD8 != 0 {
         return Err("the slide's anim popped");
     }
+    // (lane n6) an online game's func_0054F7E0 (m_gunner_pos, NextPos before it, is the caller's)
+    let mut alt_chars = None;
+    let mut collided = false;
+    if let Some(on) = &i.online {
+        let mut me = on.me.clone();
+        me.f44 = f44;
+        me.m1350 = m_1350;
+        let o = crate::players::collide_players(&me, &on.targets, on.meet)?;
+        if !o.alerts.is_empty() {
+            return Err("an online CollidePlayers' AI alert (func_00558440): not written");
+        }
+        f44 = o.f44;
+        m_1350 = o.m1350;
+        alt_chars = Some(o.alt_chars);
+        collided = o.moved;
+    }
     if let Some((hp, hn)) = i.hit_1100 {
         if i.st == 2 {
             return Err("the prone's ground push (the node's matrix)");
@@ -821,7 +854,7 @@ pub fn cnp_tail_push(i: &CnpIn, d: &Dyn, m: &Materials, col: &mut Collide, vu0: 
             clear_258 |= wall_step_c30(i, ws, &p, &h, &mut f44, d);
         }
     }
-    Ok(CnpTail { f44, m_1350, next_velw_xz, clear_258 })
+    Ok(CnpTail { f44, m_1350, next_velw_xz, clear_258, alt_chars, collided })
 }
 
 /// GetIntersects' hits nearest the ray's tail that are no volumetric or liquid material's.
@@ -1099,6 +1132,7 @@ pub fn run_chain_posed(
             top_flags: b.top.as_ref().map_or(0, |t| t.flags),
             ws: b.ws.clone(),
             firepos: b.pq.as_ref().map_or([0.0; 3], |q| q.firepos),
+            online: None,
         };
         let mut ci = ci;
         // the wall step's ray: the I line ComputeNextPosition asked (after the a line), its hits ours

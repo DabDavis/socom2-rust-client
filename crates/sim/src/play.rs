@@ -571,6 +571,25 @@ pub struct Player {
     /// before this frame's PrePostTick (func_005B56C0's slope share, OKToStand's and func_0054D620's rays) reads that.
     /// `None`: the node's is `m_quat` (every other SEAL).
     pub node_quat: Option<Quat>,
+    /// (lane n6) An online game's frame: ComputeNextPosition runs func_0054F7E0 itself on these targets (the
+    /// `crate::step::Online` the tick fills with this SEAL's state at the call). Set by the caller each frame (`lan::seal`);
+    /// `None` offline (CollidePlayers is body_collide_tick's, the caller's split).
+    pub online: Option<OnlineTargets>,
+    /// (lane n6) The frames an online CollidePlayers moved this SEAL's motion (counted).
+    pub online_moved: usize,
+}
+
+/// (lane n6) A SEAL's node box's longest corner from its place: the constructor's CDIBBox (seal.cpp 0x553EA0: x -12..12,
+/// y 0..20, z -14..14), sqrt(12^2 + 20^2 + 14^2).
+pub const SEAL_BOX_REACH: f32 = 27.202942;
+
+/// (lane n6) The targets an online frame's CollidePlayers walks: the target list as it stood (`m_distSq` the last
+/// UpdateTargetList's), `m_check_player_collision` (the controller's PreTick's) and two AIs' share of their radii.
+#[derive(Clone, Debug)]
+pub struct OnlineTargets {
+    pub targets: Vec<crate::players::Target>,
+    pub check: bool,
+    pub meet: f32,
 }
 
 fn add(a: P, b: P) -> P {
@@ -1091,6 +1110,8 @@ impl Player {
             ladder_met: false,
             alt_chars: false,
             remote: false,
+            online: None,
+            online_moved: 0,
             node_quat: None,
             aim: seed_aim.unwrap_or(crate::aim::Aim {
                 aimpt: e.ws.as_ref().is_some_and(|w| w.aimpt),
@@ -1276,6 +1297,8 @@ impl Player {
             ladder_met: false,
             alt_chars: false,
             remote: false,
+            online: None,
+            online_moved: 0,
             node_quat: None,
             // CZSealBody's constructor: m_aim_dir, m_aim_goal unit_nz; the aim and reticle points not
             // written (the heap's: the port's record shows its 0xAFAFAFAF fill in the first
@@ -2303,11 +2326,56 @@ impl Player {
                 w
             }),
             firepos: s.firepos,
+            // (lane n6) an online game's CollidePlayers, ComputeNextPosition's own
+            online: match &self.online {
+                Some(on) => Some(crate::step::Online {
+                    me: crate::players::Me {
+                        id: 0,
+                        f44: [0.0; 3],
+                        t23c: s.m_23c,
+                        m1350: [0.0; 3],
+                        alive: s.alive,
+                        check: on.check,
+                        state: s.stack.state,
+                        top_state: top.state as i32,
+                        cur46: s.is_current(cx, 46),
+                        top_flags: top.flags as u32,
+                        weight: s.wep_weight().unwrap_or(s.wep_w),
+                        pos: self.pos,
+                        firepos: s.firepos,
+                        // IsPlayer (CRemoteCtrl's and CSealCtrlAi's false), LodAiDriven
+                        player: !s.ai.0 && !self.remote,
+                        ai: s.ai.0,
+                    },
+                    targets: on.targets.clone(),
+                    meet: on.meet,
+                }),
+                None => None,
+            },
         };
         // (lane pplayer2) the push m_1350 run: in the air the world velocity's x and z are the push's
         let tail = crate::step::cnp_tail_push(&ci, &st.dy, st.mats, col, vu0)?;
         let f44 = tail.f44;
         s.fall.m_1350 = tail.m_1350;
+        // (lane n6) the online CollidePlayers' m_altitude_characters: the down probe with the characters is the
+        // offline split's (`Mid::chars`)
+        self.online_moved += tail.collided as usize;
+        let mut online_alt = None;
+        if let (Some(a), Some(on)) = (tail.alt_chars, &self.online) {
+            self.alt_chars = a;
+            online_alt = Some(a);
+            // (the offline split's `collide_apply`) a down probe no SEAL's box can meet does without their bodies: each
+            // target's node place, its box's longest corner (the constructor's fixed CDIBBox) plus the step farther off
+            let step = (f44[0] * f44[0] + f44[2] * f44[2]).sqrt();
+            let far = on.targets.iter().filter_map(|t| t.seal.as_ref()).all(|o| {
+                let (dx, dz) = (o.pos[0] - self.pos[0], o.pos[2] - self.pos[2]);
+                let reach = SEAL_BOX_REACH + step;
+                !(dx * dx + dz * dz <= reach * reach)
+            });
+            if a && !far {
+                return Err("an online CollidePlayers' m_altitude_characters with a SEAL's box near the down probe (its posed body): not written");
+            }
+        }
         // (lane pplayer5) func_00549F30 / func_00549C30's Set258(false)
         if tail.clear_258 && !self.ctl_no_258_clear {
             self.m258 = false;
@@ -2320,7 +2388,7 @@ impl Player {
         out.f44 = f44;
         out.b = Some(self.snap());
         self.cnp_last = Some((f44, f50, next_quat, next_velw, vel_r, wlin));
-        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: false, chars_far: true, chars: None, dead: false })))
+        Ok(Half::Mid(Box::new(Mid { out, f44, feed, g, f50, next_quat, next_velw, vel_r, ibits, top, wlin, alt_chars: online_alt.unwrap_or(false), chars_far: true, chars: None, dead: false })))
     }
 
     /// (lane ai13) The tick from CollidePlayers on: PrePostTick and after, on the motion `m_f44` as the
