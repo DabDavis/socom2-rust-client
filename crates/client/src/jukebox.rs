@@ -45,6 +45,39 @@ impl Voice {
     }
 }
 
+/// (lane snd6) What the jukebox did to a voice, observed for the mission's sound (`snd::game`): the
+/// voice by its place (`None`: the jukebox's own `m_instance`; else the playlist, the sequence and
+/// the entry), stamped in the order it happened. Nothing here reads them back.
+#[derive(Clone, Debug)]
+pub enum JbEvent {
+    /// the sound's `PlaySound(false, 0, 255)` (by name)
+    Play(Option<(usize, usize, usize)>, String),
+    /// `ReleaseSoundInstance` (a voice done)
+    Release(Option<(usize, usize, usize)>),
+    /// `Stop()` and `ReleaseSoundInstance`
+    Stop(Option<(usize, usize, usize)>),
+    /// `FadeOut(2.0f)`
+    FadeOut(Option<(usize, usize, usize)>),
+}
+
+static JB_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (lane snd6) The observed events (stamped); equal to any other (the jukebox's state is not them).
+#[derive(Clone, Debug, Default)]
+pub struct Events(pub Vec<(u64, JbEvent)>);
+
+impl PartialEq for Events {
+    fn eq(&self, _: &Events) -> bool {
+        true
+    }
+}
+
+impl Events {
+    fn push(&mut self, e: JbEvent) {
+        self.0.push((JB_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed), e));
+    }
+}
+
 /// A sequence (`CSndSequence`): its entries, the current one (-1 before the first), done and
 /// fading; each entry's timer and voice.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,12 +89,15 @@ pub struct Seq {
     pub fading: bool,
     pub timers: Vec<f32>,
     pub voices: Vec<Option<Voice>>,
+    /// (lane snd6) the entries' voices' events (the entry's index: the sequence's place is the
+    /// jukebox's, added when they are drained)
+    pub events: Events,
 }
 
 impl Seq {
     pub fn new(name: String, entries: Vec<Entry>) -> Seq {
         let n = entries.len();
-        Seq { name, entries, current: -1, done: false, fading: false, timers: vec![0.0; n], voices: vec![None; n] }
+        Seq { name, entries, current: -1, done: false, fading: false, timers: vec![0.0; n], voices: vec![None; n], events: Events::default() }
     }
 
     /// `CSndSequenceEntry::Tick`.
@@ -70,7 +106,9 @@ impl Seq {
             match &self.voices[i] {
                 Some(v) if v.is_playing() => false,
                 _ => {
-                    self.voices[i] = None;
+                    if self.voices[i].take().is_some() {
+                        self.events.push(JbEvent::Release(Some((0, 0, i))));
+                    }
                     true
                 }
             }
@@ -87,7 +125,8 @@ impl Seq {
 
     /// `CSndSequenceEntry::Play`: a sound's voice made, its play command queued.
     fn entry_play(&mut self, i: usize) {
-        if self.entries[i].sound.is_some() {
+        if let Some(n) = &self.entries[i].sound {
+            self.events.push(JbEvent::Play(Some((0, 0, i)), n.clone()));
             self.voices[i] = Some(Voice { fade: 0.0, pending: true });
         }
     }
@@ -127,7 +166,9 @@ impl Seq {
     pub fn stop(&mut self) {
         if self.current != -1 {
             // the entry's Stop: its voice stopped and released
-            self.voices[self.current as usize] = None;
+            if self.voices[self.current as usize].take().is_some() {
+                self.events.push(JbEvent::Stop(Some((0, 0, self.current as usize))));
+            }
         }
         self.current = -1;
         self.done = true;
@@ -142,7 +183,10 @@ impl Seq {
         if self.current != -1 {
             let i = self.current as usize;
             match &mut self.voices[i] {
-                Some(v) => v.fade_out(2.0),
+                Some(v) => {
+                    v.fade_out(2.0);
+                    self.events.push(JbEvent::FadeOut(Some((0, 0, i))));
+                }
                 None => self.timers[i] = self.entries[i].pause,
             }
             self.fading = true;
@@ -175,6 +219,8 @@ pub struct Jukebox {
     pub instance: Option<Voice>,
     pub playlists: [Vec<Seq>; 4],
     pub weights: [Vec<f32>; 4],
+    /// (lane snd6) its own voice's events ([`Jukebox::drain_events`] adds the sequences')
+    pub events: Events,
 }
 
 /// What a tick needs from outside: PlayRandom's draws' values, in order (`None`: not known here).
@@ -248,6 +294,7 @@ impl Jukebox {
             && !v.is_fading()
         {
             v.fade_out(2.0);
+            self.events.push(JbEvent::FadeOut(None));
         }
     }
 
@@ -274,6 +321,7 @@ impl Jukebox {
         if let Some(v) = &mut self.instance {
             if !v.is_fading() {
                 v.fade_out(2.0);
+                self.events.push(JbEvent::FadeOut(None));
             }
             if m >= self.queued_mode {
                 self.queued_mode = m;
@@ -294,9 +342,13 @@ impl Jukebox {
                     }
                     self.sequence = None;
                     // the sound's PlaySound: a voice, its play command queued
-                    if sound.is_none() {
+                    let Some(name) = &sound else {
                         return Err(format!("Play({m}) of no sound"));
+                    };
+                    if self.instance.is_some() {
+                        self.events.push(JbEvent::Release(None));
                     }
+                    self.events.push(JbEvent::Play(None, name.clone()));
                     self.instance = Some(Voice { fade: 0.0, pending: true });
                     self.current = m;
                 }
@@ -350,6 +402,30 @@ impl Jukebox {
         }
     }
 
+    /// (lane snd6) Every event since the last drain, the sequences' with their places, in the order
+    /// they happened.
+    pub fn drain_events(&mut self) -> Vec<JbEvent> {
+        let mut all: Vec<(u64, JbEvent)> = std::mem::take(&mut self.events.0);
+        for (l, list) in self.playlists.iter_mut().enumerate() {
+            for (k, s) in list.iter_mut().enumerate() {
+                for (t, e) in std::mem::take(&mut s.events.0) {
+                    let at = |x: Option<(usize, usize, usize)>| x.map(|(_, _, i)| (l, k, i));
+                    all.push((
+                        t,
+                        match e {
+                            JbEvent::Play(x, n) => JbEvent::Play(at(x), n),
+                            JbEvent::Release(x) => JbEvent::Release(at(x)),
+                            JbEvent::Stop(x) => JbEvent::Stop(at(x)),
+                            JbEvent::FadeOut(x) => JbEvent::FadeOut(at(x)),
+                        },
+                    ));
+                }
+            }
+        }
+        all.sort_by_key(|x| x.0);
+        all.into_iter().map(|x| x.1).collect()
+    }
+
     /// `Tick(dT)`: the draws it made.
     pub fn tick(&mut self, dt: f32, draw: Draw) -> Result<u32, String> {
         let mut draws = 0;
@@ -365,6 +441,7 @@ impl Jukebox {
         } else if self.instance.as_ref().is_some_and(|v| !v.is_playing()) {
             self.current = -1;
             self.instance = None;
+            self.events.push(JbEvent::Release(None));
             self.play_queued(&mut draws, draw)?;
         } else if self.instance.is_none() {
             self.current = -1;

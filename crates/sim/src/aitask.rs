@@ -1971,6 +1971,10 @@ pub trait Host {
     }
     /// the game's rand()
     fn rand(&mut self) -> i32;
+    /// (lane snd6) CTSound::Tick's play, observed: the sound `name` on the SEAL `s` (None: the
+    /// broadcast with no entity), `sitrep` its mode made 2, `flat` played as PlaySound (broadcast or
+    /// the player's) rather than at the SEAL. The sound side's only: nothing here reads it back.
+    fn sound_play(&mut self, _s: Option<usize>, _name: &[u8], _sitrep: bool, _flat: bool) {}
     /// lane aistate2: the running anim as the host indexes it (the script's m_58 is compared with it); `None`: not
     /// known
     fn anim_index(&self) -> Option<usize> {
@@ -3155,6 +3159,10 @@ fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn H
                 if blocking {
                     return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
                 }
+                if plays == Some(true) {
+                    let flat = w & 4 != 0 || h.player_seal() == Some(s);
+                    h.sound_play(Some(s), &name, w & 2 != 0, flat);
+                }
                 if let Some(ai) = h.ctl(s) {
                     ai.effects.push(Effect::Sound { name, plays });
                     if event != 0 && plays != Some(false) {
@@ -3164,6 +3172,8 @@ fn sound_tick(block: &mut [u8], dt: &mut f32, seal: Option<usize>, h: &mut dyn H
             }
         } else if ent.is_empty() && w & 4 != 0 && blocking {
             return Err("ai::SOUND blocking: the sound instance (CSndInstance) not kept here".into());
+        } else if ent.is_empty() && w & 4 != 0 {
+            h.sound_play(None, &name, w & 2 != 0, true);
         }
         wr32(block, 8, rd32(block, 8) & !0x100);
         if blocking {

@@ -220,8 +220,16 @@ impl Sounds {
         }
     }
 
-    /// zAnimSoundTick: the anim `a`'s SOUND record at `pc`.
+    /// zAnimSoundTick: the anim `a`'s SOUND record at `pc` (the front end's: no node or argument
+    /// placement).
     pub fn zanim_sound(&mut self, z: &mut Zanim, a: usize, pc: usize) {
+        self.zanim_sound_placed(z, a, pc, None);
+    }
+
+    /// (lane snd6) zAnimSoundTick with its place made by the caller ([`zanim_sound_place`]: the
+    /// offset (4), the anim's point argument (8), the node's TransformToWorld (2)); `None` the front
+    /// end's (the offset alone, a node or argument refused).
+    pub fn zanim_sound_placed(&mut self, z: &mut Zanim, a: usize, pc: usize, place: Option<Option<[f32; 3]>>) {
         let b = z.anims[a].seq.clone();
         let h = |o: usize| u16::from_le_bytes([b[pc + o], b[pc + o + 1]]);
         let f = |o: usize| f32::from_le_bytes(b[pc + o..pc + o + 4].try_into().unwrap());
@@ -253,13 +261,23 @@ impl Sounds {
         }
         let mut pos = [0f32; 3];
         let mut placed = false;
-        if flags & 4 != 0 {
-            placed = true;
-            pos = [f(0x14), f(0x18), f(0x1C)];
-        }
-        if flags & 0xA != 0 {
-            // the anim's argument point (8), a node's origin (2): not the front end's
-            self.refused += 1;
+        match place {
+            Some(p) => {
+                if let Some(p) = p {
+                    placed = true;
+                    pos = p;
+                }
+            }
+            None => {
+                if flags & 4 != 0 {
+                    placed = true;
+                    pos = [f(0x14), f(0x18), f(0x1C)];
+                }
+                if flags & 0xA != 0 {
+                    // the anim's argument point (8), a node's origin (2): not the front end's
+                    self.refused += 1;
+                }
+            }
         }
         if flags & 0x80 != 0 {
             let vol = if flags & 0x10 != 0 { vol } else { 1.0 };
@@ -271,8 +289,11 @@ impl Sounds {
             }
             let s = r.sound.unwrap();
             if flags & 0xC00 != 0 {
-                // CSndJukebox::Play: the mission's jukebox (none in the menus)
-                self.refused += 1;
+                // CSndJukebox::Play: the mission's jukebox (none in the menus; in a mission the
+                // walk's cue goes to the jukebox, whose plays come back through `jukebox_*`)
+                if place.is_none() {
+                    self.refused += 1;
+                }
             } else if placed {
                 r.inst = self.game.play_3d(s, pos, vol, pitch, None, 255);
             } else if self.game.sounds[s].hq || self.game.sounds[s].vq {
@@ -307,5 +328,71 @@ impl Sounds {
             }
         }
         self.refs.insert(key, r);
+    }
+}
+
+/// (lane snd6) zAnimSoundTick's place (`pos`, from 0): the command's offset (flag 4), the anim's
+/// point argument (8), then the node's TransformToWorld (2) -- `None` when nothing placed it. The
+/// node is looked up as the game's GetNode(pos_node, false).
+pub fn zanim_sound_place(z: &mut Zanim, host: &mut dyn crate::exec::Host, a: usize, pc: usize) -> Option<[f32; 3]> {
+    let b = &z.anims[a].seq;
+    let flags = u16::from_le_bytes([b[pc + 4], b[pc + 5]]);
+    let f = |o: usize| f32::from_le_bytes(b[pc + o..pc + o + 4].try_into().unwrap());
+    let (off, node) = ([f(0x14), f(0x18), f(0x1C)], b[pc + 0x10] as usize);
+    let mut pos = [0f32; 3];
+    let mut placed = false;
+    if flags & 4 != 0 {
+        placed = true;
+        pos = [pos[0] + off[0], pos[1] + off[1], pos[2] + off[2]];
+    }
+    if flags & 8 != 0
+        && let Some(g) = z.arg_pnt(a, 5)
+    {
+        placed = true;
+        pos = [pos[0] + g[0], pos[1] + g[1], pos[2] + g[2]];
+    }
+    if flags & 2 != 0
+        && let Some(n) = z.get_node(host, a, node, false)
+        && let Some(p) = host.to_world(n, pos)
+    {
+        placed = true;
+        pos = p;
+    }
+    placed.then_some(pos)
+}
+
+impl Sounds {
+    /// (lane snd6) CMission::Start's tail: the listener made invalid (CSnd::m_listenerIsValid,
+    /// after CSnd::Open), and CMission::Open's LoadReverbs from the mission's `mission.rdr`.
+    pub fn mission_begin(&mut self, mission_rdr: Option<&gamez::rdr::Value>) {
+        if let Some(r) = mission_rdr {
+            self.game.load_reverbs(r);
+        }
+        self.game.invalidate_listener();
+    }
+
+    /// (lane snd6) CTSound::Tick's play (seal_tasks.cpp): the sound by name -- sitrep makes its mode
+    /// 2 -- played flat (broadcast, or the player's) as PlaySound(0, id), else at the SEAL's place as
+    /// PlaySound3D(pos, 1, 0, 0, id); the headset's queue (a sound with HQ or VQ) refused.
+    pub fn ai_sound(&mut self, name: &[u8], at: Option<[f32; 3]>, id: u32, sitrep: bool, flat: bool) {
+        let Some(s) = self.game.by_name(name) else { return };
+        if sitrep {
+            self.game.sounds[s].mode = 2;
+        }
+        let snd = &self.game.sounds[s];
+        if snd.hq || snd.vq {
+            // func_003428F0: the headset's voice queue
+            self.refused += 1;
+            return;
+        }
+        match (flat, at) {
+            (false, Some(p)) => {
+                self.game.play_3d(s, p, 1.0, 0, None, id);
+            }
+            _ => {
+                let o = self.game.sounds[s].oneshot;
+                self.game.play_as(s, o, 1.0, -1, 0, None, id);
+            }
+        }
     }
 }

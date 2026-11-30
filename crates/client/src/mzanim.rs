@@ -1856,6 +1856,9 @@ pub struct MHost<'a> {
     pub after_jb: u64,
     /// Lane pworld2: no record -- the stand-ins' state ([`Free`]); `None` on a record's walk.
     pub free: Option<&'a mut Free>,
+    /// (lane snd6) The mission's sound (`Mission::sound`): the walk's SOUND commands and the AI
+    /// tasks' sounds sent where the game makes them. Observes the walk only.
+    pub sound: Option<&'a mut ui::sound::Sounds>,
 }
 
 /// `zTaskScheduler.AddTask("sound_post_tick", CSnd::PostTick, 11.0f)` (st_core.cpp): the jukebox
@@ -2627,6 +2630,13 @@ impl Host for MHost<'_> {
         z.anim_name(a).is_some_and(|n| self.feed_anims.iter().any(|f| f.as_bytes() == n))
     }
     fn sound(&mut self, z: &mut Zanim, a: usize, pc: usize) {
+        // (lane snd6) the command's sound itself, where the viewer asked for the mission's sound
+        if self.sound.is_some() {
+            let place = ui::sound::zanim_sound_place(z, self, a, pc);
+            if let Some(s) = self.sound.as_deref_mut() {
+                s.zanim_sound_placed(z, a, pc, Some(place));
+            }
+        }
         // zAnimSoundTick's music: flag 0x80 starts the sound (GetSoundRef: flag 1 takes a node
         // instead), 0x400 as CSndJukebox::Play(1), 0x800 as Play(3)
         let b = &z.anims[a].seq;
@@ -3287,6 +3297,9 @@ pub struct Mission {
     /// Lane M12: the mission's playlists (`set_playlists`: sndjukeboxm.rdr), the walk's music cues
     /// not yet handed to the jukebox, the record's Jp lines seen.
     pub playlists: Option<[Vec<crate::jukebox::Seq>; 4]>,
+    /// (lane snd6) The mission's sound (`ui::sound::Sounds` over the game's CSnd), when the viewer
+    /// asks for it: the walk hands it its SOUND commands and the AI tasks' sounds.
+    pub sound: Option<Box<ui::sound::Sounds>>,
     pub cues: Vec<(i8, Option<String>)>,
     pub cue_at: usize,
     /// Lane M12: the frame the particles, the rand stream and the jukebox stop being held (the
@@ -3507,6 +3520,7 @@ impl Mission {
             jukebox: None,
             playlists: None,
             cues: vec![],
+            sound: None,
             cue_at: 0,
             hold_until: None,
             aa_pool: BTreeMap::new(),
@@ -3611,6 +3625,7 @@ impl Mission {
             film: None,
             popups: None,
             popup_id: None,
+            sound: None,
         };
         for set in [b"common".as_slice(), b"mission"] {
             if let Some(si) = m.z.set_index(set, false) {
@@ -3959,6 +3974,7 @@ impl Mission {
             task_prio: None,
             after_jb: 0,
             free: self.free.as_mut(),
+            sound: self.sound.as_deref_mut(),
             campar: self.campar.as_mut(),
             mpeg: self.mpeg.as_mut(),
             lens: self.lens.as_mut(),

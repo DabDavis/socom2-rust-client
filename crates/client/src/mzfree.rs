@@ -3249,6 +3249,8 @@ struct TaskHost<'a> {
     follow: &'a mut FollowFree,
     /// lane ai27: the AIs' own targets as the frame's AI ticks were handed them
     views: &'a [Result<TargetView, String>],
+    /// (lane snd6) CTSound::Tick's plays (the SEAL, the name, sitrep, flat), for the mission's sound
+    sounds: Vec<(Option<usize>, Vec<u8>, bool, bool)>,
 }
 
 /// Lane aigoto: TASK_CELL (seal_tasks.cpp's TaskCell): the map the top 6 bits, x the next 13, y the low 13.
@@ -3273,6 +3275,9 @@ impl TaskHost<'_> {
 }
 
 impl sim::aitask::Host for TaskHost<'_> {
+    fn sound_play(&mut self, s: Option<usize>, name: &[u8], sitrep: bool, flat: bool) {
+        self.sounds.push((s, name.to_vec(), sitrep, flat));
+    }
     fn own_target_seal(&mut self, s: usize) -> Option<Result<Option<usize>, String>> {
         Some(match self.views.get(s) {
             Some(Ok(v)) => Ok(if v.valid { v.seal } else { None }),
@@ -3703,13 +3708,22 @@ impl MHost<'_> {
         let w0 = u32::from_le_bytes(seq.get(pc..pc + 4)?.try_into().ok()?);
         let mut block = seq.get(pc..pc + (w0 >> 18) as usize)?.to_vec();
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views, sounds: vec![] };
         let r = match (step, dt) {
             (0, _) => sim::aitask::begin(ty, &mut block, &c, &mut h).map(|_| true),
             (1, Some(dt)) => sim::aitask::tick(ty, &mut block, dt, &c, &mut h),
             _ => sim::aitask::end(ty, &mut block, &c, &mut h).map(|_| true),
         };
+        // (lane snd6) the task's sounds, at the SEAL's place (its body's, else the census's) with its id
+        let played = std::mem::take(&mut h.sounds);
         z.anims[a].seq[pc..pc + block.len()].copy_from_slice(&block);
+        if let Some(snd) = self.sound.as_deref_mut() {
+            for (seal, name, sitrep, flat) in played {
+                let at = seal.map(|k| f.follow.bodies.get(&k).map_or(f.seals[k].pos, |b| b.pos));
+                let id = seal.map_or(0, |k| k as u32 + 2);
+                snd.ai_sound(&name, at, id, sitrep, flat);
+            }
+        }
         apply_routes(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         apply_deploys(&mut f.ctls, &mut f.follow, &f.seals, self.aimaps.as_deref());
         // lane ai7: the states' sequence calls (a sleeping script's pause) made before the walk goes on
@@ -3724,7 +3738,7 @@ impl MHost<'_> {
     fn ai_group_unrun(&mut self, z: &Zanim) {
         let (Some(a), Some(f)) = (z.cur_anim, self.free.as_deref_mut()) else { return };
         let planning = f.follow.followers.values().any(|x| x.path.is_planning());
-        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views };
+        let mut h = TaskHost { maps: self.aimaps.as_deref_mut(), planning, health: &f.health, seals: &f.seals, ctls: &mut f.ctls, z, a, rand: &mut self.ps.rand, follow: &mut f.follow, views: &f.views, sounds: vec![] };
         sim::aitask::group_unrun(&mut h);
     }
 

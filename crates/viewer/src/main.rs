@@ -58,6 +58,7 @@ mod pad;
 mod diverge;
 mod padrec;
 mod play;
+mod msound;
 mod sound;
 mod tlist;
 mod world;
@@ -131,6 +132,8 @@ struct Scene {
     /// (lane aibody7) the player's view as its PreTick reads it: the camera's matrix (its last SetMatrix: the previous
     /// frame's; None without the game camera), m_zoom_range, IsUsingItem(190) (the binoculars or a scope)
     pview: Option<(Option<[f32; 16]>, f32, bool)>,
+    /// (lane snd6) the mission's sound (`msound`), when asked for
+    msound: Option<msound::MissionSound>,
     /// (lane aibody7) theMission's m_ai_active_limit / m_ai_unsnoozable_limit (mission.rdr)
     snooze_limits: Option<(i32, i32)>,
     sight_k: Option<(sim::sight::Vision, sim::vis::Consts)>,
@@ -280,6 +283,7 @@ impl Scene {
             post_verified: 0,
             replay_dt: false,
             pview: None,
+            msound: None,
             snooze_limits: None,
             sight_k: None,
             sight_mats: None,
@@ -639,6 +643,11 @@ impl Scene {
             Err(e) => eprintln!("[play] the pop-ups: {e} (HUD_TRIGGER_POPUP refused)"),
         }
         eprintln!("[play] the player created at the mission's start {pos:?} (no record): its first tick the run's");
+        // (lane snd6) the mission's sound, when asked for (VIEW_SND_PORT / VIEW_SOUND / VIEW_SOUND_WAV)
+        if let Some(mz) = self.mz.as_mut() {
+            let iso = std::env::var_os("SOCOM_ISO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("run/socom.iso"));
+            self.msound = msound::MissionSound::attach(&iso, &db, mz);
+        }
         Ok(p)
     }
 
@@ -1143,6 +1152,12 @@ impl Scene {
             if p.tick_dt.is_none() && p.parked.is_none() {
                 p.step_with(pad, 0.0, w, &self.engine.assets, effects, &mut hook);
             }
+        }
+        // (lane snd6) the mission's sound after the walk: the cameras', CSnd::PostTick, a film's
+        if walked
+            && let (Some(ms), Some(mz)) = (self.msound.as_mut(), self.mz.as_mut())
+        {
+            ms.after_walk(mz, p.cam.as_ref().map(|c| &c.0), dt);
         }
         if let (Some(cb), Some(h)) = (self.combat.as_mut(), p.player.body.fall_health.take()) {
             if cb.player_health().is_some_and(|o| o.ffc != h.ffc) {
@@ -3882,6 +3897,9 @@ fn main() {
                         Some([sim::machine::Draws::of(v, 0), tick])
                     };
                     play::PADREC_FRAME.store(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_mut()) {
+                        ms.begin(k as usize, mz);
+                    }
                     // the record's harness lift at this frame's start (the port's PLAT_SIM_LIFT, NOT the game)
                     if let Some(&h) = r.lifts.get(&k) {
                         let mut q = p.player.pos;
@@ -3904,6 +3922,11 @@ fn main() {
                 s.state_dump(&p, k, &mut dump);
                 if let Some(r) = padrec.as_ref() {
                     rec_ran = k + 1;
+                    if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_ref())
+                        && let Some(t) = ms.report(mz, k as usize + 1, false)
+                    {
+                        eprint!("{t}");
+                    }
                     {
                         let id = |c: usize| s.tlive.as_ref().map_or(c as u32 + 2, |l| l.seal_id(c));
                         let mut ours = vec![diverge::Seal::of(id(0), &p.player)];
@@ -4102,6 +4125,11 @@ fn main() {
             eprintln!("[play] GPU: {:?}; GS: {:?}", s.gpu.lock().unwrap().stats, s.pipe.gs.stats);
             census_print(&s.gpu.lock().unwrap(), t.n as u64);
             if let Some(r) = padrec.as_ref() {
+                if let (Some(ms), Some(mz)) = (s.msound.as_mut(), s.mz.as_ref())
+                    && let Some(t) = ms.report(mz, rec_ran as usize, true)
+                {
+                    eprint!("{t}");
+                }
                 if let Some((frame, ours, rec)) = r.first_hit_difference(&rec_hits, rec_ran) {
                     dv.other(frame, "hits", ours, rec);
                 }

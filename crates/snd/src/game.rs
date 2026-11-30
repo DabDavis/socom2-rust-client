@@ -115,6 +115,29 @@ pub struct Inst {
     pub pause_asap: bool,
     pub continue_asap: bool,
     pub dist: f32,
+    /// (lane snd6) `m_forcedLoop` (bit 1): PauseVoice set it, ContinueVoice needs it.
+    pub forced_loop: bool,
+}
+
+/// (lane snd6) A sound played at a fixed position (zsnd_positions.cpp's `CSndPosition`): the
+/// position, the sound and the voice playing it.
+#[derive(Clone, Debug)]
+pub struct SndPos {
+    pub pos: [f32; 3],
+    pub sound: usize,
+    pub inst: Option<usize>,
+}
+
+/// (lane snd6) What CSnd::PostTick reads of the world in a mission: the listener (`m_listener`, the
+/// world camera's matrix, row-major as the game's), the camera's room (`m_AbovePolyFlag`) and whether
+/// the camera or the player is inside, and the mission's elevation bounds (theMission's 0xF4/0xF8:
+/// mission.rdr's `elevation` max and min).
+#[derive(Clone, Debug)]
+pub struct World {
+    pub listener: Option<[[f32; 4]; 4]>,
+    pub room: i32,
+    pub inside: bool,
+    pub elevation: (f32, f32),
 }
 
 const PENDING: u32 = 0xFFFF_FFFF;
@@ -187,6 +210,17 @@ pub struct Game {
     listener_valid: bool,
     /// Calls this side refused to make (what it cannot answer), counted by kind.
     pub refused: HashMap<&'static str, u32>,
+    /// (lane snd6) zsnd_positions.cpp: every record (`data_0049E230`), those in hearing range
+    /// (`data_0049E1F0`, by index) and the update's countdown (`data_0049E240`).
+    pub positions: Vec<SndPos>,
+    pub pos_in_range: Vec<usize>,
+    pub pos_countdown: f32,
+    /// (lane snd6) LoadReverbs' tables (depth, time) -- indoor (`data_0048DB88/68`) and outdoor
+    /// (`data_0048DBC8/A8`) -- and the rooms they were last set for (`data_003DFFB0`, `data_003DFFC0`).
+    pub reverbs_in: Vec<(i32, i32)>,
+    pub reverbs_out: Vec<(i32, i32)>,
+    pub room_in: i32,
+    pub room_out: i32,
 }
 
 /// The sounds file (`zrdr_read("sounds.rdr")`): RUN/SOUNDRDR.ZAR's, else the run's reader archives.
@@ -283,6 +317,13 @@ impl Game {
             listener_inv: [[0.0; 4]; 4],
             listener_valid: false,
             refused: HashMap::new(),
+            positions: Vec::new(),
+            pos_in_range: Vec::new(),
+            pos_countdown: 0.0,
+            reverbs_in: Vec::new(),
+            reverbs_out: Vec::new(),
+            room_in: -1,
+            room_out: -1,
         }
     }
 
@@ -728,7 +769,7 @@ impl Game {
                 return None;
             }
             if snd.ambient {
-                *self.refused.entry("positions tracker").or_default() += 1;
+                self.position_add(i);
                 return None;
             }
             return Some(i);
@@ -737,7 +778,7 @@ impl Game {
         let h = self.send(17, &[b, snd.id, v as u32, ipan as u32, pitch as u32, 0]);
         self.insts[i].handle = h as u32;
         if snd.ambient {
-            *self.refused.entry("positions tracker").or_default() += 1;
+            self.position_add(i);
             return None;
         }
         Some(i)
@@ -857,6 +898,7 @@ impl Game {
         self.streaming_active = false;
         self.auto_reverb(2, 0, 240, 3);
         self.reverb_depth = 0;
+        self.positions_clear();
     }
 
     /// `CSnd::UnloadAllSounds`: every voice stopped, every loaded bank unloaded, every sound
@@ -879,6 +921,7 @@ impl Game {
         self.pool.clear();
         self.insts.clear();
         self.mission = None;
+        self.positions_clear();
     }
 
     /// A mission's sounds loaded (func_00344450, CMission::Open's): the interface's, the music's
@@ -1203,6 +1246,235 @@ impl Game {
         let d = (depth.floor() + -128.0) as i32;
         let d = d.clamp(-128, 127);
         self.cmd103(2, d as i8);
+    }
+}
+
+/// (lane snd6) The mission's side of the sound code: zsnd_positions.cpp's tracker, LoadReverbs,
+/// CSnd::PostTick with a listener (the room's reverb, the listener's inverse, the positions' tick,
+/// the music depth) and the voices paused and continued (the films', the pause menu's, the mission
+/// cameras' by mode).
+impl Game {
+    /// `m_listenermatrix.Transform(p)`: a row vector through the listener's inverse.
+    fn to_listener(&self, p: [f32; 3]) -> [f32; 3] {
+        let m = &self.listener_inv;
+        std::array::from_fn(|c| p[0] * m[0][c] + p[1] * m[1][c] + p[2] * m[2][c] + m[3][c])
+    }
+
+    /// Whether a record's position lies within 1.15 of its sound's far range of the listener.
+    fn position_heard(&self, k: usize) -> bool {
+        let p = &self.positions[k];
+        let d = self.to_listener(p.pos);
+        let r = 1.15f32 * (self.sounds[p.sound].range.1 as u16 as i32) as f32;
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < r * r
+    }
+
+    /// `func_0034C2F0`: a voice's sound and place recorded once (an AMBIENT sound's PlaySound3D),
+    /// listed in range, and the update run at once with two seconds.
+    pub fn position_add(&mut self, i: usize) {
+        let (sound, pos) = (self.insts[i].parent, self.insts[i].pos);
+        if self.positions.iter().any(|p| p.sound == sound && p.pos == pos) {
+            return;
+        }
+        self.positions.push(SndPos { pos, sound, inst: Some(i) });
+        self.pos_in_range.push(self.positions.len() - 1);
+        self.positions_tick(2.0);
+    }
+
+    /// `func_0034BEC0(dT)`: every two seconds of the countdown, the voices in range now out of it
+    /// stopped and released, and every record out of range now within it played again in 3D.
+    pub fn positions_tick(&mut self, dt: f32) {
+        self.pos_countdown -= dt;
+        if self.pos_countdown > 0.0 {
+            return;
+        }
+        self.pos_countdown = 2.0;
+        let mut dropped = vec![];
+        for k in 0..self.pos_in_range.len() {
+            let p = self.pos_in_range[k];
+            if let Some(i) = self.positions[p].inst
+                && !self.position_heard(p)
+            {
+                self.stop(i);
+                self.positions[p].inst = None;
+                self.release(i);
+                dropped.push(p);
+            }
+        }
+        for p in dropped {
+            if let Some(k) = self.pos_in_range.iter().position(|&x| x == p) {
+                self.pos_in_range.remove(k);
+            }
+        }
+        for p in 0..self.positions.len() {
+            if !self.pos_in_range.contains(&p) && self.position_heard(p) {
+                let (s, pos) = (self.positions[p].sound, self.positions[p].pos);
+                self.positions[p].inst = self.play_3d(s, pos, 1.0, 0, None, 255);
+                self.pos_in_range.push(p);
+            }
+        }
+    }
+
+    /// `func_0034BE10`: every record dropped (CSnd::Close, UnloadAllSounds).
+    pub fn positions_clear(&mut self) {
+        self.positions.clear();
+        self.pos_in_range.clear();
+    }
+
+    /// `CSnd::LoadReverbs(mission.rdr)`: IndoorReverb's and OutdoorReverb's items, each Depth as
+    /// `(int)(32767 * depth)` and Seconds as `(int)(240 * seconds)`; the rooms forgotten.
+    pub fn load_reverbs(&mut self, rdr: &gamez::rdr::Value) {
+        let list = |tag: &[u8]| -> Vec<(i32, i32)> {
+            let Some(l) = gamez::rdr::findtag(rdr, tag).and_then(|t| t.value()) else { return vec![] };
+            if l.ty != gamez::rdr::ARRAY {
+                return vec![];
+            }
+            l.items()
+                .iter()
+                .map(|it| {
+                    let (mut d, mut t) = ([0.0f32], [0.0f32]);
+                    gamez::rdr::find_real(it, b"Depth", &mut d);
+                    gamez::rdr::find_real(it, b"Seconds", &mut t);
+                    ((32767.0f32 * d[0]) as i32, (240.0f32 * t[0]) as i32)
+                })
+                .collect()
+        };
+        self.reverbs_in = list(b"IndoorReverb");
+        self.reverbs_out = list(b"OutdoorReverb");
+        self.room_in = -1;
+        self.room_out = -1;
+    }
+
+    /// The reverb of the room the camera is in (PostTick's, with a listener).
+    fn room_reverb(&mut self, room: i32, inside: bool) {
+        let (cur, table) = if inside { (self.room_in, &self.reverbs_in) } else { (self.room_out, &self.reverbs_out) };
+        if room <= -1 || (cur == room && cur != -1) {
+            return;
+        }
+        let entry = table.get(room as usize).copied();
+        if inside {
+            self.room_in = room;
+            self.room_out = -1;
+        } else {
+            self.room_out = room;
+            self.room_in = -1;
+        }
+        match entry {
+            None => {
+                if self.has_reverb {
+                    self.auto_reverb(2, 0, 240, 3);
+                    self.reverb_depth = 0;
+                    self.has_reverb = false;
+                    self.room_in = -1;
+                    self.room_out = -1;
+                }
+            }
+            Some((depth, time)) => {
+                self.auto_reverb(2, depth, time, 3);
+                self.reverb_depth = depth;
+                self.has_reverb = true;
+            }
+        }
+    }
+
+    /// `CSnd::PostTick(dT)` in a mission: the listener made valid; with a listener the room's
+    /// reverb and the listener's inverse; the group fade, the voices, the jukebox (the caller's), a
+    /// held stream, the positions' tick and, with a listener, the music depth (cmd 103) from its
+    /// height through the elevation's bounds. The vocal queue and the headset's tick send nothing
+    /// here.
+    pub fn post_tick_world(&mut self, dt: f32, w: &World, jukebox: &mut dyn FnMut(&mut Game)) {
+        self.listener_valid = true;
+        if let Some(m) = w.listener {
+            self.room_reverb(w.room, w.inside);
+            self.set_listener(Some(m));
+        }
+        if self.fade_time > 0.0 && self.fade_time != 1e9 {
+            self.fade_time -= dt;
+        } else if self.fade_restore < 1.0 && self.fade_time <= 0.0 {
+            self.reset_group_vol_temp(dt);
+        }
+        self.insts_tick(dt);
+        jukebox(self);
+        if self.num_streams < self.max_vags
+            && let Some((s, i, pos)) = self.held.take()
+        {
+            match pos {
+                Some(p) => self.play_3d(s, p, 1.0, 0, Some(i), 255),
+                None => self.play(s, 1.0, 0, 0, Some(i), 255),
+            };
+        }
+        self.positions_tick(dt);
+        if let Some(m) = w.listener {
+            // func_002ACA30: where the height lies in the bounds (put in order first), 0 to 1
+            let (mut top, mut bottom) = w.elevation;
+            if top < bottom {
+                std::mem::swap(&mut top, &mut bottom);
+            }
+            let x = m[3][1];
+            let f = if !(x <= top) {
+                1.0f32
+            } else if x < bottom {
+                0.0
+            } else if top - bottom != 0.0 {
+                (x - bottom) / (top - bottom)
+            } else {
+                0.5
+            };
+            self.music_depth((255.0f32 * f) as f64);
+        }
+    }
+
+    /// `CSnd::m_listenerIsValid = false` (CMission::Start, after CSnd::Open; CMission::Close).
+    pub fn invalidate_listener(&mut self) {
+        self.listener_valid = false;
+    }
+
+    /// `CSndInstance::PauseAllSounds()` (0x346740: the films' CCinematicState::Init, the pause
+    /// menu): cmd 22 with -1.
+    pub fn pause_all(&mut self) {
+        self.send(22, &[0xFFFF_FFFF]);
+    }
+
+    /// `CSndInstance::ResumeAllSounds()` (0x3466F0): cmd 23 with -1.
+    pub fn resume_all(&mut self) {
+        self.send(23, &[0xFFFF_FFFF]);
+    }
+
+    /// `CSndInstance::PauseAllSounds(mode)`: each voice of the sound mode paused (PauseVoice: its
+    /// PauseSound, or the pause queued while its play command waits). The headset's pause sends
+    /// nothing here.
+    pub fn pause_mode(&mut self, mode: u8) {
+        for k in 0..self.ilist.len() {
+            let i = self.ilist[k];
+            if self.sounds.get(self.insts[i].parent).is_some_and(|s| s.soundmode == mode) {
+                self.insts[i].forced_loop = true;
+                if self.insts[i].handle == PENDING {
+                    self.insts[i].continue_asap = false;
+                    self.insts[i].pause_asap = true;
+                } else {
+                    let h = self.insts[i].handle;
+                    self.send(19, &[h]);
+                }
+            }
+        }
+    }
+
+    /// `CSndInstance::ResumeAllSounds(mode)`: each paused voice of the mode continued.
+    pub fn resume_mode(&mut self, mode: u8) {
+        for k in 0..self.ilist.len() {
+            let i = self.ilist[k];
+            if self.sounds.get(self.insts[i].parent).is_some_and(|s| s.soundmode == mode) && self.insts[i].forced_loop {
+                if self.insts[i].handle == PENDING {
+                    if self.insts[i].pause_asap {
+                        self.insts[i].pause_asap = false;
+                    } else {
+                        self.insts[i].continue_asap = true;
+                    }
+                } else {
+                    let h = self.insts[i].handle;
+                    self.send(20, &[h]);
+                }
+            }
+        }
     }
 }
 
