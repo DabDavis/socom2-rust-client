@@ -292,76 +292,100 @@ pub struct Report {
 /// One instance's record: every inbound datagram decoded and taken in, the game's view of each remote object and
 /// message compared with the record's `field in` / `msg in` lines. `each` sees every event as it happens (the
 /// remote SEAL's apply rides on it), with the receiver as it stands then.
-pub fn run(text: &str, sw: crate::crypt::KeyPair, mut each: impl FnMut(u32, &Event, &Receiver)) -> Report {
-    use crate::record::{self as rec, Dir};
-    let mut s = crate::rt::Session::new(sw);
-    let mut rx = Receiver::default();
-    let mut rep = Report::default();
-    let mut want: Vec<Seen> = Vec::new();
-    let mut got: Vec<Seen> = Vec::new();
-    let mut ins = std::collections::VecDeque::new();
-    for line in text.lines() {
+/// One instance's `[net]` lines fed in order: the session's keys from what it sends, its inbound datagrams taken
+/// in at RT's socket reads (the record's `sceBInetRecvFrom`; at their arrival, the `in` lines, 3,711 of the 6,865
+/// `field in` lines held -- the control run in lane n3), the net time from `time net`.
+pub struct Feed {
+    pub session: crate::rt::Session,
+    pub rx: Receiver,
+    ins: std::collections::VecDeque<crate::record::Line>,
+    pub datagrams: usize,
+    pub problems: Vec<String>,
+}
+
+impl Feed {
+    pub fn new(sw: crate::crypt::KeyPair) -> Self {
+        Feed { session: crate::rt::Session::new(sw), rx: Receiver::default(), ins: Default::default(), datagrams: 0, problems: Vec::new() }
+    }
+
+    /// One line (any): the events it hands the game, with the field they happen at.
+    pub fn line(&mut self, line: &str) -> Option<(u32, Vec<Event>)> {
+        use crate::record::{self as rec, Dir};
         if !line.starts_with("[net] ") {
-            continue;
+            return None;
         }
-        if let Some(x) = seen(line) {
-            want.push(x);
-            continue;
-        }
-        match rec::event(line) {
-            Some(rec::Event::TimeNet { time, .. }) => rx.now = time,
-            Some(rec::Event::Datagram(l)) if l.dir == Dir::In => ins.push_back(l),
-            Some(rec::Event::Datagram(l)) => {
+        match rec::event(line)? {
+            rec::Event::TimeNet { time, .. } => self.rx.now = time,
+            rec::Event::Datagram(l) if l.dir == Dir::In => self.ins.push_back(l),
+            rec::Event::Datagram(l) => {
                 // what this end sends: its keys for the session, its own objects' creator byte
-                let Ok(d) = s.decode(l.peer(), &l.bytes) else {
-                    rep.divergences.push(format!("field {}: a datagram sent that does not decode", l.field));
-                    continue;
+                let Ok(d) = self.session.decode(l.peer(), &l.bytes) else {
+                    self.problems.push(format!("field {}: a datagram sent that does not decode", l.field));
+                    return None;
                 };
                 if let Body::Dme(recs) = &d.body {
                     for r in recs {
                         if let Record::Dme(Dme::FullUpdate(u)) = r {
-                            rx.my_client.get_or_insert(u.head.creator);
+                            self.rx.my_client.get_or_insert(u.head.creator);
                         }
                     }
                 }
             }
             // RT reads the socket (func_00640408): the datagram goes in at the read, not at its arrival
-            Some(rec::Event::Recv { field, n }) if n > 0 => {
-                let Some(mut l) = ins.pop_front() else {
-                    rep.divergences.push(format!("field {field}: a read the record shows no datagram for"));
-                    continue;
+            rec::Event::Recv { field, n } if n > 0 => {
+                let Some(l) = self.ins.pop_front() else {
+                    self.problems.push(format!("field {field}: a read the record shows no datagram for"));
+                    return None;
                 };
                 if l.bytes.len() != n {
-                    rep.divergences.push(format!("field {field}: the read ({n} bytes) is not the next in line"));
+                    self.problems.push(format!("field {field}: the read ({n} bytes) is not the next in line"));
                 }
-                l.field = field;
-                let Ok(d) = s.decode(l.peer(), &l.bytes) else {
-                    rep.divergences.push(format!("field {}: a datagram that does not decode", l.field));
-                    continue;
+                let Ok(d) = self.session.decode(l.peer(), &l.bytes) else {
+                    self.problems.push(format!("field {field}: a datagram that does not decode"));
+                    return None;
                 };
-                rep.datagrams += 1;
-                for e in rx.datagram(l.peer(), &d) {
-                    each(l.field, &e, &rx);
-                    match &e {
-                        // the trace prints at the update callback; a creation goes to the class's creation callback
-                        Event::Update { client, index, field: id } => {
-                            let id = *id;
-                            let o = &rx.objects[index];
-                            let hex = if id < 0 { o.data.clone() } else { o.field(id as u8).unwrap().to_vec() };
-                            got.push(Seen::FieldIn { field: l.field, index: *index, class: o.class, client: *client, id, hex });
-                        }
-                        Event::Msg(m) => {
-                            let mut b = Vec::new();
-                            m.put(&mut b);
-                            got.push(Seen::MsgIn { field: l.field, ty: m.id(), hex: b });
-                        }
-                        _ => {}
-                    }
-                }
+                self.datagrams += 1;
+                return Some((field, self.rx.datagram(l.peer(), &d)));
             }
             _ => {}
         }
+        None
     }
+}
+
+pub fn run(text: &str, sw: crate::crypt::KeyPair, mut each: impl FnMut(u32, &Event, &Receiver)) -> Report {
+    let mut feed = Feed::new(sw);
+    let mut rep = Report::default();
+    let mut want: Vec<Seen> = Vec::new();
+    let mut got: Vec<Seen> = Vec::new();
+    for line in text.lines() {
+        if let Some(x) = seen(line) {
+            want.push(x);
+            continue;
+        }
+        let Some((field, events)) = feed.line(line) else { continue };
+        let rx = &feed.rx;
+        for e in events {
+            each(field, &e, rx);
+            match &e {
+                // the trace prints at the update callback; a creation goes to the class's creation callback
+                Event::Update { client, index, field: id } => {
+                    let id = *id;
+                    let o = &rx.objects[index];
+                    let hex = if id < 0 { o.data.clone() } else { o.field(id as u8).unwrap().to_vec() };
+                    got.push(Seen::FieldIn { field, index: *index, class: o.class, client: *client, id, hex });
+                }
+                Event::Msg(m) => {
+                    let mut b = Vec::new();
+                    m.put(&mut b);
+                    got.push(Seen::MsgIn { field, ty: m.id(), hex: b });
+                }
+                _ => {}
+            }
+        }
+    }
+    rep.datagrams = feed.datagrams;
+    rep.divergences.extend(feed.problems);
     // the voice library's Radio/Channel Status and the lobby's two reach their handlers by other paths
     want.retain(|w| !matches!(w, Seen::MsgIn { ty, .. } if *ty >= 24));
     got.retain(|w| !matches!(w, Seen::MsgIn { ty, .. } if *ty >= 24));

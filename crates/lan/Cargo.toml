@@ -1,0 +1,17 @@
+[package]
+name = "lan"
+description = "The LAN game on the receiving side (milestone N3): the remote SEAL from its network object (CRemoteCtrl), the Hit on the local victim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+net = { path = "../net" }
+sim = { path = "../sim" }
+gamez.workspace = true
+
+[dev-dependencies]
+iso.workspace = true
+overlay.workspace = true
+oracle.workspace = true
